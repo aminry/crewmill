@@ -1,0 +1,908 @@
+[
+  {
+    "name": "an unchanged PNG carries",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": null
+  },
+  {
+    "name": "an unchanged PNG carries beside a text file whose hunk moved",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        },
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -1,2 +1,2 @@\n # Title\n-old line\n+new line"
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        },
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -41,2 +41,2 @@\n # Title\n-old line\n+new line"
+        }
+      ]
+    },
+    "difference": null
+  },
+  {
+    "name": "a PNG added at both heads with the same blob carries",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "added",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": null,
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "added",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": null,
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": null
+  },
+  {
+    "name": "the same deletion of a PNG carries",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "removed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": null
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "removed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": null
+          }
+        }
+      ]
+    },
+    "difference": null
+  },
+  {
+    "name": "the same rename of a PNG carries",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "difference": null
+  },
+  {
+    "name": "a re-rendered PNG is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "3333333333333333333333333333333333333333"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png is a different file at bbbbbbbb than at aaaaaaaa"
+  },
+  {
+    "name": "a PNG whose mode changed is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100755",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png has mode 100755 at bbbbbbbb but 100644 at aaaaaaaa"
+  },
+  {
+    "name": "a PNG that is a symlink at the head is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "120000",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png has mode 120000 at bbbbbbbb but 100644 at aaaaaaaa"
+  },
+  {
+    "name": "a PNG with another blob at the merge base is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "4444444444444444444444444444444444444444"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png was a different file at the merge base of bbbbbbbb than at that of aaaaaaaa"
+  },
+  {
+    "name": "a PNG with another mode at the merge base is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100755",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png was a different file at the merge base of bbbbbbbb than at that of aaaaaaaa"
+  },
+  {
+    "name": "a PNG added at one head and modified at the other is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "added",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": null,
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png is added at bbbbbbbb but modified at aaaaaaaa"
+  },
+  {
+    "name": "a PNG renamed at one head and modified at the other is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png changes at aaaaaaaa but not at bbbbbbbb"
+  },
+  {
+    "name": "a renamed PNG that was re-rendered is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "3333333333333333333333333333333333333333"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "difference": "old.png -> apps/web/e2e/visual/editor.png is a different file at bbbbbbbb than at aaaaaaaa"
+  },
+  {
+    "name": "a renamed PNG from another source blob is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "renamed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "5555555555555555555555555555555555555555"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "previous_filename": "old.png"
+        }
+      ]
+    },
+    "difference": "old.png -> apps/web/e2e/visual/editor.png was a different file at the merge base of bbbbbbbb than at that of aaaaaaaa"
+  },
+  {
+    "name": "a PNG deleted at the head but modified at the approved head is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "removed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": null
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png is removed at bbbbbbbb but modified at aaaaaaaa"
+  },
+  {
+    "name": "a PNG deleted at both heads from other blobs is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "removed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": null
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "removed",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "4444444444444444444444444444444444444444"
+            },
+            "head": null
+          }
+        }
+      ]
+    },
+    "difference": "apps/web/e2e/visual/editor.png was a different file at the merge base of bbbbbbbb than at that of aaaaaaaa"
+  },
+  {
+    "name": "a PNG whose objects could not be read at the approved head is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "difference": "could not read the objects of apps/web/e2e/visual/editor.png at aaaaaaaa"
+  },
+  {
+    "name": "a PNG whose objects could not be read at the head is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0
+        }
+      ]
+    },
+    "difference": "could not read the objects of apps/web/e2e/visual/editor.png at bbbbbbbb"
+  },
+  {
+    "name": "a PNG with a patch at one head only is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 0,
+          "deletions": 0,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          }
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "apps/web/e2e/visual/editor.png",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "blobs": {
+            "base": {
+              "mode": "100644",
+              "sha": "1111111111111111111111111111111111111111"
+            },
+            "head": {
+              "mode": "100644",
+              "sha": "2222222222222222222222222222222222222222"
+            }
+          },
+          "patch": "@@ -1,2 +1,2 @@\n # Title\n-old line\n+new line"
+        }
+      ]
+    },
+    "difference": "GitHub gives no patch of apps/web/e2e/visual/editor.png at aaaaaaaa"
+  },
+  {
+    "name": "a text file that changes differently is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -1,2 +1,2 @@\n # Title\n-old line\n+new line"
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1,
+          "patch": "@@ -1,2 +1,2 @@\n # Title\n-old line\n+other line"
+        }
+      ]
+    },
+    "difference": "docs/OPERATIONS.md changes differently at bbbbbbbb"
+  },
+  {
+    "name": "a text file whose patch is missing and unread is refused",
+    "approved": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "change": [
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    },
+    "head": {
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "change": [
+        {
+          "filename": "docs/OPERATIONS.md",
+          "status": "modified",
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    },
+    "difference": "could not read the objects of docs/OPERATIONS.md at aaaaaaaa"
+  }
+]

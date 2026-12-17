@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# One review dispatch pass, as launchd runs it every 20 seconds (recycle/install.sh
+# on): queued reviews start in free slots without waiting for the recycle pass
+# (tick.sh here), which still dispatches them when this job is down.
+set -euo pipefail
+factory_scripts=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+# shellcheck source=scripts/factory/project-env.sh
+. "$factory_scripts/project-env.sh"
+load_factory_bootstrap "$factory_scripts" --skip-legacy
+# With several projects, this runs once for each of them (project-env.sh).
+fan_out_projects "$factory_scripts" "${BASH_SOURCE[0]}" "$@"
+home=${FACTORY_HOME:-$HOME/$project_home}
+product="$home/product"
+log="$home/reviews.log"
+if [[ -f $log ]] && (($(wc -c <"$log") > 1000000)); then
+  tail -n 1000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
+fi
+# Most installations' passes are this short until reviews get sessions.
+[[ -f $home/review-sessions.on ]] || exit 0
+FACTORY_PRODUCT_DIR="$product" load_factory_bootstrap "$factory_scripts"
+cd "$product"
+export FACTORY_PRODUCT_DIR="$product"
+exec node --disable-warning=ExperimentalWarning --experimental-strip-types \
+  "$factory_scripts/factory.ts" reviews

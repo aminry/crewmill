@@ -1,0 +1,156 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { tellLiveBuilder } from '../mergify-landed.ts';
+import { notifyDequeue } from '../mergify-notice.ts';
+import { parseRoster } from '../product.ts';
+import { FACTORY, PROJECT } from '../project.ts';
+import { buildRoster, rewrite, BEGIN, END } from '../roster.ts';
+import type { Runner } from '../runner.ts';
+import { pullWait, type PullFacts } from '../second-session.ts';
+import { sendToRole } from '../send.ts';
+import { BOUND_OWNER, SECOND, setup } from './verdict-fixture.ts';
+
+const waitingOnChecks: PullFacts = {
+  draft: true,
+  labels: [],
+  checks: 'pending',
+  changes: false,
+  conflict: false,
+  gateFailed: false,
+  g6Owed: false,
+  reviewPending: false,
+};
+
+describe('what a pull request waits for (issue 4838)', () => {
+  test.each<[string, Partial<PullFacts>, string | null]>([
+    ['draft checks running', {}, 'running checks'],
+    ['a review queued or running', { reviewPending: true }, 'in review'],
+    [
+      'the merge queue',
+      { draft: false, checks: 'success', labels: ['queued'] },
+      'in the merge queue',
+    ],
+    ['G6 owed', { checks: 'success', g6Owed: true }, 'waiting for G6'],
+    ['ready and green', { draft: false, checks: 'success' }, 'waiting to land'],
+    ['held', { labels: [FACTORY.holdLabel] }, 'held'],
+    [
+      'CHANGES, even with a review queued',
+      { changes: true, reviewPending: true },
+      null,
+    ],
+    ['a red check', { checks: 'failure' }, null],
+    ['a conflict', { conflict: true }, null],
+    ['dequeued', { checks: 'success', labels: ['dequeued'] }, null],
+    [
+      'a failed queue gate',
+      { draft: false, checks: 'success', gateFailed: true },
+      null,
+    ],
+    [
+      'queued after a gate failure was fixed by a rerun',
+      { checks: 'success', labels: ['queued'], gateFailed: true },
+      'in the merge queue',
+    ],
+    ['checks not read', { checks: null }, null],
+    ['a green draft nobody was asked to review', { checks: 'success' }, null],
+  ])('%s', (_, facts, why) => {
+    expect(pullWait({ ...waitingOnChecks, ...facts })).toBe(why);
+  });
+});
+
+const uuid = (digit: string) =>
+  `${digit.repeat(8)}-aaaa-4bbb-8ccc-${digit.repeat(12)}`;
+const FIRST_ID = uuid('1');
+const SECOND_ID = uuid('2');
+const LEAD_ID = uuid('3');
+
+const agents = [
+  ['platform', FIRST_ID],
+  ['platform-2', SECOND_ID],
+].map(([role, id]) => ({
+  id: id!,
+  name: `${role} (Claude)`,
+  provider: 'claude/claude-sonnet-5-5',
+  status: 'idle',
+  labels: { team: PROJECT.team, role: role! },
+}));
+
+/** The roster the job writes while a seat runs two sessions. */
+function twoSessionRoster() {
+  const built = buildRoster(agents, `| Lead | ${LEAD_ID} | Claude |`);
+  expect(built.problems).toEqual([]);
+  expect(built.warnings.filter((one) => one.includes('platform-2'))).toEqual(
+    [],
+  );
+  const path = join(testTempDir('factory-second-'), 'roster.md');
+  const text = rewrite(`## Roster\n${BEGIN}\n${END}\n`, built.rows) as string;
+  writeFileSync(path, text);
+  return parseRoster(text)!;
+}
+
+function paseo() {
+  const sent: string[] = [];
+  const run: Runner = (command, args) => {
+    if (command === 'paseo' && args[0] === 'ls')
+      return { code: 0, stdout: JSON.stringify(agents), stderr: '' };
+    if (command === 'paseo' && args[0] === 'send') {
+      sent.push(args[1]!);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected call ${command} ${args.join(' ')}`);
+  };
+  return { run, sent };
+}
+
+describe('notices reach the session that owns the waiting pull request (issue 4838)', () => {
+  const both = [
+    ['platform', FIRST_ID],
+    ['platform-2', SECOND_ID],
+  ] as const;
+
+  test('the roster holds both sessions of the seat', () => {
+    expect(twoSessionRoster()).toMatchObject({
+      platform: FIRST_ID,
+      platform2: SECOND_ID,
+    });
+  });
+
+  test.each(both)('a factory pull request notice to %s', (_, id) => {
+    const { run, sent } = paseo();
+    expect(
+      tellLiveBuilder(run, twoSessionRoster(), id, 'landed', 'steer'),
+    ).toBe(true);
+    expect(sent).toEqual([id]);
+  });
+
+  test.each(both)('a dequeue notice to %s', (role, id) => {
+    const { run, sent } = paseo();
+    const roster = twoSessionRoster();
+    const receipts: string[] = [];
+    expect(
+      notifyDequeue(
+        (to, message) =>
+          sendToRole(
+            { run, roster, env: {}, out: () => undefined },
+            to,
+            message,
+          ).code === 0,
+        [role],
+        false,
+        'dequeued',
+        receipts,
+      ),
+    ).toEqual([]);
+    expect([receipts, sent]).toEqual([[role], [id]]);
+  });
+
+  test.each([BOUND_OWNER, SECOND])('a review verdict to %s', (owner) => {
+    const { verdict, calls, err } = setup({ second: true, owner });
+    expect([verdict('CHANGES'), err]).toEqual([0, []]);
+    expect(
+      calls.filter(([command, verb]) => command === 'paseo' && verb === 'send'),
+    ).toEqual([expect.arrayContaining([owner])]);
+  });
+});

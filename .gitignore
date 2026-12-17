@@ -1,0 +1,7 @@
+node_modules/
+# A checkout of the product repository, or a link to one (README.md).
+/product
+# A project's contract suite, staged here for a run (scripts/factory/contract/README.md).
+/scripts/factory/contract/*
+!/scripts/factory/contract/README.md
+/.superpowers/

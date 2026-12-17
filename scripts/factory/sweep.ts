@@ -1,0 +1,763 @@
+// crewmill sweep (the lead, 2026-12-04, after the factory Mac's disk reached
+// 99%; the owner, 2026-12-06: only what our agents provably made): once a day,
+// delete unused scratch folders in the factory scratch root (scratch.ts,
+// `FACTORY_SCRATCH`), and nowhere else. The root must carry its marker file; a
+// folder goes only when it is a real folder of this user directly in the
+// root, nothing in it changed for 24 hours, the first four hex of no live
+// session's ID are in its name, no process has it open or names it, no live
+// session works in it, no current handover names it and it holds no git
+// checkout or mounted volume. No name pattern decides anything: being in the
+// root is what makes a folder ours. Anything that cannot be read keeps the
+// folder, and evidence that cannot be read stops the whole pass.
+//
+// The first day is a dry run. With FACTORY_SWEEP=on the next pass deletes, unless a
+// folder it listed was used again; then it stays dry until a person removes
+// scratch-sweep.json. A pass deletes only what the pass before it listed and
+// has not changed since, so every deletion was logged at least a day earlier.
+// A listing older than 48 hours counts for nothing. `scratch-sweep.off` in the factory home stops it.
+//
+// `legacyList` is the read-only look at the old agent folders in /private/tmp
+// (the sweep never touches them): count, size and name groups, for a person's
+// one-time decision.
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  type Stats,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, relative } from 'node:path';
+import { TASK_PROJECT } from './project.ts';
+import type { Roster } from './product.ts';
+import { agentRecord } from './context.ts';
+import type { Paths } from './log.ts';
+import type { Runner } from './runner.ts';
+import { rootFault } from './scratch.ts';
+import { HANDOVER_DIR, readSeatState } from './seat-state.ts';
+
+export const PASS_EVERY_MS = 24 * 60 * 60_000;
+export const UNCHANGED_MS = 24 * 60 * 60_000;
+export const LISTING_GOOD_MS = 48 * 60 * 60_000;
+/** The names the old agent folders in /private/tmp have; only `legacyList` reads them. */
+const LEGACY_ROLES = [/^backend-[ab]-/, /^frontend-/, /^rm\d/];
+const legacyName = (name: string) =>
+  name.startsWith(TASK_PROJECT.prefix + '-') ||
+  LEGACY_ROLES.some((pattern) => pattern.test(name));
+
+export interface SweepDeps {
+  paths: Paths;
+  run: Runner;
+  now: () => Date;
+  mode: 'off' | 'dry' | 'on';
+  /** The scratch root (scratch.ts) whose direct children are looked at. */
+  root: string;
+  /** The user's home folder: never a scratch root. */
+  home: string;
+  /** A checkout of the repository, for its registered worktrees. */
+  repo: string;
+  /** The program folder: its handover files. */
+  program: string;
+  roster: () => Roster | null;
+  /** ~/.paseo/agents. */
+  agentsDir: string;
+  /** This process's own folder, which a trustworthy lsof must show. */
+  cwd: string;
+  uid: number;
+  /** lstat, for the device each entry is on. */
+  lstat: (path: string) => Stats;
+  out: (line: string) => void;
+}
+
+export type SweepResult =
+  'off' | 'waiting' | 'dry' | 'held' | 'swept' | 'refused';
+
+interface State {
+  lastPass?: string;
+  /** The folders the last pass listed, with the newest change in each. */
+  listed?: Record<string, number>;
+  listedAt?: string;
+  /** Listed folders that were used again: the sweep stays dry. */
+  held?: string[];
+  armed?: boolean;
+}
+
+interface Evidence {
+  /** 4 hex of every live session: agent IDs and provider session IDs. */
+  ids: string[];
+  /** Where every live session works. */
+  workdirs: string[];
+  open: string[];
+  commands: string;
+  worktrees: string[];
+  handovers: string;
+}
+
+/** The blocks of a tree; a hard-linked file waits until every link is seen. */
+export interface Size {
+  own: number;
+  linked: Map<string, { blocks: number; links: number; seen: number }>;
+}
+
+const emptySize = (): Size => ({ own: 0, linked: new Map() });
+
+/** The bytes that deleting what was counted gives back. */
+export const freed = (size: Size) =>
+  [...size.linked.values()].reduce(
+    (sum, file) => sum + (file.seen >= file.links ? file.blocks * 512 : 0),
+    size.own,
+  );
+
+function merge(into: Size, from: Size) {
+  into.own += from.own;
+  for (const [key, file] of from.linked) {
+    const had = into.linked.get(key);
+    if (had) had.seen += file.seen;
+    else into.linked.set(key, { ...file });
+  }
+}
+
+type Tree = { keep: string } | { newest: number; size: Size };
+
+/** Walks a folder without following links; stops at the first reason to keep it. */
+function walk(
+  deps: SweepDeps,
+  root: string,
+  top: string,
+  changedSince: number,
+): Tree {
+  const size = emptySize();
+  let newest = 0;
+  const stack = [top];
+  try {
+    // The root's, so a volume mounted on the folder itself is seen too.
+    const device = deps.lstat(root).dev;
+    while (stack.length) {
+      const path = stack.pop()!;
+      const found = deps.lstat(path);
+      if (found.dev !== device) return { keep: 'holds a mounted volume' };
+      const changed = Math.max(found.mtimeMs, found.ctimeMs);
+      if (changed >= changedSince) return { keep: 'changed in the last 24 h' };
+      newest = Math.max(newest, changed);
+      if (found.isDirectory()) {
+        size.own += found.blocks * 512;
+        for (const name of readdirSync(path)) {
+          if (name === '.git') return { keep: 'holds a git checkout' };
+          stack.push(join(path, name));
+        }
+      } else if (found.nlink < 2) size.own += found.blocks * 512;
+      else {
+        const key = `${found.dev}:${found.ino}`;
+        const file = size.linked.get(key);
+        if (file) file.seen += 1;
+        else
+          size.linked.set(key, {
+            blocks: found.blocks,
+            links: found.nlink,
+            seen: 1,
+          });
+      }
+    }
+  } catch {
+    return { keep: 'something in it could not be read' };
+  }
+  return { newest, size };
+}
+
+const under = (path: string, folder: string) =>
+  path === folder || path.startsWith(`${folder}/`);
+
+/** Whether `text` names the folder, not a longer name that starts like it. */
+const names = (text: string, name: string) =>
+  new RegExp(
+    `(?<![A-Za-z0-9_.-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9_-]|\\.[A-Za-z0-9])`,
+  ).test(text);
+
+/** The path with its links resolved, as far as it still exists. */
+function real(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    const parent = dirname(path);
+    return parent === path ? path : join(real(parent), basename(path));
+  }
+}
+
+/**
+ * The path as written, and with each of its ancestors resolved in turn: macOS
+ * links /tmp to /private/tmp, and a link into a folder or inside one keeps it,
+ * also when a path goes through both.
+ */
+function forms(path: string): string[] {
+  const all = [path];
+  for (let at = path; ; at = dirname(at)) {
+    all.push(join(real(at), relative(at, path)));
+    if (dirname(at) === at) return all;
+  }
+}
+
+/** What says a folder is in use, or why the pass must not run. */
+function handoverText(folder: string, optional = false) {
+  let stat: Stats;
+  try {
+    stat = lstatSync(folder);
+  } catch (error) {
+    if (optional && (error as NodeJS.ErrnoException).code === 'ENOENT')
+      return '';
+    throw error;
+  }
+  if (!stat.isDirectory())
+    throw new Error('expected a real handover directory');
+  let text = '';
+  for (const entry of readdirSync(folder, { withFileTypes: true })) {
+    if (entry.name.endsWith('.md') && !/history|archive/.test(entry.name)) {
+      const path = join(folder, entry.name);
+      if (!lstatSync(path).isFile())
+        throw new Error('expected a regular handover file');
+      text += `${readFileSync(path, 'utf8')}\n`;
+    }
+  }
+  return text;
+}
+
+function gather(deps: SweepDeps): Evidence | string {
+  const listed = deps.run('paseo', ['ls', '--json', '--background', '-g']);
+  let agents: { id: string; status: string; cwd?: string }[];
+  try {
+    agents = JSON.parse(listed.stdout) as typeof agents;
+  } catch {
+    return 'the session list could not be read';
+  }
+  // An empty list is a wrong answer here: this job runs among live sessions.
+  if (listed.code !== 0 || !Array.isArray(agents) || !agents.length)
+    return 'the session list could not be read';
+  const roster = deps.roster();
+  if (!roster) return 'the roster could not be read';
+  const running = agents.filter((one) => one.status !== 'closed');
+  const live = new Set<string>([
+    ...running.map((one) => one.id),
+    ...(Object.values(roster).filter(Boolean) as string[]),
+  ]);
+  const ids: string[] = [];
+  for (const id of live) {
+    // Scratch is named with as few as four of them: shop-<role>-<4 hex>.
+    ids.push(id.slice(0, 4));
+    const persistence = agentRecord(id, deps.agentsDir)?.persistence as
+      { sessionId?: unknown } | null | undefined;
+    if (typeof persistence?.sessionId === 'string')
+      ids.push(persistence.sessionId.slice(0, 4));
+  }
+  const lsof = deps.run('lsof', ['-n', '-P', '-Fn']);
+  const open = lsof.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('n/'))
+    .map((line) => line.slice(1));
+  // lsof exits 1 for harmless reasons; a run cut short says `Error:`.
+  if (
+    lsof.signal ||
+    lsof.stderr.startsWith('Error:') ||
+    !open.includes(deps.cwd)
+  )
+    return 'the open files could not be read';
+  const processes = deps.run('ps', ['-axww', '-o', 'command=']);
+  if (processes.code !== 0) return 'the process list could not be read';
+  const git = deps.run('git', [
+    '-C',
+    deps.repo,
+    'worktree',
+    'list',
+    '--porcelain',
+  ]);
+  if (git.code !== 0) return 'the git worktrees could not be read';
+  let handovers: string;
+  try {
+    const builder = handoverText(join(deps.program, HANDOVER_DIR));
+    const standing = handoverText(
+      join(deps.paths.root, HANDOVER_DIR),
+      readSeatState(deps.paths.root) === null,
+    );
+    handovers = builder + standing;
+  } catch {
+    return 'the handovers could not be read';
+  }
+  return {
+    ids,
+    workdirs: running.flatMap((one) => (one.cwd ? forms(one.cwd) : [])),
+    open,
+    commands: processes.stdout,
+    worktrees: git.stdout
+      .split('\n')
+      .filter((line) => line.startsWith('worktree '))
+      .map((line) => line.slice('worktree '.length)),
+    handovers,
+  };
+}
+
+function judge(
+  deps: SweepDeps,
+  evidence: Evidence,
+  { root, path, name }: Folder,
+): Tree {
+  if (evidence.ids.some((id) => name.toLowerCase().includes(id)))
+    return { keep: 'a live session’s ID is in its name' };
+  if (evidence.workdirs.some((folder) => under(folder, path)))
+    return { keep: 'a live session works in it' };
+  if (evidence.open.some((file) => under(file, path)))
+    return { keep: 'a process has it open' };
+  if (names(evidence.commands, name))
+    return { keep: 'a running command names it' };
+  if (evidence.worktrees.some((tree) => under(tree, path)))
+    return { keep: 'holds a registered git worktree' };
+  if (names(evidence.handovers, name))
+    return { keep: 'a current handover names it' };
+  return walk(deps, root, path, deps.now().getTime() - UNCHANGED_MS);
+}
+
+interface Folder {
+  root: string;
+  path: string;
+  name: string;
+}
+
+/** The scratch folders there are: real folders of this user directly in `root`. */
+function folders(
+  deps: SweepDeps,
+  root: string,
+  accept: (name: string) => boolean = () => true,
+): Folder[] {
+  return readdirSync(root)
+    .filter(accept)
+    .sort()
+    .flatMap((name) => {
+      const path = join(root, name);
+      try {
+        const found = deps.lstat(path);
+        return found.isDirectory() && found.uid === deps.uid
+          ? [{ root, path, name }]
+          : [];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/** What the root is checked against: the user, the home folder and this checkout. */
+const rootCheck = (deps: SweepDeps) => ({
+  uid: deps.uid,
+  home: deps.home,
+  repo: deps.repo,
+});
+
+const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+const mib = (bytes: number) => `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+
+/** Free space of the disk that holds `root`, or null. */
+function free(deps: SweepDeps, root: string): number | null {
+  const result = deps.run('df', ['-k', root]);
+  const row = result.stdout.trim().split('\n').at(-1)?.split(/\s+/);
+  const blocks = Number(row?.[3]);
+  return result.code === 0 && Number.isFinite(blocks) ? blocks * 1024 : null;
+}
+
+export function sweep(deps: SweepDeps): SweepResult {
+  if (deps.mode === 'off') return 'off';
+  const file = join(deps.paths.root, 'scratch-sweep.json');
+  let state: State = {};
+  try {
+    state = JSON.parse(readFileSync(file, 'utf8')) as State;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      deps.out('REFUSED: scratch-sweep.json could not be read');
+      return 'refused';
+    }
+  }
+  const now = deps.now();
+  if (
+    state.lastPass &&
+    now.getTime() - Date.parse(state.lastPass) < PASS_EVERY_MS
+  )
+    return 'waiting';
+  const save = (next: State) => {
+    writeFileSync(`${file}.tmp`, `${JSON.stringify(next, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    renameSync(`${file}.tmp`, file);
+  };
+  if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
+    deps.out('off: scratch-sweep.off is there; nothing was looked at');
+    save({ ...state, lastPass: now.toISOString() });
+    return 'off';
+  }
+  const fault = rootFault(deps.root, rootCheck(deps));
+  if (fault === 'missing') {
+    deps.out(`no scratch root yet (${deps.root}); nothing to look at`);
+    return 'waiting';
+  }
+  if (fault) {
+    deps.out(`REFUSED: ${fault} (${deps.root}); nothing was looked at`);
+    return 'refused';
+  }
+  const evidence = gather(deps);
+  if (typeof evidence === 'string') {
+    deps.out(`REFUSED: ${evidence}; nothing was deleted`);
+    return 'refused';
+  }
+
+  const found: (Folder & { newest: number; size: Size })[] = [];
+  const kept = new Map<string, string>();
+  const reasons = new Map<string, number>();
+  for (const folder of folders(deps, deps.root)) {
+    const tree = judge(deps, evidence, folder);
+    if ('keep' in tree) {
+      kept.set(folder.path, tree.keep);
+      reasons.set(tree.keep, (reasons.get(tree.keep) ?? 0) + 1);
+    } else found.push({ ...folder, ...tree });
+  }
+  for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
+
+  const newest = new Map(found.map((one) => [one.path, one.newest]));
+  const listed =
+    state.listedAt &&
+    now.getTime() - Date.parse(state.listedAt) <= LISTING_GOOD_MS
+      ? state.listed
+      : undefined;
+  const used = Object.entries(listed ?? {})
+    .filter(([path, was]) => existsSync(path) && newest.get(path) !== was)
+    .map(([path]) => path);
+  const held = state.held?.length ? state.held : used;
+  const armed =
+    deps.mode === 'on' &&
+    (state.armed === true || (listed !== undefined && !held.length));
+
+  const list = (one: (typeof found)[number]) =>
+    deps.out(
+      `would delete ${JSON.stringify(one.path)} own ${mib(freed(one.size))}, last change ${new Date(one.newest).toISOString()}`,
+    );
+  const listing = (folders: typeof found) => ({
+    listed: Object.fromEntries(folders.map((one) => [one.path, one.newest])),
+    listedAt: now.toISOString(),
+  });
+
+  if (!armed) {
+    const total = emptySize();
+    for (const one of found) merge(total, one.size);
+    for (const one of found) list(one);
+    deps.out(
+      `dry: ${found.length} folders, about ${gib(freed(total))} in files that nothing else links to`,
+    );
+    if (!state.armed)
+      for (const path of used)
+        deps.out(
+          `used again since it was listed: ${JSON.stringify(path)} (${kept.get(path) ?? 'changed'})`,
+        );
+    if (held.length)
+      deps.out(
+        `held: ${held.length} listed folders were used again, so nothing is deleted; remove scratch-sweep.json for another dry day`,
+      );
+    save({ lastPass: now.toISOString(), ...listing(found), held });
+    return held.length ? 'held' : 'dry';
+  }
+
+  const root = deps.root;
+  const before = free(deps, root);
+  // Looked at again right before deleting: sizing takes a while.
+  const again = gather(deps);
+  if (typeof again === 'string') {
+    deps.out(`REFUSED: ${again}; nothing was deleted`);
+    return 'refused';
+  }
+  const faulted = rootFault(deps.root, rootCheck(deps));
+  if (faulted) {
+    deps.out(`REFUSED: ${faulted} (${deps.root}); nothing was deleted`);
+    return 'refused';
+  }
+  // Only what the pass before listed, unchanged; the rest waits a pass.
+  const due = found.filter((one) => listed?.[one.path] === one.newest);
+  const next = found.filter((one) => !due.includes(one));
+  for (const one of next) list(one);
+  let deleted = 0;
+  for (const one of due) {
+    const tree = judge(deps, again, one);
+    if ('keep' in tree) {
+      deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
+      continue;
+    }
+    // Right before each delete: the root is still the marked root, and this
+    // folder is a real folder directly in it, not a link or a moved thing.
+    const unsafe = beforeDelete(deps, one.path);
+    if (unsafe) {
+      deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
+      return 'refused';
+    }
+    try {
+      rmSync(one.path, { recursive: true, force: true });
+      deleted += 1;
+      deps.out(
+        `deleted ${JSON.stringify(one.path)} own ${mib(freed(one.size))}`,
+      );
+    } catch (error) {
+      deps.out(
+        `could not delete ${JSON.stringify(one.path)}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
+      );
+    }
+  }
+  const after = free(deps, root);
+  deps.out(
+    `swept: ${deleted} folders; free ${before === null ? 'unread' : gib(before)} before, ${after === null ? 'unread' : gib(after)} after${
+      before === null || after === null ? '' : `, ${gib(after - before)} freed`
+    }`,
+  );
+  save({ lastPass: now.toISOString(), ...listing(next), armed: true });
+  return 'swept';
+}
+
+/**
+ * Why a folder must not be deleted now, or null: the last look before `rmSync`.
+ * `marked` is whether `root` must still be the marked scratch root; the legacy
+ * folder of the one-time pass has no marker and is checked as a folder only.
+ */
+function beforeDelete(
+  deps: SweepDeps,
+  path: string,
+  root = deps.root,
+  marked = true,
+): string | null {
+  if (marked) {
+    const fault = rootFault(root, rootCheck(deps));
+    if (fault) return `${fault} (${root})`;
+  }
+  try {
+    const found = deps.lstat(path);
+    if (!found.isDirectory() || found.isSymbolicLink())
+      return `${JSON.stringify(path)} is no longer a real folder`;
+    if (found.uid !== deps.uid)
+      return `${JSON.stringify(path)} is no longer this user’s`;
+    if (dirname(realpathSync(path)) !== realpathSync(root))
+      return `${JSON.stringify(path)} is not directly in ${root}`;
+  } catch {
+    return `${JSON.stringify(path)} could not be read`;
+  }
+  return null;
+}
+
+/** The bytes of a whole tree, links not followed, other volumes not entered. */
+function measure(deps: SweepDeps, root: string, top: string) {
+  const size = emptySize();
+  let newest = 0;
+  let unread = 0;
+  const stack = [top];
+  const device = deps.lstat(root).dev;
+  while (stack.length) {
+    const path = stack.pop()!;
+    try {
+      const found = deps.lstat(path);
+      if (found.dev !== device) continue;
+      newest = Math.max(newest, found.mtimeMs, found.ctimeMs);
+      if (found.isDirectory()) {
+        size.own += found.blocks * 512;
+        for (const name of readdirSync(path)) stack.push(join(path, name));
+      } else if (found.nlink < 2) size.own += found.blocks * 512;
+      else {
+        const key = `${found.dev}:${found.ino}`;
+        const file = size.linked.get(key);
+        if (file) file.seen += 1;
+        else
+          size.linked.set(key, {
+            blocks: found.blocks,
+            links: found.nlink,
+            seen: 1,
+          });
+      }
+    } catch {
+      unread += 1;
+    }
+  }
+  return { size, newest, unread };
+}
+
+/** `shop-platform-ops-3f2a` and `shop-platform-x` are one group: its first two dash parts. */
+export const groupOf = (name: string) => name.split('-').slice(0, 2).join('-');
+
+/**
+ * What the old agent folders in `legacy` (/private/tmp) hold, for a person to
+ * decide on once: count, size, name groups, and how many the sweep's own
+ * guards would keep today. It reads and never deletes: nothing here removes,
+ * moves or writes a file.
+ */
+export function legacyList(
+  deps: SweepDeps,
+  legacy: string,
+): 'listed' | 'refused' {
+  const evidence = gather(deps);
+  if (typeof evidence === 'string') {
+    deps.out(`REFUSED: ${evidence}; nothing was looked at`);
+    return 'refused';
+  }
+  const all = folders(deps, legacy, legacyName);
+  const total = emptySize();
+  const groups = new Map<string, { count: number; size: Size }>();
+  const ages = { fresh: 0, week: 0, older: 0 };
+  const kept = new Map<string, number>();
+  let eligible = 0;
+  let unread = 0;
+  const now = deps.now().getTime();
+  for (const one of all) {
+    const tree = measure(deps, legacy, one.path);
+    unread += tree.unread;
+    merge(total, tree.size);
+    const group = groups.get(groupOf(one.name)) ?? {
+      count: 0,
+      size: emptySize(),
+    };
+    group.count += 1;
+    merge(group.size, tree.size);
+    groups.set(groupOf(one.name), group);
+    const idle = now - tree.newest;
+    if (idle < UNCHANGED_MS) ages.fresh += 1;
+    else if (idle < 7 * UNCHANGED_MS) ages.week += 1;
+    else ages.older += 1;
+    const verdict = judge(deps, evidence, one);
+    if ('keep' in verdict)
+      kept.set(verdict.keep, (kept.get(verdict.keep) ?? 0) + 1);
+    else eligible += 1;
+  }
+  // Loose files and links with an agent name: counted so the whole /private/tmp
+  // picture is in one list, though the sweep never deletes a file or a link.
+  const loose = new Map<string, { count: number; bytes: number }>();
+  let looseFiles = 0;
+  let looseBytes = 0;
+  for (const name of readdirSync(legacy).sort()) {
+    if (!legacyName(name)) continue;
+    try {
+      const found = deps.lstat(join(legacy, name));
+      if (found.isDirectory() || found.uid !== deps.uid) continue;
+      const bytes = found.isSymbolicLink() ? 0 : found.blocks * 512;
+      const group = groupOf(name.replace(/\.[A-Za-z0-9]+$/, ''));
+      const one = loose.get(group) ?? { count: 0, bytes: 0 };
+      one.count += 1;
+      one.bytes += bytes;
+      loose.set(group, one);
+      looseFiles += 1;
+      looseBytes += bytes;
+    } catch {
+      unread += 1;
+    }
+  }
+  deps.out(
+    `legacy ${legacy}: ${all.length} folders of this user with an agent name, about ${gib(freed(total))} in files that nothing else links to${unread ? `; ${unread} entries could not be read` : ''}`,
+  );
+  deps.out(
+    `last change: ${ages.fresh} within 24 h, ${ages.week} within 7 days, ${ages.older} older`,
+  );
+  for (const [group, one] of [...groups].sort(
+    (a, b) => freed(b[1].size) - freed(a[1].size),
+  ))
+    deps.out(`group ${group}-*: ${one.count} folders, ${gib(freed(one.size))}`);
+  for (const [reason, count] of kept)
+    deps.out(`kept by a guard: ${count}: ${reason}`);
+  deps.out(
+    `loose files and links with an agent name (the sweep never deletes these): ${looseFiles}, ${mib(looseBytes)}`,
+  );
+  for (const [group, one] of [...loose]
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 8))
+    deps.out(`loose ${group}-*: ${one.count} files, ${mib(one.bytes)}`);
+  deps.out(
+    `${eligible} folders pass every guard of the sweep today; nothing was deleted, moved or changed`,
+  );
+  return 'listed';
+}
+
+/** The file that says the one-time legacy pass was run. */
+export const legacyDonePath = (deps: SweepDeps) =>
+  join(deps.paths.root, 'legacy-pass.done');
+
+/**
+ * The one-time pass over the old agent folders in `legacy` (/private/tmp), the
+ * owner's OK of 2026-12-06: "delete them if they are not needed anymore".
+ * Folders only, never loose files or links, of this user, named like the old
+ * agent folders; every guard of the sweep is judged on each folder at this
+ * moment, and again right before its delete, and each deletion is logged. It
+ * runs once: the file `legacy-pass.done` in the factory home ends it for good
+ * (a pass that is refused or cut short leaves no file, a finished one does).
+ * The caller must have been given the explicit flag; this is never run by the
+ * hourly job.
+ */
+export function legacyPass(
+  deps: SweepDeps,
+  legacy: string,
+): 'swept' | 'refused' {
+  const done = legacyDonePath(deps);
+  if (existsSync(done)) {
+    deps.out(
+      `REFUSED: the legacy pass was already run (${done}); it runs once`,
+    );
+    return 'refused';
+  }
+  if (existsSync(join(deps.paths.root, 'scratch-sweep.off'))) {
+    deps.out('REFUSED: scratch-sweep.off is there; nothing was looked at');
+    return 'refused';
+  }
+  const evidence = gather(deps);
+  if (typeof evidence === 'string') {
+    deps.out(`REFUSED: ${evidence}; nothing was deleted`);
+    return 'refused';
+  }
+  const found: (Folder & { newest: number; size: Size })[] = [];
+  const reasons = new Map<string, number>();
+  for (const folder of folders(deps, legacy, legacyName)) {
+    const tree = judge(deps, evidence, folder);
+    if ('keep' in tree)
+      reasons.set(tree.keep, (reasons.get(tree.keep) ?? 0) + 1);
+    else found.push({ ...folder, ...tree });
+  }
+  for (const [reason, count] of reasons) deps.out(`kept ${count}: ${reason}`);
+  const before = free(deps, legacy);
+  // Looked at again right before deleting: sizing takes a while.
+  const again = gather(deps);
+  if (typeof again === 'string') {
+    deps.out(`REFUSED: ${again}; nothing was deleted`);
+    return 'refused';
+  }
+  let deleted = 0;
+  const total = emptySize();
+  for (const one of found) {
+    const tree = judge(deps, again, one);
+    if ('keep' in tree) {
+      deps.out(`kept after all ${JSON.stringify(one.path)}: ${tree.keep}`);
+      continue;
+    }
+    const unsafe = beforeDelete(deps, one.path, legacy, false);
+    if (unsafe) {
+      deps.out(`REFUSED: ${unsafe}; nothing more was deleted`);
+      return 'refused';
+    }
+    try {
+      rmSync(one.path, { recursive: true, force: true });
+      deleted += 1;
+      merge(total, tree.size);
+      deps.out(
+        `deleted ${JSON.stringify(one.path)} own ${mib(freed(tree.size))}`,
+      );
+    } catch (error) {
+      deps.out(
+        `could not delete ${JSON.stringify(one.path)}: ${(error as NodeJS.ErrnoException).code ?? 'error'}`,
+      );
+    }
+  }
+  const after = free(deps, legacy);
+  deps.out(
+    `legacy pass: ${deleted} of ${found.length} folders deleted, about ${gib(freed(total))} in own files; free ${before === null ? 'unread' : gib(before)} before, ${after === null ? 'unread' : gib(after)} after; the legacy pass is now off for good (${done})`,
+  );
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    done,
+    `${JSON.stringify({ at: deps.now().toISOString(), deleted, listed: found.length })}\n`,
+    { mode: 0o600 },
+  );
+  return 'swept';
+}

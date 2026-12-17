@@ -1,0 +1,932 @@
+import {
+  mkdirSync,
+  readdirSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, test } from 'vitest';
+import {
+  listPrice,
+  readSessionTokens,
+  readUsage,
+  taskUsageReader,
+  type Usage,
+} from '../tokens.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { PROJECT } from '../project.ts';
+
+const SESSION = '1f3dcc2a-d9c0-45af-adb4-289d68a50553';
+const CWD = '/fixture/alex/.paseo/worktrees/sample-team/shop-platform';
+const MANGLED = '-fixture-alex--paseo-worktrees-sample-team-shop-platform';
+
+interface Request {
+  id?: string;
+  ts?: string;
+  model?: string;
+  input?: number;
+  write5m?: number;
+  write1h?: number;
+  read?: number;
+  output?: number;
+  extra?: Record<string, unknown>;
+  usageExtra?: Record<string, unknown>;
+}
+
+/** One assistant line as Claude Code writes it: one per content block, the same usage on each. */
+const line = (request: Request) =>
+  JSON.stringify({
+    type: 'assistant',
+    timestamp: request.ts ?? '2026-12-08T10:00:00.000Z',
+    message: {
+      id: request.id,
+      role: 'assistant',
+      model: request.model ?? 'claude-opus-5-5',
+      usage: {
+        input_tokens: request.input ?? 0,
+        cache_creation_input_tokens:
+          (request.write5m ?? 0) + (request.write1h ?? 0),
+        cache_read_input_tokens: request.read ?? 0,
+        output_tokens: request.output ?? 0,
+        cache_creation: {
+          ephemeral_5m_input_tokens: request.write5m ?? 0,
+          ephemeral_1h_input_tokens: request.write1h ?? 0,
+        },
+        service_tier: 'standard',
+        speed: 'standard',
+        inference_geo: 'global',
+        ...request.usageExtra,
+      },
+    },
+    ...request.extra,
+  });
+
+const user = JSON.stringify({
+  type: 'user',
+  timestamp: '2026-12-08T10:00:00.000Z',
+  message: { role: 'user', content: 'the word "usage" in a prompt' },
+});
+
+function transcript(lines: string[]) {
+  const dir = testTempDir('shop-tokens-');
+  const file = join(dir, 'session.jsonl');
+  writeFileSync(file, `${lines.join('\n')}\n`);
+  return file;
+}
+
+const only = (usage: Partial<Usage>): Usage => ({
+  input: 0,
+  cacheWrite: 0,
+  cacheRead: 0,
+  output: 0,
+  dollars: 0,
+  unpriced: 0,
+  ...usage,
+});
+
+describe('readUsage', () => {
+  test('counts each request once by message id, in its four billing classes', () => {
+    const request = {
+      id: 'msg_1',
+      input: 3,
+      write5m: 100,
+      write1h: 1000,
+      read: 50_000,
+      output: 400,
+    };
+    const file = transcript([user, line(request), line(request), user]);
+    const usage = readUsage([file], ['2026-12-08']);
+    expect(usage['2026-12-08']).toMatchObject({
+      input: 3,
+      cacheWrite: 1100,
+      cacheRead: 50_000,
+      output: 400,
+      unpriced: 0,
+    });
+  });
+
+  test('puts each request on the UTC day of its timestamp, and returns only the days asked for', () => {
+    const file = transcript([
+      line({ id: 'a', ts: '2026-12-07T23:59:59.000Z', output: 1 }),
+      line({ id: 'b', ts: '2026-12-08T00:00:00.000Z', output: 2 }),
+      line({ id: 'c', ts: '2026-12-08T23:00:00.000Z', output: 4 }),
+      line({ id: 'd', ts: '2026-12-09T00:00:01.000Z', output: 8 }),
+    ]);
+    const usage = readUsage([file], ['2026-12-08', '2026-12-09']);
+    expect(Object.keys(usage).sort()).toEqual(['2026-12-08', '2026-12-09']);
+    expect(usage['2026-12-08']?.output).toBe(6);
+    expect(usage['2026-12-09']?.output).toBe(8);
+  });
+
+  test('counts subagent (sidechain) requests, and skips synthetic, malformed and odd lines', () => {
+    const file = transcript([
+      line({ id: 'a', output: 1 }),
+      line({ id: 'b', output: 2, extra: { isSidechain: true } }),
+      line({ id: 'c', output: 1000, model: '<synthetic>' }),
+      line({ id: 'd', output: -5 }),
+      line({ id: 'e', output: 1.5 }),
+      line({ id: 'f', output: 1000, ts: 'yesterday' }),
+      'not json { "usage"',
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-08T10:00:00.000Z',
+        message: { role: 'user', usage: { output_tokens: 1000 } },
+      }),
+    ]);
+    expect(readUsage([file], ['2026-12-08'])['2026-12-08']?.output).toBe(3);
+  });
+
+  test('a message id seen in two files counts once', () => {
+    const first = transcript([line({ id: 'same', output: 7 })]);
+    const second = transcript([line({ id: 'same', output: 7 })]);
+    expect(readUsage([first, second], ['2026-12-08'])['2026-12-08']).toEqual(
+      readUsage([first], ['2026-12-08'])['2026-12-08'],
+    );
+  });
+
+  test('reads lines that span read chunks, multi-byte text included', () => {
+    const long = JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-08T10:00:00.000Z',
+      message: { role: 'user', content: 'é→'.repeat(500) },
+    });
+    const file = transcript([
+      long,
+      line({ id: 'a', output: 5, extra: { note: 'ü'.repeat(70) } }),
+      long,
+      line({ id: 'b', output: 6 }),
+    ]);
+    for (const chunk of [7, 64, 1000, 1 << 20])
+      expect(readUsage([file], ['2026-12-08'], chunk)['2026-12-08']).toEqual(
+        only({ output: 11, dollars: (11 * 20) / 1e6 }),
+      );
+  });
+});
+
+describe('listPrice', () => {
+  test('prices each class at the model’s list price, 1-hour cache writes at 2x and 5-minute ones at 1.25x', () => {
+    // Claude Opus 5.5: $4 in, $20 out, $5 and $8 cache writes, $0.20 cache reads, per million.
+    expect(
+      listPrice('claude-opus-5-5', {
+        input: 1_000_000,
+        write5m: 1_000_000,
+        write1h: 1_000_000,
+        read: 1_000_000,
+        output: 1_000_000,
+      }),
+    ).toBeCloseTo(4 + 5 + 8 + 0.2 + 20, 9);
+    expect(
+      listPrice('claude-sonnet-5-5', {
+        input: 1_000_000,
+        write5m: 0,
+        write1h: 1_000_000,
+        read: 10_000_000,
+        output: 1_000_000,
+      }),
+    ).toBeCloseTo(2 + 4 + 1 + 10, 9);
+  });
+
+  test('Claude Haiku 5.5 has a second rate card for prompts over 100K tokens', () => {
+    const short = {
+      input: 1000,
+      write5m: 0,
+      write1h: 0,
+      read: 99_000,
+      output: 1_000_000,
+    };
+    expect(listPrice('claude-haiku-5-5', short)).toBeCloseTo(
+      (1000 * 0.1 + 99_000 * 0.01) / 1e6 + 0.5,
+      9,
+    );
+    expect(
+      listPrice('claude-haiku-5-5', { ...short, read: 99_001 }),
+    ).toBeCloseTo((1000 * 0.5 + 99_001 * 0.05) / 1e6 + 2.5, 9);
+  });
+
+  test('a model without a list price here is null', () => {
+    expect(
+      listPrice('claude-unknown-9', {
+        input: 1,
+        write5m: 0,
+        write1h: 0,
+        read: 0,
+        output: 0,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe('readUsage pricing', () => {
+  test('sums list-price dollars, and counts the tokens of an unpriced request without pricing it', () => {
+    const file = transcript([
+      line({ id: 'a', input: 1_000_000 }),
+      line({ id: 'b', model: 'claude-unknown-9', input: 1_000_000 }),
+      line({
+        id: 'c',
+        input: 1_000_000,
+        usageExtra: { speed: 'fast' },
+      }),
+      line({
+        id: 'd',
+        input: 1_000_000,
+        usageExtra: { inference_geo: 'us' },
+      }),
+    ]);
+    expect(readUsage([file], ['2026-12-08'])['2026-12-08']).toEqual(
+      only({ input: 4_000_000, dollars: 4, unpriced: 3 }),
+    );
+  });
+});
+
+/** The Paseo team label the test sessions carry. */
+const TEAM = PROJECT.team;
+
+const AGENT = (n: number) => `0743f4d6-7d0c-46de-a338-0e04236217${10 + n}`;
+
+function home() {
+  const root = testTempDir('shop-tokens-home-');
+  const dirs = {
+    agentsDir: join(root, 'agents'),
+    projectsDir: join(root, 'projects'),
+    codexSessionsDir: join(root, 'sessions'),
+  };
+  mkdirSync(join(dirs.agentsDir, 'folder'), { recursive: true });
+  mkdirSync(join(dirs.projectsDir, MANGLED), { recursive: true });
+  const agent = (
+    n: number,
+    fields: {
+      provider?: string;
+      team?: string;
+      role?: string;
+      session?: string;
+      created?: string;
+      active?: string;
+    } = {},
+  ) =>
+    writeFileSync(
+      join(dirs.agentsDir, 'folder', `${AGENT(n)}.json`),
+      JSON.stringify({
+        id: AGENT(n),
+        provider: fields.provider ?? 'claude',
+        cwd: CWD,
+        labels: { team: fields.team ?? TEAM, role: fields.role },
+        createdAt: fields.created ?? '2026-12-01T00:00:00.000Z',
+        lastActivityAt: fields.active ?? '2026-12-08T12:00:00.000Z',
+        persistence: { sessionId: fields.session ?? SESSION },
+      }),
+    );
+  const write = (file: string, lines: string[]) => {
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, `${lines.join('\n')}\n`);
+  };
+  return { dirs, agent, write };
+}
+
+describe('readSessionTokens', () => {
+  test('reads a shop Claude session’s transcript, its subagents’ and workflow agents’, and its compaction calls, by day', () => {
+    const h = home();
+    h.agent(1, { role: 'platform' });
+    const session = join(h.dirs.projectsDir, MANGLED, SESSION);
+    h.write(`${session}.jsonl`, [line({ id: 'a', output: 1 })]);
+    h.write(join(session, 'subagents', 'agent-x.jsonl'), [
+      line({ id: 'b', output: 2, extra: { isSidechain: true } }),
+    ]);
+    h.write(join(session, 'subagents', 'workflows', 'wf_1', 'agent-y.jsonl'), [
+      line({ id: 'c', output: 4, extra: { isSidechain: true } }),
+    ]);
+    h.write(join(session, 'subagents', 'model-calls', 'calls.jsonl.record'), [
+      JSON.stringify({
+        type: 'attachment',
+        timestamp: '2026-12-08T10:00:00.000Z',
+        attachment: {
+          type: 'model_call',
+          source: 'compact',
+          sent: { model: 'claude-sonnet-5-5', messages: ['"usage"'] },
+        },
+      }),
+      JSON.stringify({
+        type: 'attachment',
+        timestamp: '2026-12-08T10:01:00.000Z',
+        attachment: {
+          type: 'model_call',
+          source: 'compact',
+          came: {
+            requestId: 'req_1',
+            usage: {
+              input_tokens: 10,
+              cache_read_input_tokens: 1000,
+              output_tokens: 8,
+            },
+          },
+        },
+      }),
+    ]);
+    h.write(join(session, 'tool-results', 'big.jsonl'), [
+      line({ id: 'z', output: 1000 }),
+    ]);
+    const sessions = readSessionTokens(h.dirs, ['2026-12-08'], TEAM);
+    expect(Object.keys(sessions[AGENT(1)]?.days ?? {})).toEqual(['2026-12-08']);
+    expect(sessions[AGENT(1)]).toMatchObject({
+      role: 'platform',
+      days: {
+        '2026-12-08': {
+          input: 10,
+          cacheRead: 1000,
+          output: 15,
+          unpriced: 0,
+        },
+      },
+    });
+    // Opus output at $20 a million; the compaction at Sonnet's $2, $0.10 and $10.
+    expect(sessions[AGENT(1)]?.days?.['2026-12-08']?.dollars).toBeCloseTo(
+      (7 * 20 + 10 * 2 + 1000 * 0.1 + 8 * 10) / 1e6,
+      12,
+    );
+  });
+
+  test('a session on another harness, or with no transcript, is not readable, with its active days, never zero', () => {
+    const h = home();
+    h.agent(1, { provider: 'antigravity', role: 'alpha-ai' });
+    h.agent(2, { provider: 'devin', role: 'devin' });
+    h.agent(3, {
+      role: 'backend-a',
+      session: '2f3dcc2a-d9c0-45af-adb4-289d68a50553',
+    });
+    h.agent(4, {
+      provider: 'devin',
+      role: 'devin',
+      created: '2026-12-08T20:00:00.000Z',
+      active: '2026-12-09T03:00:00.000Z',
+    });
+    const sessions = readSessionTokens(
+      h.dirs,
+      ['2026-12-08', '2026-12-09'],
+      TEAM,
+    );
+    // No conversation database for the Antigravity session: its record is missing.
+    expect(sessions[AGENT(1)]).toEqual({
+      role: 'alpha-ai',
+      provider: 'antigravity',
+      unreadable: { reason: 'conversation missing', days: ['2026-12-08'] },
+    });
+    expect(sessions[AGENT(2)]?.unreadable?.reason).toBe('devin');
+    expect(sessions[AGENT(3)]?.unreadable?.reason).toBe('transcript missing');
+    expect(sessions[AGENT(4)]?.unreadable?.days).toEqual([
+      '2026-12-08',
+      '2026-12-09',
+    ]);
+  });
+
+  test('skips other teams, and sessions not active on any day read', () => {
+    const h = home();
+    h.agent(1, { team: 'other', role: 'platform' });
+    h.agent(2, { role: 'platform', active: '2026-12-07T23:59:00.000Z' });
+    h.agent(3, { role: 'platform', created: '2026-12-09T00:00:00.000Z' });
+    h.write(join(h.dirs.projectsDir, MANGLED, `${SESSION}.jsonl`), [
+      line({ id: 'a', output: 1 }),
+    ]);
+    expect(readSessionTokens(h.dirs, ['2026-12-08'], TEAM)).toEqual({});
+  });
+
+  test('a transcript last written before the first day read is not opened, and a session with no request is left out', () => {
+    const h = home();
+    h.agent(1, { role: 'platform' });
+    const file = join(h.dirs.projectsDir, MANGLED, `${SESSION}.jsonl`);
+    h.write(file, [line({ id: 'a', output: 1 })]);
+    const old = new Date('2026-12-07T12:00:00Z');
+    utimesSync(file, old, old);
+    expect(readSessionTokens(h.dirs, ['2026-12-08'], TEAM)).toEqual({});
+  });
+
+  test('[issue 3357] a symlink under subagents/ pointing outside the transcript root is neither read nor counted', () => {
+    const h = home();
+    h.agent(1, { role: 'platform' });
+    const session = join(h.dirs.projectsDir, MANGLED, SESSION);
+    h.write(`${session}.jsonl`, [line({ id: 'main', output: 1 })]);
+    const outside = testTempDir('shop-tokens-outside-');
+    const escapedFile = join(outside, 'escaped.jsonl');
+    writeFileSync(
+      escapedFile,
+      `${line({ id: 'escaped-file', output: 1000, extra: { isSidechain: true } })}\n`,
+    );
+    const escapedDir = join(outside, 'dir');
+    mkdirSync(escapedDir, { recursive: true });
+    writeFileSync(
+      join(escapedDir, 'nested.jsonl'),
+      `${line({ id: 'escaped-dir', output: 2000, extra: { isSidechain: true } })}\n`,
+    );
+    const subagents = join(session, 'subagents');
+    mkdirSync(subagents, { recursive: true });
+    symlinkSync(escapedFile, join(subagents, 'agent-escaped.jsonl'));
+    symlinkSync(escapedDir, join(subagents, 'linked-dir'));
+    const sessions = readSessionTokens(h.dirs, ['2026-12-08'], TEAM);
+    expect(sessions[AGENT(1)]?.days?.['2026-12-08']?.output).toBe(1);
+  });
+
+  test('[issue 3360] readSessionTokens returns the same result whatever order days arrive in', () => {
+    const h = home();
+    h.agent(1, {
+      role: 'platform',
+      created: '2026-12-07T00:00:00.000Z',
+      active: '2026-12-09T12:00:00.000Z',
+    });
+    h.agent(2, {
+      provider: 'devin',
+      role: 'devin',
+      created: '2026-12-07T00:00:00.000Z',
+      active: '2026-12-09T12:00:00.000Z',
+    });
+    const file = join(h.dirs.projectsDir, MANGLED, `${SESSION}.jsonl`);
+    h.write(file, [
+      line({ id: 'd7', ts: '2026-12-07T10:00:00.000Z', output: 3 }),
+      line({ id: 'd8', ts: '2026-12-08T10:00:00.000Z', output: 5 }),
+    ]);
+    // Set mtime to the middle day: newest-first days[0] = 2026-12-09 would
+    // skip this transcript if days were not sorted before computing `from`.
+    const mid = new Date('2026-12-08T18:00:00Z');
+    utimesSync(file, mid, mid);
+
+    const oldestFirst = readSessionTokens(
+      h.dirs,
+      ['2026-12-07', '2026-12-08', '2026-12-09'],
+      TEAM,
+    );
+    const newestFirst = readSessionTokens(
+      h.dirs,
+      ['2026-12-09', '2026-12-08', '2026-12-07'],
+      TEAM,
+    );
+    const mixed = readSessionTokens(
+      h.dirs,
+      ['2026-12-08', '2026-12-09', '2026-12-07', '2026-12-08'],
+      TEAM,
+    );
+    expect(oldestFirst[AGENT(1)]?.days?.['2026-12-07']?.output).toBe(3);
+    expect(oldestFirst[AGENT(1)]?.days?.['2026-12-08']?.output).toBe(5);
+    expect(oldestFirst[AGENT(2)]?.unreadable?.days).toEqual([
+      '2026-12-07',
+      '2026-12-08',
+      '2026-12-09',
+    ]);
+    expect(newestFirst).toEqual(oldestFirst);
+    expect(mixed).toEqual(oldestFirst);
+  });
+});
+
+describe('[Shop#3501] list prices of the other harnesses', () => {
+  test('an OpenAI prompt over 272k tokens is on the long-context card', () => {
+    const small = {
+      input: 1_000_000,
+      write5m: 0,
+      write1h: 0,
+      read: 0,
+      output: 0,
+    };
+    expect(listPrice('gpt-6.2-sol', { ...small, input: 100_000 })).toBeCloseTo(
+      0.2,
+      9,
+    );
+    // Over 272k: $4 a million, not $2.
+    expect(listPrice('gpt-6.2-sol', small)).toBeCloseTo(4, 9);
+    expect(
+      listPrice('gpt-6.2-sol', { ...small, input: 200_000, read: 100_000 }),
+    ).toBeCloseTo((200_000 * 4 + 100_000 * 0.2) / 1e6, 9);
+  });
+
+  test('a Claude model Antigravity names with its effort is priced as the model', () => {
+    const tokens = {
+      input: 1_000_000,
+      write5m: 0,
+      write1h: 0,
+      read: 0,
+      output: 0,
+    };
+    expect(listPrice('claude-opus-5-5-high', tokens)).toBe(4);
+    expect(listPrice('gemini-4-neon', tokens)).toBe(3);
+    expect(listPrice('codex-auto-review', tokens)).toBeNull();
+  });
+});
+
+/** A protocol buffer, as Antigravity writes its records. */
+const varint = (value: number) => {
+  const bytes: number[] = [];
+  let rest = value;
+  while (rest >= 0x80) {
+    bytes.push((rest % 0x80) | 0x80);
+    rest = Math.floor(rest / 0x80);
+  }
+  bytes.push(rest);
+  return Buffer.from(bytes);
+};
+const pb = (...fields: [number, number | string | Buffer][]) =>
+  Buffer.concat(
+    fields.map(([no, value]) => {
+      if (typeof value === 'number')
+        return Buffer.concat([varint(no * 8), varint(value)]);
+      const bytes = typeof value === 'string' ? Buffer.from(value) : value;
+      return Buffer.concat([varint(no * 8 + 2), varint(bytes.length), bytes]);
+    }),
+  );
+const entry = (key: string, value: string) =>
+  [20, pb([1, key], [2, value])] as [number, Buffer];
+
+const CASCADE = '03dc778d-1e9a-4142-bc6b-c4dcb6236ba9';
+const SUBAGENT = '0fe47731-0000-4000-8000-000000000001';
+const OTHER = '0fe47731-0000-4000-8000-000000000002';
+
+describe('[Shop#3501] Antigravity sessions', () => {
+  function antigravityHome() {
+    const h = home();
+    const conversations = join(dirname(h.dirs.agentsDir), 'conversations');
+    mkdirSync(conversations, { recursive: true });
+    const dirs = { ...h.dirs, antigravityDirs: [conversations] };
+    const record = (n: number, cascade: string, role: string) =>
+      writeFileSync(
+        join(h.dirs.agentsDir, 'folder', `${AGENT(n)}.json`),
+        JSON.stringify({
+          id: AGENT(n),
+          provider: 'antigravity',
+          labels: { team: TEAM, role },
+          createdAt: '2026-12-01T00:00:00.000Z',
+          lastActivityAt: '2026-12-09T12:00:00.000Z',
+          persistence: {
+            sessionId: 'opaque-plugin-handle',
+            metadata: {
+              pluginProviderPersistence: {
+                version: 1,
+                data: { sessionId: cascade },
+              },
+            },
+          },
+        }),
+      );
+    /** A conversation database: steps at `times`, and model calls. */
+    const conversation = (
+      cascade: string,
+      root: string,
+      times: string[],
+      calls: {
+        request: string;
+        step: number;
+        id: number;
+        model?: string;
+        input: number;
+        read: number;
+        output: number;
+      }[],
+    ) => {
+      const db = new DatabaseSync(join(conversations, `${cascade}.db`));
+      db.exec(
+        'CREATE TABLE steps (idx integer PRIMARY KEY, metadata blob); CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);',
+      );
+      times.forEach((time, index) =>
+        db
+          .prepare('INSERT INTO steps VALUES (?, ?)')
+          .run(index, pb([1, pb([1, Date.parse(time) / 1000], [2, 5])])),
+      );
+      calls.forEach((call, index) =>
+        db
+          .prepare('INSERT INTO gen_metadata VALUES (?, ?)')
+          .run(
+            index,
+            pb(
+              [4, 'execution'],
+              [
+                1,
+                pb(
+                  [3, call.id],
+                  [
+                    4,
+                    pb(
+                      [1, call.id],
+                      [2, call.input],
+                      [3, call.output],
+                      [5, call.read],
+                      [6, 24],
+                    ),
+                  ],
+                  ...(call.model
+                    ? ([[19, call.model]] as [number, string][])
+                    : []),
+                  entry('request_id', call.request),
+                  entry('last_step_index', String(call.step)),
+                  entry('root_cascade_id', root),
+                ),
+              ],
+            ),
+          ),
+      );
+      db.close();
+    };
+    return { dirs, record, conversation, conversations };
+  }
+
+  test('each model call once, on its step’s day, the session’s subagents included, priced at list price', () => {
+    const a = antigravityHome();
+    a.record(1, CASCADE, 'backend-b');
+    a.conversation(
+      CASCADE,
+      CASCADE,
+      ['2026-12-08T23:59:00Z', '2026-12-09T00:01:00Z'],
+      [
+        {
+          request: 'r1',
+          step: 0,
+          id: 1532,
+          model: 'gemini-4-neon',
+          input: 7,
+          read: 0,
+          output: 1,
+        },
+        {
+          request: 'r2',
+          step: 1,
+          id: 1532,
+          model: 'gemini-4-neon',
+          input: 1_000_000,
+          read: 9_000_000,
+          output: 100_000,
+        },
+        // A retried row of the same request counts once.
+        {
+          request: 'r2',
+          step: 1,
+          id: 1532,
+          model: 'gemini-4-neon',
+          input: 1_000_000,
+          read: 9_000_000,
+          output: 100_000,
+        },
+        // Unnamed: priced as the model of its ID.
+        {
+          request: 'r3',
+          step: 1,
+          id: 1402,
+          input: 1_000_000,
+          read: 0,
+          output: 0,
+        },
+      ],
+    );
+    a.conversation(
+      SUBAGENT,
+      CASCADE,
+      ['2026-12-09T01:00:00Z'],
+      [
+        {
+          request: 's1',
+          step: 0,
+          id: 1427,
+          model: 'gemini-4-carbon',
+          input: 0,
+          read: 0,
+          output: 1_000_000,
+        },
+      ],
+    );
+    a.conversation(
+      OTHER,
+      OTHER,
+      ['2026-12-09T01:00:00Z'],
+      [
+        {
+          request: 'o1',
+          step: 0,
+          id: 1532,
+          model: 'gemini-4-neon',
+          input: 5,
+          read: 5,
+          output: 5,
+        },
+      ],
+    );
+    const before = readdirSync(a.conversations).sort();
+    const sessions = readSessionTokens(a.dirs, ['2026-12-09'], TEAM);
+    expect(sessions[AGENT(1)]?.provider).toBe('antigravity');
+    expect(sessions[AGENT(1)]?.days?.['2026-12-09']).toMatchObject({
+      input: 2_000_000,
+      cacheWrite: 0,
+      cacheRead: 9_000_000,
+      output: 1_100_000,
+      unpriced: 0,
+    });
+    // Neon $3 in, $0.15 cached, $15 out; Opus $4 in; Carbon $20 out.
+    expect(sessions[AGENT(1)]?.days?.['2026-12-09']?.dollars).toBeCloseTo(
+      3 + 1.35 + 1.5 + 4 + 20,
+      6,
+    );
+    // Read-only: an idle conversation gets no log or index files beside it.
+    expect(readdirSync(a.conversations).sort()).toEqual(before);
+  });
+
+  test('a session whose own conversation is gone is not readable, whatever its subagents left', () => {
+    const a = antigravityHome();
+    a.record(1, CASCADE, 'platform');
+    a.conversation(
+      SUBAGENT,
+      CASCADE,
+      ['2026-12-09T01:00:00Z'],
+      [
+        {
+          request: 's1',
+          step: 0,
+          id: 1532,
+          model: 'gemini-4-neon',
+          input: 1,
+          read: 0,
+          output: 1,
+        },
+      ],
+    );
+    expect(readSessionTokens(a.dirs, ['2026-12-09'], TEAM)[AGENT(1)]).toEqual({
+      role: 'platform',
+      provider: 'antigravity',
+      unreadable: { reason: 'conversation missing', days: ['2026-12-09'] },
+    });
+  });
+});
+
+describe('[Shop#3501] Codex sessions', () => {
+  const THREAD = '01a22920-ac7e-7ca0-a188-ae1d7a65a51e';
+  const REVIEW = '01a23e73-9ca4-7130-97eb-ecc624372b94';
+  const codexLine = (value: Record<string, unknown>) => JSON.stringify(value);
+  const meta = (id: string, session: string) =>
+    codexLine({
+      timestamp: '2026-12-09T00:00:00.000Z',
+      type: 'session_meta',
+      payload: { id, session_id: session, base_instructions: 'x'.repeat(2000) },
+    });
+  const turn = (model: string) =>
+    codexLine({
+      timestamp: '2026-12-09T00:00:01.000Z',
+      type: 'turn_context',
+      payload: { model, effort: 'high' },
+    });
+  const record = (
+    response: string,
+    ts: string,
+    input: number,
+    cached: number,
+    output: number,
+  ) =>
+    codexLine({
+      timestamp: ts,
+      type: 'token_usage_record',
+      payload: {
+        response_id: response,
+        usage: {
+          input_tokens: input,
+          cached_input_tokens: cached,
+          cache_write_input_tokens: 0,
+          output_tokens: output,
+          reasoning_output_tokens: 0,
+          total_tokens: input + output,
+        },
+      },
+    });
+
+  function codexHome() {
+    const h = home();
+    const archived = join(
+      dirname(h.dirs.codexSessionsDir),
+      'archived_sessions',
+    );
+    mkdirSync(archived, { recursive: true });
+    const dirs = { ...h.dirs, codexArchivedDir: archived };
+    h.agent(1, {
+      provider: 'codex',
+      role: 'reviewer',
+      session: THREAD,
+      active: '2026-12-09T12:00:00.000Z',
+    });
+    return { ...h, dirs, archived };
+  }
+
+  test('the task reader only uses transcripts for the expected team and provider', () => {
+    const c = codexHome();
+    c.agent(2, {
+      provider: 'codex',
+      team: 'another-team',
+      role: 'reviewer',
+      session: THREAD,
+    });
+    c.write(
+      join(
+        c.dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '09',
+        `rollout-2026-12-09T00-00-00-${THREAD}.jsonl`,
+      ),
+      [
+        meta(THREAD, THREAD),
+        turn('gpt-6.2-sol'),
+        record('r1', '2026-12-09T01:00:00.000Z', 100, 40, 10),
+      ],
+    );
+    const read = taskUsageReader(c.dirs, TEAM);
+    const created = Date.parse('2026-12-09T00:00:00.000Z');
+    expect(read(AGENT(1), 'codex', created)?.output).toBe(10);
+    expect(read(AGENT(2), 'codex', created)).toBeNull();
+    expect(read(AGENT(1), 'claude', created)).toBeNull();
+  });
+
+  test('each response once, by its timestamp’s day, the long-context card above 272k, and the session’s review threads', () => {
+    const c = codexHome();
+    c.write(
+      join(
+        c.dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '08',
+        `rollout-2026-12-08T10-00-00-${THREAD}.jsonl`,
+      ),
+      [
+        meta(THREAD, THREAD),
+        turn('gpt-6.2-sol'),
+        record('r0', '2026-12-08T23:00:00.000Z', 999, 0, 999),
+        // 300k of prompt, 100k of it cached: the long card.
+        record('r1', '2026-12-09T01:00:00.000Z', 300_000, 100_000, 1000),
+        record('r1', '2026-12-09T01:00:00.000Z', 300_000, 100_000, 1000),
+        record('r2', '2026-12-09T02:00:00.000Z', 10_000, 8_000, 100),
+      ],
+    );
+    c.write(join(c.archived, `rollout-2026-12-09T00-00-00-${REVIEW}.jsonl`), [
+      meta(REVIEW, THREAD),
+      turn('codex-auto-review'),
+      record('v1', '2026-12-09T03:00:00.000Z', 50, 0, 5),
+    ]);
+    const usage = readSessionTokens(c.dirs, ['2026-12-09'], TEAM)[AGENT(1)];
+    expect(usage?.provider).toBe('codex');
+    expect(usage?.days?.['2026-12-09']).toMatchObject({
+      input: 200_000 + 2_000 + 50,
+      cacheWrite: 0,
+      cacheRead: 108_000,
+      output: 1105,
+      // The review model is not on OpenAI's list.
+      unpriced: 1,
+    });
+    expect(usage?.days?.['2026-12-09']?.dollars).toBeCloseTo(
+      (200_000 * 4 + 100_000 * 0.2 + 1000 * 15) / 1e6 +
+        (2_000 * 2 + 8_000 * 0.1 + 100 * 10) / 1e6,
+      6,
+    );
+  });
+
+  test('a rollout from before the records is read from its running total', () => {
+    const total = (ts: string, input: number, cached: number, output: number) =>
+      codexLine({
+        timestamp: ts,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: input,
+              cached_input_tokens: cached,
+              output_tokens: output,
+            },
+          },
+        },
+      });
+    const c = codexHome();
+    c.write(
+      join(
+        c.dirs.codexSessionsDir,
+        '2026',
+        '12',
+        '09',
+        `rollout-2026-12-09T00-00-00-${THREAD}.jsonl`,
+      ),
+      [
+        meta(THREAD, THREAD),
+        turn('gpt-6.2-sol'),
+        total('2026-12-08T23:00:00.000Z', 1000, 0, 10),
+        total('2026-12-09T01:00:00.000Z', 3000, 1500, 30),
+        // The same total again (a rate-limit update) adds nothing.
+        total('2026-12-09T01:00:01.000Z', 3000, 1500, 30),
+      ],
+    );
+    expect(
+      readSessionTokens(c.dirs, ['2026-12-09'], TEAM)[AGENT(1)]?.days?.[
+        '2026-12-09'
+      ],
+    ).toMatchObject({ input: 500, cacheRead: 1500, output: 20 });
+  });
+
+  test('a session whose own rollout Codex deleted is not readable, whatever its review threads left', () => {
+    const c = codexHome();
+    c.write(join(c.archived, `rollout-2026-12-09T00-00-00-${REVIEW}.jsonl`), [
+      meta(REVIEW, THREAD),
+      turn('codex-auto-review'),
+      record('v1', '2026-12-09T03:00:00.000Z', 50, 0, 5),
+    ]);
+    expect(readSessionTokens(c.dirs, ['2026-12-09'], TEAM)[AGENT(1)]).toEqual({
+      role: 'reviewer',
+      provider: 'codex',
+      unreadable: { reason: 'rollout missing', days: ['2026-12-09'] },
+    });
+  });
+});

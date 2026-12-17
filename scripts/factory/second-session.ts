@@ -1,0 +1,200 @@
+// A seat's second session (issue 4838). A builder whose pull request is with
+// the checks, the reviewers or the merge queue has nothing to do until a
+// notice arrives, so its seat may start the next issue in a second session
+// beside it. This module says whether a session is only waiting, from facts
+// about each of its pull requests. A product pull request's facts are the
+// collected state's; a factory one's are read from GitHub, which the state
+// does not hold. Anything unread or unclear counts as work to do.
+import { issueCommentsRest } from './collectors/github.ts';
+import { latestCheck, type CheckRun } from './factory-merge.ts';
+import type { SubjectState } from './fold.ts';
+import { FACTORY, PRODUCT } from './project.ts';
+import {
+  currentHeadReviews,
+  g5Approved,
+  g6Missing,
+  reviewsOnHead,
+} from './review-facts.ts';
+import { pendingFinalReviews, type ReviewActivity } from './review-request.ts';
+import type { Runner } from './runner.ts';
+
+/** What decides whether a pull request leaves its builder anything to do. */
+export interface PullFacts {
+  draft: boolean;
+  labels: readonly string[];
+  /** The head's checks, or null when not known. */
+  checks: 'pending' | 'success' | 'failure' | null;
+  /** A reviewer asked for changes on this head. */
+  changes: boolean;
+  conflict: boolean;
+  /** The project's queue gate failed on this head. */
+  gateFailed: boolean;
+  /** G5 approved this head and the factory still owes it a G6 review. */
+  g6Owed: boolean;
+  /** A final review of this head is queued or running. */
+  reviewPending: boolean;
+}
+
+/** What the pull request waits for, or null when it may be the builder's move. */
+export function pullWait(facts: PullFacts): string | null {
+  const { draft, labels, checks } = facts;
+  if (facts.changes || facts.conflict || checks === 'failure') return null;
+  if (labels.includes('queued')) return 'in the merge queue';
+  if (labels.includes('dequeued') || facts.gateFailed) return null;
+  if (labels.includes(FACTORY.holdLabel)) return 'held';
+  if (facts.reviewPending) return 'in review';
+  if (checks === 'pending') return 'running checks';
+  if (checks !== 'success') return null;
+  if (facts.g6Owed) return 'waiting for G6';
+  // A ready pull request is with its reviewers or waits to land. A draft whose
+  // checks passed with no review asked for is the builder's to move on.
+  return draft ? null : 'waiting to land';
+}
+
+/** An open pull request as the live list names it. */
+export interface LivePull {
+  repo: string;
+  number: number;
+  head: string | null;
+  draft: boolean;
+  owner: string | null;
+  role: string | null;
+  branch: string;
+}
+
+const names = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? value.flatMap((one) => (typeof one === 'string' ? [one] : []))
+    : [];
+
+/** A product pull request's facts from the state, or null until it holds this head. */
+function productFacts(
+  subject: SubjectState | undefined,
+  pull: LivePull,
+  reviewPending: boolean,
+  gateFailed: boolean,
+): PullFacts | null {
+  if (!subject || subject.sha !== pull.head) return null;
+  const { ci, g5Head, g5Verdict, labels, queueBlockers } = subject.fields;
+  return {
+    draft: pull.draft,
+    labels: names(labels),
+    checks:
+      ci === 'pending' || ci === 'success' || ci === 'failure' ? ci : null,
+    changes:
+      (g5Verdict === 'CHANGES' && g5Head === pull.head) ||
+      currentHeadReviews(subject).some(({ word }) => word === 'CHANGES'),
+    conflict: names(queueBlockers).includes('conflict'),
+    gateFailed,
+    g6Owed: g5Approved(subject) && g6Missing(subject),
+    reviewPending,
+  };
+}
+
+const object = (run: Runner, endpoint: string) => {
+  const read = run('gh', ['api', endpoint]);
+  if (read.code !== 0) throw new Error('unread');
+  return JSON.parse(read.stdout) as Record<string, unknown>;
+};
+
+/** A factory pull request's facts, read now; throws when GitHub cannot be read. */
+function factoryFacts(
+  run: Runner,
+  pull: LivePull & { head: string },
+  reviewPending: boolean,
+): PullFacts | null {
+  const { repo, number, head } = pull;
+  const live = object(run, `repos/${repo}/pulls/${number}`);
+  if (
+    (live.head as { sha?: unknown } | undefined)?.sha !== head ||
+    !Array.isArray(live.labels) ||
+    !FACTORY.requiredChecks.length
+  )
+    return null;
+  let checks: PullFacts['checks'] = 'success';
+  for (const check of FACTORY.requiredChecks) {
+    const { check_runs: runs } = object(
+      run,
+      `repos/${repo}/commits/${head}/check-runs?check_name=${encodeURIComponent(check.name)}&filter=all&per_page=100`,
+    );
+    if (!Array.isArray(runs)) return null;
+    const latest = latestCheck(check, runs as CheckRun[], head);
+    if (latest?.status === 'completed' && latest.conclusion !== 'success') {
+      checks = 'failure';
+      break;
+    }
+    // Not reported yet is still running: the factory's CI runs on every head.
+    if (latest?.status !== 'completed') checks = 'pending';
+  }
+  return {
+    draft: pull.draft,
+    labels: live.labels.map((label) =>
+      String((label as { name?: unknown } | null)?.name),
+    ),
+    checks,
+    changes: reviewsOnHead(
+      number,
+      head,
+      FACTORY.reviewerLogin,
+      issueCommentsRest(run, number, repo),
+    ).some(({ word }) => word === 'CHANGES'),
+    conflict: live.mergeable === false,
+    // The factory's own repository has no queue, so no queue gate.
+    gateFailed: false,
+    g6Owed: false,
+    reviewPending,
+  };
+}
+
+export interface WaitInput {
+  run: Runner;
+  subjects: Record<string, SubjectState>;
+  reviews: readonly ReviewActivity[];
+  /** Product heads whose queue gate failed (auto-queue.ts). */
+  gateFailures: ReadonlySet<string>;
+}
+
+/**
+ * Why a session is only waiting, or null. It answers for the open pull requests
+ * that name it, or that name no session and are its role's: it waits only when
+ * it has at least one and every one waits.
+ */
+export function sessionWait(
+  input: WaitInput,
+  pulls: readonly LivePull[],
+  session: string,
+  role: string,
+): string | null {
+  const own = pulls.filter((pull) =>
+    pull.owner === null
+      ? pull.role === role || pull.branch.startsWith(`${role}/`)
+      : pull.owner === session,
+  );
+  const waits: string[] = [];
+  for (const pull of own) {
+    const { repo, number, head } = pull;
+    if (!head) return null;
+    const reviewPending =
+      pendingFinalReviews(input.reviews, repo, number, head).size > 0;
+    let facts: PullFacts | null;
+    try {
+      facts =
+        repo === PRODUCT.repo
+          ? productFacts(
+              input.subjects[`pr:${number}`],
+              pull,
+              reviewPending,
+              input.gateFailures.has(`${number} ${head}`),
+            )
+          : factoryFacts(input.run, { ...pull, head }, reviewPending);
+    } catch {
+      return null;
+    }
+    const why = facts && pullWait(facts);
+    if (!why) return null;
+    waits.push(
+      `${repo === PRODUCT.repo ? '' : 'factory '}#${number} is ${why}`,
+    );
+  }
+  return waits.length ? waits.join(', ') : null;
+}

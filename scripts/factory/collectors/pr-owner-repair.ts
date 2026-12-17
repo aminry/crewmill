@@ -1,0 +1,192 @@
+import { BUILDER_SEATS } from '../builders.ts';
+import { adoptableState, heldByLabel, liveClaim } from '../claims.ts';
+import type { Context } from '../collect.ts';
+import type { FactoryState } from '../fold.ts';
+import { readRoster } from '../product.ts';
+import { PRODUCT, TASK_PROJECT } from '../project.ts';
+import {
+  ownerSessions,
+  readOwnerMarkers,
+  readOwnerPull,
+  withOwnerMarkers,
+  writeOwnerBody,
+} from '../pr-owner-markers.ts';
+import { rosterPath } from '../seat-state.ts';
+import { recordBatch } from '../state.ts';
+import { writer } from '../task-runner.ts';
+import type { ListedPull } from './github.ts';
+
+type Sessions = NonNullable<ReturnType<typeof ownerSessions>>;
+type MarkerProblem =
+  'missing markers' | 'invalid markers' | 'repair unconfirmed';
+
+function claimant(
+  context: Context,
+  state: FactoryState,
+  pull: ListedPull,
+  sessions: Sessions,
+  linkedIssues: readonly string[],
+  now = context.now,
+) {
+  const match = /^([a-z][a-z0-9-]*)\/issue-([1-9]\d{0,6})-.+$/.exec(
+    pull.headRefName,
+  );
+  if (!match) return;
+  const [, role, issue] = match;
+  if (!linkedIssues.includes(`issue:${issue}`)) return;
+  const seat = BUILDER_SEATS.find((candidate) => candidate.role === role);
+  if (!seat) return;
+  const id = readRoster(rosterPath(context.paths.root))?.[seat.key];
+  const session = sessions.find((one) => one.id === id);
+  const task = state.subjects[`issue:${issue}`];
+  if (
+    !session ||
+    session.archivedAt !== null ||
+    session.labels?.team !== TASK_PROJECT.team ||
+    session.labels.role !== seat.role ||
+    'paseo.parent-agent-id' in session.labels ||
+    sessions.some(
+      (other) =>
+        other.id !== session.id &&
+        other.id.startsWith(session.id.slice(0, 8)) &&
+        other.labels?.team === TASK_PROJECT.team &&
+        other.labels.role === seat.role,
+    ) ||
+    task?.state !== 'open' ||
+    liveClaim(task, now, state) !== writer(seat.role, session.id)
+  )
+    return;
+  return { id: session.id, role: seat.role, issue };
+}
+
+/** Reconcile ownership without changing any notice recipient or claim. */
+export function repairOwnerMarkers(
+  context: Context,
+  pulls: readonly ListedPull[],
+  linkedIssuesOf: (body: string) => readonly string[],
+) {
+  const problems = new Map<number, MarkerProblem | null>();
+  if (context.env.FACTORY_REPAIR_PR_OWNERS !== '1') return problems;
+  const builders = pulls.filter(
+    (pull) =>
+      !pull.foreignHead &&
+      !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
+      BUILDER_SEATS.some(({ role }) => pull.headRefName.startsWith(`${role}/`)),
+  );
+  if (!builders.length) return problems;
+  const sessions = ownerSessions(context.run);
+  if (!sessions) return problems;
+
+  for (const pull of builders) {
+    const { owner, role, malformed } = readOwnerMarkers(pull.body);
+    const known = sessions.find(({ id }) => id === owner);
+    const linkedIssues = linkedIssuesOf(pull.body);
+    const target = claimant(
+      context,
+      context.state,
+      pull,
+      sessions,
+      linkedIssues,
+    );
+    if (
+      !malformed &&
+      known &&
+      known.archivedAt === null &&
+      known.labels?.team === TASK_PROJECT.team &&
+      role === known.labels.role &&
+      !('paseo.parent-agent-id' in known.labels) &&
+      BUILDER_SEATS.some((seat) => seat.role === role) &&
+      (!target || target.id === owner)
+    ) {
+      problems.set(pull.number, null);
+      continue;
+    }
+    problems.set(
+      pull.number,
+      malformed || owner ? 'invalid markers' : 'missing markers',
+    );
+    if (
+      malformed ||
+      !target ||
+      (role && role !== target.role) ||
+      (owner &&
+        owner !== target.id &&
+        (known || owner.slice(0, 8) !== target.id.slice(0, 8))) ||
+      heldByLabel(pull.labels) ||
+      !Number.isSafeInteger(pull.number) ||
+      pull.number <= 0 ||
+      !/^[0-9a-f]{40}$/.test(pull.headRefOid)
+    )
+      continue;
+
+    const subject = `pr:${pull.number}`;
+    const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
+    const body = withOwnerMarkers(pull.body, target.id, target.role);
+    const stamped = readOwnerMarkers(body);
+    if (
+      stamped.malformed ||
+      stamped.owner !== target.id ||
+      stamped.role !== target.role
+    )
+      continue;
+    const matches = (
+      read: ReturnType<typeof readOwnerPull>,
+      expected: string,
+    ) =>
+      read?.number === pull.number &&
+      read.state === 'open' &&
+      read.head?.repo?.full_name === PRODUCT.repo &&
+      read.head.ref === pull.headRefName &&
+      read.head.sha === pull.headRefOid &&
+      (read.body ?? '') === expected &&
+      Array.isArray(read.labels) &&
+      !heldByLabel(read.labels);
+    const result = recordBatch(context.paths, (state) => {
+      const prior = state.subjects[subject];
+      if (prior && !adoptableState(prior))
+        return { skip: 'PR is not open builder work' };
+      const freshSessions = ownerSessions(context.run);
+      if (
+        !freshSessions ||
+        claimant(context, state, pull, freshSessions, linkedIssues, new Date())
+          ?.id !== target.id ||
+        (owner &&
+          owner !== target.id &&
+          freshSessions.some(({ id }) => id === owner))
+      )
+        return { skip: 'claim or session changed during the collect' };
+      if (!matches(readOwnerPull(context.run, path), pull.body))
+        return { skip: 'PR changed during the collect' };
+      return {
+        drafts: [
+          {
+            by: 'collector:github',
+            op: 'set',
+            subject,
+            fields: {
+              owner_marker_repair: {
+                head: pull.headRefOid,
+                from: owner ?? null,
+                to: target.id,
+                role: target.role,
+                issue: target.issue,
+                at: context.now.toISOString(),
+              },
+            },
+          },
+        ],
+        beforeWrite: () =>
+          matches(writeOwnerBody(context.run, path, body), body)
+            ? undefined
+            : 'GitHub did not confirm the owner repair',
+      };
+    });
+    if (!result.written) {
+      if (result.refused) problems.set(pull.number, 'repair unconfirmed');
+      continue;
+    }
+    pull.body = body;
+    problems.set(pull.number, null);
+  }
+  return problems;
+}

@@ -1,0 +1,92 @@
+#!/bin/sh
+# Read the reviewed config without evaluating the values as shell code.
+load_factory_project() {
+  project_checkout=${FACTORY_PRODUCT_DIR:-}
+  if [ -z "$project_checkout" ] && [ -n "${FACTORY_HOME:-}" ] && [ -d "$FACTORY_HOME/product" ]; then
+    project_checkout="$FACTORY_HOME/product"
+  fi
+  # A named installation's checkout is in its own home, which its name gives.
+  if [ -z "$project_checkout" ] && [ -n "${FACTORY_INSTALLATION:-}" ] && [ -n "${HOME:-}" ]; then
+    installation_settings=$(node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" bootstrap) || return
+    installation_home=${installation_settings%%"$(printf '\t')"*}
+    if [ -d "$HOME/$installation_home/product" ]; then
+      project_checkout="$HOME/$installation_home/product"
+    fi
+  fi
+  if [ -n "$project_checkout" ]; then
+    factory_project_settings=$(FACTORY_PRODUCT_DIR="$project_checkout" node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" shell) || return
+  else
+    factory_project_settings=$(node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" shell) || return
+  fi
+  # These variables are used by the scripts that source this file.
+  # shellcheck disable=SC2034
+  IFS="$(printf '\t')" read -r project_home project_config project_jobs project_name project_repo project_program project_rules project_areas project_factory_base project_factory_ci project_product_base project_team_doc project_prefix project_report_id project_retired_jobs <<EOF_SETTINGS
+$factory_project_settings
+EOF_SETTINGS
+}
+
+# Updating the checkouts must still work when their last project config is broken.
+load_factory_bootstrap() {
+  factory_bootstrap_cli=$1/project-cli.ts
+  shift
+  factory_bootstrap_settings=$(node --disable-warning=ExperimentalWarning --experimental-strip-types "$factory_bootstrap_cli" bootstrap "$@") || return
+  # shellcheck disable=SC2034
+  IFS="$(printf '\t')" read -r project_home project_factory_ci project_legacy_home <<EOF_BOOTSTRAP
+$factory_bootstrap_settings
+EOF_BOOTSTRAP
+}
+
+# A named installation (FACTORY_INSTALLATION) works only in its own home, with its own
+# checkout. An inherited FACTORY_HOME, FACTORY_INSTALLATION_HOME or FACTORY_PRODUCT_DIR of
+# another installation would make its installer read, update or write that one. Run it
+# before anything reads a project's settings. $1 is scripts/factory.
+own_state() {
+  if [ -n "$2" ] && [ "$2" != "$3" ]; then
+    echo "install: installation $FACTORY_INSTALLATION uses $3, but $1 is $2: unset $1" >&2
+    return 1
+  fi
+}
+require_own_home() {
+  [ -n "${FACTORY_INSTALLATION:-}" ] || return 0
+  own_settings=$(node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" bootstrap) || return 1
+  own_home="$HOME/${own_settings%%"$(printf '\t')"*}"
+  own_state FACTORY_HOME "${FACTORY_HOME:-}" "$own_home" &&
+    own_state FACTORY_INSTALLATION_HOME "${FACTORY_INSTALLATION_HOME:-}" "$own_home" &&
+    own_state FACTORY_PRODUCT_DIR "${FACTORY_PRODUCT_DIR:-}" "$own_home/product"
+}
+
+project_default_branch() {
+  node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" default-branch "$2"
+}
+
+ensure_factory_dependencies() {
+  if [ -f "$1/pnpm-lock.yaml" ] && { [ ! -f "$1/node_modules/.modules.yaml" ] || [ "$1/pnpm-lock.yaml" -nt "$1/node_modules/.modules.yaml" ]; }; then
+    CI=true pnpm --dir "$1" install --ignore-workspace --prod --frozen-lockfile --ignore-scripts --prefer-offline
+  fi
+}
+
+# In an installation with several projects (a projects.json), runs the script
+# that called this once for each enabled project, in priority order, with that
+# project's home and checkout (crewmill project each), and exits with the result.
+# It returns at once for a project's own run and where there is no registry, so
+# an installation of one project runs exactly as before (the jobs' launchd
+# agents all set FACTORY_HOME). Call it before anything reads the project.
+#   fan_out_projects <factory scripts> <this script> [arguments]...
+fan_out_projects() {
+  [ -z "${FACTORY_PROJECT_ID:-}" ] || return 0
+  fan_out_root=${FACTORY_INSTALLATION_HOME:-${FACTORY_HOME:-}}
+  [ -n "$fan_out_root" ] && [ -f "$fan_out_root/projects.json" ] || return 0
+  fan_out_scripts=$1
+  shift
+  node --disable-warning=ExperimentalWarning --experimental-strip-types \
+    "$fan_out_scripts/factory.ts" project each -- bash "$@"
+  exit $?
+}
+
+# The entry (after a newline, so the default installation's plist is unchanged) a launchd agent's environment needs for a named installation, so what
+# it runs and the commands it starts use that installation's names; nothing for
+# the default installation.
+installation_plist_env() {
+  [ -z "${FACTORY_INSTALLATION:-}" ] ||
+    printf '\n    <key>FACTORY_INSTALLATION</key><string>%s</string>' "$FACTORY_INSTALLATION"
+}

@@ -1,0 +1,457 @@
+/**
+ * The dashboard's browser check: every view of every fixture variant at
+ * 390 x 844, 1024 x 768 and 1440 x 900, light and dark, in Chromium. It fails
+ * on a console error, horizontal overflow, a child spilling out of its box,
+ * or a label its box clips (ellipsis truncation is meant and allowed), and
+ * saves a full-page screenshot of each for a pixel pass.
+ *
+ * Then it checks the page live: a new event rises into the Log, a new
+ * snapshot's ask reaches Needs you and the badge, the section links switch
+ * views, and the page says "Reconnecting" while the server is down and
+ * recovers by itself when it is back.
+ *
+ *   scripts/program/heavy.sh node --disable-warning=ExperimentalWarning \
+ *     --experimental-strip-types scripts/factory/dashboard/check.ts <out dir>
+ *
+ * Ported from Design's mockup checker (factory/dashboard/tools/dash-shots.mjs).
+ */
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { writeFixture } from './fixture.ts';
+import { PRODUCT_DIR } from '../project-bootstrap.ts';
+import { projectDisplayFont } from './src/display-font.ts';
+import { Alerts } from './src/alerts.ts';
+import { createDashboard } from './src/http.ts';
+import { Store } from './src/store.ts';
+import { VIEWS } from './src/render.ts';
+import { NOW } from './test/fixtures/tonight.ts';
+import { VARIANTS, type Variant } from './test/fixtures/variants.ts';
+import { chromium } from '@playwright/test';
+
+const here = import.meta.dirname;
+const out = process.argv[2];
+if (!out) {
+  console.error('Usage: check.ts <out dir> [variant...]');
+  process.exit(2);
+}
+const only = process.argv.slice(3);
+mkdirSync(out, { recursive: true });
+
+const SIZES = [
+  [390, 844, 'phone'],
+  [1024, 768, 'tablet'],
+  [1440, 900, 'desktop'],
+] as const;
+// Boxes whose children must stay inside them, and that must not clip text.
+const BOXES =
+  '.sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale';
+
+/** The name of the check's installation with several projects, besides the fixture variants. */
+const SEVERAL = 'projects';
+
+const scratch = mkdtempSync(join(tmpdir(), 'dash-check-'));
+let problems = 0;
+const browser = await chromium.launch();
+try {
+  for (const name of [...VARIANTS, SEVERAL].filter(
+    (v) => !only.length || only.includes(v),
+  )) {
+    const dir = join(scratch, name);
+    const storeAt = (at: string, variant: Variant) => {
+      writeFixture(at, false, variant);
+      return new Store({
+        statePath: join(at, 'state.json'),
+        logPath: join(at, 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      });
+    };
+    // The installation with several projects: the page of the first, with the switcher.
+    const several = name === SEVERAL;
+    const store = storeAt(dir, several ? 'tonight' : (name as Variant));
+    const dashboard = createDashboard({
+      ...(several
+        ? {
+            projects: [
+              { id: 'shop', store },
+              { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
+              {
+                id: 'a-longer-project-name',
+                store: storeAt(join(dir, 'long'), 'trouble'),
+              },
+            ],
+          }
+        : { store }),
+      access: { localPort: 0 },
+      publicDir: join(here, 'public'),
+      // What this installation's owner sees: its project's heading font.
+      displayFont: projectDisplayFont(PRODUCT_DIR),
+      // Alerts on, so the bell is on every screen; nothing is ever sent.
+      alerts: new Alerts({
+        keysPath: join(dir, 'push-keys.json'),
+        statePath: join(dir, 'push-state.json'),
+        subject: 'https://mac.example.ts.net',
+        fetcher: async () => ({ status: 201 }),
+      }),
+    });
+    const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+    for (const [width, height, size] of SIZES)
+      for (const theme of ['light', 'dark'] as const) {
+        const context = await browser.newContext({
+          viewport: { width, height },
+          deviceScaleFactor: 2,
+          colorScheme: theme,
+        });
+        // Headless Chromium always reports notifications as denied; the
+        // owner's phone starts at "default" (not chosen yet), so the pages
+        // here report that, and the bell shows the state the owner sees.
+        await context.addInitScript(() => {
+          Object.defineProperty(Notification, 'permission', {
+            get: () => 'default',
+          });
+        });
+        const page = await context.newPage();
+        await page.clock.setFixedTime(NOW);
+        const report = (line: string) => {
+          problems += 1;
+          console.log(`${line}`);
+        };
+        const where = (view: string) => `${name} ${view} ${size} ${theme}`;
+        let view = 'brief';
+        page.on('console', (message) => {
+          if (message.type() === 'error')
+            report(`ERROR ${where(view)}: ${message.text()}`);
+        });
+        page.on('pageerror', (error) =>
+          report(`PAGEERROR ${where(view)}: ${error.message}`),
+        );
+        await page.goto(`http://127.0.0.1:${local}/`);
+        await page.evaluate(() => document.fonts.ready);
+        // With alerts on, the bell shows once the page has asked for the key.
+        await page
+          .waitForFunction(
+            () => !document.getElementById('alerts')?.hidden,
+            null,
+            { timeout: 5000 },
+          )
+          .catch(() =>
+            report(
+              `NO BELL ${where('top bar')}: the alerts button stayed hidden`,
+            ),
+          );
+        for (const { id } of VIEWS) {
+          view = id;
+          await page.evaluate((target) => {
+            location.hash = target;
+          }, id);
+          await page.waitForFunction(
+            (target) => document.body.dataset.view === target,
+            id,
+          );
+          await page.waitForTimeout(150);
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - innerWidth,
+          );
+          if (overflow > 0) report(`OVERFLOW ${where(id)}: ${overflow}px`);
+          const spills = await page.evaluate((selector) => {
+            const found: string[] = [];
+            const visible = document.querySelector(
+              '.view[data-view="' + document.body.dataset.view + '"]',
+            )!;
+            const boxes = [
+              ...visible.querySelectorAll<HTMLElement>(selector),
+              ...document.querySelectorAll<HTMLElement>(
+                '.topbar, .topbar *, .tabs a',
+              ),
+            ];
+            for (const box of new Set(boxes)) {
+              if (!box.matches(selector)) continue;
+              const b = box.getBoundingClientRect();
+              if (!b.width) continue;
+              const style = getComputedStyle(box);
+              const clips = /hidden|clip|auto|scroll/.test(style.overflowX);
+              if (
+                clips &&
+                style.textOverflow !== 'ellipsis' &&
+                box.scrollWidth > box.clientWidth + 1
+              )
+                found.push(
+                  `clipped ${box.className}: "${box.textContent!.trim().slice(0, 40)}" (${box.scrollWidth} > ${box.clientWidth})`,
+                );
+              if (clips) continue;
+              for (const el of box.querySelectorAll<HTMLElement>('*')) {
+                const r = el.getBoundingClientRect();
+                if (!r.width) continue;
+                const own = getComputedStyle(el);
+                if (own.textOverflow === 'ellipsis' || own.position === 'fixed')
+                  continue;
+                // Rail stops and status marks sit on edges by design, and the
+                // highlighter's swash hangs past the text as the mockups'.
+                if (el.matches('.stop, .mark, .mark *, .hl')) continue;
+                if (r.right > b.right + 1 || r.left < b.left - 1) {
+                  found.push(
+                    `spills ${box.className} > ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" by ${Math.round(Math.max(r.right - b.right, b.left - r.left))}px`,
+                  );
+                  break;
+                }
+              }
+            }
+            // Unwrapped text that runs past its own box into a neighbour.
+            for (const el of visible.querySelectorAll<HTMLElement>('*')) {
+              const style = getComputedStyle(el);
+              if (
+                style.whiteSpace !== 'nowrap' ||
+                style.textOverflow === 'ellipsis'
+              )
+                continue;
+              if (/hidden|clip/.test(style.overflowX) || !el.clientWidth)
+                continue;
+              if (el.scrollWidth > el.clientWidth + 1)
+                found.push(
+                  `overruns ${el.tagName.toLowerCase()}.${el.className}: "${el.textContent!.trim().slice(0, 40)}" (${el.scrollWidth} > ${el.clientWidth})`,
+                );
+            }
+            return [...new Set(found)];
+          }, BOXES);
+          for (const spill of spills) report(`SPILL ${where(id)}: ${spill}`);
+          // Playwright paints position:fixed elements at the viewport fold in
+          // full-page screenshots, stamping the phone tab bar across mid-page
+          // content (product #1927). Anchor it to the page bottom during
+          // capture, then restore fixed positioning for live checks.
+          await page.evaluate(() => {
+            const tabs = document.querySelector<HTMLElement>('.tabs');
+            if (tabs && getComputedStyle(tabs).position === 'fixed') {
+              document.body.style.position = 'relative';
+              tabs.style.position = 'absolute';
+            }
+          });
+          try {
+            await page.screenshot({
+              path: join(out, `${name}-${id}-${size}-${theme}.png`),
+              fullPage: true,
+            });
+          } finally {
+            await page.evaluate(() => {
+              const tabs = document.querySelector<HTMLElement>('.tabs');
+              if (tabs) tabs.style.position = '';
+              document.body.style.position = '';
+            });
+          }
+        }
+        await context.close();
+      }
+    await dashboard.close();
+  }
+  if (!only.length || only.includes('live')) await live();
+  if (!only.length || only.includes(SEVERAL)) await liveProjects();
+} finally {
+  await browser.close();
+  rmSync(scratch, { recursive: true, force: true });
+}
+console.log(
+  problems
+    ? `FAILED: ${problems} problems`
+    : 'PASSED: no console errors, overflow, spills or clipped labels; live updates and reconnection work',
+);
+
+async function live() {
+  const dir = join(scratch, 'live');
+  writeFixture(dir, false, 'tonight');
+  const serve = async (port: number) => {
+    const dashboard = createDashboard({
+      store: new Store({
+        statePath: join(dir, 'state.json'),
+        logPath: join(dir, 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      }),
+      access: { localPort: 0 },
+      publicDir: join(here, 'public'),
+      pollMs: 100,
+    });
+    const ports = await dashboard.listen({ local: port, tailnet: 0 });
+    return { dashboard, port: ports.local };
+  };
+  const first = await serve(0);
+  const port = first.port;
+  let dashboard = first.dashboard;
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+  });
+  const page = await context.newPage();
+  await page.clock.setFixedTime(NOW);
+  const step = async (name: string, run: () => Promise<unknown>) => {
+    try {
+      await run();
+    } catch (error) {
+      problems += 1;
+      console.log(`LIVE ${name}: ${(error as Error).message.split('\n')[0]}`);
+    }
+  };
+  try {
+    await page.goto(`http://127.0.0.1:${port}/#log`);
+    await step('the Log opens from its link', () =>
+      page.waitForFunction(() => document.body.dataset.view === 'log', null, {
+        timeout: 3000,
+      }),
+    );
+    await step('a new event rises into the Log', async () => {
+      appendFileSync(
+        join(dir, 'events.jsonl'),
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T10:54:58Z',
+          by: 'design:check',
+          op: 'note',
+          subject: 'pr:1397',
+          note: 'Live check event',
+        }) + '\n',
+      );
+      await page
+        .locator('#view-log .ev.rise', { hasText: 'Live check event' })
+        .waitFor({ timeout: 5000 });
+    });
+    await step('a tab link switches the view', async () => {
+      await page.click('.top-tabs a[data-view="brief"]');
+      await page.waitForFunction(
+        () => document.body.dataset.view === 'brief',
+        null,
+        { timeout: 3000 },
+      );
+      const current = await page.getAttribute(
+        '.top-tabs a[data-view="brief"]',
+        'aria-current',
+      );
+      if (current !== 'page')
+        throw new Error('the Brief link is not marked current');
+    });
+    await step('a new ask reaches Needs you and the badge', async () => {
+      const path = join(dir, 'state.json');
+      const state = JSON.parse(readFileSync(path, 'utf8'));
+      state.subjects['ask:live-check'] = {
+        kind: 'ask',
+        id: 'live-check',
+        title: 'A new ask from the live check',
+        state: 'open',
+        since: '2026-12-01T10:54:59Z',
+        role: 'lead',
+        fields: {
+          for: 'owner',
+          question: 'Is this rising in?',
+          options: [{ id: 'y', label: 'Yes' }],
+          answer_kind: 'choice',
+        },
+      };
+      state.asks_open.push('ask:live-check');
+      writeFileSync(`${path}.tmp`, JSON.stringify(state));
+      renameSync(`${path}.tmp`, path);
+      await page
+        .locator('.ask.rise', { hasText: 'A new ask from the live check' })
+        .waitFor({ timeout: 5000 });
+      await page.waitForFunction(
+        () => document.querySelector('.top-tabs .count')?.textContent === '4',
+        null,
+        { timeout: 3000 },
+      );
+    });
+    await step('the page says so while the server is down', async () => {
+      await dashboard.close();
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#fresh .conn')?.textContent ===
+          'Reconnecting',
+        null,
+        { timeout: 5000 },
+      );
+    });
+    await step('and recovers by itself when it is back', async () => {
+      ({ dashboard } = await serve(port));
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#fresh .conn')?.textContent === 'Live' &&
+          !document.body.dataset.conn,
+        null,
+        { timeout: 15000 },
+      );
+    });
+  } finally {
+    await context.close();
+    await dashboard.close();
+  }
+}
+
+/** The switcher of an installation with several projects follows the other projects live. */
+async function liveProjects() {
+  const dir = join(scratch, 'live-projects');
+  const storeAt = (at: string, variant: Variant) => {
+    writeFixture(at, false, variant);
+    return new Store({
+      statePath: join(at, 'state.json'),
+      logPath: join(at, 'events.jsonl'),
+      timeZone: 'America/Los_Angeles',
+      now: () => NOW,
+    });
+  };
+  const dashboard = createDashboard({
+    projects: [
+      { id: 'shop', store: storeAt(join(dir, 'shop'), 'tonight') },
+      { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
+    ],
+    access: { localPort: 0 },
+    publicDir: join(here, 'public'),
+    pollMs: 100,
+  });
+  const { local } = await dashboard.listen({ local: 0, tailnet: 0 });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+  });
+  const page = await context.newPage();
+  await page.clock.setFixedTime(NOW);
+  const step = async (name: string, run: () => Promise<unknown>) => {
+    try {
+      await run();
+    } catch (error) {
+      problems += 1;
+      console.log(`LIVE ${name}: ${(error as Error).message.split('\n')[0]}`);
+    }
+  };
+  try {
+    await page.goto(`http://127.0.0.1:${local}/`);
+    await step(
+      'a change in the other project reaches the switcher',
+      async () => {
+        if (
+          await page
+            .locator('.projects a[href="/?project=blog"] .count')
+            .count()
+        )
+          throw new Error('the alpha project already shows a count');
+        writeFixture(join(dir, 'blog'), false, 'tonight');
+        await page
+          .locator('.projects a[href="/?project=blog"] .count')
+          .waitFor({ timeout: 5000 });
+      },
+    );
+    await step('the switcher opens the other project', async () => {
+      await page.click('.projects a[href="/?project=blog"]');
+      await page.waitForFunction(
+        () => document.body.dataset.project === 'blog',
+        null,
+        { timeout: 3000 },
+      );
+    });
+  } finally {
+    await context.close();
+    await dashboard.close();
+  }
+}
+process.exit(problems ? 1 : 0);

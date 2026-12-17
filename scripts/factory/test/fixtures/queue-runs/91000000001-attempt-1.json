@@ -1,0 +1,203 @@
+{
+  "jobs": [
+    {
+      "conclusion": "success",
+      "name": "Classify changed paths"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "draft: verify locally"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-static"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-web"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "train-watch"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-program (1)"
+    },
+    {
+      "conclusion": "success",
+      "name": "Credential-free browser suite"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-program (2)"
+    },
+    {
+      "conclusion": "success",
+      "name": "Local stack state"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-real-stack (2)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-real-stack (1)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-worker (3)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-worker (2)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-worker (1)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-worker (4)"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks-worker (5)"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "Visual baselines"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "Worker tests with realistic latency (advisory) (${{ matrix.shard }})"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "checks-fast"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Accessibility scans (1)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (3)"
+    },
+    {
+      "conclusion": "success",
+      "name": "Local stack browser tests (shard 6)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (5)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (2)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 3)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (6)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 4)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (1)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 2)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (4)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Visual baselines on the private pool (7)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 7)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 5)"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Local stack browser tests (shard 8)"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "Local stack browser tests (webkit ${{ matrix.shard }})"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "Local stack browser tests (firefox ${{ matrix.shard }})"
+    },
+    {
+      "conclusion": "success",
+      "name": "checks"
+    },
+    {
+      "conclusion": "skipped",
+      "name": "Hosted-spec compatibility (advisory)"
+    },
+    {
+      "conclusion": "failure",
+      "name": "Local browser tests",
+      "steps": [
+        {
+          "name": "Report the required browser check",
+          "conclusion": "failure"
+        }
+      ]
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Merge visual baselines and diffs"
+    },
+    {
+      "conclusion": "failure",
+      "name": "criterion-coverage",
+      "steps": [
+        {
+          "name": "Require a report from every shard",
+          "conclusion": "failure"
+        }
+      ]
+    },
+    {
+      "conclusion": "failure",
+      "name": "CI result",
+      "steps": [
+        {
+          "name": "Report the run's result",
+          "conclusion": "failure"
+        }
+      ]
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Lighthouse mobile budgets"
+    },
+    {
+      "conclusion": "cancelled",
+      "name": "Full-run criterion coverage"
+    }
+  ],
+  "total_count": 45
+}

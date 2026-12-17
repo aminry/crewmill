@@ -1,0 +1,117 @@
+// The per-run guard. A test run gets one folder as its TMPDIR, which its
+// workers and child processes inherit, and the whole folder is removed when the
+// run ends: what a test, a tool or a killed worker left goes with it. It is set
+// inside the test process, so heavy.sh and pr-check keep their machine-wide
+// slot locks in the temp folder they started with.
+import { lstatSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { makeStandInShim } from './stand-in.ts';
+import { removeTree } from './temp-dir.ts';
+
+const prefix = 'factory-run-';
+
+type RunRecord = {
+  path: string;
+  parent: string;
+  dev: number;
+  ino: number;
+};
+
+/** Removes a run folder only if it is still the one that was recorded. */
+export function removeRunTemp({ path, parent, dev, ino }: RunRecord): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (
+    dirname(path) !== parent ||
+    !basename(path).startsWith(prefix) ||
+    !stat.isDirectory() ||
+    stat.dev !== dev ||
+    stat.ino !== ino
+  )
+    throw new Error(
+      `Not removing ${path}: it is not the folder this run created`,
+    );
+  removeTree(path);
+}
+
+export function createRunTemp() {
+  const previous = process.env.TMPDIR;
+  const parent = join(tmpdir()); // join drops a trailing slash
+  const path = mkdtempSync(join(parent, prefix));
+  const { dev, ino } = lstatSync(path);
+  const record: RunRecord = { path, parent, dev, ino };
+  process.env.TMPDIR = path;
+  return {
+    record,
+    remove() {
+      if (previous === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previous;
+      removeRunTemp(record);
+    },
+  };
+}
+
+/**
+ * Removes Vitest's own folder, if it is still a folder directly in `parent`.
+ * The path comes from a field of Vitest's, so it is not removed on trust.
+ */
+export function removeVitestTemp(path: string, parent: string): void {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (dirname(path) === parent && stat?.isDirectory()) removeTree(path);
+}
+
+type VitestProject = { tmpDir?: string };
+
+/**
+ * Vitest `globalSetup`, declared on the root so it runs once for the whole run.
+ * Vitest keeps a folder per project (`project.tmpDir`), made before this runs,
+ * and leaves them behind when a run is interrupted.
+ */
+export default function setup(
+  project?: VitestProject & { vitest?: { projects: VitestProject[] } },
+) {
+  const own = [project, ...(project?.vitest?.projects ?? [])].flatMap(
+    (each) => each?.tmpDir ?? [],
+  );
+  // Read before the run folder becomes TMPDIR.
+  const parent = join(tmpdir());
+  process.once('exit', () => {
+    for (const path of own) removeVitestTemp(path, parent);
+  });
+  const run = createRunTemp();
+  // A fresh, empty home for the run. `crewmill status` and the collectors read
+  // the session records under the home folder, so with the real one a test's
+  // cost grew with this machine's history, and its result could depend on it
+  // (product #4848). A test which builds a child's environment from nothing
+  // passes this HOME on, or the child finds the real one.
+  const previousHome = process.env.HOME;
+  const home = join(run.record.path, 'home');
+  mkdirSync(home);
+  process.env.HOME = home;
+  const restoreShim = makeStandInShim(run.record.path);
+  const remove = () => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    restoreShim();
+    run.remove();
+  };
+  // A run that is cut short may exit without calling the teardown.
+  process.once('exit', remove);
+  return () => {
+    process.off('exit', remove);
+    remove();
+  };
+}
+
+/**
+ * For a Playwright config, which the runner loads first and every worker loads
+ * again: the runner makes the folder, and the workers inherit it. A Vitest
+ * test that imports a config is already inside its own run's folder.
+ */
+export function guardProcessTemp(): void {
+  if (process.env.FACTORY_RUN_TEMP || process.env.VITEST) return;
+  const run = createRunTemp();
+  process.env.FACTORY_RUN_TEMP = run.record.path;
+  process.once('exit', () => run.remove());
+}

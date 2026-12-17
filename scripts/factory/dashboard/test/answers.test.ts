@@ -1,0 +1,762 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { join } from 'node:path';
+import { afterEach, describe, expect, test } from 'vitest';
+import { testTempDir } from '../../../testing/temp-dir.ts';
+import { collect } from '../../collect.ts';
+import { deskIssues } from '../../desk-issues.ts';
+import { emptyState, foldLines } from '../../fold.ts';
+import { issueAnswerContext } from '../../issue-decisions.ts';
+import { slotIssues } from '../../task-runner.ts';
+import { factoryPaths } from '../../log.ts';
+import { notifyDecision } from '../../decision-notice.ts';
+import { decodeBase64Url } from '../../passkey.ts';
+import { current, writeSnapshot } from '../../state.ts';
+import { Answers } from '../src/answers.ts';
+import { createDashboard, type Dashboard } from '../src/http.ts';
+import { OwnerDevices } from '../src/owner-devices.ts';
+import { Store } from '../src/store.ts';
+import { PRODUCT_REPO, PROJECT } from '../../project.ts';
+import {
+  makeAssertion,
+  makeKey,
+  ORIGIN,
+  RP_ID,
+  type KeyPair,
+} from './passkey-fixture.ts';
+
+const here = import.meta.dirname;
+
+const OWNER_LOGIN = 'owner@example.com';
+const ASKER = 'abc12345-1234-4234-8234-123456789abc';
+const DESK = '12345678-1234-4234-8234-123456789abc';
+
+let running: Dashboard | null = null;
+
+afterEach(async () => {
+  await running?.close();
+  running = null;
+});
+
+function httpCall(
+  port: number,
+  path: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+  } = {},
+) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = request(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: options.method ?? 'GET',
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () =>
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }),
+        );
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+async function setup(opts: { key?: KeyPair; issue?: string } = {}) {
+  const dir = testTempDir('shop-dash-answers-');
+  const paths = factoryPaths({ FACTORY_HOME: dir });
+  const key = opts.key ?? makeKey();
+  const baseTime = Date.parse('2026-12-10T05:00:00Z');
+  let clock = baseTime;
+
+  const events = [
+    {
+      v: 1,
+      ts: '2026-12-10T04:50:00Z',
+      by: 'platform:abc12345',
+      op: 'ask',
+      subject: 'ask:fleet-routing',
+      ...(opts.issue ? { links: [`issue:${opts.issue}`] } : {}),
+      title: 'Enable fleet routing?',
+      fields: {
+        for: 'owner',
+        question: 'Enable fleet routing?',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Enable now' },
+          { id: '2', label: 'Keep off' },
+        ],
+        recommend: '1',
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:51:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:prod-deploy',
+      title: 'Deploy to production?',
+      fields: {
+        for: 'owner',
+        question: 'Deploy to production?',
+        answer_kind: 'choice',
+        approval: 'production',
+        options: [
+          { id: '1', label: 'Deploy' },
+          { id: '2', label: 'Hold' },
+        ],
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:52:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:ack-notice',
+      title: 'Acknowledge notice',
+      fields: {
+        for: 'owner',
+        question: 'Acknowledge notice',
+        answer_kind: 'ack',
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:53:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:free-text',
+      title: 'Pick a release name',
+      fields: {
+        for: 'owner',
+        question: 'Pick a release name',
+        answer_kind: 'text',
+      },
+    },
+  ];
+  writeFileSync(
+    paths.log,
+    `${events.map((e) => JSON.stringify(e)).join('\n')}\n`,
+  );
+  writeSnapshot(paths, new Date(clock));
+
+  const notices: string[] = [];
+  const askerNotices: string[] = [];
+  const refusals: string[] = [];
+  const answers = new Answers({
+    paths,
+    origin: ORIGIN,
+    loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
+    notifyResolved: (ask, event) =>
+      notifyDecision(
+        {
+          roster: { lead: DESK, platform: ASKER },
+          env: {},
+          out: () => undefined,
+          run: (_command, args) => {
+            if (args[0] === 'send')
+              (args[1] === DESK ? notices : askerNotices).push(args[2]!);
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify([
+                {
+                  id: DESK,
+                  status: 'idle',
+                  labels: { team: PROJECT.team, role: 'lead' },
+                },
+                {
+                  id: ASKER,
+                  status: 'idle',
+                  labels: { team: PROJECT.team, role: 'platform' },
+                },
+              ]),
+            };
+          },
+        },
+        ask,
+        event,
+      ),
+    logRefusal: (line) => refusals.push(line),
+    now: () => clock,
+    refusalRateLimit: { max: 5, windowMs: 60_000 },
+  });
+  const store = new Store({
+    statePath: paths.state,
+    logPath: paths.log,
+    timeZone: 'UTC',
+    now: () => clock,
+  });
+  const dashboard = createDashboard({
+    store,
+    answers,
+    ownerDevices: new OwnerDevices({
+      origin: ORIGIN,
+      logs: () => new Map([[PRODUCT_REPO.toLowerCase(), paths]]),
+      loadKeys: () => ({
+        keys: [key.ownerKey],
+        fetched: true,
+        registry: {
+          raw: JSON.stringify([key.ownerKey]),
+          commit: 'a'.repeat(40),
+          tree: 'b'.repeat(40),
+        },
+      }),
+      publish: async () => {
+        throw new Error('These route tests must not publish a PR.');
+      },
+    }),
+    access: {
+      ownerLogin: OWNER_LOGIN,
+      tailnetHost: RP_ID,
+      localPort: 0,
+    },
+    publicDir: join(here, '../public'),
+  });
+  running = dashboard;
+  const ports = await dashboard.listen({ local: 0, tailnet: 0 });
+  const tailnetHeaders = {
+    Host: RP_ID,
+    'Tailscale-User-Login': OWNER_LOGIN,
+    Origin: ORIGIN,
+    'Content-Type': 'application/json',
+  };
+  return {
+    dir,
+    paths,
+    key,
+    answers,
+    dashboard,
+    ports,
+    notices,
+    askerNotices,
+    refusals,
+    tailnetHeaders,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
+  test('local listener stays GET/HEAD only for asks and hides passkey controls (G6 B & V5)', async () => {
+    const t = await setup();
+    const localPage = await httpCall(t.ports.local, '/');
+    expect(localPage.status).toBe(200);
+    expect(localPage.body).not.toContain('passkey.js');
+    expect(localPage.body).not.toContain('id="passkey-register"');
+    expect(localPage.body).not.toContain('class="option-btn"');
+
+    // Local POST to challenge and answer returns 405 and changes nothing.
+    const ch = await httpCall(t.ports.local, '/api/ask/challenge', {
+      method: 'POST',
+      headers: {
+        Origin: `http://127.0.0.1:${t.ports.local}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+    });
+    expect(ch.status).toBe(405);
+    const ans = await httpCall(t.ports.local, '/api/ask/answer', {
+      method: 'POST',
+      headers: {
+        Origin: `http://127.0.0.1:${t.ports.local}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+    });
+    expect(ans.status).toBe(405);
+    expect((await httpCall(t.ports.local, '/api/passkey/config')).status).toBe(
+      404,
+    );
+    expect(current(t.paths).subjects['ask:fleet-routing']!.state).toBe('open');
+  });
+
+  test('device changes require the tailnet listener, owner header, exact origin and JSON', async () => {
+    const t = await setup();
+    const path = '/api/passkey/change';
+    const body = JSON.stringify({
+      action: 'add',
+      entry: makeKey('phone', 'second').ownerKey,
+    });
+    const post = { method: 'POST', headers: t.tailnetHeaders, body };
+    expect((await httpCall(t.ports.local, path, post)).status).toBe(405);
+    const requests = [
+      [
+        '/api/passkey/change',
+        'https://untrusted.example',
+        'application/json',
+        OWNER_LOGIN,
+        403,
+      ],
+      [
+        '/api/passkey/confirm',
+        'https://untrusted.example',
+        'application/json',
+        OWNER_LOGIN,
+        403,
+      ],
+      ['/api/passkey/change', ORIGIN, 'text/plain', OWNER_LOGIN, 415],
+      [
+        '/api/passkey/change',
+        ORIGIN,
+        'application/json',
+        'another@example.com',
+        403,
+      ],
+    ] as const;
+    for (const [route, Origin, contentType, login, status] of requests) {
+      const result = await httpCall(t.ports.tailnet, route, {
+        ...post,
+        headers: {
+          ...t.tailnetHeaders,
+          Origin,
+          'Content-Type': contentType,
+          'Tailscale-User-Login': login,
+        },
+      });
+      expect(result.status).toBe(status);
+    }
+    expect((await httpCall(t.ports.tailnet, path, post)).status).toBe(200);
+  });
+
+  test('tailnet listener renders buttons for routine asks and Passkey registration, never for approval asks', async () => {
+    const t = await setup();
+    const page = await httpCall(t.ports.tailnet, '/', {
+      headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+    });
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('/assets/passkey.js');
+    expect(page.body).toContain('id="passkey-register"');
+    expect(page.body).toContain('data-ask-slug="fleet-routing"');
+    expect(page.body).toContain('data-option-id="1"');
+    // Approval ask has NO controls, NO options, and NO data-ask-slug.
+    const prodCard = page.body.slice(
+      page.body.indexOf('data-key="ask:prod-deploy"'),
+      page.body.indexOf(
+        '</article>',
+        page.body.indexOf('data-key="ask:prod-deploy"'),
+      ),
+    );
+    expect(prodCard).toContain('Give your approval in the desk session');
+    expect(prodCard).not.toContain('option-btn');
+    expect(page.body).toContain(
+      'Answer here with your passkey or in the desk session.',
+    );
+    expect(prodCard).not.toContain('data-ask-slug');
+    // Doubled question check (#2589): question equal to title is printed once.
+    const routineCard = page.body.slice(
+      page.body.indexOf('data-key="ask:fleet-routing"'),
+      page.body.indexOf(
+        '</article>',
+        page.body.indexOf('data-key="ask:fleet-routing"'),
+      ),
+    );
+    expect(routineCard).not.toContain('<p class="question">');
+  });
+
+  test('full choice, ack, and text flows verify ES256 assertion, update state, and notify lead with slug+option only (G6 V4)', async () => {
+    const t = await setup();
+    const secretNote = 'Private note text that must never enter agent notices';
+
+    // 1. Choice ask with note
+    const chRes = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        note: secretNote,
+      }),
+    });
+    expect(chRes.status).toBe(200);
+    const ch = JSON.parse(chRes.body) as {
+      nonce: string;
+      challenge: string;
+      rpId: string;
+      allowCredentials: string[];
+    };
+    expect(ch.rpId).toBe(RP_ID);
+    expect(ch.allowCredentials).toEqual([t.key.ownerKey.credential_id]);
+    expect(decodeBase64Url(ch.challenge)?.length).toBe(32);
+
+    const assertion = makeAssertion(t.key, ch.challenge);
+    const ansRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        note: secretNote,
+        nonce: ch.nonce,
+        assertion,
+      }),
+    });
+    expect(ansRes.status, ansRes.body).toBe(200);
+
+    // State moved to resolved and verified from scratch by fold.
+    const state = current(t.paths, {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(state.subjects['ask:fleet-routing']!.state).toBe('resolved');
+    expect(state.subjects['ask:fleet-routing']!.fields.answer).toBe('1');
+    expect(state.subjects['ask:fleet-routing']!.fields.answered_by).toBe(
+      'owner:iphone',
+    );
+    expect(state.asks_open).not.toContain('ask:fleet-routing');
+
+    // G6 V4: lead notice carries ONLY slug and option id, NEVER note or card text.
+    expect(t.notices).toEqual(['OWNER ANSWER: ask:fleet-routing option:1']);
+    expect(t.notices[0]).not.toContain(secretNote);
+    expect(t.askerNotices).toEqual([
+      `OWNER ANSWER: ask:fleet-routing ${JSON.stringify({ answer: '1', note: secretNote })}`,
+    ]);
+    expect(t.notices[0]).not.toContain('Enable now');
+
+    // Rendered Brief moves the card to Answered with the time.
+    const page = await httpCall(t.ports.tailnet, '/', {
+      headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+    });
+    expect(page.body).toContain('class="answered-asks"');
+    expect(page.body).toContain('Enable fleet routing?');
+    expect(page.body).toContain('Enable now');
+
+    // Replaying the same used challenge fails and changes nothing.
+    const replay = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        note: secretNote,
+        nonce: ch.nonce,
+        assertion,
+      }),
+    });
+    expect(replay.status).toBe(400);
+    expect(t.askerNotices).toHaveLength(1);
+    expect(t.notices).toHaveLength(1);
+
+    // 2. Ack ask
+    const ackCh = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'ack-notice', answer: 'ack' }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const ackRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'ack-notice',
+        answer: 'ack',
+        nonce: ackCh.nonce,
+        assertion: makeAssertion(t.key, ackCh.challenge),
+      }),
+    });
+    expect(ackRes.status).toBe(200);
+    expect(t.notices[1]).toBe('OWNER ANSWER: ask:ack-notice ack');
+
+    // 3. Text ask: free-text answer never leaks into lead notice (G6 V4)
+    const textSecret = 'codename-super-secret';
+    const txtCh = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'free-text', answer: textSecret }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const txtRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'free-text',
+        answer: textSecret,
+        nonce: txtCh.nonce,
+        assertion: makeAssertion(t.key, txtCh.challenge),
+      }),
+    });
+    expect(txtRes.status).toBe(200);
+    expect(t.notices[2]).toContain('ask:free-text');
+    expect(t.notices[2]).not.toContain(textSecret);
+  });
+
+  test('binds a linked issue into the verified answer and posts it before releasing the builder', async () => {
+    const t = await setup({ issue: '3819' });
+    const issue = {
+      v: 1,
+      ts: '2026-12-10T04:54:00Z',
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:3819',
+      state: 'open',
+      fields: { task_role: 'platform', backlog: true },
+    };
+    writeFileSync(t.paths.log, JSON.stringify(issue) + '\n', { flag: 'a' });
+    const available = () =>
+      slotIssues(
+        current(t.paths, { ownerKeys: [t.key.ownerKey] }),
+        'platform',
+        new Date(),
+      ).map(({ id }) => id);
+    expect(available()).toEqual([]);
+    const page = await httpCall(t.ports.tailnet, '/', {
+      headers: t.tailnetHeaders,
+    });
+    expect(page.body).toContain('The answer will be posted on issue #3819.');
+    const reply = {
+      ask: 'fleet-routing',
+      answer: '1',
+      note: 'Start with the pilot',
+    };
+    const post = (path: string, body: unknown) =>
+      httpCall(t.ports.tailnet, path, {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify(body),
+      });
+    const challenge = await post('/api/ask/challenge', reply);
+    expect(challenge.status).toBe(200);
+    const ch = JSON.parse(challenge.body);
+    expect(
+      (
+        await post('/api/ask/answer', {
+          ...reply,
+          nonce: ch.nonce,
+          assertion: makeAssertion(t.key, ch.challenge),
+        })
+      ).status,
+    ).toBe(200);
+    expect(available()).toEqual([]);
+    const before = readFileSync(t.paths.log, 'utf8').trim().split('\n');
+    const tampered = before.map((line) => {
+      const event = JSON.parse(line);
+      if (event.subject !== 'ask:fleet-routing') return line;
+      if (event.op === 'ask') event.links = ['issue:3820'];
+      if (event.op === 'resolve') event.fields.passkey.issue = '3820';
+      return JSON.stringify(event);
+    });
+    const replay = emptyState();
+    foldLines(replay, tampered, {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(replay.subjects['ask:fleet-routing']!.state).toBe('open');
+    const sent: string[][] = [];
+    collect([deskIssues], {
+      paths: t.paths,
+      run: (_command, args) => {
+        sent.push(args);
+        const response = args[1]?.includes('/comments?')
+          ? []
+          : { number: 3819, state: 'open', title: 'Factory hold', labels: [] };
+        return { code: 0, stdout: JSON.stringify(response), stderr: '' };
+      },
+    });
+    const comment = sent.find((args) => args.includes('--method'));
+    expect(comment?.join(' ')).toContain('/issues/3819/comments');
+    expect(comment?.at(-1)).toContain('"answer":"1","option":"Enable now"');
+    expect(comment?.at(-1)).not.toContain('Start with the pilot');
+    expect(available()).toEqual(['3819']);
+    expect(issueAnswerContext(current(t.paths), '3819')).toContain(
+      '"note":"Start with the pilot","via":"passkey"',
+    );
+  });
+
+  test('refuses missing assertion, forged Origin, approval ask, expired challenge, note edit, UV off, and wrong ask', async () => {
+    const t = await setup();
+
+    // Missing assertion (agent case) -> refused & logged, changes nothing.
+    const noAssertion = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+    });
+    expect(noAssertion.status).toBe(400);
+    expect(t.refusals.length).toBeGreaterThan(0);
+
+    // Forged Origin (even with valid Host header) -> 403 (G6 B).
+    const badOrigin = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: { ...t.tailnetHeaders, Origin: 'https://mac.example.ts.net' },
+      body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // Approval ask -> 403 (G6 condition 6).
+    const approvalCh = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({ ask: 'prod-deploy', answer: '1' }),
+    });
+    expect(approvalCh.status).toBe(403);
+
+    // Expired challenge (> 2 minutes) -> 410.
+    const expCh = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    t.advance(121_000);
+    const expRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        nonce: expCh.nonce,
+        assertion: makeAssertion(t.key, expCh.challenge),
+      }),
+    });
+    expect(expRes.status).toBe(410);
+
+    // Note changed after signing -> 400.
+    const noteCh = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({
+            ask: 'fleet-routing',
+            answer: '1',
+            note: 'Original',
+          }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const noteRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        note: 'Tampered',
+        nonce: noteCh.nonce,
+        assertion: makeAssertion(t.key, noteCh.challenge),
+      }),
+    });
+    expect(noteRes.status).toBe(400);
+
+    // UV off -> 403.
+    const uvCh = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const uvRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        nonce: uvCh.nonce,
+        assertion: makeAssertion(t.key, uvCh.challenge, { flags: 0x01 }),
+      }),
+    });
+    expect(uvRes.status).toBe(403);
+
+    // Assertion signed for ack-notice replayed against fleet-routing -> 403.
+    const chA = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'ack-notice', answer: 'ack' }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const chB = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const crossAsk = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        nonce: chB.nonce,
+        assertion: makeAssertion(t.key, chA.challenge),
+      }),
+    });
+    expect(crossAsk.status).toBe(403);
+
+    // Nothing was written to events.jsonl.
+    expect(readFileSync(t.paths.log, 'utf8').trim().split('\n')).toHaveLength(
+      4,
+    );
+    expect(t.notices).toEqual([]);
+  });
+
+  test('caps outstanding challenges at 20 (oldest dropped) and rate-limits refusal logs (G6 B)', async () => {
+    const t = await setup();
+    const nonces: string[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const res = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+      });
+      expect(res.status).toBe(200);
+      nonces.push((JSON.parse(res.body) as { nonce: string }).nonce);
+    }
+    expect(t.answers.pendingCount).toBe(20);
+    // The oldest nonce (index 0) was dropped.
+    const oldest = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        nonce: nonces[0],
+        assertion: {
+          credential_id: 'a',
+          authenticator_data: 'a',
+          client_data_json: 'a',
+          signature: 'a',
+        },
+      }),
+    });
+    expect(oldest.status).toBe(400);
+
+    // Rate-limit refusal logs (configured max 5 per 60s).
+    for (let i = 0; i < 12; i += 1) {
+      await httpCall(t.ports.tailnet, '/api/ask/answer', {
+        method: 'POST',
+        headers: t.tailnetHeaders,
+        body: JSON.stringify({ ask: 'fleet-routing', answer: '1' }),
+      });
+    }
+    expect(t.refusals.length).toBeLessThanOrEqual(5);
+  });
+});

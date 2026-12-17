@@ -1,0 +1,5265 @@
+import {
+  SEATS,
+  FACTORY,
+  PRODUCT,
+  USAGE_POLICY,
+  PROJECT as PROJECT_CONFIG,
+} from '../project.ts';
+import { notifyRoutes, readJob } from '../watch-notify.ts';
+import { ok } from 'node:assert/strict';
+import {
+  chmodSync,
+  existsSync,
+  statSync,
+  mkdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test, vi } from 'vitest';
+import { emptyState, foldLines } from '../fold.ts';
+import { factoryPaths } from '../log.ts';
+import {
+  accountOf,
+  type Accounts,
+  type Entry,
+  type Routes,
+} from '../capacity.ts';
+import { Router } from '../router.ts';
+import {
+  ALLOWED_MODES,
+  BUILDERS,
+  STANDING,
+  closedWork,
+  promptFor,
+  ROUTES,
+  recycle,
+  PROJECT,
+  runArgs,
+  spawnRefusal,
+  fullPath,
+  type Deps,
+  type Inspected,
+  type PaseoAgent,
+} from '../recycle.ts';
+import { sendBehavior } from '../send.ts';
+import { isBuilderRole } from '../builders.ts';
+import { BEGIN, END, ROW } from '../roster.ts';
+import { saveSeatState } from '../seat-state.ts';
+import { MARKER } from '../scratch.ts';
+import type { RunResult } from '../runner.ts';
+import { watchLines } from '../resets/watch.ts';
+import { COLLECTOR_FIELDS } from '../schema.ts';
+import { current } from '../state.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+
+// The replacement tests exercise the route table without a project's timed
+// account policies. Their reservation and cutoff cases have separate tests.
+vi.mock('../project.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../project.ts')>();
+  return {
+    ...actual,
+    USAGE_POLICY: {
+      ...actual.USAGE_POLICY,
+      accounts: undefined,
+      reserved: undefined,
+    },
+    TASK_PROJECT: {
+      ...actual.TASK_PROJECT,
+      maxBuilderSessionsWithoutAccount: undefined,
+    },
+  };
+});
+
+const NOW = '2026-12-01T20:30:00Z';
+const OLD = '3c7d9fd3-3ec5-42c7-9efb-a6b10827ca31';
+const NEW = 'aaaaaaaa-1111-4222-8333-444444444444';
+const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
+const OLD_WORKSPACE = 'wks_00000000000000aa';
+const NEW_WORKSPACE = 'wks_00000000000000bb';
+
+/** Claude Sonnet 5.5 at high thinking in auto mode: a session as most of these tests list it. */
+const SONNET: Entry = {
+  provider: 'claude',
+  model: 'claude-sonnet-5-5',
+  thinking: 'high',
+  mode: 'auto',
+};
+const OPUS: Entry = { ...SONNET, model: 'claude-opus-5-5' };
+/**
+ * The plumbing's table: one Claude entry for every role, as the router started
+ * (issue 3403). The tests of how the job judges, starts and archives use it, so
+ * they do not change with the owner's order; that order is pinned in 'the
+ * capacity router's real table' below, and a test that needs another table
+ * sets `deps.routes`.
+ */
+const ONE_ENTRY: Routes = {
+  reviewer: [OPUS],
+  security: [OPUS],
+  ...Object.fromEntries(BUILDERS.map((role) => [role, [SONNET]])),
+};
+
+interface Options {
+  role?: string;
+  status?: string;
+  task?: string;
+  mode?: string;
+  /** `vendor/model` Paseo lists for the old session (default Claude Sonnet 5.5); null leaves it out. */
+  provider?: string | null;
+  cwd?: string;
+  tokens?: number | null;
+  updated?: string;
+  created?: string;
+  handover?: string | null;
+  events?: object[];
+  mode_?: 'off' | 'dry' | 'on';
+  second?: boolean;
+  runFails?: boolean;
+  archiveFails?: boolean;
+  last?: Record<string, string>;
+  /** The transcript's context size, by agent ID (context.ts): a function, a number for every agent, or null. */
+  context?: number | null | ((id: string) => number | null);
+  /** More listed sessions: the reviewers, the RM, the lead. */
+  others?: {
+    id: string;
+    role: string;
+    status?: string;
+    cwd?: string;
+    workspaceId?: string;
+    /** The team label (default shop); null leaves it off. */
+    team?: string | null;
+    /** The session that started this one (`paseo.parent-agent-id`): a child, not a seat. */
+    parent?: string;
+    task?: string;
+    /** `vendor/model` Paseo lists for it (default: its role's entry in ONE_ENTRY, else Claude Sonnet 5.5). */
+    provider?: string;
+  }[];
+  /** Sessions the second `paseo ls` shows and the first did not (started by hand meanwhile). */
+  appearLater?: { id: string; role: string; status?: string; cwd?: string }[];
+  lsFails?: boolean;
+  /** The second `paseo ls` exits 0 with nothing on stdout. */
+  emptyList?: boolean;
+  /** The session the roster names for the role; null leaves the row out. */
+  rosterId?: string | null;
+  /** `paseo inspect` shows the session archived. */
+  archived?: boolean;
+  /** What the second `paseo ls` shows as the old session's status. */
+  laterStatus?: string;
+  /** The first listing on which laterStatus takes effect (defaults to the second). */
+  statusChangesOnList?: number;
+  unlabelledDesk?: boolean;
+  /** What `paseo inspect` answers instead of the session. */
+  inspect?: RunResult;
+  /** `paseo inspect` fails for this session. */
+  inspectFailsFor?: string;
+  /** Fields of `paseo inspect`'s answer that differ for one session. */
+  inspectedBy?: Record<string, Partial<Inspected>>;
+  /** Processes on this machine beside the job's own: argv, and the environment `ps -E` shows (absent: hidden, as Apple's shells hide it). */
+  processes?: { pid: number; ppid: number; argv: string; env?: string }[];
+  /** `ps` fails, or shows no environment even for the job itself. */
+  ps?: 'fails' | 'noenv';
+  /** `paseo workspace create` fails. */
+  workspaceFails?: boolean;
+  /** `paseo workspace archive` fails. */
+  workspaceArchiveFails?: boolean;
+  /** The workspace the old session runs in (`paseo ls`); null: the listing names none. */
+  oldWorkspace?: string | null;
+  /** What `paseo workspace create` answers as the workspace ID (default: a fresh one). */
+  createAnswers?: unknown;
+  /** `paseo workspace ls` fails. */
+  workspaceListFails?: boolean;
+  /** The folder `paseo workspace ls` shows for the old workspace (default: the session's own). */
+  oldWorkspaceFolder?: string;
+  /** The main checkout is not the old session's worktree (the default: it is). */
+  checkoutElsewhere?: boolean;
+}
+
+function setup(options: Options = {}) {
+  const home = testTempDir('shop-recycle-');
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const program = testTempDir('shop-program-');
+  mkdirSync(join(program, 'handover'));
+  mkdirSync(join(home, 'handover'));
+  saveSeatState(home, []);
+  mkdirSync(join(program, 'shop-backend'));
+  // Use G5 for shared standing-seat behavior.
+  const role = options.role ?? 'reviewer';
+  if (options.handover !== null)
+    writeFileSync(
+      join(
+        Object.hasOwn(STANDING, role) || role === 'lead' ? home : program,
+        'handover',
+        `${STANDING[role as keyof typeof STANDING]?.role ?? role}.md`,
+      ),
+      options.handover ??
+        'RECYCLE-OK issue:790 2026-12-01T20:10:00Z\n\nbody that must never reach the prompt\n',
+    );
+  if (options.last)
+    writeFileSync(
+      join(home, 'recycle-last.json'),
+      JSON.stringify(options.last),
+    );
+  const rosterId = options.rosterId === undefined ? OLD : options.rosterId;
+  writeFileSync(
+    join(home, 'roster.md'),
+    [
+      '## Roster',
+      BEGIN,
+      '| Role | Agent ID | Model |',
+      '| --- | --- | --- |',
+      `| Lead | ${role === 'lead' ? OLD : LEAD} | Claude |`,
+      ...(['reviewer', 'security', 'backend-a', 'platform'].includes(role) &&
+      rosterId
+        ? [`| ${ROW[role]} | ${rosterId} | Claude |`]
+        : []),
+      END,
+      '',
+    ].join('\n'),
+  );
+  const agent: PaseoAgent = {
+    id: OLD,
+    name: 'SHOP backend expert A (Claude)',
+    status: options.status ?? 'idle',
+    labels: {
+      team: PROJECT_CONFIG.team,
+      ...(options.unlabelledDesk ? {} : { role }),
+      ...(options.task ? { task: options.task } : {}),
+    },
+    ...(options.provider === null
+      ? {}
+      : { provider: options.provider ?? 'claude/claude-sonnet-5-5' }),
+    ...(options.oldWorkspace === null
+      ? {}
+      : { workspaceId: options.oldWorkspace ?? OLD_WORKSPACE }),
+  };
+  // The lead's own session is always listed beside the replaced one.
+  const listed: PaseoAgent[] = [
+    agent,
+    role === 'lead'
+      ? {
+          id: LEAD,
+          name: 'reviewer',
+          status: 'idle',
+          labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
+          provider: 'claude/claude-opus-5-5',
+        }
+      : {
+          id: LEAD,
+          name: 'lead',
+          status: 'idle',
+          labels: { team: PROJECT_CONFIG.team, role: 'lead' },
+        },
+  ];
+  if (options.second)
+    listed.push({ ...agent, id: 'bbbbbbbb-1111-4222-8333-444444444444' });
+  for (const other of options.others ?? [])
+    listed.push({
+      id: other.id,
+      name: other.role,
+      status: other.status ?? 'idle',
+      cwd: other.cwd?.replace(/^PROGRAM\//, `${program}/`),
+      labels: {
+        ...(other.team === null
+          ? {}
+          : { team: other.team ?? PROJECT_CONFIG.team }),
+        ...(other.role ? { role: other.role } : {}),
+        ...(other.parent ? { 'paseo.parent-agent-id': other.parent } : {}),
+        ...(other.task ? { task: other.task } : {}),
+      },
+      ...(other.workspaceId ? { workspaceId: other.workspaceId } : {}),
+      provider:
+        other.provider ??
+        `claude/${(Object.hasOwn(ONE_ENTRY, other.role) ? ONE_ENTRY[other.role]![0]! : SONNET).model}`,
+    });
+  const inspected: Inspected = {
+    Id: OLD,
+    Name: agent.name,
+    Mode: options.mode ?? 'auto',
+    Model: 'claude-sonnet-5-5',
+    Cwd: options.cwd ?? `${program}/shop-backend`,
+    Archived: options.archived ?? false,
+    CreatedAt:
+      options.created ??
+      (isBuilderRole(role) ? '2026-12-01T18:00:00Z' : '2026-12-01T08:00:00Z'),
+    UpdatedAt: options.updated ?? '2026-12-01T20:12:00Z',
+    LastUsage:
+      options.tokens === null
+        ? {}
+        : { ContextWindowUsedTokens: options.tokens ?? 1000 },
+  };
+  agent.cwd = inspected.Cwd;
+  const calls: string[][] = [];
+  let lists = 0;
+  let deskProvider: string | undefined;
+  const archivedIds = new Set<string>();
+  const run = (command: string, args: string[]): RunResult => {
+    calls.push([command, ...args]);
+    const ok = (stdout: string): RunResult => ({ code: 0, stdout, stderr: '' });
+    if (command === 'gh' && args[0] === 'api' && args[1]?.includes('/pulls?'))
+      return ok('[]');
+    if (command === process.execPath) return ok('roster rewritten');
+    if (command === 'ps') {
+      // The worker's own row is real, so every made-up pid here is above any
+      // real one (Linux stops at 2^22): a clash would replace this row.
+      if (options.ps === 'fails') return { code: 1, stdout: '', stderr: 'no' };
+      const rows = [
+        {
+          pid: process.pid,
+          ppid: 1,
+          argv: 'node factory recycle',
+          env: options.ps === 'noenv' ? undefined : 'PATH=/bin HOME=/h',
+        },
+        ...(options.processes ?? []),
+      ];
+      const withEnv = args[0].includes('E');
+      return ok(
+        rows
+          .map((row) =>
+            withEnv
+              ? `${row.pid} ${row.argv}${row.env ? ` ${row.env}` : ''}`
+              : `  ${row.pid}  ${row.ppid} ${row.argv}`,
+          )
+          .join('\n'),
+      );
+    }
+    if (args[0] === 'ls') {
+      lists += 1;
+      if (lists > 1 && options.emptyList) return ok('');
+      if (lists > 1 && options.lsFails)
+        return { code: 1, stdout: '', stderr: 'no' };
+      return ok(
+        JSON.stringify([
+          ...listed
+            .filter((one) => !archivedIds.has(one.id))
+            .map((one) =>
+              lists >= (options.statusChangesOnList ?? 2) &&
+              one.id === OLD &&
+              options.laterStatus
+                ? { ...one, status: options.laterStatus }
+                : one,
+            ),
+          ...(deskProvider && !archivedIds.has(NEW)
+            ? [
+                {
+                  ...agent,
+                  id: NEW,
+                  provider: deskProvider,
+                  status: 'idle',
+                  labels: { ...agent.labels, role },
+                  workspaceId: NEW_WORKSPACE,
+                },
+              ]
+            : []),
+          ...(lists > 1
+            ? (options.appearLater ?? []).map((other) => ({
+                id: other.id,
+                name: other.role,
+                status: other.status ?? 'idle',
+                cwd: other.cwd === 'SAME' ? inspected.Cwd : other.cwd,
+                labels: { team: PROJECT_CONFIG.team, role: other.role },
+              }))
+            : []),
+        ]),
+      );
+    }
+    if (args[0] === 'inspect') {
+      if (args[1] === options.inspectFailsFor)
+        return { code: 1, stdout: '', stderr: 'AGENT_NOT_FOUND' };
+      return (
+        options.inspect ??
+        ok(JSON.stringify({ ...inspected, ...options.inspectedBy?.[args[1]!] }))
+      );
+    }
+    if (args[0] === 'workspace' && args[1] === 'ls')
+      return options.workspaceListFails
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : ok(
+            JSON.stringify([
+              {
+                workspaceId: OLD_WORKSPACE,
+                cwd: options.oldWorkspaceFolder ?? inspected.Cwd,
+              },
+              { workspaceId: NEW_WORKSPACE, cwd: inspected.Cwd },
+            ]),
+          );
+    if (args[0] === 'workspace' && args[1] === 'create')
+      return options.workspaceFails
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : ok(
+            JSON.stringify({
+              workspaceId:
+                'createAnswers' in options
+                  ? options.createAnswers
+                  : NEW_WORKSPACE,
+              project: PRODUCT.paseoProject,
+            }),
+          );
+    if (args[0] === 'workspace' && args[1] === 'archive')
+      return options.workspaceArchiveFails
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : ok('');
+    if (args[0] === 'run') {
+      if (options.runFails) return { code: 1, stdout: '', stderr: 'no' };
+      if (role === 'lead') deskProvider = args[args.indexOf('--provider') + 1];
+      return ok(JSON.stringify({ id: NEW }));
+    }
+    if (args[0] === 'send') return ok('');
+    if (args[0] === 'archive') {
+      if (options.archiveFails) return { code: 1, stdout: '', stderr: 'no' };
+      // Paseo's list no longer shows an archived session.
+      archivedIds.add(args[1]!);
+      return ok('');
+    }
+    throw new Error(`unexpected ${args.join(' ')}`);
+  };
+  const state = emptyState();
+  const lines = (
+    options.events ?? [
+      {
+        subject: 'issue:790',
+        state: 'closed',
+        by: 'collector:backlog',
+      },
+    ]
+  ).map((event) =>
+    JSON.stringify({ v: 1, ts: '2026-12-01T10:00:00Z', op: 'set', ...event }),
+  );
+  foldLines(state, lines);
+  // A test that names its events can have the job write to them: the log has them too.
+  if (options.events)
+    writeFileSync(paths.log, lines.map((line) => `${line}\n`).join(''));
+  const out: string[] = [];
+  const deps: Deps = {
+    paths,
+    run,
+    now: () => new Date(NOW),
+    mode: options.mode_ ?? 'on',
+    program,
+    roots: [program],
+    scratch: join(program, 'scratch-root'),
+    checkout: join(
+      program,
+      options.checkoutElsewhere ? 'main' : 'shop-backend',
+    ),
+    routes: ONE_ENTRY,
+    context:
+      options.context === undefined
+        ? undefined
+        : typeof options.context === 'function'
+          ? options.context
+          : () => options.context as number | null,
+    roster: { command: process.execPath, args: ['roster', '--write'] },
+    out: (line) => out.push(line),
+  };
+  return { deps, state, calls, out, program, paths };
+}
+
+const mutating = (calls: string[][]) =>
+  calls.filter((call) => call[1] === 'run' || call[1] === 'archive');
+
+test.each(['ci-tests', 'dispatcher'])(
+  'refuses to recycle retired seat %s',
+  (role) => {
+    const t = setup({ role, handover: null });
+    writeFileSync(
+      join(t.paths.root, 'handover', `${role}.md`),
+      'RECYCLE-OK issue:790 2026-12-01T20:10:00Z\n',
+    );
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(t.out).toContain(
+      `REFUSED: ${role}: retired roles cannot be recycled`,
+    );
+    expect(mutating(t.calls)).toEqual([]);
+  },
+);
+
+describe('who is due', () => {
+  test('an idle standing session with a fresh line: replaced, new first', () => {
+    const t = setup();
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const order = mutating(t.calls).map((call) => call[1]);
+    expect(order).toEqual(['run', 'archive']);
+    expect(t.out.join('\n')).toContain('aaaaaaaa');
+    expect(current(t.paths).subjects['agent:g5'].notes).toBe(1);
+  });
+
+  test('a fresh session does not inherit its predecessor’s line: it is not due until it writes its own', () => {
+    // The successor was created after the line was written.
+    const t = setup({ created: '2026-12-01T20:11:00Z' });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain("its predecessor's");
+  });
+
+  test('after the archive the roster is regenerated, and a failure of that is said, not fatal', () => {
+    const t = setup();
+    recycle(t.deps, t.state);
+    const order = t.calls.map((call) =>
+      call[0] === process.execPath ? 'roster' : call[1],
+    );
+    const archive = order.indexOf('archive');
+    expect(archive).toBeGreaterThan(-1);
+    expect(order[archive + 1]).toBe('roster');
+    expect(t.out.join('\n')).toContain('roster regenerated');
+  });
+
+  test('a worktree that walks out of the roots by .. or a symlink is refused', () => {
+    const t = setup();
+    const outside = testTempDir('shop-outside-');
+    const root = testTempDir('shop-root-');
+    symlinkSync(outside, join(root, 'link'));
+    t.deps.roots = [root];
+    const viaLink = setup({ cwd: join(root, 'link') });
+    viaLink.deps.roots = [root];
+    expect(recycle(viaLink.deps, viaLink.state)).toBe('refused');
+    const dotdot = setup({ cwd: `${root}/../${outside.split('/').pop()}` });
+    dotdot.deps.roots = [root];
+    expect(recycle(dotdot.deps, dotdot.state)).toBe('refused');
+    expect(mutating(viaLink.calls)).toEqual([]);
+  });
+
+  test('the command is the reviewed defaults and nothing else: no copied mode, no extra flags', () => {
+    const t = setup();
+    recycle(t.deps, t.state);
+    const run = t.calls.find((call) => call[1] === 'run')!;
+    const flags = run.filter((arg) => arg.startsWith('--'));
+    expect(flags).toEqual([
+      '--no-wait',
+      '--title',
+      '--provider',
+      '--thinking',
+      '--mode',
+      '--workspace',
+      '--label',
+      '--label',
+      '--label',
+      '--env',
+      '--env',
+      '--json',
+    ]);
+    // The scratch root the session is told to use, made with its marker.
+    expect(run).toContain(`FACTORY_SCRATCH=${t.deps.scratch}`);
+    expect(existsSync(join(t.deps.scratch, MARKER))).toBe(true);
+    // The role's entry in the table, never the old session's mode or model.
+    expect(run[run.indexOf('--mode') + 1]).toBe(SONNET.mode);
+    expect(run[run.indexOf('--provider') + 1]).toBe(
+      `${OPUS.provider}/${OPUS.model}`,
+    );
+    // The session runs in the workspace opened for it, not in a folder of its own.
+    expect(run[run.indexOf('--workspace') + 1]).toBe(NEW_WORKSPACE);
+    expect(run).not.toContain('--cwd');
+  });
+
+  test('a scratch root that cannot be trusted is said so and the session starts without FACTORY_SCRATCH', () => {
+    const t = setup();
+    mkdirSync(t.deps.scratch, { recursive: true });
+    writeFileSync(join(t.deps.scratch, 'mine.txt'), 'x');
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const run = t.calls.find((call) => call[1] === 'run')!;
+    expect(run.some((arg) => arg.startsWith('FACTORY_SCRATCH='))).toBe(false);
+    expect(t.out.join('\n')).toContain('no scratch root for the new session');
+    // The folder is left as it was: no marker is put into a folder with things in it.
+    expect(existsSync(join(t.deps.scratch, MARKER))).toBe(false);
+  });
+
+  test('a dry pass makes no scratch root', () => {
+    const t = setup({ mode_: 'dry' });
+    recycle(t.deps, t.state);
+    expect(existsSync(t.deps.scratch)).toBe(false);
+  });
+
+  test('the workspace opens first, on the worktree and in the team project', () => {
+    const t = setup();
+    recycle(t.deps, t.state);
+    const opened = t.calls.findIndex((call) => call[1] === 'workspace');
+    const created = t.calls.findIndex((call) => call[1] === 'run');
+    expect(t.calls[opened]).toEqual([
+      'paseo',
+      'workspace',
+      'create',
+      '--isolation',
+      'local',
+      '--path',
+      `${t.program}/shop-backend`,
+      '--project',
+      PROJECT,
+      '--title',
+      'SHOP reviewer',
+      '--json',
+    ]);
+    expect(PROJECT).toBe(PRODUCT.paseoProjectId);
+    expect(opened).toBeLessThan(created);
+  });
+
+  test('the prompt is fixed text and paths: handover contents never reach it', () => {
+    const t = setup();
+    recycle(t.deps, t.state);
+    const prompt = t.calls.find((call) => call[1] === 'run')!.at(-2)!;
+    expect(prompt).toBe(promptFor('reviewer', t.paths.root, 'g5.md'));
+    expect(prompt).not.toContain('must never reach');
+    expect(prompt).toContain(
+      `Read AGENTS.md at the root of your checkout, then docs/agents/README.md and ${t.paths.root}/handover/g5.md. Run crewmill roster for current seats.`,
+    );
+    expect(prompt).toContain(
+      'Remove the RECYCLE-OK first line of that handover, then take up the work it names.',
+    );
+    // Replaced by checkout AGENTS.md: a successor must not follow the old rules.
+    expect(prompt).not.toMatch(/operating-model|train-failure|\bRM\b/);
+    expect(runArgs('reviewer', '/p', 'N').at(-1)).toBe(
+      promptFor('reviewer', '/p'),
+    );
+  });
+
+  test.each([
+    ['lead', 'a gate or lead role'],
+    ['rm', 'a gate or lead role'],
+    ['g5', 'a gate or lead role'],
+    ['g6', 'a gate or lead role'],
+    ['auditor', 'an unknown role'],
+  ])('%s is never recycled (%s)', (role) => {
+    const t = setup({ role });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect([...BUILDERS]).not.toContain(role);
+  });
+
+  test.each([
+    ['a running agent', { status: 'running' }],
+    ['a handover with no line', { handover: 'plain\n' }],
+    ['no handover file', { handover: null }],
+    [
+      'a stale line from the previous task (the agent worked on after it)',
+      {
+        updated: '2026-12-01T20:29:00Z',
+        handover: 'RECYCLE-OK issue:790 2026-12-01T09:00:00Z\n',
+      },
+    ],
+  ])('%s is not due', (_, options) => {
+    const t = setup(options as Options);
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+});
+
+// The lead (2026-12-04): a session that hands over in the middle of a task is
+// replaced too, once it is idle and nothing of its own would die with it.
+describe('a mid-task handover', () => {
+  const open = [
+    { subject: 'issue:790', state: 'open', by: 'collector:backlog' },
+  ];
+  const host = {
+    pid: 4200500,
+    ppid: 1,
+    argv: '/fixture/alex/.local/bin/claude --output-format stream-json --mcp playwright test vitest',
+    env: `PATH=/bin PASEO_AGENT_ID=${OLD}`,
+  };
+  const own = (argv: string, env = true) => [
+    host,
+    // The tool shell hides its environment: the session is found through its parent.
+    { pid: 4200501, ppid: 4200500, argv: '/bin/zsh -c source snapshot' },
+    {
+      pid: 4200502,
+      ppid: 4200501,
+      argv,
+      env: env
+        ? `PATH=/bin PASEO_AGENT_ID=${OLD} TOKEN=never-shown`
+        : undefined,
+    },
+  ];
+
+  test('an idle session with a fresh line for open work is replaced, new first', () => {
+    const t = setup({ events: open, processes: [host] });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(mutating(t.calls).map((call) => call[1])).toEqual([
+      'run',
+      'archive',
+    ]);
+  });
+
+  test('its live claim goes to the new session', () => {
+    const t = setup({
+      events: [
+        ...open,
+        {
+          subject: 'issue:790',
+          by: 'g5:3c7d9fd3',
+          fields: {
+            claimed_by: 'g5:3c7d9fd3',
+            claim_until: '2026-12-01T21:00:00Z',
+          },
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(current(t.paths).subjects['issue:790'].fields).toMatchObject({
+      claimed_by: 'g5:aaaaaaaa',
+      claim_until: '2026-12-02T00:30:00Z',
+    });
+  });
+
+  test('a claim stays where it is when the old session could not be archived', () => {
+    const t = setup({
+      archiveFails: true,
+      events: [
+        ...open,
+        {
+          subject: 'issue:790',
+          by: 'g5:3c7d9fd3',
+          fields: {
+            claimed_by: 'g5:3c7d9fd3',
+            claim_until: '2026-12-01T21:00:00Z',
+          },
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(current(t.paths).subjects['issue:790'].fields.claimed_by).toBe(
+      'g5:3c7d9fd3',
+    );
+  });
+
+  test.each([
+    [
+      'a heavy run waiting for its place',
+      own('bash scripts/program/heavy.sh pnpm pr:check', false),
+    ],
+    ['a remote test', own('bash scripts/program/remote-test.sh b web', false)],
+    ['Vitest', own('node ./node_modules/.bin/../vitest/vitest.mjs run')],
+    ['a Vitest worker', own('node (vitest 3)')],
+    ['Playwright', own('node /w/node_modules/@playwright/test/cli.js test')],
+    ['pr:check', own('node /opt/homebrew/bin/pnpm pr:check')],
+  ])('not while %s of its own is alive', (_, processes) => {
+    for (const events of [open, undefined]) {
+      const t = setup({ events, processes });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      const said = t.out.join('\n');
+      expect(said).toMatch(/not due: reviewer .*\(pid 4200502\)/);
+      // `ps -E` shows environments: none of one is ever printed.
+      expect(said).not.toContain('never-shown');
+    }
+  });
+
+  test.each([
+    [
+      'another session’s Vitest run',
+      [
+        {
+          pid: 4200600,
+          ppid: 1,
+          argv: 'node /w/vitest.mjs run',
+          env: 'PATH=/bin PASEO_AGENT_ID=bbbbbbbb-1111-4222-8333-444444444444',
+        },
+      ],
+    ],
+    [
+      'its own tool servers and waiting shells',
+      [
+        ...own('npm exec @playwright/mcp@latest'),
+        {
+          pid: 4200503,
+          ppid: 4200500,
+          argv: '/bin/zsh -c for i in 1 2; do pgrep vitest; done',
+        },
+      ],
+    ],
+  ])('%s does not hold it', (_, processes) => {
+    const t = setup({ events: open, processes });
+    expect(recycle(t.deps, t.state)).toBe('done');
+  });
+
+  test('an agent ID in a command line is not the session’s: only the environment says whose a process is', () => {
+    const t = setup({
+      events: open,
+      processes: [
+        {
+          pid: 4200700,
+          ppid: 1,
+          argv: `node /w/vitest.mjs run -t PASEO_AGENT_ID=${OLD} here`,
+          env: 'PATH=/bin',
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+  });
+
+  test('another value that quotes an ID cannot hide the session’s own run', () => {
+    const t = setup({
+      events: open,
+      processes: [
+        {
+          pid: 4200700,
+          ppid: 1,
+          argv: 'node /w/vitest.mjs run',
+          env: `NOTE=see PASEO_AGENT_ID=bbbbbbbb-1111-4222-8333-444444444444 PATH=/bin PASEO_AGENT_ID=${OLD}`,
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test.each([
+    ['the process list fails', 'fails'],
+    ['the process list shows no environments', 'noenv'],
+  ] as const)('nothing is replaced when %s', (_, ps) => {
+    const t = setup({ events: open, ps });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain('the process list could not be read');
+  });
+});
+
+describe('what it refuses', () => {
+  test('a mode outside the reviewed list, a worktree outside the roots', () => {
+    const mode = setup({ mode: 'bypassPermissions' });
+    expect(recycle(mode.deps, mode.state)).toBe('refused');
+    expect(mutating(mode.calls)).toEqual([]);
+    const cwd = setup({ cwd: '/fixture/alex/else' });
+    expect(recycle(cwd.deps, cwd.state)).toBe('refused');
+    expect(mutating(cwd.calls)).toEqual([]);
+  });
+
+  test('two live sessions for one role, and a role recycled under 30 minutes ago', () => {
+    const two = setup({ second: true });
+    expect(recycle(two.deps, two.state)).toBe('idle');
+    expect(mutating(two.calls)).toEqual([]);
+    const recent = setup({ last: { reviewer: '2026-12-01T20:10:00.000Z' } });
+    expect(recycle(recent.deps, recent.state)).toBe('idle');
+    expect(mutating(recent.calls)).toEqual([]);
+    const old = setup({ last: { reviewer: '2026-12-01T19:00:00.000Z' } });
+    expect(recycle(old.deps, old.state)).toBe('done');
+  });
+
+  test('a new session that does not start archives nothing', () => {
+    const t = setup({ runFails: true });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+  });
+
+  test('an archive that fails is reported, not hidden', () => {
+    const t = setup({ archiveFails: true });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(t.out.join('\n')).toContain('archive it by hand');
+  });
+});
+
+describe('no second session of a role or in a worktree', () => {
+  const LATER = 'cccccccc-1111-4222-8333-444444444444';
+
+  test('a live session of the role started since the first read stops the run, and nothing is changed', () => {
+    const t = setup({ appearLater: [{ id: LATER, role: 'reviewer' }] });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      'REFUSED: reviewer: another live reviewer session cccccccc exists',
+    );
+  });
+
+  test('a live session of any role in the same worktree stops it', () => {
+    // The newcomer is a designer in the old agent's own worktree ('SAME').
+    // A standing role in the shared main checkout checks only its role: here
+    // its worktree is its own.
+    const same = setup({
+      checkoutElsewhere: true,
+      appearLater: [{ id: LATER, role: 'design', cwd: 'SAME' }],
+    });
+    expect(recycle(same.deps, same.state)).toBe('idle');
+    expect(mutating(same.calls)).toEqual([]);
+    expect(same.out.join('\n')).toContain(
+      'REFUSED: reviewer: another live session cccccccc (design) works in',
+    );
+  });
+
+  test('"~" is expanded before the worktrees are compared', () => {
+    const old = {
+      id: OLD,
+      name: 'old',
+      status: 'idle',
+      labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
+    };
+    const listed = (cwd: string) => [
+      old,
+      {
+        id: LATER,
+        name: 'x',
+        status: 'idle',
+        cwd,
+        labels: { team: PROJECT_CONFIG.team, role: 'design' },
+      },
+    ];
+    const expand = (path: string) => fullPath(path, '/fixture/alex');
+    expect(
+      spawnRefusal(
+        listed('~/wt/one'),
+        'reviewer',
+        '/fixture/alex/wt/one',
+        OLD,
+        expand,
+      ),
+    ).toContain('another live session cccccccc (design)');
+    expect(
+      spawnRefusal(
+        listed('~/wt/two'),
+        'reviewer',
+        '/fixture/alex/wt/one',
+        OLD,
+        expand,
+      ),
+    ).toBeNull();
+    expect(fullPath('~/a b', '/fixture/alex')).toBe('/fixture/alex/a b');
+    expect(fullPath('/abs/~/x', '/fixture/alex')).toBe('/abs/~/x');
+    expect(fullPath('~other/x', '/fixture/alex')).toBe('~other/x');
+  });
+
+  test('a symlinked spelling of the worktree is the same worktree', () => {
+    const real = testTempDir('shop-real-');
+    const link = join(testTempDir('shop-link-'), 'wt');
+    symlinkSync(real, link);
+    const list = [
+      {
+        id: OLD,
+        name: 'old',
+        status: 'idle',
+        labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
+      },
+      {
+        id: LATER,
+        name: 'x',
+        status: 'idle',
+        cwd: link,
+        labels: { team: PROJECT_CONFIG.team, role: 'design' },
+      },
+    ];
+    expect(spawnRefusal(list, 'reviewer', real, OLD)).toContain(
+      'another live session cccccccc (design)',
+    );
+  });
+
+  test('a list that does not show the session being replaced, or an empty answer, never starts anything', () => {
+    expect(spawnRefusal([], 'reviewer', '/w', OLD)).toContain('does not show');
+    const empty = setup({ emptyList: true });
+    expect(recycle(empty.deps, empty.state)).toBe('idle');
+    expect(mutating(empty.calls)).toEqual([]);
+    expect(empty.out.join('\n')).toContain(
+      'the session list could not be read',
+    );
+  });
+
+  test('a closed session of the role, or a live one elsewhere, does not stop it; an unreadable list does', () => {
+    const fine = setup({
+      appearLater: [
+        { id: LATER, role: 'reviewer', status: 'closed' },
+        {
+          id: 'dddddddd-1111-4222-8333-444444444444',
+          role: 'design',
+          cwd: '/elsewhere',
+        },
+      ],
+    });
+    expect(recycle(fine.deps, fine.state)).toBe('done');
+    const unreadable = setup({ lsFails: true });
+    expect(recycle(unreadable.deps, unreadable.state)).toBe('idle');
+    expect(mutating(unreadable.calls)).toEqual([]);
+    expect(unreadable.out.join('\n')).toContain(
+      'the session list could not be read',
+    );
+  });
+
+  test('dry mode refuses the same way', () => {
+    const t = setup({
+      mode_: 'dry',
+      appearLater: [{ id: LATER, role: 'reviewer' }],
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(t.out.join('\n')).not.toContain('DRY: would archive');
+  });
+});
+
+describe('modes and the token notice', () => {
+  test('off calls nothing, dry prints the command and changes nothing', () => {
+    const off = setup({ mode_: 'off' });
+    expect(recycle(off.deps, off.state)).toBe('off');
+    expect(off.calls).toEqual([]);
+    const dry = setup({ mode_: 'dry' });
+    expect(recycle(dry.deps, dry.state)).toBe('dry');
+    expect(mutating(dry.calls)).toEqual([]);
+    expect(dry.out.join('\n')).toContain('DRY: would archive 3c7d9fd3');
+  });
+
+  test('over 300k a standing session only gets a notice', () => {
+    const t = setup({ context: 310_000, handover: 'no line here\n' });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      'agent:g5 (session 3c7d9fd3) has 310k tokens',
+    );
+    const fields = current(t.paths).subjects['agent:g5'].fields;
+    expect(fields.recycle_due).toBe('tokens');
+    expect(fields.context_k).toBe(310);
+  });
+
+  test('a builder is never measured: no notice however large, and an old one is cleared (issue 3501)', () => {
+    const t = setup({
+      role: 'backend-a',
+      status: 'running',
+      context: 900_000,
+      events: [
+        {
+          subject: 'agent:backend-a',
+          by: 'collector:recycle',
+          fields: {
+            recycle_due: 'tokens',
+            context_k: 310,
+            context_agent: OLD.slice(0, 8),
+          },
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).not.toContain('over the notice');
+    const fields = current(t.paths).subjects['agent:backend-a'].fields;
+    expect(fields.recycle_due ?? null).toBeNull();
+    expect(fields.context_k ?? null).toBeNull();
+    expect(fields.context_agent ?? null).toBeNull();
+  });
+
+  test('under the threshold there is no notice, and an unmeasured agent says so', () => {
+    const under = setup({ tokens: 299_000, handover: 'no line here\n' });
+    recycle(under.deps, under.state);
+    expect(under.out.join('\n')).not.toContain('over the notice');
+    expect(current(under.paths).subjects['agent:g5']).toBeUndefined();
+    const none = setup({ tokens: null, handover: 'no line here\n' });
+    recycle(none.deps, none.state);
+    expect(none.out.join('\n')).toContain('context size is not available');
+  });
+
+  test('the transcript measure wins over the CLI, and a read that fails leaves a recorded notice alone', () => {
+    const t = setup({
+      tokens: 1000,
+      context: 320_000,
+      handover: 'no line here\n',
+    });
+    recycle(t.deps, t.state);
+    expect(current(t.paths).subjects['agent:g5'].fields.recycle_due).toBe(
+      'tokens',
+    );
+    // The next run cannot read the transcript and the CLI has nothing: unmeasured, not cleared.
+    const again = setup({
+      tokens: null,
+      context: null,
+      handover: 'no line here\n',
+    });
+    again.deps.paths = t.paths;
+    recycle(again.deps, current(t.paths));
+    expect(current(t.paths).subjects['agent:g5'].fields.recycle_due).toBe(
+      'tokens',
+    );
+  });
+
+  test('two live sessions of a role give one record: the larger, named, and stable run to run', () => {
+    const REVIEWER_A = 'a2222222-1111-4222-8333-444444444444';
+    const REVIEWER_B = 'a3333333-1111-4222-8333-444444444444';
+    const sizes: Record<string, number> = {
+      [REVIEWER_A]: 120_000,
+      [REVIEWER_B]: 340_000,
+    };
+    const first = setup({
+      role: 'security',
+      context: (id) => sizes[id] ?? null,
+      handover: 'no line here\n',
+      others: [
+        { id: REVIEWER_A, role: 'reviewer' },
+        { id: REVIEWER_B, role: 'reviewer' },
+      ],
+    });
+    recycle(first.deps, first.state);
+    const events = () =>
+      readFileSync(first.paths.log, 'utf8').trim().split('\n').length;
+    const fields = () => current(first.paths).subjects['agent:g5'].fields;
+    expect(fields()).toMatchObject({
+      recycle_due: 'tokens',
+      context_k: 340,
+      context_agent: 'a3333333',
+    });
+    expect(first.out.join('\n')).toContain('(session a3333333) has 340k');
+    const before = events();
+    // Listed in the other order, and run again: nothing flips, nothing is written.
+    first.deps.run = ((run) => (command: string, args: string[]) => {
+      const result = run(command, args);
+      return args[0] === 'ls'
+        ? {
+            ...result,
+            stdout: JSON.stringify(
+              (JSON.parse(result.stdout) as unknown[]).reverse(),
+            ),
+          }
+        : result;
+    })(first.deps.run);
+    recycle(first.deps, current(first.paths));
+    expect(events()).toBe(before);
+    // The big one is archived: the small one is the role's reading, and the notice clears.
+    sizes[REVIEWER_B] = 0;
+    delete sizes[REVIEWER_B];
+    recycle(first.deps, current(first.paths));
+    expect(fields().recycle_due ?? null).toBeNull();
+    expect(fields().context_agent ?? null).toBeNull();
+  });
+
+  test('a role with no live session keeps no notice: the record is cleared, not left naming an archived session', () => {
+    const REVIEWER = 'a2222222-1111-4222-8333-444444444444';
+    const first = setup({
+      role: 'security',
+      context: () => 350_000,
+      handover: 'no line here\n',
+      others: [{ id: REVIEWER, role: 'reviewer' }],
+    });
+    recycle(first.deps, first.state);
+    expect(current(first.paths).subjects['agent:g5'].fields).toMatchObject({
+      recycle_due: 'tokens',
+      context_agent: 'a2222222',
+    });
+    // The reviewer is archived: only G6 is left, and it is small.
+    const later = setup({
+      role: 'security',
+      context: 40_000,
+      handover: 'no line here\n',
+    });
+    later.deps.paths = first.paths;
+    recycle(later.deps, current(first.paths));
+    const fields = current(first.paths).subjects['agent:g5'].fields;
+    expect(fields.recycle_due ?? null).toBeNull();
+    expect(fields.context_k ?? null).toBeNull();
+    expect(fields.context_agent ?? null).toBeNull();
+  });
+
+  test.each([
+    ['exits non-zero with no output', { code: 1, stdout: '', stderr: 'down' }],
+    ['exits 0 with no output', { code: 0, stdout: '', stderr: '' }],
+    [
+      'exits non-zero with an empty list',
+      { code: 1, stdout: '[]', stderr: '' },
+    ],
+  ])(
+    'a `paseo ls` that %s is not an empty roster: every recorded notice stays',
+    (_name, listing) => {
+      const REVIEWER = 'a2222222-1111-4222-8333-444444444444';
+      const first = setup({
+        role: 'security',
+        context: () => 350_000,
+        handover: 'no line here\n',
+        others: [{ id: REVIEWER, role: 'reviewer' }],
+      });
+      recycle(first.deps, first.state);
+      const recorded = () =>
+        current(first.paths).subjects['agent:g5'].fields.recycle_due;
+      expect(recorded()).toBe('tokens');
+      const later = setup({
+        role: 'security',
+        context: () => 40_000,
+        handover: 'no line here\n',
+      });
+      later.deps.paths = first.paths;
+      later.deps.run = ((run) => (command: string, args: string[]) =>
+        args[0] === 'ls' ? listing : run(command, args))(later.deps.run);
+      recycle(later.deps, current(first.paths));
+      expect(recorded()).toBe('tokens');
+    },
+  );
+
+  test('a role whose session cannot be read this run keeps its notice (a flaky read is not an archive)', () => {
+    const REVIEWER = 'a2222222-1111-4222-8333-444444444444';
+    const first = setup({
+      role: 'security',
+      context: () => 350_000,
+      handover: 'no line here\n',
+      others: [{ id: REVIEWER, role: 'reviewer' }],
+    });
+    recycle(first.deps, first.state);
+    const again = setup({
+      role: 'security',
+      context: (id) => (id === REVIEWER ? null : 40_000),
+      handover: 'no line here\n',
+      others: [{ id: REVIEWER, role: 'reviewer' }],
+    });
+    again.deps.paths = first.paths;
+    recycle(again.deps, current(first.paths));
+    expect(current(first.paths).subjects['agent:g5'].fields.recycle_due).toBe(
+      'tokens',
+    );
+  });
+
+  test.each([null, 452_000])(
+    'a replacement RM with context %s drops the archived RM notice',
+    (nextContext) => {
+      const earlier = 'a1111111-1111-4222-8333-444444444444';
+      const replacement = 'a2222222-1111-4222-8333-444444444444';
+      const first = setup({
+        context: (id) => (id === earlier ? 310_000 : null),
+        handover: 'no line here\n',
+        others: [{ id: earlier, role: 'release-manager' }],
+      });
+      recycle(first.deps, first.state);
+      const fields = () => current(first.paths).subjects['agent:rm'].fields;
+      expect(fields()).toMatchObject({
+        recycle_due: 'tokens',
+        context_agent: 'a1111111',
+        context_k: 310,
+      });
+
+      const next = setup({
+        context: (id) => (id === replacement ? nextContext : null),
+        handover: 'no line here\n',
+        others: [{ id: replacement, role: 'release-manager' }],
+      });
+      next.deps.paths = first.paths;
+      recycle(next.deps, current(first.paths));
+      if (nextContext === null) {
+        for (const field of ['recycle_due', 'context_agent', 'context_k'])
+          expect(fields()[field] ?? null).toBeNull();
+      } else {
+        expect(fields()).toMatchObject({
+          recycle_due: 'tokens',
+          context_agent: 'a2222222',
+          context_k: 450,
+        });
+      }
+      expect(mutating(next.calls)).toEqual([]);
+    },
+  );
+
+  test('a notice clears once the context is small again, and a steady size writes nothing', () => {
+    const t = setup({ context: 330_000, handover: 'no line here\n' });
+    recycle(t.deps, t.state);
+    const steady = () => readFileSync(t.paths.log, 'utf8').split('\n').length;
+    const before = steady();
+    recycle(t.deps, current(t.paths));
+    expect(steady()).toBe(before);
+    const small = setup({ context: 40_000, handover: 'no line here\n' });
+    small.deps.paths = t.paths;
+    recycle(small.deps, current(t.paths));
+    const fields = current(t.paths).subjects['agent:g5'].fields;
+    // The fold drops a field set to null.
+    expect(fields.recycle_due ?? null).toBeNull();
+    expect(fields.context_k ?? null).toBeNull();
+  });
+
+  test('every role but the lead gets the notice, under its factory role, and none is replaced', () => {
+    const t = setup({
+      context: () => 350_000,
+      handover: 'no line here\n',
+      others: [
+        { id: 'a1111111-1111-4222-8333-444444444444', role: 'release-manager' },
+        { id: 'a3333333-1111-4222-8333-444444444444', role: 'security' },
+        { id: 'a4444444-1111-4222-8333-444444444444', role: 'lead' },
+        { id: 'a5555555-1111-4222-8333-444444444444', role: 'test-author' },
+        // A label is Paseo data: an inherited object key is not a role.
+        { id: 'a6666666-1111-4222-8333-444444444444', role: 'constructor' },
+        { id: 'a7777777-1111-4222-8333-444444444444', role: '__proto__' },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    const subjects = current(t.paths).subjects;
+    for (const role of ['rm', 'g5', 'g6'])
+      expect(subjects[`agent:${role}`]?.fields.recycle_due).toBe('tokens');
+    expect(subjects['agent:lead']).toBeUndefined();
+    expect(subjects['agent:test-author']).toBeUndefined();
+    expect(Object.keys(subjects).sort()).toEqual([
+      'agent:g5',
+      'agent:g6',
+      'agent:rm',
+    ]);
+    // A session with no line to judge is never inspected. The two sessions
+    // labelled lead are read for their ages only (the same age: none archived).
+    expect(
+      t.calls.filter((call) => call[1] === 'inspect').map((call) => call[2]),
+    ).toEqual([LEAD, 'a4444444-1111-4222-8333-444444444444']);
+  });
+
+  test('a standing session over the threshold is still recycled only through its checked line', () => {
+    const t = setup({ tokens: 900_000 });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const stale = setup({ tokens: 900_000, handover: 'RECYCLE-OK\n' });
+    expect(recycle(stale.deps, stale.state)).toBe('idle');
+    expect(mutating(stale.calls)).toEqual([]);
+  });
+});
+
+// Paseo unloads a session idle for about an hour and lists it as closed until a
+// message resumes it. A session that wrote its line and waits for work is
+// exactly that.
+describe('a session Paseo unloaded', () => {
+  test('the roster session with a checked line is replaced and archived like an idle one', () => {
+    const t = setup({ status: 'closed' });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(mutating(t.calls).map((call) => call[1])).toEqual([
+      'run',
+      'archive',
+    ]);
+  });
+
+  test('without a line it is left alone', () => {
+    const t = setup({ status: 'closed', handover: 'plain\n' });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      'not due: reviewer (3c7d9fd3): the handover has no RECYCLE-OK',
+    );
+  });
+
+  test('a closed session the roster does not name is old, not unloaded', () => {
+    const t = setup({ status: 'closed', rosterId: null });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test('one inspect shows archived is not replaced', () => {
+    const t = setup({ status: 'closed', archived: true });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test('beside an awake session of the role it is not touched', () => {
+    const t = setup({
+      status: 'closed',
+      others: [{ id: NEW, role: 'reviewer', status: 'running' }],
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    // Only the sweep reads it, for its age beside the awake one: the same age
+    // archives neither, and nothing is decided about replacing it.
+    expect(t.out.join('\n')).toContain(
+      'made at the same moment as another: none is archived',
+    );
+  });
+});
+
+describe('doubt about the session to replace', () => {
+  test('a roster session that is unlisted and cannot be inspected: another session of the role with a checked line is not replaced', () => {
+    const GONE = 'eeeeeeee-1111-4222-8333-444444444444';
+    const t = setup({ rosterId: GONE, inspectFailsFor: GONE });
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      "DOUBT: reviewer: the roster's session eeeeeeee could not be inspected: nothing is decided for the role",
+    );
+  });
+
+  test('one that is running again at the fresh read is not archived', () => {
+    const t = setup({ laterStatus: 'running' });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      'REFUSED: reviewer: the session being replaced is running again',
+    );
+  });
+
+  test.each([
+    ['fails', { code: 1, stdout: '', stderr: 'down' }],
+    ['answers nothing', { code: 0, stdout: '', stderr: '' }],
+    ['answers something else', { code: 0, stdout: 'starting', stderr: '' }],
+    [
+      'answers without saying whether it is archived',
+      {
+        code: 0,
+        stdout: JSON.stringify({
+          Cwd: '/x',
+          Mode: 'auto',
+          CreatedAt: '2026-12-01T08:00:00Z',
+          UpdatedAt: '2026-12-01T20:12:00Z',
+        }),
+        stderr: '',
+      },
+    ],
+    [
+      'answers without its times',
+      { code: 0, stdout: '{"Archived":false}', stderr: '' },
+    ],
+  ])(
+    'an inspect that %s: the role is left alone and the run goes on',
+    (_, inspect) => {
+      const t = setup({ inspect });
+      expect(recycle(t.deps, t.state)).toBe('refused');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain(
+        'DOUBT: reviewer: session 3c7d9fd3 could not be inspected',
+      );
+    },
+  );
+});
+
+describe('a replacement between two sightings', () => {
+  test('resets them: only two ticks in a row agree on a start', () => {
+    const t = setup();
+    const seen = join(t.paths.root, 'recycle-seen.json');
+    writeFileSync(
+      seen,
+      JSON.stringify({
+        design: { since: '2026-12-01T20:20:00Z', seen: '2026-12-01T20:20:00Z' },
+      }),
+    );
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual({});
+  });
+});
+
+// The lead (2026-12-04, 22:40Z): the job restarts G5, G6 and every other standing
+// role on a RECYCLE-OK first line, and sends the lead the roster row to apply.
+describe('a standing role that has handed over', () => {
+  const G = 'cbaa96e7-afb8-44a7-ae95-1ebfc86c9d92';
+  const line = 'RECYCLE-OK g5-review-boundary 2026-12-01T20:10Z\n';
+  type Label = 'reviewer' | 'security';
+  function standing(
+    label: Label,
+    file: string,
+    options: Options & { text?: string } = {},
+  ) {
+    // The session the setup lists is no role the job replaces: G is the one.
+    const t = setup({
+      handover: null,
+      role: 'auditor',
+      ...options,
+      others: [
+        { id: G, role: label, status: options.status ?? 'idle' },
+        ...(options.others ?? []),
+      ],
+    });
+    writeFileSync(join(t.paths.root, 'handover', file), options.text ?? line);
+    return t;
+  }
+  const row = (t: ReturnType<typeof setup>, name: string, id: string) =>
+    writeFileSync(
+      join(t.paths.root, 'roster.md'),
+      [
+        '## Roster',
+        '| Role | Agent ID | Model |',
+        '| --- | --- | --- |',
+        `| Lead | ${LEAD} | Claude |`,
+        `| ${name} | ${id} | Claude Opus 5.5 |`,
+        '',
+      ].join('\n'),
+    );
+  const ready = (t: ReturnType<typeof setup>, role: string) =>
+    current(t.paths).subjects[`agent:${role}`]?.fields.gate_ready ?? null;
+  const sends = (t: ReturnType<typeof setup>) =>
+    t.calls.filter((call) => call[1] === 'send');
+
+  test('every roster row has a session the job replaces, but the Lead and the retired release manager', () => {
+    // The Lead row is not in ROW at all: the job never starts a lead.
+    const missing = (rows: Record<string, string>) =>
+      Object.keys(rows).filter(
+        (label) =>
+          label !== 'release-manager' &&
+          !(BUILDERS as readonly string[]).includes(label) &&
+          !Object.hasOwn(STANDING, label),
+      );
+    expect(missing(ROW)).toEqual([]);
+    expect(missing({ ...ROW, auditor: 'Auditor' })).toEqual(['auditor']);
+    expect(Object.keys(STANDING)).not.toContain('lead');
+  });
+
+  test.each([
+    [
+      'reviewer',
+      'g5.md',
+      'claude/claude-opus-5-5',
+      'g5',
+      'G5 quality reviewer',
+    ],
+    [
+      'reviewer',
+      'g5-reviewer-2.md',
+      'claude/claude-opus-5-5',
+      'g5',
+      'G5 quality reviewer',
+    ],
+    [
+      'security',
+      'g6.md',
+      'claude/claude-opus-5-5',
+      'g6',
+      'G6 security reviewer',
+    ],
+  ] as const)(
+    'an idle %s with a checked line in %s is replaced with reviewed defaults and fixed words',
+    (label, file, model, role, title) => {
+      const t = standing(label, file);
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run).toEqual([
+        'paseo',
+        'run',
+        '--no-wait',
+        '--title',
+        'SHOP backend expert A (Claude)',
+        '--provider',
+        model,
+        '--thinking',
+        'high',
+        '--mode',
+        'auto',
+        '--workspace',
+        NEW_WORKSPACE,
+        '--label',
+        `team=${PROJECT_CONFIG.team}`,
+        '--label',
+        `role=${label}`,
+        '--label',
+        'phase=2',
+        '--env',
+        `FACTORY_AGENT_ROLE=${role}`,
+        '--env',
+        `FACTORY_SCRATCH=${t.deps.scratch}`,
+        [
+          `You are the ${PRODUCT.name} ${title}, a fresh session replacing your predecessor.`,
+          `Read AGENTS.md at the root of your checkout, then docs/agents/README.md and ${t.paths.root}/handover/${file}. Run crewmill roster for current seats. For factory operations, see ${new URL('../../../docs/notes/README.md', import.meta.url).pathname}.`,
+          'Remove the RECYCLE-OK first line of that handover, then take up the work it names.',
+          'When you hand over, write that line as your last act, with nothing of yours still in flight; if work arrives after it, remove the line before you start.',
+        ].join('\n'),
+        '--json',
+      ]);
+      expect(archive).toEqual(['paseo', 'archive', G]);
+      // The lead is not asked to replace what the job replaced.
+      expect(ready(t, role)).toBeNull();
+    },
+  );
+
+  // The first lines the gates really write.
+  test.each([
+    [
+      'security',
+      'g6.md',
+      `RECYCLE-OK role:g6 2026-12-01T20:10:00Z: G6 recycled at a review boundary. ${'Main and trains. '.repeat(200)}`,
+    ],
+    ['reviewer', 'g5.md', 'RECYCLE-OK role:g5 2026-12-01 20:10 UTC'],
+    [
+      'security',
+      'g6.md',
+      'RECYCLE-OK G6 065d844f-a4e4-49be-a6dd-f6ce242734a5 2026-12-01T20:10Z: recycled on request.',
+    ],
+    // AGENTS.md (Factory sessions and handovers): `RECYCLE-OK <item> <utc>`.
+    ['security', 'g6.md', 'RECYCLE-OK pr:1922 2026-12-01T20:10Z'],
+    [
+      'reviewer',
+      'g5.md',
+      'RECYCLE-OK issue:790 2026-12-01T20:10Z: handed over.',
+    ],
+    ['reviewer', 'g5.md', 'RECYCLE-OK #1922 2026-12-01T20:10:00Z'],
+    ['security', 'g6.md', 'RECYCLE-OK 2026-12-01T20:10Z'],
+  ] as const)('%s: the line it writes in %s counts', (label, file, text) => {
+    const t = standing(label, file, { text: `${text}\n` });
+    expect(recycle(t.deps, t.state)).toBe('done');
+  });
+
+  test.each([
+    ['it is running', { status: 'running' }],
+    ['the line is its predecessor’s', { created: '2026-12-01T20:11:00Z' }],
+    ['it worked on after the line', { updated: '2026-12-01T20:29:00Z' }],
+    [
+      'the line is dated ahead of the clock',
+      { text: 'RECYCLE-OK x 2026-12-01T21:10Z\n' },
+    ],
+    ['the handover has no line', { text: 'IN-PROGRESS g5\n' }],
+    ['the line cannot be read', { text: 'RECYCLE-OK SECRETWORD\n' }],
+    [
+      'the time is only quoted inside the prose',
+      { text: 'RECYCLE-OK not yet, last was 2026-12-01T20:10Z or so\n' },
+    ],
+    ['it cannot be inspected', { inspectFailsFor: G }],
+    [
+      'the words before the time say it is not ready',
+      { text: 'RECYCLE-OK NOT READY: busy until 2026-12-01T20:10Z\n' },
+    ],
+    [
+      'the one word before the time ends in a colon',
+      { text: 'RECYCLE-OK NOT-READY: 2026-12-01T20:10Z\n' },
+    ],
+    [
+      'more than one item stands before the time',
+      { text: 'RECYCLE-OK NOT READY 2026-12-01T20:10Z\n' },
+    ],
+    [
+      'the item is too long to be one',
+      { text: `RECYCLE-OK ${'x'.repeat(61)} 2026-12-01T20:10Z\n` },
+    ],
+    // A gate's line must be the last thing it did: 5 minutes, not 15.
+    [
+      'a gate worked 6 minutes past its line',
+      { updated: '2026-12-01T20:16:00Z' },
+    ],
+  ])('nothing happens when %s', (_, options) => {
+    const t = standing('reviewer', 'g5.md', options);
+    recycle(t.deps, t.state);
+    expect(ready(t, 'g5')).toBeNull();
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).not.toContain('SECRETWORD');
+  });
+
+  // Ready, but the job may not: the record stands, so the watch tells the lead.
+  test.each([
+    [
+      'a process of its own is alive',
+      {
+        processes: [
+          {
+            pid: 4200700,
+            ppid: 1,
+            argv: 'node /w/node_modules/vitest/vitest.mjs run',
+            env: `PATH=/bin PASEO_AGENT_ID=${G}`,
+          },
+        ],
+      },
+      'a Vitest run of its own is alive',
+    ],
+    [
+      'another live session holds the role',
+      {
+        others: [
+          {
+            id: 'dddddddd-1111-4222-8333-444444444444',
+            role: 'reviewer',
+            status: 'running',
+          },
+        ],
+      },
+      'reviewer has more than one live session',
+    ],
+    [
+      'one was started by hand meanwhile',
+      {
+        appearLater: [
+          { id: 'dddddddd-1111-4222-8333-444444444444', role: 'reviewer' },
+        ],
+      },
+      'another live reviewer session dddddddd exists',
+    ],
+    [
+      'its mode is not in the reviewed list',
+      { mode: 'bypassPermissions' },
+      'its mode bypassPermissions is not in the reviewed list',
+    ],
+    [
+      'it was recycled under 30 minutes ago',
+      { last: { reviewer: '2026-12-01T20:10:00Z' } },
+      'recycled under 30 minutes ago',
+    ],
+  ])('a ready gate is left to the lead when %s', (_, options, said) => {
+    const t = standing('reviewer', 'g5.md', options);
+    recycle(t.deps, t.state);
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(said);
+    expect(ready(t, 'g5')).toBe('cbaa96e7');
+  });
+
+  test('a dry run says what it would do, records the gate and sends nothing', () => {
+    const t = standing('reviewer', 'g5.md', { mode_: 'dry' });
+    expect(recycle(t.deps, t.state)).toBe('dry');
+    expect(t.out.join('\n')).toContain('due: reviewer (cbaa96e7)');
+    expect(t.out.join('\n')).toContain('DRY: would archive cbaa96e7');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(sends(t)).toEqual([]);
+    expect(ready(t, 'g5')).toBe('cbaa96e7');
+  });
+
+  test('a session in the shared main checkout does not block a gate that works there', () => {
+    const shared = {
+      others: [
+        {
+          id: 'eeeeeeee-1111-4222-8333-444444444444',
+          role: 'security',
+          cwd: 'PROGRAM/shop-backend',
+        },
+      ],
+    };
+    const t = standing('reviewer', 'g5.md', shared);
+    expect(
+      spawnRefusal(
+        [
+          { id: G, status: 'idle', labels: { team: PROJECT_CONFIG.team } },
+          {
+            id: 'eeeeeeee-1111-4222-8333-444444444444',
+            status: 'idle',
+            cwd: '/main',
+            labels: { team: PROJECT_CONFIG.team, role: 'security' },
+          },
+        ] as never,
+        'reviewer',
+        '/main',
+        G,
+        (path) => path,
+        true,
+      ),
+    ).toBeNull();
+    expect(recycle(t.deps, t.state)).toBe('done');
+  });
+
+  // `g5-reviewer-2.md` comes first: it is the file G5 writes today.
+  test.each([
+    ['both hold a line', line, line, 'g5-reviewer-2.md'],
+    ['only the second does', 'IN-PROGRESS g5\n', line, 'g5.md'],
+    [
+      'the first holds a stale line: the second is not read in its place',
+      'RECYCLE-OK old 2026-12-01T09:00Z\n',
+      line,
+      null,
+    ],
+  ])('with both G5 files, when %s', (_, today, other, from) => {
+    const t = standing('reviewer', 'g5-reviewer-2.md', { text: today });
+    writeFileSync(join(t.paths.root, 'handover', 'g5.md'), other);
+    recycle(t.deps, t.state);
+    const said = t.out.join('\n');
+    if (from) {
+      expect(said).toContain(`ready: g5 (cbaa96e7) has handed over in ${from}`);
+      expect(mutating(t.calls)[0]!.at(-2)).toContain(`/handover/${from}.`);
+    } else {
+      expect(said).not.toContain('has handed over');
+      expect(mutating(t.calls)).toEqual([]);
+    }
+  });
+
+  // Unloaded: listed as closed, named by the roster's row, no awake session of the role.
+  test.each([
+    ['the roster names it', true, {}, 'done'],
+    ['the roster names no one', false, {}, 'idle'],
+    ['inspect shows it archived', true, { archived: true }, 'idle'],
+    ['it cannot be inspected', true, { inspectFailsFor: G }, 'refused'],
+  ])('an unloaded gate session, when %s', (_, named, options, want) => {
+    const t = standing('reviewer', 'g5.md', { ...options, status: 'closed' });
+    if (named) row(t, 'G5 reviewer', G);
+    expect(recycle(t.deps, t.state)).toBe(want);
+    expect(mutating(t.calls)).toHaveLength(want === 'done' ? 2 : 0);
+    expect(ready(t, 'g5')).toBeNull();
+  });
+
+  test.each([
+    'RECYCLE-OK `$(MARKER)` 2026-12-01T20:10Z\nMARKER `$(x)`\n',
+    'RECYCLE-OK MARKER\n2026-12-01T20:10Z\n',
+    'RECYCLE-OK issue:790 `$(MARKER)` 2026-12-01T20:10Z\n',
+    'RECYCLE-OK issue:790 2026-12-01T20:10Z: `$(MARKER)`\n',
+    'RECYCLE-OK MARKER 2026-12-01T20:10Z\nMARKER `$(x)`\n',
+  ])(
+    'nothing of the handover reaches the record, the watch, the log, the prompt or the message',
+    (text) => {
+      const t = standing('reviewer', 'g5.md', { text });
+      row(t, 'G5 reviewer', G);
+      recycle(t.deps, t.state);
+      const seen = [
+        t.out.join('\n'),
+        existsSync(t.paths.log) ? readFileSync(t.paths.log, 'utf8') : '',
+        watchLines(current(t.paths), new Date(NOW)).join('\n'),
+        ...t.calls.map((call) => call.join(' ')),
+      ].join('\n');
+      expect(seen).not.toContain('MARKER');
+      expect(seen).not.toContain('$(');
+      expect(seen).not.toContain('`');
+    },
+  );
+
+  test('a line that does not count is said, in the job’s fixed words', () => {
+    const t = standing('reviewer', 'g5.md', {
+      updated: '2026-12-01T20:29:00Z',
+    });
+    recycle(t.deps, t.state);
+    expect(t.out.join('\n')).toContain(
+      'not ready: g5 (cbaa96e7): the RECYCLE-OK line is older than the last turn (stale)',
+    );
+  });
+
+  test.each([
+    [
+      'a gate 5 minutes past its line',
+      'reviewer',
+      'g5.md',
+      '2026-12-01T20:15:00Z',
+    ],
+  ] as const)('%s is still replaced', (_, label, file, updated) => {
+    const t = standing(label, file, { updated });
+    expect(recycle(t.deps, t.state)).toBe('done');
+  });
+
+  test.each([
+    ['its mode is not in the reviewed list', { Mode: 'bypassPermissions' }],
+    ['its worktree is outside the reviewed roots', { Cwd: '/' }],
+  ])('a refused G5 does not hold a due G6, when %s', (_, seat) => {
+    const t = setup({
+      role: 'security',
+      others: [{ id: G, role: 'reviewer' }],
+      inspectedBy: { [G]: seat },
+    });
+    writeFileSync(join(t.paths.root, 'handover', 'g5.md'), line);
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(t.out.join('\n')).toContain('REFUSED: reviewer');
+    expect(mutating(t.calls).map((call) => call[1])).toEqual([
+      'run',
+      'archive',
+    ]);
+    expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
+  });
+
+  test('a refused gate with nothing else to do still ends the tick refused', () => {
+    const t = standing('reviewer', 'g5.md', { mode: 'bypassPermissions' });
+    expect(recycle(t.deps, t.state)).toBe('refused');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test.each([
+    ['alone there, it is replaced in its own worktree', false],
+    ['another session there refuses it', true],
+  ])('a gate outside the main checkout: %s', (_, shared) => {
+    const other = {
+      id: 'eeeeeeee-1111-4222-8333-444444444444',
+      role: 'security',
+      cwd: 'PROGRAM/g5-worktree',
+    };
+    const seat: Partial<Inspected> = {};
+    const t = standing('reviewer', 'g5.md', {
+      others: shared ? [other] : [],
+      inspectedBy: { [G]: seat },
+    });
+    const own = join(t.program, 'g5-worktree');
+    mkdirSync(own);
+    seat.Cwd = own;
+    recycle(t.deps, t.state);
+    if (shared) {
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('REFUSED: reviewer');
+    } else {
+      const run = mutating(t.calls)[0]!;
+      expect(run[run.indexOf('--workspace') + 1]).toBe(NEW_WORKSPACE);
+      const opened = t.calls.find((call) => call[1] === 'workspace')!;
+      expect(opened[opened.indexOf('--path') + 1]).toBe(own);
+    }
+  });
+
+  // The old row is quoted to the lead only when it has the table's fixed shape.
+  test.each([
+    ['holds a quote', `| G5 reviewer | ${G} | Claude "Opus" |`],
+    ['has another column', `| G5 reviewer | ${G} | Claude Opus 5.5 | note |`],
+    ['is prose naming the title', `The G5 reviewer is ${G}.`],
+  ])('a row that %s sends the lead nothing', (_, odd) => {
+    const t = standing('reviewer', 'g5.md');
+    writeFileSync(
+      join(t.paths.root, 'roster.md'),
+      [
+        '## Roster',
+        '| Role | Agent ID | Model |',
+        '| --- | --- | --- |',
+        `| Lead | ${LEAD} | Claude |`,
+        odd,
+        '',
+      ].join('\n'),
+    );
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(sends(t)).toEqual([]);
+  });
+
+  const wanted = (old: string, next: string) =>
+    `ROSTER: Review the g5 successor (Claude Opus 5.5), then run crewmill seat assign g5 ${next}. The roster still names ${old}.`;
+
+  test('after a gate is replaced the lead gets the one roster row to change', () => {
+    const t = standing('reviewer', 'g5.md');
+    row(t, 'G5 reviewer', G);
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(sends(t).map((call) => call.slice(1, 4))).toEqual([
+      ['send', LEAD, wanted(G, NEW)],
+    ]);
+  });
+
+  // The roster still names an archived session: the message is repeated until applied.
+  test.each([
+    ['the first time it is seen', {}, true],
+    [
+      'under an hour after the last',
+      { 'row:g5': '2026-12-01T20:00:00Z' },
+      false,
+    ],
+    ['an hour after the last', { 'row:g5': '2026-12-01T19:30:00Z' }, true],
+  ])('a stale gate row, %s', (_, last, sent) => {
+    const gone = '0ea28131-1111-4222-8333-444444444444';
+    const t = standing('reviewer', 'g5.md', {
+      text: 'IN-PROGRESS g5\n',
+      archived: true,
+      last,
+    });
+    row(t, 'G5 reviewer', gone);
+    recycle(t.deps, t.state);
+    expect(sends(t).map((call) => call.slice(1, 4))).toEqual(
+      sent ? [['send', LEAD, wanted(gone, G)]] : [],
+    );
+  });
+
+  test('a roster that names the live gate sends nothing', () => {
+    const t = standing('reviewer', 'g5.md', { text: 'IN-PROGRESS g5\n' });
+    row(t, 'G5 reviewer', G);
+    recycle(t.deps, t.state);
+    expect(sends(t)).toEqual([]);
+  });
+
+  const recorded = [
+    {
+      subject: 'agent:g5',
+      by: 'collector:recycle',
+      fields: { gate_ready: 'cbaa96e7' },
+    },
+  ];
+  test.each([
+    ['it is running again', { status: 'running' }, null],
+    ['its line is gone', { text: 'IN-PROGRESS g5\n' }, null],
+    ['it cannot be inspected', { inspectFailsFor: G }, 'cbaa96e7'],
+    ['nothing changed', { mode_: 'dry' as const }, 'cbaa96e7'],
+  ])('a record when %s', (_, options, want) => {
+    const t = standing('reviewer', 'g5.md', { ...options, events: recorded });
+    const before = readFileSync(t.paths.log, 'utf8');
+    recycle(t.deps, t.state);
+    expect(ready(t, 'g5')).toBe(want);
+    if (want) expect(readFileSync(t.paths.log, 'utf8')).toBe(before);
+  });
+
+  test('a record is cleared once the gate has no session', () => {
+    const t = setup({ handover: null, events: recorded });
+    recycle(t.deps, t.state);
+    expect(ready(t, 'g5')).toBeNull();
+  });
+});
+
+describe('a RECYCLE-OK line that cannot be taken', () => {
+  const sends = (t: ReturnType<typeof setup>) =>
+    t.calls.filter((call) => call[1] === 'send');
+  const malformed = 'RECYCLE-OK issue:790 20:08Z\n';
+  const stale = 'RECYCLE-OK issue:790 2026-12-01T19:00:00Z\n';
+
+  test.each([
+    [
+      'has no date',
+      malformed,
+      'is not RECYCLE-OK <item> <utc> (YYYY-MM-DDTHH:MMZ), alone or followed by a colon',
+    ],
+    [
+      'is not the first',
+      '# Handover\n\nRECYCLE-OK issue:790 2026-12-01T20:10:00Z\n',
+      'is not the first line',
+    ],
+    ['is stale', stale, 'is older than the last turn (stale)'],
+    [
+      'is dated ahead',
+      'RECYCLE-OK issue:790 2026-12-02T20:10:00Z\n',
+      'is dated ahead of the clock',
+    ],
+  ])(
+    'is sent back to its session once when it %s',
+    (_what, handover, fault) => {
+      const t = setup({ handover });
+      recycle(t.deps, t.state);
+      recycle(t.deps, t.state);
+      expect(mutating(t.calls)).toEqual([]);
+      expect(sends(t)).toEqual([
+        [
+          'paseo',
+          'send',
+          OLD,
+          `RECYCLE: you were not replaced: the RECYCLE-OK line ${fault} (${t.paths.root}/handover/g5.md). If you are handing over, make this the first line as your last act, with the time that date -u +%Y-%m-%dT%H:%MZ prints: RECYCLE-OK <item> <utc>. If you are not, remove the line.`,
+          '--behavior',
+          sendBehavior(process.env),
+          '--no-wait',
+        ],
+      ]);
+    },
+  );
+
+  // The G5 reviewer's session last turned at 20:12:00: its slack is 5 minutes.
+  test.each([
+    ['20:07:00', 'counts', 0, 1],
+    ['20:06:59', 'is stale', 1, 0],
+  ])('a line written at %s %s', (time, _what, told, recycled) => {
+    const t = setup({
+      handover: `RECYCLE-OK issue:790 2026-12-01T${time}Z\n`,
+    });
+    recycle(t.deps, t.state);
+    expect(
+      sends(t).filter((call) => call[3]?.startsWith('RECYCLE:')),
+    ).toHaveLength(told);
+    expect(
+      mutating(t.calls).filter((call) => call[1] === 'archive'),
+    ).toHaveLength(recycled);
+  });
+
+  // A gate's slack is 5 minutes.
+  test.each([
+    ['20:07:00', 'counts', 0],
+    ['20:06:59', 'is stale', 1],
+  ])('a gate line written at %s %s', (time, _what, told) => {
+    const gate = 'cbaa96e7-1111-4222-8333-444444444444';
+    const t = setup({
+      role: 'auditor',
+      handover: null,
+      others: [{ id: gate, role: 'reviewer' }],
+    });
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g5.md'),
+      `RECYCLE-OK pr:12 2026-12-01T${time}Z\n`,
+    );
+    recycle(t.deps, t.state);
+    expect(
+      sends(t).filter(
+        (call) => call[2] === gate && call[3]!.startsWith('RECYCLE:'),
+      ),
+    ).toHaveLength(told);
+  });
+
+  test.each([
+    [
+      'a predecessor’s, kept further down',
+      '# Handover\nRECYCLE-OK issue:790 2026-12-01T07:00:00Z\n',
+    ],
+    [
+      'only named in prose',
+      '# Handover\nRECYCLE-OK only after the third compaction.\n',
+    ],
+  ])('says nothing of a lower line that is %s', (_what, handover) => {
+    const t = setup({ handover });
+    recycle(t.deps, t.state);
+    expect(sends(t)).toEqual([]);
+  });
+
+  test('finds a gate line that is not first', () => {
+    const gate = 'cbaa96e7-1111-4222-8333-444444444444';
+    const t = setup({
+      role: 'auditor',
+      handover: null,
+      others: [{ id: gate, role: 'reviewer' }],
+    });
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g5.md'),
+      '# G5\nRECYCLE-OK pr:12 2026-12-01T20:10:00Z\n',
+    );
+    recycle(t.deps, t.state);
+    expect(sends(t).map((call) => [call[2], call[3]!.split(' (')[0]])).toEqual([
+      [
+        gate,
+        'RECYCLE: you were not replaced: the RECYCLE-OK line is not the first line',
+      ],
+    ]);
+  });
+
+  test('is sent again only once the line has changed', () => {
+    const t = setup({ handover: malformed });
+    recycle(t.deps, t.state);
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g5.md'),
+      'RECYCLE-OK issue:790 20:15Z\n',
+    );
+    recycle(t.deps, t.state);
+    expect(sends(t)).toHaveLength(2);
+  });
+
+  test('is never quoted back: the message is fixed words and a path', () => {
+    const t = setup({ handover: 'RECYCLE-OK $(rm -rf ~) now\n' });
+    recycle(t.deps, t.state);
+    expect(sends(t)).toHaveLength(1);
+    expect(sends(t)[0]![3]).not.toContain('rm -rf');
+  });
+
+  test.each([
+    ['the session is working', { handover: malformed, status: 'running' }],
+    [
+      'the line is its predecessor’s',
+      { handover: stale, created: '2026-12-01T19:30:00Z' },
+    ],
+    ['there is no line', { handover: 'Current state: working\n' }],
+    ['the line counts', {}],
+    ['the session is archived', { handover: malformed, archived: true }],
+  ])('is not sent when %s', (_what, options) => {
+    const t = setup(options);
+    recycle(t.deps, t.state);
+    expect(sends(t).filter((call) => call[3]?.startsWith('RECYCLE:'))).toEqual(
+      [],
+    );
+  });
+
+  test('is told again after a send that failed', () => {
+    const t = setup({ handover: malformed });
+    const { run } = t.deps;
+    const down = {
+      ...t.deps,
+      run: (command: string, args: string[]) =>
+        args[0] === 'send'
+          ? { code: 1, stdout: '', stderr: 'daemon is down' }
+          : run(command, args),
+    };
+    recycle(down, t.state);
+    expect(t.out.join('\n')).toContain('paseo send to reviewer failed');
+    recycle(t.deps, t.state);
+    expect(sends(t)).toHaveLength(1);
+  });
+
+  test('is only said in dry mode, and sent by the first live tick after', () => {
+    const t = setup({ handover: malformed, mode_: 'dry' });
+    recycle(t.deps, t.state);
+    expect(sends(t)).toEqual([]);
+    expect(t.out.join('\n')).toContain('would tell g5 (3c7d9fd3)');
+    recycle({ ...t.deps, mode: 'on' }, t.state);
+    expect(sends(t)).toHaveLength(1);
+  });
+
+  test('of a gate goes to the gate, with the form a gate writes', () => {
+    const gate = 'cbaa96e7-1111-4222-8333-444444444444';
+    const t = setup({
+      role: 'auditor',
+      handover: null,
+      others: [{ id: gate, role: 'reviewer' }],
+    });
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g5.md'),
+      'RECYCLE-OK pr:12 17:08Z\n',
+    );
+    recycle(t.deps, t.state);
+    expect(sends(t).map((call) => call[2])).toEqual([gate]);
+    // The roster has no row for it: the session that wrote the line is told.
+    expect(sends(t)[0]![3]).toContain(`${t.paths.root}/handover/g5.md`);
+    expect(sends(t)[0]![3]).toContain('RECYCLE-OK <item> <utc>');
+  });
+});
+
+describe('the workspace of a session (owner, 2026-12-06)', () => {
+  const workspaceCalls = (calls: string[][]) =>
+    calls.filter((call) => call[1] === 'workspace').map((call) => call[2]);
+
+  test('the old workspace is archived after the old session, never before the new one runs', () => {
+    const t = setup({ checkoutElsewhere: true });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const order = t.calls
+      .filter((call) => ['workspace', 'run', 'archive'].includes(call[1]!))
+      .map((call) => call.slice(1, 3).join(' '));
+    expect(order).toEqual([
+      'workspace create',
+      'run --no-wait',
+      `archive ${OLD}`,
+      'workspace ls',
+      'workspace archive',
+    ]);
+    const closed = t.calls.filter(
+      (call) => call[1] === 'workspace' && call[2] === 'archive',
+    );
+    expect(closed).toEqual([['paseo', 'workspace', 'archive', OLD_WORKSPACE]]);
+  });
+
+  test.each([
+    ['the main checkout', {}, 'it is the main checkout'],
+    [
+      'a session of another role still in it',
+      {
+        checkoutElsewhere: true,
+        others: [
+          {
+            id: 'cccccccc-1111-4222-8333-444444444444',
+            role: 'design',
+            cwd: 'PROGRAM/shop-other',
+            workspaceId: OLD_WORKSPACE,
+          },
+        ],
+      },
+      'also runs in it',
+    ],
+    [
+      'a listing that names no workspace',
+      { checkoutElsewhere: true, oldWorkspace: null },
+      'names no workspace',
+    ],
+  ] as const)('the old workspace stays when it is %s', (_, options, why) => {
+    const t = setup(options as never);
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(workspaceCalls(t.calls)).toEqual(['create']);
+    expect(t.out.join('\n')).toContain(`stays: `);
+    expect(t.out.join('\n')).toContain(why);
+  });
+
+  test('a workspace that does not open starts nothing and archives nothing', () => {
+    const t = setup({ workspaceFails: true, checkoutElsewhere: true });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(workspaceCalls(t.calls)).toEqual(['create']);
+    expect(t.out.join('\n')).toContain('its workspace did not open');
+  });
+
+  test('refuses to start if private seat state disappears while the workspace opens', () => {
+    const t = setup({ checkoutElsewhere: true });
+    const original = t.deps.run;
+    t.deps.run = (command, args) => {
+      const result = original(command, args);
+      if (
+        command === 'paseo' &&
+        args[0] === 'workspace' &&
+        args[1] === 'create'
+      )
+        unlinkSync(join(t.paths.root, 'seat-state.json'));
+      return result;
+    };
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(workspaceCalls(t.calls)).toEqual(['create', 'archive']);
+    expect(t.out.join('\n')).toContain('private factory seat state is missing');
+  });
+
+  test('a session that does not start leaves no new workspace behind', () => {
+    const t = setup({ runFails: true, checkoutElsewhere: true });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(workspaceCalls(t.calls)).toEqual(['create', 'archive']);
+    const closed = t.calls.filter((call) => call[1] === 'workspace')[1]!;
+    expect(closed.at(-1)).toBe(NEW_WORKSPACE);
+    expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+  });
+
+  test('an old session that stays archived-failed keeps its workspace; a workspace archive that fails is said, not fatal', () => {
+    const kept = setup({ archiveFails: true, checkoutElsewhere: true });
+    expect(recycle(kept.deps, kept.state)).toBe('failed');
+    expect(workspaceCalls(kept.calls)).toEqual(['create']);
+    const failed = setup({
+      workspaceArchiveFails: true,
+      checkoutElsewhere: true,
+    });
+    expect(recycle(failed.deps, failed.state)).toBe('done');
+    expect(failed.out.join('\n')).toContain(
+      `the old workspace ${OLD_WORKSPACE} was NOT archived: archive it by hand`,
+    );
+  });
+
+  // G6 on #2135 (S3): if Paseo answers a create with the workspace the old session
+  // already has (a local workspace on a path is reused), archiving "the old one" would
+  // archive the new session's own.
+  test('a create that answers the old session’s workspace starts the session and keeps that workspace', () => {
+    const t = setup({
+      checkoutElsewhere: true,
+      createAnswers: OLD_WORKSPACE,
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const run = t.calls.find((call) => call[1] === 'run')!;
+    expect(run[run.indexOf('--workspace') + 1]).toBe(OLD_WORKSPACE);
+    expect(
+      t.calls.filter((call) => call[1] === 'archive').map((call) => call[2]),
+    ).toEqual([OLD]);
+    expect(
+      t.calls.filter(
+        (call) => call[1] === 'workspace' && call[2] === 'archive',
+      ),
+    ).toEqual([]);
+    expect(t.out.join('\n')).toContain('stays: it is the new one');
+  });
+
+  // G6 on #2135 (S6): the ID reaches `paseo run --workspace` and `paseo workspace
+  // archive` as an argument.
+  test.each(['--force', 'wks_x y', 'wks_', 'WKS_00ab', '', 7, null])(
+    'a create that answers %j opens no workspace: nothing starts, nothing is archived',
+    (answer) => {
+      const t = setup({ checkoutElsewhere: true, createAnswers: answer });
+      expect(recycle(t.deps, t.state)).toBe('failed');
+      expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+      expect(t.calls.filter((call) => call[1] === 'archive')).toEqual([]);
+      expect(
+        t.calls
+          .filter((call) => call[1] === 'workspace')
+          .map((call) => call[2]),
+      ).toEqual(['create']);
+      expect(t.out.join('\n')).toContain('its workspace did not open');
+    },
+  );
+
+  test.each([
+    [
+      'not a workspace ID',
+      { oldWorkspace: '--force' },
+      'is not one Paseo names',
+    ],
+    [
+      'on another folder than the new workspace',
+      { oldWorkspaceFolder: '/elsewhere/worktree' },
+      'its folder is not the new workspace’s',
+    ],
+    [
+      'unreadable because the workspace list fails',
+      { workspaceListFails: true },
+      'does not show both workspaces',
+    ],
+  ] as const)('the old workspace stays when it is %s', (_, options, why) => {
+    const t = setup({ checkoutElsewhere: true, ...options });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    // The old session itself is archived; its workspace is not touched.
+    expect(t.calls.filter((call) => call[1] === 'archive')).toHaveLength(1);
+    expect(
+      t.calls.filter((call) => call[1] === 'workspace').map((call) => call[2]),
+    ).toEqual(
+      'workspaceListFails' in options || 'oldWorkspaceFolder' in options
+        ? ['create', 'ls']
+        : ['create'],
+    );
+    expect(t.out.join('\n')).toContain(why);
+  });
+
+  test('dry mode names the workspace command and runs none', () => {
+    const t = setup({ mode_: 'dry', checkoutElsewhere: true });
+    expect(recycle(t.deps, t.state)).toBe('dry');
+    expect(workspaceCalls(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `open a workspace (paseo workspace create --isolation local --path ${t.program}/shop-backend --project ${PROJECT} --title SHOP reviewer --json)`,
+    );
+  });
+});
+
+describe('every due session in a pass (#2120)', () => {
+  const ROLES = [['security', 'cccccccc-1111-4222-8333-444444444444']] as const;
+
+  /** The job's runner, answering `paseo inspect` of the others with their own worktree. */
+  const two = (
+    archiveFailsFor?: string,
+    /** Make this command fail for the first session only (its worktree is the checkout's `shop-backend`). */
+    failFirst?: 'workspace' | 'run',
+  ) => {
+    const t = setup({
+      checkoutElsewhere: true,
+      others: ROLES.map(([role, id]) => ({
+        id,
+        role,
+        cwd: `PROGRAM/shop-${role}`,
+      })),
+    });
+    for (const [role] of ROLES) {
+      mkdirSync(join(t.program, `shop-${role}`));
+      writeFileSync(
+        join(
+          t.paths.root,
+          'handover',
+          role === 'security' ? 'g6.md' : `${role}.md`,
+        ),
+        'RECYCLE-OK issue:790 2026-12-01T20:10:00Z\n\nbody\n',
+      );
+    }
+    const inner = t.deps.run;
+    t.deps.run = (command, args) => {
+      if (args[0] === 'inspect') {
+        const role = ROLES.find(([, id]) => id === args[1])?.[0];
+        const base = JSON.parse(inner(command, args).stdout) as Inspected;
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify(
+            role
+              ? { ...base, Id: args[1], Cwd: `${t.program}/shop-${role}` }
+              : base,
+          ),
+        };
+      }
+      if (args[0] === 'archive' && args[1] === archiveFailsFor)
+        return { code: 1, stdout: '', stderr: 'no' };
+      if (
+        failFirst === 'workspace' &&
+        args[0] === 'workspace' &&
+        args[1] === 'create' &&
+        args[args.indexOf('--path') + 1]?.endsWith('/shop-backend')
+      )
+        return { code: 1, stdout: '', stderr: 'no' };
+      if (
+        failFirst === 'run' &&
+        args[0] === 'run' &&
+        args.includes('role=reviewer')
+      )
+        return { code: 1, stdout: '', stderr: 'no' };
+      return inner(command, args);
+    };
+    return t;
+  };
+
+  test('both handed-over standing sessions are all replaced by one run of the job', () => {
+    const t = two();
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const runs = t.calls.filter((call) => call[1] === 'run');
+    expect(
+      runs.map((call) => call.find((arg) => arg.startsWith('role='))),
+    ).toEqual(['role=reviewer', 'role=security']);
+    expect(
+      t.calls.filter((call) => call[1] === 'archive').map((call) => call[2]),
+    ).toEqual([OLD, ...ROLES.map(([, id]) => id)]);
+    // One workspace per session, each on the role's own worktree.
+    const opened = t.calls.filter(
+      (call) => call[1] === 'workspace' && call[2] === 'create',
+    );
+    expect(opened.map((call) => call[call.indexOf('--path') + 1])).toEqual([
+      `${t.program}/shop-backend`,
+      `${t.program}/shop-security`,
+    ]);
+    // Each role is stamped once, so none is replaced again within 30 minutes.
+    const stamped = JSON.parse(
+      readFileSync(join(t.paths.root, 'recycle-last.json'), 'utf8'),
+    ) as Record<string, string>;
+    expect(Object.keys(stamped).sort()).toEqual([
+      'reviewer',
+      'row:g5',
+      'security',
+    ]);
+  });
+
+  test('one that fails does not hold back the others, and the pass reports the failure', () => {
+    const t = two(ROLES[0][1]);
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(2);
+  });
+
+  test.each(['workspace', 'run'] as const)(
+    'a first session whose %s does not start is reported failed, and the other is still replaced and stamped',
+    (failFirst) => {
+      const t = two(undefined, failFirst);
+      expect(recycle(t.deps, t.state)).toBe('failed');
+      expect(t.out.join('\n')).toContain(
+        'FAILED: reviewer: the new session did not start',
+      );
+      // The failed one keeps its old session; the others are archived, in order.
+      expect(
+        t.calls.filter((call) => call[1] === 'archive').map((call) => call[2]),
+      ).toEqual(ROLES.map(([, id]) => id));
+      const started = t.calls
+        .filter((call) => call[1] === 'run')
+        .map((call) => call.find((arg) => arg.startsWith('role=')));
+      expect(started).toEqual(['role=security']);
+      // A run that failed gives its new workspace back; a workspace that never opened has none to give back.
+      expect(
+        t.calls.filter(
+          (call) => call[1] === 'workspace' && call[2] === 'archive',
+        ),
+      ).toHaveLength(failFirst === 'run' ? 1 : 0);
+      // Only the replaced roles are stamped: the failed one is tried again next pass.
+      const stamped = JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-last.json'), 'utf8'),
+      ) as Record<string, string>;
+      expect(Object.keys(stamped).sort()).toEqual(['security']);
+    },
+  );
+});
+
+describe('an older session of a role that has a newer one', () => {
+  const C1 = 'c1111111-1111-4222-8333-444444444444';
+  const C2 = 'c2222222-1111-4222-8333-444444444444';
+  const C3 = 'c3333333-1111-4222-8333-444444444444';
+  const EARLY = '2026-12-01T08:00:00Z';
+  const MIDDLE = '2026-12-02T08:00:00Z';
+  const LATE = '2026-12-03T08:00:00Z';
+  const archives = (calls: string[][]) =>
+    calls.filter((call) => call[1] === 'archive').map((call) => call[2]);
+  const workspaceArchives = (calls: string[][]) =>
+    calls.filter((call) => call[1] === 'workspace' && call[2] === 'archive');
+  /** Two Alpha designer seats the roster does not name: C1 older, C2 newer. */
+  const alpha = (options: Options = {}) =>
+    setup({
+      handover: null,
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: EARLY },
+        [C2]: { CreatedAt: LATE },
+      },
+      ...options,
+    });
+
+  test('an idle seat no roster row names is archived, the newest stays', () => {
+    const t = alpha();
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([C1]);
+    expect(t.out.join('\n')).toContain(
+      `the older alpha-designer session ${C1.slice(0, 8)} is archived: the role has a newer session ${C2.slice(0, 8)}`,
+    );
+  });
+
+  test('the order of the listing does not decide which is older', () => {
+    const t = alpha({
+      others: [
+        { id: C2, role: 'alpha-designer' },
+        { id: C1, role: 'alpha-designer' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([C1]);
+  });
+
+  test('of three, only the newest stays', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C3, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: EARLY },
+        [C2]: { CreatedAt: MIDDLE },
+        [C3]: { CreatedAt: LATE },
+      },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls).sort()).toEqual([C1, C2]);
+  });
+
+  test('a session Paseo unloaded is archived too', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer', status: 'closed' },
+        { id: C2, role: 'alpha-designer' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([C1]);
+  });
+
+  test('a newer closed session does not make an idle seat the older one', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer', status: 'closed' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    // The newest that is not closed stays; an older one is still archived.
+    const older = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer', status: 'closed' },
+        { id: C3, role: 'alpha-designer' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: EARLY },
+        [C2]: { CreatedAt: LATE },
+        [C3]: { CreatedAt: MIDDLE },
+      },
+    });
+    recycle(older.deps, older.state);
+    expect(archives(older.calls)).toEqual([C1]);
+    // A role with nothing but closed sessions is left to the swap logic.
+    const none = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer', status: 'closed' },
+        { id: C2, role: 'alpha-designer', status: 'closed' },
+      ],
+    });
+    recycle(none.deps, none.state);
+    expect(archives(none.calls)).toEqual([]);
+  });
+
+  test('a child session is not a seat: a newer child leaves the idle seat alone', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer', parent: LEAD, task: 'main-red' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test('two children of one role on two tasks are not duplicates', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer', parent: LEAD, task: 'one' },
+        { id: C2, role: 'alpha-designer', parent: LEAD, task: 'two' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test('a child older than a seat is not archived, and the seat stays', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer', parent: LEAD },
+        { id: C2, role: 'alpha-designer' },
+        { id: C3, role: 'alpha-designer' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: EARLY },
+        [C2]: { CreatedAt: MIDDLE },
+        [C3]: { CreatedAt: LATE },
+      },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([C2]);
+  });
+
+  test('an older session in the middle of a turn is left alone until it is idle', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer', status: 'running' },
+        { id: C2, role: 'alpha-designer' },
+      ],
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `the older alpha-designer session ${C1.slice(0, 8)} is running a turn`,
+    );
+  });
+
+  test('an older session a roster row names is left alone', () => {
+    // The roster names the Platform seat; a newer one carries the same label.
+    const t = setup({
+      role: 'platform',
+      handover: null,
+      rosterId: OLD,
+      events: [
+        { subject: 'issue:790', state: 'open', by: 'collector:backlog' },
+        {
+          subject: 'issue:790',
+          by: 'platform:3c7d9fd3',
+          fields: {
+            claimed_by: 'platform:3c7d9fd3',
+            claim_until: '2026-12-01T21:00:00Z',
+          },
+        },
+      ],
+      others: [{ id: NEW, role: 'platform' }],
+      inspectedBy: { [OLD]: { CreatedAt: EARLY }, [NEW]: { CreatedAt: LATE } },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `the older platform session ${OLD.slice(0, 8)} is named by the roster`,
+    );
+  });
+
+  test.each([
+    'lead',
+    'alpha-lead',
+    'reviewer',
+    'security',
+    'g5-alpha',
+    'g5-alpha-2',
+  ])(
+    'an idle older %s beside a newer one is reported and never archived',
+    (role) => {
+      const t = setup({
+        handover: null,
+        others: [
+          { id: C1, role },
+          { id: C2, role },
+        ],
+        inspectedBy: { [C1]: { CreatedAt: EARLY }, [C2]: { CreatedAt: LATE } },
+      });
+      recycle(t.deps, t.state);
+      expect(archives(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain(
+        `REPORT: the older ${role} session ${C1.slice(0, 8)} is a duplicate of ${C2.slice(0, 8)} and is NOT archived`,
+      );
+    },
+  );
+
+  describe('the record the watch tells the lead from', () => {
+    const duplicates = (role: string, subject: string) => {
+      const seat = (options: Options = {}) =>
+        setup({
+          role: 'auditor',
+          handover: null,
+          others: [
+            { id: C1, role },
+            { id: C2, role },
+          ],
+          inspectedBy: {
+            [C1]: { CreatedAt: EARLY },
+            [C2]: { CreatedAt: LATE },
+          },
+          ...options,
+        });
+      const field = (t: ReturnType<typeof setup>) =>
+        current(t.paths).subjects[subject]?.fields.duplicate_seats ?? null;
+      return { seat, field };
+    };
+
+    test.each([
+      ['lead', 'agent:lead'],
+      ['alpha-lead', 'agent:alpha-lead'],
+      ['reviewer', 'agent:g5'],
+      ['security', 'agent:g6'],
+      ['g5-alpha', 'agent:g5-alpha'],
+      ['g5-alpha-2', 'agent:g5-alpha-2'],
+    ])('a duplicate %s is written on %s, once', (role, subject) => {
+      const { seat, field } = duplicates(role, subject);
+      const t = seat();
+      recycle(t.deps, t.state);
+      // The harness's own lead session is older than the newest lead too.
+      expect(field(t)).toBe(
+        role === 'lead'
+          ? [LEAD, C1].map((id) => id.slice(0, 8)).join(',')
+          : C1.slice(0, 8),
+      );
+      const writes = () =>
+        readFileSync(t.paths.log, 'utf8')
+          .split('\n')
+          .filter((line) => line.includes('duplicate_seats')).length;
+      expect(writes()).toBe(1);
+      // The next tick finds it written: nothing more is added.
+      recycle(t.deps, current(t.paths));
+      expect(writes()).toBe(1);
+    });
+
+    test('it names every older session, and is cleared when none is left', () => {
+      const { seat, field } = duplicates('alpha-lead', 'agent:alpha-lead');
+      const t = seat({
+        others: [
+          { id: C1, role: 'alpha-lead' },
+          { id: C2, role: 'alpha-lead' },
+          { id: C3, role: 'alpha-lead' },
+        ],
+        inspectedBy: {
+          [C1]: { CreatedAt: EARLY },
+          [C2]: { CreatedAt: MIDDLE },
+          [C3]: { CreatedAt: LATE },
+        },
+      });
+      recycle(t.deps, t.state);
+      expect(field(t)).toBe(
+        [C1, C2]
+          .map((id) => id.slice(0, 8))
+          .sort()
+          .join(','),
+      );
+      // Someone archived the extra ones by hand.
+      const gone = seat({ others: [{ id: C3, role: 'alpha-lead' }] });
+      writeFileSync(gone.paths.log, readFileSync(t.paths.log, 'utf8'));
+      recycle(gone.deps, current(gone.paths));
+      expect(field(gone)).toBeNull();
+    });
+
+    test('a role the sweep could not judge keeps what the record has', () => {
+      const { seat, field } = duplicates('alpha-lead', 'agent:alpha-lead');
+      const t = seat();
+      recycle(t.deps, t.state);
+      expect(field(t)).toBe(C1.slice(0, 8));
+      const unread = seat({ inspectFailsFor: C1 });
+      writeFileSync(unread.paths.log, readFileSync(t.paths.log, 'utf8'));
+      recycle(unread.deps, current(unread.paths));
+      expect(field(unread)).toBe(C1.slice(0, 8));
+    });
+
+    test('only a collector says it: an agent cannot write the field', () => {
+      expect(COLLECTOR_FIELDS.has('duplicate_seats')).toBe(true);
+    });
+
+    test('a tie in the ages keeps what the record has', () => {
+      const { seat, field } = duplicates('alpha-lead', 'agent:alpha-lead');
+      const t = seat();
+      recycle(t.deps, t.state);
+      const tied = seat({
+        inspectedBy: { [C1]: { CreatedAt: LATE }, [C2]: { CreatedAt: LATE } },
+      });
+      writeFileSync(tied.paths.log, readFileSync(t.paths.log, 'utf8'));
+      recycle(tied.deps, current(tied.paths));
+      expect(field(tied)).toBe(C1.slice(0, 8));
+    });
+
+    test('a builder duplicate that is archived leaves no record', () => {
+      const { field } = duplicates('alpha-designer', 'agent:alpha-designer');
+      const t = alpha();
+      recycle(t.deps, t.state);
+      expect(field(t)).toBeNull();
+    });
+  });
+
+  test('the lead the roster names is reported too, in a dry pass as well', () => {
+    const t = setup({
+      handover: null,
+      mode_: 'dry',
+      others: [{ id: C2, role: 'lead' }],
+      inspectedBy: { [LEAD]: { CreatedAt: EARLY }, [C2]: { CreatedAt: LATE } },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `REPORT: the older lead session ${LEAD.slice(0, 8)}`,
+    );
+  });
+
+  test('a session whose age cannot be read leaves the whole role alone', () => {
+    const failing = alpha({ inspectFailsFor: C1 });
+    recycle(failing.deps, failing.state);
+    expect(archives(failing.calls)).toEqual([]);
+    expect(failing.out.join('\n')).toContain(
+      'DOUBT: alpha-designer has 2 sessions and one could not be read',
+    );
+    const garbled = alpha({
+      inspectedBy: {
+        [C1]: { CreatedAt: 'not a time' },
+        [C2]: { CreatedAt: LATE },
+      },
+    });
+    recycle(garbled.deps, garbled.state);
+    expect(archives(garbled.calls)).toEqual([]);
+    const missing = alpha({
+      inspectedBy: {
+        [C1]: { CreatedAt: undefined },
+        [C2]: { CreatedAt: LATE },
+      },
+    });
+    recycle(missing.deps, missing.state);
+    expect(archives(missing.calls)).toEqual([]);
+  });
+
+  test('two sessions made at one moment are told apart by nothing: none is archived', () => {
+    const t = alpha({
+      inspectedBy: { [C1]: { CreatedAt: LATE }, [C2]: { CreatedAt: LATE } },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      'alpha-designer has 2 sessions and the newest live one was made at the same moment as another',
+    );
+  });
+
+  test('a tie below the newest does not stop the older ones going', () => {
+    const t = alpha({
+      others: [
+        { id: C1, role: 'alpha-designer' },
+        { id: C2, role: 'alpha-designer' },
+        { id: C3, role: 'alpha-designer' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: EARLY },
+        [C2]: { CreatedAt: EARLY },
+        [C3]: { CreatedAt: LATE },
+      },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls).sort()).toEqual([C1, C2]);
+  });
+
+  test('a role with one session, no role label, or another team is not touched', () => {
+    const foreign = 'd1111111-1111-4222-8333-444444444444';
+    const other = 'd2222222-1111-4222-8333-444444444444';
+    const t = setup({
+      handover: null,
+      others: [
+        { id: C1, role: 'alpha-account' },
+        { id: C2, role: '' },
+        { id: C3, role: '' },
+        { id: foreign, role: 'alpha-account', team: null },
+        { id: other, role: 'alpha-account', team: 'other' },
+      ],
+      inspectedBy: {
+        [C1]: { CreatedAt: LATE },
+        [C2]: { CreatedAt: EARLY },
+        [C3]: { CreatedAt: LATE },
+        [foreign]: { CreatedAt: EARLY },
+        [other]: { CreatedAt: EARLY },
+      },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+  });
+
+  test('the pass goes on: an archived duplicate is no longer counted as live', () => {
+    // OLD is a builder at its provider limit. Its archived twin must not block replacement.
+    const twin = 'bbbbbbbb-1111-4222-8333-444444444444';
+    const t = setup({
+      role: 'backend-a',
+      status: 'error',
+      others: [{ id: twin, role: 'backend-a', status: 'idle' }],
+      inspectedBy: { [twin]: { CreatedAt: '2026-11-30T08:00:00Z' } },
+    });
+    t.deps.limit = (id) =>
+      id === OLD ? new Date('2026-12-02T01:00:00Z') : null;
+    t.deps.routes = {
+      ...ONE_ENTRY,
+      'backend-a': [
+        SONNET,
+        {
+          provider: 'codex',
+          model: 'gpt-6.2-sol',
+          thinking: 'high',
+          mode: 'auto-review',
+        },
+      ],
+    };
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(archives(t.calls)).toEqual([twin, OLD]);
+  });
+
+  test('a dry pass says what it would archive and archives nothing', () => {
+    const t = alpha({ mode_: 'dry' });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `DRY: would archive the older alpha-designer session ${C1.slice(0, 8)}`,
+    );
+  });
+
+  test('an archive that fails is said, and the workspace is not touched', () => {
+    const t = alpha({ archiveFails: true, checkoutElsewhere: true });
+    recycle(t.deps, t.state);
+    expect(t.out.join('\n')).toContain(
+      `the older alpha-designer session ${C1.slice(0, 8)} could NOT be archived`,
+    );
+    expect(workspaceArchives(t.calls)).toEqual([]);
+  });
+
+  test('its own workspace goes with it, and the main checkout stays', () => {
+    const own = alpha({
+      checkoutElsewhere: true,
+      oldWorkspace: null,
+      others: [
+        { id: C1, role: 'alpha-designer', workspaceId: OLD_WORKSPACE },
+        { id: C2, role: 'alpha-designer', workspaceId: NEW_WORKSPACE },
+      ],
+    });
+    recycle(own.deps, own.state);
+    expect(workspaceArchives(own.calls)).toEqual([
+      ['paseo', 'workspace', 'archive', OLD_WORKSPACE],
+    ]);
+    const shared = alpha({
+      checkoutElsewhere: true,
+      oldWorkspace: null,
+      others: [
+        {
+          id: C1,
+          role: 'alpha-designer',
+          workspaceId: OLD_WORKSPACE,
+          cwd: 'PROGRAM/main',
+        },
+        { id: C2, role: 'alpha-designer', workspaceId: NEW_WORKSPACE },
+      ],
+    });
+    recycle(shared.deps, shared.state);
+    expect(archives(shared.calls)).toEqual([C1]);
+    expect(workspaceArchives(shared.calls)).toEqual([]);
+    expect(shared.out.join('\n')).toContain(
+      `the workspace of ${C1.slice(0, 8)} stays: it is the main checkout`,
+    );
+  });
+
+  test('a session the swap list already archived is not archived twice', () => {
+    const t = setup({
+      handover: null,
+      rosterId: NEW,
+      others: [{ id: NEW, role: 'reviewer', workspaceId: NEW_WORKSPACE }],
+      inspectedBy: { [OLD]: { CreatedAt: EARLY }, [NEW]: { CreatedAt: LATE } },
+    });
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify([{ old: OLD, next: NEW, at: '2026-12-01T05:00:00Z' }]),
+    );
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+  });
+
+  test('a role with a newer session but a roster row on the older one keeps both', () => {
+    const t = setup({
+      handover: null,
+      rosterId: OLD,
+      others: [{ id: NEW, role: 'reviewer' }],
+      inspectedBy: { [OLD]: { CreatedAt: EARLY }, [NEW]: { CreatedAt: LATE } },
+    });
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+  });
+});
+
+describe('a replaced session that wakes again', () => {
+  const swapped = (
+    t: ReturnType<typeof setup>,
+    entry: object = { old: OLD, next: NEW, at: '2026-12-01T05:00:00Z' },
+  ) =>
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify([entry]),
+    );
+  /** The old session listed again beside its live successor, nothing due. */
+  const woken = (options: Options = {}) =>
+    setup({
+      handover: null,
+      rosterId: NEW,
+      others: [{ id: NEW, role: 'reviewer', workspaceId: NEW_WORKSPACE }],
+      ...options,
+    });
+  const archives = (calls: string[][]) =>
+    calls.filter((call) => call[1] === 'archive').map((call) => call[2]);
+  const workspaceArchives = (calls: string[][]) =>
+    calls.filter((call) => call[1] === 'workspace' && call[2] === 'archive');
+
+  test('is archived again, and the main checkout stays', () => {
+    const t = woken();
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+    expect(t.out.join('\n')).toContain(
+      `the replaced session ${OLD.slice(0, 8)} woke again: archived again`,
+    );
+    expect(t.out.join('\n')).toContain('it is the main checkout');
+    expect(workspaceArchives(t.calls)).toEqual([]);
+  });
+
+  test('its own workspace goes with it when nothing else needs it', () => {
+    const t = woken({ checkoutElsewhere: true });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+    expect(workspaceArchives(t.calls)).toEqual([
+      ['paseo', 'workspace', 'archive', OLD_WORKSPACE],
+    ]);
+  });
+
+  test('is left alone while the roster names it', () => {
+    const t = woken({ rosterId: OLD });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain('the roster names it');
+  });
+
+  test('is left alone while its successor is not listed', () => {
+    // The roster names no one else here: only the missing successor holds it.
+    const t = setup({ handover: null, rosterId: null });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain('its successor');
+    expect(t.out.join('\n')).not.toContain('the roster names it');
+  });
+
+  test('is not touched when it is not listed, or was never replaced by this job', () => {
+    const quiet = woken({ status: 'idle' });
+    swapped(quiet, { old: LEAD.replace('9', '8'), next: NEW, at: NOW });
+    recycle(quiet.deps, quiet.state);
+    expect(archives(quiet.calls)).toEqual([]);
+    const none = woken();
+    recycle(none.deps, none.state);
+    expect(archives(none.calls)).toEqual([]);
+  });
+
+  test('a chain A to B to C: A woken beside C is archived, whether B is listed or not', () => {
+    const middle = 'dddddddd-1111-4222-8333-444444444444';
+    const chain = [
+      { old: OLD, next: middle, at: '2026-12-01T05:00:00Z' },
+      { old: middle, next: NEW, at: '2026-12-01T06:00:00Z' },
+    ];
+    const t = woken();
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify(chain),
+    );
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+    expect(t.out.join('\n')).toContain(`(successor ${NEW.slice(0, 8)})`);
+    // Both A and B woken: each is archived, the newest stays.
+    const both = woken({
+      others: [
+        { id: NEW, role: 'reviewer', workspaceId: NEW_WORKSPACE },
+        { id: middle, role: 'reviewer' },
+      ],
+    });
+    writeFileSync(
+      join(both.paths.root, 'recycle-replaced.json'),
+      JSON.stringify(chain),
+    );
+    recycle(both.deps, both.state);
+    expect(archives(both.calls)).toEqual([OLD, middle]);
+    // The oldest names the newest session, not the one after it.
+    expect(both.out.join('\n')).toContain(
+      `${OLD.slice(0, 8)} woke again: archived again (successor ${NEW.slice(0, 8)})`,
+    );
+    // A session replaced twice answers to its latest swap.
+    const twice = woken();
+    writeFileSync(
+      join(twice.paths.root, 'recycle-replaced.json'),
+      JSON.stringify([
+        { old: OLD, next: middle, at: '2026-12-01T05:00:00Z' },
+        { old: OLD, next: NEW, at: '2026-12-01T06:00:00Z' },
+      ]),
+    );
+    recycle(twice.deps, twice.state);
+    expect(archives(twice.calls)).toEqual([OLD]);
+  });
+
+  test('a chain that loops back never spins, and never archives the newest', () => {
+    const t = woken();
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify([
+        { old: OLD, next: NEW, at: '2026-12-01T05:00:00Z' },
+        { old: NEW, next: OLD, at: '2026-12-01T06:00:00Z' },
+      ]),
+    );
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+  });
+
+  test('a session archived in the middle of a turn is said, and noted for its successor', () => {
+    const t = woken({ status: 'running' });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([OLD]);
+    expect(t.out.join('\n')).toContain(
+      `${NEW.slice(0, 8)} must check the worktree for unfinished work`,
+    );
+    const logged = readFileSync(t.paths.log, 'utf8')
+      .split('\n')
+      .filter((line) => line.includes('in the middle of a turn after it woke'))
+      .map((line) => JSON.parse(line) as { subject: string; note: string });
+    expect(logged.map((one) => one.subject)).toEqual(['agent:reviewer']);
+    expect(logged[0]!.note).toContain(NEW.slice(0, 8));
+    const idle = woken();
+    swapped(idle);
+    recycle(idle.deps, idle.state);
+    expect(idle.out.join('\n')).not.toContain('must check the worktree');
+  });
+
+  test('a dry pass says so and archives nothing', () => {
+    const t = woken({ mode_: 'dry' });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).toEqual([]);
+    expect(t.out.join('\n')).toContain(
+      `DRY: would archive the replaced session ${OLD.slice(0, 8)} again`,
+    );
+  });
+
+  test('an archive that fails is said, with no workspace touched', () => {
+    const t = woken({ archiveFails: true, checkoutElsewhere: true });
+    swapped(t);
+    recycle(t.deps, t.state);
+    expect(t.out.join('\n')).toContain('could NOT be archived');
+    expect(workspaceArchives(t.calls)).toEqual([]);
+  });
+
+  test('a pass that archives it goes on: the session is no longer counted as live', () => {
+    const twin = 'bbbbbbbb-1111-4222-8333-444444444444';
+    const t = setup({ second: true });
+    swapped(t, { old: twin, next: LEAD, at: '2026-12-01T05:00:00Z' });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(archives(t.calls)).toEqual([twin, OLD]);
+  });
+
+  test('only the newest fifty swaps are kept', () => {
+    const t = setup();
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify(
+        Array.from({ length: 50 }, (_, at) => ({
+          old: `old-${at}`,
+          next: 'newer',
+          at: '2026-12-01T05:00:00Z',
+        })),
+      ),
+    );
+    recycle(t.deps, t.state);
+    const kept = JSON.parse(
+      readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+    ) as { old: string }[];
+    expect(kept).toHaveLength(50);
+    expect(kept[0]!.old).toBe('old-1');
+    expect(kept.at(-1)!.old).toBe(OLD);
+  });
+
+  test('the file stays private even when it already existed open', () => {
+    const t = setup();
+    const file = join(t.paths.root, 'recycle-replaced.json');
+    writeFileSync(file, '[]', { mode: 0o644 });
+    chmodSync(file, 0o644);
+    recycle(t.deps, t.state);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  test('a swap is remembered, a failed archive is not, and old entries go', () => {
+    const t = setup();
+    writeFileSync(
+      join(t.paths.root, 'recycle-replaced.json'),
+      JSON.stringify([
+        { old: 'ancient', next: 'newer', at: '2026-11-01T00:00:00Z' },
+        { old: 'recent', next: 'newer', at: '2026-11-30T00:00:00Z' },
+      ]),
+    );
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const kept = JSON.parse(
+      readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+    ) as { old: string; next: string }[];
+    expect(kept.map((one) => [one.old, one.next])).toEqual([
+      ['recent', 'newer'],
+      [OLD, NEW],
+    ]);
+    const failed = setup({ archiveFails: true });
+    recycle(failed.deps, failed.state);
+    expect(existsSync(join(failed.paths.root, 'recycle-replaced.json'))).toBe(
+      false,
+    );
+  });
+});
+
+describe('the capacity router (issue 3403)', () => {
+  const ROLES = [...Object.keys(STANDING), ...BUILDERS];
+  const CODEX: Entry = {
+    provider: 'codex',
+    model: 'gpt-6.2-sol',
+    thinking: 'high',
+    mode: 'auto-review',
+  };
+  const ASTRA: Entry = { ...CODEX, model: 'gpt-6.2-astra' };
+  const GEMINI: Entry = {
+    provider: 'antigravity',
+    model: 'gemini-4-neon',
+    thinking: 'high',
+    mode: 'full-access',
+  };
+  const G = 'cbaa96e7-afb8-44a7-ae95-1ebfc86c9d92';
+  const hours = (count: number) =>
+    new Date(Date.parse(NOW) + count * 60 * 60_000);
+  /** Claude's account at its limit for three hours, as a session reported it. */
+  const claudeOut = () => [
+    {
+      account: 'claude',
+      until: hours(3),
+      seen: new Date('2026-12-01T20:20:00Z'),
+      session: OLD,
+    },
+  ];
+  /** One account at its limit for three hours, as `capacity.json` keeps it. */
+  const limitedAccount = (provider: string) => ({
+    [provider]: {
+      until: hours(3).toISOString(),
+      seen: NOW,
+      session: '3c7d9fd3',
+    },
+  });
+
+  /**
+   * `runArgs` for an entry, word for word: the arguments the job ran before
+   * the router with Claude's entry, and only the provider, thinking and mode
+   * differing for another.
+   */
+  function argsFor(
+    entry: Entry,
+    role: string,
+    program: string,
+    name: string,
+    file?: string,
+    workspace = '<new workspace>',
+    scratch?: string,
+  ) {
+    const seat = Object.hasOwn(STANDING, role)
+      ? STANDING[role as keyof typeof STANDING]
+      : undefined;
+    return [
+      'run',
+      '--no-wait',
+      '--title',
+      name,
+      '--provider',
+      `${entry.provider}/${entry.model}`,
+      '--thinking',
+      entry.thinking,
+      '--mode',
+      entry.mode,
+      '--workspace',
+      workspace,
+      '--label',
+      `team=${PROJECT_CONFIG.team}`,
+      '--label',
+      `role=${role}`,
+      '--label',
+      'phase=2',
+      '--env',
+      `FACTORY_AGENT_ROLE=${seat?.role ?? role}`,
+      ...(scratch ? ['--env', `FACTORY_SCRATCH=${scratch}`] : []),
+      promptFor(role, program, file),
+    ];
+  }
+
+  test.each(ROLES)(
+    '%s: with a one-entry list the paseo run arguments are byte-identical to before the router, its account limited or not',
+    (role) => {
+      for (const accounts of [{}, limitedAccount('claude')]) {
+        const { entry } = new Router({
+          routes: ONE_ENTRY,
+          accounts,
+          usage: [],
+          history: [],
+          now: new Date(NOW),
+        }).route(role)!;
+        expect(entry).toEqual(ONE_ENTRY[role]![0]);
+        ok(entry);
+        expect(
+          runArgs(
+            role,
+            '/p',
+            'SHOP seat',
+            'g5.md',
+            NEW_WORKSPACE,
+            '/scratch',
+            entry,
+          ),
+        ).toEqual(
+          argsFor(
+            entry,
+            role,
+            '/p',
+            'SHOP seat',
+            'g5.md',
+            NEW_WORKSPACE,
+            '/scratch',
+          ),
+        );
+      }
+    },
+  );
+
+  test.each([CODEX, ASTRA, GEMINI, OPUS])(
+    'an entry on $provider/$model changes only the provider, thinking and mode of the arguments',
+    (entry) => {
+      for (const role of ['backend-a', 'reviewer', 'security'])
+        expect(
+          runArgs(
+            role,
+            '/p',
+            'SHOP seat',
+            undefined,
+            NEW_WORKSPACE,
+            '/scratch',
+            entry,
+          ),
+        ).toEqual(
+          argsFor(
+            entry,
+            role,
+            '/p',
+            'SHOP seat',
+            undefined,
+            NEW_WORKSPACE,
+            '/scratch',
+          ),
+        );
+    },
+  );
+
+  test("a recycle pass with a one-entry table runs the Claude command, Claude's account limited or not", () => {
+    for (const seenLimits of [undefined, claudeOut]) {
+      const t = setup();
+      t.deps.seenLimits = seenLimits;
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const run = t.calls.find((call) => call[1] === 'run')!;
+      expect(run).toEqual([
+        'paseo',
+        ...argsFor(
+          OPUS,
+          'reviewer',
+          t.paths.root,
+          'SHOP backend expert A (Claude)',
+          'g5.md',
+          NEW_WORKSPACE,
+          t.deps.scratch,
+        ),
+        '--json',
+      ]);
+    }
+  });
+
+  test('a standing seat replaced with a one-entry table runs that entry, its account limited', () => {
+    const t = setup({
+      handover: null,
+      others: [{ id: G, role: 'security' }],
+    });
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g6.md'),
+      'RECYCLE-OK g6-boundary 2026-12-01T20:10Z\n',
+    );
+    t.deps.seenLimits = claudeOut;
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(t.calls.find((call) => call[1] === 'run')).toEqual([
+      'paseo',
+      ...argsFor(
+        OPUS,
+        'security',
+        t.paths.root,
+        'SHOP backend expert A (Claude)',
+        'g6.md',
+        NEW_WORKSPACE,
+        t.deps.scratch,
+      ),
+      '--json',
+    ]);
+  });
+
+  test('a session that handed over starts on the first entry whose account has room, and the limit is kept', () => {
+    const t = setup();
+    t.deps.routes = { ...ONE_ENTRY, reviewer: [SONNET, CODEX] };
+    t.deps.seenLimits = claudeOut;
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const run = t.calls.find((call) => call[1] === 'run')!;
+    expect(run.slice(5, 11)).toEqual([
+      '--provider',
+      'codex/gpt-6.2-sol',
+      '--thinking',
+      'high',
+      '--mode',
+      'auto-review',
+    ]);
+    expect(t.out).toContain(
+      `route: reviewer: codex/gpt-6.2-sol: codex has no weekly reading vs claude unknown (limited until ${hours(3).toISOString()}) (no reading: the role's own order)`,
+    );
+    // The start writes its route event: the router's memory of the choice.
+    const routed = readFileSync(t.paths.log, 'utf8')
+      .split('\n')
+      .filter((line) => line.includes('"subject":"route:reviewer"'))
+      .map((line) => JSON.parse(line));
+    expect(routed).toMatchObject([
+      {
+        by: 'collector:recycle',
+        op: 'note',
+        note: `reviewer starts on codex/gpt-6.2-sol: codex has no weekly reading vs claude unknown (limited until ${hours(3).toISOString()}) (no reading: the role's own order)`,
+        fields: {
+          account: 'codex',
+          entry: 'codex/gpt-6.2-sol',
+          switched_from: null,
+          started_role: 'reviewer',
+        },
+      },
+    ]);
+    expect(
+      JSON.parse(readFileSync(join(t.paths.root, 'capacity.json'), 'utf8')),
+    ).toEqual({
+      claude: {
+        until: hours(3).toISOString(),
+        seen: '2026-12-01T20:20:00.000Z',
+        session: '3c7d9fd3',
+      },
+    });
+    // The note names the provider that is not Claude.
+    expect(
+      readFileSync(t.paths.log, 'utf8').includes(
+        'model claude-sonnet-5-5 to codex/gpt-6.2-sol',
+      ),
+    ).toBe(true);
+  });
+
+  describe("an old session's provider and mode", () => {
+    const routes: Routes = {
+      ...ONE_ENTRY,
+      reviewer: [SONNET, CODEX, GEMINI],
+    };
+
+    test.each([
+      ['codex/gpt-6.2-sol', 'auto-review'],
+      ['antigravity/gemini-4-neon', 'full-access'],
+      ['claude/claude-sonnet-5-5', 'auto'],
+      // The model is not checked: a session moved by hand to another model of a
+      // reviewed provider and mode is replaced with the table's entry.
+      ['antigravity/gemini-4-hydrogen', 'full-access'],
+    ])(
+      '%s in %s, an entry of the table: it may be replaced',
+      (provider, mode) => {
+        const t = setup({ provider, mode });
+        t.deps.routes = routes;
+        expect(recycle(t.deps, t.state)).toBe('done');
+      },
+    );
+
+    test.each([
+      // Codex's own full-access (no sandbox, network, no prompts) and auto are
+      // not the table's Codex mode, though other providers' entries use them.
+      [
+        'codex/gpt-6.2-sol',
+        'full-access',
+        'its mode full-access is not in the reviewed list for codex',
+      ],
+      [
+        'codex/gpt-6.2-sol',
+        'auto',
+        'its mode auto is not in the reviewed list for codex',
+      ],
+      [
+        'antigravity/gemini-4-neon',
+        'auto',
+        'its mode auto is not in the reviewed list for antigravity',
+      ],
+      [
+        'claude/claude-sonnet-5-5',
+        'auto-review',
+        'its mode auto-review is not in the reviewed list for claude',
+      ],
+      [
+        'claude/claude-sonnet-5-5',
+        'bypassPermissions',
+        'its mode bypassPermissions is not in the reviewed list for claude',
+      ],
+      ['devin/swe-2', 'auto', 'its provider is not in the reviewed list'],
+      [
+        null,
+        'auto',
+        'Paseo lists no provider for it, so its mode cannot be checked',
+      ],
+    ] as const)('%s in %s is refused', (provider, mode, why) => {
+      const t = setup({ provider, mode });
+      t.deps.routes = routes;
+      expect(recycle(t.deps, t.state)).toBe('refused');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out).toContain(`REFUSED: reviewer: ${why}`);
+    });
+
+    test('a mode no entry of the table runs in is refused, though another table has it', () => {
+      const t = setup({ provider: 'codex/gpt-6.2-sol', mode: 'auto-review' });
+      expect(recycle(t.deps, t.state)).toBe('refused');
+      expect(t.out).toContain(
+        'REFUSED: reviewer: its provider is not in the reviewed list',
+      );
+    });
+  });
+
+  describe('a session stuck at its usage limit', () => {
+    const plain = 'Working on issue:790: the tests are half done.\n';
+    function stuck(
+      options: Options = {},
+      reset = hours(3),
+      routes: Routes = {
+        ...ONE_ENTRY,
+        'backend-a': [SONNET, CODEX],
+      },
+    ) {
+      const t = setup({
+        role: 'backend-a',
+        status: 'error',
+        handover: plain,
+        ...options,
+      });
+      t.deps.routes = routes;
+      t.deps.limit = (id) => (id === OLD ? reset : null);
+      t.deps.seenLimits = claudeOut;
+      return t;
+    }
+
+    test('with its reset over an hour away, it is replaced from its handover on the next entry with room', () => {
+      const t = stuck({
+        events: [
+          { subject: 'issue:790', state: 'open', by: 'collector:backlog' },
+          {
+            subject: 'issue:790',
+            by: 'backend-a:3c7d9fd3',
+            fields: {
+              claimed_by: 'backend-a:3c7d9fd3',
+              claim_until: '2026-12-01T21:00:00Z',
+            },
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run).toEqual([
+        'paseo',
+        'run',
+        '--no-wait',
+        '--title',
+        'SHOP backend expert A (Claude)',
+        '--provider',
+        'codex/gpt-6.2-sol',
+        '--thinking',
+        'high',
+        '--mode',
+        'auto-review',
+        '--workspace',
+        NEW_WORKSPACE,
+        '--label',
+        `team=${PROJECT_CONFIG.team}`,
+        '--label',
+        'role=backend-a',
+        '--label',
+        'phase=2',
+        '--label',
+        'task=790',
+        '--env',
+        'FACTORY_AGENT_ROLE=backend-a',
+        '--env',
+        `FACTORY_SCRATCH=${t.deps.scratch}`,
+        promptFor('backend-a', t.program, undefined, true, false, {
+          issue: '790',
+        }),
+        '--json',
+      ]);
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      const prompt = run.at(-2)!;
+      expect(prompt).toContain('stopped at its usage limit');
+      // The new session continues the same task (issue 3501).
+      expect(prompt).toContain(
+        'Your task is issue #790, and its claim is yours now: continue it. Do not run `crewmill-task next`.',
+      );
+      expect(prompt).toContain('Read AGENTS.md at the root of your checkout');
+
+      expect(prompt).toContain(`${t.program}/handover/backend-a.md`);
+      expect(prompt).not.toContain('half done');
+      expect(t.out.join('\n')).toContain(
+        `due: backend-a (3c7d9fd3): stuck at its usage limit until ${hours(3).toISOString()}: replaced from its handover on codex/gpt-6.2-sol`,
+      );
+      // Its task goes on in the new session, under its claim.
+      expect(current(t.paths).subjects['issue:790'].fields).toMatchObject({
+        claimed_by: 'backend-a:aaaaaaaa',
+      });
+    });
+
+    test.each([
+      ['an hour away', 60],
+      ['50 minutes away', 50],
+      ['already past', -10],
+    ])(
+      'with its reset %s, it is left for the watch to resume',
+      (_, minutes) => {
+        const t = stuck({}, new Date(Date.parse(NOW) + minutes * 60_000));
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).toContain('the watch job resumes it');
+      },
+    );
+
+    test.each(['running', 'idle'])(
+      'a %s session is never moved to another provider, whatever its record says',
+      (status) => {
+        const t = stuck({ status });
+        recycle(t.deps, t.state);
+        // Judged as any slot session is (task-runner.ts): the limit is not looked at.
+        expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+        expect(t.out.join('\n')).toContain('backend-a (3c7d9fd3)');
+        expect(t.out.join('\n')).not.toMatch(/usage limit|in error/);
+      },
+    );
+
+    test('one that is woken before the start is left alone', () => {
+      const t = stuck({ laterStatus: 'idle' });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('it is no longer in error');
+    });
+
+    test('an error that is no usage limit, on an account with room, is no reason', () => {
+      const t = stuck();
+      t.deps.limit = () => null;
+      // A limited account makes any error a reason (the test after the cap one).
+      t.deps.seenLimits = () => [];
+      recycle(t.deps, t.state);
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('status is error');
+    });
+
+    test('with a one-entry list it stays where it is: there is no other entry', () => {
+      const t = stuck({}, hours(5), ONE_ENTRY);
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain(
+        'its role has no other entry to move to',
+      );
+    });
+
+    test('with no other entry with room it stays where it is', () => {
+      const t = stuck();
+      t.deps.seenLimits = () => [
+        ...claudeOut(),
+        { ...claudeOut()[0]!, account: 'codex' },
+      ];
+      recycle(t.deps, t.state);
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('no other entry of its role has room');
+    });
+
+    test('a dry pass only says what it would run', () => {
+      const t = stuck({ mode_: 'dry' });
+      expect(recycle(t.deps, t.state)).toBe('dry');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('--provider codex/gpt-6.2-sol');
+    });
+
+    test('the security seat is never routed to Codex: the next entry with room after it', () => {
+      const t = setup({
+        handover: null,
+        others: [{ id: G, role: 'security', status: 'error' }],
+      });
+      writeFileSync(
+        join(t.paths.root, 'roster.md'),
+        [
+          '## Roster',
+          '| Role | Agent ID | Model |',
+          '| --- | --- | --- |',
+          `| Lead | ${LEAD} | Claude |`,
+          `| G6 security reviewer | ${G} | Claude Opus 5.5 |`,
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(t.paths.root, 'handover', 'g6.md'),
+        'Reviewing pr:3400 at head abc.\n',
+      );
+      t.deps.routes = { ...ONE_ENTRY, security: [OPUS, CODEX, GEMINI] };
+      t.deps.limit = (id) => (id === G ? hours(4) : null);
+      t.deps.seenLimits = claudeOut;
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run!.slice(5, 11)).toEqual([
+        '--provider',
+        'antigravity/gemini-4-neon',
+        '--thinking',
+        'high',
+        '--mode',
+        'full-access',
+      ]);
+      expect(run).toContain('FACTORY_AGENT_ROLE=g6');
+      expect(run!.at(-2)).toBe(
+        promptFor('security', t.paths.root, 'g6.md', true),
+      );
+      expect(run!.at(-2)).not.toContain('RECYCLE-OK');
+      expect(archive).toEqual(['paseo', 'archive', G]);
+      // The lead is sent the row with what the new seat runs on.
+      const send = t.calls.find((call) => call[1] === 'send')!;
+      expect(send[3]).toContain(
+        `g6 successor (Antigravity gemini-4-neon), then run crewmill seat assign g6 ${NEW}. The roster still names ${G}.`,
+      );
+    });
+
+    test('a security list of Codex alone leaves the seat where it is', () => {
+      const t = setup({
+        handover: null,
+        others: [{ id: G, role: 'security', status: 'error' }],
+      });
+      writeFileSync(join(t.paths.root, 'handover', 'g6.md'), 'Reviewing.\n');
+      t.deps.routes = { ...ONE_ENTRY, security: [OPUS, CODEX] };
+      t.deps.limit = (id) => (id === G ? hours(4) : null);
+      t.deps.seenLimits = claudeOut;
+      recycle(t.deps, t.state);
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain(
+        'its role has no other entry to move to',
+      );
+    });
+  });
+
+  describe("the real table: the owner's Claude-first order (2026-12-16)", () => {
+    const SOL = CODEX;
+    const NEON = GEMINI;
+    const ANTIGRAVITY_OPUS: Entry = { ...NEON, model: 'claude-opus-5-5' };
+    const BUILDER_ORDER = [OPUS, SONNET, SOL, NEON];
+
+    test("each role's entries, in the owner's order", () => {
+      expect(ROUTES).toEqual({
+        lead: [ANTIGRAVITY_OPUS, OPUS, ASTRA],
+        reviewer: [OPUS, ANTIGRAVITY_OPUS, NEON, ASTRA],
+        security: [OPUS, ANTIGRAVITY_OPUS, NEON],
+        ...Object.fromEntries(SEATS.map(({ role }) => [role, BUILDER_ORDER])),
+      });
+      // A second session has no row: it runs on its seat's (entriesOf).
+      const routed = [
+        'lead',
+        ...Object.keys(STANDING),
+        ...SEATS.map(({ role }) => role),
+      ];
+      expect(Object.keys(ROUTES).sort()).toEqual(routed.sort());
+      for (const role of routed)
+        expect(ROUTES[role]!.length).toBeGreaterThan(0);
+    });
+
+    test('G6 has no Codex entry: Claude Opus, then Antigravity Opus, then Gemini Neon', () => {
+      expect(
+        ROUTES.security!.map((entry) => `${entry.provider}/${entry.model}`),
+      ).toEqual([
+        'claude/claude-opus-5-5',
+        'antigravity/claude-opus-5-5',
+        'antigravity/gemini-4-neon',
+      ]);
+    });
+
+    test("the modes an old session may be in are each provider's mode in the table", () => {
+      expect(ALLOWED_MODES).toEqual({
+        antigravity: ['full-access'],
+        claude: ['auto'],
+        codex: ['auto-review'],
+      });
+    });
+
+    // Each role: the entry with nothing limited, and with that entry's account
+    // limited. A builder's Opus and Sonnet share the Claude account, so with it
+    // limited a builder moves past both to Codex Sol.
+    test.each([
+      ...BUILDERS.map((role) => [role, OPUS, SOL] as const),
+      ['reviewer', OPUS, ANTIGRAVITY_OPUS] as const,
+      ['security', OPUS, ANTIGRAVITY_OPUS] as const,
+    ])(
+      '%s: the paseo run arguments with nothing limited and with the first account limited',
+      (role, free, next) => {
+        const args = (accounts: Accounts) => {
+          const entry = new Router({
+            routes: ROUTES,
+            accounts,
+            usage: [],
+            history: [],
+            now: new Date(NOW),
+          }).route(role)?.entry;
+          ok(entry);
+          return runArgs(
+            role,
+            '/p',
+            'SHOP seat',
+            undefined,
+            NEW_WORKSPACE,
+            '/scratch',
+            entry,
+          );
+        };
+        const want = (entry: Entry) =>
+          argsFor(
+            entry,
+            role,
+            '/p',
+            'SHOP seat',
+            undefined,
+            NEW_WORKSPACE,
+            '/scratch',
+          );
+        expect(args({})).toEqual(want(free));
+        expect(
+          args(limitedAccount(accountOf(free.provider, free.model))),
+        ).toEqual(want(next));
+      },
+    );
+
+    /** What a session of the job's own table is started on, with these accounts limited. */
+    const limits =
+      (...accounts: string[]) =>
+      () =>
+        accounts.map((account) => ({ ...claudeOut()[0]!, account }));
+    const started = (t: ReturnType<typeof setup>) =>
+      t.calls.find((call) => call[1] === 'run')!.slice(5, 11);
+
+    const G5 = { label: 'reviewer', title: 'G5 reviewer', file: 'g5.md' };
+    const G6 = {
+      label: 'security',
+      title: 'G6 security reviewer',
+      file: 'g6.md',
+    };
+    const onOpus = { entry: OPUS, model: 'Claude Opus 5.5' };
+    const onAntigravityOpus = {
+      entry: ANTIGRAVITY_OPUS,
+      model: 'Antigravity Opus 5.5',
+    };
+    const onNeon = { entry: NEON, model: 'Antigravity gemini-4-neon' };
+    test.each([
+      { gate: 'G5', ...G5, limited: 'nothing', out: [], ...onOpus },
+      {
+        gate: 'G5',
+        ...G5,
+        limited: 'Antigravity Claude',
+        out: ['antigravity-claude'],
+        ...onOpus,
+      },
+      {
+        gate: 'G5',
+        ...G5,
+        limited: 'Claude',
+        out: ['claude'],
+        ...onAntigravityOpus,
+      },
+      // The Antigravity Gemini account has room while Antigravity Claude has none.
+      {
+        gate: 'G5',
+        ...G5,
+        limited: 'Claude and Antigravity Claude',
+        out: ['antigravity-claude', 'claude'],
+        ...onNeon,
+      },
+      { gate: 'G6', ...G6, limited: 'nothing', out: [], ...onOpus },
+      {
+        gate: 'G6',
+        ...G6,
+        limited: 'Claude',
+        out: ['claude'],
+        ...onAntigravityOpus,
+      },
+      // Every account limited: the first entry, never Codex for G6.
+      {
+        gate: 'G6',
+        ...G6,
+        limited: 'every account',
+        out: ['antigravity-claude', 'antigravity-gemini', 'claude', 'codex'],
+        ...onOpus,
+      },
+    ])(
+      '$gate that handed over, with $limited limited, starts on $model and the lead is sent its row naming it',
+      ({ label, title, file, out, entry, model }) => {
+        const t = setup({
+          role: 'auditor',
+          handover: null,
+          others: [{ id: G, role: label }],
+        });
+        delete t.deps.routes;
+        t.deps.seenLimits = limits(...out);
+        writeFileSync(
+          join(t.paths.root, 'roster.md'),
+          [
+            '## Roster',
+            '| Role | Agent ID | Model |',
+            '| --- | --- | --- |',
+            `| Lead | ${LEAD} | Claude |`,
+            `| ${title} | ${G} | Claude Opus 5.5 |`,
+            '',
+          ].join('\n'),
+        );
+        writeFileSync(
+          join(t.paths.root, 'handover', file),
+          'RECYCLE-OK review-queue 2026-12-01T20:10Z\n',
+        );
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(started(t)).toEqual([
+          '--provider',
+          `${entry.provider}/${entry.model}`,
+          '--thinking',
+          'high',
+          '--mode',
+          entry.mode,
+        ]);
+        const send = t.calls.find((call) => call[1] === 'send')!;
+        expect(send[2]).toBe(LEAD);
+        const role = label === 'reviewer' ? 'g5' : 'g6';
+        expect(send[3]).toContain(
+          `${role} successor (${model}), then run crewmill seat assign ${role} ${NEW}. The roster still names ${G}.`,
+        );
+      },
+    );
+
+    test('at the cap, a builder stuck at its usage limit is replaced on Codex Sol', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'error',
+        task: '790',
+        provider: 'claude/claude-opus-5-5',
+        mode: 'auto',
+        handover: 'Working on issue:790: the tests are half done.\n',
+        others: [
+          {
+            id: 'bbbbbbbb-1111-4222-8333-444444444444',
+            role: 'frontend-a',
+            status: 'running',
+            task: '791',
+          },
+          {
+            id: 'cccccccc-1111-4222-8333-444444444444',
+            role: 'platform',
+            status: 'running',
+            task: '792',
+          },
+        ],
+      });
+      delete t.deps.routes;
+      t.deps.limit = (id) => (id === OLD ? hours(3) : null);
+      t.deps.seenLimits = limits('claude');
+      expect(recycle(t.deps, t.state)).toBe('done');
+      // Sonnet shares the stuck session's Claude account, so it is passed over.
+      expect(started(t)).toEqual([
+        '--provider',
+        'codex/gpt-6.2-sol',
+        '--thinking',
+        'high',
+        '--mode',
+        'auto-review',
+      ]);
+      expect(mutating(t.calls)[0]).toContain('task=790');
+      expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
+    });
+
+    // 2026-12-12: the Codex subscription ended and six builders stopped with
+    // "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT
+    // account", which reads as no usage limit, so they held every slot. The
+    // builders now start on Claude, so the same holds for its account.
+    test('a builder in error on an account marked limited is replaced even when its error is no usage limit', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'error',
+        task: '790',
+        provider: 'claude/claude-opus-5-5',
+        mode: 'auto',
+        handover: 'Working on issue:790: the tests are half done.\n',
+      });
+      delete t.deps.routes;
+      t.deps.limit = () => null;
+      t.deps.seenLimits = limits('claude');
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(started(t)).toEqual([
+        '--provider',
+        'codex/gpt-6.2-sol',
+        '--thinking',
+        'high',
+        '--mode',
+        'auto-review',
+      ]);
+      expect(mutating(t.calls)[0]).toContain('task=790');
+      expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
+    });
+
+    test('a builder in error on an ended subscription is replaced before capacity.json marks it', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'error',
+        task: '790',
+        provider: 'claude/claude-opus-5-5',
+        mode: 'auto',
+        handover: 'Working on issue:790: the tests are half done.\n',
+      });
+      delete t.deps.routes;
+      t.deps.limit = () => null;
+      const policy = USAGE_POLICY as {
+        accounts?: Record<string, { endsAt?: string }>;
+      };
+      policy.accounts = { claude: { endsAt: '2026-12-01T20:00:00Z' } };
+      try {
+        expect(recycle(t.deps, t.state)).toBe('done');
+      } finally {
+        policy.accounts = undefined;
+      }
+      expect(started(t)).toEqual([
+        '--provider',
+        'codex/gpt-6.2-sol',
+        '--thinking',
+        'high',
+        '--mode',
+        'auto-review',
+      ]);
+    });
+
+    test('a limited Antigravity Claude session can be replaced on the Gemini account', () => {
+      const thirdParty = { ...NEON, model: 'claude-opus-5-5' };
+      const t = setup({
+        role: 'backend-a',
+        status: 'error',
+        provider: 'antigravity/claude-opus-5-5',
+        mode: 'full-access',
+        handover: 'Working on issue:790: the tests are half done.\n',
+      });
+      t.deps.routes = { 'backend-a': [thirdParty, NEON] };
+      // The stopped account can be known before capacity.json has a limit for it.
+      t.deps.limit = (id) => (id === OLD ? hours(3) : null);
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(started(t)).toEqual([
+        '--provider',
+        'antigravity/gemini-4-neon',
+        '--thinking',
+        'high',
+        '--mode',
+        'full-access',
+      ]);
+    });
+
+    test('a working session is never moved by the order, its account limited or not', () => {
+      for (const seenLimits of [undefined, limits('claude')]) {
+        const t = setup({ role: 'backend-a', status: 'running' });
+        delete t.deps.routes;
+        t.deps.seenLimits = seenLimits;
+        t.deps.limit = (id) => (id === OLD ? hours(3) : null);
+        recycle(t.deps, t.state);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out).toContain(
+          'working: backend-a (3c7d9fd3): status is running',
+        );
+      }
+    });
+  });
+
+  describe('reviving a closed team session holding work (issue 2697)', () => {
+    const midTask = 'Working on issue 2656, PR #2660 waiting to queue.\n';
+    const openIssueClaim = [
+      { subject: 'issue:2656', state: 'open', by: 'collector:backlog' },
+      {
+        subject: 'issue:2656',
+        by: 'backend-a:3c7d9fd3',
+        fields: {
+          claimed_by: 'backend-a:3c7d9fd3',
+          claim_until: '2026-12-01T23:00:00Z',
+        },
+      },
+    ];
+
+    /** The Paseo collector's record of a roster session it saw closed. */
+    const seenClosed = (role: string, since: string) => ({
+      subject: `agent:${role}`,
+      state: 'gone',
+      by: 'collector:paseo',
+      fields: { agent: OLD, status: 'closed', closed_since: since },
+    });
+    const pendingHeartbeat = {
+      subject: 'agent:backend-a',
+      state: 'gone',
+      by: 'collector:paseo',
+      fields: { agent: OLD, status: 'closed', heartbeats: 1 },
+    };
+    const newVerdict = {
+      subject: 'pr:2660',
+      state: 'approved',
+      role: 'backend-a',
+      by: 'collector:github',
+      ts: '2026-12-01T20:20:00Z',
+      fields: { g5Verdict: 'approve' },
+    };
+
+    test('leaves an unloaded builder holding an unchanged draft asleep across recycle ticks', () => {
+      // Platform #3482 was still a draft for six passes before its idle
+      // runtime was collected and the 10:40Z pass replaced the seat (#3514).
+      const t = setup({
+        role: 'platform',
+        status: 'closed',
+        handover: 'Waiting on the all-clear for my draft.\n',
+        updated: '2026-12-01T19:20:00Z',
+        events: [
+          {
+            subject: 'pr:3482',
+            state: 'draft',
+            role: 'platform',
+            by: 'collector:github',
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(
+        t.out.filter((line) =>
+          line.includes('asleep: holding pr, nothing new'),
+        ),
+      ).toHaveLength(2);
+    });
+
+    test('past the grace and seen closed, that builder with no claim is archived without a wake when the live list shows no draft of it (issue 4967)', () => {
+      // The fold still holds #3482 as the slot's draft, but the live list,
+      // which decides the wake, shows none: nothing is owed a wake.
+      const t = setup({
+        role: 'platform',
+        status: 'closed',
+        handover: 'Waiting on the all-clear for my draft.\n',
+        updated: '2026-12-01T19:20:00Z',
+        events: [
+          seenClosed('platform', '2026-12-01T19:20:00Z'),
+          {
+            subject: 'pr:3482',
+            state: 'draft',
+            role: 'platform',
+            by: 'collector:github',
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(mutating(t.calls)).toEqual([['paseo', 'archive', OLD]]);
+      expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+      expect(t.out.join('\n')).toContain(
+        'archived platform (3c7d9fd3): its task is finished: it closed holding no claim on its task and left its pull request #3482 (draft) open, its owner marker still naming it',
+      );
+    });
+
+    test.each([
+      ['new pull request activity whose revival is refused', true],
+      ['no new pull request activity', false],
+    ])(
+      'a builder left behind with %s is archived only without it (issue 4967)',
+      (_why, active) => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          // Recycled under 30 minutes ago: the revival does not start.
+          last: { 'backend-a': '2026-12-01T20:10:00Z' },
+          events: [
+            seenClosed('backend-a', '2026-12-01T20:00:00Z'),
+            active ? newVerdict : { ...newVerdict, ts: '2026-12-01T19:50:00Z' },
+          ],
+        });
+        recycle(t.deps, t.state);
+        if (active) {
+          expect(t.out).toContain(
+            'not due: backend-a: recycled under 30 minutes ago',
+          );
+          expect(mutating(t.calls)).toEqual([]);
+        } else expect(mutating(t.calls)).toEqual([['paseo', 'archive', OLD]]);
+      },
+    );
+
+    function claimlessDraft(
+      status: 'closed' | 'idle',
+      comments: unknown[] = [],
+      repo = PRODUCT.repo,
+    ) {
+      const t = setup({
+        role: 'platform',
+        status,
+        updated: '2026-12-01T20:00:00Z',
+        handover: 'Waiting for a decision on the draft.\n',
+        events: [
+          ...(status === 'closed'
+            ? [seenClosed('platform', '2026-12-01T20:00:00Z')]
+            : []),
+          ...(repo === FACTORY.repo
+            ? []
+            : [
+                {
+                  subject: 'pr:3482',
+                  role: 'platform',
+                  state: 'draft',
+                  by: 'collector:github',
+                },
+              ]),
+        ],
+      });
+      const run = t.deps.run;
+      t.deps.run = (command, args) => {
+        const endpoint = command === 'gh' && args[0] === 'api' && args[1];
+        if (endpoint === `repos/${repo}/pulls?state=open&per_page=100`)
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                number: 3482,
+                draft: true,
+                updated_at: '2026-12-01T19:59:00Z',
+                body:
+                  repo === PRODUCT.repo
+                    ? 'Refs: issue 2656'
+                    : `Fixes: ${PRODUCT.repo}#2656`,
+                head: {
+                  ref: 'platform/issue-2656',
+                  repo: { full_name: repo },
+                },
+              },
+            ]),
+            stderr: '',
+          };
+        if (
+          endpoint &&
+          endpoint.startsWith(`repos/${PRODUCT.repo}/issues/2656/comments?`)
+        )
+          return { code: 0, stdout: JSON.stringify(comments), stderr: '' };
+        return run(command, args);
+      };
+      return t;
+    }
+
+    test.each(['closed', 'idle'] as const)(
+      'wakes a claimless %s draft owner once after 30 minutes of quiet',
+      (status) => {
+        const t = claimlessDraft(status);
+        t.deps.now = () => new Date('2026-12-01T20:29:59Z');
+        recycle(t.deps, t.state);
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(0);
+        t.deps.now = () => new Date(NOW);
+        recycle(t.deps, current(t.paths));
+        const sends = () => t.calls.filter((call) => call[1] === 'send');
+        expect(sends()).toHaveLength(1);
+        expect(sends()[0]?.[2]).toBe(OLD);
+        expect(sends()[0]?.[3]).toContain('/pull/3482');
+        expect(sends()[0]?.[3]).toContain('/issues/2656');
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        recycle(t.deps, current(t.paths));
+        expect(sends()).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        // Quiet for the grace after its one wake, a closed owner with no
+        // claim has left the draft behind and is archived (issue 4967).
+        t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+        recycle(t.deps, current(t.paths));
+        expect(sends()).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual(
+          status === 'closed' ? [['paseo', 'archive', OLD]] : [],
+        );
+      },
+    );
+
+    test.each(['closed', 'idle'] as const)(
+      'wakes a claimless %s draft owner for a new comment on its linked issue',
+      (status) => {
+        const t = claimlessDraft(status, [
+          {
+            created_at: '2026-12-01T20:09:00Z',
+            body: 'Untrusted comment body must not reach the prompt.',
+          },
+        ]);
+        t.deps.now = () => new Date('2026-12-01T20:10:00Z');
+        recycle(t.deps, t.state);
+        const sends = () => t.calls.filter((call) => call[1] === 'send');
+        expect(sends()).toHaveLength(1);
+        expect(sends()[0]?.[2]).toBe(OLD);
+        expect(sends()[0]?.[3]).toContain('/issues/2656');
+        expect(sends()[0]?.[3]).not.toContain('Untrusted comment body');
+        t.deps.now = () => new Date('2026-12-01T20:20:00Z');
+        recycle(t.deps, current(t.paths));
+        expect(sends()).toHaveLength(1);
+      },
+    );
+
+    test('keeps and wakes a claimless factory draft outside the product PR fold', () => {
+      const t = claimlessDraft('closed', [], FACTORY.repo);
+      recycle(t.deps, t.state);
+      expect(t.calls.filter((call) => call[1] === 'send')).toEqual([
+        [
+          'paseo',
+          'send',
+          OLD,
+          expect.stringContaining(
+            `https://github.com/${FACTORY.repo}/pull/3482`,
+          ),
+          '--no-wait',
+        ],
+      ]);
+      recycle(t.deps, current(t.paths));
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+    });
+
+    test('does not count an old comment edit or a future timestamp as new activity', () => {
+      const t = claimlessDraft('closed', [
+        {
+          created_at: '2026-12-01T19:59:00Z',
+          updated_at: '2026-12-01T20:05:00Z',
+        },
+        { created_at: '2026-12-01T20:11:00Z' },
+      ]);
+      t.deps.now = () => new Date('2026-12-01T20:10:00Z');
+      recycle(t.deps, t.state);
+      expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+    });
+
+    test('wakes the closed factory PR owner once on an actionable refusal', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: openIssueClaim,
+      });
+      const runPr = t.deps.run;
+      t.deps.run = (command, args) => {
+        if (
+          command === 'gh' &&
+          args[1] === `repos/${FACTORY.repo}/pulls?state=open&per_page=100`
+        )
+          return {
+            code: 0,
+            stderr: '',
+            stdout: JSON.stringify([
+              {
+                number: 94,
+                draft: false,
+                updated_at: '2026-12-01T20:10:00Z',
+                body: `<!-- factory-owner: ${OLD} -->`,
+                head: {
+                  sha: 'a'.repeat(40),
+                  ref: 'backend-a/issue-2656',
+                  repo: { full_name: FACTORY.repo },
+                },
+              },
+            ]),
+          };
+        if (command === 'gh' && args[1]?.includes('/commits/'))
+          return { code: 0, stderr: '', stdout: '{"check_runs":[]}' };
+        return runPr(command, args);
+      };
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      writeFileSync(
+        join(t.paths.root, 'factory-merge.json'),
+        JSON.stringify({
+          refusals: {
+            [FACTORY.repo]: {
+              94: {
+                owner: OLD,
+                head: 'a'.repeat(40),
+                // The pass began before the session closed, then deferred the notice.
+                at: '2026-12-01T20:11:00Z',
+                reason: 'conflict',
+                delivery: 'deferred',
+              },
+              95: {
+                owner: OLD,
+                head: 'a'.repeat(40),
+                at: '2026-12-01T20:25:00Z',
+                reason: 'toString',
+              },
+            },
+          },
+        }),
+      );
+      // A deferred refusal for a previous head must leave the owner asleep.
+      const readCurrent = t.deps.run;
+      t.deps.run = (command, args) => {
+        const result = readCurrent(command, args);
+        return args[1] === `repos/${FACTORY.repo}/pulls?state=open&per_page=100`
+          ? {
+              ...result,
+              stdout: result.stdout.replace('a'.repeat(40), 'b'.repeat(40)),
+            }
+          : result;
+      };
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      t.deps.run = readCurrent;
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run?.at(-2)).toContain('/pull/94');
+      expect(run?.at(-2)).not.toContain('/pull/95');
+      expect(run?.at(-2)).toContain('conflict');
+      expect(run).toContain('task=2656');
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+      recycle(t.deps, current(t.paths));
+      expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+    });
+
+    test('delivers a saved watch notice through the next replacement prompt only once', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: openIssueClaim,
+      });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      const jobFile = join(t.paths.root, 'watch-job.json');
+      const watch = (lines: string[], now: Date) =>
+        notifyRoutes(lines, {
+          ownerRoles: () => ['backendA'],
+          run: t.deps.run,
+          now,
+          stateFile: join(t.paths.root, 'watch-notified.json'),
+          jobFile,
+          roster: { lead: LEAD, backendA: OLD } as Parameters<
+            typeof notifyRoutes
+          >[1]['roster'],
+          out: t.deps.out,
+        });
+      watch(
+        ['ACTION pr-blocked pr:2660 blocked 2'],
+        new Date('2026-12-01T20:25:00Z'),
+      );
+      watch([], new Date('2026-12-01T20:27:00Z'));
+      expect(readJob(jobFile)?.deferred).toHaveLength(1);
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run?.at(-2)).toContain(
+        'Watch notice for this seat: pr-blocked pr:2660.',
+      );
+      expect(run).toContain('task=2656');
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+      watch([], new Date('2026-12-01T20:31:00Z'));
+      expect(readJob(jobFile)?.deferred).toBeUndefined();
+      t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+      recycle(t.deps, current(t.paths));
+      expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+    });
+
+    test.each([
+      ['checks', { ci: 'success' }, 'draft'],
+      ['queue', { labels: ['dequeued'] }, 'review'],
+      ['landing', {}, 'landed'],
+    ])(
+      'wakes once with newer %s activity for a PR that names the task',
+      (kind, fields, state) => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          events: [
+            ...openIssueClaim,
+            {
+              subject: 'pr:2660',
+              state: 'draft',
+              by: 'collector:github',
+              fields: { refs: ['issue:2656'] },
+            },
+            { ...newVerdict, role: undefined, state, fields },
+          ],
+        });
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(mutating(t.calls)[0]?.at(-2)).toContain(
+          `Pull request #2660 has new activity (${kind}).`,
+        );
+        t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+        recycle(t.deps, current(t.paths));
+        expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+      },
+    );
+
+    test.each([
+      ['10 minutes after the landing', '2026-12-01T20:30:00Z'],
+      ['20 minutes after the landing', '2026-12-01T20:40:00Z'],
+    ])(
+      'a landed PR and closed issue archive the builder, never restart it (%s)',
+      (_, now) => {
+        const calls = [['paseo', 'archive', OLD]];
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          events: [
+            ...openIssueClaim,
+            {
+              ...newVerdict,
+              state: 'landed',
+              fields: {
+                refs: ['issue:2656'],
+                landed_at: '2026-12-01T20:20:00Z',
+              },
+            },
+            { subject: 'issue:2656', state: 'closed', by: 'collector:backlog' },
+          ],
+        });
+        const noticeAt = '2026-12-01T20:19:00Z';
+        writeFileSync(
+          join(t.paths.root, 'watch-job.json'),
+          JSON.stringify({
+            at: noticeAt,
+            refused: [],
+            deferred: [
+              {
+                agent: OLD,
+                role: 'backendA',
+                kind: 'pr-blocked',
+                subject: 'pr:2660',
+                at: noticeAt,
+              },
+            ],
+          }),
+        );
+        t.deps.now = () => new Date(now);
+        recycle(t.deps, t.state);
+        expect(mutating(t.calls)).toEqual(calls);
+      },
+    );
+
+    test('an old verdict, unrelated PR edit and pending checks do not wake the builder', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          { ...newVerdict, ts: '2026-12-01T20:00:00Z' },
+          {
+            ts: '2026-12-01T20:20:00Z',
+            by: 'collector:github',
+            subject: 'pr:2660',
+            title: 'Edited while the builder slept',
+            fields: { labels: ['documentation'], ci: 'pending' },
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+    });
+
+    test('at the cap, revives a closed builder and hands over its task and live claim', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        task: '2656',
+        others: [
+          {
+            id: 'bbbbbbbb-1111-4222-8333-444444444444',
+            role: 'frontend-a',
+            status: 'running',
+            task: '2657',
+          },
+          {
+            id: 'cccccccc-1111-4222-8333-444444444444',
+            role: 'platform',
+            status: 'running',
+            task: '2658',
+          },
+        ],
+        handover: midTask,
+        events: [...openIssueClaim, pendingHeartbeat],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run?.[1]).toBe('run');
+      expect(run?.at(-2)).toBe(
+        promptFor('backend-a', t.program, undefined, false, true, {
+          issue: '2656',
+        }),
+      );
+      expect(run?.at(-2)).toContain(
+        'closed mid-task before it could hand over',
+      );
+      expect(run).toContain('task=2656');
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      expect(t.out.join('\n')).toContain(
+        'closed while holding claim,heartbeat: revived from its handover',
+      );
+      expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+        'backend-a:aaaaaaaa',
+      );
+    });
+
+    test('a revived bundle keeps its claim on the parent when a member precedes it', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        task: '2656',
+        handover: midTask,
+        events: [
+          {
+            subject: 'issue:2000',
+            state: 'open',
+            by: 'collector:backlog',
+            fields: { issue_parent: '2656' },
+          },
+          ...openIssueClaim,
+          {
+            subject: 'issue:2656',
+            by: 'collector:backlog',
+            fields: { bundle: true },
+          },
+          pendingHeartbeat,
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(mutating(t.calls)[0]).toContain('task=2656');
+      const live = current(t.paths);
+      expect(live.subjects['issue:2656'].fields.claimed_by).toBe(
+        'backend-a:aaaaaaaa',
+      );
+      expect(live.subjects['issue:2000'].fields.claimed_by).toBeUndefined();
+    });
+
+    test('revives a closed builder when an open PR has a new verdict or a heartbeat is pending', () => {
+      const withPr = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [newVerdict],
+      });
+      const head = 'a'.repeat(40);
+      const number = 2660;
+      const pull = {
+        number,
+        state: 'open',
+        draft: false,
+        head: {
+          sha: head,
+          ref: 'backend-a/issue-2656',
+          repo: { full_name: PRODUCT.repo },
+        },
+        updated_at: '2026-12-01T20:20:00Z',
+      };
+      const runPr = withPr.deps.run;
+      withPr.deps.run = (command, args) => {
+        const replies: Record<string, unknown> = {
+          [`repos/${PRODUCT.repo}/pulls?state=open&per_page=100`]: [pull],
+          [`repos/${FACTORY.repo}/pulls?state=open&per_page=100`]: [],
+          [`repos/${PRODUCT.repo}/pulls/${number}`]: pull,
+          [`repos/${PRODUCT.repo}/issues/${number}/comments?per_page=100&page=1`]:
+            [
+              {
+                id: 7650630293,
+                user: { login: PRODUCT.owner },
+                created_at: pull.updated_at,
+                body: `### G5 review of #${number} at ${head}\n\n**CHANGES**`,
+              },
+              {
+                id: 7650630294,
+                user: { login: PRODUCT.owner },
+                created_at: pull.updated_at,
+                body: `g6-approved ${head}`,
+              },
+            ],
+        };
+        const value = command === 'gh' ? replies[args[1] ?? ''] : undefined;
+        return value === undefined
+          ? runPr(command, args)
+          : { code: 0, stderr: '', stdout: JSON.stringify(value) };
+      };
+      expect(recycle(withPr.deps, withPr.state)).toBe('done');
+      expect(withPr.out.join('\n')).toContain(
+        'closed while holding pr: revived from its handover',
+      );
+
+      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+        'Pull request #2660 has new activity (review).',
+      );
+      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+        `G5 CHANGES 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630293)`,
+      );
+      expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
+        `G6 APPROVE 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630294)`,
+      );
+
+      const withBeat = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          {
+            subject: 'agent:backend-a',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: OLD, status: 'closed', heartbeats: 1 },
+          },
+        ],
+      });
+      expect(recycle(withBeat.deps, withBeat.state)).toBe('done');
+      expect(withBeat.out.join('\n')).toContain(
+        'closed while holding heartbeat: revived from its handover',
+      );
+    });
+
+    test('ignores a heartbeat recorded for a different session ID', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          {
+            subject: 'agent:backend-a',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: NEW, status: 'closed', heartbeats: 2 },
+          },
+        ],
+      });
+      expect(closedWork(t.state, 'backend-a', OLD, t.deps.now())).toEqual([]);
+      recycle(t.deps, t.state);
+      // Not revived: with no task left it is the task runner's to archive.
+      expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+    });
+
+    test('revives a closed builder with a stale RECYCLE-OK line without messaging the closed session first', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: 'RECYCLE-OK issue:2656 2026-12-01T18:00:00Z\n',
+        events: [...openIssueClaim, pendingHeartbeat],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+      expect(mutating(t.calls).map((call) => call[1])).toEqual([
+        'run',
+        'archive',
+      ]);
+    });
+
+    test('does not revive a closed builder with no work: the task runner archives it as finished', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          {
+            subject: 'pr:2660',
+            state: 'landed',
+            role: 'backend-a',
+            by: 'collector:github',
+          },
+          {
+            subject: 'pr:2661',
+            state: 'closed',
+            role: 'backend-a',
+            by: 'collector:github',
+          },
+          {
+            subject: 'agent:backend-a',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: OLD, status: 'closed', heartbeats: 0 },
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(mutating(t.calls)).toEqual([['paseo', 'archive', OLD]]);
+      expect(t.out.join('\n')).toContain(
+        'archived backend-a (3c7d9fd3): its task is finished',
+      );
+    });
+
+    test('a legacy builder stop does not suppress revival when the builder holds work', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          ...openIssueClaim,
+          {
+            subject: 'agent:backend-a',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: OLD, status: 'closed', heartbeats: 1 },
+          },
+        ],
+      });
+      writeFileSync(
+        join(t.paths.root, 'roster.md'),
+        [
+          '## Roster',
+          '| Role | Agent ID | Model |',
+          '| --- | --- | --- |',
+          `| Lead | ${LEAD} | Claude |`,
+          `| Backend A | ${OLD} | Claude |`,
+          '',
+          '',
+        ].join('\n'),
+      );
+      saveSeatState(t.paths.root, [
+        {
+          role: 'backendA',
+          action: 'stop',
+          at: new Date(NOW).toISOString(),
+          reason: 'paused by the operator',
+        },
+      ]);
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(mutating(t.calls)[0]).toContain('task=2656');
+      expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
+    });
+
+    test('aborts revival if the closed session wakes before the fresh session list', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        laterStatus: 'idle',
+        handover: midTask,
+        events: [
+          {
+            subject: 'agent:backend-a',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: OLD, status: 'closed', heartbeats: 1 },
+          },
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join('\n')).toContain('it is no longer closed');
+    });
+
+    test.each([
+      ['reviewer', 'g5'],
+      ['security', 'g6'],
+    ])(
+      'keeps the normal RECYCLE-OK replacement path when a closed %s has a valid line',
+      (label, role) => {
+        const t = setup({
+          role: label,
+          status: 'closed',
+          events: [
+            { subject: 'issue:790', state: 'closed', by: 'collector:backlog' },
+            {
+              subject: 'pr:2660',
+              state: 'approved',
+              role,
+              by: 'collector:github',
+            },
+          ],
+        });
+        expect(recycle(t.deps, t.state)).toBe('done');
+        const [run] = mutating(t.calls);
+        expect(run?.at(-2)).not.toContain('closed mid-task');
+        expect(t.out.join('\n')).not.toContain('revived from its handover');
+      },
+    );
+
+    test('does not transfer a claim on a closed issue when reviving for an open PR', () => {
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        handover: midTask,
+        events: [
+          { subject: 'issue:2655', state: 'closed', by: 'collector:backlog' },
+          {
+            subject: 'issue:2655',
+            by: 'backend-a:3c7d9fd3',
+            fields: {
+              claimed_by: 'backend-a:3c7d9fd3',
+              claim_until: '2026-12-01T23:00:00Z',
+            },
+          },
+          newVerdict,
+        ],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(current(t.paths).subjects['issue:2655'].fields.claimed_by).toBe(
+        'backend-a:3c7d9fd3',
+      );
+    });
+
+    test('revives a closed standing role holding a pending heartbeat from its plain handover', () => {
+      const G = '66666666-1111-4222-8333-444444444444';
+      const t = setup({
+        handover: null,
+        others: [{ id: G, role: 'security', status: 'closed' }],
+        events: [
+          {
+            subject: 'agent:g6',
+            state: 'gone',
+            by: 'collector:paseo',
+            fields: { agent: G, status: 'closed', heartbeats: 1 },
+          },
+        ],
+      });
+      writeFileSync(
+        join(t.paths.root, 'roster.md'),
+        [
+          '## Roster',
+          '| Role | Agent ID | Model |',
+          '| --- | --- | --- |',
+          `| Lead | ${LEAD} | Claude |`,
+          `| G6 security reviewer | ${G} | Claude Opus 5.5 |`,
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(t.paths.root, 'handover', 'g6.md'),
+        'Reviewing pr:3400 at head abc.\n',
+      );
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run?.at(-2)).toBe(
+        promptFor('security', t.paths.root, 'g6.md', false, true),
+      );
+      expect(run?.at(-2)).toContain(
+        'Your predecessor closed mid-task without handing over',
+      );
+      expect(run?.at(-2)).not.toContain('Remove the RECYCLE-OK first line');
+      expect(archive).toEqual(['paseo', 'archive', G]);
+    });
+  });
+});
+
+describe('daily desk replacement', () => {
+  const decision = {
+    op: 'ask',
+    subject: 'ask:desk-decision',
+    by: 'platform:abcd1234',
+    fields: {
+      for: 'owner',
+      question: 'Which rollout?',
+      answer_kind: 'choice',
+      options: [
+        { id: '1', label: 'Pilot' },
+        { id: '2', label: 'Wait' },
+      ],
+    },
+  };
+  function desk(options: Options = {}) {
+    const t = setup({
+      role: 'lead',
+      created: '2026-11-30T20:00:00Z',
+      updated: '2026-12-01T19:50:00Z',
+      handover: '# Desk\n\nTake up pending decisions.\n\n## History\n',
+      ...options,
+    });
+    t.deps.deskStatus = () => 'Factory status at the tick\n2 claimed';
+    return t;
+  }
+
+  test('replaces once on the new UTC day through the standing workspace, launch and archive path', () => {
+    const t = desk({
+      last: { lead: '2026-11-30T23:55:00Z' },
+      events: [
+        { ...decision, ts: '2026-11-30T10:00:00Z' },
+        { ...decision, ts: '2026-11-30T10:10:00Z', subject: 'ask:obsolete' },
+        {
+          by: 'lead:db9944b3',
+          op: 'withdraw',
+          subject: 'ask:obsolete',
+          fields: { reason: 'Superseded' },
+        },
+        {
+          ...decision,
+          subject: 'ask:more',
+          fields: {
+            for: 'owner',
+            question: 'What name?',
+            answer_kind: 'text',
+          },
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(mutating(t.calls).map((call) => call[1])).toEqual([
+      'run',
+      'archive',
+    ]);
+    expect(mutating(t.calls)[1]).toEqual(['paseo', 'archive', OLD]);
+    const prompt = mutating(t.calls)[0]!.at(-2);
+    expect(prompt).toContain('handover/lead.md up to ## History');
+    expect(prompt).toContain('Factory status at the tick');
+    expect(prompt).toContain('"ask":"ask:more"');
+    const summary = prompt
+      ?.split('Overdue owner decisions for the daily summary (JSON data):')[1]
+      ?.split('Open owner decisions')[0];
+    expect(summary).toContain('"ask":"ask:desk-decision"');
+    expect(summary).toContain('"overdue":true');
+    expect(summary).not.toContain('ask:more');
+    expect(summary).not.toContain('ask:obsolete');
+    expect(prompt).toContain(
+      '"options":[{"id":"1","label":"Pilot"},{"id":"2","label":"Wait"}]',
+    );
+    expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${NEW} |`,
+    );
+    expect(current(t.paths).subjects['agent:lead']?.notes).toBe(1);
+    expect(recycle(t.deps, current(t.paths))).toBe('idle');
+    expect(mutating(t.calls)).toHaveLength(2);
+  });
+
+  function stoppedDesk(minutes: number, options: Options = {}) {
+    const t = desk({
+      status: 'error',
+      provider: 'antigravity/claude-opus-5-5',
+      mode: 'full-access',
+      // Failover may be needed immediately after the daily restart.
+      last: { lead: NOW },
+      created: NOW,
+      updated: NOW,
+      ...options,
+    });
+    delete t.deps.routes;
+    const reset = new Date(Date.parse(NOW) + minutes * 60_000);
+    t.deps.limit = (id) => (id === OLD ? reset : null);
+    return { ...t, reset };
+  }
+
+  test.each([
+    ['error', 300],
+    ['idle', 45],
+  ] as const)(
+    'switches a quota-stopped desk listed as %s with %s minutes remaining',
+    (status, minutes) => {
+      const t = stoppedDesk(minutes, {
+        status,
+        events: [{ ...decision, by: `lead:${OLD.slice(0, 8)}` }],
+      });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run).toContain('claude/claude-opus-5-5');
+      expect(run?.at(-2)).toContain('after it stopped at its usage limit');
+      expect(run?.at(-2)).toContain('handover/lead.md up to ## History');
+      expect(run?.at(-2)).toContain('"ask":"ask:desk-decision"');
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+        `| Lead | ${NEW} | Claude Opus 5.5 |`,
+      );
+      expect(
+        current(t.paths).subjects['agent:lead']?.fields.desk_limit,
+      ).toEqual({
+        session: OLD.slice(0, 8),
+        account: 'antigravity-claude',
+        until: t.reset.toISOString(),
+        observedAt: new Date(NOW).toISOString(),
+        movedTo: 'claude',
+        movedAt: new Date(NOW).toISOString(),
+      });
+    },
+  );
+
+  test('passes over an exhausted fallback account', () => {
+    const t = stoppedDesk(300);
+    t.deps.seenLimits = () => [
+      { account: 'claude', until: t.reset, seen: new Date(NOW), session: LEAD },
+    ];
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(mutating(t.calls)[0]).toContain('codex/gpt-6.2-astra');
+    expect(mutating(t.calls)[0]).toContain('high');
+  });
+
+  test.each([false, true])(
+    'honors the subscription reading for Claude and Codex (both exhausted: %s)',
+    (both) => {
+      const t = stoppedDesk(300);
+      const readings = (both ? ['claude', 'codex'] : ['claude']).map(
+        (account) => ({
+          account,
+          window: '5-hour',
+          usedPct: 95,
+          observedAt: new Date(NOW).toISOString(),
+          resetsAt: t.reset.toISOString(),
+        }),
+      );
+      writeFileSync(
+        join(t.paths.root, 'subscription-usage.json'),
+        JSON.stringify({ readings }),
+      );
+      expect(recycle(t.deps, t.state)).toBe(both ? 'idle' : 'done');
+      if (both) {
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join(' ')).toContain(
+          'no other entry of its role has room',
+        );
+        expect(
+          current(t.paths).subjects['agent:lead']?.fields.desk_limit,
+        ).toMatchObject({
+          session: OLD.slice(0, 8),
+          until: t.reset.toISOString(),
+        });
+      } else {
+        expect(mutating(t.calls)[0]).toContain('codex/gpt-6.2-astra');
+      }
+    },
+  );
+
+  test.each([10, 30])(
+    'leaves a %s-minute reset to watch and records it once',
+    (minutes) => {
+      const t = stoppedDesk(minutes);
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(recycle(t.deps, current(t.paths))).toBe('idle');
+      expect(mutating(t.calls)).toEqual([]);
+      expect(t.out.join(' ')).toContain('the watch job resumes it');
+      expect(
+        current(t.paths).subjects['agent:lead']?.fields.desk_limit,
+      ).toEqual({
+        session: OLD.slice(0, 8),
+        account: 'antigravity-claude',
+        until: t.reset.toISOString(),
+        observedAt: new Date(NOW).toISOString(),
+      });
+      expect(
+        readFileSync(t.paths.log, 'utf8').match(/"desk_limit"/g),
+      ).toHaveLength(1);
+    },
+  );
+
+  test('leaves an active desk and a desk that wakes during launch alone', () => {
+    const active = stoppedDesk(300, { status: 'running' });
+    expect(recycle(active.deps, active.state)).toBe('idle');
+    expect(mutating(active.calls)).toEqual([]);
+    const wakes = stoppedDesk(300, {
+      laterStatus: 'running',
+      statusChangesOnList: 4,
+    });
+    expect(recycle(wakes.deps, wakes.state)).toBe('idle');
+    expect(mutating(wakes.calls).map((call) => call.slice(1, 3))).toEqual([
+      ['run', '--no-wait'],
+      ['archive', NEW],
+    ]);
+    expect(readFileSync(join(wakes.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${OLD} |`,
+    );
+  });
+
+  test.each([
+    ['recent activity', { updated: '2026-12-01T20:00:01Z' }],
+    [
+      'an open desk ask',
+      {
+        events: [{ ...decision, fields: { ...decision.fields, for: 'lead' } }],
+      },
+    ],
+    [
+      'an owner ask opened by this desk',
+      { events: [{ ...decision, by: `lead:${OLD.slice(0, 8)}` }] },
+    ],
+    [
+      'a running deploy',
+      {
+        events: [
+          {
+            by: 'collector:deploys',
+            subject: 'deploy:staging-123',
+            state: 'running',
+          },
+        ],
+      },
+    ],
+    [
+      'a local release process',
+      {
+        processes: [
+          {
+            pid: 5000001,
+            ppid: 1,
+            argv: '/bin/bash scripts/program/release.sh',
+            env: `PASEO_AGENT_ID=${OLD}`,
+          },
+        ],
+      },
+    ],
+    [
+      'a detached deploy process',
+      {
+        processes: [
+          {
+            pid: 5000001,
+            ppid: 1,
+            argv: '/bin/bash scripts/deploy.sh',
+            env: `PASEO_AGENT_ID=${OLD}`,
+          },
+        ],
+      },
+    ],
+    ['an active turn', { status: 'running' }],
+    ['a turn started after the listing', { laterStatus: 'running' }],
+    [
+      'a restart earlier that UTC day',
+      { last: { lead: '2026-12-01T00:10:00Z' } },
+    ],
+  ] as const)('leaves the desk alone during %s', (_reason, options) => {
+    const t = desk(structuredClone(options) as Options);
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(t.calls.filter((call) => call[1] === 'workspace')).toEqual([]);
+  });
+
+  test('discards only the speculative workspace if the desk wakes while it opens', () => {
+    const t = desk({ laterStatus: 'running', statusChangesOnList: 3 });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+    expect(
+      t.calls.filter((call) => call[1] === 'workspace').map((call) => call[2]),
+    ).toEqual(['create', 'archive']);
+    expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${OLD} |`,
+    );
+  });
+
+  test('discards the unassigned successor if the desk wakes during launch', () => {
+    const t = desk({ laterStatus: 'running', statusChangesOnList: 4 });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls).map((call) => call.slice(1, 3))).toEqual([
+      ['run', '--no-wait'],
+      ['archive', NEW],
+    ]);
+    expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${OLD} |`,
+    );
+  });
+
+  test('skips a desk whose handover is a symlink', () => {
+    const t = desk();
+    const handover = join(t.paths.root, 'handover', 'lead.md');
+    const target = join(t.program, 'handover', 'lead.md');
+    writeFileSync(target, 'Current handover');
+    unlinkSync(handover);
+    symlinkSync(target, handover);
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    expect(mutating(t.calls)).toEqual([]);
+  });
+
+  test('accepts the roster desk without a role label', () => {
+    const t = desk({ unlabelledDesk: true });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${NEW} |`,
+    );
+  });
+
+  test('ends the pass after the desk swap, leaving reviewer work for a fresh roster', () => {
+    const t = desk({
+      inspectedBy: {
+        [LEAD]: { Id: LEAD, UpdatedAt: '2026-12-01T20:12:00Z' },
+      },
+    });
+    const rosterFile = join(t.paths.root, 'roster.md');
+    writeFileSync(
+      rosterFile,
+      readFileSync(rosterFile, 'utf8').replace(
+        END,
+        `| ${ROW.reviewer} | ${LEAD} | Claude |\n${END}`,
+      ),
+    );
+    writeFileSync(
+      join(t.paths.root, 'handover', 'g5.md'),
+      'RECYCLE-OK issue:790 2026-12-01T20:10:00Z\n',
+    );
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(mutating(t.calls).map((call) => call.slice(1, 3))).toEqual([
+      ['run', '--no-wait'],
+      ['archive', OLD],
+    ]);
+    expect(readFileSync(rosterFile, 'utf8')).toContain(`| Lead | ${NEW} |`);
+  });
+});

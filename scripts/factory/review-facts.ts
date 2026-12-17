@@ -1,0 +1,381 @@
+import type { SubjectState } from './fold.ts';
+import { parseFindings, type Findings } from './review-findings.ts';
+import { G6_APPROVAL, PRODUCT, REVIEW_COMMENT } from './project.ts';
+
+export interface ReviewComment {
+  body: string;
+  createdAt?: string;
+  author?: string;
+  id?: number;
+}
+
+export interface ReviewFacts {
+  g6Head?: string;
+  g5Head?: string;
+  g5Verdict?: string;
+  g5Text?: string;
+}
+
+export interface ReviewCarry {
+  head: string;
+  g5?: string;
+  g6?: string;
+}
+
+/** The carried approvals a Review gates summary names for this head. */
+export function reviewCarryOf(
+  head: string,
+  summary: string,
+): ReviewCarry | undefined {
+  const carry: ReviewCarry = { head };
+  for (const line of summary.split('\n')) {
+    const match = /^- (G[56]) carried from ([0-9a-f]{40})$/.exec(line);
+    if (match?.[2] && match[2] !== head)
+      carry[match[1] === 'G5' ? 'g5' : 'g6'] = match[2];
+  }
+  return carry.g5 || carry.g6 ? carry : undefined;
+}
+
+/**
+ * Whether one reviewer's approval of an earlier head carried to a head, as the
+ * product gate's carry check says (product issue 4869). A refusal keeps
+ * only its kind and a plain file path, never the gate's own words, so that no
+ * text from a pull request reaches a notice.
+ */
+export type CarryOutcome =
+  | { from: string; carried: true }
+  | { from: string; carried: false; code: string; file?: string };
+
+/** The carry check's decisions on one head: the `review_carry` field. */
+export interface CarryDecision {
+  head: string;
+  g5?: CarryOutcome;
+  g6?: CarryOutcome;
+}
+
+/** The factory's words for each kind of refusal the gate names. */
+const CARRY_REASONS: Record<string, string> = {
+  files: 'the pull request changes other files',
+  status: "a file's status changed",
+  patch: "a file's patch changed",
+  binary: 'a file without a patch changed its content or mode',
+  compare: 'GitHub would not compare the approved head with the base',
+  'clean-merge': 'Git did not prove the head a clean merge of the approved one',
+};
+
+const SHA = /^[0-9a-f]{40}$/;
+const CARRIED_LINE = /^- (G[56]) carried from ([0-9a-f]{40})$/;
+const REFUSED_LINE =
+  /^- (G[56]) not carried from ([0-9a-f]{40}) \[([a-z][a-z-]{0,19})(?: ((?=[^\s\]]{1,200}\])[A-Za-z0-9_.@+-]+(?:\/[A-Za-z0-9_.@+-]+)*))?\]: /;
+
+/**
+ * The decisions a carry check's summary names for this head; undefined when
+ * it names none. A reviewer's first line counts, a line naming the head itself
+ * is no carry, and anything that does not parse is left out.
+ */
+export function carryDecisionOf(
+  head: string,
+  summary: string,
+): CarryDecision | undefined {
+  if (!SHA.test(head)) return undefined;
+  const decision: CarryDecision = { head };
+  for (const line of summary.split('\n')) {
+    const carried = CARRIED_LINE.exec(line);
+    const refused = carried ? null : REFUSED_LINE.exec(line);
+    const match = carried ?? refused;
+    if (!match || match[2] === head) continue;
+    const reviewer = match[1] === 'G5' ? 'g5' : 'g6';
+    if (decision[reviewer]) continue;
+    decision[reviewer] = carried
+      ? { from: match[2]!, carried: true }
+      : {
+          from: match[2]!,
+          carried: false,
+          code: match[3]!,
+          ...(match[4] ? { file: match[4] } : {}),
+        };
+  }
+  return decision.g5 || decision.g6 ? decision : undefined;
+}
+
+/** A `review_carry` field as the fold holds it, if it is one, for this head. */
+export function carryDecisionAt(
+  value: unknown,
+  head: string | null | undefined,
+): CarryDecision | undefined {
+  if (!value || typeof value !== 'object' || typeof head !== 'string')
+    return undefined;
+  const decision = value as Partial<CarryDecision>;
+  if (decision.head !== head) return undefined;
+  const valid = (one: unknown): one is CarryOutcome => {
+    if (!one || typeof one !== 'object') return false;
+    const outcome = one as Record<string, unknown>;
+    if (typeof outcome.from !== 'string' || !SHA.test(outcome.from))
+      return false;
+    if (outcome.carried === true) return true;
+    return (
+      outcome.carried === false &&
+      typeof outcome.code === 'string' &&
+      /^[a-z][a-z-]{0,19}$/.test(outcome.code) &&
+      (outcome.file === undefined ||
+        (typeof outcome.file === 'string' &&
+          /^(?=.{1,200}$)[A-Za-z0-9_.@+-]+(?:\/[A-Za-z0-9_.@+-]+)*$/.test(
+            outcome.file,
+          )))
+    );
+  };
+  const g5 = valid(decision.g5) ? decision.g5 : undefined;
+  const g6 = valid(decision.g6) ? decision.g6 : undefined;
+  return g5 || g6
+    ? { head, ...(g5 ? { g5 } : {}), ...(g6 ? { g6 } : {}) }
+    : undefined;
+}
+
+/**
+ * One reviewer's carry decision in the factory's words: `G5 carried from
+ * abcd1234`, or `G5 not carried from abcd1234: a file's patch changed (path)`.
+ */
+export function carryText(
+  reviewer: 'g5' | 'g6',
+  outcome: CarryOutcome,
+): string {
+  const who = reviewer.toUpperCase();
+  const from = outcome.from.slice(0, 8);
+  if (outcome.carried) return `${who} carried from ${from}`;
+  const reason =
+    CARRY_REASONS[outcome.code] ??
+    `a difference of kind ${outcome.code}; see the carry check`;
+  return `${who} not carried from ${from}: ${reason}${outcome.file ? ` (${outcome.file})` : ''}`;
+}
+
+/**
+ * The refused carries of this head that still matter, in the factory's words:
+ * one per reviewer whose approval of an earlier head did not carry and who has
+ * not approved the head itself since.
+ */
+export function refusedCarries(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): string[] {
+  const decision = carryDecisionAt(subject.fields.review_carry, subject.sha);
+  if (!decision) return [];
+  return (['g5', 'g6'] as const).flatMap((reviewer) => {
+    const outcome = decision[reviewer];
+    if (!outcome || outcome.carried) return [];
+    // Only an approval of the head clears a refusal, as Review gates counts
+    // one: another verdict on the head leaves the earlier approval refused.
+    const since =
+      reviewer === 'g5'
+        ? subject.fields.g5Verdict === 'APPROVE' &&
+          subject.fields.g5Head === subject.sha
+        : g6Approved(subject);
+    return since ? [] : [carryText(reviewer, outcome)];
+  });
+}
+
+/** The source of a carried approval, while the head and verdict still match. */
+export function carriedFrom(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  reviewer: 'g5' | 'g6',
+): string | undefined {
+  const fields = subject.fields;
+  const carry = fields.reviewCarry as Partial<ReviewCarry> | null | undefined;
+  const approved = carry?.[reviewer];
+  if (
+    carry?.head !== subject.sha ||
+    typeof approved !== 'string' ||
+    approved === subject.sha ||
+    !/^[0-9a-f]{40}$/.test(approved) ||
+    fields[reviewer === 'g5' ? 'g5Head' : 'g6Head'] !== approved
+  )
+    return undefined;
+  if (reviewer === 'g5')
+    return fields.g5Verdict === 'APPROVE' ? approved : undefined;
+  return Array.isArray(fields.labels) && fields.labels.includes(G6_APPROVAL)
+    ? approved
+    : undefined;
+}
+
+/**
+ * Whether the labels alone ask for G6: the label the project names, or any in
+ * its risk family. One copy of the label half of the rule, for every decider.
+ */
+export function labelsNeedG6(labels: readonly unknown[]): boolean {
+  return labels.some(
+    (label) =>
+      label === PRODUCT.labels.needsG6 ||
+      (typeof label === 'string' && label.startsWith(PRODUCT.labels.risk)),
+  );
+}
+
+/**
+ * Whether a pull request needs G6: the labels, or `reviewGuarded`, which the
+ * collector sets from the product's path rule and file limit. An attempted
+ * but incomplete path read also requires G6. `null` means there has been no
+ * path read on this head.
+ */
+export function g6Needed(
+  subject: Pick<SubjectState, 'fields'>,
+): boolean | null {
+  const labels = Array.isArray(subject.fields.labels)
+    ? subject.fields.labels
+    : [];
+  if (labelsNeedG6(labels) || subject.fields.reviewGuarded === true)
+    return true;
+  return subject.fields.reviewGuarded === false ? false : null;
+}
+
+/**
+ * G6 is needed and is still owed on this head: it has not approved it the way
+ * `Review gates` counts an approval (the comment and the `g6-approved` label,
+ * here or by a carried approval), and has not already answered CHANGES on it.
+ */
+export function g6Missing(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): boolean {
+  const rejected = currentHeadReviews(subject).some(
+    ({ reviewer, word }) => reviewer === 'G6' && word === 'CHANGES',
+  );
+  return (
+    g6Needed(subject) === true &&
+    !g6Approved(subject) &&
+    !carriedFrom(subject, 'g6') &&
+    !rejected
+  );
+}
+
+/**
+ * G6 approved this very head the way `Review gates` counts it: a valid head,
+ * the `g6-approved` comment for it, and the `g6-approved` label.
+ */
+export function g6Approved(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): boolean {
+  const labels = Array.isArray(subject.fields.labels)
+    ? subject.fields.labels
+    : [];
+  return (
+    typeof subject.sha === 'string' &&
+    /^[0-9a-f]{40}$/.test(subject.sha) &&
+    subject.fields.g6Head === subject.sha &&
+    labels.includes(G6_APPROVAL)
+  );
+}
+
+export function g5Approved(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): boolean {
+  return (
+    subject.fields.g5Verdict === 'APPROVE' &&
+    (!subject.sha ||
+      subject.fields.g5Head === subject.sha ||
+      Boolean(carriedFrom(subject, 'g5')))
+  );
+}
+
+function g5Review(number: number, body: string) {
+  const match = REVIEW_COMMENT.g5.exec(body);
+  const head = match?.groups?.sha;
+  if (!match || !head || Number(match.groups?.number) !== number) return;
+  const after = body.slice(match.index + match[0].length);
+  return {
+    head,
+    word: REVIEW_COMMENT.g5Verdict.exec(after)?.[1] ?? 'UNKNOWN',
+    text: /\*\*([^*]+)\*\*/.exec(after)?.[1]?.trim().slice(0, 300),
+  };
+}
+
+/** The latest G6 approval, if still in force, and G5 verdict among the comments. */
+export function reviewFacts(
+  number: number,
+  comments: ReviewComment[],
+): ReviewFacts {
+  const facts: ReviewFacts = {};
+  for (const { body } of comments) {
+    const g6 = REVIEW_COMMENT.g6.exec(body)?.groups;
+    if (g6 && !g6.negative) facts.g6Head = g6.sha;
+    else if (g6) delete facts.g6Head;
+    const g5 = g5Review(number, body);
+    if (g5) {
+      facts.g5Head = g5.head;
+      facts.g5Verdict = g5.word;
+      if (g5.text) facts.g5Text = g5.text;
+      else delete facts.g5Text;
+    }
+  }
+  return facts;
+}
+
+export interface HeadReview {
+  head: string;
+  reviewer: 'G5' | 'G6';
+  word: 'APPROVE' | 'CHANGES' | 'WITHDRAWN';
+  at: string;
+  id: number;
+  /** The reviewer's finding counts, on a verdict that carries them. */
+  findings?: Findings;
+}
+
+/** Display the latest trusted comment per reviewer on this head only. */
+export function reviewsOnHead(
+  number: number,
+  head: string,
+  author: string,
+  comments: ReviewComment[],
+): HeadReview[] {
+  const latest = new Map<HeadReview['reviewer'], HeadReview>();
+  for (const comment of comments) {
+    if (comment.author !== author) continue;
+    const g5 = g5Review(number, comment.body);
+    const g6 = REVIEW_COMMENT.g6.exec(comment.body)?.groups;
+    const reviewer = g5?.head === head ? 'G5' : g6?.sha === head ? 'G6' : null;
+    if (!reviewer) continue;
+    const word =
+      reviewer === 'G5' ? g5?.word : (g6?.negative?.toUpperCase() ?? 'APPROVE');
+    const at = Date.parse(comment.createdAt ?? '');
+    const { id } = comment;
+    if (
+      (word !== 'APPROVE' && word !== 'CHANGES' && word !== 'WITHDRAWN') ||
+      !Number.isFinite(at) ||
+      id === undefined ||
+      !Number.isSafeInteger(id) ||
+      id < 1
+    ) {
+      latest.delete(reviewer);
+      continue;
+    }
+    const findings = parseFindings(comment.body);
+    latest.set(reviewer, {
+      head,
+      reviewer,
+      word,
+      at: new Date(at).toISOString(),
+      id,
+      ...(findings ? { findings } : {}),
+    });
+  }
+  return [...latest.values()].sort((a, b) =>
+    a.reviewer.localeCompare(b.reviewer),
+  );
+}
+
+export function currentHeadReviews(
+  pull: Pick<SubjectState, 'sha' | 'fields'>,
+): HeadReview[] {
+  const reviews = pull.fields.headReviews;
+  if (!pull.sha || !Array.isArray(reviews)) return [];
+  return reviews.filter((value: unknown): value is HeadReview => {
+    if (!value || typeof value !== 'object') return false;
+    const { head, reviewer, word, at, id } = value as Partial<HeadReview>;
+    return (
+      head === pull.sha &&
+      (reviewer === 'G5' || reviewer === 'G6') &&
+      (word === 'APPROVE' || word === 'CHANGES' || word === 'WITHDRAWN') &&
+      typeof at === 'string' &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(at) &&
+      Number.isFinite(Date.parse(at)) &&
+      typeof id === 'number' &&
+      Number.isSafeInteger(id) &&
+      id > 0
+    );
+  });
+}

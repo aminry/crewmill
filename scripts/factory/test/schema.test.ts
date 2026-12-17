@@ -1,0 +1,402 @@
+import { describe, expect, test } from 'vitest';
+import { applyEvent, emptyState } from '../fold.ts';
+import {
+  COLLECTOR_FIELDS,
+  eventProblem,
+  MAX_TEXT,
+  parseSubject,
+  parseWriter,
+  stamp,
+  stateAllowed,
+  textProblem,
+} from '../schema.ts';
+
+const base = {
+  v: 1,
+  ts: '2026-12-01T10:41:07Z',
+  by: 'platform:b1b75648',
+  op: 'set',
+  subject: 'pr:1378',
+};
+
+// Built at run time so this file never holds a token-shaped literal itself.
+const fakeGitHubToken = [
+  'ghp',
+  '_',
+  'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8',
+].join('');
+
+describe('the secret check covers every text field (G5 second pass)', () => {
+  const cases: [string, Record<string, unknown>][] = [
+    ['note', { note: `token ${fakeGitHubToken}` }],
+    ['title', { title: fakeGitHubToken }],
+    ['links', { links: [`url:https://example.com/?t=${fakeGitHubToken}`] }],
+    ['a string in fields', { fields: { summary: fakeGitHubToken } }],
+    ['a nested string in fields', { fields: { a: { b: [fakeGitHubToken] } } }],
+    ['a key in fields', { fields: { [fakeGitHubToken]: 1 } }],
+  ];
+  test.each(cases)('refuses a GitHub token in %s', (_, extra) => {
+    expect(eventProblem({ ...base, ...extra })).toMatch(/GitHub token/);
+  });
+
+  test.each([
+    ['a Stripe key', ['sk', '_live_', '4eC39HqLyjWDarjtT1zdp7dc'].join('')],
+    ['a private key', '-----BEGIN OPENSSH PRIVATE KEY-----'],
+    ['a bearer credential', 'Authorization: Bearer abcdefghijklmnop1234'],
+    [
+      'a Cloudflare API token',
+      ['Abc123', 'defGHI456jklMNO789pqrSTU012vwx', 'YZ_-'].join(''),
+    ],
+    [
+      'a Cloudflare global API key',
+      ['0123456789', 'abcdef'].join('').repeat(2) + '01234',
+    ],
+    ['a JSON Web Token', ['eyJhbGciOiJI', '.eyJzdWIiOiIx', '.sig'].join('')],
+  ])('refuses %s', (name, text) => {
+    expect(textProblem('note', text)).toContain(name);
+  });
+
+  test('refuses a credential passed as a flag with a space (G6, #1413)', () => {
+    expect(
+      textProblem('command', 'node x.mjs --token abcdefgh12345678'),
+    ).toContain('a credential flag');
+    expect(
+      textProblem('command', 'pnpm pr:check --lane tests-program'),
+    ).toBeUndefined();
+  });
+
+  test('passes ordinary notes, full commit IDs and Paseo agent IDs', () => {
+    for (const text of [
+      'G5+G6 on exact head; block on 209388c6',
+      '9857426d907f3f2aafe400652d27e2b66dc32fa0',
+      'agent ce9fc68e-2a15-4e02-bd88-5ed31d6b6563 asked',
+      'feat/do-duration-guard-trigger, run 46639541700',
+    ])
+      expect(textProblem('note', text)).toBeUndefined();
+  });
+
+  test('limits every string to the maximum length', () => {
+    expect(textProblem('note', 'x'.repeat(MAX_TEXT))).toBeUndefined();
+    expect(textProblem('note', 'x'.repeat(MAX_TEXT + 1))).toMatch(/file/);
+    expect(
+      eventProblem({ ...base, fields: { summary: 'x'.repeat(MAX_TEXT + 1) } }),
+    ).toMatch(/fields.summary is 501 characters/);
+  });
+});
+
+describe('writers', () => {
+  test('agents, collectors and the seed', () => {
+    expect(parseWriter('platform:b1b75648')).toEqual({
+      type: 'agent',
+      role: 'platform',
+    });
+    expect(parseWriter('collector:github')).toEqual({
+      type: 'collector',
+      name: 'github',
+    });
+    expect(parseWriter('seed')).toEqual({ type: 'seed' });
+  });
+
+  test('accepts owner:<device> only on ask resolve with valid passkey fields (G6 High 2)', () => {
+    expect(parseWriter('owner:iphone')).toEqual({
+      type: 'owner',
+      device: 'iphone',
+    });
+    expect(parseWriter('owner:BAD_DEVICE')).toMatch(/not valid/);
+    // Without fields.passkey, an owner resolve is refused.
+    expect(
+      eventProblem({
+        ...base,
+        op: 'resolve',
+        subject: 'ask:x',
+        by: 'owner:iphone',
+        fields: { answer: '1' },
+      }),
+    ).toMatch(/passkey/);
+    // Owner may never write non-resolve ops (e.g. set/note/ask).
+    expect(
+      eventProblem({
+        ...base,
+        op: 'set',
+        subject: 'pr:12',
+        by: 'owner:iphone',
+        state: 'ready',
+      }),
+    ).toMatch(/passkey/);
+    // Agents may never attach fields.passkey.
+    expect(
+      eventProblem({
+        ...base,
+        op: 'resolve',
+        subject: 'ask:x',
+        by: 'lead:12345678',
+        fields: { answer: '1', passkey: {} },
+      }),
+    ).toMatch(/only an owner resolve/);
+  });
+
+  test('a withdraw is for an ask, and needs a reason', () => {
+    const withdraw = {
+      ...base,
+      op: 'withdraw',
+      subject: 'ask:acl',
+      fields: { reason: 'overtaken by events' },
+    };
+    expect(eventProblem(withdraw)).toBeUndefined();
+    expect(eventProblem({ ...withdraw, fields: {} })).toMatch(/fields\.reason/);
+    expect(eventProblem({ ...withdraw, fields: { reason: '  ' } })).toMatch(
+      /fields\.reason/,
+    );
+    expect(eventProblem({ ...withdraw, subject: 'pr:5' })).toMatch(
+      /only for ask subjects/,
+    );
+    // An ask's state moves only through its own ops, never by `set`.
+    expect(
+      eventProblem({ ...base, subject: 'ask:acl', state: 'withdrawn' }),
+    ).toMatch(/only through/);
+  });
+
+  test('refuses an unknown role, a malformed agent ID or a missing by', () => {
+    expect(parseWriter('intern:b1b75648')).toMatch(/roster/);
+    expect(parseWriter('platform:B1B7')).toMatch(/8 hex/);
+    expect(parseWriter(undefined)).toMatch(/missing/);
+  });
+});
+
+describe('events', () => {
+  test('accepts the design note example', () => {
+    expect(
+      eventProblem({
+        ...base,
+        state: 'ready',
+        role: 'platform',
+        sha: '9857426d907f3f2aafe400652d27e2b66dc32fa0',
+        title: 'Share the account R2 Class A million 540,000 / 460,000',
+        note: 'G5+G6 on exact head; block on 209388c6',
+        fields: { guarded: true, window: 'guarded-2' },
+        links: [
+          'pr:acme/shop#1378',
+          'run:46620611560',
+          'file:.superpowers/program/factory/x.md',
+        ],
+      }),
+    ).toBeUndefined();
+  });
+
+  test.each([
+    [{ ts: '2026-12-01T10:41:07.123Z' }, /UTC time/],
+    [{ v: 2 }, /version/],
+    [{ op: 'delete' }, /op/],
+    [{ subject: 'pr:abc' }, /never have/],
+    [{ subject: 'build:1' }, /kind/],
+    [{ state: 'merged' }, /not a pr state/],
+    [{ sha: '9857426d' }, /40-digit/],
+    [{ links: ['https://example.com'] }, /link/],
+    [{ extra: 1 }, /unknown property/],
+    [{ subject: 'wave:2a', state: 'done' }, /computed/],
+    [{ subject: 'ask:x', state: 'open' }, /only through/],
+    [
+      { op: 'note', subject: 'ask:x', fields: { approval: null } },
+      /may not change fields/,
+    ],
+    [
+      { op: 'note', subject: 'ask:x', title: 'Rewritten' },
+      /may not change fields/,
+    ],
+    [{ op: 'note', subject: 'ask:x', role: 'lead' }, /may not change fields/],
+    [
+      { op: 'note', subject: 'ask:x', sha: 'a'.repeat(40) },
+      /may not change fields/,
+    ],
+    [
+      { op: 'note', subject: 'ask:x', eta: '2026-12-10T06:00:00Z' },
+      /may not change fields/,
+    ],
+    [{ op: 'collect', subject: 'collector:github' }, /only a collector/],
+  ])('refuses %j', (extra, reason) => {
+    expect(eventProblem({ ...base, ...extra })).toMatch(reason);
+  });
+
+  test('allows a plain note with links on an ask without fields or title', () => {
+    expect(
+      eventProblem({
+        v: 1,
+        ts: '2026-12-01T10:41:07Z',
+        by: 'platform:401efc3d',
+        op: 'note',
+        subject: 'ask:x',
+        note: 'Added context link.',
+        links: ['issue:2603'],
+      }),
+    ).toBeUndefined();
+  });
+
+  test('asks carry the fields the dashboard renders (Design 5)', () => {
+    const ask = {
+      ...base,
+      op: 'ask',
+      subject: 'ask:r2-ceiling',
+      fields: {
+        for: 'lead',
+        question: 'Raise the staging R2 Class A allocation?',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Raise to 600,000' },
+          { id: '2', label: 'Keep' },
+        ],
+        recommend: '1',
+        context: 'file:.superpowers/program/x.md',
+      },
+    };
+    expect(eventProblem(ask)).toBeUndefined();
+    expect(
+      eventProblem({ ...ask, fields: { ...ask.fields, recommend: '3' } }),
+    ).toMatch(/recommended/);
+    expect(
+      eventProblem({
+        ...ask,
+        fields: { ...ask.fields, options: [{ id: '1', label: 'a' }] },
+      }),
+    ).toMatch(/two options/);
+    expect(
+      eventProblem({ ...ask, fields: { ...ask.fields, for: 'g5' } }),
+    ).toMatch(/for/);
+    expect(
+      eventProblem({
+        ...ask,
+        fields: { ...ask.fields, context: 'https://x.example' },
+      }),
+    ).toMatch(/file:/);
+  });
+});
+
+test('subjects', () => {
+  expect(parseSubject('task:2b-E7-02')).toEqual({
+    kind: 'task',
+    id: '2b-E7-02',
+  });
+  expect(parseSubject('deploy:4j')).toEqual({ kind: 'deploy', id: '4j' });
+  expect(parseSubject('pr')).toMatch(/kind/);
+});
+
+test('who may set which state (section 10.1)', () => {
+  const agent = { type: 'agent', role: 'platform' } as const;
+  const collector = { type: 'collector', name: 'github' } as const;
+  expect(stateAllowed(agent, 'pr', 'ready', 'review')).toBe(true);
+  expect(stateAllowed(agent, 'pr', 'landed', 'ready')).toBe(false);
+  expect(stateAllowed(collector, 'pr', 'landed', 'ready')).toBe(true);
+  expect(stateAllowed(collector, 'pr', 'approved', 'ready')).toBe(false);
+  expect(stateAllowed(collector, 'pr', 'draft', null)).toBe(true);
+  expect(stateAllowed(collector, 'pr', 'review', 'ready')).toBe(false);
+  expect(stateAllowed(collector, 'pr', 'review', 'landed')).toBe(false);
+  expect(stateAllowed(collector, 'pr', 'review', 'closed')).toBe(true);
+  expect(
+    stateAllowed(
+      { type: 'collector', name: 'history' },
+      'pr',
+      'review',
+      'closed',
+    ),
+  ).toBe(false);
+  expect(stateAllowed(collector, 'task', 'done', 'running')).toBe(true);
+  expect(stateAllowed(collector, 'task', 'claimed', 'next')).toBe(false);
+  expect(stateAllowed(agent, 'task', 'claimed', 'next')).toBe(true);
+  expect(stateAllowed(agent, 'gate', 'passed', 'running')).toBe(false);
+});
+
+test('agents cannot write collector-owned fields such as deferred_label (factory#24 G5 N1)', () => {
+  expect(COLLECTOR_FIELDS.has('deferred_label')).toBe(true);
+  const state = emptyState();
+  expect(
+    applyEvent(state, {
+      v: 1,
+      ts: '2026-12-01T10:00:00Z',
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1281',
+      state: 'open',
+      fields: { deferred_label: 'after-2b' },
+    }),
+  ).toEqual([]);
+  const problems = applyEvent(state, {
+    v: 1,
+    ts: '2026-12-01T10:01:00Z',
+    by: 'platform:401efc3d',
+    op: 'set',
+    subject: 'issue:1281',
+    fields: { deferred_label: null },
+  });
+  expect(problems.join('\n')).toMatch(/deferred_label/);
+  expect(state.subjects['issue:1281']?.fields.deferred_label).toBe('after-2b');
+});
+
+test("an agent cannot forge or clear the collector's activity mark (issue 4254, G6)", () => {
+  expect(COLLECTOR_FIELDS.has('active_at')).toBe(true);
+  const state = emptyState();
+  const event = {
+    v: 1 as const,
+    ts: '2026-12-01T10:00:00Z',
+    op: 'set' as const,
+    subject: 'agent:backend-a',
+  };
+  expect(
+    applyEvent(state, {
+      ...event,
+      by: 'collector:paseo',
+      state: 'idle',
+      fields: { active_at: '2026-12-01T10:00:00.000Z' },
+    }),
+  ).toEqual([]);
+  for (const value of ['2099-01-01T00:00:00Z', null]) {
+    const problems = applyEvent(state, {
+      ...event,
+      by: 'platform:401efc3d',
+      fields: { active_at: value },
+    });
+    expect(problems.join('\n')).toMatch(/active_at/);
+  }
+  expect(state.subjects['agent:backend-a']?.fields.active_at).toBe(
+    '2026-12-01T10:00:00.000Z',
+  );
+});
+
+test('only a collector can write or clear exact-head review facts', () => {
+  const state = emptyState();
+  const head = 'a'.repeat(40);
+  const verdict = {
+    head,
+    reviewer: 'G5',
+    word: 'CHANGES',
+    at: '2026-12-01T10:00:00.000Z',
+    id: 123,
+  };
+  const event = {
+    v: 1 as const,
+    ts: '2026-12-01T10:00:00Z',
+    op: 'set' as const,
+    subject: 'pr:4007',
+  };
+  expect(
+    applyEvent(state, {
+      ...event,
+      by: 'collector:github',
+      fields: { headReviews: [verdict] },
+    }),
+  ).toEqual([]);
+  for (const headReviews of [[{ ...verdict, word: 'APPROVE' }], [], null]) {
+    const problems = applyEvent(state, {
+      ...event,
+      ts: '2026-12-01T10:01:00Z',
+      by: 'platform:401efc3d',
+      fields: { headReviews },
+    });
+    expect(problems.join('\n')).toMatch(/headReviews/);
+    expect(state.subjects['pr:4007']?.fields.headReviews).toEqual([verdict]);
+  }
+});
+
+test('stamps the clock to the second, in UTC', () => {
+  expect(stamp(new Date('2026-12-01T10:41:07.987Z'))).toBe(
+    '2026-12-01T10:41:07Z',
+  );
+});

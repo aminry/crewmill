@@ -1,0 +1,22 @@
+# The example project's merge queue. The factory reads the checks every queue rule requires from this file.
+queue_rules:
+  - name: solo
+    queue_conditions:
+      - base = main
+      - -draft
+      - -label = hold
+      - check-success = @example-review-gates/Review gates
+      - check-success = @github-actions/Draft checks
+      - check-success = @github-actions/Draft criterion coverage
+      - check-success = @github-actions/Pre-queue checks
+      - label = solo
+  - name: batch
+    queue_conditions:
+      - base = main
+      - -draft
+      - -label = hold
+      - check-success = @example-review-gates/Review gates
+      - check-success = @github-actions/Draft checks
+      - check-success = @github-actions/Draft criterion coverage
+      - check-success = @github-actions/Pre-queue checks
+      - -label = solo

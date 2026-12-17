@@ -1,0 +1,1226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Factory project configuration",
+  "description": "Version 1 of .factory/project.yml, read from the project's default-branch commit.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "product": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "owner": {
+          "$ref": "#/$defs/text"
+        },
+        "name": {
+          "$ref": "#/$defs/text"
+        },
+        "base": {
+          "$ref": "#/$defs/branch"
+        },
+        "paseoProject": {
+          "$ref": "#/$defs/text"
+        },
+        "paseoProjectId": {
+          "$ref": "#/$defs/text"
+        },
+        "paseoWorktreeRoot": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "paseoWorktrees": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "checkout": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "programDir": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "checkoutFromProgram": {
+          "type": "string",
+          "pattern": "^\\.\\.(?:/\\.\\.)*$(?![\\s\\S])"
+        },
+        "plansDir": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "inputScript": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "teamDoc": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "ledger": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "releaseLog": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "memoryDir": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "health": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "production": {
+              "$ref": "#/$defs/httpsUrl"
+            },
+            "staging": {
+              "$ref": "#/$defs/httpsUrl"
+            }
+          },
+          "required": ["production", "staging"]
+        },
+        "workerPackage": {
+          "$ref": "#/$defs/text"
+        },
+        "databases": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "production": {
+              "$ref": "#/$defs/text"
+            },
+            "search": {
+              "$ref": "#/$defs/text"
+            },
+            "staging": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["production", "search", "staging"]
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "role": {
+              "$ref": "#/$defs/text"
+            },
+            "size": {
+              "$ref": "#/$defs/text"
+            },
+            "wave": {
+              "$ref": "#/$defs/text"
+            },
+            "epic": {
+              "$ref": "#/$defs/text"
+            },
+            "type": {
+              "$ref": "#/$defs/text"
+            },
+            "task": {
+              "$ref": "#/$defs/text"
+            },
+            "epicType": {
+              "$ref": "#/$defs/text"
+            },
+            "deferred": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/text"
+              }
+            },
+            "blocked": {
+              "$ref": "#/$defs/text"
+            },
+            "trainPriority": {
+              "$ref": "#/$defs/text"
+            },
+            "releaseCritical": {
+              "$ref": "#/$defs/text"
+            },
+            "flaky": {
+              "$ref": "#/$defs/text"
+            },
+            "bug": {
+              "$ref": "#/$defs/text"
+            },
+            "ready": {
+              "$ref": "#/$defs/text"
+            },
+            "noTask": {
+              "$ref": "#/$defs/text"
+            },
+            "needsG6": {
+              "$ref": "#/$defs/text"
+            },
+            "risk": {
+              "$ref": "#/$defs/text"
+            },
+            "taskSession": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": [
+            "role",
+            "size",
+            "wave",
+            "epic",
+            "type",
+            "task",
+            "epicType",
+            "deferred",
+            "blocked",
+            "trainPriority",
+            "releaseCritical",
+            "flaky",
+            "bug",
+            "ready",
+            "noTask",
+            "needsG6",
+            "risk",
+            "taskSession"
+          ]
+        },
+        "workflows": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ci": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "staging": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "productionSmoke": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "reviewGates": {
+              "$ref": "#/$defs/relativePath"
+            }
+          },
+          "required": ["ci", "staging", "productionSmoke", "reviewGates"]
+        },
+        "reviewGates": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/text"
+            },
+            "appId": {
+              "$ref": "#/$defs/positiveInteger"
+            },
+            "carryName": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["name", "appId"]
+        },
+        "queueChecks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          }
+        },
+        "prCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "start": {
+              "$ref": "#/$defs/text"
+            },
+            "end": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["start", "end"]
+        },
+        "mergeQueue": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bot": {
+              "$ref": "#/$defs/text"
+            },
+            "branchPrefix": {
+              "$ref": "#/$defs/text"
+            },
+            "variable": {
+              "$ref": "#/$defs/text"
+            },
+            "value": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["bot", "branchPrefix", "variable", "value"]
+        },
+        "trainLogIssue": {
+          "$ref": "#/$defs/positiveInteger"
+        }
+      },
+      "required": [
+        "repo",
+        "owner",
+        "name",
+        "base",
+        "paseoProject",
+        "paseoProjectId",
+        "paseoWorktreeRoot",
+        "paseoWorktrees",
+        "checkout",
+        "programDir",
+        "checkoutFromProgram",
+        "plansDir",
+        "inputScript",
+        "teamDoc",
+        "ledger",
+        "releaseLog",
+        "memoryDir",
+        "health",
+        "workerPackage",
+        "databases",
+        "labels",
+        "workflows",
+        "reviewGates",
+        "queueChecks",
+        "prCheck",
+        "mergeQueue",
+        "trainLogIssue"
+      ]
+    },
+    "builderSeats": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/builder"
+      }
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "team": {
+          "$ref": "#/$defs/slug"
+        },
+        "ownerBranches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          }
+        },
+        "costNoteMultiple": {
+          "$ref": "#/$defs/positiveInteger"
+        }
+      },
+      "required": ["team", "ownerBranches", "costNoteMultiple"]
+    },
+    "planId": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/text"
+        },
+        "wave": {
+          "$ref": "#/$defs/regex"
+        },
+        "taskWave": {
+          "$ref": "#/$defs/regex"
+        },
+        "report": {
+          "$ref": "#/$defs/text"
+        },
+        "exact": {
+          "$ref": "#/$defs/regex"
+        },
+        "coverageTask": {
+          "$ref": "#/$defs/regex"
+        },
+        "coverageRefs": {
+          "$ref": "#/$defs/globalRegex"
+        },
+        "title": {
+          "$ref": "#/$defs/regex"
+        },
+        "criterion": {
+          "$ref": "#/$defs/regex"
+        },
+        "words": {
+          "$ref": "#/$defs/globalRegex"
+        }
+      },
+      "required": [
+        "source",
+        "wave",
+        "report",
+        "exact",
+        "coverageTask",
+        "coverageRefs",
+        "title",
+        "criterion",
+        "words"
+      ]
+    },
+    "ownerMarker": {
+      "deprecated": true,
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/regex"
+        },
+        "role": {
+          "$ref": "#/$defs/regex"
+        }
+      },
+      "required": ["session", "role"]
+    },
+    "factoryPaths": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "home": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "configDir": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "dashboardConfig": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "heavySlots": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "scratch": {
+          "$ref": "#/$defs/relativePath"
+        }
+      },
+      "required": [
+        "home",
+        "configDir",
+        "dashboardConfig",
+        "heavySlots",
+        "scratch"
+      ]
+    },
+    "factoryJobPrefix": {
+      "$ref": "#/$defs/launchdName"
+    },
+    "retiredJobs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/launchdName"
+      }
+    },
+    "dashboardName": {
+      "$ref": "#/$defs/text"
+    },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/text"
+        },
+        "bakeProject": {
+          "$ref": "#/$defs/text"
+        },
+        "userdataContext": {
+          "$ref": "#/$defs/text"
+        },
+        "awsHost": {
+          "$comment": "Accept the retired field until older product revisions no longer need to load.",
+          "$ref": "#/$defs/text"
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/text"
+              },
+              "address": {
+                "$ref": "#/$defs/text"
+              }
+            },
+            "required": ["name", "address"]
+          }
+        },
+        "rootCollectorHosts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text"
+          }
+        },
+        "nightlyPool": {
+          "$ref": "#/$defs/text"
+        },
+        "fleetLabels": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "train": {
+              "$ref": "#/$defs/text"
+            },
+            "light": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["train", "light"]
+        }
+      },
+      "required": [
+        "project",
+        "bakeProject",
+        "userdataContext",
+        "hosts",
+        "rootCollectorHosts",
+        "nightlyPool",
+        "fleetLabels"
+      ]
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "g6Approval": {
+          "$ref": "#/$defs/slug"
+        },
+        "roles": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "g5": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "$ref": "#/$defs/text"
+                },
+                "header": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "required": ["label", "header"]
+            },
+            "g6": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "label": {
+                  "$ref": "#/$defs/text"
+                },
+                "header": {
+                  "$ref": "#/$defs/text"
+                },
+                "verdicts": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "APPROVE": {
+                      "$ref": "#/$defs/text"
+                    },
+                    "CHANGES": {
+                      "$ref": "#/$defs/text"
+                    },
+                    "WITHDRAWN": {
+                      "$ref": "#/$defs/text"
+                    }
+                  },
+                  "required": ["APPROVE", "CHANGES", "WITHDRAWN"]
+                }
+              },
+              "required": ["label", "header", "verdicts"]
+            }
+          },
+          "required": ["g5", "g6"]
+        },
+        "exempt": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/regex"
+          }
+        },
+        "scriptReadMarkdown": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relativePath"
+          }
+        }
+      },
+      "required": ["g6Approval", "roles", "exempt", "scriptReadMarkdown"]
+    },
+    "standing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reviewer": {
+          "$ref": "#/$defs/standing"
+        },
+        "security": {
+          "$ref": "#/$defs/standing"
+        }
+      },
+      "required": ["reviewer", "security"]
+    },
+    "reportOnlyRoles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "retiredRoles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/text"
+      }
+    },
+    "factory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "$ref": "#/$defs/repo"
+        },
+        "label": {
+          "$ref": "#/$defs/text"
+        },
+        "base": {
+          "$ref": "#/$defs/branch"
+        },
+        "reviewerLogin": {
+          "$ref": "#/$defs/text"
+        },
+        "reviewers": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "g5": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "$ref": "#/$defs/text"
+                },
+                "header": {
+                  "$ref": "#/$defs/regex"
+                },
+                "verdict": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "approves": {
+                      "$ref": "#/$defs/regex"
+                    },
+                    "word": {
+                      "$ref": "#/$defs/regex"
+                    }
+                  },
+                  "required": ["approves", "word"]
+                }
+              },
+              "required": ["name", "header", "verdict"]
+            },
+            "g6": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "$ref": "#/$defs/text"
+                },
+                "header": {
+                  "$ref": "#/$defs/regex"
+                }
+              },
+              "required": ["name", "header"]
+            }
+          },
+          "required": ["g5", "g6"]
+        },
+        "requiredChecks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/text"
+              },
+              "app": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/positiveInteger"
+                  },
+                  "slug": {
+                    "$ref": "#/$defs/text"
+                  }
+                },
+                "required": ["id", "slug"]
+              }
+            },
+            "required": ["name", "app"]
+          },
+          "minItems": 1
+        },
+        "mergeMethod": {
+          "enum": ["squash", "merge", "rebase"]
+        },
+        "holdLabel": {
+          "$ref": "#/$defs/text"
+        },
+        "landing": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "issueRepo": {
+              "$ref": "#/$defs/repo"
+            },
+            "fixLine": {
+              "$ref": "#/$defs/regex"
+            }
+          },
+          "required": ["issueRepo", "fixLine"]
+        }
+      },
+      "required": [
+        "repo",
+        "label",
+        "base",
+        "reviewerLogin",
+        "reviewers",
+        "requiredChecks",
+        "mergeMethod",
+        "holdLabel"
+      ]
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "$ref": "#/$defs/slug"
+        },
+        "rules": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "areas": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "notebookDir": {
+          "description": "Directory of role-label Markdown notebooks, relative to the project root. Defaults to notebooks beside the area notes.",
+          "$ref": "#/$defs/relativePath"
+        },
+        "startsPerTick": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "maxBuilderSessions": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "maxBuilderSessionsWithoutAccount": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "account": { "$ref": "#/$defs/slug" },
+            "limit": { "$ref": "#/$defs/positiveInteger" }
+          },
+          "required": ["account", "limit"]
+        },
+        "maxSecondSessions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "modelRoutes": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/slug" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "sol",
+                "astra",
+                "neon",
+                "sonnet",
+                "opus",
+                "antigravity-opus"
+              ]
+            }
+          }
+        },
+        "bundleChangedLines": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "verificationIssue": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": { "$ref": "#/$defs/slug" },
+              "label": { "$ref": "#/$defs/text" },
+              "slots": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/slug" }
+              }
+            },
+            "required": ["name", "label", "slots"]
+          }
+        },
+        "waveOrder": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?![\\s\\S])"
+          }
+        },
+        "startWaves": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$(?![\\s\\S])"
+          }
+        },
+        "desk": {
+          "$ref": "#/$defs/slug"
+        },
+        "costSamples": {
+          "$ref": "#/$defs/positiveInteger"
+        }
+      },
+      "required": [
+        "prefix",
+        "rules",
+        "areas",
+        "startsPerTick",
+        "maxBuilderSessions",
+        "desk",
+        "costSamples"
+      ]
+    },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pollMs": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "sessionPct": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "weeklyPct": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "weeklyPaceMarginPct": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "secondSessionMarginPct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "accounts": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/slug" },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "endsAt": {
+                "type": "string",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z$(?![\\s\\S])"
+              }
+            },
+            "required": ["endsAt"]
+          }
+        },
+        "reserved": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/slug" },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "$ref": "#/$defs/slug" }
+          }
+        }
+      },
+      "required": ["pollMs", "sessionPct", "weeklyPct", "weeklyPaceMarginPct"]
+    },
+    "resetRecipes": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/text"
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$(?![\\s\\S])"
+            }
+          },
+          "required": ["name", "id"]
+        },
+        "environment": {
+          "const": "staging"
+        },
+        "recipes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "queue-day": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "meter": {
+                  "$ref": "#/$defs/text"
+                },
+                "counters": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/text"
+                  }
+                }
+              },
+              "required": ["meter", "counters"]
+            },
+            "do-day": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "meter": {
+                  "$ref": "#/$defs/text"
+                },
+                "counters": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/text"
+                  }
+                },
+                "sharePattern": {
+                  "$ref": "#/$defs/text"
+                },
+                "switch": {
+                  "$ref": "#/$defs/text"
+                },
+                "guardSwitch": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "required": [
+                "meter",
+                "counters",
+                "sharePattern",
+                "switch",
+                "guardSwitch"
+              ]
+            }
+          },
+          "required": ["queue-day", "do-day"]
+        },
+        "never": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "keys": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/text"
+              }
+            },
+            "prefixes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          },
+          "required": ["keys", "prefixes"]
+        }
+      },
+      "required": ["database", "environment", "recipes", "never"]
+    },
+    "mainHealth": {
+      "description": "Stop-the-line on a red main: every full run on main feeds one health state, and while it is red no new product task starts. Absent switches it off.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidenceJob": { "$ref": "#/$defs/text" },
+        "checkSteps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/text" }
+        },
+        "testSteps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/text" }
+        },
+        "exemptWaves": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/slug" }
+        },
+        "quarantineFile": { "$ref": "#/$defs/relativePath" },
+        "standingLabels": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/text" }
+        }
+      },
+      "required": ["evidenceJob", "checkSteps"]
+    },
+    "ops": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scheduled": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledHook"
+          }
+        },
+        "watchProbes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/watchProbe"
+          }
+        },
+        "operatorCommands": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/slug"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/relativePath"
+          }
+        },
+        "queueGate": {
+          "$ref": "#/$defs/watchProbe"
+        }
+      },
+      "required": ["scheduled", "watchProbes"]
+    }
+  },
+  "required": [
+    "version",
+    "product",
+    "builderSeats",
+    "project",
+    "planId",
+    "factoryPaths",
+    "factoryJobPrefix",
+    "retiredJobs",
+    "dashboardName",
+    "runner",
+    "review",
+    "standing",
+    "reportOnlyRoles",
+    "retiredRoles",
+    "factory",
+    "task",
+    "usage",
+    "resetRecipes",
+    "ops"
+  ],
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+    },
+    "positiveInteger": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$(?![\\s\\S])"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$(?![\\s\\S])"
+    },
+    "roleKey": {
+      "type": "string",
+      "pattern": "^[a-z][A-Za-z0-9]*$(?![\\s\\S])"
+    },
+    "relativePath": {
+      "type": "string",
+      "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[a-zA-Z0-9_.@-]+(?:/[a-zA-Z0-9_.@-]+)*$(?![\\s\\S])"
+    },
+    "branch": {
+      "type": "string",
+      "pattern": "^(?!.*(?:\\.\\.|//|@\\{))[A-Za-z0-9][A-Za-z0-9._/-]*$(?![\\s\\S])"
+    },
+    "httpsUrl": {
+      "type": "string",
+      "pattern": "^https://[^\\s]+$(?![\\s\\S])"
+    },
+    "regex": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "$ref": "#/$defs/text",
+          "format": "regex"
+        },
+        "flags": {
+          "const": ""
+        }
+      },
+      "required": ["source", "flags"]
+    },
+    "builder": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/slug"
+        },
+        "row": {
+          "$ref": "#/$defs/text"
+        },
+        "key": {
+          "$ref": "#/$defs/roleKey"
+        },
+        "label": {
+          "$ref": "#/$defs/slug"
+        }
+      },
+      "required": ["role", "row", "key", "label"]
+    },
+    "standing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/slug"
+        },
+        "title": {
+          "$ref": "#/$defs/text"
+        },
+        "handovers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/relativePath"
+          }
+        }
+      },
+      "required": ["role", "title", "handovers"]
+    },
+    "opsSource": {
+      "const": "product"
+    },
+    "watchProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "source": {
+          "$ref": "#/$defs/opsSource"
+        },
+        "entrypoint": {
+          "$ref": "#/$defs/relativePath"
+        }
+      },
+      "required": ["id", "source", "entrypoint"]
+    },
+    "scheduledHook": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/slug"
+            },
+            "source": {
+              "$ref": "#/$defs/opsSource"
+            },
+            "entrypoint": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "trigger": {
+              "enum": ["collect-tick", "watch-tick"]
+            }
+          },
+          "required": ["id", "source", "entrypoint", "trigger"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/slug"
+            },
+            "source": {
+              "$ref": "#/$defs/opsSource"
+            },
+            "entrypoint": {
+              "$ref": "#/$defs/relativePath"
+            },
+            "trigger": {
+              "const": "interval"
+            },
+            "intervalSeconds": {
+              "$ref": "#/$defs/positiveInteger"
+            }
+          },
+          "required": [
+            "id",
+            "source",
+            "entrypoint",
+            "trigger",
+            "intervalSeconds"
+          ]
+        }
+      ]
+    },
+    "globalRegex": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "type": "string",
+          "$ref": "#/$defs/text",
+          "format": "regex"
+        },
+        "flags": {
+          "enum": ["g", "gi"]
+        }
+      },
+      "required": ["source", "flags"]
+    },
+    "launchdName": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9.-]+$(?![\\s\\S])"
+    }
+  }
+}

@@ -1,0 +1,602 @@
+/**
+ * End-to-end Chromium virtual-authenticator check for dashboard passkey answers
+ * (product #2603, G6 build condition V3):
+ *
+ * 1. Registers a real ES256 WebAuthn passkey on the simulated tailnet HTTPS origin
+ *    for the initial trust root, then uses the dashboard to add a second key.
+ * 2. Answers a routine choice ask with a note (`credentials.get` + UV), confirming
+ *    the card moves to Answered with the time, events.jsonl verifies cleanly from
+ *    scratch in the fold, and the lead notice carries only slug + option ID.
+ * 3. Turns UV off (`WebAuthn.setUserVerified(..., false)`) and confirms the server
+ *    refuses the assertion and leaves the ask open.
+ * 4. Replays an assertion made for another ask and confirms the server refuses it
+ *    and leaves the target ask open.
+ * 5. Opens the local listener (127.0.0.1) and confirms zero answer buttons and zero
+ *    Passkey registration UI.
+ *
+ * Run locally with Playwright Chromium installed:
+ *   node --disable-warning=ExperimentalWarning --experimental-strip-types \
+ *     scripts/factory/dashboard/check-passkey.ts
+ */
+import { PRODUCT_REPO, PROJECT } from '../project.ts';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { request as httpRequest } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { dirname, join } from 'node:path';
+import { chromium } from '@playwright/test';
+import { factoryPaths } from '../log.ts';
+import { notifyDecision } from '../decision-notice.ts';
+import {
+  loadOwnerKeysFromGit,
+  OWNER_KEYS_REL,
+  shortFingerprint,
+  type OwnerKey,
+} from '../passkey.ts';
+import { defaultScratchRoot } from '../scratch.ts';
+import { current, writeSnapshot } from '../state.ts';
+import { Answers } from './src/answers.ts';
+import { createDashboard } from './src/http.ts';
+import { OwnerDevices } from './src/owner-devices.ts';
+import { Store } from './src/store.ts';
+
+const here = import.meta.dirname;
+const RP_ID = 'mac.example.ts.net';
+const OWNER_LOGIN = 'owner@example.com';
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`FAIL: ${msg}`);
+}
+
+const scratchRoot = process.env.FACTORY_SCRATCH ?? defaultScratchRoot();
+mkdirSync(scratchRoot, { recursive: true });
+const scratch = mkdtempSync(join(scratchRoot, 'dash-passkey-e2e-'));
+try {
+  // Generate an ephemeral self-signed cert for mac.example.ts.net (test only).
+  const keyPath = join(scratch, 'key.pem');
+  const certPath = join(scratch, 'cert.pem');
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-days',
+      '1',
+      '-nodes',
+      '-subj',
+      `/CN=${RP_ID}`,
+      '-addext',
+      `subjectAltName=DNS:${RP_ID}`,
+    ],
+    { stdio: 'pipe' },
+  );
+
+  const dataDir = join(scratch, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const paths = factoryPaths({ FACTORY_HOME: dataDir });
+  assert(
+    paths.root === dataDir,
+    `refusing non-throwaway factory root: ${paths.root}`,
+  );
+  const now = Date.parse('2026-12-10T05:00:00Z');
+  const events = [
+    {
+      v: 1,
+      ts: '2026-12-10T04:50:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:fleet-routing',
+      title: 'Enable fleet routing?',
+      fields: {
+        for: 'owner',
+        question: 'Enable fleet routing?',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Enable now' },
+          { id: '2', label: 'Keep off' },
+        ],
+        recommend: '1',
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:51:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:second-ask',
+      title: 'Second routine ask',
+      fields: {
+        for: 'owner',
+        question: 'Second routine ask',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Yes' },
+          { id: '2', label: 'No' },
+        ],
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:52:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:third-ask',
+      title: 'Third routine ask',
+      fields: {
+        for: 'owner',
+        question: 'Third routine ask',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Approve A' },
+          { id: '2', label: 'Approve B' },
+        ],
+      },
+    },
+  ];
+  writeFileSync(
+    paths.log,
+    `${events.map((e) => JSON.stringify(e)).join('\n')}\n`,
+  );
+  writeSnapshot(paths, new Date(now));
+
+  // Front the dashboard's tailnet HTTP port with an HTTPS proxy that mimics Tailscale Serve.
+  let tailnetPort = 0;
+  const proxy = createHttpsServer(
+    {
+      key: readFileSync(keyPath),
+      cert: readFileSync(certPath),
+    },
+    (req, res) => {
+      const upstream = httpRequest(
+        {
+          host: '127.0.0.1',
+          port: tailnetPort,
+          path: req.url,
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: RP_ID,
+            'tailscale-user-login': OWNER_LOGIN,
+          },
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      req.pipe(upstream);
+    },
+  );
+  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
+  const httpsPort = (proxy.address() as { port: number }).port;
+  const origin = `https://${RP_ID}:${httpsPort}`;
+
+  const remote = join(scratch, 'origin.git');
+  const work = join(scratch, 'work');
+  const git = (args: string[], cwd = work) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  git(['init', '--bare', '-b', 'main', remote], scratch);
+  git(['clone', remote, work], scratch);
+  git(['config', 'user.email', 'test@example.com']);
+  git(['config', 'user.name', 'Test']);
+  const registryFile = join(work, OWNER_KEYS_REL);
+  mkdirSync(dirname(registryFile), { recursive: true });
+  const loadKeys = () => loadOwnerKeysFromGit({ repoDir: work });
+  let opened = 0;
+  let candidate = '';
+  const ownerDevices = new OwnerDevices({
+    origin,
+    logs: () => new Map([[PRODUCT_REPO.toLowerCase(), paths]]),
+    loadKeys,
+    publish: async ({ registry, content, fingerprint, removal }) => {
+      assert(
+        registry.commit === git(['rev-parse', 'origin/main']),
+        'PR starts at fetched main',
+      );
+      opened += 1;
+      candidate = `owner-key/${fingerprint.slice(0, 16)}${removal ? '-remove' : ''}`;
+      git(['switch', '-c', candidate, registry.commit]);
+      writeFileSync(registryFile, content);
+      git(['add', OWNER_KEYS_REL]);
+      git(['commit', '-m', 'Review owner passkey change']);
+      git(['push', 'origin', candidate]);
+      return `https://github.com/example/factory/pull/${opened}`;
+    },
+  });
+  const land = () => {
+    git(['switch', 'main']);
+    git(['merge', '--ff-only', candidate]);
+    git(['push', 'origin', 'main']);
+  };
+  const notices: string[] = [];
+  const answers = new Answers({
+    paths,
+    origin,
+    loadKeys,
+    notifyResolved: (ask, event) =>
+      notifyDecision(
+        {
+          roster: { lead: '12345678-1234-4234-8234-123456789abc' },
+          env: {},
+          out: () => undefined,
+          run: (_command, args) => {
+            if (args[0] === 'send') notices.push(args[2]!);
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify([
+                {
+                  id: '12345678-1234-4234-8234-123456789abc',
+                  status: 'idle',
+                  labels: { team: PROJECT.team, role: 'lead' },
+                },
+              ]),
+            };
+          },
+        },
+        ask,
+        event,
+      ),
+    logRefusal: () => undefined,
+  });
+  const store = new Store({
+    statePath: paths.state,
+    logPath: paths.log,
+    timeZone: 'UTC',
+  });
+  const dashboard = createDashboard({
+    store,
+    answers,
+    ownerDevices,
+    access: {
+      ownerLogin: OWNER_LOGIN,
+      tailnetHost: RP_ID,
+      localPort: 0,
+    },
+    publicDir: join(here, 'public'),
+  });
+  const ports = await dashboard.listen({ local: 0, tailnet: 0 });
+  tailnetPort = ports.tailnet;
+
+  const browser = await chromium.launch({
+    args: [`--host-resolver-rules=MAP ${RP_ID} 127.0.0.1`],
+  });
+  try {
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const page = await context.newPage();
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    const { authenticatorId } = await cdp.send(
+      'WebAuthn.addVirtualAuthenticator',
+      {
+        options: {
+          protocol: 'ctap2',
+          transport: 'internal',
+          hasResidentKey: true,
+          hasUserVerification: true,
+          isUserVerified: true,
+          automaticPresenceSimulation: true,
+        },
+      },
+    );
+
+    // 1. Seed the initial passkey by the same out-of-band trust root as the factory.
+    await page.goto(`${origin}/`);
+    const root = await page.evaluate(async (rpId): Promise<OwnerKey> => {
+      const credential = (await navigator.credentials.create({
+        publicKey: {
+          rp: { name: document.title, id: rpId },
+          user: {
+            id: crypto.getRandomValues(new Uint8Array(16)),
+            name: 'mac',
+            displayName: 'mac',
+          },
+          challenge: crypto.getRandomValues(new Uint8Array(32)),
+          pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+          authenticatorSelection: { userVerification: 'required' },
+        },
+      })) as PublicKeyCredential;
+      const response = credential.response as AuthenticatorAttestationResponse;
+      const spki = response.getPublicKey()!;
+      const encode = (bytes: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(bytes)))
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/, '');
+      const fingerprint = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', spki)),
+        (byte) => byte.toString(16).padStart(2, '0'),
+      ).join('');
+      return {
+        device: 'mac',
+        credential_id: encode(credential.rawId),
+        public_key: encode(spki),
+        fingerprint,
+      };
+    }, RP_ID);
+    writeFileSync(registryFile, JSON.stringify([root], null, 2) + '\n');
+    git(['add', OWNER_KEYS_REL]);
+    git(['commit', '-m', 'Seed out-of-band owner passkey']);
+    git(['push', 'origin', 'main']);
+    assert(
+      loadKeys().keys.length === 1,
+      'trust root loaded from committed main',
+    );
+
+    const registeredKeys = loadKeys().keys;
+    console.log('PASS 1: seeded an initial WebAuthn passkey on committed main');
+
+    // 2. Answer ask:fleet-routing with a note end-to-end.
+    const secretNote = 'Chromium e2e private note';
+    const card = page.locator('article.ask[data-ask-slug="fleet-routing"]');
+    await card.locator('.ask-note').fill(secretNote);
+    await card.locator('button[data-option-id="1"]').click();
+    await page
+      .locator('.answered-asks [data-key="answered:ask:fleet-routing"]')
+      .waitFor({ timeout: 10_000 });
+    const folded = current(paths, {
+      ownerKeys: registeredKeys,
+      ownerOrigin: origin,
+    });
+    assert(
+      folded.subjects['ask:fleet-routing']!.state === 'resolved',
+      'ask:fleet-routing resolved in fold',
+    );
+    assert(
+      folded.subjects['ask:fleet-routing']!.fields.answered_by === 'owner:mac',
+      'answered_by is owner:mac',
+    );
+    assert(
+      notices.length === 1 &&
+        notices[0] === 'OWNER ANSWER: ask:fleet-routing option:1',
+      `lead notice must contain only slug+option, got ${JSON.stringify(notices)}`,
+    );
+    assert(!notices[0]!.includes(secretNote), 'note leaked to lead notice');
+    console.log(
+      'PASS 2: real WebAuthn ES256 answer verified & moved to Answered',
+    );
+
+    // 3. UV off: server MUST refuse assertion and leave ask:second-ask open.
+    await cdp.send('WebAuthn.setUserVerified', {
+      authenticatorId,
+      isUserVerified: false,
+    });
+    const uvResult = await page.evaluate(async () => {
+      const chRes = await fetch('/api/ask/challenge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ask: 'second-ask', answer: '1', note: '' }),
+      });
+      const ch = await chRes.json();
+      const b64ToBytes = (s: string) => {
+        const p = s.replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
+        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      };
+      const bytesToB64 = (b: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(b)))
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/g, '');
+      const cred = (await navigator.credentials.get({
+        publicKey: {
+          challenge: b64ToBytes(ch.challenge),
+          rpId: ch.rpId,
+          userVerification: 'discouraged',
+          allowCredentials: ch.allowCredentials.map((id: string) => ({
+            type: 'public-key',
+            id: b64ToBytes(id),
+          })),
+        },
+      })) as PublicKeyCredential;
+      const resp = cred.response as AuthenticatorAssertionResponse;
+      const ans = await fetch('/api/ask/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ask: 'second-ask',
+          answer: '1',
+          note: '',
+          nonce: ch.nonce,
+          assertion: {
+            credential_id: bytesToB64(cred.rawId),
+            authenticator_data: bytesToB64(resp.authenticatorData),
+            client_data_json: bytesToB64(resp.clientDataJSON),
+            signature: bytesToB64(resp.signature),
+          },
+        }),
+      });
+      return { status: ans.status, body: await ans.json() };
+    });
+    assert(
+      uvResult.status === 403,
+      `expected 403 with UV off, got ${uvResult.status}`,
+    );
+    assert(
+      current(paths, { ownerKeys: registeredKeys, ownerOrigin: origin })
+        .subjects['ask:second-ask']!.state === 'open',
+      'ask:second-ask must stay open when UV is off',
+    );
+    console.log('PASS 3: UV-off virtual authenticator assertion refused (403)');
+
+    // 4. Assertion made for ask:second-ask replayed against ask:third-ask -> refused.
+    await cdp.send('WebAuthn.setUserVerified', {
+      authenticatorId,
+      isUserVerified: true,
+    });
+    const replayResult = await page.evaluate(async () => {
+      const b64ToBytes = (s: string) => {
+        const p = s.replace(/-/g, '+').replace(/_/g, '/');
+        const bin = atob(p + '='.repeat((4 - (p.length % 4)) % 4));
+        return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      };
+      const bytesToB64 = (b: ArrayBuffer) =>
+        btoa(String.fromCharCode(...new Uint8Array(b)))
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/g, '');
+      const chSecond = await (
+        await fetch('/api/ask/challenge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ask: 'second-ask', answer: '1', note: '' }),
+        })
+      ).json();
+      const chThird = await (
+        await fetch('/api/ask/challenge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ask: 'third-ask', answer: '1', note: '' }),
+        })
+      ).json();
+      const cred = (await navigator.credentials.get({
+        publicKey: {
+          challenge: b64ToBytes(chSecond.challenge),
+          rpId: chSecond.rpId,
+          userVerification: 'required',
+          allowCredentials: chSecond.allowCredentials.map((id: string) => ({
+            type: 'public-key',
+            id: b64ToBytes(id),
+          })),
+        },
+      })) as PublicKeyCredential;
+      const resp = cred.response as AuthenticatorAssertionResponse;
+      const ans = await fetch('/api/ask/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ask: 'third-ask',
+          answer: '1',
+          note: '',
+          nonce: chThird.nonce,
+          assertion: {
+            credential_id: bytesToB64(cred.rawId),
+            authenticator_data: bytesToB64(resp.authenticatorData),
+            client_data_json: bytesToB64(resp.clientDataJSON),
+            signature: bytesToB64(resp.signature),
+          },
+        }),
+      });
+      return { status: ans.status, body: await ans.json() };
+    });
+    assert(
+      replayResult.status === 403,
+      `expected 403 for cross-ask assertion, got ${replayResult.status}`,
+    );
+    assert(
+      current(paths, { ownerKeys: registeredKeys, ownerOrigin: origin })
+        .subjects['ask:third-ask']!.state === 'open',
+      'ask:third-ask must stay open on cross-ask assertion',
+    );
+    console.log('PASS 4: assertion for another ask refused (403)');
+
+    // 5. Local port has zero answer buttons and zero Passkey registration control.
+    const localPage = await context.newPage();
+    await localPage.goto(`http://127.0.0.1:${ports.local}/`);
+    assert(
+      (await localPage.locator('#passkey-register').count()) === 0,
+      'local port must have no #passkey-register',
+    );
+    assert(
+      (await localPage.locator('.option-btn').count()) === 0,
+      'local port must have no .option-btn',
+    );
+    console.log('PASS 5: local port shows zero passkey controls');
+
+    await page.click('#passkey-register');
+    await page.fill('#passkey-device', 'phone');
+    await page.click('#passkey-create');
+    await page.locator('#passkey-confirm').waitFor();
+    const additionStatus =
+      (await page.textContent('#passkey-reg-status')) ?? '';
+    assert(
+      /^Add phone · (?:[0-9A-F]{4}-){3}[0-9A-F]{4}$/.test(additionStatus),
+      'show the new device and fingerprint before confirmation',
+    );
+    assert(opened === 0, 'clicking Add a device must not open a PR');
+    await page.click('#passkey-confirm');
+    const prLink = page.locator('#passkey-pr');
+    await prLink.waitFor();
+    assert(
+      (await prLink.getAttribute('href')) ===
+        'https://github.com/example/factory/pull/1',
+      'show the add PR link',
+    );
+    assert(
+      loadKeys().keys.length === 1,
+      'opening a PR does not enroll the device',
+    );
+    land();
+    const joinedKeys = loadKeys().keys;
+    assert(
+      joinedKeys.length === 2 && joinedKeys[1]?.device === 'phone',
+      'confirmed device becomes active on main',
+    );
+    assert(
+      additionStatus.endsWith(shortFingerprint(joinedKeys[1].fingerprint)),
+      'displayed fingerprint matches the committed key',
+    );
+    console.log(
+      'PASS 6: add device with a real WebAuthn assertion and a reviewed-branch Git origin',
+    );
+    await page.click('#passkey-register');
+    await page.click('#passkey-register');
+    await page.selectOption('#passkey-remove-target', root.fingerprint);
+    await page.selectOption('#passkey-remove-reason', 'compromised');
+    const warning = page.locator('#passkey-compromised-warning');
+    assert(
+      await warning.isVisible(),
+      'compromise warns that signed decisions can reopen',
+    );
+    await page.selectOption('#passkey-remove-reason', 'removed');
+    assert(
+      !(await warning.isVisible()),
+      'routine removal hides the compromise warning',
+    );
+    await page.click('#passkey-remove');
+    await page.locator('#passkey-confirm').waitFor();
+    assert(
+      (await page.textContent('#passkey-reg-status')) ===
+        `Remove mac · ${shortFingerprint(root.fingerprint)}`,
+      'show the exact removal target',
+    );
+    await page.click('#passkey-confirm');
+    await prLink.waitFor();
+    assert(
+      (await prLink.getAttribute('href')) ===
+        'https://github.com/example/factory/pull/2',
+      'show the removal PR link',
+    );
+    assert(
+      loadKeys().keys.length === 2,
+      'opening a PR does not revoke the device',
+    );
+    land();
+    const remaining = loadKeys().keys;
+    assert(
+      remaining.length === 1 && remaining[0]?.device === 'phone',
+      'removal leaves the other device active',
+    );
+    console.log(
+      'PASS 7: remove the initial device with a real assertion from the added device',
+    );
+  } finally {
+    await browser.close();
+    await dashboard.close();
+    proxy.close();
+  }
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}

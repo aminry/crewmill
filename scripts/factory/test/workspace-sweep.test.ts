@@ -1,0 +1,2312 @@
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import type { Roster } from '../product.ts';
+import { realRunner, type Runner } from '../runner.ts';
+import { MARKER, MARKER_TEXT } from '../scratch.ts';
+import {
+  AGENT_IDLE_MS,
+  expandHome,
+  LISTING_GOOD_MS,
+  parseLsof,
+  parseWorktrees,
+  PASS_EVERY_MS,
+  QUICK_EVERY_MS,
+  QUICK_LISTING_GOOD_MS,
+  readWorkspaceSweepWaiting,
+  waitingReason,
+  workspaceSweep,
+  WORKTREE_UNCHANGED_MS,
+  type WorkspaceSweepDeps,
+} from '../workspace-sweep.ts';
+import { PRODUCT, PROJECT, PRODUCT_REPO } from '../project.ts';
+
+// 72 h ahead of wall clock so real `ctimeMs` of freshly created test files is
+// older than the 48 h cutoff while `utimesSync` still controls `mtimeMs`.
+const BASE_TIME = Date.now() + 72 * 3_600_000;
+const OLD_TIME = BASE_TIME - WORKTREE_UNCHANGED_MS - 3_600_000;
+const RECENT_TIME = BASE_TIME - 3_600_000;
+const LEAD_ID = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
+const PLATFORM_ID = '401efc3d-445b-462e-a295-0b767cde198b';
+const BACKEND_B_ID = '9d026cf4-639b-4b0d-ac47-998d6d418472';
+const ROSTER: Roster = {
+  lead: LEAD_ID,
+  platform: PLATFORM_ID,
+  backendB: BACKEND_B_ID,
+};
+
+function gitRun(cwd: string, args: string[]): string {
+  const res = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  if (res.status !== 0)
+    throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+/** Recursively backdate a directory and its contents (including gitdir) so it ages past 48 h. */
+function setTreeTimes(root: string, ms: number) {
+  const sec = ms / 1000;
+  const walk = (dir: string) => {
+    const stat = lstatSync(dir);
+    if (stat.isSymbolicLink()) return;
+    if (stat.isDirectory()) {
+      const entries = spawnSync('ls', ['-A', dir], { encoding: 'utf8' })
+        .stdout.split('\n')
+        .filter(Boolean);
+      for (const name of entries) walk(join(dir, name));
+    }
+    utimesSync(dir, sec, sec);
+  };
+  walk(root);
+}
+
+interface MockWorkspace {
+  workspaceId: string;
+  project?: string;
+  name?: string;
+  isolation?: string;
+  cwd: string;
+  background?: boolean;
+}
+
+/** A process as the fake lsof and ps show it. */
+interface MockProcess {
+  pid: number;
+  ppid: number;
+  uid: number;
+  command: string;
+  cwd: string;
+  start: string;
+  files?: string[];
+  ignoresTerm?: boolean;
+}
+
+interface MockAgent {
+  id: string;
+  status: string;
+  cwd?: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  lastUserMessageAt?: string | null;
+  archivedAt?: string | null;
+  labels?: Record<string, string>;
+  workspaceId?: string | null;
+}
+
+function makeFixture() {
+  const base = realpathSync(testTempDir('workspace-sweep-'));
+  const home = join(base, 'home');
+  const factoryHome = join(home, '.local', 'share', 'old-factory');
+  const scratchRoot = join(home, '.cache', 'shop-scratch');
+  const paseoWorktrees = join(home, PRODUCT.paseoWorktrees);
+  const productCheckout = join(home, PRODUCT.checkout);
+  const bareOrigin = join(base, 'origin.git');
+  const cwd = join(base, 'runner-cwd');
+
+  for (const dir of [
+    factoryHome,
+    scratchRoot,
+    paseoWorktrees,
+    productCheckout,
+    bareOrigin,
+    cwd,
+  ])
+    mkdirSync(dir, { recursive: true });
+  chmodSync(scratchRoot, 0o700);
+  chmodSync(paseoWorktrees, 0o700);
+  writeFileSync(join(scratchRoot, MARKER), MARKER_TEXT);
+
+  // Real git repo with a local bare `origin` remote.
+  gitRun(bareOrigin, ['init', '--bare', '-q']);
+  gitRun(productCheckout, ['init', '-q', '-b', 'main']);
+  gitRun(productCheckout, ['config', 'user.email', 'test@example.com']);
+  gitRun(productCheckout, ['config', 'user.name', 'Test']);
+  gitRun(productCheckout, ['remote', 'add', 'origin', bareOrigin]);
+  writeFileSync(join(productCheckout, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(productCheckout, 'README.md'), 'hello\n');
+  gitRun(productCheckout, ['add', '.gitignore', 'README.md']);
+  gitRun(productCheckout, ['commit', '-qm', 'init']);
+  gitRun(productCheckout, ['push', '-q', '-u', 'origin', 'main']);
+
+  let nowMs = BASE_TIME;
+  const workspaces: MockWorkspace[] = [
+    {
+      workspaceId: 'wks_lead',
+      project: PRODUCT.paseoProject,
+      name: 'Acme Shop',
+      isolation: 'local',
+      cwd: productCheckout,
+      background: false,
+    },
+    {
+      workspaceId: 'wks_other_project',
+      project: 'blog',
+      name: 'Blog',
+      isolation: 'worktree',
+      cwd: join(home, '.paseo', 'worktrees', 'other123', 'post'),
+      background: false,
+    },
+  ];
+  const agents: MockAgent[] = [
+    {
+      id: LEAD_ID,
+      status: 'idle',
+      cwd: `~/${PRODUCT.checkout}`,
+      createdAt: new Date(OLD_TIME).toISOString(),
+      updatedAt: new Date(RECENT_TIME).toISOString(),
+      archivedAt: null,
+      labels: { team: PROJECT.team, role: 'lead' },
+      workspaceId: 'wks_lead',
+    },
+  ];
+  let openPaths: string[] = [cwd];
+  const processes: MockProcess[] = [];
+  const killCalls: string[][] = [];
+  /** When the fake Paseo removes a clean worktree on archive, as Paseo 0.19.2 does with the last record on it. */
+  let archiveRemoves: 'never' | 'last' | 'first' = 'never';
+  const prBySha = new Map<string, unknown[]>();
+  let ghFails = false;
+  const archivedCalls: string[][] = [];
+  const removeCalls: string[][] = [];
+  const logs: string[] = [];
+  const told: string[] = [];
+  let onBeforeSecondGather: (() => void) | null = null;
+  let gatherCount = 0;
+
+  const addWorktree = (
+    path: string,
+    branch: string,
+    options: {
+      push?: boolean;
+      extraCommit?: boolean;
+      lock?: boolean;
+      ageMs?: number;
+      dirtyTracked?: boolean;
+      untracked?: boolean;
+      ignoredNodeModules?: boolean;
+    } = {},
+  ) => {
+    mkdirSync(join(path, '..'), { recursive: true });
+    gitRun(productCheckout, ['worktree', 'add', '-q', '-b', branch, path]);
+    if (options.extraCommit) {
+      writeFileSync(join(path, 'change.txt'), `${branch}\n`);
+      gitRun(path, ['add', 'change.txt']);
+      gitRun(path, ['commit', '-qm', `commit ${branch}`]);
+    }
+    if (options.push) {
+      gitRun(path, ['push', '-q', 'origin', branch]);
+    }
+    const head = gitRun(path, ['rev-parse', 'HEAD']);
+    if (options.dirtyTracked) {
+      writeFileSync(join(path, 'README.md'), 'modified\n');
+    }
+    if (options.untracked) {
+      writeFileSync(join(path, 'notes.txt'), 'untracked\n');
+    }
+    if (options.ignoredNodeModules) {
+      mkdirSync(join(path, 'node_modules', 'pkg'), { recursive: true });
+      writeFileSync(join(path, 'node_modules', 'pkg', 'index.js'), 'x\n');
+      writeFileSync(join(path, 'node_modules', '.modules.yaml'), 'v: 1\n');
+    }
+    if (options.lock) {
+      gitRun(productCheckout, ['worktree', 'lock', path]);
+    }
+    const gitDir = gitRun(path, ['rev-parse', '--git-dir']);
+    const age = options.ageMs ?? OLD_TIME;
+    setTreeTimes(path, age);
+    setTreeTimes(gitDir, age);
+    return { path, head, gitDir };
+  };
+
+  const run: Runner = (command, args) => {
+    if (command === 'paseo') {
+      if (args[0] === 'workspace' && args[1] === 'ls') {
+        gatherCount += 1;
+        if (gatherCount === 2 && onBeforeSecondGather) onBeforeSecondGather();
+        return {
+          code: 0,
+          stdout: JSON.stringify(workspaces),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'ls') {
+        return {
+          code: 0,
+          stdout: JSON.stringify(agents),
+          stderr: '',
+        };
+      }
+      if (args[0] === 'workspace' && args[1] === 'archive') {
+        archivedCalls.push(args);
+        const id = args[2];
+        const idx = workspaces.findIndex((w) => w.workspaceId === id);
+        if (idx < 0) return { code: 1, stdout: '', stderr: 'not found' };
+        const [gone] = workspaces.splice(idx, 1);
+        // Paseo resolves a record's folder to the worktree it is in.
+        const top = existsSync(gone!.cwd)
+          ? spawnSync(
+              'git',
+              ['-C', gone!.cwd, 'rev-parse', '--show-toplevel'],
+              {
+                encoding: 'utf8',
+              },
+            ).stdout.trim()
+          : '';
+        const folder = top || gone!.cwd;
+        const referenced = workspaces.some(
+          (w) =>
+            w.cwd === folder ||
+            w.cwd.startsWith(`${folder}/`) ||
+            folder.startsWith(`${w.cwd}/`),
+        );
+        if (
+          existsSync(folder) &&
+          (archiveRemoves === 'first' ||
+            (archiveRemoves === 'last' && !referenced))
+        )
+          realRunner('git', [
+            '-C',
+            productCheckout,
+            'worktree',
+            'remove',
+            '--',
+            folder,
+          ]);
+        return { code: 0, stdout: '', stderr: '' };
+      }
+    }
+    if (command === 'lsof') {
+      const lines = openPaths.map((p) => `n${p}`);
+      for (const one of processes) {
+        lines.push(
+          `p${one.pid}`,
+          `R${one.ppid}`,
+          `c${one.command}`,
+          `u${one.uid}`,
+          'fcwd',
+          `n${one.cwd}`,
+        );
+        (one.files ?? []).forEach((file, index) =>
+          lines.push(`f${index + 3}r`, `n${file}`),
+        );
+      }
+      return { code: 0, stdout: `${lines.join('\n')}\n`, stderr: '' };
+    }
+    if (command === 'ps') {
+      const wanted = (args.at(-1) ?? '').split(',').map(Number);
+      return {
+        code: 0,
+        stdout: processes
+          .filter((one) => wanted.includes(one.pid))
+          .map((one) => `${one.pid} ${one.start}\n`)
+          .join(''),
+        stderr: '',
+      };
+    }
+    if (command === 'kill') {
+      killCalls.push(args);
+      const pid = Number(args.at(-1));
+      const idx = processes.findIndex((one) => one.pid === pid);
+      if (idx < 0) return { code: 1, stdout: '', stderr: 'no such process' };
+      if (!processes[idx]!.ignoresTerm) processes.splice(idx, 1);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === 'gh') {
+      if (ghFails) return { code: 1, stdout: '', stderr: 'rate limit' };
+      const endpoint = args[1] ?? '';
+      const match = /\/commits\/([0-9a-f]{40})\/pulls\?per_page=100$/.exec(
+        endpoint,
+      );
+      if (!match) return { code: 1, stdout: '', stderr: 'bad endpoint' };
+      const sha = match[1]!;
+      return {
+        code: 0,
+        stdout: JSON.stringify(prBySha.get(sha) ?? []),
+        stderr: '',
+      };
+    }
+    if (command === 'git') {
+      if (args.includes('worktree') && args.includes('remove')) {
+        removeCalls.push(args);
+      }
+      return realRunner(command, args);
+    }
+    return { code: 1, stdout: '', stderr: `unexpected ${command}` };
+  };
+
+  const deps = (
+    overrides: Partial<WorkspaceSweepDeps> = {},
+  ): WorkspaceSweepDeps => ({
+    paths: {
+      root: factoryHome,
+      log: join(factoryHome, 'events.jsonl'),
+      lock: join(factoryHome, 'lock'),
+      state: join(factoryHome, 'state.json'),
+    },
+    run,
+    now: () => new Date(nowMs),
+    mode: 'on',
+    scratchRoot,
+    paseoWorktrees,
+    productCheckout,
+    home,
+    repo: productCheckout,
+    repoSlug: PRODUCT_REPO,
+    roster: () => ROSTER,
+    cwd,
+    uid: process.getuid!(),
+    lstat: (path) => lstatSync(path),
+    out: (line) => logs.push(line),
+    tell: (message) => {
+      told.push(message);
+      return true;
+    },
+    ...overrides,
+  });
+
+  return {
+    base,
+    home,
+    factoryHome,
+    scratchRoot,
+    paseoWorktrees,
+    productCheckout,
+    cwd,
+    workspaces,
+    agents,
+    prBySha,
+    processes,
+    killCalls,
+    archivedCalls,
+    removeCalls,
+    logs,
+    told,
+    addWorktree,
+    deps,
+    advance: (ms: number) => {
+      nowMs += ms;
+    },
+    setOpenPaths: (paths: string[]) => {
+      openPaths = paths;
+    },
+    setArchiveRemoves: (value: 'never' | 'last' | 'first') => {
+      archiveRemoves = value;
+    },
+    setGhFails: (value: boolean) => {
+      ghFails = value;
+    },
+    setBeforeSecondGather: (fn: (() => void) | null) => {
+      onBeforeSecondGather = fn;
+      gatherCount = 0;
+    },
+  };
+}
+
+describe('helpers', () => {
+  test('expandHome expands leading tilde without touching other paths', () => {
+    expect(expandHome('~', '/fixture/alex')).toBe('/fixture/alex');
+    expect(expandHome('~/repo/shop', '/fixture/alex')).toBe(
+      '/fixture/alex/repo/shop',
+    );
+    expect(expandHome('/abs/path', '/fixture/alex')).toBe('/abs/path');
+  });
+
+  test('parseWorktrees marks main, locked, bare and prunable entries', () => {
+    const parsed = parseWorktrees(
+      [
+        'worktree /repo/main',
+        'HEAD 1111111111111111111111111111111111111111',
+        'branch refs/heads/main',
+        '',
+        'worktree /scratch/wt-locked',
+        'HEAD 2222222222222222222222222222222222222222',
+        'detached',
+        'locked in use by alpha designer',
+        '',
+        'worktree /scratch/wt-prunable',
+        'HEAD 3333333333333333333333333333333333333333',
+        'prunable gitdir file points to non-existent location',
+        '',
+      ].join('\n'),
+    );
+    expect(parsed).toEqual([
+      {
+        path: '/repo/main',
+        head: '1111111111111111111111111111111111111111',
+        branch: 'refs/heads/main',
+        locked: false,
+        bare: false,
+        prunable: false,
+        main: true,
+      },
+      {
+        path: '/scratch/wt-locked',
+        head: '2222222222222222222222222222222222222222',
+        locked: true,
+        lockReason: 'in use by alpha designer',
+        bare: false,
+        prunable: false,
+        main: false,
+      },
+      {
+        path: '/scratch/wt-prunable',
+        head: '3333333333333333333333333333333333333333',
+        locked: false,
+        bare: false,
+        prunable: true,
+        main: false,
+      },
+    ]);
+  });
+});
+
+describe('pass lifecycle, stop file and fail-closed evidence', () => {
+  test('mode off and workspace-sweep.off do nothing, and interval gates repeat ticks', () => {
+    const f = makeFixture();
+    expect(workspaceSweep(f.deps({ mode: 'off' }))).toBe('off');
+    expect(f.logs).toEqual([]);
+
+    writeFileSync(join(f.factoryHome, 'workspace-sweep.off'), '');
+    expect(workspaceSweep(f.deps())).toBe('off');
+    expect(f.logs.join('\n')).toContain('workspace-sweep.off is there');
+    // Second tick within 24 h waits.
+    expect(workspaceSweep(f.deps())).toBe('waiting');
+    expect(f.told).toEqual([]);
+  });
+
+  test('refuses corrupt state file, invalid repo slug, and bad roots', () => {
+    const f = makeFixture();
+    writeFileSync(join(f.factoryHome, 'workspace-sweep.json'), '{not-json');
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.join('\n')).toContain(
+      'workspace-sweep.json could not be read',
+    );
+    // Valid JSON that is not an object (W4).
+    writeFileSync(join(f.factoryHome, 'workspace-sweep.json'), '[]');
+    expect(workspaceSweep(f.deps())).toBe('refused');
+
+    rmSync(join(f.factoryHome, 'workspace-sweep.json'));
+    for (const badSlug of [
+      'bad slug/../../x',
+      './Shop',
+      '../Shop',
+      'acme/.',
+      'acme/..',
+      'acme/a/b',
+    ]) {
+      expect(workspaceSweep(f.deps({ repoSlug: badSlug }))).toBe('refused');
+    }
+
+    // Bad paseoWorktrees paths: trailing slash, SHARED, ancestor of productCheckout, ~/.paseo/worktrees.
+    expect(
+      workspaceSweep(f.deps({ paseoWorktrees: `${f.paseoWorktrees}/` })),
+    ).toBe('refused');
+    expect(workspaceSweep(f.deps({ paseoWorktrees: '/tmp' }))).toBe('refused');
+    expect(
+      workspaceSweep(f.deps({ paseoWorktrees: join(f.home, 'repo') })),
+    ).toBe('refused');
+    expect(
+      workspaceSweep(
+        f.deps({ paseoWorktrees: join(f.home, '.paseo', 'worktrees') }),
+      ),
+    ).toBe('refused');
+
+    // scratchRoot overlapping productCheckout or paths.root is refused even with a valid marker.
+    const markedInFactory = join(f.factoryHome, 'marked-scratch');
+    mkdirSync(markedInFactory, { mode: 0o700 });
+    chmodSync(markedInFactory, 0o700);
+    writeFileSync(join(markedInFactory, MARKER), MARKER_TEXT);
+    expect(workspaceSweep(f.deps({ scratchRoot: markedInFactory }))).toBe(
+      'refused',
+    );
+    expect(f.logs.at(-1)).toContain('overlaps a protected folder');
+    expect(workspaceSweep(f.deps({ scratchRoot: join(f.home, 'repo') }))).toBe(
+      'refused',
+    );
+
+    // Group-writable paseoWorktrees is refused.
+    chmodSync(f.paseoWorktrees, 0o775);
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    chmodSync(f.paseoWorktrees, 0o700);
+
+    // Unmarked scratch root is refused.
+    rmSync(join(f.scratchRoot, MARKER));
+    expect(workspaceSweep(f.deps())).toBe('refused');
+
+    // Symlinked Paseo worktrees root (including a dangling symlink) is refused.
+    writeFileSync(join(f.scratchRoot, MARKER), MARKER_TEXT);
+    const target = join(f.base, 'real-wt');
+    mkdirSync(target);
+    rmSync(f.paseoWorktrees, { recursive: true, force: true });
+    symlinkSync(target, f.paseoWorktrees);
+    expect(workspaceSweep(f.deps())).toBe('refused');
+
+    rmSync(f.paseoWorktrees, { force: true });
+    symlinkSync(join(f.base, 'does-not-exist'), f.paseoWorktrees);
+    expect(workspaceSweep(f.deps())).toBe('refused');
+  });
+
+  test.each([
+    [
+      'workspace list non-zero',
+      (cmd: string, args: string[]) =>
+        cmd === 'paseo' && args[0] === 'workspace',
+      () => ({ code: 1, stdout: '', stderr: 'down' }),
+      'workspace list could not be read',
+    ],
+    [
+      'workspace list empty',
+      (cmd: string, args: string[]) =>
+        cmd === 'paseo' && args[0] === 'workspace',
+      () => ({ code: 0, stdout: '[]', stderr: '' }),
+      'workspace list could not be read',
+    ],
+    [
+      'session list non-zero',
+      (cmd: string, args: string[]) => cmd === 'paseo' && args[0] === 'ls',
+      () => ({ code: 1, stdout: '', stderr: 'down' }),
+      'session list could not be read',
+    ],
+    [
+      'session list with only archived sessions',
+      (cmd: string, args: string[]) => cmd === 'paseo' && args[0] === 'ls',
+      () => ({
+        code: 0,
+        stdout: JSON.stringify([
+          { id: LEAD_ID, status: 'closed', archivedAt: '2026-12-01T00:00:00Z' },
+        ]),
+        stderr: '',
+      }),
+      'no live sessions',
+    ],
+    [
+      'lsof missing cwd',
+      (cmd: string) => cmd === 'lsof',
+      () => ({ code: 0, stdout: 'n/somewhere/else\n', stderr: '' }),
+      'open files could not be read',
+    ],
+    [
+      'lsof Error stderr',
+      (cmd: string) => cmd === 'lsof',
+      () => ({ code: 1, stdout: '', stderr: 'Error: failed' }),
+      'open files could not be read',
+    ],
+    [
+      'git worktree list non-zero',
+      (cmd: string, args: string[]) => cmd === 'git' && args.includes('list'),
+      () => ({ code: 128, stdout: '', stderr: 'fatal' }),
+      'git worktrees could not be read',
+    ],
+  ])(
+    'refuses whole pass on unreadable evidence (%s)',
+    (_, match, fake, expected) => {
+      const f = makeFixture();
+      const baseDeps = f.deps();
+      const result = workspaceSweep(
+        f.deps({
+          run: (cmd, args) =>
+            match(cmd, args) ? fake() : baseDeps.run(cmd, args),
+        }),
+      );
+      expect(result).toBe('refused');
+      expect(f.logs.join('\n')).toContain(expected);
+      expect(f.archivedCalls).toEqual([]);
+      expect(f.removeCalls).toEqual([]);
+      expect(f.told).toEqual([]);
+    },
+  );
+
+  test('refuses when roster is unreadable, lacks lead, or lead session is missing from Paseo', () => {
+    const f = makeFixture();
+    expect(workspaceSweep(f.deps({ roster: () => null }))).toBe('refused');
+    expect(workspaceSweep(f.deps({ roster: () => ({ lead: '' }) }))).toBe(
+      'refused',
+    );
+    expect(
+      workspaceSweep(
+        f.deps({
+          roster: () => ({ lead: '00000000-0000-0000-0000-000000000000' }),
+        }),
+      ),
+    ).toBe('refused');
+    expect(f.logs.join('\n')).toContain('lead session was not found in Paseo');
+  });
+});
+
+describe('Paseo workspace sweep rules', () => {
+  test('archives eligible Shop workspaces on pass 2 (never --force) and keeps protected ones', () => {
+    const f = makeFixture();
+    // 1. Eligible: no non-archived agents (only archived).
+    f.workspaces.push({
+      workspaceId: 'wks_empty_done',
+      project: PRODUCT.paseoProject,
+      name: 'Retired task',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'retired-task'),
+    });
+    f.agents.push({
+      id: 'aaaa1111-1111-1111-1111-111111111111',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/retired-task`,
+      archivedAt: new Date(OLD_TIME).toISOString(),
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'platform' },
+      workspaceId: 'wks_empty_done',
+    });
+
+    // 2. Eligible: non-roster closed 24 h+ agent (alpha-pages).
+    f.workspaces.push({
+      workspaceId: 'wks_closed_old',
+      project: PRODUCT.paseoProject,
+      name: 'Old alpha seat',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'old-alpha'),
+    });
+    f.agents.push({
+      id: 'bbbb2222-2222-2222-2222-222222222222',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/old-alpha`,
+      archivedAt: null,
+      updatedAt: new Date(BASE_TIME - AGENT_IDLE_MS - 60_000).toISOString(),
+      labels: { role: 'alpha-pages' },
+      workspaceId: 'wks_closed_old',
+    });
+
+    // 3. Protected: closed 24 h+ BUT roster role label (`backend-b`).
+    f.workspaces.push({
+      workspaceId: 'wks_roster_closed',
+      project: PRODUCT.paseoProject,
+      name: 'SHOP backend-b',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'shop-backend-b'),
+    });
+    f.agents.push({
+      id: 'cccc3333-3333-3333-3333-333333333333',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/shop-backend-b`,
+      archivedAt: null,
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'backend-b' },
+      workspaceId: 'wks_roster_closed',
+    });
+
+    // 4. Protected: purpose=owner-brainstorm even when archived.
+    f.workspaces.push({
+      workspaceId: 'wks_brainstorm',
+      project: PRODUCT.paseoProject,
+      name: 'Owner brainstorm',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'owner-brainstorm'),
+    });
+    f.agents.push({
+      id: 'dddd4444-4444-4444-4444-444444444444',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/owner-brainstorm`,
+      archivedAt: new Date(OLD_TIME).toISOString(),
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { purpose: 'owner-brainstorm' },
+      workspaceId: 'wks_brainstorm',
+    });
+
+    // 5. Protected: non-roster closed < 24 h ago.
+    f.workspaces.push({
+      workspaceId: 'wks_closed_recent',
+      project: PRODUCT.paseoProject,
+      name: 'Recent devin',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'recent-devin'),
+    });
+    f.agents.push({
+      id: 'eeee5555-5555-5555-5555-555555555555',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/recent-devin`,
+      archivedAt: null,
+      updatedAt: new Date(BASE_TIME - AGENT_IDLE_MS + 60_000).toISOString(),
+      labels: { role: 'devin' },
+      workspaceId: 'wks_closed_recent',
+    });
+
+    // 6. Protected: running non-roster agent.
+    f.workspaces.push({
+      workspaceId: 'wks_running',
+      project: PRODUCT.paseoProject,
+      name: 'Active alpha',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'active-alpha'),
+    });
+    f.agents.push({
+      id: 'ffff6666-6666-6666-6666-666666666666',
+      status: 'running',
+      cwd: `~/${PRODUCT.paseoWorktrees}/active-alpha`,
+      archivedAt: null,
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'alpha-site' },
+      workspaceId: 'wks_running',
+    });
+
+    // 7. Protected: invalid workspace ID (option injection).
+    f.workspaces.push({
+      workspaceId: '--force',
+      project: PRODUCT.paseoProject,
+      name: 'Bad id',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'bad-id'),
+    });
+
+    // 8. Ignored: cwd under paseoWorktrees but wrong project (R4).
+    f.workspaces.push({
+      workspaceId: 'wks_wrong_project',
+      project: 'other-project',
+      name: 'Other project',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'wrong-project'),
+    });
+
+    // Pass 1: dry even in mode 'on'.
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.told).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'would archive workspace wks_empty_done',
+    );
+    expect(f.logs.join('\n')).toContain(
+      'would archive workspace wks_closed_old',
+    );
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_lead ("Acme Shop"): the lead\'s workspace',
+    );
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_brainstorm ("Owner brainstorm"): label purpose=owner-brainstorm',
+    );
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_roster_closed ("SHOP backend-b"): closed agent has a roster role label',
+    );
+    expect(f.logs.join('\n')).not.toContain('wks_other_project');
+    expect(f.logs.join('\n')).not.toContain('wks_wrong_project');
+
+    // Pass 2 after 24 h: archives ONLY the 2 listed unchanged workspaces.
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
+    expect(f.archivedCalls).toEqual([
+      ['workspace', 'archive', 'wks_empty_done'],
+      ['workspace', 'archive', 'wks_closed_old'],
+    ]);
+    for (const call of f.archivedCalls) expect(call).not.toContain('--force');
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 2 workspaces, removed 0 worktrees (see workspace-sweep.log)',
+    ]);
+    // wks_closed_recent aged past 24 h on pass 2 so it was listed for pass 3, NOT archived on pass 2!
+    expect(f.logs.join('\n')).toContain(
+      'would archive workspace wks_closed_recent',
+    );
+  });
+
+  test('never archives a workspace with a closed role=lead agent or a current roster agent ID', () => {
+    const f = makeFixture();
+    f.workspaces.push(
+      {
+        workspaceId: 'wks_platform',
+        project: PRODUCT.paseoProject,
+        name: 'SHOP platform',
+        isolation: 'worktree',
+        cwd: join(f.paseoWorktrees, 'shop-platform'),
+      },
+      {
+        workspaceId: 'wks_lead_role',
+        project: PRODUCT.paseoProject,
+        name: 'Other lead',
+        isolation: 'worktree',
+        cwd: join(f.paseoWorktrees, 'other-lead'),
+      },
+    );
+    f.agents.push(
+      {
+        id: PLATFORM_ID,
+        status: 'closed',
+        cwd: `~/${PRODUCT.paseoWorktrees}/shop-platform`,
+        archivedAt: null,
+        updatedAt: new Date(OLD_TIME).toISOString(),
+        labels: {},
+        workspaceId: 'wks_platform',
+      },
+      {
+        id: '77777777-7777-7777-7777-777777777777',
+        status: 'closed',
+        cwd: `~/${PRODUCT.paseoWorktrees}/other-lead`,
+        archivedAt: null,
+        updatedAt: new Date(OLD_TIME).toISOString(),
+        labels: { role: 'lead' },
+        workspaceId: 'wks_lead_role',
+      },
+    );
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_platform ("SHOP platform"): holds a roster agent',
+    );
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_lead_role ("Other lead"): the lead\'s workspace',
+    );
+  });
+
+  test('R1: non-local workspaces with a worktree on disk must pass every worktree safety guard and pin worktree fingerprint', () => {
+    const f = makeFixture();
+
+    // 1. Clean unpushed commit in a worktree workspace -> KEPT (never lose unpushed work via paseo archive!).
+    const unpushedWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-unpushed'),
+      'alpha/ws-unpushed',
+      { push: false, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_unpushed_wt',
+      project: PRODUCT.paseoProject,
+      name: 'Unpushed worktree',
+      isolation: 'worktree',
+      cwd: unpushedWt.path,
+    });
+
+    // 2. Omitted isolation (fail closed) with clean unpushed commit -> KEPT.
+    const omittedIsoWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-omitted-iso'),
+      'alpha/ws-omitted-iso',
+      { push: false, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_omitted_iso',
+      project: PRODUCT.paseoProject,
+      name: 'Omitted isolation',
+      cwd: omittedIsoWt.path,
+    });
+
+    // 3. Closed 24 h+ non-roster workspace whose worktree has an open file in lsof -> KEPT.
+    const openWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-closed-open'),
+      'alpha/ws-closed-open',
+      { push: true, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_closed_open',
+      project: PRODUCT.paseoProject,
+      name: 'Closed with open file',
+      isolation: 'worktree',
+      cwd: openWt.path,
+    });
+    f.agents.push({
+      id: '88881111-1111-1111-1111-111111111111',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/ws-closed-open`,
+      archivedAt: null,
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'alpha-pages' },
+      workspaceId: 'wks_closed_open',
+    });
+    // 3b. No non-archived agent workspace whose worktree has an open file in lsof (W12) -> KEPT.
+    const emptyOpenWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-empty-open'),
+      'alpha/ws-empty-open',
+      { push: true, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_empty_open',
+      project: PRODUCT.paseoProject,
+      name: 'Empty with open file',
+      isolation: 'worktree',
+      cwd: emptyOpenWt.path,
+    });
+    // Also a non-existent worktree cwd with an open path (covers the else-if lsof branch).
+    f.workspaces.push({
+      workspaceId: 'wks_orphan_open',
+      project: PRODUCT.paseoProject,
+      name: 'Orphan open path',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'ws-orphan-open'),
+    });
+    f.setOpenPaths([
+      f.cwd,
+      join(openWt.path, 'README.md'),
+      join(emptyOpenWt.path, 'README.md'),
+      join(f.paseoWorktrees, 'ws-orphan-open', 'file.txt'),
+    ]);
+
+    // 4. Clean, 48 h+, unlocked, pushed worktree workspace -> ELIGIBLE on pass 1.
+    const goodWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-good-wt'),
+      'alpha/ws-good-wt',
+      { push: true, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_good_wt',
+      project: PRODUCT.paseoProject,
+      name: 'Good worktree',
+      isolation: 'worktree',
+      cwd: goodWt.path,
+    });
+    f.agents.push({
+      id: '88882222-2222-2222-2222-222222222222',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/ws-good-wt`,
+      archivedAt: null,
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'alpha-pages' },
+      workspaceId: 'wks_good_wt',
+    });
+
+    // Pass 1 (dry): only wks_good_wt is eligible.
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    const log1 = f.logs.join('\n');
+    expect(log1).toContain(
+      'kept workspace wks_unpushed_wt ("Unpushed worktree"): HEAD is not on origin or a merged/closed PR',
+    );
+    expect(log1).toContain(
+      'kept workspace wks_omitted_iso ("Omitted isolation"): HEAD is not on origin or a merged/closed PR',
+    );
+    expect(log1).toContain(
+      'kept workspace wks_closed_open ("Closed with open file"): a process has it open',
+    );
+    expect(log1).toContain(
+      'kept workspace wks_empty_open ("Empty with open file"): a process has it open',
+    );
+    expect(log1).toContain(
+      'kept workspace wks_orphan_open ("Orphan open path"): a process has its worktree open',
+    );
+    expect(log1).toContain(
+      'would archive workspace wks_good_wt ("Good worktree"): every agent archived or closed for 24 h+',
+    );
+
+    // Now make a new commit inside goodWt between Pass 1 and Pass 2 (and push & backdate so it stays eligible).
+    // Its worktree fingerprint changed (new HEAD) -> must trigger `held` and NOT archive!
+    writeFileSync(join(goodWt.path, 'extra.txt'), 'new commit\n');
+    gitRun(goodWt.path, ['add', 'extra.txt']);
+    gitRun(goodWt.path, ['commit', '-qm', 'new commit']);
+    gitRun(goodWt.path, ['push', '-q', 'origin', 'alpha/ws-good-wt']);
+    setTreeTimes(goodWt.path, OLD_TIME);
+    setTreeTimes(goodWt.gitDir, OLD_TIME);
+
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('held');
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'used again since it was listed: workspace:wks_good_wt',
+    );
+  });
+
+  test('R5: rejects future listedAt, enforces 0600 on state file, and JSON-escapes workspace names in logs', () => {
+    const f = makeFixture();
+    f.workspaces.push({
+      workspaceId: 'wks_nl_name',
+      project: PRODUCT.paseoProject,
+      name: 'Line1\narchived workspace wks_forged',
+      isolation: 'local',
+      cwd: f.productCheckout,
+    });
+
+    // Pre-create a world-readable .tmp file to verify chmodSync(0o600) fixes it.
+    const tmpPath = join(f.factoryHome, 'workspace-sweep.json.tmp');
+    writeFileSync(tmpPath, 'stale', { mode: 0o644 });
+    chmodSync(tmpPath, 0o644);
+
+    // Write a future listedAt (clock skew / tampered state) -> must NOT count as fresh (stays dry).
+    writeFileSync(
+      join(f.factoryHome, 'workspace-sweep.json'),
+      JSON.stringify({
+        lastPass: new Date(BASE_TIME - PASS_EVERY_MS - 1000).toISOString(),
+        listedAt: new Date(BASE_TIME + 3_600_000).toISOString(),
+        listedWorkspaces: { wks_nl_name: 'anything' },
+        listedWorktrees: {},
+      }),
+    );
+
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    expect(f.archivedCalls).toEqual([]);
+    expect(
+      lstatSync(join(f.factoryHome, 'workspace-sweep.json')).mode & 0o777,
+    ).toBe(0o600);
+    // Log line escapes the newline so it cannot forge a second line.
+    const line = f.logs.find((l) => l.includes('wks_nl_name'));
+    expect(line).toBeDefined();
+    expect(line).not.toContain('\n');
+    expect(line).toContain('"Line1\\narchived workspace wks_forged"');
+  });
+});
+
+describe('git worktree sweep rules (real git worktrees)', () => {
+  test('removes clean, aged 48 h+, unlocked, unused worktrees on origin or merged/closed PR, and keeps every guarded case', () => {
+    const f = makeFixture();
+
+    // 1. Eligible (scratch): HEAD on origin, gitignored node_modules present and old.
+    const onOrigin = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-on-origin'),
+      'platform/on-origin',
+      { push: true, extraCommit: true, ignoredNodeModules: true },
+    );
+
+    // 2. Eligible (paseoWorktrees): HEAD not on origin, merged PR #3001.
+    const mergedPr = f.addWorktree(
+      join(f.paseoWorktrees, 'wt-merged-pr'),
+      'platform/merged-pr',
+      { push: false, extraCommit: true },
+    );
+    f.prBySha.set(mergedPr.head, [
+      {
+        number: 3001,
+        state: 'closed',
+        merged_at: '2026-12-07T00:00:00Z',
+        head: { sha: mergedPr.head },
+      },
+    ]);
+
+    // 3. Eligible (scratch): HEAD not on origin, closed (unmerged) PR #3002.
+    const closedPr = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-closed-pr'),
+      'platform/closed-pr',
+      { push: false, extraCommit: true },
+    );
+    f.prBySha.set(closedPr.head, [
+      {
+        number: 3002,
+        state: 'closed',
+        merged_at: null,
+        head: { sha: closedPr.head },
+      },
+    ]);
+
+    // 4. Kept: locked.
+    const locked = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-locked'),
+      'alpha/locked',
+      { push: true, extraCommit: true, lock: true },
+    );
+
+    // 5. Kept: dirty tracked.
+    const dirtyTracked = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-dirty'),
+      'alpha/dirty',
+      { push: true, extraCommit: true, dirtyTracked: true },
+    );
+
+    // 6. Kept: untracked non-ignored file.
+    const untracked = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-untracked'),
+      'alpha/untracked',
+      { push: true, extraCommit: true, untracked: true },
+    );
+
+    // 7. Kept: changed within 48 h.
+    const recent = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-recent'),
+      'alpha/recent',
+      { push: true, extraCommit: true, ageMs: RECENT_TIME },
+    );
+
+    // 8. Kept: open process has a file inside it.
+    const openWt = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-open'),
+      'alpha/open',
+      { push: true, extraCommit: true },
+    );
+    // 3b. No non-archived agent workspace whose worktree has an open file in lsof (W12) -> KEPT.
+    const emptyOpenWt = f.addWorktree(
+      join(f.paseoWorktrees, 'ws-empty-open'),
+      'alpha/ws-empty-open',
+      { push: true, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_empty_open',
+      project: PRODUCT.paseoProject,
+      name: 'Empty with open file',
+      isolation: 'worktree',
+      cwd: emptyOpenWt.path,
+    });
+    // Also a non-existent worktree cwd with an open path (covers the else-if lsof branch).
+    f.workspaces.push({
+      workspaceId: 'wks_orphan_open',
+      project: PRODUCT.paseoProject,
+      name: 'Orphan open path',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'ws-orphan-open'),
+    });
+    f.setOpenPaths([
+      f.cwd,
+      join(openWt.path, 'README.md'),
+      join(emptyOpenWt.path, 'README.md'),
+      join(f.paseoWorktrees, 'ws-orphan-open', 'file.txt'),
+    ]);
+
+    // 9. Kept: used by a live workspace.
+    const usedByWs = f.addWorktree(
+      join(f.paseoWorktrees, 'wt-live-ws'),
+      'alpha/live-ws',
+      { push: true, extraCommit: true },
+    );
+    f.workspaces.push({
+      workspaceId: 'wks_live_wt',
+      project: PRODUCT.paseoProject,
+      name: 'Live ws',
+      isolation: 'worktree',
+      cwd: usedByWs.path,
+    });
+    f.agents.push({
+      id: '1111aaaa-1111-1111-1111-111111111111',
+      status: 'running',
+      cwd: `~/${PRODUCT.paseoWorktrees}/wt-live-ws`,
+      archivedAt: null,
+      updatedAt: new Date(RECENT_TIME).toISOString(),
+      labels: { role: 'alpha-shell' },
+      workspaceId: 'wks_live_wt',
+    });
+
+    // 10. Kept: used by a live (closed, non-archived) session whose cwd uses `~/`.
+    const usedBySession = f.addWorktree(
+      join(f.paseoWorktrees, 'wt-live-session'),
+      'alpha/live-session',
+      { push: true, extraCommit: true },
+    );
+    f.agents.push({
+      id: '2222bbbb-2222-2222-2222-222222222222',
+      status: 'closed',
+      cwd: `~/${PRODUCT.paseoWorktrees}/wt-live-session`,
+      archivedAt: null,
+      updatedAt: new Date(OLD_TIME).toISOString(),
+      labels: { role: 'backend-b' },
+      workspaceId: null,
+    });
+
+    // 11. Kept: unpushed HEAD with no PR.
+    const unpushed = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-unpushed'),
+      'alpha/unpushed',
+      { push: false, extraCommit: true },
+    );
+
+    // 12. Kept: HEAD belongs to an open PR.
+    const openPr = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-open-pr'),
+      'alpha/open-pr',
+      { push: false, extraCommit: true },
+    );
+    f.prBySha.set(openPr.head, [
+      {
+        number: 3099,
+        state: 'open',
+        merged_at: null,
+        head: { sha: openPr.head },
+      },
+    ]);
+
+    // 12b. Kept (W22): gh returns a closed PR whose head.sha differs from the worktree HEAD.
+    const wrongHeadPr = f.addWorktree(
+      join(f.scratchRoot, 'alpha', 'wt-wrong-pr-head'),
+      'alpha/wrong-pr-head',
+      { push: false, extraCommit: true },
+    );
+    f.prBySha.set(wrongHeadPr.head, [
+      {
+        number: 3098,
+        state: 'closed',
+        merged_at: '2026-12-07T00:00:00Z',
+        head: { sha: '0'.repeat(40) },
+      },
+    ]);
+
+    // 13. Out of scope: outside scratchRoot and paseoWorktrees (e.g. ~/.cache/shop-load).
+    const outOfScope = f.addWorktree(
+      join(f.home, '.cache', 'shop-load'),
+      'load-ab',
+      { push: true, extraCommit: true },
+    );
+
+    // Pass 1: dry.
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    expect(f.removeCalls).toEqual([]);
+    expect(f.told).toEqual([]);
+    const dryLog = f.logs.join('\n');
+    expect(dryLog).toContain(
+      `would remove worktree ${JSON.stringify(onOrigin.path)}`,
+    );
+    expect(dryLog).toContain('HEAD on origin');
+    expect(dryLog).toContain('HEAD of merged PR #3001');
+    expect(dryLog).toContain('HEAD of closed PR #3002');
+    expect(dryLog).toContain('worktree is locked');
+    expect(dryLog).toContain('has uncommitted or untracked changes');
+    expect(dryLog).toContain('changed in the last 48 h');
+    expect(dryLog).toContain('a process has it open');
+    expect(dryLog).toContain('used by a live workspace');
+    expect(dryLog).toContain('used by a live session');
+    expect(dryLog).toContain('HEAD is not on origin or a merged/closed PR');
+    expect(dryLog).toContain('HEAD belongs to open PR #3099');
+    expect(dryLog).not.toContain(outOfScope.path);
+
+    // Pass 2 after 24 h: removes ONLY the 3 listed unchanged worktrees (no --force).
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
+    expect(f.removeCalls).toHaveLength(3);
+    for (const call of f.removeCalls) {
+      expect(call).not.toContain('--force');
+      expect(call).not.toContain('-f');
+    }
+    expect(existsSync(onOrigin.path)).toBe(false);
+    expect(existsSync(mergedPr.path)).toBe(false);
+    expect(existsSync(closedPr.path)).toBe(false);
+
+    // Every guarded or out-of-scope worktree still exists.
+    for (const kept of [
+      locked,
+      dirtyTracked,
+      untracked,
+      recent,
+      openWt,
+      usedByWs,
+      usedBySession,
+      unpushed,
+      openPr,
+      wrongHeadPr,
+      outOfScope,
+    ]) {
+      expect(existsSync(kept.path)).toBe(true);
+    }
+
+    // One summary line to the lead.
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 0 workspaces, removed 3 worktrees (see workspace-sweep.log)',
+    ]);
+  }, 20_000);
+
+  test('fails closed when gh PR lookup fails for an unpushed worktree', () => {
+    const f = makeFixture();
+    const unpushed = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-gh-fail'),
+      'platform/gh-fail',
+      { push: false, extraCommit: true },
+    );
+    f.setGhFails(true);
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      `kept worktree ${JSON.stringify(unpushed.path)}`,
+    );
+    expect(f.logs.join('\n')).toContain('PR status could not be checked');
+  });
+
+  test('keeps a worktree when node_modules/.modules.yaml, a working file, or gitdir index changed within 48 h', () => {
+    const f = makeFixture();
+    const nmWt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-nm-recent'),
+      'platform/nm-recent',
+      { push: true, extraCommit: true, ignoredNodeModules: true },
+    );
+    const fileWt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-file-recent'),
+      'platform/file-recent',
+      { push: true, extraCommit: true },
+    );
+    const gitWt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-git-recent'),
+      'platform/git-recent',
+      { push: true, extraCommit: true },
+    );
+    const sec = RECENT_TIME / 1000;
+    utimesSync(join(nmWt.path, 'node_modules', '.modules.yaml'), sec, sec);
+    utimesSync(join(fileWt.path, 'README.md'), sec, sec);
+    utimesSync(join(gitWt.gitDir, 'index'), sec, sec);
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    const text = f.logs.join('\n');
+    expect(text).toContain(
+      `kept worktree ${JSON.stringify(nmWt.path)} (${nmWt.head.slice(0, 9)}): changed in the last 48 h`,
+    );
+    expect(text).toContain(
+      `kept worktree ${JSON.stringify(fileWt.path)} (${fileWt.head.slice(0, 9)}): changed in the last 48 h`,
+    );
+    expect(text).toContain(
+      `kept worktree ${JSON.stringify(gitWt.path)} (${gitWt.head.slice(0, 9)}): changed in the last 48 h`,
+    );
+  });
+});
+
+describe('two-pass held guard, expiry, re-check and lead summary silence', () => {
+  test('holds (stays dry) if a listed worktree is modified before arming', () => {
+    const f = makeFixture();
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-used-again'),
+      'platform/used-again',
+      { push: true, extraCommit: true },
+    );
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+
+    // Someone touches the listed worktree before pass 2.
+    f.advance(PASS_EVERY_MS + 1000);
+    const sec = (BASE_TIME + PASS_EVERY_MS) / 1000;
+    utimesSync(join(wt.path, 'README.md'), sec, sec);
+
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('held');
+    expect(f.removeCalls).toEqual([]);
+    expect(existsSync(wt.path)).toBe(true);
+    expect(f.told).toEqual([]);
+    expect(f.logs.join('\n')).toContain('held: 1 listed items were used again');
+
+    // Stays held on a later pass until workspace-sweep.json is removed.
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('held');
+    expect(f.removeCalls).toEqual([]);
+  });
+
+  test('expires a listing older than 48 h and sends no lead message when 0 items are removed', () => {
+    const f = makeFixture();
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-expire'),
+      'platform/expire',
+      { push: true, extraCommit: true },
+    );
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+
+    // Jump past LISTING_GOOD_MS (48 h): previous listing expires -> dry again!
+    f.advance(LISTING_GOOD_MS + 60_000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    expect(f.removeCalls).toEqual([]);
+    expect(existsSync(wt.path)).toBe(true);
+
+    // Manually remove the worktree before pass 3 -> armed sweep removes 0 and tells lead nothing!
+    gitRun(f.productCheckout, ['worktree', 'remove', '--', wt.path]);
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
+    expect(f.told).toEqual([]);
+  });
+
+  test('re-checks evidence right before archiving and keeps a workspace that gained an agent mid-pass', () => {
+    const f = makeFixture();
+    f.workspaces.push({
+      workspaceId: 'wks_race',
+      project: PRODUCT.paseoProject,
+      name: 'Race ws',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'race-ws'),
+    });
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+
+    f.advance(PASS_EVERY_MS + 1000);
+    // Between the first gather and the pre-archive gather, a new agent starts in wks_race.
+    f.setBeforeSecondGather(() => {
+      f.agents.push({
+        id: '99999999-9999-9999-9999-999999999999',
+        status: 'running',
+        cwd: `~/${PRODUCT.paseoWorktrees}/race-ws`,
+        archivedAt: null,
+        updatedAt: new Date(BASE_TIME + PASS_EVERY_MS).toISOString(),
+        labels: { role: 'alpha-site' },
+        workspaceId: 'wks_race',
+      });
+    });
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.told).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace after all wks_race: has a running agent',
+    );
+  });
+
+  test('W27: refuses before git worktree remove if the worktree is swapped for a symlink mid-pass', () => {
+    const f = makeFixture();
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-symlink-swap'),
+      'platform/symlink-swap',
+      { push: true, extraCommit: true },
+    );
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+
+    f.advance(PASS_EVERY_MS + 1000);
+    f.setBeforeSecondGather(() => {
+      rmSync(wt.path, { recursive: true, force: true });
+      symlinkSync(f.productCheckout, wt.path);
+    });
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('swept');
+    expect(f.removeCalls).toEqual([]);
+    expect(f.told).toEqual([]);
+    // Also directly test a symlink swap AFTER the second gather (right before removal) via lstat.
+    const f2 = makeFixture();
+    const wt2 = f2.addWorktree(
+      join(f2.scratchRoot, 'platform', 'wt-symlink-late'),
+      'platform/symlink-late',
+      { push: true, extraCommit: true },
+    );
+    expect(workspaceSweep(f2.deps({ mode: 'on' }))).toBe('dry');
+    f2.advance(PASS_EVERY_MS + 1000);
+    let wt2Checks = 0;
+    const result = workspaceSweep(
+      f2.deps({
+        mode: 'on',
+        lstat: (path) => {
+          const stat = lstatSync(path);
+          if (path === wt2.path) {
+            wt2Checks += 1;
+            // After initial scan (isInScopeWorktree + walkWorktree root + pop = 3) +
+            // second gather's isInScopeWorktree (4), simulate symlink swap at beforeRemoveWorktree (5).
+            if (wt2Checks >= 5) {
+              return Object.assign(
+                Object.create(Object.getPrototypeOf(stat)),
+                stat,
+                { isSymbolicLink: () => true },
+              );
+            }
+          }
+          return stat;
+        },
+      }),
+    );
+    expect(result).toBe('refused');
+    expect(f2.removeCalls).toEqual([]);
+    expect(f2.logs.join('\n')).toContain('is no longer a real folder');
+  });
+});
+
+type Fixture = ReturnType<typeof makeFixture>;
+const UID = process.getuid!();
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/** A workspace record on `cwd` whose one agent is archived. */
+function addFinished(
+  f: Fixture,
+  id: string,
+  cwd: string,
+  agent = `${id}-agent`,
+) {
+  f.workspaces.push({
+    workspaceId: id,
+    project: PRODUCT.paseoProject,
+    name: `DR ${id}`,
+    isolation: 'worktree',
+    cwd,
+  });
+  f.agents.push({
+    id: agent,
+    status: 'closed',
+    cwd,
+    archivedAt: iso(OLD_TIME),
+    updatedAt: iso(OLD_TIME),
+    labels: { role: 'alpha-pages' },
+    workspaceId: id,
+  });
+}
+
+/** A pushed worktree under Paseo's root with one extra commit, aged 48 h+ unless said. */
+function addPaseoWorktree(f: Fixture, name: string, ageMs?: number) {
+  return f.addWorktree(join(f.paseoWorktrees, name), `alpha/${name}`, {
+    push: true,
+    extraCommit: true,
+    ...(ageMs !== undefined ? { ageMs } : {}),
+  });
+}
+
+/** Mark the sweep armed with a daily pass just done, so only quick passes run for a day. */
+function armed(f: Fixture, extra: Record<string, unknown> = {}) {
+  writeFileSync(
+    join(f.factoryHome, 'workspace-sweep.json'),
+    JSON.stringify({ armed: true, lastPass: iso(BASE_TIME), ...extra }),
+  );
+}
+
+const readState = (f: Fixture) =>
+  JSON.parse(
+    readFileSync(join(f.factoryHome, 'workspace-sweep.json'), 'utf8'),
+  ) as Record<string, unknown>;
+
+/** A dev server left running: `pnpm` orphaned to launchd, and its `node` child. */
+function strayServer(f: Fixture, cwd: string, root = 7001) {
+  f.processes.push(
+    {
+      pid: root,
+      ppid: 1,
+      uid: UID,
+      command: 'pnpm',
+      cwd,
+      start: 'Tue Dec 15 10:00:00 2026',
+    },
+    {
+      pid: root + 1,
+      ppid: root,
+      uid: UID,
+      command: 'node',
+      cwd,
+      start: 'Tue Dec 15 10:00:01 2026',
+      files: [join(cwd, 'package.json')],
+    },
+  );
+}
+
+describe('waiting reasons', () => {
+  test('drop PR numbers so crewmill status can count them together', () => {
+    expect(waitingReason('HEAD belongs to open PR #4321')).toBe(
+      'HEAD belongs to an open PR',
+    );
+    expect(waitingReason('clean, unchanged 48 h+, HEAD of merged PR #12')).toBe(
+      'clean, unchanged 48 h+, HEAD of a merged PR',
+    );
+    expect(waitingReason('worktree is locked')).toBe('worktree is locked');
+  });
+});
+
+describe('helpers for processes', () => {
+  test('parseLsof reads process, parent, user, command, working directory and files', () => {
+    const parsed = parseLsof(
+      [
+        'n/orphan/name',
+        'p10',
+        'R1',
+        'cpnpm',
+        'u501',
+        'fcwd',
+        'n/wt/a',
+        'ftxt',
+        'n/usr/bin/node',
+        'f3',
+        'nTCP 127.0.0.1:5199',
+        'pnot-a-number',
+        'n/ignored/owner',
+      ].join('\n'),
+    );
+    expect([...parsed.processes.values()]).toEqual([
+      { pid: 10, ppid: 1, uid: 501, command: 'pnpm', cwd: '/wt/a' },
+    ]);
+    expect(parsed.open).toEqual([
+      { pid: 0, path: '/orphan/name' },
+      { pid: 10, path: '/wt/a' },
+      { pid: 10, path: '/usr/bin/node' },
+      { pid: 0, path: '/ignored/owner' },
+    ]);
+  });
+});
+
+describe('workspaces sharing one worktree (issue 4904)', () => {
+  test.each(['never', 'last', 'first'] as const)(
+    'a pair, a third record in a subfolder and a single record are archived as one group each (Paseo removes the worktree: %s)',
+    (removes) => {
+      const f = makeFixture();
+      f.setArchiveRemoves(removes);
+      const pair = addPaseoWorktree(f, 'shop-backend-a-4173');
+      addFinished(f, 'wks_pair_named', pair.path);
+      addFinished(f, 'wks_pair_seat', pair.path);
+      mkdirSync(join(pair.path, 'apps'));
+      setTreeTimes(pair.path, OLD_TIME);
+      addFinished(f, 'wks_pair_sub', join(pair.path, 'apps'));
+      const alone = addPaseoWorktree(f, 'shop-realtime-4246');
+      addFinished(f, 'wks_alone', alone.path);
+
+      expect(workspaceSweep(f.deps())).toBe('dry');
+      const first = f.logs.join('\n');
+      expect(first).not.toMatch(
+        /kept workspace [^\n]*used by a live workspace/,
+      );
+      for (const id of [
+        'wks_pair_named',
+        'wks_pair_seat',
+        'wks_pair_sub',
+        'wks_alone',
+      ])
+        expect(first).toContain(`would archive workspace ${id}`);
+
+      f.advance(PASS_EVERY_MS + 1000);
+      expect(workspaceSweep(f.deps())).toBe('swept');
+      expect(f.archivedCalls).toEqual([
+        ['workspace', 'archive', 'wks_pair_named'],
+        ['workspace', 'archive', 'wks_pair_seat'],
+        ['workspace', 'archive', 'wks_pair_sub'],
+        ['workspace', 'archive', 'wks_alone'],
+      ]);
+      expect(f.logs.join('\n')).not.toContain('REFUSED');
+      expect(f.told).toEqual([
+        'workspace-sweep: archived 4 workspaces, removed 0 worktrees (see workspace-sweep.log)',
+      ]);
+      if (removes !== 'never') expect(existsSync(pair.path)).toBe(false);
+    },
+  );
+
+  test('a record on a parent folder joins no group and still keeps the worktrees under it', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-under-parent');
+    addFinished(f, 'wks_child', wt.path);
+    addFinished(f, 'wks_parent', f.paseoWorktrees);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    const log = f.logs.join('\n');
+    expect(log).toContain(
+      'kept workspace wks_child ("DR wks_child"): used by a live workspace',
+    );
+    expect(log).toContain(
+      'kept workspace wks_parent ("DR wks_parent"): workspace worktree is not registered in git',
+    );
+  });
+
+  test('one live agent in any record keeps every record on the worktree', () => {
+    const f = makeFixture();
+    const pair = addPaseoWorktree(f, 'shop-backend-b-4873');
+    addFinished(f, 'wks_done', pair.path);
+    addFinished(f, 'wks_live', pair.path);
+    f.agents.push({
+      id: 'live-agent',
+      status: 'running',
+      cwd: pair.path,
+      archivedAt: null,
+      updatedAt: iso(RECENT_TIME),
+      labels: { role: 'alpha-site' },
+      workspaceId: 'wks_live',
+    });
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    const log = f.logs.join('\n');
+    expect(log).toContain(
+      'kept workspace wks_live ("DR wks_live"): has a running agent',
+    );
+    expect(log).toContain(
+      'kept workspace wks_done ("DR wks_done"): shares its worktree with wks_live: has a running agent',
+    );
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+  });
+
+  test('a group whose membership changed between its passes is not archived', () => {
+    const f = makeFixture();
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    const pair = addPaseoWorktree(f, 'shop-pair-grows');
+    addFinished(f, 'wks_one', pair.path);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    addFinished(f, 'wks_two', pair.path);
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain('would archive workspace wks_two');
+  });
+});
+
+describe('processes left running in a finished worktree (issue 4904)', () => {
+  test('lists an orphaned dev server, stops it on the next armed pass, then archives the workspace', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-frontend-c-4427');
+    addFinished(f, 'wks_vite', wt.path);
+    strayServer(f, wt.path);
+
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    let log = f.logs.join('\n');
+    expect(log).toContain(
+      'kept workspace wks_vite ("DR wks_vite"): a process left running in it has it open',
+    );
+    expect(log).toContain(
+      `would stop process 7001 ("pnpm") in ${JSON.stringify(wt.path)}: left running in a finished worktree`,
+    );
+    expect(f.killCalls).toEqual([]);
+
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.killCalls).toEqual([
+      ['-TERM', '7001'],
+      ['-TERM', '7002'],
+    ]);
+    log = f.logs.join('\n');
+    expect(log).toContain(
+      `stopped process 7001 ("pnpm") in ${JSON.stringify(wt.path)}: left running in a finished worktree`,
+    );
+    expect(log).toContain(`stopped process 7002 ("node")`);
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 0 workspaces, removed 0 worktrees, stopped 2 processes (see workspace-sweep.log)',
+    ]);
+
+    // Next pass lists the workspace, the one after archives it.
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.logs.at(-2)).toContain('would archive workspace wks_vite');
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_vite']]);
+  });
+
+  test.each([
+    [
+      'a chain that reaches a terminal',
+      (f: Fixture, cwd: string) => {
+        f.processes.push(
+          {
+            pid: 500,
+            ppid: 1,
+            uid: UID,
+            command: 'Terminal',
+            cwd: '/',
+            start: 'a',
+          },
+          { pid: 501, ppid: 500, uid: UID, command: 'zsh', cwd, start: 'b' },
+        );
+      },
+    ],
+    [
+      "another user's process",
+      (f: Fixture, cwd: string) => {
+        f.processes.push({
+          pid: 600,
+          ppid: 1,
+          uid: UID + 1,
+          command: 'node',
+          cwd,
+          start: 'a',
+        });
+      },
+    ],
+    [
+      'an unrelated open file besides the orphan',
+      (f: Fixture, cwd: string) => {
+        strayServer(f, cwd);
+        f.setOpenPaths([f.cwd, join(cwd, 'README.md')]);
+      },
+    ],
+    [
+      'a child of the orphan that works elsewhere and holds a file here',
+      (f: Fixture, cwd: string) => {
+        strayServer(f, cwd);
+        f.processes.push({
+          pid: 800,
+          ppid: 7001,
+          uid: UID,
+          command: 'watcher',
+          cwd: '/',
+          start: 'a',
+          files: [join(cwd, 'src')],
+        });
+      },
+    ],
+    [
+      'a daemon born here whose child works elsewhere and holds nothing here (a tmux server)',
+      (f: Fixture, cwd: string) => {
+        f.processes.push(
+          { pid: 9001, ppid: 1, uid: UID, command: 'bash', cwd, start: 'a' },
+          {
+            pid: 9002,
+            ppid: 9001,
+            uid: UID,
+            command: 'node',
+            cwd: '/elsewhere',
+            start: 'b',
+          },
+        );
+      },
+    ],
+    [
+      'an orphan that holds a file in another worktree',
+      (f: Fixture, cwd: string) => {
+        const other = addPaseoWorktree(f, 'shop-other-live');
+        f.processes.push({
+          pid: 9101,
+          ppid: 1,
+          uid: UID,
+          command: 'helper',
+          cwd,
+          start: 'a',
+          files: [join(other.path, 'README.md')],
+        });
+      },
+    ],
+  ])('never stops %s and keeps the workspace', (_name, setup) => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-stray-guard');
+    addFinished(f, 'wks_guard', wt.path);
+    setup(f, wt.path);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.killCalls).toEqual([]);
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_guard ("DR wks_guard"): a process has it open',
+    );
+  });
+
+  test('never stops a process in an unfinished group', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-unfinished');
+    addFinished(f, 'wks_unfinished', wt.path);
+    f.agents.push({
+      id: 'idle-agent',
+      status: 'idle',
+      cwd: wt.path,
+      archivedAt: null,
+      updatedAt: iso(RECENT_TIME),
+      workspaceId: 'wks_unfinished',
+    });
+    strayServer(f, wt.path);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.killCalls).toEqual([]);
+    expect(f.logs.join('\n')).not.toContain('would stop process');
+  });
+
+  test('a dry pass, a held pass and a pass before arming send no signal to a listed process', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-dry-stop');
+    addFinished(f, 'wks_dry', wt.path);
+    strayServer(f, wt.path);
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    expect(f.killCalls).toEqual([]);
+
+    // Held: the stop is listed, but a listed worktree was used again before arming.
+    const state = readState(f);
+    writeFileSync(
+      join(f.factoryHome, 'workspace-sweep.json'),
+      JSON.stringify({ ...state, held: ['worktree:/somewhere'] }),
+    );
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('held');
+    expect(f.killCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain('would stop process 7001');
+  });
+
+  test('does not stop a listed pid that is now another process, nor one that changed during the pass', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-pid-reuse');
+    addFinished(f, 'wks_reuse', wt.path);
+    strayServer(f, wt.path);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+
+    // The server exited and the same pids now belong to a newer process tree.
+    for (const one of f.processes) one.start = 'Thu Dec 17 09:00:00 2026';
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.killCalls).toEqual([]);
+    expect(f.logs.at(-3)).toContain('would stop process 7001');
+
+    // Listed again; between the first look and the one before the kill it changes again.
+    f.advance(PASS_EVERY_MS + 1000);
+    f.setBeforeSecondGather(() => {
+      for (const one of f.processes) one.command = 'other';
+    });
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.killCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain('did not stop process 7001 ("pnpm")');
+  });
+
+  test('a process that ignores TERM is sent TERM again on the next confirming pass, never KILL', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-stubborn');
+    addFinished(f, 'wks_stubborn', wt.path);
+    f.processes.push({
+      pid: 900,
+      ppid: 1,
+      uid: UID,
+      command: 'node',
+      cwd: wt.path,
+      start: 'a',
+      ignoresTerm: true,
+    });
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    for (let pass = 0; pass < 3; pass += 1) {
+      f.advance(PASS_EVERY_MS + 1000);
+      expect(workspaceSweep(f.deps())).toBe('swept');
+    }
+    expect(f.killCalls).toEqual([
+      ['-TERM', '900'],
+      ['-TERM', '900'],
+    ]);
+    expect(f.archivedCalls).toEqual([]);
+    expect(readWorkspaceSweepWaiting(f.factoryHome)?.reasons).toEqual([
+      ['a process left running in it has it open', 1],
+    ]);
+  });
+});
+
+describe('locked worktree of a finished group (issue 4904)', () => {
+  test('tells the lead once about a locked worktree of a finished group', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-backend-b-4177');
+    addFinished(f, 'wks_locked_named', wt.path);
+    addFinished(f, 'wks_locked_seat', wt.path);
+    gitRun(f.productCheckout, [
+      'worktree',
+      'lock',
+      '--reason',
+      'backend-b 4177',
+      wt.path,
+    ]);
+
+    // Told on a dry pass, since it removes nothing.
+    expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
+    expect(f.told).toEqual([
+      `workspace-sweep: ${JSON.stringify(wt.path)} is locked ("backend-b 4177") and every agent of "DR wks_locked_named", "DR wks_locked_seat" is finished; the sweep keeps a locked worktree, so unlock it (git worktree unlock) if nothing needs it any more`,
+    ]);
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_locked_seat ("DR wks_locked_seat"): worktree is locked',
+    );
+
+    // Not again on armed passes.
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    f.advance(PASS_EVERY_MS + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toHaveLength(1);
+
+    // A changed reason is told again.
+    gitRun(f.productCheckout, ['worktree', 'unlock', wt.path]);
+    gitRun(f.productCheckout, [
+      'worktree',
+      'lock',
+      '--reason',
+      'kept for 4180',
+      wt.path,
+    ]);
+    f.advance(PASS_EVERY_MS + 1000);
+    workspaceSweep(f.deps());
+    expect(f.told).toHaveLength(2);
+    expect(f.told[1]).toContain('("kept for 4180")');
+
+    // Unlocked for a pass, then locked with the same reason: told again.
+    gitRun(f.productCheckout, ['worktree', 'unlock', wt.path]);
+    setTreeTimes(wt.gitDir, OLD_TIME);
+    f.advance(PASS_EVERY_MS + 1000);
+    workspaceSweep(f.deps());
+    gitRun(f.productCheckout, [
+      'worktree',
+      'lock',
+      '--reason',
+      'kept for 4180',
+      wt.path,
+    ]);
+    f.advance(PASS_EVERY_MS + 1000);
+    workspaceSweep(f.deps());
+    expect(f.told.filter((one) => one.includes('kept for 4180'))).toHaveLength(
+      2,
+    );
+    expect(f.archivedCalls).toEqual([]);
+  });
+
+  test('a locked worktree is told only when the lock is all that keeps it', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-locked-dirty');
+    addFinished(f, 'wks_locked_dirty', wt.path);
+    writeFileSync(join(wt.path, 'notes.txt'), 'work\n');
+    setTreeTimes(wt.path, OLD_TIME);
+    gitRun(f.productCheckout, [
+      'worktree',
+      'lock',
+      '--reason',
+      'keep',
+      wt.path,
+    ]);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    expect(f.told).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_locked_dirty ("DR wks_locked_dirty"): worktree is locked',
+    );
+  });
+
+  test('a lock told on a pass refused further on is not told again on the next tick', () => {
+    const f = makeFixture();
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    const wt = addPaseoWorktree(f, 'shop-locked-refused');
+    addFinished(f, 'wks_locked_refused', wt.path);
+    gitRun(f.productCheckout, ['worktree', 'lock', '--reason', 'r', wt.path]);
+    f.setBeforeSecondGather(() => chmodSync(f.paseoWorktrees, 0o775));
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.told).toHaveLength(1);
+    chmodSync(f.paseoWorktrees, 0o700);
+    f.advance(QUICK_EVERY_MS + 60_000);
+    workspaceSweep(f.deps());
+    expect(f.told).toHaveLength(1);
+  });
+
+  test('a locked worktree of an unfinished group is not told', () => {
+    const f = makeFixture();
+    const wt = addPaseoWorktree(f, 'shop-locked-live');
+    addFinished(f, 'wks_locked_live', wt.path);
+    f.agents.push({
+      id: 'locked-live-agent',
+      status: 'running',
+      cwd: wt.path,
+      archivedAt: null,
+      updatedAt: iso(RECENT_TIME),
+      workspaceId: 'wks_locked_live',
+    });
+    gitRun(f.productCheckout, [
+      'worktree',
+      'lock',
+      '--reason',
+      'busy',
+      wt.path,
+    ]);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    expect(f.told).toEqual([]);
+  });
+});
+
+describe('the quick lane for merged or closed pull requests (issue 4904)', () => {
+  /** A finished workspace whose worktree changed 2 h ago and whose HEAD is a merged PR's head. */
+  function mergedGroup(f: Fixture, name: string, id: string, state = 'merged') {
+    const wt = addPaseoWorktree(f, name, BASE_TIME - 2 * 3_600_000);
+    addFinished(f, id, wt.path);
+    f.prBySha.set(wt.head, [
+      {
+        number: 4321,
+        state: 'closed',
+        merged_at: state === 'merged' ? iso(BASE_TIME - 3 * 3_600_000) : null,
+        head: { sha: wt.head },
+      },
+    ]);
+    return wt;
+  }
+
+  test.each(['merged', 'closed'])(
+    'archives a finished group of a %s PR on the next hourly pass',
+    (state) => {
+      const f = makeFixture();
+      armed(f);
+      const wt = mergedGroup(f, 'shop-quick', 'wks_quick', state);
+      f.advance(QUICK_EVERY_MS);
+      expect(workspaceSweep(f.deps())).toBe('dry');
+      expect(f.logs.join('\n')).toContain(
+        `would archive workspace wks_quick ("DR wks_quick") in the quick lane: no non-archived agent; clean, unchanged 1 h+, HEAD of ${state} PR #4321`,
+      );
+      expect(f.archivedCalls).toEqual([]);
+      // Too soon for the next quick pass.
+      f.advance(QUICK_EVERY_MS - 60_000);
+      expect(workspaceSweep(f.deps())).toBe('waiting');
+      f.advance(60_000);
+      expect(workspaceSweep(f.deps())).toBe('swept');
+      expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_quick']]);
+      // The quick lane tells the lead nothing: the daily summary counts it.
+      expect(f.told).toEqual([]);
+      const state2 = readState(f);
+      expect(state2.lastPass).toBe(iso(BASE_TIME));
+      expect((state2.quick as { tally: unknown }).tally).toEqual({
+        archived: 1,
+        stopped: 0,
+      });
+      expect(existsSync(wt.path)).toBe(true);
+    },
+  );
+
+  test('keeps every guard: open PR, changed between passes, not armed, an agent not archived', () => {
+    const f = makeFixture();
+    armed(f);
+    const changed = mergedGroup(f, 'shop-quick-changed', 'wks_changed');
+    const open = addPaseoWorktree(
+      f,
+      'shop-quick-open',
+      BASE_TIME - 2 * 3_600_000,
+    );
+    addFinished(f, 'wks_open', open.path);
+    f.prBySha.set(open.head, [
+      { number: 77, state: 'open', merged_at: null, head: { sha: open.head } },
+    ]);
+    const closedAgent = mergedGroup(
+      f,
+      'shop-quick-closed-agent',
+      'wks_closed_agent',
+    );
+    f.agents.push({
+      id: 'closed-not-archived',
+      status: 'closed',
+      cwd: closedAgent.path,
+      archivedAt: null,
+      updatedAt: iso(OLD_TIME),
+      labels: { role: 'alpha-pages' },
+      workspaceId: 'wks_closed_agent',
+    });
+
+    f.advance(QUICK_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    const log = f.logs.join('\n');
+    expect(log).toContain('would archive workspace wks_changed');
+    expect(log).not.toContain('wks_open');
+    expect(log).not.toContain('wks_closed_agent');
+
+    // A file in the listed worktree changes before the next pass.
+    const sec = (BASE_TIME + QUICK_EVERY_MS + 60_000) / 1000;
+    utimesSync(join(changed.path, 'README.md'), sec, sec);
+    f.advance(QUICK_EVERY_MS + 60_000);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    expect(f.archivedCalls).toEqual([]);
+    expect(f.logs.join('\n')).toContain(
+      'kept workspace wks_changed ("DR wks_changed") in the quick lane: changed in the last 1 h',
+    );
+
+    // Not armed: lists but never archives.
+    const g = makeFixture();
+    mergedGroup(g, 'shop-quick-unarmed', 'wks_unarmed');
+    for (let pass = 0; pass < 3; pass += 1) {
+      workspaceSweep(g.deps());
+      g.advance(QUICK_EVERY_MS + 60_000);
+    }
+    expect(g.archivedCalls).toEqual([]);
+    expect(g.logs.join('\n')).toContain('would archive workspace wks_unarmed');
+  });
+
+  test('stops a stray dev server in a merged group, then archives it, over four hourly passes', () => {
+    const f = makeFixture();
+    armed(f);
+    const wt = mergedGroup(f, 'shop-realtime-4428', 'wks_4428');
+    strayServer(f, wt.path);
+    const passes: string[] = [];
+    for (let pass = 0; pass < 4; pass += 1) {
+      f.advance(QUICK_EVERY_MS + 60_000);
+      passes.push(workspaceSweep(f.deps()));
+    }
+    expect(passes).toEqual(['dry', 'swept', 'dry', 'swept']);
+    expect(f.killCalls).toEqual([
+      ['-TERM', '7001'],
+      ['-TERM', '7002'],
+    ]);
+    expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_4428']]);
+  });
+
+  test('the lanes keep their own state: a daily listing survives hourly passes that archive a merged group', () => {
+    const f = makeFixture();
+    const daily = addPaseoWorktree(f, 'shop-daily-a');
+    addFinished(f, 'wks_daily_a', daily.path);
+    // An armed daily pass lists A.
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+    const listed = readState(f);
+    expect(Object.keys(listed.listedWorkspaces as object)).toEqual([
+      'wks_daily_a',
+    ]);
+
+    mergedGroup(f, 'shop-quick-b', 'wks_quick_b');
+    for (let hour = 0; hour < 3; hour += 1) {
+      f.advance(QUICK_EVERY_MS + 60_000);
+      workspaceSweep(f.deps());
+    }
+    expect(f.archivedCalls).toEqual([['workspace', 'archive', 'wks_quick_b']]);
+    const after = readState(f);
+    for (const key of ['lastPass', 'listedAt', 'listedWorkspaces', 'armed'])
+      expect(after[key]).toEqual(listed[key]);
+
+    f.advance(PASS_EVERY_MS - 3 * (QUICK_EVERY_MS + 60_000) + 1000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([
+      ['workspace', 'archive', 'wks_quick_b'],
+      ['workspace', 'archive', 'wks_daily_a'],
+    ]);
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 2 workspaces, removed 0 worktrees (see workspace-sweep.log)',
+    ]);
+  });
+
+  test('quick-lane counts told in a refused daily summary are not told again', () => {
+    const f = makeFixture();
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-refused-summary'),
+      'platform/refused-summary',
+      { push: true, extraCommit: true },
+    );
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toEqual([]);
+    // Quick passes since then archived 2 workspaces and stopped 1 process.
+    f.advance(PASS_EVERY_MS + 1000);
+    writeFileSync(
+      join(f.factoryHome, 'workspace-sweep.json'),
+      JSON.stringify({
+        ...readState(f),
+        quick: {
+          at: iso(BASE_TIME + PASS_EVERY_MS),
+          workspaces: {},
+          stops: {},
+          tally: { archived: 2, stopped: 1 },
+        },
+      }),
+    );
+    // The worktree turns into a link right before its removal.
+    let late = false;
+    let checks = 0;
+    f.setBeforeSecondGather(() => {
+      late = true;
+    });
+    const result = workspaceSweep(
+      f.deps({
+        lstat: (path) => {
+          const stat = lstatSync(path);
+          if (late && path === wt.path && (checks += 1) >= 2)
+            return Object.assign(
+              Object.create(Object.getPrototypeOf(stat)),
+              stat,
+              { isSymbolicLink: () => true },
+            );
+          return stat;
+        },
+      }),
+    );
+    expect(result).toBe('refused');
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 2 workspaces, removed 0 worktrees, stopped 1 processes (stopped early; see workspace-sweep.log)',
+    ]);
+    // The daily lane reruns on the next tick and removes it, counting only its own work.
+    f.advance(QUICK_EVERY_MS + 60_000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.told).toEqual([
+      'workspace-sweep: archived 2 workspaces, removed 0 worktrees, stopped 1 processes (stopped early; see workspace-sweep.log)',
+      'workspace-sweep: archived 0 workspaces, removed 1 worktrees (see workspace-sweep.log)',
+    ]);
+  });
+
+  test('waiting lists every finished workspace once, with the lane reasons', () => {
+    const f = makeFixture();
+    armed(f, { lastPass: iso(BASE_TIME - PASS_EVERY_MS - 1000) });
+    const quick = mergedGroup(f, 'shop-wait-quick', 'wks_wait_quick');
+    const young = addPaseoWorktree(f, 'shop-wait-young', RECENT_TIME);
+    addFinished(f, 'wks_wait_young', young.path);
+    void quick;
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(readWorkspaceSweepWaiting(f.factoryHome)).toEqual({
+      at: iso(BASE_TIME),
+      count: 2,
+      reasons: [
+        ['changed in the last 48 h', 1],
+        ['listed for the next quick pass', 1],
+      ],
+    });
+    // An hourly pass carries the daily reason and keeps one entry each.
+    f.advance(QUICK_EVERY_MS + 60_000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(readWorkspaceSweepWaiting(f.factoryHome)?.reasons).toEqual([
+      ['changed in the last 48 h', 1],
+    ]);
+  });
+
+  test('a daily pass 20 min after a quick listing does not act on it: quick items wait 45 min', () => {
+    const f = makeFixture();
+    armed(f, {
+      lastPass: iso(BASE_TIME + QUICK_EVERY_MS + 20 * 60_000 - PASS_EVERY_MS),
+    });
+    mergedGroup(f, 'shop-quick-young', 'wks_young_listing');
+    f.advance(QUICK_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      'would archive workspace wks_young_listing',
+    );
+    // The daily pass is due 20 min later and runs a quick pass with it.
+    f.advance(20 * 60_000);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([]);
+    f.advance(QUICK_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('swept');
+    expect(f.archivedCalls).toEqual([
+      ['workspace', 'archive', 'wks_young_listing'],
+    ]);
+  });
+
+  test('QUICK_LISTING_GOOD_MS: a stale quick listing only lists again', () => {
+    const f = makeFixture();
+    armed(f);
+    mergedGroup(f, 'shop-quick-stale', 'wks_stale');
+    f.advance(QUICK_EVERY_MS);
+    expect(workspaceSweep(f.deps())).toBe('dry');
+    f.advance(QUICK_LISTING_GOOD_MS + 60_000);
+    expect(workspaceSweep(f.deps())).not.toBe('refused');
+    expect(f.archivedCalls).toEqual([]);
+  });
+});

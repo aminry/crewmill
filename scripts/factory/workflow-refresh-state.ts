@@ -1,0 +1,160 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { writePrivate } from './seat-state.ts';
+
+export const REFRESH_SHA = /^[a-f0-9]{40}(?![\s\S])/;
+export const PR_WORKFLOW_PATH =
+  /^\.github\/workflows\/[^/\p{Cc}]+\.ya?ml(?![\s\S])/u;
+export const CLOSE_WINDOW_MS = 30_000;
+const MAX_CLOCK_SKEW_MS = 5_000;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const isId = (value: unknown) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+const isSha = (value: unknown) =>
+  typeof value === 'string' && REFRESH_SHA.test(value);
+const isTimestamp = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value) &&
+  Number.isFinite(Date.parse(value));
+
+export interface RefreshClose {
+  head: string;
+  requestedAt: number;
+  actor: number;
+  closedAt?: string;
+}
+
+export interface RefreshWork {
+  number: number;
+  workflows: string[];
+  close?: RefreshClose;
+  notice?: { kind: 'conflicts' | 'reopened'; head: string };
+}
+
+interface RefreshState {
+  base?: string;
+  work: RefreshWork[];
+  closed: Record<string, RefreshClose>;
+}
+
+function validClose(close: unknown): close is RefreshClose {
+  return (
+    isRecord(close) &&
+    isSha(close.head) &&
+    isId(close.actor) &&
+    typeof close.requestedAt === 'number' &&
+    Number.isSafeInteger(close.requestedAt) &&
+    close.requestedAt >= 0 &&
+    Number.isFinite(new Date(close.requestedAt).getTime()) &&
+    (close.closedAt === undefined || isTimestamp(close.closedAt))
+  );
+}
+
+function validWork(work: unknown): work is RefreshWork {
+  if (
+    !isRecord(work) ||
+    !isId(work.number) ||
+    !Array.isArray(work.workflows) ||
+    !work.workflows.length ||
+    !work.workflows.every(
+      (path) => typeof path === 'string' && PR_WORKFLOW_PATH.test(path),
+    ) ||
+    (work.close !== undefined && !validClose(work.close))
+  )
+    return false;
+  const { notice } = work;
+  return (
+    notice === undefined ||
+    (isRecord(notice) &&
+      (notice.kind === 'conflicts' || notice.kind === 'reopened') &&
+      isSha(notice.head))
+  );
+}
+
+export function readRefreshState(root: string): RefreshState {
+  try {
+    const state: unknown = JSON.parse(
+      readFileSync(join(root, 'workflow-refresh.json'), 'utf8'),
+    );
+    if (
+      !isRecord(state) ||
+      (state.base !== undefined && !isSha(state.base)) ||
+      !Array.isArray(state.work) ||
+      !state.work.every(validWork) ||
+      new Set(state.work.map(({ number }) => number)).size !==
+        state.work.length ||
+      !isRecord(state.closed) ||
+      (state.base === undefined &&
+        (state.work.length > 0 || Object.keys(state.closed).length > 0)) ||
+      !Object.entries(state.closed).every(
+        ([number, close]) =>
+          /^[1-9]\d*$/.test(number) &&
+          isId(Number(number)) &&
+          validClose(close) &&
+          close.closedAt,
+      )
+    )
+      throw new Error('invalid workflow refresh state');
+    return state as unknown as RefreshState;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return { work: [], closed: {} };
+  }
+}
+
+export function refreshCloseInProgress(root: string, number: number) {
+  return readRefreshState(root).work.some(
+    (work) => work.number === number && work.close,
+  );
+}
+
+export function writeRefreshState(root: string, state: RefreshState) {
+  writePrivate(join(root, 'workflow-refresh.json'), JSON.stringify(state));
+}
+
+export interface PullClosure {
+  number: number;
+  state?: string;
+  head: { sha: string };
+  closed_at?: string | null;
+  merged?: boolean;
+  merged_at?: string | null;
+}
+
+export function closedTimestamp(pull: PullClosure) {
+  return pull.state === 'closed' &&
+    !pull.merged &&
+    !pull.merged_at &&
+    isTimestamp(pull.closed_at)
+    ? pull.closed_at
+    : undefined;
+}
+
+/** A plausible lost receipt keeps the claim until recovery checks GitHub's actor. */
+export function matchesRefreshClose(
+  close: RefreshClose | undefined,
+  pull: PullClosure,
+): boolean {
+  const timestamp = closedTimestamp(pull);
+  if (!close || !timestamp) return false;
+  if (close.closedAt) return close.closedAt === timestamp;
+  const at = Date.parse(timestamp);
+  // The clock can be ahead of GitHub, whose timestamps are rounded to seconds.
+  return (
+    at >= close.requestedAt - MAX_CLOCK_SKEW_MS &&
+    at <= close.requestedAt + CLOSE_WINDOW_MS
+  );
+}
+
+/** Keep the collector's open observation through the close/reopen, even across a restart. */
+export function isRefreshClosure(root: string, pull: PullClosure): boolean {
+  const { work, closed } = readRefreshState(root);
+  return (
+    matchesRefreshClose(
+      work.find(({ number }) => number === pull.number)?.close,
+      pull,
+    ) || matchesRefreshClose(closed[pull.number], pull)
+  );
+}

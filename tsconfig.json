@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": [".factory/*.test.ts", "scripts/**/*.ts", "vitest.config.ts"],
+  "exclude": ["scripts/factory/contract"]
+}

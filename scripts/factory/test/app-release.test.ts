@@ -1,0 +1,363 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { userInfo } from 'node:os';
+import { dirname, join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { expect, test } from 'vitest';
+import { standIn } from '../../testing/stand-in.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { projectFixture } from './project-fixture.ts';
+
+const source = join(import.meta.dirname, '..');
+const node = process.execPath;
+
+function git(cwd: string, ...args: string[]) {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+function fixture() {
+  const home = realpathSync(testTempDir('factory-update-'));
+  const remote = join(home, 'remote');
+  const bin = join(home, 'bin');
+  const app = join(home, 'app');
+  mkdirSync(remote);
+  mkdirSync(bin);
+  mkdirSync(join(remote, 'scripts/factory'), { recursive: true });
+  git(remote, 'init', '-b', 'main');
+  git(remote, 'config', 'user.name', 'Factory test');
+  git(remote, 'config', 'user.email', 'factory-test@example.invalid');
+  for (const file of [
+    'update.sh',
+    'project-env.sh',
+    'app-release.py',
+    'project-cli.ts',
+    'project-bootstrap.ts',
+    'legacy-installation.ts',
+    'installation.ts',
+  ]) {
+    cpSync(join(source, file), join(remote, 'scripts/factory', file));
+  }
+  writeFileSync(join(remote, 'job.mjs'), "console.log('previous')\n");
+  git(remote, 'add', '.');
+  git(remote, 'commit', '-m', 'Previous release');
+  git(home, 'clone', remote, app);
+  git(home, 'clone', remote, join(home, 'product'));
+  const previous = git(app, 'rev-parse', 'HEAD');
+
+  const repo = join(source, '../..');
+  for (const file of ['package.json', 'pnpm-lock.yaml']) {
+    cpSync(join(repo, file), join(remote, file));
+  }
+  writeFileSync(
+    join(remote, 'job.mjs'),
+    "import { parse } from 'yaml'; console.log(parse('candidate'))\n",
+  );
+  git(remote, 'add', '.');
+  git(remote, 'commit', '-m', 'Add runtime dependencies');
+  const target = git(remote, 'rev-parse', 'HEAD');
+  const updateEnv = {
+    ...process.env,
+    // These cases run the real pnpm, which finds its pinned version and its
+    // package store under the user's home, not the run's empty one.
+    HOME: userInfo().homedir,
+    FACTORY_HOME: home,
+    PATH: `${bin}:${process.env.PATH}`,
+  };
+  const updaterPath = join(app, 'scripts/factory/update.sh');
+
+  standIn(join(bin, 'gh'), '#!/bin/sh\necho success\n');
+  const pnpm = execFileSync('sh', ['-c', 'command -v pnpm'], {
+    encoding: 'utf8',
+  }).trim();
+  standIn(
+    join(bin, 'pnpm'),
+    `#!/bin/sh
+set -eu
+touch "$FACTORY_HOME/install-started"
+while [ ! -e "$FACTORY_HOME/install-continue" ]; do sleep 0.02; done
+if [ "$TEST_INSTALL" = fail ]; then exit 17; fi
+"$TEST_PNPM" "$@" --offline
+if [ "$TEST_INSTALL" = broken ]; then rm "$2/node_modules/yaml"; fi
+`,
+  );
+
+  return {
+    app,
+    home,
+    previous,
+    target,
+    head: () => git(app, 'rev-parse', 'HEAD'),
+    nextRelease(name: string) {
+      writeFileSync(
+        join(remote, 'job.mjs'),
+        `import { parse } from 'yaml'; console.log(parse('${name}'))\n`,
+      );
+      git(remote, 'commit', '-am', name);
+      return git(remote, 'rev-parse', 'HEAD');
+    },
+    overlappingUpdate: () =>
+      spawnSync('bash', [updaterPath], {
+        cwd: home,
+        env: updateEnv,
+        encoding: 'utf8',
+        timeout: 2000,
+      }),
+    job: () =>
+      spawnSync(node, [join(app, 'job.mjs')], {
+        encoding: 'utf8',
+      }),
+    async update(
+      install: 'success' | 'fail' | 'broken',
+      during: () => void = () => {},
+    ) {
+      rmSync(join(home, 'install-started'), { force: true });
+      rmSync(join(home, 'install-continue'), { force: true });
+      const output: string[] = [];
+      const updater = spawn('bash', [updaterPath], {
+        cwd: home,
+        timeout: 15_000,
+        env: {
+          ...updateEnv,
+          TEST_INSTALL: install,
+          TEST_PNPM: pnpm,
+        },
+      });
+      updater.stdout.on('data', (chunk: Buffer) => output.push(String(chunk)));
+      updater.stderr.on('data', (chunk: Buffer) => output.push(String(chunk)));
+      const done = once(updater, 'close');
+      const deadline = Date.now() + 5000;
+      try {
+        while (
+          !existsSync(join(home, 'install-started')) &&
+          updater.exitCode === null &&
+          Date.now() < deadline
+        ) {
+          await setTimeout(20);
+        }
+        expect(existsSync(join(home, 'install-started')), output.join('')).toBe(
+          true,
+        );
+        during();
+      } finally {
+        writeFileSync(join(home, 'install-continue'), '');
+        await done;
+      }
+      const [code] = await done;
+      return { code, output: output.join('') };
+    },
+  };
+}
+
+test('jobs can start while a release adding a dependency is being installed', async () => {
+  const t = fixture();
+  const result = await t.update('success', () => {
+    const job = t.job();
+    expect(job.status, job.stderr).toBe(0);
+    expect(job.stdout.trim()).toBe('previous');
+    expect(t.head()).toBe(t.previous);
+    const overlapping = t.overlappingUpdate();
+    expect(overlapping.status, overlapping.stderr).toBe(1);
+    expect(overlapping.stderr).toContain('locked');
+  });
+  expect(result.code, result.output).toBe(0);
+  expect(t.head()).toBe(t.target);
+  const job = t.job();
+  expect(job.status, job.stderr).toBe(0);
+  expect(job.stdout.trim()).toBe('candidate');
+  expect(git(join(t.home, 'app-previous'), 'rev-parse', 'HEAD')).toBe(
+    t.previous,
+  );
+});
+
+test.each(['fail', 'broken'] as const)(
+  'leaves the previous release live when dependency provisioning is %s',
+  async (install) => {
+    const t = fixture();
+    const result = await t.update(install);
+    expect(result.code, result.output).not.toBe(0);
+    expect(t.head()).toBe(t.previous);
+    const job = t.job();
+    expect(job.status, job.stderr).toBe(0);
+    expect(job.stdout.trim()).toBe('previous');
+  },
+);
+
+test('later releases switch symlinks and keep just the previous release', async () => {
+  const t = fixture();
+  const previousLink = join(t.home, 'app-previous');
+  const first = await t.update('success');
+  expect(first.code, first.output).toBe(0);
+  const legacy = realpathSync(previousLink);
+  const active = realpathSync(t.app);
+  const target = t.nextRelease('next');
+
+  const second = await t.update('success', () => {
+    expect(realpathSync(t.app)).toBe(active);
+    expect(realpathSync(previousLink)).toBe(legacy);
+    expect(t.job().stdout.trim()).toBe('candidate');
+  });
+  expect(second.code, second.output).toBe(0);
+  expect(t.head()).toBe(target);
+  expect(t.job().stdout.trim()).toBe('next');
+  expect(realpathSync(previousLink)).toBe(active);
+  expect(
+    spawnSync(node, [join(active, 'job.mjs')], {
+      encoding: 'utf8',
+    }).stdout.trim(),
+  ).toBe('candidate');
+  expect(existsSync(legacy)).toBe(false);
+});
+
+const watchCommands = [
+  'nightly',
+  'watch --push --only routed --notify',
+  'pr-check-notices',
+  'dependency-notices',
+];
+
+const tickCommands = [
+  ['watch', ...watchCommands],
+  ['recycle', 'recycle'],
+  ['backup', 'backup'],
+  ['cost', 'cost'],
+  ['workspace-sweep', 'workspace-sweep'],
+  ['sweep', 'sweep'],
+  ['fleet', 'fleet-tick'],
+  ['resets', 'staging-reset'],
+  [
+    'collect',
+    'capacity --collect',
+    'watch --watch-job --notify',
+    'collect',
+    'refresh-workflows --write',
+    'auto-queue --write',
+    'landed --write',
+    'host-offline --write',
+    'factory-merge --write',
+    'close-tasks --write',
+  ],
+];
+
+function scheduledTick(job: string) {
+  const home = realpathSync(testTempDir('factory-tick-release-'));
+  const product = join(home, 'product');
+  projectFixture(product);
+  mkdirSync(join(product, 'node_modules'));
+  writeFileSync(join(home, 'app-updated'), '');
+  const trace = join(home, 'trace');
+  const app = join(home, 'app');
+  const previous = join(home, 'app-release.prev0001');
+  const candidate = join(home, 'app-release.next0001');
+  const publisher = join(source, 'app-release.py');
+  const script = job === 'collect' ? 'tick.sh' : join(job, 'tick.sh');
+  for (const [release, path] of [
+    ['previous', previous],
+    ['candidate', candidate],
+  ]) {
+    const scripts = join(path, 'scripts/factory');
+    mkdirSync(join(scripts, dirname(script)), { recursive: true });
+    cpSync(join(source, script), join(scripts, script));
+    symlinkSync(join(source, '../../node_modules'), join(path, 'node_modules'));
+    for (const file of [
+      'project-bootstrap.ts',
+      'legacy-installation.ts',
+      'installation.ts',
+      'project-file.ts',
+      'project-operations.ts',
+      'model-routes.ts',
+      'project-roles.ts',
+      'project.schema.json',
+      'project.ts',
+    ])
+      cpSync(join(source, file), join(scripts, file));
+
+    writeFileSync(
+      join(scripts, 'project-env.sh'),
+      readFileSync(join(source, 'project-env.sh'), 'utf8') +
+        `\nprintf '%s\\n' '${release} helper' >> "$TEST_TRACE"
+if [ "$TEST_PUBLISH" = helper ]; then
+  python3 -I "$TEST_PUBLISHER" publish "$FACTORY_HOME" "$TEST_CANDIDATE"
+fi
+`,
+    );
+    writeFileSync(
+      join(scripts, 'project-cli.ts'),
+      `import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.TEST_TRACE!, '${release} settings ' + process.argv[2] + '\\n');
+` + readFileSync(join(source, 'project-cli.ts'), 'utf8'),
+    );
+    writeFileSync(
+      join(scripts, 'factory.ts'),
+      `import { execFileSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(process.env.TEST_TRACE!, '${release} ' + args.join(' ') + '\\n');
+if (args[0] === process.env.TEST_PUBLISH) {
+  execFileSync('python3', ['-I', process.env.TEST_PUBLISHER!, 'publish',
+    process.env.FACTORY_HOME!, process.env.TEST_CANDIDATE!]);
+}
+if (process.cwd() !== process.env.FACTORY_PRODUCT_DIR) process.exit(3);
+`,
+    );
+  }
+  symlinkSync(previous, app);
+
+  return (publishDuring = '') => {
+    writeFileSync(trace, '');
+    const result = spawnSync('bash', [join(app, 'scripts/factory', script)], {
+      cwd: '/',
+      env: {
+        PATH: `${dirname(node)}:${process.env.PATH}`,
+        HOME: home,
+        FACTORY_HOME: home,
+        FACTORY_PRODUCT_DIR: product,
+        TEST_CANDIDATE: candidate,
+        TEST_PUBLISHER: publisher,
+        TEST_PUBLISH: publishDuring,
+        TEST_TRACE: trace,
+      },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    expect(realpathSync(app)).toBe(candidate);
+    return readFileSync(trace, 'utf8').trim().split('\n');
+  };
+}
+
+function tickTrace(job: string, release: string, commands: string[]) {
+  return [
+    `${release} helper`,
+    ...(['collect', 'recycle'].includes(job)
+      ? [`${release} settings bootstrap`]
+      : []),
+    `${release} settings shell`,
+    ...commands.map((command) => `${release} ${command}`),
+  ];
+}
+
+for (const [job, ...commands] of tickCommands) {
+  test(`${job} keeps its release when the app changes after loading the helper`, () => {
+    const run = scheduledTick(job);
+    expect(run('helper')).toEqual(tickTrace(job, 'previous', commands));
+  });
+}
+
+test('watch stays on its release between Node steps and the next tick starts on the new release', () => {
+  const run = scheduledTick('watch');
+  expect(run('nightly')).toEqual(tickTrace('watch', 'previous', watchCommands));
+  expect(run()).toEqual(tickTrace('watch', 'candidate', watchCommands));
+});

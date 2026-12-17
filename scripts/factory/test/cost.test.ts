@@ -1,0 +1,996 @@
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, test } from 'vitest';
+import {
+  dayReport,
+  dayTokens,
+  isCalendarDay,
+  landingRole,
+  oneDayReport,
+  reviewCostReport,
+  readSnapshots,
+  render,
+  reportDir,
+  takeSnapshot,
+  tick,
+  weekReport,
+  type Snapshot,
+  type TokenReading,
+} from '../cost.ts';
+import type { ContextDirs } from '../context.ts';
+import type { Usage } from '../tokens.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import { factoryPaths } from '../log.ts';
+import { FACTORY, PRODUCT_REPO } from '../project.ts';
+import type { RunResult } from '../runner.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { PROJECT } from '../project.ts';
+
+const snap = (
+  ts: string,
+  agents: Record<string, [string, number] | [string, number, string]>,
+): Snapshot => ({
+  ts,
+  agents: Object.fromEntries(
+    Object.entries(agents).map(([id, [role, cost, created]]) => [
+      id,
+      {
+        role,
+        model: 'claude-sonnet-5-5',
+        cost,
+        created: created ?? '2026-11-29T00:00:00Z',
+      },
+    ]),
+  ),
+});
+
+const landed = (number: number, role: string, ts: string) =>
+  JSON.stringify({
+    v: 1,
+    ts,
+    by: 'collector:github',
+    op: 'set',
+    subject: `pr:${number}`,
+    state: 'landed',
+    role,
+  });
+
+const stateWith = (...lines: string[]) => {
+  const state = emptyState();
+  foldLines(state, lines);
+  return state;
+};
+
+describe('a day’s cost by role', () => {
+  const snapshots = [
+    snap('2026-11-30T23:00:00Z', { a: ['platform', 10], b: ['backend-a', 4] }),
+    snap('2026-12-01T08:00:00Z', { a: ['platform', 12], b: ['backend-a', 4] }),
+    snap('2026-12-01T22:00:00Z', {
+      a: ['platform', 15],
+      b: ['backend-a', 9],
+      c: ['backend-a', 3],
+    }),
+    snap('2026-12-02T01:00:00Z', { a: ['platform', 99] }),
+  ];
+
+  test('the change from the last snapshot before the day to its last, per role', () => {
+    const report = dayReport(snapshots, stateWith(), '2026-12-01');
+    expect(report.snapshots).toBe(2);
+    const by = Object.fromEntries(
+      report.rows.map((row) => [row.role, row.dollars]),
+    );
+    // platform 15 - 10; backend-a (9 - 4) + c, born that day, measured from its first reading (0).
+    expect(by).toEqual({ platform: 5, 'backend-a': 5 });
+    expect(report.total).toBe(10);
+  });
+
+  test('a session created that day owes all its cost to that day, however late its first idle reading', () => {
+    // Recycled at 09:10, first idle at 12:20 with $40 on the clock (G5).
+    const report = dayReport(
+      [
+        snap('2026-12-01T12:20:00Z', {
+          n: ['backend-a', 40, '2026-12-01T09:10:00Z'],
+        }),
+        snap('2026-12-01T22:00:00Z', {
+          n: ['backend-a', 45, '2026-12-01T09:10:00Z'],
+        }),
+      ],
+      stateWith(),
+      '2026-12-01',
+    );
+    expect(report.total).toBe(45);
+  });
+
+  test('a later day never leaks into an earlier one', () => {
+    const report = dayReport(snapshots, stateWith(), '2026-11-30');
+    expect(report.total).toBe(0);
+  });
+
+  test('a session with no reading that day spent nothing known, and cost never goes negative', () => {
+    const report = dayReport(
+      [
+        snap('2026-11-30T23:00:00Z', {
+          a: ['platform', 10],
+          z: ['design', 50],
+        }),
+        snap('2026-12-01T22:00:00Z', { a: ['platform', 8] }),
+      ],
+      stateWith(),
+      '2026-12-01',
+    );
+    expect(report.total).toBe(0);
+  });
+
+  test('merged pull requests count by their owner role and the day they landed', () => {
+    const report = dayReport(
+      snapshots,
+      stateWith(
+        landed(1, 'platform', '2026-12-01T10:00:00Z'),
+        landed(2, 'platform', '2026-12-01T11:00:00Z'),
+        landed(3, 'backend-a', '2026-12-01T12:00:00Z'),
+        landed(4, 'platform', '2026-11-30T12:00:00Z'),
+      ),
+      '2026-12-01',
+    );
+    expect(report.landed).toBe(3);
+    expect(report.rows.find((row) => row.role === 'platform')?.landed).toBe(2);
+  });
+
+  test('a seat’s second session counts in its seat’s row (issue 4838)', () => {
+    const report = dayReport(
+      [
+        snap('2026-11-30T23:00:00Z', { a: ['platform', 10] }),
+        snap('2026-12-01T22:00:00Z', {
+          a: ['platform', 15],
+          b: ['platform-2', 3, '2026-12-01T09:00:00Z'],
+        }),
+      ],
+      stateWith(
+        landed(1, 'platform', '2026-12-01T10:00:00Z'),
+        landed(2, 'platform-2', '2026-12-01T11:00:00Z'),
+      ),
+      '2026-12-01',
+    );
+    expect(report.rows).toMatchObject([
+      { role: 'platform', dollars: 8, landed: 2 },
+    ]);
+    // Each session still has its own line, under its own role.
+    expect(
+      report.sessions.map(({ role, dollars }) => [role, dollars]).sort(),
+    ).toEqual([
+      ['platform', 5],
+      ['platform-2', 3],
+    ]);
+  });
+
+  test('sums positive deltas across mid-day and overnight counter drops without inventing spend (issue 2632)', () => {
+    const series = [
+      snap('2026-12-04T23:18:00Z', {
+        lead: ['lead', 139],
+        a: ['platform', 100],
+      }),
+      snap('2026-12-05T07:19:00Z', {
+        lead: ['lead', 161.6],
+        a: ['platform', 10],
+      }),
+      snap('2026-12-05T12:43:00Z', {
+        lead: ['lead', 53.78],
+        a: ['platform', 25],
+      }),
+      snap('2026-12-05T23:44:00Z', {
+        lead: ['lead', 97.01],
+        a: ['platform', 25],
+      }),
+    ];
+    const report = dayReport(series, stateWith(), '2026-12-05');
+    const by = Object.fromEntries(
+      report.rows.map((row) => [row.role, Number(row.dollars.toFixed(2))]),
+    );
+    // lead: (161.60 - 139) + 0 + (97.01 - 53.78) = 65.83
+    // platform: 0 (overnight drop 100 -> 10) + (25 - 10) = 15
+    expect(by).toEqual({ lead: 65.83, platform: 15 });
+    expect(Number(report.total.toFixed(2))).toBe(80.83);
+
+    // Out-of-order snapshots sort chronologically to the exact same totals.
+    const shuffled = [series[3]!, series[1]!, series[0]!, series[2]!];
+    const fromShuffled = dayReport(shuffled, stateWith(), '2026-12-05');
+    expect(Number(fromShuffled.total.toFixed(2))).toBe(80.83);
+  });
+
+  test('counts Mergify landings by landed_at and owner_role while ignoring backfilled older PRs (issue 2632)', () => {
+    const state = stateWith(
+      // Historical PR backfilled on 12-06 whose real landed_at was 11-24.
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-06T04:20:31Z',
+        by: 'collector:history',
+        op: 'set',
+        subject: 'pr:1',
+        state: 'landed',
+        fields: { merged: true, landed_at: '2026-11-24T21:25:41Z' },
+      }),
+      // Mergify landing with no UUID role, credited via fields.owner_role and landed_at (even if collector saw it after midnight).
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-06T23:50:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:3133',
+        state: 'in-train',
+        fields: { owner_role: 'platform' },
+      }),
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-07T00:02:00Z',
+        by: 'collector:history',
+        op: 'set',
+        subject: 'pr:3133',
+        state: 'landed',
+        fields: { merged: true, landed_at: '2026-12-06T23:58:10Z' },
+      }),
+      // Untrusted owner_role value falls back to unknown instead of passing through.
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-06T12:00:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:3134',
+        state: 'landed',
+        fields: {
+          owner_role: 'constructor',
+          landed_at: '2026-12-06T12:00:00Z',
+        },
+      }),
+    );
+    const dec06 = dayReport([], state, '2026-12-06');
+    expect(dec06.landed).toBe(2);
+    expect(dec06.rows).toEqual([
+      { role: 'platform', dollars: 0, estimated: 0, landed: 1 },
+      { role: 'unknown', dollars: 0, estimated: 0, landed: 1 },
+    ]);
+    const nov24 = dayReport([], state, '2026-11-24');
+    expect(nov24.landed).toBe(1);
+    const dec07 = dayReport([], state, '2026-12-07');
+    expect(dec07.landed).toBe(0);
+  });
+});
+
+const SESSION = '1f3dcc2a-d9c0-45af-adb4-289d68a50553';
+const AGENT = '0743f4d6-7d0c-46de-a338-0e042362178d';
+const DEVIN = '0743f4d6-7d0c-46de-a338-0e042362178e';
+
+/** Paseo's agent records and one Claude transcript, as on the factory Mac. */
+function homeDirs(lines: string[] = []): ContextDirs {
+  const root = testTempDir('shop-cost-home-');
+  const dirs = {
+    agentsDir: join(root, 'agents'),
+    projectsDir: join(root, 'projects'),
+    codexSessionsDir: join(root, 'sessions'),
+  };
+  const folder = join(dirs.agentsDir, 'wt');
+  mkdirSync(folder, { recursive: true });
+  const record = (id: string, provider: string, role: string) =>
+    writeFileSync(
+      join(folder, `${id}.json`),
+      JSON.stringify({
+        id,
+        provider,
+        cwd: '/wt/platform',
+        labels: { team: PROJECT.team, role },
+        createdAt: '2026-11-20T00:00:00Z',
+        lastActivityAt: '2026-12-01T21:00:00Z',
+        persistence: { sessionId: SESSION },
+      }),
+    );
+  record(AGENT, 'claude', 'platform');
+  record(DEVIN, 'devin', 'devin');
+  const project = join(dirs.projectsDir, '-wt-platform');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, `${SESSION}.jsonl`), `${lines.join('\n')}\n`);
+  return dirs;
+}
+
+/** A Claude Opus 5.5 request: $4 per million uncached input, $0.20 cache read, $8 a 1-hour write, $20 output. */
+const request = (id: string, ts: string, tokens: number[]) =>
+  JSON.stringify({
+    type: 'assistant',
+    timestamp: ts,
+    message: {
+      id,
+      role: 'assistant',
+      model: 'claude-opus-5-5',
+      usage: {
+        input_tokens: tokens[0],
+        cache_creation_input_tokens: tokens[1],
+        cache_read_input_tokens: tokens[2],
+        output_tokens: tokens[3],
+        cache_creation: {
+          ephemeral_5m_input_tokens: 0,
+          ephemeral_1h_input_tokens: tokens[1],
+        },
+      },
+    },
+  });
+
+function setup(lines: string[] = []) {
+  const paths = factoryPaths({
+    FACTORY_HOME: testTempDir('shop-cost-'),
+  });
+  const dirs = homeDirs(lines);
+  let clock = Date.parse('2026-12-01T22:00:00Z');
+  const costs: Record<string, number> = { aaaa: 15, bbbb: 0 };
+  const run = (_command: string, args: string[]): RunResult => {
+    const ok = (stdout: string): RunResult => ({ code: 0, stdout, stderr: '' });
+    if (args[0] === 'ls')
+      return ok(
+        JSON.stringify([
+          {
+            id: 'aaaa',
+            status: 'idle',
+            labels: { team: PROJECT.team, role: 'platform' },
+          },
+          {
+            id: 'bbbb',
+            status: 'running',
+            labels: { team: PROJECT.team, role: 'design' },
+          },
+          {
+            id: 'cccc',
+            status: 'idle',
+            labels: { team: 'other', role: 'platform' },
+          },
+          { id: 'dddd', status: 'idle' },
+        ]),
+      );
+    return ok(
+      JSON.stringify({
+        Model: 'claude-sonnet-5-5',
+        LastUsage: { CostUsd: costs[args[1]] ?? 99 },
+      }),
+    );
+  };
+  return {
+    deps: { paths, run, now: () => new Date(clock), dirs },
+    dirs,
+    paths,
+    advance: (ms: number) => {
+      clock += ms;
+    },
+  };
+}
+
+describe('snapshots and the written report', () => {
+  test('a snapshot keeps shop sessions that report a cost, and skips a running one', () => {
+    const t = setup();
+    const snapshot = takeSnapshot(t.deps);
+    expect(Object.keys(snapshot.agents)).toEqual(['aaaa']);
+    expect(readSnapshots(t.paths)).toHaveLength(1);
+  });
+
+  test('a closed session is read once more after it closes, and then no more', () => {
+    const t = setup();
+    const real = t.deps.run;
+    let closed = false;
+    t.deps.run = (command, args) => {
+      if (args[0] === 'ls')
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify([
+            {
+              id: 'aaaa',
+              status: closed ? 'closed' : 'idle',
+              labels: { team: PROJECT.team, role: 'platform' },
+            },
+          ]),
+        };
+      return real(command, args);
+    };
+    takeSnapshot(t.deps);
+    closed = true;
+    const closing = takeSnapshot(t.deps);
+    expect(closing.agents.aaaa.closed).toBe(true);
+    // Read once as closed; the next snapshot no longer reads it.
+    expect(Object.keys(takeSnapshot(t.deps).agents)).toEqual([]);
+  });
+
+  test('tick logs the UTC day estimate when no session reports Paseo dollars', () => {
+    const t = setup();
+    t.deps.run = () => ({ code: 0, stdout: '[]', stderr: '' });
+    const today = '2026-12-01';
+    const earlier: Snapshot = {
+      ts: today + 'T21:00:00Z',
+      agents: {},
+      tokenDays: ['2026-11-30', today],
+      tokens: {
+        codex: {
+          role: 'platform',
+          provider: 'codex',
+          days: {
+            '2026-11-30': usage({ dollars: 99 }),
+            [today]: usage({ input: 1_000_000, dollars: 6.5 }),
+          },
+        },
+        antigravity: {
+          role: 'reviewer',
+          provider: 'antigravity',
+          days: { [today]: usage({ output: 100_000, dollars: 1.25 }) },
+        },
+      },
+    };
+    mkdirSync(t.paths.root, { recursive: true });
+    writeFileSync(
+      join(t.paths.root, 'cost-snapshots.jsonl'),
+      JSON.stringify(earlier) + '\n',
+    );
+
+    const out: string[] = [];
+    tick(t.deps, stateWith(), (line) => out.push(line));
+    expect(out[0]).toBe(
+      'snapshot: 0 Paseo-priced sessions ($0.00 cumulative), 2 token readings ($7.75 list-price estimate)',
+    );
+  });
+
+  test('tick writes yesterday’s report once, and not before there is data', () => {
+    const t = setup();
+    const out: string[] = [];
+    tick(t.deps, stateWith(), (line) => out.push(line));
+    expect(existsSync(join(reportDir(t.paths), '2026-11-30.md'))).toBe(false);
+    t.advance(2 * 3_600_000);
+    tick(t.deps, stateWith(), (line) => out.push(line));
+    const written = join(reportDir(t.paths), '2026-12-01.md');
+    expect(readFileSync(written, 'utf8')).toContain('# Cost, 2026-12-01 (UTC)');
+    const before = out.length;
+    tick(t.deps, stateWith(), (line) => out.push(line));
+    expect(out.slice(before).some((line) => line.startsWith('wrote'))).toBe(
+      false,
+    );
+  });
+
+  test('the week report lists seven days, dollars per role and per merged PR, and how it is measured', () => {
+    const t = setup();
+    takeSnapshot(t.deps);
+    const text = weekReport(
+      t.paths,
+      stateWith(landed(1, 'platform', '2026-12-01T10:00:00Z')),
+      '2026-12-02',
+      t.dirs,
+    );
+    expect(text).toContain('# Cost, 2026-11-25 to 2026-12-01 (UTC)');
+    expect(text.match(/^\| 2026-/gm)).toHaveLength(7);
+    expect(text).toContain('per merged pull request');
+    expect(text).toContain('each request once, on the UTC day');
+    expect(text).toContain('only partly measured');
+  });
+});
+
+const usage = (tokens: Partial<Usage>): Usage => ({
+  input: 0,
+  cacheWrite: 0,
+  cacheRead: 0,
+  output: 0,
+  dollars: 0,
+  unpriced: 0,
+  ...tokens,
+});
+
+describe('tokens by billing class', () => {
+  test('a session’s day is from the newest reading that read it, and an unreadable one is listed, not zero', () => {
+    const readings: TokenReading[] = [
+      {
+        tokenDays: ['2026-12-01'],
+        tokens: {
+          a: {
+            role: 'platform',
+            days: { '2026-12-01': usage({ output: 1 }) },
+          },
+          b: {
+            role: 'backend-a',
+            days: { '2026-12-01': usage({ output: 10 }) },
+          },
+        },
+      },
+      {
+        tokenDays: ['2026-12-01', '2026-12-02'],
+        tokens: {
+          a: {
+            role: 'platform',
+            days: { '2026-12-01': usage({ output: 5 }) },
+          },
+          // Its transcript went after the first reading: that reading stands.
+          b: {
+            role: 'backend-a',
+            unreadable: { reason: 'transcript missing', days: ['2026-12-01'] },
+          },
+          c: {
+            role: 'alpha-ai',
+            unreadable: { reason: 'antigravity', days: ['2026-12-01'] },
+          },
+          d: {
+            role: 'alpha-ai',
+            unreadable: { reason: 'antigravity', days: ['2026-12-02'] },
+          },
+        },
+      },
+      // A reading of another day says nothing of this one.
+      {
+        tokenDays: ['2026-12-02'],
+        tokens: {
+          a: { role: 'platform', days: {} },
+        },
+      },
+    ];
+    const day = dayTokens(readings, '2026-12-01');
+    expect(day.recorded).toBe(true);
+    expect(day.byRole.platform?.output).toBe(5);
+    expect(day.byRole['backend-a']?.output).toBe(10);
+    expect(day.unreadable).toEqual({ 'alpha-ai': { antigravity: ['c'] } });
+    expect(dayTokens(readings, '2026-11-30').recorded).toBe(false);
+  });
+
+  test('the report shows the four classes, the cache-read share, list-price and Paseo dollars, per merged PR, and what could not be read', () => {
+    const report = dayReport(
+      [
+        snap('2026-11-30T23:00:00Z', { a: ['platform', 10] }),
+        {
+          ...snap('2026-12-01T22:00:00Z', { a: ['platform', 14] }),
+          tokenDays: ['2026-12-01'],
+          tokens: {
+            a: {
+              role: 'platform',
+              days: {
+                '2026-12-01': usage({
+                  input: 1000,
+                  cacheWrite: 2_000_000,
+                  cacheRead: 18_000_000,
+                  output: 300_000,
+                  dollars: 4,
+                }),
+              },
+            },
+            z: {
+              role: 'devin',
+              unreadable: { reason: 'devin', days: ['2026-12-01'] },
+            },
+          },
+        },
+      ],
+      stateWith(
+        landed(1, 'platform', '2026-12-01T10:00:00Z'),
+        landed(2, 'platform', '2026-12-01T11:00:00Z'),
+      ),
+      '2026-12-01',
+    );
+    const text = render([report], 'Cost, 2026-12-01 (UTC)');
+    expect(text).toContain(
+      '| Role | Uncached input | Cache write | Cache read | Output | Cache-read share of input | List-price dollars | Paseo dollars |',
+    );
+    // 18M of 20.001M input read from the cache.
+    expect(text).toContain(
+      '| platform | 1.0k | 2.0M | 18.0M | 300.0k | 90.0% | $4.00 | $4.00 |',
+    );
+    expect(text).toContain(
+      '| All roles | 1.0k | 2.0M | 18.0M | 300.0k | 90.0% | $4.00 | $4.00 |',
+    );
+    expect(text).toContain('| All roles | 2 | 500 | 1.0M | 9.0M | 150.0k |');
+    expect(text).toContain('| platform | 2 | 500 | 1.0M | 9.0M | 150.0k |');
+    expect(text).toContain(
+      'Not readable, so not in the tokens (unknown, not zero): devin 1 session (devin).',
+    );
+  });
+
+  test('a day no reading covers says its tokens were not recorded, never zero', () => {
+    const text = render(
+      [
+        dayReport(
+          [snap('2026-12-01T22:00:00Z', { a: ['platform', 3] })],
+          stateWith(),
+          '2026-12-01',
+        ),
+      ],
+      'Cost, 2026-12-01 (UTC)',
+    );
+    expect(text).toContain('Tokens: not recorded on 2026-12-01');
+    expect(text).not.toContain('## Tokens by billing class');
+  });
+
+  test('the day’s first snapshot reads yesterday and today from the transcripts, later ones today', () => {
+    const t = setup([
+      request('m1', '2026-11-30T23:30:00Z', [1, 2, 3, 4]),
+      request('m2', '2026-12-01T21:00:00Z', [10, 20, 30, 40]),
+    ]);
+    const first = takeSnapshot(t.deps);
+    expect(first.tokenDays).toEqual(['2026-11-30', '2026-12-01']);
+    expect(first.tokens?.[AGENT]?.days?.['2026-11-30']?.output).toBe(4);
+    expect(first.tokens?.[AGENT]?.days?.['2026-12-01']?.output).toBe(40);
+    expect(first.tokens?.[DEVIN]?.unreadable?.reason).toBe('devin');
+    t.advance(3_600_000);
+    expect(takeSnapshot(t.deps).tokenDays).toEqual(['2026-12-01']);
+    // Kept in the file, so a report reads them after the transcript is gone.
+    expect(readSnapshots(t.paths)[0]?.tokens?.[AGENT]?.role).toBe('platform');
+  });
+
+  test('a report reads the transcripts still on disk for days the snapshots never read', () => {
+    const t = setup([
+      request('m1', '2026-11-28T12:00:00Z', [1_000_000, 0, 0, 0]),
+    ]);
+    const text = oneDayReport(t.paths, stateWith(), '2026-11-28', t.dirs);
+    expect(text).toContain(
+      '| platform | 1.0M | 0 | 0 | 0 | 0.0% | $4.00 | $0.00 |',
+    );
+    const week = weekReport(t.paths, stateWith(), '2026-12-02', t.dirs);
+    expect(week).toMatch(/\| 2026-11-28 \| \$0\.00 \| \$4\.00 \| 0 \| 0 \|/);
+    expect(week).toMatch(/\| 2026-11-27 \| \$0\.00 \| \$0\.00 \| 0 \| 0 \|/);
+  });
+
+  test('a report writes nothing: the snapshots stay as they were, and no report file appears', () => {
+    const t = setup([request('m1', '2026-12-01T12:00:00Z', [1, 1, 1, 1])]);
+    takeSnapshot(t.deps);
+    const before = readFileSync(
+      join(t.paths.root, 'cost-snapshots.jsonl'),
+      'utf8',
+    );
+    oneDayReport(t.paths, stateWith(), '2026-12-01', t.dirs);
+    weekReport(t.paths, stateWith(), '2026-12-02', t.dirs);
+    expect(
+      readFileSync(join(t.paths.root, 'cost-snapshots.jsonl'), 'utf8'),
+    ).toBe(before);
+    expect(existsSync(reportDir(t.paths))).toBe(false);
+  });
+
+  test('[issue 3360] isCalendarDay and oneDayReport refuse impossible calendar dates', () => {
+    for (const valid of ['2026-12-09', '2024-02-29', '2026-01-01'])
+      expect(isCalendarDay(valid), valid).toBe(true);
+    const t = setup();
+    for (const bad of [
+      '2026-02-30',
+      '2026-02-29',
+      '2026-04-31',
+      '2026-13-01',
+      '2026-00-10',
+      'not-a-date',
+    ]) {
+      expect(isCalendarDay(bad), bad).toBe(false);
+      expect(() => oneDayReport(t.paths, stateWith(), bad, t.dirs)).toThrow(
+        /invalid calendar date/,
+      );
+    }
+  });
+
+  test('[issue 3360] crewmill cost day refuses an invalid calendar date, names it, and writes nothing', () => {
+    const factoryHome = testTempDir('shop-cost-cli-');
+    const fakeHome = testTempDir('shop-cost-fakehome-');
+    const entry = fileURLToPath(new URL('../factory.ts', import.meta.url));
+    const result = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', entry, 'cost', 'day', '2026-02-30'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: fakeHome,
+          FACTORY_HOME: factoryHome,
+        },
+      },
+    );
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toContain('2026-02-30');
+    expect(readdirSync(factoryHome)).toEqual([]);
+  });
+});
+
+describe('[Shop#3501] whose a landed pull request was', () => {
+  // 2026-12-09's landings as the live log had them after it lost two days: the
+  // history collector's landing with no owner, then the GitHub collector's
+  // read of the landed body. The owner lines and branches are the real ones.
+  const landing = (
+    number: number,
+    fields: Record<string, unknown>,
+    role?: string,
+  ) => [
+    JSON.stringify({
+      v: 1,
+      ts: '2026-12-10T05:25:50Z',
+      by: 'collector:history',
+      op: 'set',
+      subject: `pr:${number}`,
+      state: 'landed',
+      fields: { merged: true, landed_at: '2026-12-09T12:00:00Z' },
+    }),
+    JSON.stringify({
+      v: 1,
+      ts: '2026-12-10T05:30:22Z',
+      by: 'collector:github',
+      op: 'set',
+      subject: `pr:${number}`,
+      ...(role ? { role } : {}),
+      fields: { linkCriteria: [], ...fields },
+    }),
+  ];
+  const state = stateWith(
+    ...landing(3171, {
+      branch: 'alpha-pages/retry-note-firefox',
+      owner: 'd0a8f010-dcc8-43d1-abd1-663b71cbc1ba',
+    }),
+    ...landing(3207, {
+      branch: 'devin/3056-webkit-select-all',
+      owner: '8c6b92a7-e0ac-4c22-a0e7-db088d0950b8',
+    }),
+    ...landing(3259, {
+      branch: 'ci-tests/nightly-release-slots',
+      owner: '3f4324c0-e021-4604-9251-92c053e267ce',
+      owner_role: 'ci-tests',
+    }),
+    ...landing(2945, {
+      branch: 'search/2b',
+      owner: 'bbbc9939-8378-48d0-aa68-3bf8af7d3ceb',
+    }),
+    ...landing(3384, {
+      branch: 'backend-b/room-join-order-3064',
+      owner_role: 'backend-b',
+    }),
+    ...landing(3374, { branch: 'owner/3349-eval-count-fix' }),
+    ...landing(3352, { branch: 'owner/3348-g5-carry' }, 'g5'),
+    ...landing(3066, { branch: 'offline/2b' }),
+  );
+  // The sessions' Paseo labels, as their agent records carry them.
+  const roles = new Map([
+    ['d0a8f010-dcc8-43d1-abd1-663b71cbc1ba', 'alpha-pages'],
+    ['8c6b92a7-e0ac-4c22-a0e7-db088d0950b8', 'devin-trial'],
+    ['3f4324c0-e021-4604-9251-92c053e267ce', 'ci-tests'],
+    ['bbbc9939-8378-48d0-aa68-3bf8af7d3ceb', 'backend-b'],
+  ]);
+
+  test('by the session its owner line names, the roster role, the role line, then the branch', () => {
+    const report = dayReport([], state, '2026-12-09', undefined, { roles });
+    const by = Object.fromEntries(
+      report.rows.map((row) => [row.role, row.landed]),
+    );
+    expect(report.landed).toBe(8);
+    expect(by).toEqual({
+      'alpha-pages': 1,
+      'devin-trial': 1,
+      'ci-tests': 1,
+      // #2945's branch names no role: its owner line does.
+      'backend-b': 2,
+      owner: 1,
+      // The collector's roster role g5 is the `reviewer` its sessions carry.
+      reviewer: 1,
+      // Nothing names #3066's: unknown, not guessed.
+      unknown: 1,
+    });
+  });
+
+  test('the owner line’s session is found by its short ID, and from the agent records', () => {
+    const short = stateWith(...landing(1, { owner: 'd0a8f010' }));
+    expect(
+      dayReport([], short, '2026-12-09', undefined, { roles }).rows[0]?.role,
+    ).toBe('alpha-pages');
+  });
+
+  test('the rules come from the project’s config, not from the factory', () => {
+    const project = {
+      team: 'acme',
+      ownerBranches: ['me'],
+      roleLabels: { qa: 'tester', tester: 'tester' },
+      costNoteMultiple: 2,
+    };
+    const subject = (fields: Record<string, unknown>, role?: string) => ({
+      role: role ?? null,
+      fields,
+    });
+    const none = new Map<string, string>();
+    expect(landingRole(subject({ branch: 'me/fix' }), none, project)).toBe(
+      'me',
+    );
+    expect(landingRole(subject({ branch: 'owner/fix' }), none, project)).toBe(
+      'unknown',
+    );
+    expect(landingRole(subject({ branch: 'qa/fix' }), none, project)).toBe(
+      'tester',
+    );
+    expect(landingRole(subject({}, 'qa'), none, project)).toBe('tester');
+    expect(landingRole(subject({ branch: 'platform/x' }), none, project)).toBe(
+      'unknown',
+    );
+  });
+});
+
+describe('[Shop#3501] harnesses Paseo reports $0 for', () => {
+  const day = '2026-12-09';
+  const readings: TokenReading[] = [
+    {
+      tokenDays: [day],
+      tokens: {
+        a: {
+          role: 'platform',
+          provider: 'claude',
+          days: { [day]: usage({ cacheRead: 1_000_000, dollars: 2 }) },
+        },
+        g: {
+          role: 'platform',
+          provider: 'antigravity',
+          days: {
+            [day]: usage({
+              input: 1_000_000,
+              cacheRead: 9_000_000,
+              dollars: 6,
+            }),
+          },
+        },
+        h: {
+          role: 'backend-b',
+          provider: 'antigravity',
+          days: { [day]: usage({ input: 100_000, dollars: 1 }) },
+        },
+        x: {
+          role: 'backend-a',
+          provider: 'codex',
+          unreadable: { reason: 'rollout missing', days: [day] },
+        },
+        d: {
+          role: 'devin',
+          provider: 'devin',
+          unreadable: { reason: 'devin', days: [day] },
+        },
+      },
+    },
+  ];
+  const snapshots = [
+    snap('2026-12-08T23:00:00Z', { a: ['platform', 10] }),
+    {
+      ...snap('2026-12-09T22:00:00Z', { a: ['platform', 12] }),
+      ...readings[0],
+    },
+  ];
+
+  test('their list-price dollars join the totals, by role and by session, marked as estimates', () => {
+    const report = dayReport(snapshots, stateWith(), day);
+    expect(report.total).toBe(2);
+    expect(report.estimated).toBe(7);
+    expect(report.rows.find((row) => row.role === 'platform')).toMatchObject({
+      dollars: 2,
+      estimated: 6,
+    });
+    expect(report.sessions.map((row) => [row.id, row.provider])).toEqual([
+      ['g', 'antigravity'],
+      ['a', 'claude'],
+      ['h', 'antigravity'],
+    ]);
+    const text = render([report], 'Cost');
+    expect(text).toContain(
+      'Total $9.00 across 1 day: $2.00 of Paseo dollars and $7.00 list-price estimate for the sessions Paseo reports as $0 (Antigravity); 0 pull requests landed.',
+    );
+    expect(text).toContain('| platform | $8.00 | $2.00 | $6.00 | 0 | - |');
+    expect(text).toContain(
+      '| platform | antigravity | 1.0M | 0 | 9.0M | 0 | 90.0% | $6.00 | - |',
+    );
+    expect(text).toContain(
+      '| antigravity | 2 | 1.1M | 0 | 9.0M | 0 | $7.00 | $7.00 (list-price estimate, subscription) |',
+    );
+    // Codex records usage, but this session's rollout is gone: unknown.
+    expect(text).toContain(
+      '| codex | 0 of 1 | - | - | - | - | - | unknown, not $0 |',
+    );
+    expect(text).toContain(
+      '| devin | 0 of 1 | - | - | - | - | - | unknown, not $0 |',
+    );
+    expect(text).toContain(
+      'devin: 1 session with no token usage this report can read.',
+    );
+  });
+
+  test('a session Paseo has dollars for is not estimated again', () => {
+    const paid = [
+      snapshots[0]!,
+      {
+        ...snapshots[1]!,
+        agents: {
+          ...snapshots[1]!.agents,
+          g: { ...snapshots[1]!.agents.a!, role: 'platform', cost: 5 },
+        },
+      },
+    ];
+    expect(dayReport(paid, stateWith(), day).estimated).toBe(1);
+  });
+
+  test('each session’s cost, the median session, and those over the project’s multiple of it', () => {
+    const report = dayReport(snapshots, stateWith(), day);
+    expect(render([report], 'Cost')).toContain(
+      '3 sessions spent; the median session $2.00, and 0 over 3x the median ($6.00).',
+    );
+    const text = render([report], 'Cost', {
+      team: PROJECT.team,
+      ownerBranches: [],
+      roleLabels: {},
+      costNoteMultiple: 2,
+    });
+    expect(text).toContain(
+      '3 sessions spent; the median session $2.00, and 1 over 2x the median ($4.00).',
+    );
+    expect(text).toContain(
+      '| g | platform | antigravity | $6.00 | $0.00 | $6.00 | $6.00 | yes |',
+    );
+    expect(text).toContain(
+      '| a | platform | claude | $2.00 | $2.00 | $0.00 | $2.00 |  |',
+    );
+  });
+});
+
+describe('the review cost report by tier', () => {
+  test('lands PRs and product review sessions under their tier in the real report', () => {
+    const t = setup();
+    const head = 'a'.repeat(40);
+    const landed = (number: number, tier: 1 | 3 | undefined) =>
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-12T10:00:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: `pr:${number}`,
+        state: 'landed',
+        fields: {
+          landed_at: '2026-12-12T10:00:00Z',
+          ...(tier ? { reviewTier: { tier, reasons: ['x'], head } } : {}),
+        },
+      });
+    const row = (repo: string, tier: 3, dollars: number) => ({
+      repo,
+      number: 7,
+      reviewer: 'g5',
+      proofPlan: false,
+      head,
+      id: crypto.randomUUID(),
+      requestedAt: '2026-12-12T09:00:00Z',
+      status: 'finished',
+      attempts: 1,
+      startedAt: '2026-12-12T09:05:00Z',
+      agent: crypto.randomUUID(),
+      tier: { tier, reasons: ['x'], head },
+      cost: {
+        amount: dollars,
+        model: 'm',
+        at: '2026-12-12T09:30:00Z',
+        created: '2026-12-12T09:05:00Z',
+      },
+    });
+    writeFileSync(
+      join(t.paths.root, 'review-sessions.json'),
+      JSON.stringify([
+        row(PRODUCT_REPO, 3, 2),
+        // The factory repository's own review is not product spend.
+        row(FACTORY.repo, 3, 5),
+      ]),
+    );
+    const state = stateWith(
+      landed(1, 3),
+      landed(2, 3),
+      landed(3, 1),
+      landed(4, undefined),
+    );
+    const text = reviewCostReport(
+      t.paths,
+      state,
+      '2026-12-12',
+      '2026-12-12',
+      t.dirs,
+    );
+    expect(text).toContain('## Review sessions by tier (shadow mode)');
+    expect(text).toContain('| 3 deep | 1 | 0 | 1 | $2.00 | 2 | $1.00 |');
+    expect(text).toContain(
+      '| 1 light | 0 | 0 | 0 | unavailable | 1 | unavailable |',
+    );
+    expect(text).toContain(
+      '| not classified | 0 | 0 | 0 | unavailable | 1 | unavailable |',
+    );
+  });
+});

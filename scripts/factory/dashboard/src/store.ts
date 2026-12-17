@@ -1,0 +1,222 @@
+/**
+ * The server's one reader of the factory's files. It loads `state.json`, takes
+ * the last events up to the snapshot's `log_offset`, and reads on from there,
+ * so the views never miss or repeat an event (step1-design.md section 9,
+ * items 6 and 7). Browsers only receive rendered views.
+ */
+import { readFileSync, statSync } from 'node:fs';
+import { buildModel, showsInLog, type Model } from './model.ts';
+import { readLog, sameLog, tailLog } from './log.ts';
+import {
+  renderViews,
+  type Snapshot,
+  type TruthReport,
+  type Views,
+} from './render.ts';
+import type { Clock } from './format.ts';
+import type { FactoryState, LoggedEvent } from './types.ts';
+
+/** How many events the Log tab keeps. */
+export const RECENT_EVENTS = 100;
+
+export interface StoreOptions {
+  statePath: string;
+  logPath: string;
+  timeZone: string;
+  now?: () => number;
+  /** The nightly truth check's report, shown on the Brief when it found anything. */
+  truthPath?: string;
+}
+
+function readSnapshot(path: string): Snapshot {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return { status: 'empty' };
+    return {
+      status: 'error',
+      message: `state.json can’t be opened (${(error as NodeJS.ErrnoException).code ?? 'error'})`,
+    };
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return { status: 'error', message: 'state.json isn’t valid JSON' };
+  }
+  const state = value as FactoryState | null;
+  if (typeof state !== 'object' || state === null || Array.isArray(state))
+    return { status: 'error', message: 'state.json isn’t an object' };
+  if (state.v !== 1)
+    return {
+      status: 'error',
+      message: `state.json is version ${String(state.v)}, and this page reads version 1`,
+    };
+  return { status: 'ok', state };
+}
+
+/** A cheap fingerprint of a file, to skip unchanged reads. */
+function stamp(path: string) {
+  try {
+    const stat = statSync(path);
+    return `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return 'none';
+  }
+}
+
+export class Store {
+  readonly options: StoreOptions;
+  snapshot: Snapshot = { status: 'empty' };
+  events: LoggedEvent[] = [];
+  model: Model | null = null;
+  views: Views | null = null;
+  /** Views rendered with tailnet-only passkey controls (G6 B, V5). */
+  tailnetViews: Views | null = null;
+  /** Bumped whenever the rendered views change. */
+  version = 0;
+  private stateStamp = '';
+  private logStamp = '';
+  private logId: string | null = null;
+  private cursor = 0;
+  private viewsJson = '';
+  private truthStamp = '';
+  truth: TruthReport | undefined;
+
+  constructor(options: StoreOptions) {
+    this.options = options;
+  }
+
+  private now() {
+    return (this.options.now ?? Date.now)();
+  }
+
+  private clock(): Clock {
+    return { now: this.now(), timeZone: this.options.timeZone };
+  }
+
+  /** Takes the log's last events up to `end` and reads on to its end. */
+  private retail(end: number) {
+    const tail = tailLog(this.options.logPath, end, Infinity);
+    this.logId = tail.logId;
+    this.events = tail.events
+      .filter((e) => showsInLog(e.event))
+      .slice(-RECENT_EVENTS);
+    this.cursor = tail.next;
+    this.readOn();
+  }
+
+  private readOn() {
+    for (;;) {
+      const read = readLog(this.options.logPath, this.cursor, this.logId);
+      if (read.reset) {
+        // Rotated or truncated: start again from the end of the new log.
+        let size: number;
+        try {
+          size = statSync(this.options.logPath).size;
+        } catch {
+          size = 0;
+        }
+        const tail = tailLog(this.options.logPath, size, Infinity);
+        this.logId = tail.logId;
+        this.events = tail.events
+          .filter((e) => showsInLog(e.event))
+          .slice(-RECENT_EVENTS);
+        this.cursor = tail.next;
+        return;
+      }
+      if (read.logId && !this.logId) this.logId = read.logId;
+      if (!read.events.length) {
+        this.cursor = read.next;
+        return;
+      }
+      this.events = [
+        ...this.events,
+        ...read.events.filter((e) => showsInLog(e.event)),
+      ].slice(-RECENT_EVENTS);
+      this.cursor = read.next;
+    }
+  }
+
+  /**
+   * Re-reads what changed and re-renders. Returns true when the views
+   * changed. Safe to call often: unchanged files are not read.
+   */
+  refresh(): boolean {
+    const stateStamp = stamp(this.options.statePath);
+    if (stateStamp !== this.stateStamp) {
+      this.stateStamp = stateStamp;
+      const before = this.snapshot;
+      this.snapshot = readSnapshot(this.options.statePath);
+      const state = this.snapshot.status === 'ok' ? this.snapshot.state : null;
+      const beforeId = before.status === 'ok' ? before.state.log_id : undefined;
+      // A first snapshot, or one on a different log, sets the Log's start.
+      if (
+        state &&
+        (before.status !== 'ok' ||
+          !sameLog(state.log_id, beforeId ?? null) ||
+          !this.logId)
+      )
+        this.retail(state.log_offset ?? 0);
+    }
+    if (this.options.truthPath) {
+      const truthStamp = stamp(this.options.truthPath);
+      if (truthStamp !== this.truthStamp) {
+        this.truthStamp = truthStamp;
+        try {
+          const report = JSON.parse(
+            readFileSync(this.options.truthPath, 'utf8'),
+          ) as TruthReport;
+          this.truth =
+            Array.isArray(report.findings) && typeof report.at === 'string'
+              ? report
+              : undefined;
+        } catch {
+          this.truth = undefined;
+        }
+      }
+    }
+    const logStamp = stamp(this.options.logPath);
+    if (logStamp !== this.logStamp) {
+      this.logStamp = logStamp;
+      if (this.snapshot.status === 'ok') this.readOn();
+    }
+    return this.render();
+  }
+
+  /** Re-renders with the current clock; true when the views changed. */
+  render(): boolean {
+    const clock = this.clock();
+    this.model =
+      this.snapshot.status === 'ok'
+        ? buildModel(this.snapshot.state, clock.now)
+        : null;
+    const views = renderViews(
+      this.snapshot,
+      this.model,
+      this.events,
+      clock,
+      this.truth,
+    );
+    const json = JSON.stringify(views);
+    if (json === this.viewsJson) return false;
+    this.viewsJson = json;
+    this.views = views;
+    this.tailnetViews = renderViews(
+      this.snapshot,
+      this.model,
+      this.events,
+      clock,
+      this.truth,
+      { passkey: true },
+    );
+    this.version += 1;
+    return true;
+  }
+
+  get state(): FactoryState | null {
+    return this.snapshot.status === 'ok' ? this.snapshot.state : null;
+  }
+}

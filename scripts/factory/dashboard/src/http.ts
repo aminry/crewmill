@@ -1,0 +1,828 @@
+/**
+ * The dashboard's HTTP server. It answers nothing on the owner's behalf: the
+ * only writes are a device turning phone alerts on or off.
+ *
+ *   GET /                 the page, rendered from the latest snapshot
+ *                         (with several projects, `?project=<id>` picks one)
+ *   GET /api/views        every view's HTML as JSON (the 30-second poll)
+ *   GET /api/stream       the same, pushed as server-sent events on change
+ *   GET /api/state        the raw state.json, as the dashboard read it
+ *   GET /api/push/key     the public key a browser subscribes with
+ *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
+ *   GET /sw.js, /manifest.webmanifest, /assets/*, /fonts/*   static files
+ *
+ * Both listeners bind 127.0.0.1; `access.ts` decides who may read, and the
+ * two POST routes also need a same-origin request from the page.
+ */
+import { createHash } from 'node:crypto';
+import { watch, readFileSync, type FSWatcher } from 'node:fs';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import { join } from 'node:path';
+import { deskLimit } from '../../desk-limit.ts';
+import { DASHBOARD_NAME } from '../../project.ts';
+import { canRead, type AccessConfig, type Listener } from './access.ts';
+import type { Alerts } from './alerts.ts';
+import { refusalLogger, type AnswerRoutes } from './answers.ts';
+import type { OwnerDevices } from './owner-devices.ts';
+import { readSubscription } from './push.ts';
+import { renderPage, renderSwitcher } from './render.ts';
+import { Store } from './store.ts';
+
+/** One project of an installation, as the dashboard serves it. */
+export interface DashboardProject {
+  /** The registry's project id; it names the project in `?project=`. */
+  id: string;
+  store: Store;
+  /** Passkey-authenticated owner answers for this project's asks. */
+  answers?: AnswerRoutes;
+}
+
+export interface DashboardOptions {
+  /** The one project of a single-project factory; with `projects` it is not given. */
+  store?: Store;
+  /** The enabled projects of an installation, in the registry's order; the first is the default. */
+  projects?: readonly DashboardProject[];
+  access: AccessConfig;
+  /** `scripts/factory/dashboard/public`. */
+  publicDir: string;
+  /** The project's heading font (WOFF2); without one the UI font draws headings. */
+  displayFont?: Buffer;
+  /** How often files are re-checked when no change was noticed (ms). */
+  pollMs?: number;
+  /** How often the views are re-rendered for the clock (ms). */
+  tickMs?: number;
+  /** How often an idle stream sends a comment, to keep proxies open (ms). */
+  heartbeatMs?: number;
+  /** Directory to watch for changes; usually the data directory. */
+  watchDir?: string;
+  /** More directories to watch, one per project home of an installation. */
+  watchDirs?: readonly string[];
+  /** Phone alerts for new owner asks and desk usage limits; off when absent. */
+  alerts?: Alerts;
+  /** Passkey-authenticated owner answers (tailnet listener only); off when absent. */
+  answers?: AnswerRoutes;
+  ownerDevices?: OwnerDevices;
+}
+
+/** The largest request body the server reads (a push subscription). */
+export const BODY_LIMIT = 4096;
+
+const STATIC: Record<string, { file: string; type: string }> = {
+  '/assets/dashboard.css': {
+    file: 'dashboard.css',
+    type: 'text/css; charset=utf-8',
+  },
+  '/assets/client.js': {
+    file: 'client.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/alerts.js': {
+    file: 'alerts.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/passkey.js': {
+    file: 'passkey.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/time.js': {
+    file: 'time.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/icon.svg': {
+    file: 'icon.svg',
+    type: 'image/svg+xml',
+  },
+  '/assets/icon-180.png': {
+    file: 'icon-180.png',
+    type: 'image/png',
+  },
+  '/assets/icon-192.png': {
+    file: 'icon-192.png',
+    type: 'image/png',
+  },
+  '/assets/icon-512.png': {
+    file: 'icon-512.png',
+    type: 'image/png',
+  },
+  // The service worker sits at the root so it controls the whole page.
+  '/sw.js': {
+    file: 'sw.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/manifest.webmanifest': {
+    file: 'manifest.webmanifest',
+    type: 'application/manifest+json',
+  },
+  // Headings. `displayFont` replaces the file with the project's own.
+  '/fonts/display.woff2': {
+    file: 'fonts/inter-tight.woff2',
+    type: 'font/woff2',
+  },
+  '/fonts/inter-tight.woff2': {
+    file: 'fonts/inter-tight.woff2',
+    type: 'font/woff2',
+  },
+};
+
+export const CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  // Bar widths and Gantt positions are inline style attributes.
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "manifest-src 'self'",
+  "worker-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+const BASE_HEADERS = {
+  'Content-Security-Policy': CSP,
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'X-Frame-Options': 'DENY',
+};
+
+export interface Dashboard {
+  /** Handles one request as if it arrived on `listener`. */
+  handle(listener: Listener, req: IncomingMessage, res: ServerResponse): void;
+  /** Starts both listeners; resolves with their bound ports. */
+  listen(ports: {
+    local: number;
+    tailnet: number;
+  }): Promise<{ local: number; tailnet: number }>;
+  /** Re-reads the files now and pushes any change. */
+  refresh(): void;
+  close(): Promise<void>;
+  /** Open streams, for tests. */
+  readonly streams: number;
+}
+
+export function createDashboard(options: DashboardOptions): Dashboard {
+  const projects: readonly DashboardProject[] = options.projects?.length
+    ? options.projects
+    : options.store
+      ? [{ id: '', store: options.store, answers: options.answers }]
+      : [];
+  if (!projects.length) throw new Error('the dashboard needs a store');
+  const several = projects.length > 1;
+  const ids = new Set(projects.map(({ id }) => id));
+  if (ids.size !== projects.length)
+    throw new Error('the dashboard’s project ids must differ');
+  const hasAnswers = projects.some(({ answers }) => answers);
+  const deviceRefusal = refusalLogger();
+  const files = new Map<string, { body: Buffer; etag: string }>();
+  for (const [path, entry] of Object.entries(STATIC)) {
+    const source =
+      (path === '/fonts/display.woff2' && options.displayFont) ||
+      readFileSync(join(options.publicDir, entry.file));
+    const body =
+      path === '/manifest.webmanifest'
+        ? Buffer.from(
+            JSON.stringify({
+              name: DASHBOARD_NAME,
+              ...JSON.parse(source.toString('utf8')),
+            }),
+          )
+        : path === '/sw.js'
+          ? Buffer.concat([
+              Buffer.from(
+                `const dashboardName = ${JSON.stringify(DASHBOARD_NAME)};\n`,
+              ),
+              source,
+            ])
+          : source;
+    files.set(path, {
+      body,
+      etag: `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`,
+    });
+  }
+  // The page asks for its assets with this version, so a new build is never
+  // served from a stale cache.
+  const assetVersion = createHash('sha256')
+    .update(files.get('/assets/dashboard.css')!.body)
+    .update(files.get('/assets/client.js')!.body)
+    .update(files.get('/assets/time.js')!.body)
+    .update(files.get('/assets/alerts.js')!.body)
+    .update(files.get('/assets/passkey.js')!.body)
+    .digest('hex')
+    .slice(0, 12);
+
+  const streams = new Map<
+    ServerResponse,
+    { listener: Listener; project: DashboardProject }
+  >();
+  const servers: Server[] = [];
+  const watchers: FSWatcher[] = [];
+  const timers: NodeJS.Timeout[] = [];
+
+  for (const { store } of projects) store.refresh();
+  announce();
+
+  const interactiveFor = (listener: Listener, project: DashboardProject) =>
+    listener === 'tailnet' && Boolean(project.answers);
+
+  function viewsFor(listener: Listener, project: DashboardProject) {
+    return interactiveFor(listener, project)
+      ? project.store.tailnetViews!
+      : project.store.views!;
+  }
+
+  /** The project switcher: every project with what waits for the owner in it. */
+  function switcher(listener: Listener, current: DashboardProject) {
+    return renderSwitcher(
+      projects.map((one) => ({
+        id: one.id,
+        needs: viewsFor(listener, one)?.needs ?? 0,
+      })),
+      current.id,
+    );
+  }
+
+  function payload(listener: Listener, project: DashboardProject) {
+    return JSON.stringify({
+      version: project.store.version,
+      ...viewsFor(listener, project),
+      ...(several ? { projects: switcher(listener, project) } : {}),
+    });
+  }
+
+  function push(only?: readonly DashboardProject[]) {
+    for (const [res, { listener, project }] of streams)
+      if (!only || only.includes(project))
+        res.write(
+          `id: ${project.store.version}\nevent: views\ndata: ${payload(listener, project)}\n\n`,
+        );
+  }
+
+  function announce() {
+    if (!options.alerts) return;
+    const first = projects[0]!.store;
+    const now = (first.options.now ?? Date.now)();
+    // The asks of all projects are announced together, so one project's pass
+    // does not forget the open asks of another; with several projects each
+    // names its project.
+    if (
+      projects.every(
+        ({ store }) =>
+          store.model || (several && store.snapshot.status === 'empty'),
+      )
+    )
+      options.alerts.announce(
+        projects.flatMap(({ id, store }) =>
+          (store.model?.asks ?? []).map((ask) =>
+            several
+              ? {
+                  ...ask,
+                  key: `${id}:${ask.key}`,
+                  title: `[${id}] ${ask.title}`,
+                }
+              : ask,
+          ),
+        ),
+        now,
+      );
+    // The desk is shared, so one incident is announced, the first project's.
+    for (const { store } of projects) {
+      if (store.snapshot.status !== 'ok') continue;
+      const incident = deskLimit(store.snapshot.state);
+      if (!incident) continue;
+      options.alerts.announceDeskLimit(incident, new Date(now));
+      break;
+    }
+  }
+
+  const countsNow = () =>
+    projects.map((one) => one.store.views?.needs ?? 0).join(',');
+  let counts = countsNow();
+  /**
+   * Tells the streams what changed: those of the projects whose views changed,
+   * and every stream when a project's count changed, since each page's
+   * switcher shows them all.
+   */
+  function pushChanges(changed: readonly DashboardProject[]) {
+    const next = countsNow();
+    if (several && next !== counts) push();
+    else if (changed.length) push(changed);
+    counts = next;
+  }
+  function refresh() {
+    pushChanges(projects.filter(({ store }) => store.refresh()));
+    announce();
+  }
+
+  function send(
+    res: ServerResponse,
+    status: number,
+    type: string,
+    body: string | Buffer,
+    extra: Record<string, string> = {},
+    head = false,
+  ) {
+    res.writeHead(status, {
+      ...BASE_HEADERS,
+      'Content-Type': type,
+      'Content-Length': String(Buffer.byteLength(body)),
+      ...extra,
+    });
+    res.end(head ? undefined : body);
+  }
+
+  function handle(
+    listener: Listener,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ) {
+    const head = req.method === 'HEAD';
+    let pathname: string;
+    let requested: string | null;
+    try {
+      const url = new URL(req.url ?? '/', 'http://dashboard.example');
+      pathname = url.pathname;
+      requested = url.searchParams.get('project');
+    } catch {
+      send(res, 400, 'text/plain; charset=utf-8', 'Bad request.\n');
+      return;
+    }
+    const pushPost =
+      req.method === 'POST' &&
+      Boolean(options.alerts) &&
+      POST_ROUTES.has(pathname);
+    // G6 ruling B: answer and challenge routes exist ONLY on the tailnet listener.
+    const askPost =
+      req.method === 'POST' &&
+      listener === 'tailnet' &&
+      hasAnswers &&
+      ASK_POST_ROUTES.has(pathname);
+    const devicePost =
+      req.method === 'POST' &&
+      listener === 'tailnet' &&
+      Boolean(options.ownerDevices) &&
+      (pathname === '/api/passkey/change' ||
+        pathname === '/api/passkey/confirm');
+    const post = pushPost || askPost || devicePost;
+    if (req.method !== 'GET' && !head && !post) {
+      send(
+        res,
+        405,
+        'text/plain; charset=utf-8',
+        'This dashboard is read-only.\n',
+        { Allow: 'GET, HEAD' },
+      );
+      return;
+    }
+    const decision = canRead(listener, req.headers, options.access);
+    if (!decision.ok) {
+      send(
+        res,
+        decision.status,
+        'text/plain; charset=utf-8',
+        `${decision.reason}\n`,
+        { 'Cache-Control': 'no-store' },
+        head,
+      );
+      return;
+    }
+    const path = pathname;
+    // The project a request is about: the one named, else the registry's first.
+    const project =
+      requested === null || !several
+        ? projects[0]!
+        : projects.find(({ id }) => id === requested);
+    if (askPost || devicePost) {
+      const target =
+        askPost && requested !== null && projects[0]!.id
+          ? projects.find(({ id }) => id === requested)
+          : project;
+      if (!target) {
+        req.resume();
+        send(res, 404, 'text/plain; charset=utf-8', 'No such project.\n', {
+          'Cache-Control': 'no-store',
+        });
+        return;
+      }
+      if (askPost && !target.answers) {
+        req.resume();
+        send(
+          res,
+          405,
+          'text/plain; charset=utf-8',
+          'This project is read-only.\n',
+          {
+            Allow: 'GET, HEAD',
+            'Cache-Control': 'no-store',
+          },
+        );
+        return;
+      }
+      void receivePasskey(path, req, res, askPost ? target.answers : undefined);
+      return;
+    }
+    if (pushPost) {
+      void receive(listener, path, req, res);
+      return;
+    }
+    const fixed = STATIC[path];
+    if (fixed) {
+      const file = files.get(path)!;
+      if (req.headers['if-none-match'] === file.etag) {
+        res.writeHead(304, { ...BASE_HEADERS, ETag: file.etag });
+        res.end();
+        return;
+      }
+      send(
+        res,
+        200,
+        fixed.type,
+        file.body,
+        {
+          ETag: file.etag,
+          'Cache-Control': 'no-cache',
+        },
+        head,
+      );
+      return;
+    }
+    const noStore = { 'Cache-Control': 'no-store' };
+    const perProject = ['/', '/api/views', '/api/state', '/api/stream'];
+    if (!project && perProject.includes(path)) {
+      send(
+        res,
+        404,
+        'text/plain; charset=utf-8',
+        'No such project.\n',
+        noStore,
+        head,
+      );
+      return;
+    }
+    const store = project?.store as Store;
+    switch (path) {
+      case '/':
+        store.render();
+        send(
+          res,
+          200,
+          'text/html; charset=utf-8',
+          renderPage(
+            viewsFor(listener, project!),
+            assetVersion,
+            store.version,
+            {
+              passkey: interactiveFor(listener, project!),
+              ...(several
+                ? {
+                    project: project!.id,
+                    switcher: switcher(listener, project!),
+                  }
+                : {}),
+            },
+          ),
+          noStore,
+          head,
+        );
+        return;
+      case '/api/views':
+        store.render();
+        send(
+          res,
+          200,
+          'application/json; charset=utf-8',
+          payload(listener, project!),
+          noStore,
+          head,
+        );
+        return;
+      case '/api/state':
+        send(
+          res,
+          store.snapshot.status === 'ok' ? 200 : 503,
+          'application/json; charset=utf-8',
+          JSON.stringify(
+            store.snapshot.status === 'ok'
+              ? store.snapshot.state
+              : {
+                  status: store.snapshot.status,
+                  ...(store.snapshot.status === 'error'
+                    ? { message: store.snapshot.message }
+                    : {}),
+                },
+          ),
+          noStore,
+          head,
+        );
+        return;
+      case '/api/stream': {
+        if (head) {
+          send(res, 200, 'text/event-stream', '', noStore, true);
+          return;
+        }
+        res.writeHead(200, {
+          ...BASE_HEADERS,
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          Connection: 'keep-alive',
+          // Ask proxies (Tailscale Serve included) not to buffer the stream.
+          'X-Accel-Buffering': 'no',
+        });
+        store.render();
+        res.write(
+          `retry: 5000\nid: ${store.version}\nevent: views\ndata: ${payload(listener, project!)}\n\n`,
+        );
+        streams.set(res, { listener, project: project! });
+        const drop = () => streams.delete(res);
+        req.on('close', drop);
+        res.on('error', drop);
+        return;
+      }
+      case '/api/passkey/config':
+        if (listener === 'tailnet' && options.ownerDevices) {
+          const result = options.ownerDevices.config();
+          send(
+            res,
+            result.status,
+            'application/json; charset=utf-8',
+            JSON.stringify(result.body),
+            noStore,
+            head,
+          );
+          return;
+        }
+        send(
+          res,
+          404,
+          'text/plain; charset=utf-8',
+          'Not found.\n',
+          noStore,
+          head,
+        );
+        return;
+      case '/api/push/key':
+        if (options.alerts) {
+          send(
+            res,
+            200,
+            'application/json; charset=utf-8',
+            JSON.stringify({ publicKey: options.alerts.keys.publicKey }),
+            noStore,
+            head,
+          );
+          return;
+        }
+      // falls through: without alerts there is no key
+      default:
+        send(
+          res,
+          404,
+          'text/plain; charset=utf-8',
+          'Not found.\n',
+          noStore,
+          head,
+        );
+    }
+  }
+
+  /** A device turning alerts on or off: same-origin JSON, small, checked. */
+  async function receive(
+    listener: Listener,
+    path: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+  ) {
+    const json = (status: number, value: unknown) =>
+      send(
+        res,
+        status,
+        'application/json; charset=utf-8',
+        JSON.stringify(value),
+        {
+          'Cache-Control': 'no-store',
+        },
+      );
+    if (!sameOrigin(listener, req)) {
+      req.resume();
+      return json(403, { error: 'Only the dashboard’s own page can do this.' });
+    }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+      req.resume();
+      return json(415, { error: 'Send JSON.' });
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse((await readBody(req, BODY_LIMIT)).toString('utf8'));
+    } catch (error) {
+      return (error as Error).message === 'too large'
+        ? json(413, { error: 'Too large.' })
+        : json(400, { error: 'Not JSON.' });
+    }
+    const alerts = options.alerts!;
+    if (path === '/api/push/unsubscribe') {
+      const endpoint = (body as { endpoint?: unknown } | null)?.endpoint;
+      if (typeof endpoint !== 'string')
+        return json(400, { error: 'No endpoint.' });
+      alerts.unsubscribe(endpoint);
+      return json(200, { ok: true });
+    }
+    const read = readSubscription(body);
+    if (!read.ok) return json(400, { error: read.reason });
+    if (alerts.subscribe(read.subscription) === 'full')
+      return json(409, {
+        error: 'Alerts are on for too many devices already.',
+      });
+    return json(201, { ok: true });
+  }
+
+  /** Passkey writes require the tailnet listener, configured Origin and bounded JSON. */
+  async function receivePasskey(
+    path: string,
+    req: IncomingMessage,
+    res: ServerResponse,
+    answers?: AnswerRoutes,
+  ) {
+    const origin = answers?.origin ?? options.ownerDevices!.origin;
+    const refuse = answers
+      ? answers.recordRefusal.bind(answers)
+      : deviceRefusal;
+    const json = (status: number, value: unknown) =>
+      send(
+        res,
+        status,
+        'application/json; charset=utf-8',
+        JSON.stringify(value),
+        { 'Cache-Control': 'no-store' },
+      );
+    // G6 ruling B: compare Origin strictly against configured tailnet origin, never Host.
+    if (req.headers.origin !== origin) {
+      req.resume();
+      refuse(path, 403, 'origin mismatch');
+      return json(403, {
+        error: 'Only the dashboard’s tailnet page can do this.',
+      });
+    }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+      req.resume();
+      refuse(path, 415, 'non-json content-type');
+      return json(415, { error: 'Send JSON.' });
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse((await readBody(req, BODY_LIMIT)).toString('utf8'));
+    } catch (error) {
+      if ((error as Error).message === 'too large') {
+        refuse(path, 413, 'body too large');
+        return json(413, { error: 'Too large.' });
+      }
+      refuse(path, 400, 'invalid json');
+      return json(400, { error: 'Not JSON.' });
+    }
+    try {
+      switch (path) {
+        case '/api/ask/challenge': {
+          const result = await answers!.issueChallenge(body);
+          return json(result.status, result.body);
+        }
+        case '/api/ask/answer': {
+          const result = await answers!.submitAnswer(body);
+          if (result.status === 200) refresh();
+          return json(result.status, result.body);
+        }
+        case '/api/passkey/change': {
+          const result = options.ownerDevices!.issue(body);
+          return json(result.status, result.body);
+        }
+        case '/api/passkey/confirm': {
+          const result = await options.ownerDevices!.submit(body);
+          return json(result.status, result.body);
+        }
+      }
+    } catch {
+      refuse(path, 503, 'owner passkey state could not be verified');
+      return json(503, {
+        error:
+          'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
+      });
+    }
+  }
+
+  async function listen(ports: { local: number; tailnet: number }) {
+    const bound = { local: 0, tailnet: 0 };
+    for (const listener of ['local', 'tailnet'] as const) {
+      const server = createServer((req, res) => handle(listener, req, res));
+      // Streams stay open; only idle keep-alive sockets time out.
+      server.requestTimeout = 0;
+      servers.push(server);
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(ports[listener], '127.0.0.1', () => resolve());
+      });
+      const address = server.address();
+      bound[listener] =
+        typeof address === 'object' && address ? address.port : 0;
+      if (listener === 'local') options.access.localPort = bound.local;
+    }
+    for (const dir of [
+      ...(options.watchDir ? [options.watchDir] : []),
+      ...(options.watchDirs ?? []),
+    ]) {
+      try {
+        const watcher = watch(dir, () => refresh());
+        watcher.on('error', () => undefined);
+        watchers.push(watcher);
+      } catch {
+        // The directory may not exist yet; the poll below covers it.
+      }
+    }
+    timers.push(setInterval(refresh, options.pollMs ?? 2000));
+    timers.push(
+      setInterval(() => {
+        pushChanges(projects.filter(({ store }) => store.render()));
+      }, options.tickMs ?? 30_000),
+    );
+    timers.push(
+      setInterval(() => {
+        for (const res of streams.keys()) res.write(': keep-alive\n\n');
+      }, options.heartbeatMs ?? 25_000),
+    );
+    for (const timer of timers) timer.unref();
+    return bound;
+  }
+
+  async function close() {
+    for (const timer of timers) clearInterval(timer);
+    for (const watcher of watchers) watcher.close();
+    for (const res of streams.keys()) res.end();
+    streams.clear();
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      ),
+    );
+  }
+
+  return {
+    handle,
+    listen,
+    refresh,
+    close,
+    get streams() {
+      return streams.size;
+    },
+  };
+}
+
+const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
+const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
+
+/**
+ * Whether a request comes from the dashboard's own page: its Origin names the
+ * host it was sent to, over the scheme that listener serves (https through
+ * Tailscale Serve, http on this Mac). Browsers always send Origin on a POST.
+ */
+export function sameOrigin(listener: Listener, req: IncomingMessage) {
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+  if (!origin || !host) return false;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  const scheme = listener === 'tailnet' ? 'https:' : 'http:';
+  const hostName = host.trim().toLowerCase().replace(/:\d+$/, '');
+  return url.protocol === scheme && url.hostname.toLowerCase() === hostName;
+}
+
+/** Reads a request body, refusing more than `limit` bytes. */
+function readBody(req: IncomingMessage, limit: number) {
+  return new Promise<Buffer>((done, fail) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > limit) {
+        req.removeAllListeners('data');
+        req.resume();
+        fail(new Error('too large'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => done(Buffer.concat(chunks)));
+    req.on('error', fail);
+  });
+}

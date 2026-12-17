@@ -1,0 +1,221 @@
+[
+  {
+    "name": "a carried G5",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "line": "- G5 carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": true
+      }
+    }
+  },
+  {
+    "name": "a carried G6",
+    "decision": {
+      "reviewer": "G6",
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "line": "- G6 carried from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "parsed": {
+      "reviewer": "g6",
+      "outcome": {
+        "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "carried": true
+      }
+    }
+  },
+  {
+    "name": "a refused text change names its file",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "patch",
+        "file": "apps/web/src/App.tsx",
+        "text": "apps/web/src/App.tsx changes differently at cccccccc"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [patch apps/web/src/App.tsx]: apps/web/src/App.tsx changes differently at cccccccc",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "patch",
+        "file": "apps/web/src/App.tsx"
+      }
+    }
+  },
+  {
+    "name": "a refused binary change names its file",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "binary",
+        "file": "apps/web/e2e/visual/editor.png",
+        "text": "apps/web/e2e/visual/editor.png is a different file at cccccccc than at aaaaaaaa"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [binary apps/web/e2e/visual/editor.png]: apps/web/e2e/visual/editor.png is a different file at cccccccc than at aaaaaaaa",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "binary",
+        "file": "apps/web/e2e/visual/editor.png"
+      }
+    }
+  },
+  {
+    "name": "a refused G6 clean-merge proof names no file",
+    "decision": {
+      "reviewer": "G6",
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "refused": {
+        "code": "clean-merge",
+        "text": "no clean-merge proof (main changed or could not be verified)"
+      }
+    },
+    "line": "- G6 not carried from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb [clean-merge]: no clean-merge proof (main changed or could not be verified)",
+    "parsed": {
+      "reviewer": "g6",
+      "outcome": {
+        "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "carried": false,
+        "code": "clean-merge"
+      }
+    }
+  },
+  {
+    "name": "an approval GitHub would not compare",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "compare",
+        "text": "GitHub would not compare aaaaaaaa with main"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [compare]: GitHub would not compare aaaaaaaa with main",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "compare"
+      }
+    }
+  },
+  {
+    "name": "a rename refused by its status names its new name",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "status",
+        "file": "docs/new.md",
+        "text": "docs/old.md -> docs/new.md is renamed at cccccccc but modified at aaaaaaaa"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [status docs/new.md]: docs/old.md -> docs/new.md is renamed at cccccccc but modified at aaaaaaaa",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "status",
+        "file": "docs/new.md"
+      }
+    }
+  },
+  {
+    "name": "a file name with a space stays out of the bracket",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "files",
+        "file": "docs/a b.md",
+        "text": "docs/a b.md changes at aaaaaaaa but not at cccccccc"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [files]: docs/a b.md changes at aaaaaaaa but not at cccccccc",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "files"
+      }
+    }
+  },
+  {
+    "name": "a file name with a backtick or a bracket stays out of the bracket",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "patch",
+        "file": "docs/`x]`.md",
+        "text": "docs/`x]`.md changes differently at cccccccc"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [patch]: docs/`x]`.md changes differently at cccccccc",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "patch"
+      }
+    }
+  },
+  {
+    "name": "a file name over 200 characters stays out of the bracket",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "refused": {
+        "code": "patch",
+        "file": "docs/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md",
+        "text": "docs/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md changes differently at cccccccc"
+      }
+    },
+    "line": "- G5 not carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [patch]: docs/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md changes differently at cccccccc",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": false,
+        "code": "patch"
+      }
+    }
+  },
+  {
+    "name": "words over several lines are kept on one",
+    "decision": {
+      "reviewer": "G6",
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "refused": {
+        "code": "clean-merge",
+        "text": "Git says:\nthe trees differ\r\n"
+      }
+    },
+    "line": "- G6 not carried from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb [clean-merge]: Git says: the trees differ",
+    "parsed": {
+      "reviewer": "g6",
+      "outcome": {
+        "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "carried": false,
+        "code": "clean-merge"
+      }
+    }
+  }
+]

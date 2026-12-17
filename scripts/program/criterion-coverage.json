@@ -1,0 +1,5 @@
+{
+  "0-INF-03.AC1": { "scripts/program/test/helpers.test.ts": 1 },
+  "0-INF-03.AC2": { "scripts/program/test/helpers.test.ts": 3 },
+  "0-INF-03.AC3": { "scripts/program/test/helpers.test.ts": 2 }
+}

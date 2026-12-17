@@ -1,0 +1,489 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { rateProblem } from './collectors/github.ts';
+import { withLock } from './lock.ts';
+import { ensureRoot, type Paths } from './log.ts';
+import { landingOwner } from './mergify-landed.ts';
+import type { QueueNotify } from './mergify-notice.ts';
+import { ownerOf, PRODUCT } from './project.ts';
+import { gateRunLinks, type QueueGate } from './queue-gate.ts';
+import { json, type Runner } from './runner.ts';
+import { refreshCloseInProgress } from './workflow-refresh-state.ts';
+
+const COMMANDS = {
+  queue: '@mergifyio queue',
+  requeue: '@mergifyio requeue',
+} as const;
+
+export const isQueueCommand = (body: string) =>
+  Object.values(COMMANDS).some((command) => command === body.trim());
+const ACK_MS = 5 * 60_000;
+const SHA = /^[0-9a-f]{40}$/;
+const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const positiveId = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+
+type Command = 'queue' | 'requeue';
+
+interface Request {
+  number: number;
+  head: string;
+  command: Command;
+  id: number;
+  at: number;
+  automatic?: { owner: string | null };
+  retry?: { posted: boolean; owner: string | null; told: string[] };
+}
+
+export interface QueuePull {
+  mergeable?: boolean | null;
+  node_id?: string;
+  number?: number;
+  draft?: boolean;
+  state?: string;
+  body?: string | null;
+  labels?: { name: string }[];
+  head?: { sha?: string; ref?: string; repo?: { full_name?: string } };
+  base?: { ref?: string };
+}
+
+interface QueueDeps {
+  paths: Paths;
+  run: Runner;
+}
+
+const commentsPath = (number: number) =>
+  `repos/${PRODUCT.repo}/issues/${number}/comments`;
+
+const commentPath = (id: number) =>
+  `repos/${PRODUCT.repo}/issues/comments/${id}`;
+
+function readRequests(file: string): Request[] {
+  const rows = JSON.parse(readFileSync(file, 'utf8')) as Request[];
+  if (
+    !Array.isArray(rows) ||
+    !rows.every(
+      (row) =>
+        positiveId(row?.number) &&
+        positiveId(row.id) &&
+        typeof row.head === 'string' &&
+        SHA.test(row.head) &&
+        Number.isFinite(row.at) &&
+        Number.isFinite(new Date(row.at).getTime()) &&
+        (row.command === 'queue' || row.command === 'requeue') &&
+        (row.automatic === undefined ||
+          (row.automatic !== null &&
+            (row.automatic.owner === null ||
+              (typeof row.automatic.owner === 'string' &&
+                SESSION.test(row.automatic.owner))))) &&
+        (row.retry === undefined ||
+          (typeof row.retry?.posted === 'boolean' &&
+            (row.retry.owner === null || typeof row.retry.owner === 'string') &&
+            Array.isArray(row.retry.told))),
+    )
+  )
+    throw new Error('invalid queue request state');
+  return rows;
+}
+
+/** Read under queue-commands.lock before reserving a workflow refresh close. */
+export function hasPendingQueueCommand(
+  root: string,
+  number: number,
+  head: string,
+) {
+  const file = join(root, 'queue-commands.json');
+  return (
+    existsSync(file) &&
+    readRequests(file).some((row) => row.number === number && row.head === head)
+  );
+}
+
+function saveRequests(file: string, rows: Request[]) {
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(rows), { mode: 0o600 });
+  renameSync(temp, file);
+}
+
+export function readQueuePull(run: Runner, number: number): QueuePull {
+  return json<QueuePull>(run, 'gh', [
+    'api',
+    `repos/${PRODUCT.repo}/pulls/${number}`,
+  ]);
+}
+
+function eligibleHead(pull: QueuePull, number: number): string | undefined {
+  const head = pull.head?.sha;
+  if (
+    pull.number === number &&
+    pull.state === 'open' &&
+    pull.draft === false &&
+    pull.base?.ref === PRODUCT.base &&
+    pull.head?.repo?.full_name === PRODUCT.repo &&
+    typeof head === 'string' &&
+    SHA.test(head) &&
+    Array.isArray(pull.labels) &&
+    !pull.labels.some(({ name }) => name === 'hold' || name === 'queued')
+  )
+    return head;
+}
+
+function postComment(run: Runner, number: number, body: string) {
+  return json<{ id?: unknown; created_at?: string }>(run, 'gh', [
+    'api',
+    '--method',
+    'POST',
+    commentsPath(number),
+    '-f',
+    `body=${body}`,
+  ]);
+}
+
+interface AutomaticRequest {
+  /** Reserve this head durably before the write. False declines the request. */
+  reserve: (pull: QueuePull) => boolean;
+}
+
+export function submitQueueCommand(
+  deps: QueueDeps,
+  number: number,
+  head: string,
+  command: Command,
+  reason?: string,
+): number;
+export function submitQueueCommand(
+  deps: QueueDeps,
+  number: number,
+  head: string,
+  command: 'queue',
+  reason: undefined,
+  automatic: AutomaticRequest,
+): number | null;
+/** Callers that already checked the pull request supply the head they verified. */
+export function submitQueueCommand(
+  { paths, run }: QueueDeps,
+  number: number,
+  head: string,
+  command: Command,
+  reason?: string,
+  automatic?: AutomaticRequest,
+): number | null {
+  if (!positiveId(number) || !SHA.test(head))
+    throw new Error('invalid pull request number or head');
+  ensureRoot(paths);
+  return withLock(join(paths.root, 'queue-commands.lock'), () => {
+    if (refreshCloseInProgress(paths.root, number)) {
+      if (automatic) return null;
+      throw new Error(
+        `#${number} is being reopened to refresh Draft checks; wait for the refresh notice`,
+      );
+    }
+    const file = join(paths.root, 'queue-commands.json');
+    const rows = existsSync(file) ? readRequests(file) : [];
+    let auto: Request['automatic'];
+    if (automatic) {
+      const pull = readQueuePull(run, number);
+      if (eligibleHead(pull, number) !== head || !automatic.reserve(pull))
+        return null;
+      if (rows.some((row) => row.number === number && row.head === head))
+        return null;
+      const owner = ownerOf(pull.body);
+      auto = { owner: owner && SESSION.test(owner) ? owner : null };
+    } else if (command === 'queue' && !reason) {
+      const posted = rows.find(
+        (row) => row.number === number && row.head === head && row.automatic,
+      );
+      if (posted) return posted.id;
+    }
+    if (reason) postComment(run, number, reason);
+    const receipt = postComment(run, number, COMMANDS[command]);
+    const at = Date.parse(receipt.created_at ?? '');
+    if (!positiveId(receipt.id) || !Number.isFinite(at))
+      throw new Error('GitHub did not return a queue comment receipt');
+    // A newer operator request on this PR supersedes an earlier one, but any
+    // notice owed for a retry that already happened still needs to go out.
+    saveRequests(file, [
+      ...rows.filter((row) => row.number !== number || row.retry),
+      {
+        number,
+        head,
+        command,
+        id: receipt.id,
+        at,
+        ...(auto ? { automatic: auto } : {}),
+      },
+    ]);
+    return receipt.id;
+  });
+}
+
+export function queueCommand(
+  command: Command,
+  args: string[],
+  deps: QueueDeps & {
+    out: (line: string) => void;
+    err: (line: string) => void;
+    /** The project's queue gate; absent for a project without one. */
+    gate?: QueueGate;
+  },
+): number {
+  const [raw, flag, reason] = args;
+  const number = Number(raw);
+  if (
+    !raw ||
+    !/^[1-9]\d*$/.test(raw) ||
+    !positiveId(number) ||
+    (args.length !== 1 &&
+      (args.length !== 3 ||
+        flag !== '--reason' ||
+        !reason?.trim() ||
+        /@mergify(?:io)?\b/i.test(reason)))
+  ) {
+    deps.err(`usage: crewmill ${command} <pr> [--reason <text>]`);
+    return 2;
+  }
+  try {
+    const pull = readQueuePull(deps.run, number);
+    const head = eligibleHead(pull, number);
+    if (!head) {
+      deps.err(
+        `#${number} is not an open, ready, unheld pull request into ${PRODUCT.base} from this repository outside the queue.`,
+      );
+      return 1;
+    }
+    if (deps.gate) {
+      let gate;
+      try {
+        gate = deps.gate(number, head, pull.head!.ref!);
+      } catch (error) {
+        deps.err(
+          `#${number}: the queue gate could not run, so nothing was posted: ${(error as Error).message}`,
+        );
+        return 1;
+      }
+      if (gate.state !== 'passed') {
+        const next =
+          command === 'queue'
+            ? 'The factory queues it once the head is approved and the gate passes.'
+            : 'Run requeue again once the gate passes.';
+        deps.err(
+          gate.state === 'pending'
+            ? `#${number}: the queue gate has not passed ${head} yet. ${next}`
+            : `#${number}: the queue gate failed for ${head}. ${gateRunLinks(gate.runs)}`.trim(),
+        );
+        return 1;
+      }
+      // The gate takes a while: a push since then has not been through it.
+      if (eligibleHead(readQueuePull(deps.run, number), number) !== head) {
+        deps.err(
+          `#${number} changed while the queue gate ran; nothing was posted.`,
+        );
+        return 1;
+      }
+    }
+    const id = submitQueueCommand(deps, number, head, command, reason);
+    deps.out(
+      `Posted ${command} for #${number}: https://github.com/${PRODUCT.repo}/pull/${number}#issuecomment-${id}`,
+    );
+    return 0;
+  } catch {
+    deps.err(
+      `Could not confirm ${command} for #${number}. Check the pull request before resubmitting.`,
+    );
+    return 1;
+  }
+}
+
+function acknowledged(run: Runner, request: Request): boolean {
+  // Mergify acknowledges receipt with a thumbs-up on the command itself,
+  // even when its queue conditions will keep the PR waiting.
+  const pages = json<{ user?: { login?: string }; content?: string }[][]>(
+    run,
+    'gh',
+    [
+      'api',
+      `${commentPath(request.id)}/reactions?content=%2B1&per_page=100`,
+      '--paginate',
+      '--slurp',
+    ],
+  );
+  return pages
+    .flat()
+    .some(
+      (reaction) =>
+        reaction.user?.login === PRODUCT.mergeQueue.bot &&
+        reaction.content === '+1',
+    );
+}
+
+interface Comment {
+  id?: number;
+  body?: string | null;
+  user?: { login?: string };
+}
+
+/** The bot can also acknowledge a command from a status or refusal comment. */
+function queueReply(
+  run: Runner,
+  request: Request,
+): 'acknowledged' | 'superseded' | 'unanswered' {
+  const since = new Date(request.at - 1_000).toISOString();
+  const pages = json<Comment[][]>(run, 'gh', [
+    'api',
+    `${commentsPath(request.number)}?since=${since}&per_page=100`,
+    '--paginate',
+    '--slurp',
+  ]);
+  const comments = pages.flat();
+  const original = comments.find(({ id }) => id === request.id);
+  const login = original?.user?.login;
+  if (!login || original.body !== COMMANDS[request.command])
+    return 'superseded';
+  // Require the whole comment ID, rather than a prefix of a different ID.
+  const link = `https://github.com/${PRODUCT.repo}/pull/${request.number}#issuecomment-${request.id}`;
+  const replied = comments.some((comment) => {
+    if (comment.user?.login === PRODUCT.mergeQueue.bot) {
+      const body = comment.body ?? '';
+      const index = body.indexOf(link);
+      if (index >= 0 && !/\d/.test(body.charAt(index + link.length)))
+        return true;
+    }
+    return false;
+  });
+  const overridden = comments.some(
+    (comment) =>
+      comment.user?.login === login &&
+      positiveId(comment.id) &&
+      comment.id > request.id &&
+      /^@mergify(?:io)? (?:dequeue|queue|requeue)$/i.test(
+        comment.body?.trim() ?? '',
+      ),
+  );
+  if (overridden) return 'superseded';
+  return replied || acknowledged(run, request) ? 'acknowledged' : 'unanswered';
+}
+
+interface WatchDeps extends QueueDeps {
+  now: Date;
+  write: boolean;
+  owner: (number: number) => string | null;
+  notify: QueueNotify;
+  notifyBuilder?: (owner: string, message: string) => boolean | 'absent';
+  out: (line: string) => void;
+}
+
+/** Check only commands submitted through the CLI or the factory's queue writers. */
+export function watchQueueCommands(deps: WatchDeps): boolean {
+  const { paths, run, now, out } = deps;
+  const file = join(paths.root, 'queue-commands.json');
+  const due = (row: Request) => now.getTime() - row.at >= ACK_MS;
+  if (
+    !deps.write ||
+    !existsSync(file) ||
+    existsSync(join(paths.root, 'mergify-landed.off'))
+  )
+    return true;
+  try {
+    return withLock(join(paths.root, 'queue-commands.lock'), () => {
+      let rows = readRequests(file);
+      const save = () => saveRequests(file, rows);
+      const finish = (id: number) => {
+        rows = rows.filter((row) => row.id !== id);
+        save();
+      };
+      const pending = rows.filter((row) => row.automatic || due(row));
+      if (pending.some((row) => !row.retry) && rateProblem(run)) return true;
+      let ok = true;
+      for (const row of pending) {
+        const { id, number, command } = row;
+        try {
+          if (row.automatic) {
+            const pull = readQueuePull(run, number);
+            if (
+              pull.state !== 'open' ||
+              pull.head?.sha !== row.head ||
+              !row.automatic.owner ||
+              ownerOf(pull.body) !== row.automatic.owner
+            ) {
+              finish(id);
+              continue;
+            }
+            const queued = pull.labels?.some(({ name }) => name === 'queued');
+            if (!queued && !due(row)) continue;
+            const reply = queued ? 'acknowledged' : queueReply(run, row);
+            if (reply === 'superseded') {
+              finish(id);
+              continue;
+            }
+            const status = queued
+              ? 'Mergify queued'
+              : reply === 'acknowledged'
+                ? 'Mergify acknowledged the factory queue request for'
+                : 'Mergify did not acknowledge the factory queue request for';
+            const message = `${status} ${PRODUCT.repo}#${number} at ${row.head}. https://github.com/${PRODUCT.repo}/pull/${number}#issuecomment-${id}`;
+            const sent = deps.notifyBuilder?.(row.automatic.owner, message);
+            if (sent === true || sent === 'absent') finish(id);
+            else ok = false;
+            continue;
+          }
+          if (!row.retry) {
+            if (queueReply(run, row) !== 'unanswered') {
+              finish(id);
+              continue;
+            }
+            const pull = readQueuePull(run, number);
+            if (eligibleHead(pull, number) !== row.head) {
+              finish(id);
+              continue;
+            }
+            // Reserve before GitHub sees the retry. A lost response may still
+            // mean the write happened, so a later watch only sends the notice.
+            row.retry = {
+              posted: false,
+              owner: landingOwner(pull, deps.owner(number)),
+              told: [],
+            };
+            save();
+            try {
+              postComment(run, number, COMMANDS[command]);
+              row.retry.posted = true;
+              save();
+            } catch {
+              ok = false;
+            }
+          }
+          const retry = row.retry;
+          const result = retry.posted
+            ? 'The factory posted one standalone retry.'
+            : 'GitHub did not confirm the factory’s one retry. Check the pull request before resubmitting.';
+          const message = `Mergify did not acknowledge ${command} on ${PRODUCT.repo}#${number} within five minutes (comment ${id}). ${result}`;
+          for (const role of [retry.owner, 'lead']) {
+            if (!role || retry.told.includes(role)) continue;
+            const sent = deps.notify(role, message);
+            if (sent === true || (sent === 'absent' && role !== 'lead')) {
+              retry.told.push(role);
+              save();
+            } else {
+              ok = false;
+            }
+          }
+          out(message);
+          if (
+            retry.told.includes('lead') &&
+            (!retry.owner || retry.told.includes(retry.owner))
+          )
+            finish(id);
+        } catch {
+          out(
+            `Could not check the queue command on #${number} (comment ${id}).`,
+          );
+          ok = false;
+        }
+      }
+      return ok;
+    });
+  } catch {
+    out('Could not read or update the queue command watch state.');
+    return false;
+  }
+}

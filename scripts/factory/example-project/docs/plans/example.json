@@ -1,0 +1,100 @@
+{
+  "milestones": [
+    {
+      "code": "0",
+      "title": "Infrastructure",
+      "epics": [
+        {
+          "key": "INF",
+          "title": "Infrastructure",
+          "tasks": [
+            {
+              "id": "0-INF-03",
+              "title": "Role and review helpers",
+              "acceptance": [
+                {
+                  "id": "0-INF-03.AC1"
+                },
+                {
+                  "id": "0-INF-03.AC2"
+                },
+                {
+                  "id": "0-INF-03.AC3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "2a",
+      "title": "Foundations and revenue",
+      "epics": [
+        {
+          "key": "E1",
+          "title": "Accounts",
+          "tasks": [
+            {
+              "id": "2a-E1-01",
+              "title": "Sign in",
+              "acceptance": [
+                {
+                  "id": "2a-E1-01.AC1"
+                },
+                {
+                  "id": "2a-E1-01.AC2"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "2b",
+      "title": "Collaboration",
+      "epics": [
+        {
+          "key": "E3",
+          "title": "Sharing",
+          "tasks": [
+            {
+              "id": "2b-E3-04",
+              "title": "Share a drawing by link",
+              "acceptance": [
+                {
+                  "id": "2b-E3-04.AC1"
+                },
+                {
+                  "id": "2b-E3-04.AC2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "E4",
+          "title": "Comments",
+          "tasks": [
+            {
+              "id": "2b-E4-15",
+              "title": "Comment threads",
+              "acceptance": [
+                {
+                  "id": "2b-E4-15.AC1"
+                },
+                {
+                  "id": "2b-E4-15.AC2"
+                },
+                {
+                  "id": "2b-E4-15.AC3"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

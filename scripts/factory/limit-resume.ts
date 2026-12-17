@@ -1,0 +1,452 @@
+// A session that hits its usage limit stays in `error` after the limit resets,
+// until something sends it a message: on 2026-12-08 the whole team sat from
+// 10:48Z until the lead woke 21 sessions by hand, well after the reset. The
+// watch job sends it, once per error.
+import { PROJECT } from './project.ts';
+import {
+  existsSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { conversationErrors } from './antigravity.ts';
+import {
+  accountOf,
+  ANTIGRAVITY_CLAUDE,
+  ANTIGRAVITY_GEMINI,
+} from './capacity.ts';
+import { defaultContextDirs } from './context.ts';
+import type { Runner } from './runner.ts';
+import { isRetiredRole } from './schema.ts';
+
+/** The prompt goes this long after the reset the error names. */
+export const RESUME_AFTER_MIN = 3;
+/** A session still in error this long after its reset is an `agent-error` again. */
+export const RESUME_TAKES_MIN = 20;
+/** Longer than the weekly limit, the longest there is. */
+const KEPT_MIN = 14 * 24 * 60;
+const MINUTE = 60_000;
+
+const PROMPT =
+  'WATCH: limit reset, resume from your handover. Re-check live state before you act.';
+
+/**
+ * Claude's wording: `You've hit your 5-hour limit · resets 5:30am
+ * (America/Los_Angeles)`, the day too for a weekly limit
+ * (`resets Dec 15 at 11pm (...)`).
+ */
+const CLAUDE =
+  /^You(?:'|’)ve hit your [\w -]{0,30}limit(?: ·|,) resets (?:([A-Z][a-z]{2}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?([ap]m) \(([\w+/-]{1,40})\)/;
+/**
+ * Codex's wording, as Paseo recorded it on 2026-12-09: `You’ve hit your usage
+ * limit. Visit https://chatgpt.com/settings/usage to purchase more credits or
+ * try again at 11:27 PM.`, or `... try again at Dec 1st, 2026 9:39 PM.` for a
+ * later day. It names no zone: the time is the Mac's own clock.
+ */
+const CODEX =
+  /^You(?:'|’)ve hit your usage limit\. [^\n]{0,200}?try again at (?:([A-Z][a-z]{2})[a-z]{0,6}\.? (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) )?(\d{1,2}):(\d{2}) ?([AP]M)\b/;
+/** Known limit headers, even when no reset is given. */
+const USAGE_LIMIT =
+  /^You(?:'|’)ve hit your (?:(?:\d{1,2}-hour|weekly|daily|session|usage) )?limit(?=[\s.,!·]|$)/;
+const ANTIGRAVITY_LIMIT =
+  /^(?:⚠️? )?(5-hour|weekly) (?:(third-party|Gemini) )?usage limit reached\./i;
+const COUNTDOWN =
+  /\bResets in\s+(?:(\d)d\s*)?(?:(\d{1,3})h\s*)?(?:(\d{1,2})m\s*)?(?:(\d{1,2})s)?\s*\.?$/i;
+const UNKNOWN_RESET_MS = 60 * MINUTE;
+
+function antigravityReset(error: string, at: Date): Date | null {
+  const header = ANTIGRAVITY_LIMIT.exec(error);
+  const match = header && COUNTDOWN.exec(error);
+  if (!match) return null;
+  const [, days, hours, minutes, seconds] = match;
+  if ([days, hours, minutes, seconds].every((value) => value === undefined))
+    return null;
+  const elapsed =
+    Number(days ?? 0) * 86_400 +
+    Number(hours ?? 0) * 3600 +
+    Number(minutes ?? 0) * 60 +
+    Number(seconds ?? 0);
+  const maxHours = header[1]!.toLowerCase() === 'weekly' ? 7 * 24 : 5;
+  if (
+    Number(minutes ?? 0) >= 60 ||
+    Number(seconds ?? 0) >= 60 ||
+    elapsed > maxHours * 3600
+  )
+    return null;
+  return new Date(at.getTime() + elapsed * 1000);
+}
+
+const MONTHS = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+
+/** The zone this machine's clock shows, the one a wording without a zone means. */
+export const localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+/** What a clock in `zone` shows at `at`, written as if it were UTC. */
+function wallClock(at: number, zone: string) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: zone,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+    })
+      .formatToParts(at)
+      .map((part) => [part.type, Number(part.value)]),
+  );
+  return Date.UTC(
+    parts.year!,
+    parts.month! - 1,
+    parts.day!,
+    parts.hour!,
+    parts.minute!,
+    parts.second!,
+  );
+}
+
+/** The instant at which a clock in `zone` shows `wall`. */
+function instant(wall: number, zone: string) {
+  const offset = (at: number) => wallClock(at, zone) - at;
+  return wall - offset(wall - offset(wall));
+}
+
+/** A reset time as a wording gives it: the clock time, and the day when it names one. */
+interface Named {
+  hour: string;
+  minute: string;
+  /** `am` or `pm`, either case. */
+  half: string;
+  zone: string;
+  month?: string;
+  day?: string;
+  year?: string;
+  /** Only a weekly limit can be most of a day away. */
+  weekly: boolean;
+}
+
+/** The instant a named reset stands for, after `at`, or null when it cannot be read. */
+function resetOf(named: Named, at: Date): Date | null {
+  const { month, day, year: written, zone, weekly } = named;
+  const hours =
+    (Number(named.hour) % 12) + (named.half.toLowerCase() === 'pm' ? 12 : 0);
+  try {
+    const today = new Date(wallClock(at.getTime(), zone));
+    const year = today.getUTCFullYear();
+    const on = (y: number, m: number, d: number) =>
+      instant(Date.UTC(y, m, d, hours, Number(named.minute)), zone);
+    const index = month ? MONTHS.indexOf(month) : today.getUTCMonth();
+    if (index < 0) return null;
+    if (month && written)
+      return new Date(on(Number(written), index, Number(day)));
+    if (month) {
+      const first = on(year, index, Number(day));
+      return new Date(
+        first > at.getTime() ? first : on(year + 1, index, Number(day)),
+      );
+    }
+    // A record can be written just after the reset. Only a weekly limit can be
+    // most of a day away, so for another that time is the one just gone.
+    const earliest = at.getTime() - (weekly ? 0 : 60 * MINUTE);
+    const found = [-1, 0, 1]
+      .map((days) => on(year, index, today.getUTCDate() + days))
+      .find((time) => time > earliest);
+    return new Date(found!);
+  } catch {
+    // Intl refuses a zone it does not know.
+    return null;
+  }
+}
+
+/** Usage limits that name a wall-clock time. */
+const WORDINGS: readonly ((error: string, zone: string) => Named | null)[] = [
+  (error) => {
+    const match = CLAUDE.exec(error);
+    if (!match) return null;
+    const [, month, day, hour, minute = '0', half, zone] = match;
+    return {
+      month,
+      day,
+      hour: hour!,
+      minute,
+      half: half!,
+      zone: zone!,
+      weekly: /weekly/.test(error),
+    };
+  },
+  (error, zone) => {
+    const match = CODEX.exec(error);
+    if (!match) return null;
+    const [, month, day, year, hour, minute, half] = match;
+    return {
+      month,
+      day,
+      year,
+      hour: hour!,
+      minute: minute!,
+      half: half!,
+      zone,
+      weekly: false,
+    };
+  },
+];
+
+/**
+ * When the limit an error names resets, or null when the error is no usage limit.
+ * `at` is when the error was recorded; `zone` is the clock a wording without a
+ * zone means (Codex's), this machine's by default.
+ */
+export function limitReset(
+  error: string,
+  at: Date,
+  zone = localZone(),
+): Date | null {
+  for (const wording of WORDINGS) {
+    const named = wording(error, zone);
+    if (named) return resetOf(named, at);
+  }
+  return antigravityReset(error, at);
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Paseo's folder of agent records. */
+const recordsOf = (env: NodeJS.ProcessEnv) =>
+  join(env.PASEO_HOME || join(homedir(), '.paseo'), 'agents');
+
+/** A recorded session error, cleared by Paseo when the session runs again. */
+function recordError(record: Record<string, unknown>) {
+  const { lastError, attentionTimestamp, lastActivityAt } = record;
+  const at = new Date(String(attentionTimestamp ?? lastActivityAt));
+  return typeof lastError === 'string' && Number.isFinite(at.getTime())
+    ? { message: lastError, at }
+    : null;
+}
+
+const readRecord = (file: string): Record<string, unknown> =>
+  JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+
+/** A provider limit with no readable reset is checked again after an hour. */
+function reportedReset(message: string, at: Date, zone?: string) {
+  return (
+    limitReset(message, at, zone) ??
+    (USAGE_LIMIT.test(message) || ANTIGRAVITY_LIMIT.test(message)
+      ? new Date(at.getTime() + UNKNOWN_RESET_MS)
+      : null)
+  );
+}
+
+/** A native Antigravity quota stop may leave the session listed as idle. */
+export function canCheckLimit(status: string, provider?: string): boolean {
+  return (
+    status === 'error' ||
+    (status === 'idle' && provider?.startsWith('antigravity/') === true)
+  );
+}
+
+/** When the current turn's provider limit resets, or null. */
+export function limitOf(
+  id: string,
+  env: NodeJS.ProcessEnv,
+  conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
+): Date | null {
+  if (!UUID.test(id)) return null;
+  const agents = recordsOf(env);
+  try {
+    for (const folder of readdirSync(agents)) {
+      const file = join(agents, folder, `${id}.json`);
+      if (!existsSync(file)) continue;
+      const record = readRecord(file);
+      const error = recordError(record);
+      if (error) return reportedReset(error.message, error.at);
+      if (record.provider !== 'antigravity') return null;
+      // A quota error from a previous turn still describes the account, but
+      // cannot identify the session as stuck if it has since taken a prompt.
+      const turn = Date.parse(String(record.lastUserMessageAt));
+      if (!Number.isFinite(turn)) return null;
+      const latest = conversationErrors(record, conversations)
+        .filter((one) => one.at.getTime() >= turn)
+        .sort((a, b) => b.at.getTime() - a.at.getTime())[0];
+      return latest ? reportedReset(latest.message, latest.at) : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** The account name reaches the log and the capacity file. */
+const ACCOUNT = /^[a-z][a-z0-9-]{0,31}$/;
+/** A record older than this cannot name a limit still in force: a weekly one is the longest. */
+const RECORD_MAX_AGE_MIN = 8 * 24 * 60;
+
+/** A usage limit a session reported: the provider account it binds, until when, seen when, by which session. */
+export interface SeenLimit {
+  account: string;
+  until: Date;
+  seen: Date;
+  session: string;
+}
+
+/**
+ * Active limits from every local Paseo session, plus the native Antigravity
+ * errors belonging to those sessions. A missing or unreadable record is skipped.
+ */
+export function recordedLimits(
+  env: NodeJS.ProcessEnv,
+  now: Date,
+  zone?: string,
+  conversations: readonly string[] = defaultContextDirs().antigravityDirs ?? [],
+): SeenLimit[] {
+  const agents = recordsOf(env);
+  const found: SeenLimit[] = [];
+  let folders: string[];
+  try {
+    folders = readdirSync(agents);
+  } catch {
+    return found;
+  }
+  const since = now.getTime() - RECORD_MAX_AGE_MIN * MINUTE;
+  for (const folder of folders) {
+    let files: string[];
+    try {
+      files = readdirSync(join(agents, folder));
+    } catch {
+      continue;
+    }
+    for (const name of files) {
+      const id = name.replace(/\.json$/, '');
+      if (!UUID.test(id) || name === id) continue;
+      const file = join(agents, folder, name);
+      try {
+        if (statSync(file).mtimeMs < since) continue;
+        const record = readRecord(file);
+        const provider = record.provider;
+        if (typeof provider !== 'string' || !ACCOUNT.test(provider)) continue;
+        const error = recordError(record);
+        const errors =
+          provider === 'antigravity'
+            ? conversationErrors(record, conversations)
+            : [];
+        if (error) errors.push(error);
+        const model = (record.config as { model?: unknown } | undefined)?.model;
+        for (const { message, at } of errors) {
+          const match = ANTIGRAVITY_LIMIT.exec(message);
+          if (provider === 'antigravity' && !match) continue;
+          if (provider !== 'antigravity' && match) continue;
+          const until = reportedReset(message, at, zone);
+          if (at > now || !until || until <= now) continue;
+          const pool = match?.[2]?.toLowerCase();
+          const account =
+            pool === 'third-party'
+              ? ANTIGRAVITY_CLAUDE
+              : pool === 'gemini'
+                ? ANTIGRAVITY_GEMINI
+                : accountOf(provider, typeof model === 'string' ? model : null);
+          // A model-less Antigravity record cannot identify a pool unless the
+          // error itself names one.
+          if (account === 'antigravity') continue;
+          found.push({ account, until, seen: at, session: id });
+        }
+      } catch {
+        // Being written, or not a record.
+      }
+    }
+  }
+  return found;
+}
+
+interface Session {
+  id: string;
+  status: string;
+  createdAt: string;
+  provider?: string;
+  labels?: Record<string, string>;
+}
+
+function readJson<T>(read: () => string, otherwise: T): T {
+  try {
+    return JSON.parse(read()) as T;
+  } catch {
+    return otherwise;
+  }
+}
+
+/**
+ * Sends every team session whose usage limit has reset its one prompt, queued.
+ * `limit-resume.off` in the factory home stops it.
+ */
+export function resumeLimited(deps: {
+  run: Runner;
+  now: Date;
+  /** The factory home. */
+  root: string;
+  env: NodeJS.ProcessEnv;
+  conversations?: readonly string[];
+  out: (line: string) => void;
+}): void {
+  if (existsSync(join(deps.root, 'limit-resume.off'))) return;
+  const listed = deps.run('paseo', ['ls', '--json', '--background']);
+  if (listed.code !== 0) return;
+  const sessions = readJson<Session[]>(() => listed.stdout, []);
+  const team = sessions.filter(
+    (one) =>
+      one.labels?.team === PROJECT.team &&
+      !isRetiredRole(one.labels.role ?? ''),
+  );
+  const stateFile = join(deps.root, 'limit-resume.json');
+  const sent = readJson<Record<string, string>>(
+    () => readFileSync(stateFile, 'utf8'),
+    {},
+  );
+  const now = deps.now.getTime();
+  for (const one of team) {
+    if (!canCheckLimit(one.status, one.provider)) continue;
+    // A message to a session its role has replaced would set two to one task.
+    const replaced = team.some(
+      (other) =>
+        other.status !== 'closed' &&
+        other.labels!.role === one.labels!.role &&
+        Date.parse(other.createdAt) > Date.parse(one.createdAt),
+    );
+    if (replaced) continue;
+    const reset = limitOf(one.id, deps.env, deps.conversations);
+    if (!reset || now < reset.getTime() + RESUME_AFTER_MIN * MINUTE) continue;
+    const key = `${one.id} ${reset.toISOString()}`;
+    if (sent[key]) continue;
+    const who = `${(one.labels!.role ?? '').replace(/[^\w-]/g, '')} ${one.id.slice(0, 8)}`;
+    const result = deps.run('paseo', [
+      'send',
+      one.id,
+      PROMPT,
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ]);
+    if (result.code !== 0) {
+      deps.out(
+        `limit reset: ${who} was not resumed: ${result.stderr.trim().split('\n')[0]?.slice(0, 120) || 'no message'}`,
+      );
+      continue;
+    }
+    sent[key] = deps.now.toISOString();
+    deps.out(
+      `limit reset: resumed ${who} (its limit reset at ${reset.toISOString()})`,
+    );
+    const kept = Object.fromEntries(
+      Object.entries(sent).filter(
+        ([, at]) => now - Date.parse(at) <= KEPT_MIN * MINUTE,
+      ),
+    );
+    // Written after each send, so a run that dies does not send it twice.
+    const temp = `${stateFile}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(kept, null, 2), { mode: 0o600 });
+    renameSync(temp, stateFile);
+  }
+}

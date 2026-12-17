@@ -1,0 +1,327 @@
+// `crewmill send <role> "<message>"`: a message to a role, not to an agent ID.
+// The release manager is retired (lead, 2026-12-04): its names are refused.
+//
+// The ID comes from the private factory roster and is checked against `paseo ls`
+// right before the send. An archived session (not listed) is refused with a
+// plain error: a message to a retired session revives it (a revived old release
+// manager could land trains, G6 on #1493), and nobody should need to know an
+// ID. A session listed as closed is only unloaded, and Paseo reloads it on a
+// prompt, so it gets the message (lead, 2026-12-02) once no other session of its
+// role is awake and `paseo inspect` shows it unarchived. The watch job shares
+// the check but reloads nothing.
+import {
+  BUILDER_SEATS,
+  matchOwnerMarker,
+  PROJECT,
+  ROLE_LABEL,
+  ROLE_NAMES,
+} from './project.ts';
+export { ROLE_LABEL, ROLE_NAMES };
+import type { Role, Roster } from './product.ts';
+import type { Runner } from './runner.ts';
+import { isRetiredRole } from './schema.ts';
+
+/** One spelling reaches the same roster key from any CLI alias. */
+export function commandRole(name: string): Role | undefined {
+  if (Object.hasOwn(ROLE_NAMES, name.toLowerCase()))
+    return ROLE_NAMES[name.toLowerCase()];
+  if (Object.hasOwn(ROLE_LABEL, name)) return name as Role;
+}
+
+/** The roles whose pull requests' lines are sent to them: builders, never a reviewer or the lead. */
+export const BUILDER_ROLES: ReadonlySet<Role> = new Set<Role>([
+  ...BUILDER_SEATS.map((seat) => seat.key),
+]);
+
+/** The role a pull request body names as its owner: `<!-- factory-owner-role: platform -->`. */
+export const ownerRoleOf = (body: string) =>
+  matchOwnerMarker('role', body)?.[1] ?? null;
+
+/** `--behavior queue` needs an agent sender; from outside one, `steer` joins the running turn. */
+export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
+  return env.PASEO_AGENT_ID ? 'queue' : 'steer';
+}
+
+/** Who may replace a running turn: the owner shell, or the roster's current lead session. */
+export function mayInterrupt(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+): boolean {
+  const caller = env.PASEO_AGENT_ID;
+  if (!caller) return !env.FACTORY_AGENT_ROLE;
+  return env.FACTORY_AGENT_ROLE === 'lead' && caller === lead;
+}
+
+interface Listed {
+  id?: unknown;
+  status?: unknown;
+  lastUserMessageAt?: unknown;
+  labels?: Record<string, unknown>;
+}
+
+/**
+ * How long a running turn has run, as the listing shows it: the time since the
+ * session's last prompt started it. Null when the listing has no usable time.
+ */
+export function turnAge(agent: Listed, nowMs: number): string | null {
+  if (typeof agent.lastUserMessageAt !== 'string') return null;
+  const started = Date.parse(agent.lastUserMessageAt);
+  if (!Number.isFinite(started)) return null;
+  const minutes = Math.floor(Math.max(0, nowMs - started) / 60_000);
+  if (minutes < 1) return 'under 1 minute';
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+/**
+ * What the sender is told about a message just handed to paseo (issue 4387): a
+ * message to a running session does not reach it at once unless it interrupts,
+ * and a stop order that waits behind a long turn arrives after the work it
+ * meant to stop. An idle or unloaded session starts a turn on the message.
+ */
+export function deliveryLine(
+  name: string,
+  id: string,
+  behavior: 'queue' | 'steer' | 'interrupt',
+  agent: Listed | undefined,
+  nowMs: number,
+  canInterrupt = true,
+): string {
+  const who = `${name} (${id.slice(0, 8)})`;
+  if (agent?.status !== 'running') {
+    const woke = agent?.status === 'closed' ? ' (it was unloaded)' : '';
+    return `sent to ${who}: delivered now, the session was not in a turn${woke}`;
+  }
+  const age = turnAge(agent, nowMs);
+  const running = age
+    ? `its turn has run ${age} since its last prompt`
+    : 'it is in a turn';
+  if (behavior === 'interrupt')
+    return `interrupted ${who}: ${running}; the message replaces that turn, so check it reached the session's log`;
+  // The desk is never interrupted, so its sender is not pointed at the flag.
+  const stop = canInterrupt
+    ? ' (crewmill send --interrupt stops the turn, for a stop order)'
+    : '';
+  if (behavior === 'steer')
+    return `sent to ${who}: ${running}; the message joins the running turn if its provider can steer, and else waits until the turn ends${stop}`;
+  return `queued for ${who}: ${running}; it reads the message only when the turn ends${stop}`;
+}
+
+/**
+ * Why `id` may not receive a message as `role`, or null: it must be listed by
+ * `paseo ls` (archived sessions are left out) and carry the team and role label
+ * of the role (the lead carries only the team, or none). A session listed as
+ * closed (unloaded) is refused unless the caller gives `unloaded`; even then it
+ * is refused beside an awake session of its role (a gate role's roster row moves
+ * only by hand, so it can still name the old session after a recycle, G6 on
+ * #1613), and else `unloaded` says why it may not be reloaded, or null.
+ */
+export function recipientProblem(
+  agents: unknown,
+  id: string,
+  role: Role,
+  unloaded?: (id: string) => string | null,
+): string | null {
+  if (!Array.isArray(agents)) return 'the paseo session list could not be read';
+  const agent = (agents as Listed[]).find((one) => one?.id === id);
+  if (!agent)
+    return `${id.slice(0, 8)} is not listed by paseo (archived, or the roster lags a recycle)`;
+  const label = ROLE_LABEL[role];
+  if (
+    label !== undefined &&
+    (agent.labels?.team !== PROJECT.team || agent.labels?.role !== label)
+  )
+    return `${id.slice(0, 8)} does not carry the ${PROJECT.team} team and ${label} role label`;
+  if (agent.status !== 'closed') return null;
+  if (!unloaded)
+    return `${id.slice(0, 8)} is closed: a message would revive it`;
+  const awake = (agents as Listed[]).find(
+    (one) =>
+      one?.status !== 'closed' &&
+      one?.labels?.team === PROJECT.team &&
+      one.labels.role === (label ?? 'lead'),
+  );
+  if (awake)
+    return `${id.slice(0, 8)} is closed and the roster lags a recycle: ${String(awake.id).slice(0, 8)} is awake`;
+  return unloaded(id);
+}
+
+/**
+ * Why a message may not reload the unloaded session `id`, or null: `paseo
+ * inspect` must answer for that session and show it unarchived. The listing
+ * already leaves archived sessions out; this is the second look before a
+ * message wakes a session, and any doubt refuses.
+ */
+export function reloadProblem(run: Runner, id: string): string | null {
+  const answer = run('paseo', ['inspect', id, '--json']);
+  let body: { Id?: unknown; Archived?: unknown } | null = null;
+  if (answer.code === 0) {
+    try {
+      body = JSON.parse(answer.stdout);
+    } catch {
+      // Not JSON: refused below.
+    }
+  }
+  if (body?.Id !== id || typeof body.Archived !== 'boolean')
+    return `${id.slice(0, 8)} is unloaded, and paseo inspect could not show whether it is archived`;
+  if (body.Archived)
+    return `${id.slice(0, 8)} is archived: a message would revive it`;
+  return null;
+}
+
+export interface SendDeps {
+  run: Runner;
+  roster: Roster | null;
+  env: NodeJS.ProcessEnv;
+  out: (line: string) => void;
+  /** Add current owner decisions to a notice to the roster's desk. */
+  deskContext?: (id: string) => string;
+  /** A check-in can skip unloaded sessions and leave their wake rules unchanged. */
+  skipUnloaded?: boolean;
+  /**
+   * An urgent message (a stop order) replaces the session's running turn
+   * instead of waiting for it (issue 4387). Never to the desk.
+   */
+  interrupt?: boolean;
+  /**
+   * The recipient's running turn may be waiting for this message (a review
+   * verdict, issue 4652), so it joins that turn from an agent sender too:
+   * `queue` would hold it until the turn ends.
+   */
+  joinTurn?: boolean;
+  /** The clock for the turn age in the delivery line; defaults to Date.now. */
+  now?: () => number;
+}
+
+/**
+ * One desk serves every project of an installation, so a notice to it from a
+ * project starts with the project's id. Builders and reviewers belong to one
+ * project and need none.
+ */
+export function deskTag(role: string, env: NodeJS.ProcessEnv): string {
+  const project = env.FACTORY_PROJECT_ID;
+  return role === 'lead' && project ? `[${project}] ` : '';
+}
+
+/** 0 sent, 1 refused or failed, 2 a usage error. */
+export function sendToRole(
+  deps: SendDeps,
+  name: string,
+  message: string,
+  askerPrefix?: string,
+): { code: number; error?: string } {
+  const fail = (code: number, error: string) => {
+    deps.out(`crewmill send: ${error}`);
+    return { code, error };
+  };
+  // The retired release manager's names stay in ROLE_NAMES so that they are
+  // answered as retired, not as unknown.
+  const known = Object.keys(ROLE_NAMES)
+    .filter((one) => ROLE_NAMES[one] !== 'releaseManager')
+    .join(', ');
+  // A command-line name, or the role's own id: the fold and the collectors
+  // hold ids (backendB), and a notice to one must arrive too (issue 2760).
+  const lower = name.toLowerCase();
+  const retired = lower === 'citests' ? 'ci-tests' : lower;
+  if (isRetiredRole(retired)) return fail(2, `role "${retired}" is retired`);
+  const role = commandRole(name);
+  if (!role)
+    return fail(2, `unknown role "${name.slice(0, 40)}"; roles are ${known}`);
+  if (role === 'releaseManager')
+    return fail(1, 'the RM is retired, send to lead');
+  if (message.trim() === '') return fail(2, 'the message is empty');
+  if (message.startsWith('-'))
+    return fail(
+      2,
+      'the message may not start with "-" (paseo would read a flag)',
+    );
+  if (!deps.roster)
+    return fail(
+      1,
+      'the factory-home roster cannot be read: run crewmill roster',
+    );
+  // The desk is the owner's line: a builder or job that replaces its turn could
+  // drop a decision it is in the middle of.
+  if (deps.interrupt && role === 'lead')
+    return fail(
+      1,
+      'the lead is never interrupted: send it without --interrupt',
+    );
+  // Replacing another seat's turn drops its work in progress: only the owner
+  // shell or the roster's current lead session may order it, as for
+  // `crewmill seat` (G6 on #195). Both checks come before anything is asked of paseo.
+  if (deps.interrupt && !mayInterrupt(deps.env, deps.roster.lead))
+    return fail(
+      1,
+      '--interrupt is for the owner shell or the current lead session',
+    );
+  const named = deps.roster[role];
+  if (!named && !askerPrefix)
+    return fail(1, `the factory roster has no ${name} in its roster`);
+  const listing = deps.run('paseo', ['ls', '--json', '--background']);
+  let agents: unknown = null;
+  if (listing.code === 0) {
+    try {
+      agents = JSON.parse(listing.stdout);
+    } catch {
+      // Not JSON: refused below.
+    }
+  }
+  // A decision belongs to the session that asked. A later task in that role
+  // must never receive the answer or note.
+  let id = named;
+  if (askerPrefix) {
+    const matches = Array.isArray(agents)
+      ? (agents as Listed[]).filter(
+          (one) =>
+            typeof one?.id === 'string' &&
+            /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(one.id) &&
+            one.id.startsWith(askerPrefix),
+        )
+      : [];
+    if (!/^[0-9a-f]{8}$/.test(askerPrefix) || matches.length !== 1)
+      return fail(1, 'the asking session is not uniquely listed');
+    id = matches[0]!.id as string;
+  }
+  if (!id) return fail(1, `the factory roster has no ${name} in its roster`);
+  const problem = recipientProblem(
+    agents,
+    id,
+    role,
+    deps.skipUnloaded
+      ? undefined
+      : (unloaded) => reloadProblem(deps.run, unloaded),
+  );
+  if (problem) return fail(1, `not sent to ${name}: ${problem}`);
+  const context =
+    role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
+  const behavior = deps.interrupt
+    ? 'interrupt'
+    : deps.joinTurn
+      ? 'steer'
+      : sendBehavior(deps.env);
+  const sent = deps.run('paseo', [
+    'send',
+    id,
+    deskTag(role, deps.env) + message + context,
+    '--behavior',
+    behavior,
+    '--no-wait',
+  ]);
+  if (sent.code !== 0)
+    return fail(
+      1,
+      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : sent.stderr.trim().split('\n')[0]?.slice(0, 160) || 'no message'}`,
+    );
+  deps.out(
+    deliveryLine(
+      name,
+      id,
+      behavior,
+      (agents as Listed[]).find((one) => one?.id === id),
+      (deps.now ?? Date.now)(),
+      role !== 'lead',
+    ),
+  );
+  return { code: 0 };
+}

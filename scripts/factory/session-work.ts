@@ -1,0 +1,90 @@
+// What of its own a session still has running on this machine: archiving a
+// session ends its processes, so the recycle job waits for a running test.
+//
+// A process belongs to the session whose PASEO_AGENT_ID it or its nearest
+// parent carries. `ps -E` shows environments, which hold credentials: only that
+// one ID is read from them, and nothing of a command line leaves this module.
+import type { Runner } from './runner.ts';
+
+/** The commands that make a session busy, matched against arguments only. */
+const WORK: readonly [RegExp, string][] = [
+  [
+    /(^|[\s/])(crewmill|factory|factory\.ts) (release|staging-reset|factory-merge|landed)(\s|$)|(^|[\s/])(release|deploy)\.sh(\s|$)|(^|[\s/])gh pr merge(\s|$)/,
+    'a landing or deploy',
+  ],
+  [/scripts\/program\/heavy\.sh(\s|$)/, 'a heavy run'],
+  [/scripts\/program\/remote-test\.sh(\s|$)/, 'a remote test'],
+  [/(^|[/\s(])vitest(\.mjs)?([\s)]|$)/, 'a Vitest run'],
+  [/playwright(\/test)?(\/cli\.js)?\s+test(\s|$)/, 'a Playwright run'],
+  [/(^|\s)pr:check(\s|$)/, 'a pr:check run'],
+];
+
+/**
+ * An agent's own host process, whose arguments carry prompts and settings, and
+ * a tool shell, whose text can name any command it only waits for: the work
+ * itself runs as their children.
+ */
+const NOT_WORK = /^(\S*\/)?(claude|codex)(\s|$)|^(\S*\/)?(ba|z)?sh\s+-c(\s|$)/;
+
+export interface Work {
+  pid: number;
+  what: string;
+}
+
+const ROW = /^\s*(\d+)\s+(\d+)\s+(.*)$/;
+const ENV_ROW = /^\s*(\d+)\s+(.*)$/;
+
+/**
+ * What the session still runs, or `unread` when the processes or their
+ * environments cannot be read: `self`, a process of this user whose environment
+ * must show, is how that is known.
+ */
+export function sessionWork(
+  run: Runner,
+  agentId: string,
+  self: number = process.pid,
+): Work | null | 'unread' {
+  const plain = run('ps', ['-axww', '-o', 'pid=,ppid=,command=']);
+  const withEnv = run('ps', ['-axEww', '-o', 'pid=,command=']);
+  if (plain.code !== 0 || withEnv.code !== 0) return 'unread';
+  const processes = new Map<number, { parent: number; args: string }>();
+  for (const line of plain.stdout.split('\n')) {
+    const row = ROW.exec(line);
+    if (row)
+      processes.set(Number(row[1]), {
+        parent: Number(row[2]),
+        args: row[3]!.trimEnd(),
+      });
+  }
+  const environments = new Map<number, string>();
+  for (const line of withEnv.stdout.split('\n')) {
+    const row = ENV_ROW.exec(line);
+    if (!row) continue;
+    const args = processes.get(Number(row[1]))?.args;
+    if (args !== undefined && row[2]!.startsWith(`${args} `))
+      environments.set(Number(row[1]), row[2]!.slice(args.length));
+  }
+  if (!/ PATH=/.test(environments.get(self) ?? '')) return 'unread';
+  // Every ID the nearest environment with one shows: another value can quote
+  // an ID too, and in doubt the run counts for each, which only delays.
+  const owners = (pid: number) => {
+    const seen = new Set<number>();
+    for (let at = pid; at > 1 && !seen.has(at);) {
+      seen.add(at);
+      const ids = [
+        ...(environments.get(at) ?? '').matchAll(
+          / PASEO_AGENT_ID=([0-9a-f-]{36})(?= |$)/g,
+        ),
+      ].map((match) => match[1]);
+      if (ids.length) return ids;
+      at = processes.get(at)?.parent ?? 0;
+    }
+    return [];
+  };
+  for (const [pid, { args }] of processes) {
+    if (NOT_WORK.test(args)) continue;
+    const what = WORK.find(([pattern]) => pattern.test(args))?.[1];
+    if (what && owners(pid).includes(agentId)) return { pid, what };
+  }
+  return null;
+}

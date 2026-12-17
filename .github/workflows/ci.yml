@@ -1,0 +1,91 @@
+# Factory CI. A commit of main runs on the factory Mac only once this passed
+# (scripts/factory/update.sh).
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main, import]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  # Every commit of main gets its own verdict: update.sh reads it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  checks:
+    # Hermetic: the factory's own tests run against the example project in
+    # scripts/factory/example-project/ and need no other repository.
+    name: Typecheck, lint and tests
+    runs-on: ${{ vars.FACTORY_CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    steps:
+      - &check-fresh-slot
+        name: Verify fresh factory slot state
+        if: vars.FACTORY_CI_RUNNER != ''
+        run: |
+          for directory in /runner-work /runner-cache /runner-home; do
+            marker="$directory/.factory-ci-previous-job"
+            if [[ $(stat -f -c %T "$directory") != tmpfs || -e $marker || -L $marker ]]; then
+              echo "::error::Factory runner did not start with fresh tmpfs at $directory."
+              exit 1
+            fi
+            printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_JOB" > "$marker"
+            echo "Fresh tmpfs at $directory."
+          done
+          (
+            while :; do
+              df -B1 --output=used /runner-work /runner-cache |
+                awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }'
+              sleep 2
+            done
+          ) </dev/null >>"$RUNNER_TEMP/factory-slot-use" 2>&1 &
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check for project-specific names
+        run: |
+          python3 -I scripts/ci/check-project-names.py
+          python3 -B -m unittest discover -s scripts/ci -p test_project_names.py
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check tracked paths and contents for private details
+        env:
+          PRIVATE_SOURCE_REPOSITORY: ${{ github.event.repository.private && github.repository || '' }}
+        run: node scripts/ci/check-private-details.ts HEAD
+      - run: pnpm install --frozen-lockfile
+      - name: Run ShellCheck and actionlint
+        run: |
+          bash scripts/ci/install-static-analysis.sh "$RUNNER_TEMP/bin"
+          find scripts -type f -name '*.sh' -exec "$RUNNER_TEMP/bin/shellcheck" {} +
+          PATH="$RUNNER_TEMP/bin:$PATH" actionlint .github/workflows/*.yml
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm test
+      - &report-slot-use
+        name: Report factory slot resource use
+        if: always() && vars.FACTORY_CI_RUNNER != ''
+        run: |
+          df -B1 --output=used /runner-work /runner-cache |
+            awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }' >> "$RUNNER_TEMP/factory-slot-use"
+          awk '{ if ($1 > work) work = $1; if ($2 > cache) cache = $2 }
+               END { printf "Peak sampled work bytes: %.0f; peak sampled cache bytes: %.0f\n", work, cache }' "$RUNNER_TEMP/factory-slot-use"
+          if [[ -r /sys/fs/cgroup/memory.peak ]]; then
+            echo "Container peak memory bytes: $(cat /sys/fs/cgroup/memory.peak)"
+          fi
+  result:
+    name: Factory CI result
+    if: always()
+    needs: checks
+    runs-on: ${{ vars.FACTORY_CI_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - *check-fresh-slot
+      - name: Require the hermetic checks
+        env:
+          CHECKS: ${{ needs.checks.result }}
+        run: test "$CHECKS" = success
+      - *report-slot-use

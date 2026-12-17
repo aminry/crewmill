@@ -1,0 +1,57 @@
+# Sessions and recycling
+
+## Start team sessions in their own workspace
+
+Start team sessions from a shell with `env -u PASEO_AGENT_ID paseo run --workspace <workspace> ...` and use the configured team and role labels.
+Use a workspace in the team's existing Paseo project.
+When starting any seat by hand, check the team and role labels before sending it work.
+Paseo archives a session's children with their parent, and the factory uses those labels to recognize seats.
+The lead's `--cwd` launches once landed in the main checkout, while `--workspace` selected the intended checkout.
+
+## Check a session's work before acting on its status
+
+Check the handover, open PRs and any background runs before assigning more work or acting on a recycle notice.
+When two sessions share a role, compare their Paseo creation times and the factory roster before acting on the notice.
+An idle session can be waiting for checks, and a notice has named an older session after its replacement started.
+
+## Reconcile sessions after a daemon restart
+
+After a restart or power loss, compare Paseo's listing with the roster and check each open PR.
+The task runner replaces unloaded builders when it observes new work, and the standing-seat recycle path follows the handover.
+A daemon restart once left approved PRs waiting while their closed builders were absent from the idle report.
+
+## Hand over at a safe point
+
+Use `RECYCLE-OK <item> <YYYY-MM-DDTHH:MMZ>` as the first line, with one item token and the timestamp from `date -u +%Y-%m-%dT%H:%MZ`.
+Write it as the last action and remove it when taking up the handover.
+A time-only marker twice left a review seat waiting for a replacement, and a marker left by a predecessor made a new builder eligible for recycling.
+
+Check local processes before handing over a session or archiving it.
+Wait for active local checks and record any read-only monitor a successor needs to restore.
+Paseo archiving ended a builder's local monitor while the remote check kept running.
+
+## Hand back tasks that need another person
+
+If work ends waiting for the owner, post the question and options on the issue and send the decision to the desk through the existing decision route.
+The desk registers the owner question so it appears under **Waiting on you**.
+If your PR has landed and the rest belongs to another person, post the handoff on the issue with the PR and the remaining work.
+After posting either handoff, add the `blocked` label with the reason on the issue, run `crewmill-task release <issue>`, and end the session.
+While waiting on another change, write a line such as `Depends on: #123, PR #456` in your handover's current section or your last reply, so recycle can tell when both have closed.
+
+## Archive a retired workspace
+
+When retiring a seat for good, verify that its worktree is clean and its commits are saved, then archive both the session and the workspace without force.
+Check for other live agents and local changes before any bulk cleanup.
+An audit found dozens of workspaces still holding worktrees after the agents had been archived.
+
+## Reorient after Claude Code compaction
+
+When a seat appears in the factory home's `autocompact-roles`, the Claude Code hook resolves the Paseo role, names the checkout rules and handover, and asks the seat to check live state.
+The Paseo label distinguishes seats with the same `FACTORY_AGENT_ROLE`.
+The owner extended compaction after the trial showed it could preserve ongoing work without the startup cost of a fresh session.
+Use the checkout's current handover rules for providers with no Claude Code hook.
+
+## Check the recycle job's environment
+
+When a dry recycle reports `FACTORY_RECYCLE=off`, inspect the installed launchd job and `recycle.log` before concluding the job is disabled.
+The interactive dry run has its own environment and once reported recycling off while the installed job used `FACTORY_RECYCLE=on`.

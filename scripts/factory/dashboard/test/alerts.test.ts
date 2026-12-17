@@ -1,0 +1,410 @@
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { writeFixture } from '../fixture.ts';
+import { Alerts } from '../src/alerts.ts';
+import { createDashboard, type Dashboard } from '../src/http.ts';
+import type { AskView } from '../src/model.ts';
+import { MAX_SUBSCRIPTIONS, type Fetch } from '../src/push.ts';
+import * as push from '../src/push.ts';
+import { ASK_REMINDER_MS } from '../../issue-decisions.ts';
+import { Store } from '../src/store.ts';
+import type { FactoryState } from '../src/types.ts';
+import { NOW } from './fixtures/tonight.ts';
+import { testTempDir } from '../../../testing/temp-dir.ts';
+
+const here = import.meta.dirname;
+// A P-256 public key and auth secret a browser would send (RFC 8291's).
+const keys = {
+  p256dh:
+    'BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4',
+  auth: ['BTBZMqHH6r4', 'Tts7J_aSIgg'].join(''),
+};
+const phone = { endpoint: 'https://web.push.apple.com/phone', keys };
+const ask = (key: string, title = key) =>
+  ({
+    key,
+    title,
+    question: '',
+    from: 'lead',
+    options: [],
+    answerKind: 'choice',
+  }) as AskView;
+
+let dir: string;
+let sent: { url: string; status: number }[];
+let answer: number;
+const fetcher: Fetch = async (url) => {
+  sent.push({ url, status: answer });
+  return { status: answer };
+};
+const make = () =>
+  new Alerts({
+    keysPath: join(dir, 'push-keys.json'),
+    statePath: join(dir, 'push-state.json'),
+    subject: 'https://mac.example.ts.net',
+    fetcher,
+    log: () => {},
+  });
+
+beforeEach(() => {
+  dir = testTempDir('dash-alerts-');
+  sent = [];
+  answer = 201;
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('announcing asks', () => {
+  test('the first start takes the asks already open as known, and sends nothing', async () => {
+    const alerts = make();
+    alerts.announce([ask('ask:old')]);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    sent = [];
+    alerts.announce([ask('ask:old')]);
+    await alerts.pending;
+    expect(sent).toEqual([]);
+  });
+
+  test('a device that subscribes before the first look at the asks does not cause a burst', async () => {
+    const alerts = make();
+    alerts.subscribe(phone);
+    await alerts.pending;
+    sent = [];
+    // The asks open at the first announce are not news, whatever happened before.
+    alerts.announce([ask('ask:open-1'), ask('ask:open-2')]);
+    await alerts.pending;
+    expect(sent).toEqual([]);
+    // A later ask is.
+    alerts.announce([ask('ask:open-1'), ask('ask:open-2'), ask('ask:later')]);
+    await alerts.pending;
+    expect(sent).toHaveLength(1);
+    // And after a restart the first announce is not repeated either.
+    const again = make();
+    sent = [];
+    again.announce([ask('ask:open-1'), ask('ask:open-2'), ask('ask:later')]);
+    await again.pending;
+    expect(sent).toEqual([]);
+  });
+
+  test('a new ask goes once to every device, and a restart does not repeat it', async () => {
+    const alerts = make();
+    alerts.announce([]);
+    alerts.subscribe(phone);
+    alerts.subscribe({
+      ...phone,
+      endpoint: 'https://fcm.googleapis.com/fcm/send/mac',
+    });
+    await alerts.pending;
+    sent = [];
+    alerts.announce([ask('ask:new', 'Pick a direction')]);
+    alerts.announce([ask('ask:new', 'Pick a direction')]);
+    await alerts.pending;
+    expect(sent.map((item) => item.url).sort()).toEqual([
+      'https://fcm.googleapis.com/fcm/send/mac',
+      'https://web.push.apple.com/phone',
+    ]);
+    const again = make();
+    sent = [];
+    again.announce([ask('ask:new', 'Pick a direction')]);
+    await again.pending;
+    expect(sent).toEqual([]);
+  });
+
+  test('sends one title-only four-hour reminder per device, including across a restart', async () => {
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      const alerts = make();
+      alerts.announce([], NOW);
+      alerts.subscribe(phone);
+      alerts.subscribe({
+        ...phone,
+        endpoint: 'https://fcm.googleapis.com/fcm/send/mac',
+      });
+      const open = {
+        ...ask('ask:open', 'Pick a direction'),
+        since: new Date(NOW).toISOString(),
+        question: 'Private question',
+      };
+      const answered = { ...open, key: 'ask:answered' };
+      const withdrawn = { ...open, key: 'ask:withdrawn' };
+      alerts.announce([open, answered, withdrawn], NOW);
+      await alerts.pending;
+      deliver.mockClear();
+      alerts.announce([open], NOW + ASK_REMINDER_MS - 1);
+      expect(deliver).not.toHaveBeenCalled();
+      const restarted = make();
+      restarted.announce([open], NOW + ASK_REMINDER_MS);
+      await restarted.pending;
+      expect(deliver).toHaveBeenCalledTimes(2);
+      expect(deliver.mock.calls.map(([, message]) => message)).toEqual(
+        Array(2).fill({
+          title: 'Needs you',
+          body: 'Pick a direction (waiting 4h)',
+          tag: 'ask:open',
+          url: '/#brief',
+        }),
+      );
+      make().announce([open], NOW + ASK_REMINDER_MS + 1);
+      make().announce([], NOW + 2 * ASK_REMINDER_MS);
+      expect(deliver).toHaveBeenCalledTimes(2);
+    } finally {
+      deliver.mockRestore();
+    }
+  });
+
+  test('forgets a closed ask, so it would be announced if it opened again', async () => {
+    const alerts = make();
+    alerts.announce([ask('ask:a')]);
+    alerts.announce([]);
+    alerts.subscribe(phone);
+    await alerts.pending;
+    sent = [];
+    alerts.announce([ask('ask:a')]);
+    await alerts.pending;
+    expect(sent).toHaveLength(1);
+  });
+
+  test('drops a device its push service says is gone', async () => {
+    const alerts = make();
+    alerts.announce([]);
+    answer = 410;
+    alerts.subscribe(phone);
+    await alerts.pending;
+    expect(alerts.subscriptions).toEqual([]);
+    expect(
+      JSON.parse(readFileSync(join(dir, 'push-state.json'), 'utf8'))
+        .subscriptions,
+    ).toEqual([]);
+  });
+
+  test('takes at most a set number of devices', async () => {
+    const alerts = make();
+    for (let n = 0; n < MAX_SUBSCRIPTIONS; n++)
+      expect(
+        alerts.subscribe({
+          ...phone,
+          endpoint: `https://web.push.apple.com/${n}`,
+        }),
+      ).toBe('added');
+    expect(
+      alerts.subscribe({
+        ...phone,
+        endpoint: 'https://web.push.apple.com/one-more',
+      }),
+    ).toBe('full');
+    // The same device again only refreshes it.
+    expect(
+      alerts.subscribe({ ...phone, endpoint: 'https://web.push.apple.com/3' }),
+    ).toBe('added');
+    await alerts.pending;
+  });
+});
+
+describe('the routes', () => {
+  let dashboard: Dashboard;
+  let port: number;
+  let alerts: Alerts;
+
+  beforeEach(async () => {
+    writeFixture(join(dir, 'data'));
+    alerts = make();
+    dashboard = createDashboard({
+      store: new Store({
+        statePath: join(dir, 'data', 'state.json'),
+        logPath: join(dir, 'data', 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      }),
+      access: { localPort: 0 },
+      pollMs: 20,
+      publicDir: join(here, '../public'),
+      alerts,
+    });
+    ({ local: port } = await dashboard.listen({ local: 0, tailnet: 0 }));
+  });
+  afterEach(() => dashboard.close());
+
+  test('a folded desk incident sends one push across updates and restart', async () => {
+    alerts.subscribe(phone);
+    await alerts.pending;
+    sent = [];
+    const file = join(dir, 'data', 'state.json');
+    const snapshot = JSON.parse(readFileSync(file, 'utf8')) as FactoryState;
+    const incident = {
+      session: '12345678',
+      account: 'antigravity-claude',
+      until: new Date(NOW + 10 * 60_000).toISOString(),
+      observedAt: new Date(NOW).toISOString(),
+    };
+    const save = (fields: Record<string, unknown>) => {
+      snapshot.subjects!['agent:lead'] = {
+        kind: 'agent',
+        id: 'lead',
+        fields: { desk_limit: fields },
+      };
+      writeFileSync(file, JSON.stringify(snapshot));
+    };
+    save(incident);
+    await expect.poll(() => sent.length).toBe(1);
+    await alerts.pending;
+    save({
+      ...incident,
+      until: new Date(NOW + 11 * 60_000).toISOString(),
+      movedTo: 'claude',
+      movedAt: new Date(NOW).toISOString(),
+    });
+    await dashboard.close();
+    const again = make();
+    dashboard = createDashboard({
+      store: new Store({
+        statePath: file,
+        logPath: join(dir, 'data', 'events.jsonl'),
+        timeZone: 'America/Los_Angeles',
+        now: () => NOW,
+      }),
+      access: { localPort: 0 },
+      publicDir: join(here, '../public'),
+      alerts: again,
+    });
+    await again.pending;
+    expect(sent).toEqual([{ url: phone.endpoint, status: 201 }]);
+  });
+
+  function call(
+    path: string,
+    method: string,
+    body?: string,
+    headers: Record<string, string> = {},
+  ) {
+    return new Promise<{ status: number; body: string }>((done, fail) => {
+      const req = request(
+        {
+          host: '127.0.0.1',
+          port,
+          path,
+          method,
+          headers: { Host: `127.0.0.1:${port}`, ...headers },
+        },
+        (res) => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => (text += chunk));
+          res.on('end', () => done({ status: res.statusCode!, body: text }));
+        },
+      );
+      req.on('error', fail);
+      req.end(body);
+    });
+  }
+  const page = () => ({
+    Origin: `http://127.0.0.1:${port}`,
+    'Content-Type': 'application/json',
+  });
+
+  test('gives the public key to subscribe with', async () => {
+    const res = await call('/api/push/key', 'GET');
+    expect(JSON.parse(res.body)).toEqual({ publicKey: alerts.keys.publicKey });
+  });
+
+  test('turns alerts on for the page’s own request, and sends a first alert', async () => {
+    const res = await call(
+      '/api/push/subscribe',
+      'POST',
+      JSON.stringify(phone),
+      page(),
+    );
+    expect(res.status).toBe(201);
+    await alerts.pending;
+    expect(alerts.subscriptions).toEqual([phone]);
+    expect(sent.map((item) => item.url)).toEqual([phone.endpoint]);
+    const off = await call(
+      '/api/push/unsubscribe',
+      'POST',
+      JSON.stringify({ endpoint: phone.endpoint }),
+      page(),
+    );
+    expect(off.status).toBe(200);
+    expect(alerts.subscriptions).toEqual([]);
+  });
+
+  test('refuses a request from another origin, or with no Origin', async () => {
+    const body = JSON.stringify(phone);
+    expect(
+      (
+        await call('/api/push/subscribe', 'POST', body, {
+          ...page(),
+          Origin: 'http://evil.example',
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call('/api/push/subscribe', 'POST', body, {
+          ...page(),
+          Origin: `https://127.0.0.1:${port}`,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await call('/api/push/subscribe', 'POST', body, {
+          'Content-Type': 'application/json',
+        })
+      ).status,
+    ).toBe(403);
+    expect(alerts.subscriptions).toEqual([]);
+  });
+
+  test('refuses a form post, a large body, bad JSON and an unknown push service', async () => {
+    expect(
+      (
+        await call('/api/push/subscribe', 'POST', 'endpoint=x', {
+          ...page(),
+          'Content-Type': 'application/x-www-form-urlencoded',
+        })
+      ).status,
+    ).toBe(415);
+    expect(
+      (await call('/api/push/subscribe', 'POST', 'x'.repeat(5000), page()))
+        .status,
+    ).toBe(413);
+    expect(
+      (await call('/api/push/subscribe', 'POST', '{', page())).status,
+    ).toBe(400);
+    const evil = await call(
+      '/api/push/subscribe',
+      'POST',
+      JSON.stringify({ ...phone, endpoint: 'https://evil.example/x' }),
+      page(),
+    );
+    expect(evil.status).toBe(400);
+    expect(JSON.parse(evil.body).error).toMatch(/push service/);
+    expect(alerts.subscriptions).toEqual([]);
+  });
+
+  test('a POST anywhere else is still refused', async () => {
+    expect((await call('/api/views', 'POST', '{}', page())).status).toBe(405);
+    expect((await call('/', 'POST', '{}', page())).status).toBe(405);
+  });
+
+  test('serves the service worker and the manifest', async () => {
+    expect((await call('/sw.js', 'GET')).body).toContain(
+      "addEventListener('push'",
+    );
+    expect(
+      JSON.parse((await call('/manifest.webmanifest', 'GET')).body).display,
+    ).toBe('standalone');
+  });
+
+  test('names the app Crewmill in the page title and the manifest', async () => {
+    const manifest = JSON.parse(
+      (await call('/manifest.webmanifest', 'GET')).body,
+    );
+    expect(manifest.name).toBe('Crewmill');
+    const home = await call('/', 'GET');
+    expect(home.status).toBe(200);
+    expect(home.body).toContain('<title>Crewmill</title>');
+  });
+});

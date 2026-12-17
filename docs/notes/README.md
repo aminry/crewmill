@@ -1,0 +1,11 @@
+# Factory area notes
+
+- [Sessions and recycling](sessions.md)
+- [Messaging and reviews](messaging.md)
+- [Capacity and costs](capacity.md)
+- [Verification and maintenance](maintenance.md)
+- [Seat state, cutover and restore](seat-cutover.md)
+
+Each note records when it applies and why the practice exists.
+Add current operational knowledge here and keep live seat details in the private handover.
+A project's own rules and area knowledge live in its checkout, under the files its `.factory/project.yml` names (`task.rules` and `task.areas`).

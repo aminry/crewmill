@@ -1,0 +1,321 @@
+# Example project settings, read by the factory from the default branch.
+version: 1
+product:
+  repo: acme/shop
+  owner: acme
+  name: Acme Shop
+  base: main
+  paseoProject: shop
+  paseoProjectId: prj_0000000000000000
+  paseoWorktreeRoot: .paseo/worktrees
+  paseoWorktrees: .paseo/worktrees/a1b2c3d4
+  checkout: repo/shop
+  programDir: .superpowers/program
+  checkoutFromProgram: ../..
+  plansDir: docs/plans
+  inputScript: scripts/ci/factory-input.ts
+  teamDoc: docs/program/team.md
+  ledger: ledger.md
+  releaseLog: release-log.md
+  memoryDir: .claude/projects/-Users-me-repo-shop/memory
+  health:
+    production: https://shop.example.com/api/health
+    staging: https://staging.shop.example.com/api/health
+  workerPackage: '@shop/worker'
+  databases:
+    production: shop-prod
+    search: shop-search-prod
+    staging: shop-staging
+  labels:
+    role: 'role:'
+    size: 'size:'
+    wave: 'wave:'
+    epic: 'epic:'
+    type: 'type:'
+    task: type:task
+    epicType: type:epic
+    deferred:
+      - after-2b
+      - parked
+    blocked: blocked
+    trainPriority: train-priority
+    releaseCritical: release-critical
+    flaky: flaky
+    bug: bug
+    ready: ready
+    noTask: no-task
+    needsG6: needs-g6
+    risk: 'risk:'
+    taskSession: task
+  workflows:
+    ci: ci.yml
+    staging: staging.yml
+    productionSmoke: production-smoke.yml
+    reviewGates: review-gates.yml
+  reviewGates:
+    name: Review gates
+    appId: 6063463
+    carryName: Review carry
+  queueChecks:
+    - checks
+    - criterion-coverage
+    - Local browser tests
+  prCheck:
+    start: === pr:check v1 ===
+    end: === end pr:check ===
+  mergeQueue:
+    bot: mergify[bot]
+    branchPrefix: mergify/merge-queue/
+    variable: MERGE_QUEUE
+    value: mergify
+  trainLogIssue: 1
+builderSeats:
+  - role: backend-a
+    row: Backend A
+    key: backendA
+    label: backend
+  - role: backend-b
+    row: Backend B
+    key: backendB
+    label: backend
+  - role: frontend-a
+    row: Frontend A
+    key: frontendA
+    label: frontend
+  - role: frontend-b
+    row: Frontend B
+    key: frontendB
+    label: frontend
+  - role: frontend-c
+    row: Frontend C
+    key: frontendC
+    label: frontend
+  - role: frontend-d
+    row: Frontend D
+    key: frontendD
+    label: frontend
+  - role: frontend-e
+    row: Frontend E
+    key: frontendE
+    label: frontend
+  - role: backend-c
+    row: Backend C
+    key: backendC
+    label: backend
+  - role: platform-b
+    row: Platform B
+    key: platformB
+    label: platform
+  - role: realtime
+    row: Realtime
+    key: realtime
+    label: realtime
+  - role: platform
+    row: Platform
+    key: platform
+    label: platform
+  - role: design
+    row: Design
+    key: design
+    label: design
+project:
+  team: shop
+  ownerBranches:
+    - owner
+  costNoteMultiple: 3
+planId:
+  source: (?:0|2[a-z])-[A-Z][A-Z0-9]*-\d{2}
+  wave:
+    source: ^(?:0|2[a-z])$
+    flags: ''
+  taskWave:
+    source: ^(0|2[a-z])-
+    flags: ''
+  report: ^(0|2[a-f])-[A-Z][A-Z0-9]*-[0-9]{2}$
+  exact:
+    source: ^(?:0|2[a-z])-[A-Z][A-Z0-9]*-\d{2}$
+    flags: ''
+  coverageTask:
+    source: ^(?:0|2[a-f])-[A-Z][A-Z0-9]*-\d{2}$
+    flags: ''
+  coverageRefs:
+    source: \brefs:?[ \t]+([\w-]+(?:\.AC\d+)?(?:(?:[ \t]*,[ \t]*|[ \t]+and[ \t]+)(?:0|2[a-f])-[\w-]*(?:\.AC\d+)?)*)
+    flags: gi
+  title:
+    source: ^((?:0|2[a-z])-[A-Z][A-Z0-9]*-\d{2})\b
+    flags: ''
+  criterion:
+    source: ^((?:0|2[a-z])-[A-Z][A-Z0-9]*-\d{2})\.
+    flags: ''
+  words:
+    source: \b(?:0|2[a-z])-[A-Z][A-Z0-9]*-\d{2}\b
+    flags: g
+factoryPaths:
+  home: .local/share/crewmill
+  configDir: .config/crewmill
+  dashboardConfig: .config/crewmill/dashboard.json
+  heavySlots: shop-heavy
+  scratch: .cache/crewmill
+factoryJobPrefix: io.github.crewmill.
+retiredJobs:
+  - com.example.shop-notify
+dashboardName: Crewmill
+runner:
+  project: shop-ci
+  bakeProject: shop-ci-bake
+  userdataContext: shop-ci-fleet-userdata-v1
+  hosts:
+    - name: shop-ci-1
+      address: 192.0.2.11
+    - name: shop-ci-2
+      address: 192.0.2.12
+  rootCollectorHosts:
+    - shop-ci-1
+    - shop-ci-2
+  nightlyPool: shop-ci-1
+  fleetLabels:
+    train: shop-fleet-train
+    light: shop-fleet-light
+review:
+  g6Approval: g6-approved
+  roles:
+    g5:
+      label: reviewer
+      header: '### G5 review of #{number} at {head}'
+    g6:
+      label: security
+      header: g6-{verdict} {head}
+      verdicts:
+        APPROVE: approved
+        CHANGES: changes
+        WITHDRAWN: withdrawn
+  exempt:
+    - source: ^docs\/
+      flags: ''
+    - source: \.md$
+      flags: ''
+    - source: ^scripts\/factory\/(?:.+\/)?test\/
+      flags: ''
+    - source: ^scripts\/factory\/.+\.test\.ts$
+      flags: ''
+    - source: ^scripts\/factory\/(?:landings|status)\.ts$
+      flags: ''
+    - source: ^scripts\/factory\/dashboard\/src\/(?:format|model|types)\.ts$
+      flags: ''
+    - source: ^scripts\/factory\/dashboard\/public\/(?:dashboard\.css|icon[\w-]*\.png)$
+      flags: ''
+  scriptReadMarkdown:
+    - docs/program/team.md
+standing:
+  reviewer:
+    role: g5
+    title: G5 quality reviewer
+    handovers:
+      - g5-reviewer-2.md
+      - g5.md
+  security:
+    role: g6
+    title: G6 security reviewer
+    handovers:
+      - g6.md
+reportOnlyRoles:
+  - lead
+  - alpha-lead
+  - reviewer
+  - security
+  - g5-alpha
+  - g5-alpha-2
+retiredRoles:
+  - dispatcher
+  - ci-tests
+factory:
+  repo: acme/crewmill
+  label: Factory repo
+  base: main
+  reviewerLogin: acme-owner
+  reviewers:
+    g5:
+      name: G5
+      header:
+        source: "^\\s*### G5 (?:scoped )?(?:review|re-review|re-check|re-confirm|re-approve|re-approval) of #(?<number>\\d+) at (?<sha>[0-9a-f]{40})"
+        flags: ''
+      verdict:
+        approves:
+          source: ^APPROVE$
+          flags: ''
+        word:
+          source: \*\*(APPROVE|CHANGES|WITHDRAWN)
+          flags: ''
+    g6:
+      name: G6
+      header:
+        source: ^\s*(?:g6-approved|g6-(?<negative>changes|withdrawn)) (?<sha>[0-9a-f]{40})\b
+        flags: ''
+  requiredChecks:
+    - name: Factory CI result
+      app:
+        id: 15368
+        slug: github-actions
+  mergeMethod: squash
+  holdLabel: hold
+  landing:
+    issueRepo: acme/shop
+    fixLine:
+      source: "^Fixes: (?:acme\\/)?shop#([1-9]\\d*)$"
+      flags: ''
+task:
+  prefix: shop
+  rules: AGENTS.md
+  areas: docs/agents/README.md
+  notebookDir: docs/roles
+  startsPerTick: 12
+  # Allow twelve builders whether or not Codex has room: without Codex the
+  # extra builders start on the next route (owner 2026-12-13).
+  maxBuilderSessions: 12
+  maxBuilderSessionsWithoutAccount:
+    account: codex
+    limit: 12
+  waveOrder: [factory, ci-v2, alpha, 2b, 2a]
+  capabilities:
+    - name: ci-host-access
+      label: needs:host
+      slots: [platform]
+  # Post-landing measurements are tracked here; builders leave them as a comment, not a desk hold.
+  verificationIssue: 99
+  desk: lead
+  costSamples: 5
+usage:
+  pollMs: 300000
+  sessionPct: 85
+  weeklyPct: 90
+  weeklyPaceMarginPct: 15
+  reserved:
+    antigravity-gemini: [reviewer, security]
+resetRecipes:
+  database:
+    name: shop-staging
+    id: 00000000-0000-0000-0000-000000000000
+  environment: staging
+  recipes:
+    queue-day:
+      meter: Queue
+      counters:
+        - queue_messages_today
+    do-day:
+      meter: Durable Object time
+      counters:
+        - do_duration_gb_seconds_today
+      sharePattern: ^do_duration_share:(\d{4}-\d{2}-\d{2}):[0-9a-z-]+$
+      switch: do_duration_paused
+      guardSwitch: do_duration_guard_paused
+  never:
+    keys:
+      - do_duration_billed_today
+      - do_duration_guard_paused
+    prefixes:
+      - 'provider:'
+ops:
+  operatorCommands:
+    release: scripts/ops/release.sh
+  scheduled: []
+  watchProbes: []

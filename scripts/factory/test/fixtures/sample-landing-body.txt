@@ -1,0 +1,47 @@
+Consolidate the sample project's layout changes into one pull request.
+The earlier draft supplied the same candidate tree, and the review carries forward.
+
+## Verification
+
+- The sample's hosted checks passed on the earlier draft.
+- Issue 3496 remains open because it tracks a follow-up timing improvement.
+
+No-task: This bundle uses issue-level criteria.
+
+## Related issues
+
+Refs: issue 2705
+Refs: issue 2706
+Refs: issue 2707
+Refs: issue 2708
+Refs: issue 2709
+Refs: issue 2710
+Refs: issue 2711
+Refs: issue 2712
+Refs: issue 2713
+Refs: issue 2714
+Refs: issue 2715
+Refs: issue 2716
+Refs: issue 2717
+Refs: issue 2718
+Refs: issue 2719
+Refs: issue 2720
+Refs: issue 2721
+Refs: issue 2722
+Refs: issue 2723
+Refs: issue 2724
+Refs: issue 2755
+Refs: issue 2810
+Refs: issue 2825
+Refs: issue 2845
+Refs: issue 2846
+Refs: issue 2847
+Fixes: issue 2871
+Fixes: issue 2872
+Fixes: issue 3013
+Fixes: issue 3029
+Fixes: issue 3047
+Fixes: issue 3137
+Refs: issue 2725 (separate work)
+Refs: issue 2646
+Refs: issue 3021

@@ -1,0 +1,6 @@
+{
+  "home": ".local/share/old-factory",
+  "configDir": ".config/old-factory",
+  "jobPrefix": "com.acme.old-factory-",
+  "repo": "acme/old-factory"
+}

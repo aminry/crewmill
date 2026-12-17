@@ -1,0 +1,1234 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, test } from 'vitest';
+import type { Roster } from '../product.ts';
+import type { Runner } from '../runner.ts';
+import {
+  isJobFresh,
+  JOB_STALE_MIN,
+  lineKey,
+  notifyRoutes,
+  onlyKinds,
+  ownerRolesOf,
+  readJob,
+  ROUTES,
+  sendBehavior,
+  withoutRouted,
+} from '../watch-notify.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { PROJECT } from '../project.ts';
+
+const NOTIFY_EVERY_MIN = ROUTES['train-green-unmerged']!.everyMin;
+
+const LEAD = 'db9944b3-7b3c-404d-b1b3-86c34cd21375';
+const OWNER = 'a1b2c3d4-0000-4000-8000-00000000f00d';
+const PLATFORM = 'b2c3d4e5-0000-4000-8000-00000000cafe';
+const G6 = 'e5f6a7b8-0000-4000-8000-00000000dead';
+const G5 = 'c3d4e5f6-0000-4000-8000-00000000beef';
+const roster = {
+  lead: LEAD,
+  frontendA: OWNER,
+  platform: PLATFORM,
+  qualityReviewer: G5,
+  securityReviewer: G6,
+} as Roster;
+const GREEN = 'ACTION train-green-unmerged train:252 green 22';
+const LANDING = 'check the pull request and its queue state';
+const RECYCLE =
+  'at your next safe boundary, write RECYCLE-OK <item> <UTC time> as the first line of your handover and stop';
+const at = (minute: number) => new Date(Date.UTC(2026, 11, 2, 0, minute));
+
+const listing = (...agents: { id: string; role?: string; team?: string }[]) =>
+  JSON.stringify(
+    agents.map((agent) => ({
+      id: agent.id,
+      labels: { team: agent.team ?? PROJECT.team, role: agent.role },
+    })),
+  );
+const EVERYONE = [
+  { id: LEAD },
+  { id: OWNER, role: 'frontend-a' },
+  { id: PLATFORM, role: 'platform' },
+  { id: G5, role: 'reviewer' },
+  { id: G6, role: 'security' },
+];
+const LISTED = listing(...EVERYONE);
+/** Everyone listed but the sessions named. */
+const without = (...gone: string[]) => ({
+  code: 0,
+  stdout: listing(...EVERYONE.filter((agent) => !gone.includes(agent.id))),
+});
+
+const BLOCKED = 'ACTION pr-blocked pr:1585 blocked 2';
+
+function setup(
+  code = 0,
+  ls: { code: number; stdout: string } = { code: 0, stdout: LISTED },
+  behavior: 'queue' | 'steer' = 'queue',
+  ownerArchived = true,
+  env?: NodeJS.ProcessEnv,
+) {
+  const dir = testTempDir('shop-notify-');
+  const stateFile = join(dir, 'sent.json');
+  const jobFile = join(dir, 'job.json');
+  const sends: string[][] = [];
+  const out: string[] = [];
+  const run: Runner = (command, args) => {
+    expect(command).toBe('paseo');
+    if (args[0] === 'ls') return { ...ls, stderr: '' };
+    if (args[0] === 'inspect')
+      return {
+        code: 0,
+        stdout: JSON.stringify({ Id: args[1], Archived: ownerArchived }),
+        stderr: '',
+      };
+    sends.push(args);
+    return {
+      code,
+      stdout: '',
+      stderr: code ? 'Error: Failed to send message: no\nmore' : '',
+    };
+  };
+  const owners: Record<string, (keyof Roster)[]> = {
+    'pr:1585': ['frontendA'],
+    'pr:7': ['releaseManager'],
+    'pr:8': ['lead'],
+    'pr:10': ['qualityReviewer'],
+    'train:252': ['frontendA'],
+    'train:253': ['frontendA'],
+    'train:q3134': ['platform'],
+    'train:260': ['frontendA', 'platform'],
+  };
+  const send = (
+    lines: string[],
+    minute: number,
+    who: Roster | null = roster,
+    stopped?: ReadonlySet<string>,
+  ) =>
+    notifyRoutes(lines, {
+      ownerRoles: (subject) =>
+        owners[subject] ?? (/^train:3\d\d$/.test(subject) ? ['frontendA'] : []),
+      run,
+      now: at(minute),
+      stateFile,
+      jobFile,
+      behavior,
+      ...(env ? { env } : {}),
+      roster: who,
+      stopped,
+      out: (line) => out.push(line),
+    });
+  return { send, sends, out, stateFile, jobFile };
+}
+
+test("a train line goes to the member's owner, queued (never an interrupt), without waiting", () => {
+  const t = setup();
+  expect(t.send([GREEN], 0)).toEqual([GREEN]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      OWNER,
+      `WATCH: ${GREEN} | ${LANDING}`,
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+});
+
+test('the same train is sent at most once per 10 minutes, then again', () => {
+  const t = setup();
+  t.send([GREEN], 0);
+  t.send([GREEN], 2);
+  t.send([GREEN], NOTIFY_EVERY_MIN - 1);
+  expect(t.sends).toHaveLength(1);
+  t.send([GREEN], NOTIFY_EVERY_MIN);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('another train is its own subject, and two due lines go in one message', () => {
+  const t = setup();
+  t.send([GREEN], 0);
+  const second = 'ACTION train-green-unmerged train:253 green 6';
+  t.send([GREEN, second], 3);
+  expect(t.sends).toHaveLength(2);
+  expect(t.sends[1]![2]).toBe(`WATCH: ${second} | ${LANDING}`);
+  const both = setup();
+  both.send([GREEN, second], 0);
+  expect(both.sends).toHaveLength(1);
+  expect(both.sends[0]![2]).toBe(
+    `WATCH: ${GREEN} | ${LANDING} | ${second} | ${LANDING}`,
+  );
+});
+
+test('a line that is gone is forgotten, so it is sent at once if it comes back', () => {
+  const t = setup();
+  t.send([GREEN], 0);
+  t.send([], 1);
+  expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+  t.send([GREEN], 2);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('an idle builder is no line any more: the task runner keeps every slot busy (issue 3501)', () => {
+  expect(Object.hasOwn(ROUTES, 'builder-starved')).toBe(false);
+});
+
+test('a refused scratch root is raised once an hour at most', () => {
+  expect(ROUTES['scratch-root-refused']!.everyMin).toBe(60);
+});
+
+test('queue-draft-no-ci goes to the lead with dequeue/requeue guidance every 30 minutes', () => {
+  expect(ROUTES['queue-draft-no-ci']).toEqual({ to: 'lead', everyMin: 30 });
+  const t = setup();
+  const line = 'ACTION queue-draft-no-ci #2666 pr:2528 run:47890001';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]).toContain(LEAD);
+  const text = t.sends[0]!.join(' ');
+  expect(text).toContain(line);
+  expect(text).toContain('@mergifyio dequeue');
+  expect(t.send([line], 29)).toEqual([]);
+  expect(t.send([line], 30)).toEqual([line]);
+});
+
+test('a notice from a project of an installation with several goes to the desk with its id, and to a builder without', () => {
+  const env = { FACTORY_PROJECT_ID: 'blog' };
+  const lead = setup(0, undefined, 'queue', true, env);
+  const line = 'ACTION queue-draft-no-ci #2666 pr:2528 run:47890001';
+  expect(lead.send([line], 0)).toEqual([line]);
+  expect(lead.sends[0]![0]).toBe('send');
+  expect(lead.sends[0]![1]).toBe(LEAD);
+  expect(lead.sends[0]![2]).toMatch(
+    /^\[blog\] WATCH: ACTION queue-draft-no-ci/,
+  );
+  const builder = setup(0, undefined, 'queue', true, env);
+  expect(builder.send([GREEN], 0)).toEqual([GREEN]);
+  expect(builder.sends[0]![1]).toBe(OWNER);
+  expect(builder.sends[0]![2]).toBe(`WATCH: ${GREEN} | ${LANDING}`);
+  const single = setup();
+  single.send([line], 0);
+  expect(single.sends[0]![2]).toMatch(/^WATCH: /);
+});
+
+test('agent-closed goes to the lead every 30 minutes and re-alerts if its reasons change', () => {
+  expect(ROUTES['agent-closed']).toEqual({ to: 'lead', everyMin: 30 });
+  const t = setup();
+  const line = 'ACTION agent-closed agent:platform claim,heartbeat 5';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]).toContain(LEAD);
+  expect(
+    t.send(['ACTION agent-closed agent:platform claim,heartbeat 25'], 29),
+  ).toEqual([]);
+  expect(
+    t.send(['ACTION agent-closed agent:platform claim,heartbeat 35'], 30),
+  ).toEqual(['ACTION agent-closed agent:platform claim,heartbeat 35']);
+  expect(
+    t.send(['ACTION agent-closed agent:platform claim,pr,heartbeat 36'], 31),
+  ).toEqual(['ACTION agent-closed agent:platform claim,pr,heartbeat 36']);
+});
+
+test('factory release CI goes to the lead once per failed head and conclusion', () => {
+  const t = setup();
+  const block = (head: string) =>
+    `INCIDENT factory-release-ci factory:${head.repeat(40)} failure-from-123456789 0`;
+  expect(t.send([block('a')], 0)).toEqual([block('a')]);
+  expect(t.send([block('a')], 2)).toEqual([]);
+  expect(t.send([], 4)).toEqual([]);
+  expect(t.send([block('a')], 6)).toEqual([]);
+  expect(t.send([block('b')], 8)).toEqual([block('b')]);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+});
+
+test('a persistent roster refusal goes to the lead once until it clears', () => {
+  const t = setup();
+  const line = 'ACTION roster-refused roster:factory stale 3';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends[0]![1]).toBe(LEAD);
+  expect(t.send(['ACTION roster-refused roster:factory stale 5'], 2)).toEqual(
+    [],
+  );
+  expect(t.send([], 4)).toEqual([]);
+  expect(t.send([line], 8)).toEqual([line]);
+});
+
+test('only the kinds in the table are ever sent', () => {
+  expect(
+    Object.fromEntries(
+      Object.entries(ROUTES).map(([kind, route]) => [kind, route.to]),
+    ),
+  ).toEqual({
+    'smoke-red': 'lead',
+    'health-not-ok': 'lead',
+    'release-freeze-stale': 'lead',
+    'release-runner-wait': 'lead',
+    'nightly-overdue': 'lead',
+    'merge-bypass': 'lead',
+    'merge-bypass-unreadable': 'lead',
+    'app-product-checkout': 'lead',
+    'factory-release-ci': 'lead',
+    'collector-failing': 'lead',
+    'collector-stale': 'lead',
+    'agent-error': 'lead',
+    'ci-host-unreachable': 'lead',
+    'fleet-readiness-stale': 'lead',
+    'factory-idle': 'log',
+    'pr-waiting': 'owner',
+    'pr-conflict': 'owner',
+    'gate-budget': 'log',
+    'reset-over-cap': 'log',
+    'train-red-unclassified': 'log',
+    'rm-recycle-due': 'log',
+    'ask-open': 'lead',
+    'issue-no-seat': 'lead',
+    'job-failing': 'lead',
+    'review-waiting': 'reviewer',
+    'train-green-unmerged': 'owner',
+    'train-red': 'owner',
+    'train-stalled': 'owner',
+    'pr-blocked': 'owner',
+    'recycle-due': 'agent',
+    'main-push-red': 'lead',
+    'main-green-overdue': 'lead',
+    'main-revert': 'lead',
+    'review-gates-red': 'lead',
+    'queue-draft-no-ci': 'lead',
+    'staging-push-red': 'lead',
+    'quota-low': 'lead',
+    'duplicate-seat': 'lead',
+    'duplicate-session': 'lead',
+    'roster-refused': 'lead',
+    'agent-closed': 'lead',
+    'gate-recycle-ready': 'lead',
+    'scratch-root-refused': 'lead',
+    'backup-checkout-skipped': 'lead',
+    'failure-class-new': 'lead',
+    'hw-psu-ac': 'lead',
+    'hw-psu-state': 'lead',
+    'hw-psu-redundancy': 'lead',
+    'hw-sel-ac-lost': 'lead',
+    'hw-battery': 'lead',
+    'hw-battery-acked': 'lead',
+    'hw-sensors-stale': 'lead',
+    'hw-collector-stale': 'lead',
+    'hw-collector-failed': 'lead',
+    'hw-exporter-down': 'lead',
+    'nightly-red': 'platform',
+    'nightly-new-failure': 'platform',
+    'nightly-missing': 'platform',
+    'nightly-unreadable': 'platform',
+  });
+  const t = setup();
+  const lines = [
+    'ACTION unknown pr:1449 ready 300',
+    'a free text line, train-green-unmerged train:1 green 9',
+  ];
+  expect(t.send(lines, 0)).toEqual([]);
+  expect(t.sends).toEqual([]);
+});
+
+test("the job's --only routed is every kind in ROUTES, so a new route cannot be left out of the job", () => {
+  expect([...onlyKinds('routed')].sort()).toEqual(Object.keys(ROUTES).sort());
+  expect([...onlyKinds('train-red,x')]).toEqual(['train-red', 'x']);
+  const tick = readFileSync(
+    new URL('../watch/tick.sh', import.meta.url),
+    'utf8',
+  );
+  expect(tick).toContain('--only routed --notify');
+});
+
+test('from a launchd job (no agent sender) the send steers: queue is refused outside an agent', () => {
+  expect(sendBehavior({})).toBe('steer');
+  expect(sendBehavior({ PASEO_AGENT_ID: '' })).toBe('steer');
+  expect(sendBehavior({ PASEO_AGENT_ID: LEAD })).toBe('queue');
+  const t = setup(0, undefined, 'steer');
+  t.send([GREEN], 0);
+  expect(t.sends[0]).toEqual([
+    'send',
+    OWNER,
+    `WATCH: ${GREEN} | ${LANDING}`,
+    '--behavior',
+    'steer',
+    '--no-wait',
+  ]);
+});
+
+test('a failed send is not recorded, so the next run tries again', () => {
+  const t = setup(1);
+  expect(t.send([GREEN], 0)).toEqual([]);
+  expect(t.out.join('\n')).toContain(
+    'paseo send failed: Error: Failed to send message: no',
+  );
+  // Only the first line of the CLI's error reaches the log.
+  expect(t.out.join('\n')).not.toContain('more');
+  expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+  t.send([GREEN], 1);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('with no owner and no lead in the roster nothing is sent, and it says so', () => {
+  const t = setup();
+  expect(t.send([GREEN], 0, {} as Roster)).toEqual([]);
+  expect(t.send([GREEN], 1, null)).toEqual([]);
+  expect(t.sends).toEqual([]);
+  expect(t.out.join('\n')).toContain('the roster has no lead');
+});
+
+test('at most 8 lines in one message', () => {
+  const t = setup();
+  const many = Array.from(
+    { length: 11 },
+    (_, index) => `ACTION train-green-unmerged train:${300 + index} green 9`,
+  );
+  t.send(many, 0);
+  expect(t.sends[0]![2]!.match(/ACTION /g)).toHaveLength(8);
+  // The other three go on the next run, not lost.
+  t.send(many, 1);
+  expect(t.sends[1]![2]!.match(/ACTION /g)).toHaveLength(3);
+});
+
+test.each([
+  ['an archived lead (not listed by paseo ls)', without(LEAD, OWNER)],
+  [
+    'a closed lead and an owner confirmed archived by inspect',
+    {
+      code: 0,
+      stdout: JSON.stringify(
+        [LEAD, OWNER].map((id) => ({
+          id,
+          status: 'closed',
+          labels: { team: PROJECT.team, role: 'frontend-a' },
+        })),
+      ),
+    },
+  ],
+  ['a paseo ls that fails', { code: 1, stdout: '' }],
+  ['a paseo ls that is not JSON', { code: 0, stdout: 'nope' }],
+])('nothing is sent to %s, and it is logged, not recorded', (_, ls) => {
+  const t = setup(0, ls);
+  expect(t.send([GREEN], 0)).toEqual([]);
+  expect(t.sends).toEqual([]);
+  expect(t.out.join('\n')).toContain(
+    `not a listed ${PROJECT.team} lead session`,
+  );
+  expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+});
+
+test.each([
+  ['an archived session (not listed by paseo ls)', without(OWNER)],
+  [
+    'a listed session with another role',
+    { code: 0, stdout: listing({ id: LEAD }, { id: OWNER, role: 'platform' }) },
+  ],
+  [
+    'a listed session of another team',
+    {
+      code: 0,
+      stdout: listing(
+        { id: LEAD },
+        { id: OWNER, role: 'frontend-a', team: 'other' },
+      ),
+    },
+  ],
+  [
+    'a closed session confirmed archived by inspect',
+    {
+      code: 0,
+      stdout: JSON.stringify([
+        { id: LEAD, labels: { team: PROJECT.team } },
+        {
+          id: OWNER,
+          status: 'closed',
+          labels: { team: PROJECT.team, role: 'frontend-a' },
+        },
+      ]),
+    },
+  ],
+])(
+  "a line whose owner's role has %s goes to the lead instead, and says so",
+  (_, ls) => {
+    for (const line of [GREEN, BLOCKED]) {
+      const t = setup(0, ls);
+      expect(t.send([line], 0)).toEqual([line]);
+      expect(t.sends.map((call) => call[1])).toEqual([LEAD]);
+      expect(t.sends[0]![2]).toBe(
+        `WATCH: ${line} | no live owner session: ${line.split(' ')[2]}`,
+      );
+    }
+  },
+);
+
+test('defers an unloaded builder notice, retains it through a quiet pass, and excludes untrusted line text', () => {
+  const ls = {
+    code: 0,
+    stdout: JSON.stringify([
+      { id: LEAD, labels: { team: PROJECT.team } },
+      {
+        id: OWNER,
+        status: 'closed',
+        labels: { team: PROJECT.team, role: 'frontend-a' },
+      },
+    ]),
+  };
+  const t = setup(0, ls, 'queue', false);
+  t.send([`${GREEN} custom text outside the route identifier`], 0);
+  t.send([], 1);
+  expect(t.sends).toEqual([]);
+  expect(readJob(t.jobFile)?.deferred).toEqual([
+    {
+      agent: OWNER,
+      role: 'frontendA',
+      kind: 'train-green-unmerged',
+      subject: 'train:252',
+      at: at(0).toISOString(),
+    },
+  ]);
+});
+
+test.each([
+  ['still listed', roster],
+  ['removed from the roster', { ...roster, frontendA: undefined }],
+])(
+  'a stopped builder sends its retained and new notices to the lead when %s',
+  (_, stoppedRoster) => {
+    const ls = {
+      code: 0,
+      stdout: JSON.stringify([
+        { id: LEAD, labels: { team: PROJECT.team } },
+        {
+          id: OWNER,
+          status: 'closed',
+          labels: { team: PROJECT.team, role: 'frontend-a' },
+        },
+      ]),
+    };
+    const t = setup(0, ls, 'queue', false);
+    t.send([BLOCKED], 0);
+    expect(readJob(t.jobFile)?.deferred).toHaveLength(1);
+    const stopped = new Set(['frontend-a']);
+    t.send([BLOCKED, GREEN], 1, stoppedRoster, stopped);
+    t.send([BLOCKED, GREEN], 2, stoppedRoster, stopped);
+    expect(t.sends).toHaveLength(1);
+    expect(t.sends[0]?.slice(0, 2)).toEqual(['send', LEAD]);
+    expect(t.sends[0]?.[2]).toContain('pr-blocked pr:1585');
+    expect(t.sends[0]?.[2]).toContain('train-green-unmerged train:252');
+    expect(readJob(t.jobFile)?.deferred).toBeUndefined();
+  },
+);
+
+test('routes a stopped builder slot’s notice to the lead even if it is listed', () => {
+  const t = setup();
+  const line = 'ACTION train-green-unmerged train:q3134 green 22';
+  expect(t.send([line], 0, roster, new Set(['platform']))).toEqual([line]);
+  expect(t.sends.map((call) => call[1])).toEqual([LEAD]);
+});
+
+test('delivers a retained notice once when the same builder wakes on a separate message', () => {
+  const ls = {
+    code: 0,
+    stdout: JSON.stringify([
+      {
+        id: OWNER,
+        status: 'closed',
+        labels: { team: PROJECT.team, role: 'frontend-a' },
+      },
+    ]),
+  };
+  const t = setup(0, ls, 'queue', false);
+  expect(t.send([BLOCKED], 0)).toEqual([]);
+  ls.stdout = LISTED;
+  t.send([], 1);
+  t.send([], 2);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]?.slice(0, 2)).toEqual(['send', OWNER]);
+  expect(t.sends[0]?.[2]).toContain('pr-blocked pr:1585');
+  expect(readJob(t.jobFile)?.deferred).toBeUndefined();
+});
+
+test('a line with no builder role as its owner goes to the lead', () => {
+  // The retired release manager, the lead's own pull request, a reviewer's
+  // pull request, a train with no known member, and a pull request with no
+  // known role: each to the lead as ownerless, never to that session.
+  for (const line of [
+    'ACTION pr-blocked pr:7 blocked 2',
+    'ACTION pr-blocked pr:8 blocked 2',
+    'ACTION pr-blocked pr:10 blocked 2',
+    'ACTION train-red train:261 run:1 3 jobs:checks',
+    'ACTION pr-blocked pr:9 blocked 2',
+  ]) {
+    const t = setup();
+    expect(t.send([line], 0)).toEqual([line]);
+    expect(t.sends.map((call) => call[1])).toEqual([LEAD]);
+    // Not "no live owner session", which sent the lead looking for a dead one.
+    expect(t.sends.map((call) => call[2])).toEqual([
+      `WATCH: ${line} | no owner role named for ${line.split(' ')[2]}`,
+    ]);
+  }
+});
+
+test('Platform hears of its own queue draft', () => {
+  const line = 'ACTION train-red train:q3134 run:48157257384 1 jobs:x';
+  const t = setup();
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends.map((call) => call[1])).toEqual([PLATFORM]);
+});
+
+test("a train with members of two roles reaches each owner's session", () => {
+  const t = setup();
+  const line = 'ACTION train-stalled train:260 pending 50';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends.map((call) => call[1])).toEqual([OWNER, PLATFORM]);
+  // One of them is gone: its copy goes to the lead.
+  const half = setup(0, without(PLATFORM));
+  expect(half.send([line], 0)).toEqual([line]);
+  expect(half.sends.map((call) => call[1])).toEqual([OWNER, LEAD]);
+});
+
+test('a push run and a duplicate session go to the lead', () => {
+  for (const line of [
+    'ACTION main-push-red run:1 failed 0',
+    'ACTION staging-push-red run:2 failed 0',
+    'ACTION duplicate-session agent:frontend-a sessions 2',
+  ]) {
+    const t = setup();
+    expect(t.send([line], 0)).toEqual([line]);
+    expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+      [LEAD, `WATCH: ${line}`],
+    ]);
+  }
+});
+
+test('a recycle notice goes to the agent over the notice, asking for its RECYCLE-OK line', () => {
+  for (const [line, id] of [
+    ['ACTION recycle-due agent:frontend-a tokens 310 id:a1b2c3d4', OWNER],
+    ['ACTION recycle-due agent:g5 tokens 160 id:c3d4e5f6', G5],
+    ['ACTION recycle-due agent:platform tokens 260 id:unknown', PLATFORM],
+  ] as const) {
+    const t = setup();
+    expect(t.send([line], 0)).toEqual([line]);
+    expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+      [id, `WATCH: ${line} | ${RECYCLE}`],
+    ]);
+  }
+});
+
+test('a recycle notice that cannot reach that very session goes to the lead', () => {
+  const line = 'ACTION recycle-due agent:frontend-a tokens 310 id:a1b2c3d4';
+  for (const [text, ls] of [
+    // The roster names another session than the one over the notice.
+    [line.replace('a1b2c3d4', '0badcafe'), undefined],
+    // Its session is gone.
+    [line, without(OWNER)],
+    // No such role.
+    ['ACTION recycle-due agent:nobody tokens 310 id:a1b2c3d4', undefined],
+  ] as const) {
+    const t = setup(0, ls);
+    expect(t.send([text], 0)).toEqual([text]);
+    expect(t.sends.map((call) => call[1])).toEqual([LEAD]);
+  }
+});
+
+test('the owners of a subject: its pull request, or every member of its train', () => {
+  const pr = (role?: string) => ({ role, fields: {} });
+  const state = {
+    subjects: {
+      'pr:1': pr('frontend-a'),
+      'pr:2': pr('platform'),
+      'pr:3': pr('frontend-a'),
+      'pr:4': pr(),
+      'pr:5': pr('constructor'),
+      'train:9': { fields: { members: [1, 2, 3, 4, 5, 6] } },
+      'train:10': { fields: {} },
+      // A queue draft names the pull requests it checks; the rest are ahead.
+      'train:q12': { fields: { members: [1, 2], checking: [2] } },
+    },
+  };
+  expect(ownerRolesOf(state, 'train:9')).toEqual(['frontendA', 'platform']);
+  expect(ownerRolesOf(state, 'train:q12')).toEqual(['platform']);
+  expect(ownerRolesOf(state, 'pr:2')).toEqual(['platform']);
+  for (const subject of ['pr:4', 'pr:5', 'train:10', 'train:11', 'run:1'])
+    expect(ownerRolesOf(state, subject)).toEqual([]);
+});
+
+const RED =
+  'ACTION train-red train:253 run:46781108542 3 jobs:Unit_tests,Browser';
+
+test('a red train is sent at once and again every 30 minutes, not every 10', () => {
+  const t = setup();
+  expect(t.send([RED], 0)).toEqual([RED]);
+  t.send([RED], 10);
+  t.send([RED], 29);
+  expect(t.sends).toHaveLength(1);
+  t.send([RED], 30);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('a new run of the same red train is a new message at once', () => {
+  const t = setup();
+  t.send([RED], 0);
+  const rerun = RED.replace('46781108542', '46781999999');
+  t.send([rerun], 2);
+  expect(t.sends).toHaveLength(2);
+  expect(t.sends[1]![2]).toBe(`WATCH: ${rerun} | ${LANDING}`);
+});
+
+test('stalled with pending checks, then with no checks at all, are two messages', () => {
+  const t = setup();
+  t.send(['ACTION train-stalled train:253 pending 50'], 0);
+  t.send(['ACTION train-stalled train:253 no-ci 12'], 1);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('a low quota reaches the lead once for its limit window', () => {
+  const t = setup();
+  const line = (window: string, left: number) =>
+    `ACTION quota-low quota:github-rest resets-${window} ${left}`;
+  t.send([line('1842Z', 29)], 0);
+  t.send([line('1842Z', 3)], 2);
+  // Gone after the reset check failed once, and back: still the same window.
+  t.send([], 4);
+  t.send([line('1842Z', 3)], 90);
+  expect(t.sends).toHaveLength(1);
+  t.send([line('1942Z', 29)], 92);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('a push run that is red is sent once per 60 minutes', () => {
+  const t = setup();
+  const line = 'ACTION main-push-red run:46781108542 failed 0';
+  t.send([line], 0);
+  t.send([line], 59);
+  expect(t.sends).toHaveLength(1);
+  t.send([line], 60);
+  expect(t.sends).toHaveLength(2);
+});
+
+const lead = ['ACTION constructor x y 0', 'OK'];
+const routedLines = [
+  GREEN,
+  RED,
+  'ACTION train-stalled train:253 pending 50',
+  'ACTION main-push-red run:1 failed 0',
+  'ACTION staging-push-red run:2 failed 0',
+  'ACTION recycle-due agent:backend-a tokens 310',
+  'ACTION duplicate-session agent:backend-a sessions 2',
+  'ACTION failure-class-new train:253 class:18 3',
+  'ACTION train-red-unclassified train:253 red 20',
+  'ACTION ask-open for:lead old 300',
+  'INCIDENT health-not-ok env:production not-ok 0',
+  'ACTION rm-recycle-due agent:rm tokens 305',
+];
+const alive = (refused: string[] = []) => ({
+  at: at(0).toISOString(),
+  refused,
+});
+
+test("while the job is alive, the lead's watcher keeps its own escalations and loses every routed kind", () => {
+  expect(withoutRouted([...routedLines, ...lead], alive(), at(2))).toEqual(
+    lead,
+  );
+  // Every kind in the table is dropped, so a new route cannot reach the lead twice.
+  expect(
+    withoutRouted(
+      Object.keys(ROUTES).map((kind) => `ACTION ${kind} x y 0`),
+      alive(),
+      at(2),
+    ),
+  ).toEqual([]);
+});
+
+test('a routed line the job could not deliver stays for the lead (G6)', () => {
+  const t = setup(0, { code: 0, stdout: listing() });
+  t.send([GREEN], 0);
+  expect(t.sends).toEqual([]);
+  const job = readJob(t.jobFile)!;
+  expect(job.refused).toEqual(['train-green-unmerged train:252 green']);
+  expect(withoutRouted([GREEN, RED], job, at(1))).toEqual([GREEN]);
+  // A failed paseo send and an empty roster are refusals too.
+  const failed = setup(1);
+  failed.send([RED], 0);
+  expect(readJob(failed.jobFile)!.refused).toEqual([
+    'train-red train:253 run:46781108542',
+  ]);
+  const none = setup();
+  none.send([RED], 0, {} as Roster);
+  expect(readJob(none.jobFile)!.refused).toEqual([
+    'train-red train:253 run:46781108542',
+  ]);
+  // A delivered line is not refused.
+  const ok = setup();
+  ok.send([GREEN], 0);
+  expect(readJob(ok.jobFile)!.refused).toEqual([]);
+});
+
+test('a refused line stays for the lead although its minutes have changed since the tick', () => {
+  const t = setup(0, { code: 0, stdout: listing() });
+  t.send([RED], 0);
+  const later = RED.replace(' 3 jobs:', ' 9 jobs:');
+  expect(later).not.toBe(RED);
+  expect(withoutRouted([later, GREEN], readJob(t.jobFile), at(1))).toEqual([
+    later,
+  ]);
+  // A different run of the same train is a different line: the job delivered or never saw it.
+  const rerun = later.replace('46781108542', '46781999999');
+  expect(withoutRouted([rerun], readJob(t.jobFile), at(1))).toEqual([]);
+});
+
+test('a dead or never-run job hands every routed line back, and a dead one is reported (G5)', () => {
+  const lines = [...routedLines, ...lead];
+  // Never ran: nothing is dropped, and nothing is claimed about a job.
+  expect(withoutRouted(lines, null, at(0))).toEqual(lines);
+  // Ran, then stopped: the lead sees the lines and that the job is stale.
+  expect(withoutRouted(lines, alive(), at(JOB_STALE_MIN))).not.toContain(
+    'ACTION collector-stale collector:watch-job stale 10',
+  );
+  expect(withoutRouted(lines, alive(), at(JOB_STALE_MIN + 1))).toEqual([
+    ...lines,
+    'ACTION collector-stale collector:watch-job stale 11',
+  ]);
+  // Nothing routed to hand back: no noise about a quiet, dead job.
+  expect(withoutRouted(lead, alive(), at(60))).toEqual(lead);
+});
+
+test('the job records a tick even when no line is due, and an unreadable record counts as none', () => {
+  const t = setup();
+  t.send([], 5);
+  expect(readJob(t.jobFile)).toEqual({ at: at(5).toISOString(), refused: [] });
+  writeFileSync(t.jobFile, 'not json');
+  expect(readJob(t.jobFile)).toBeNull();
+  expect(readJob(`${t.jobFile}.missing`)).toBeNull();
+});
+
+test('a pull request the scheduler blocked goes to its owner, and says where the reason is', () => {
+  const t = setup();
+  expect(t.send([BLOCKED], 0)).toEqual([BLOCKED]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      OWNER,
+      `WATCH: ${BLOCKED} | your pull request: crewmill-task show pr:1585 says why`,
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Once per block: not again 2 minutes later, only after its interval.
+  t.send([BLOCKED], 2);
+  expect(t.sends).toHaveLength(1);
+  t.send([BLOCKED], ROUTES['pr-blocked']!.everyMin);
+  expect(t.sends).toHaveLength(2);
+});
+
+// The state word is the session, so a replaced gate is a new line (G5 on #1876).
+test('a gate that handed over reaches the lead at most hourly, and a new session at once', () => {
+  const t = setup();
+  const first = 'ACTION gate-recycle-ready agent:g5 id:c3d4e5f6 ready';
+  const next = 'ACTION gate-recycle-ready agent:g5 id:0a1b2c3d ready';
+  expect(t.send([first], 0)).toEqual([first]);
+  expect(t.send([first], 59)).toEqual([]);
+  expect(t.send([first], 60)).toEqual([first]);
+  expect(t.send([next], 61)).toEqual([next]);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [LEAD, `WATCH: ${first}`],
+    [LEAD, `WATCH: ${first}`],
+    [LEAD, `WATCH: ${next}`],
+  ]);
+});
+
+// The recycle job only reports a duplicate lead or reviewer: the lead is told
+// once for each older session, however long it stays (the lead, 2026-12-09).
+test('a duplicate seat reaches the lead once for each older session', () => {
+  const t = setup();
+  const first = 'ACTION duplicate-seat agent:lead id:c1111111 older';
+  const other = 'ACTION duplicate-seat agent:g5 id:c2222222 older';
+  expect(t.send([first], 0)).toEqual([first]);
+  expect(t.send([first], 60)).toEqual([]);
+  expect(t.send([first], 30 * 24 * 60)).toEqual([]);
+  // Gone and back (a restart of the job) is still the same duplicate.
+  t.send([], 31 * 24 * 60);
+  expect(t.send([first], 32 * 24 * 60)).toEqual([]);
+  expect(t.send([first, other], 32 * 24 * 60 + 1)).toEqual([other]);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [LEAD, `WATCH: ${first}`],
+    [LEAD, `WATCH: ${other}`],
+  ]);
+});
+
+const NIGHT = 'ACTION nightly-red run:47264090289 failed 0';
+const DUTY =
+  'your nightly duty (docs/OPERATIONS.md): file one flaky or bug issue, naming the spec file, for each failing test that has none';
+const DAY = 24 * 60;
+
+test('a red nightly goes to the Platform session, once for its run', () => {
+  const t = setup();
+  expect(t.send([NIGHT], 0)).toEqual([NIGHT]);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [PLATFORM, `WATCH: ${NIGHT} | ${DUTY}`],
+  ]);
+  t.send([NIGHT], 60);
+  t.send([NIGHT], 30 * DAY);
+  expect(t.sends).toHaveLength(1);
+  const newer = 'ACTION nightly-red run:48000000000 failed 0';
+  expect(t.send([newer], 30 * DAY + 2)).toEqual([newer]);
+  expect(t.sends).toHaveLength(2);
+});
+
+test('a red nightly that went and came back (a re-run) is not sent again, after any restart', () => {
+  const t = setup();
+  t.send([NIGHT], 0);
+  // The re-run is going, or GitHub could not be read: the line is gone for a
+  // while. Each tick is its own process, so only the file remembers.
+  t.send([], 2);
+  t.send([], 4);
+  expect(Object.keys(JSON.parse(readFileSync(t.stateFile, 'utf8')))).toEqual([
+    'nightly-red run:47264090289 failed',
+  ]);
+  expect(t.send([NIGHT], 90)).toEqual([]);
+  expect(t.sends).toHaveLength(1);
+});
+
+test('a new failure class reaches the lead once for each train it is news on', () => {
+  const t = setup();
+  const first = 'ACTION failure-class-new train:377 class:1920 3';
+  const second = 'ACTION failure-class-new train:379 class:1920 1';
+  t.send([first], 0);
+  t.send([first.replace(/3$/, '7')], 4);
+  // The line goes and comes back when the train closes and its age restarts.
+  t.send([], 30);
+  t.send([first.replace(/3$/, '0')], 31);
+  t.send([first], 26 * 60);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]![2]).toBe(`WATCH: ${first}`);
+  t.send([first, second], 26 * 60 + 1);
+  t.send([first, second], 26 * 60 + 2);
+  expect(t.sends).toHaveLength(2);
+  expect(t.sends[1]![2]).toBe(`WATCH: ${second}`);
+});
+
+test('a once-only send is forgotten after 90 days, so the record stays small', () => {
+  const t = setup();
+  t.send([NIGHT], 0);
+  t.send([], 90 * DAY);
+  expect(readFileSync(t.stateFile, 'utf8')).toContain('nightly-red');
+  t.send([], 90 * DAY + 1);
+  expect(JSON.parse(readFileSync(t.stateFile, 'utf8'))).toEqual({});
+});
+
+test.each([
+  'ACTION nightly-missing run:47264090289 stale 2161',
+  'ACTION nightly-unreadable workflow:ci stale 2161',
+])('%s reminds Platform once a day while it stands', (line) => {
+  const t = setup();
+  t.send([line], 0);
+  t.send([line], DAY - 1);
+  expect(t.sends).toHaveLength(1);
+  t.send([line], DAY);
+  expect(t.sends.map((call) => call[1])).toEqual([PLATFORM, PLATFORM]);
+});
+
+test('with no live Platform session the lead gets it as an INCIDENT line, IDs and numbers only', () => {
+  const t = setup(0, without(PLATFORM));
+  expect(t.send([NIGHT], 0)).toHaveLength(1);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [
+      LEAD,
+      'WATCH: INCIDENT nightly-red run:47264090289 failed 0 | no live Platform session',
+    ],
+  ]);
+  t.send([NIGHT], 60);
+  expect(t.sends).toHaveLength(1);
+});
+
+test("a Mergify queue draft's line points at the pull request's queue state", () => {
+  const t = setup();
+  const line = 'ACTION train-red train:q3134 run:47700000001 5 jobs:checks';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends.map((call) => call[1])).toEqual([PLATFORM]);
+  const sent = t.sends.map((call) => call[2]!);
+  expect(sent).toEqual([
+    `WATCH: ${line} | your pull request is in Mergify's queue (draft #3134): its page shows the queue state, and a dequeue after a failed draft is reported there`,
+  ]);
+  expect(sent.join('')).not.toContain('retired-merge');
+});
+
+test('a blocked pull request still goes to its live owner', () => {
+  const t = setup();
+  t.send([BLOCKED], 0);
+  expect(t.sends.map((call) => call[1])).toEqual([OWNER]);
+});
+
+test('a train whose owner session is gone leaves the line to the lead', () => {
+  const t = setup(0, without(OWNER));
+  t.send([GREEN], 0);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [LEAD, `WATCH: ${GREEN} | no live owner session: train:252`],
+  ]);
+});
+
+test('hardware incidents deduplicate across ticks/restarts, re-alert on count change, and repeat daily (issue 2582)', () => {
+  const t = setup();
+  const ac1 = 'INCIDENT hw-sel-ac-lost host:shop-ci-1 events 1';
+  const ac2 = 'INCIDENT hw-sel-ac-lost host:shop-ci-1 events 2';
+  const bat2 = 'INCIDENT hw-battery host:shop-ci-1 faults 2';
+  const bat3 = 'INCIDENT hw-battery host:shop-ci-1 faults 3';
+  const psu1 = 'INCIDENT hw-psu-ac host:shop-ci-1 fed 1';
+  const psu0 = 'INCIDENT hw-psu-ac host:shop-ci-1 fed 0';
+
+  // First sighting sends once to lead and persists in watch-notified.json.
+  expect(t.send([ac1, bat2, psu1], 0)).toEqual([ac1, bat2, psu1]);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]![1]).toBe(LEAD);
+  const saved = JSON.parse(readFileSync(t.stateFile, 'utf8')) as Record<
+    string,
+    string
+  >;
+  expect(Object.keys(saved).sort()).toEqual([
+    'hw-battery host:shop-ci-1 faults 2',
+    'hw-psu-ac host:shop-ci-1 fed 1',
+    'hw-sel-ac-lost host:shop-ci-1 events 1',
+  ]);
+
+  // Same host, kind, and count: suppressed until 24 h (across restarts).
+  expect(t.send([ac1, bat2, psu1], 60)).toEqual([]);
+  expect(t.send([ac1, bat2, psu1], 24 * 60 - 1)).toEqual([]);
+
+  // Count changes (new AC loss, new battery fault, second PSU lost) alert immediately.
+  expect(t.send([ac2, bat2, psu1], 24 * 60 - 1)).toEqual([ac2]);
+  expect(t.send([ac2, bat3, psu0], 24 * 60 - 1)).toEqual([bat3, psu0]);
+
+  // Unchanged open incident repeats after 24 h.
+  expect(t.send([ac2, bat3, psu0], 48 * 60 - 2)).toEqual([]);
+  expect(t.send([ac2, bat3, psu0], 48 * 60 - 1)).toEqual([ac2, bat3, psu0]);
+});
+
+test('hardware staleness incidents ignore elapsed seconds but alert on state change (issue 2582)', () => {
+  const t = setup();
+  const s1 = 'INCIDENT hw-sensors-stale host:shop-ci-1 stale 960';
+  const s2 = 'INCIDENT hw-sensors-stale host:shop-ci-1 stale 1080';
+  const missing = 'INCIDENT hw-sensors-stale host:shop-ci-1 missing 0';
+  const c1 = 'INCIDENT hw-collector-stale host:shop-ci-1 stale 905';
+  const c2 = 'INCIDENT hw-collector-stale host:shop-ci-1 stale 1200';
+
+  expect(lineKey(s1)).toBe('hw-sensors-stale host:shop-ci-1 stale');
+  expect(lineKey(c1)).toBe('hw-collector-stale host:shop-ci-1 stale');
+
+  expect(t.send([s1, c1], 0)).toEqual([s1, c1]);
+  // Elapsed seconds ticking up must NOT re-alert.
+  expect(t.send([s2, c2], 2)).toEqual([]);
+  expect(t.send([s2, c2], 60)).toEqual([]);
+  // State transition (stale -> missing) alerts immediately.
+  expect(t.send([missing, c2], 62)).toEqual([missing]);
+});
+
+test('withoutRouted strips delivered hw INCIDENT lines, keeps refused or non-ACTION/INCIDENT lines, and rejects future job timestamps', () => {
+  const ac1 = 'INCIDENT hw-sel-ac-lost host:shop-ci-1 events 1';
+  const health = 'INCIDENT health-not-ok env:production not-ok 0';
+  const note = 'NOTE hw-battery host:shop-ci-1 faults 2';
+
+  // Delivered hw INCIDENT is stripped from watch --all while watch-job is fresh.
+  expect(withoutRouted([ac1, health, note], alive(), at(2))).toEqual([note]);
+  // Refused hw INCIDENT stays for the lead's watcher.
+  const refused = alive(['hw-sel-ac-lost host:shop-ci-1 events 1']);
+  expect(withoutRouted([ac1, health], refused, at(2))).toEqual([ac1]);
+  // Future job timestamp is treated as not fresh (fail closed).
+  expect(isJobFresh({ at: at(10).toISOString(), refused: [] }, at(2))).toBe(
+    false,
+  );
+  expect(
+    withoutRouted([ac1], { at: at(10).toISOString(), refused: [] }, at(2)),
+  ).toEqual([ac1, 'ACTION collector-stale collector:watch-job stale 0']);
+
+  // Prototype keys never match ROUTES in lineKey or notifyRoutes (G6 N1).
+  const t = setup();
+  writeFileSync(
+    t.stateFile,
+    JSON.stringify({ 'constructor x y': at(0).toISOString() }),
+  );
+  expect(lineKey('ACTION constructor x y 0')).toBe('constructor x y');
+  expect(
+    t.send(
+      [
+        'ACTION constructor x y 0',
+        'INCIDENT toString x y 0',
+        'ACTION hasOwnProperty x y 0',
+      ],
+      1,
+    ),
+  ).toEqual([]);
+  expect(t.sends).toEqual([]);
+});
+
+test('backup-checkout-skipped routes to lead daily and re-alerts on a new backup day (issue 2455)', () => {
+  const t = setup();
+  const day1 = 'ACTION backup-checkout-skipped backup:2026-12-07 skipped 1';
+  const day2 = 'ACTION backup-checkout-skipped backup:2026-12-08 skipped 1';
+  expect(ROUTES['backup-checkout-skipped']).toEqual({
+    to: 'lead',
+    everyMin: 24 * 60,
+  });
+  expect(t.send([day1], 0)).toEqual([day1]);
+  expect(t.send([day1], 60)).toEqual([]);
+  expect(t.send([day1], 24 * 60)).toEqual([day1]);
+  expect(t.send([day2], 24 * 60 + 5)).toEqual([day2]);
+});
+
+test.each([
+  'ACTION smoke-red smoke:production failed 30',
+  'INCIDENT health-not-ok env:production not-ok 0',
+  'INCIDENT app-product-checkout app:product present 0',
+  'ACTION merge-bypass-unreadable variable stale 30',
+  'ACTION collector-failing collector:github failing 30',
+  'ACTION collector-stale collector:actions stale 20',
+  'ACTION agent-error agent:platform error 0',
+  'INCIDENT ci-host-unreachable host:ci down 0',
+  'INCIDENT job-failing job:com.acme.old-factory-cost stale 190',
+])('routes an incident once until recovery: %s', (line) => {
+  const t = setup();
+  t.send([line], 0);
+  t.send([line], 300);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(t.sends[0]![2]).toContain('INCIDENT');
+  t.send([], 301);
+  t.send([line], 302);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+});
+
+test('only the first finding for a merge-bypass commit and reason goes to the desk', () => {
+  const t = setup();
+  const line = 'INCIDENT merge-bypass commit:123456789abc no-review-gates 0';
+  t.send([line], 0);
+  t.send([], 120);
+  t.send([line], 122);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+});
+
+test.each([
+  'ACTION factory-idle factory:all idle 0',
+  'ACTION gate-budget gate:555 no-reset-yet 0',
+  'ACTION reset-over-cap ask:staging-reset-555-over open 10',
+  'ACTION train-red-unclassified train:253 red 20',
+  'ACTION rm-recycle-due agent:rm tokens 300',
+])('logs %s without waking any session', (line) => {
+  const t = setup();
+  t.send([line], 0);
+  t.send([line], 120);
+  expect(t.sends).toEqual([]);
+  expect(t.out).toEqual([`logged: ${line}`]);
+});
+
+test('sends overdue decisions to the desk', () => {
+  const t = setup();
+  t.send(['ACTION ask-open for:lead past-due 30'], 0);
+  expect(t.sends[0]!.slice(1, 3)).toEqual([
+    LEAD,
+    'WATCH: DECISION ask-open for:lead past-due 30',
+  ]);
+});
+
+test('a waiting PR goes only to its owning seat and is logged if it has none', () => {
+  const t = setup();
+  const waiting = 'ACTION pr-waiting pr:1585 ready 121';
+  t.send([waiting, 'ACTION pr-waiting pr:7 ready 121'], 0);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(t.out).toContain('logged: ACTION pr-waiting pr:7 ready 121');
+});
+
+test.each([
+  ['g5', G5],
+  ['g6', G6],
+])('review wait goes to %s once per head', (role, id) => {
+  const t = setup();
+  const line = (sha: string, age: number) =>
+    `ACTION review-waiting pr:1585 ${role}:${sha} ${age}`;
+  t.send([line('a'.repeat(40), 121)], 0);
+  t.send([line('a'.repeat(40), 351)], 230);
+  t.send([line('b'.repeat(40), 121)], 352);
+  expect(t.sends.map((send) => send[1])).toEqual([id, id]);
+});
+
+test('a stale fleet readiness incident reaches the lead and is deduplicated', () => {
+  const incident = 'INCIDENT fleet-readiness-stale fleet:ci stale 0';
+  const t = setup();
+  expect(t.send([incident], 0)).toEqual([incident]);
+  expect(t.send([incident], 1)).toEqual([]);
+  expect(t.sends).toEqual([
+    ['send', LEAD, `WATCH: ${incident}`, '--behavior', 'queue', '--no-wait'],
+  ]);
+});
+
+test('conflict notices require a bounded PR number and a full head', () => {
+  const t = setup();
+  const head = '1'.repeat(40);
+  expect(
+    t.send(
+      [
+        `ACTION pr-conflict pr:1585 ${head} 0 extra text`,
+        'ACTION pr-conflict pr:1585 deadbeef 0',
+        `ACTION pr-conflict pr:99999999999 ${head} 0`,
+      ],
+      0,
+    ),
+  ).toEqual([]);
+  expect(t.sends).toEqual([]);
+});
+
+test('an issue no builder can start goes to the lead once for each issue and label', () => {
+  const t = setup();
+  const line = 'ACTION issue-no-seat issue:4091 retired ci-tests';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      expect.stringContaining(
+        'WATCH: ACTION issue-no-seat issue:4091 retired ci-tests | no builder can start it',
+      ),
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Still there on every later tick, even after a day: not sent again.
+  expect(t.send([line], 2)).toEqual([]);
+  expect(t.send([line], 24 * 60)).toEqual([]);
+  expect(t.send([], 24 * 60 + 2)).toEqual([]);
+  expect(t.send([line], 24 * 60 + 4)).toEqual([]);
+  // Another label on the same issue, or another issue, is news.
+  expect(
+    t.send(['ACTION issue-no-seat issue:4091 retired dispatcher'], 24 * 60 + 6),
+  ).toEqual(['ACTION issue-no-seat issue:4091 retired dispatcher']);
+  expect(
+    t.send(['ACTION issue-no-seat issue:4092 no-seat alpha-site'], 24 * 60 + 8),
+  ).toEqual(['ACTION issue-no-seat issue:4092 no-seat alpha-site']);
+  expect(t.sends).toHaveLength(3);
+});
+
+test('an issue that needs a capability no slot has is told with its own hint', () => {
+  const t = setup();
+  const line = 'ACTION issue-no-seat issue:4097 capability needs-host';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends[0]![2]).toContain('no builder slot has a capability it needs');
+});
+
+test('an orphaned release freeze goes to the lead once as its age changes', () => {
+  const t = setup();
+  const finding =
+    'ACTION release-freeze-stale freeze:30000000-0000-4000-8000-000000000001 stale';
+  expect(t.send([`${finding} 7`], 0)).toEqual([`${finding} 7`]);
+  expect(t.send([`${finding} 8`], 1)).toEqual([]);
+  expect(t.sends).toHaveLength(1);
+  expect(t.sends[0]).toContain(LEAD);
+});
+
+test('the manual watch suppresses an already routed release-freeze finding and reports a stale watch job', () => {
+  const finding =
+    'ACTION release-freeze-stale freeze:30000000-0000-4000-8000-000000000001 stale 12';
+  const fresh = { at: '2026-12-12T18:00:00.000Z', refused: [] };
+  expect(
+    withoutRouted([finding], fresh, new Date('2026-12-12T18:01:00Z')),
+  ).toEqual([]);
+  expect(
+    withoutRouted([finding], fresh, new Date('2026-12-12T18:30:00Z')),
+  ).toEqual([finding, 'ACTION collector-stale collector:watch-job stale 30']);
+});
