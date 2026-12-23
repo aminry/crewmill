@@ -1117,6 +1117,14 @@ describe('what it refuses', () => {
           .filter((call) => call[1] === 'archive' && call[2] === OLD),
       ).toEqual([]);
       expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toHaveLength(1);
+      // Still stopped 31 minutes on: kept, not failed, and the 30 minutes start again.
+      const later = new Date(Date.parse(NOW) + 31 * 60_000);
+      t.deps.now = () => later;
+      expect(nextPass(t)).not.toBe('failed');
+      expect(t.out.join('\n')).not.toContain('could NOT be archived');
+      const kept = JSON.parse(readFileSync(pendingFile(t), 'utf8'));
+      expect(kept).toHaveLength(1);
+      expect(kept[0].at).toBe(later.toISOString());
     });
 
     test('a pending entry whose ID is not one Paseo names is dropped, never passed to paseo', () => {
@@ -2719,6 +2727,37 @@ describe('the workspace of a session (owner, 2026-12-06)', () => {
     expect(failed.out.join('\n')).toContain(
       `the old workspace ${OLD_WORKSPACE} ${RETRY_FAILED}`,
     );
+  });
+
+  test('a late finish whose old workspace fails to archive leaves that archive pending for the next pass', () => {
+    const t = setup({ archiveFails: true, checkoutElsewhere: true });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const pending = join(t.paths.root, 'recycle-pending-archives.json');
+    expect(JSON.parse(readFileSync(pending, 'utf8'))[0].owed.workspace).toBe(
+      OLD_WORKSPACE,
+    );
+    // The next pass archives the old session on its retry, but not its workspace.
+    const run = t.deps.run;
+    t.deps.run = (command, args, options) =>
+      command === 'paseo' && args[0] === 'archive'
+        ? { code: 0, stdout: '', stderr: '' }
+        : command === 'paseo' &&
+            args[0] === 'workspace' &&
+            args[1] === 'archive'
+          ? { code: 1, stdout: '', stderr: 'no' }
+          : run(command, args, options);
+    nextPass(t);
+    expect(t.out.join('\n')).toContain(
+      `the old workspace ${OLD_WORKSPACE} is not archived yet`,
+    );
+    const left = JSON.parse(readFileSync(pending, 'utf8'));
+    expect(left.map((one: { id: string }) => one.id)).toEqual([OLD_WORKSPACE]);
+    // The pass after checks it again (here a listed session runs in it, so it is kept).
+    nextPass(t);
+    expect(t.out).toContain(
+      `the old workspace ${OLD_WORKSPACE} is kept: session ${OLD.slice(0, 8)} runs in it now`,
+    );
+    expect(JSON.parse(readFileSync(pending, 'utf8'))).toEqual([]);
   });
 
   // G6 on #2135 (S3): if Paseo answers a create with the workspace the old session
@@ -6015,6 +6054,7 @@ describe('the capacity router (issue 3403)', () => {
     test.each([
       ['lands by itself before the next pass', 'late'],
       ["is archived by the next pass's retry", 'retry'],
+      ['lands after another slot took its claim', 'taken'],
     ] as const)(
       'a builder whose old-session archive %s gets its claim, PR owner and roster then',
       (_, lands) => {
@@ -6068,7 +6108,7 @@ describe('the capacity router (issue 3403)', () => {
           }
           if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
             const answer = runner(command, args, options);
-            return pass === 2 && lands === 'late'
+            return pass === 2 && lands !== 'retry'
               ? {
                   ...answer,
                   stdout: JSON.stringify({
@@ -6137,10 +6177,31 @@ describe('the capacity router (issue 3403)', () => {
         // The next pass finds it archived and finishes the replacement.
         pass = 2;
         t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+        if (lands === 'taken')
+          // The old session released the claim, and another slot claimed the issue.
+          record(t.paths, () => ({
+            by: 'backend-b:bbbbbbbb',
+            op: 'set',
+            subject: 'issue:2656',
+            fields: {
+              claimed_by: 'backend-b:bbbbbbbb',
+              claim_until: '2026-12-01T23:00:00Z',
+            },
+          }));
         t.out.length = 0;
         expect(recycle(t.deps, current(t.paths)), t.out.join('\n')).not.toBe(
           'failed',
         );
+        if (lands === 'taken') {
+          expect(t.out).toContain(
+            'issue:2656: the claim was NOT handed over (the claim is now held by backend-b:bbbbbbbb)',
+          );
+          expect(
+            current(t.paths).subjects['issue:2656'].fields.claimed_by,
+          ).toBe('backend-b:bbbbbbbb');
+          expect(edits).toBe(0);
+          return;
+        }
         expect(t.out).toContain(
           lands === 'late'
             ? 'backend-a: the old session 3c7d9fd3 was archived late: its archive call failed (The operation timed out)'

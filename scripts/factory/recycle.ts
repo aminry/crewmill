@@ -2074,6 +2074,7 @@ function finishReplacement(
   now: Date,
   roster: Roster,
   last: Record<string, string>,
+  late = false,
 ): { complete: boolean } {
   const { role, next: created, quietRetry } = owed;
   const slot = isBuilderRole(role);
@@ -2111,6 +2112,11 @@ function finishReplacement(
             held.fields.claimed_at !== quietRetry.claimedAt)
         )
           return { skip: 'the claim changed before the handover' };
+        // A later pass hands over only the old session's claim or a free one.
+        const holding =
+          held?.state === 'open' ? claimAlive(held, now, live) : null;
+        if (late && holding !== null && holding !== claimWriter(role, old))
+          return { skip: `the claim is now held by ${holding}` };
         const holder = claimWriter(role, created);
         const at = stamp(now);
         return {
@@ -2222,8 +2228,15 @@ function settlePendingArchives(
       `${one.what} is archived: finishing its replacement by ${one.owed.next.slice(0, 8)}`,
     );
     if (
-      !finishReplacement(deps, one.id, one.owed, now, roster, lastTimes(deps))
-        .complete
+      !finishReplacement(
+        deps,
+        one.id,
+        one.owed,
+        now,
+        roster,
+        lastTimes(deps),
+        true,
+      ).complete
     ) {
       fail(
         deps,
@@ -2234,7 +2247,11 @@ function settlePendingArchives(
   };
   for (const one of list) {
     if (one.owed && stopped.has(one.owed.role)) {
-      wait(one, 'its seat is stopped');
+      // Untouched, with no age cap: the 30 minutes start again once the seat runs.
+      const reason = `${one.what} is not archived yet: its seat is stopped; the next pass checks it again${owedText(one.owed)}`;
+      deps.out(`waiting: ${reason}`);
+      deps.pending?.push(reason);
+      left.push({ ...one, at: now.toISOString() });
       continue;
     }
     const done = isArchived(deps, one.kind, one.id);
@@ -2273,7 +2290,12 @@ function settlePendingArchives(
     }
     failed(one, `${one.said}, and its retry on the next pass failed too`);
   }
-  writePendingArchives(deps, left);
+  // A late finish can leave archives of its own pending (its old workspace): keep them.
+  const settled = new Set(list.map((one) => `${one.kind}:${one.id}`));
+  const added = readPendingArchives(deps).filter(
+    (one) => !settled.has(`${one.kind}:${one.id}`),
+  );
+  writePendingArchives(deps, [...left, ...added]);
   return archived;
 }
 
