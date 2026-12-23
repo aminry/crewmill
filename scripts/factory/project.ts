@@ -139,6 +139,44 @@ export const BROWSER_REPORT_JOBS: readonly RegExp[] = (
   config.product.browserReportJobs ?? []
 ).map((spec, i) => regexp(spec, `product.browserReportJobs[${i}]`));
 
+const ci = config.product.ci ?? {};
+
+/**
+ * The product's CI job and step names (`product.ci`), compiled. An unset
+ * field is empty or undefined: the factory then knows no such job or step.
+ * The CI readers (ci-jobs.ts, queue-runs.ts, main-safety-github.ts) do not
+ * read it yet: a project lands its values first, and a later change switches
+ * them over, so no installation reads a project without its values.
+ */
+export const PRODUCT_CI = {
+  rollUps: new Map<string, RegExp>(
+    (ci.rollUps ?? []).map(({ job, reports }, i) => [
+      job,
+      regexp(reports, `product.ci.rollUps[${i}].reports`),
+    ]),
+  ),
+  noVerdictJobs: (ci.noVerdictJobs ?? []).map((spec, i) =>
+    regexp(spec, `product.ci.noVerdictJobs[${i}]`),
+  ),
+  queuePropagation: (ci.queuePropagation ?? []).map(
+    ({ job, step, producers, browserReports }, i) => ({
+      job,
+      step,
+      producers: [
+        ...producers.map((spec, n) =>
+          regexp(spec, `product.ci.queuePropagation[${i}].producers[${n}]`),
+        ),
+        ...(browserReports ? BROWSER_REPORT_JOBS : []),
+      ],
+    }),
+  ),
+  resultJob: ci.resultJob,
+  pathsJob: ci.pathsJob,
+  equivalentCheckoutStep: ci.equivalentCheckoutStep,
+  laneSelector: ci.laneSelector,
+  fullRunInputs: ci.fullRunInputs ?? [],
+} as const;
+
 export const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
