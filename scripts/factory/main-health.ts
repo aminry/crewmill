@@ -1,14 +1,21 @@
-// Stop the line when full CI on main stays red (product issue 4874).
+// Stop the line when full CI on main stays red.
 // Every full run on main (nightly, safety net, release) feeds one state,
-// `main-health.json`: green, red or unknown. While red, the factory starts no
-// new product task (task-runner.ts), one standing issue records the streak, and
-// the watch tells the lead. Merges are not frozen. A project opts in with
+// `main-health.json`: green, red or unknown. A severe red pauses affected
+// product task starts for at most two hours (task-runner.ts), one standing
+// issue records the streak, and the watch tells the lead. A project opts in with
 // `mainHealth` in its `.factory/project.yml`.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
 import { appendLines, ensureRoot, type Paths } from './log.ts';
-import { eventProblem, stamp } from './schema.ts';
+import { eventProblem, stamp, textProblem } from './schema.ts';
+import {
+  pauseScope,
+  scopeGap,
+  safeJobName,
+  type PauseScope,
+  type parseTestAreas,
+} from './main-health-areas.ts';
 
 export const HEALTH_SUBJECT = 'ref:main-health';
 export const MAIN_RED_LABEL = 'main-red';
@@ -16,6 +23,10 @@ export const STANDING_TITLE = 'Main full CI red';
 export const STANDING_MARKER = '<!-- factory-main-health -->';
 
 const HOUR = 3_600_000;
+export const PAUSE_MS = 2 * HOUR;
+const CONTAINMENT_LIMIT = 5;
+// Watch remembers a once-only send for 90 days. Stop offering these earlier.
+const LIFT_NOTICE_MS = 30 * 24 * HOUR;
 const POLL_MS = 10 * 60_000;
 /** Issues filed during a streak are found within this, without a list on every tick. */
 const SYNC_MS = 30 * 60_000;
@@ -39,11 +50,18 @@ const LINKS = 3;
 const ISSUES_SHOWN = 5;
 /** A run whose jobs cannot be read holds the judgement for this long. */
 const UNREAD_WAIT_MS = 2 * HOUR;
+/**
+ * A completed attempt whose retry never starts within 60 minutes of attempt
+ * completion (`FullRun.updated`) falls back to its attempt-1 verdict.
+ */
+export const RETRY_WAIT_MS = HOUR;
 
 export type RunKind = 'safety net' | 'nightly' | 'release';
 
 export interface FullRun {
   id: number;
+  /** The current workflow run attempt, when supplied by Actions. */
+  attempt?: number;
   kind: RunKind;
   sha: string;
   created: string;
@@ -64,13 +82,21 @@ export interface FailedCheck {
 }
 
 export interface RunRecord extends FullRun {
-  /** `skip`: a successful run that ran no suites, such as a duplicate nightly. */
+  /**
+   * `skip`: a run that says nothing of main: a successful run that ran no
+   * suites, such as a duplicate nightly, or one that failed only on the
+   * Actions budget or artifact quota.
+   */
   verdict: 'green' | 'red' | 'skip';
   tests: FailedTest[];
   checks: FailedCheck[];
-  /** Every failure of the run is in `tests` or `checks`: none went unread. */
+  /** Every non-infra failure is accounted for in `tests` or `checks`. */
   whole?: boolean;
-  /** The log or the report could not be read yet: read the run again. */
+  /** Jobs whose failure or missing evidence is still unexplained. */
+  unreadJobs?: string[];
+  /** Jobs explicitly marked infra for their latest attempt. */
+  infraJobs?: string[];
+  /** Evidence is not yet readable or a retry is pending: read the run again. */
   unread?: boolean;
 }
 
@@ -80,6 +106,11 @@ export interface Quarantined {
   title?: string;
   /** The last day (UTC, YYYY-MM-DD) the entry holds. */
   expires: string;
+  /** The main-red marker contributes to the containment threshold. */
+  reason?: string;
+  /** The tracking issue, and the role that owns the fix. */
+  issue?: number;
+  owner?: string;
 }
 
 export interface FailingTest extends FailedTest {
@@ -120,12 +151,28 @@ interface Labelled {
   [issue: string]: string[];
 }
 
+interface Pause {
+  until: number;
+  scope: PauseScope | null;
+  run?: number;
+  files: string[];
+  count: number;
+  mainRedQuarantines?: number;
+  unreadJobs?: number;
+  unknownCoverage?: boolean;
+}
+
 export interface HealthState extends Health {
   checked: number;
   records: RunRecord[];
   oldest?: string;
   /** What the events log last said about pausing starts. */
   recorded?: boolean;
+  recordedPause?: string;
+  /** Retained through a red streak so a poll cannot renew the two-hour pause. */
+  pause?: Pause;
+  /** Retained after green so the routed watch can deliver a missed lift. */
+  lifts?: Omit<Pause, 'scope'>[];
   standing?: Standing;
   /** The last quarantine list that could be read. */
   quarantine?: Quarantined[];
@@ -134,11 +181,18 @@ export interface HealthState extends Health {
   synced?: { at: number; key: string };
 }
 
+export interface RecordContext {
+  /** A newer eligible full run already has a non-skip verdict (green or red). */
+  newerJudged?: boolean;
+  /** A newer eligible full run could not be read on this tick and is still held. */
+  newerUnread?: boolean;
+}
+
 export interface HealthGitHub {
   /** The completed full runs on main, or null when the list cannot be read. */
   runs(): FullRun[] | null;
   /** One run's verdict and failures, or null to read it again later. */
-  record(run: FullRun): RunRecord | null;
+  record(run: FullRun, context?: RecordContext): RunRecord | null;
   quarantine(): Quarantined[] | null;
   /** The open issues that can track a red: flakes and bugs. */
   openIssues(): OpenIssue[] | null;
@@ -193,6 +247,26 @@ export function engineOf({ suite, project }: FailedTest): string {
   return /(firefox|webkit)/.exec(project)?.[1] ?? 'chromium';
 }
 
+/**
+ * The names a quarantine entry may give the unit suite's project. A unit
+ * failure carries no project (main-safety-github.ts checkedSpec), but a list
+ * may name the unit engine or its runner; such an entry matches only a test
+ * without a project, and counts as one identity with an entry that omits it.
+ */
+const UNIT_PROJECTS: ReadonlySet<string> = new Set(['unit', 'vitest']);
+
+const entryProject = (entry: Quarantined) =>
+  entry.project !== undefined && UNIT_PROJECTS.has(entry.project)
+    ? null
+    : entry.project;
+
+function projectMatches(entry: Quarantined, test: FailedTest): boolean {
+  const project = entryProject(entry);
+  if (project === undefined) return true;
+  if (project === null) return test.project === undefined;
+  return project === test.project;
+}
+
 export function quarantinedTest(
   test: FailedTest,
   list: readonly Quarantined[],
@@ -203,11 +277,33 @@ export function quarantinedTest(
     (entry) =>
       entry.file === test.file &&
       entry.expires >= today &&
-      (entry.project === undefined || entry.project === test.project) &&
+      projectMatches(entry, test) &&
       (entry.title === undefined ||
         entry.title === test.title ||
         test.title.endsWith(' › ' + entry.title)),
   );
+}
+
+/** Count each active main-red quarantine identity once, regardless of its
+ * expiry metadata or whether a current full run still executes that test. */
+function activeMainRedQuarantine(
+  list: readonly Quarantined[],
+  now: Date,
+): Quarantined[] {
+  const today = now.toISOString().slice(0, 10);
+  const distinct = new Map<string, Quarantined>();
+  for (const entry of list) {
+    if (entry.reason === 'main-red' && entry.expires >= today)
+      distinct.set(
+        JSON.stringify([
+          entry.file,
+          entryProject(entry) ?? null,
+          entry.title ?? null,
+        ]),
+        entry,
+      );
+  }
+  return [...distinct.values()];
 }
 
 export const hoursSince = (since: string | undefined, now: Date) =>
@@ -218,6 +314,17 @@ export const hoursSince = (since: string | undefined, now: Date) =>
 /** Oldest first; a dispatch's commit is main's head at its creation. */
 const byStart = (a: RunRecord, b: RunRecord) =>
   Date.parse(a.created) - Date.parse(b.created) || a.id - b.id;
+
+/** The reader's unread jobs are unresolved coverage, even when the tests it
+ * did read are quarantined. Older partial records may have no job names. */
+function coverageGaps(streak: readonly RunRecord[]) {
+  return {
+    jobs: [...new Set(streak.flatMap((run) => run.unreadJobs ?? []))].sort(),
+    unknown: streak.some(
+      (run) => run.whole === false && run.unreadJobs === undefined,
+    ),
+  };
+}
 
 /** The health the recorded runs show. Red holds until a later green full run. */
 export function evaluate(
@@ -230,6 +337,7 @@ export function evaluate(
     'status' | 'reasons' | 'redSince' | 'lastGreen' | 'streak'
   >,
 ): Health {
+  const mainRed = activeMainRedQuarantine(quarantine, now);
   // A red run whose every failure was read, is quarantined and left no check
   // behind is as good as green: quarantining the culprit must unblock starts.
   const verdictOf = (run: RunRecord) =>
@@ -248,7 +356,10 @@ export function evaluate(
   const streak = ordered.slice(greenAt + 1);
   // Red holds until a green run that started no earlier than every run of the
   // red streak: an older run that passes late says nothing about main now.
+  // A green run also cannot clear broad active main-red quarantines, and so
+  // does not start a fresh pause window while those failures remain.
   const cleared =
+    mainRed.length <= CONTAINMENT_LIMIT &&
     green !== undefined &&
     green.id !== previous.lastGreen?.id &&
     previous.streak.every((run) => byStart(run, green) <= 0);
@@ -296,10 +407,24 @@ export function evaluate(
     reasons.push(
       `${repeated} test${repeated === 1 ? '' : 's'} failed in full runs on ${REPEAT_COMMITS} or more commits`,
     );
+  const total = failing.size + mainRed.length;
+  if (total > CONTAINMENT_LIMIT)
+    reasons.push(
+      mainRed.length
+        ? `${total} distinct failures (${failing.size} unquarantined tests and ${mainRed.length} active main-red quarantines)`
+        : `${failing.size} distinct tests failed outside quarantine`,
+    );
   if (checks.size)
     reasons.push(
       `budget or coverage check failed: ${[...new Set([...checks.values()].map(({ step }) => step))].join(', ')}`,
     );
+  const gaps = coverageGaps(streak);
+  if (gaps.jobs.length)
+    reasons.push(
+      `coverage gap: ${gaps.jobs.length} unread job${gaps.jobs.length === 1 ? '' : 's'}`,
+    );
+  if (gaps.unknown)
+    reasons.push('coverage gap: partial run without a job list');
   const hours = hoursSince(since, now);
   if (hours !== null && hours >= RED_AFTER_H)
     reasons.push(`no green full run for ${RED_AFTER_H} h or more`);
@@ -425,10 +550,11 @@ export function standingBody(
       ? [`\n${all.length - ROWS} more are not shown.`]
       : []),
   ];
+  const gaps = coverageGaps(health.streak);
   return [
     STANDING_MARKER,
-    'The factory keeps this issue: it records the current red streak of full CI on main, and one green full run closes it.',
-    'While it is open the factory starts no new product task; fix, flake, test and CI tasks still start, and merges are not frozen.',
+    'The factory keeps this issue: it records the current red streak of full CI on main, and a green full run clears it once active main-red quarantines are within containment.',
+    'A budget or coverage failure, including unaccounted-for jobs, or more than five distinct failures counting unquarantined tests and active main-red quarantines pauses affected new product task starts for at most two hours. Fix, flake, test and CI tasks still start, and merges are not frozen.',
     '',
     `- Red since: ${health.redSince}`,
     health.lastGreen
@@ -461,6 +587,19 @@ export function standingBody(
           ),
         ]
       : []),
+    ...(gaps.jobs.length || gaps.unknown
+      ? [
+          '',
+          '### Unexplained coverage',
+          '',
+          ...rows(
+            gaps.jobs,
+            (job) =>
+              `- ${safeJobName(job) ? code(job) : 'Unread job with an invalid name'}: ${links(health.streak.filter((run) => run.unreadJobs?.includes(job)).map(({ id }) => id))}`,
+          ),
+          ...(gaps.unknown ? ['- Older partial run with no job list.'] : []),
+        ]
+      : []),
     '',
     '### Red full runs since the last green one',
     '',
@@ -490,6 +629,8 @@ function syncIssues(
     state.status,
     state.streak.map(({ id }) => id),
     state.failing.map(testKey),
+    coverageGaps(state.streak),
+    state.reasons,
   ]);
   if (state.synced?.key === key && (!red || at - state.synced.at < SYNC_MS))
     return;
@@ -572,12 +713,23 @@ function syncIssues(
 /** Tell the events log, and so the task runner, when starts pause or resume. */
 function recordPause(
   state: HealthState,
-  paused: boolean,
+  pause: Pause | false,
   paths: Paths,
   now: Date,
 ): void {
-  // A new state file knows nothing of the log: it says where it stands once.
-  if (state.recorded === paused) return;
+  const paused = pause !== false;
+  const fields = {
+    paused,
+    pause_until: pause ? pause.until : null,
+    pause_scope: pause ? pause.scope : null,
+  };
+  const recorded = JSON.stringify(fields);
+  // Publish scope changes as well as pause and resume transitions.
+  if (
+    state.recorded === paused &&
+    (!paused || state.recordedPause === recorded)
+  )
+    return;
   const event = {
     v: 1,
     ts: stamp(now),
@@ -585,14 +737,96 @@ function recordPause(
     op: 'note',
     subject: HEALTH_SUBJECT,
     note: paused
-      ? 'Full CI on main is red: new product task starts are paused.'
+      ? 'Full CI on main exceeds containment: affected new product task starts are paused.'
       : 'New product task starts are no longer paused for main health.',
-    fields: { paused },
+    fields,
   };
   const problem = eventProblem(event);
   if (problem) throw new Error('Main health cannot be recorded: ' + problem);
   appendLines(paths, [JSON.stringify(event)]);
   state.recorded = paused;
+  state.recordedPause = recorded;
+}
+
+/** Bound the pause even when the next full-run observation is incomplete. */
+function expirePause(state: HealthState, paths: Paths, now: Date): boolean {
+  const pause = state.pause;
+  if (!pause || pause.until > now.getTime() || state.recorded !== true)
+    return false;
+  state.lifts = [
+    ...(state.lifts ?? []).filter((lift) => lift.until !== pause.until),
+    {
+      until: pause.until,
+      run: pause.run,
+      files: pause.files,
+      count: pause.count,
+      mainRedQuarantines: pause.mainRedQuarantines,
+      unreadJobs: pause.unreadJobs,
+      unknownCoverage: pause.unknownCoverage,
+    },
+  ].slice(-20);
+  recordPause(state, false, paths, now);
+  return true;
+}
+
+function updatePause(
+  state: HealthState,
+  paths: Paths,
+  now: Date,
+  readAreas: (() => ReturnType<typeof parseTestAreas>) | undefined,
+  out: (line: string) => void,
+  save: () => void,
+): void {
+  if (state.status !== 'red') delete state.pause;
+  const gaps = coverageGaps(state.streak);
+  const mainRed = activeMainRedQuarantine(state.quarantine ?? [], now);
+  if (
+    !state.checks.length &&
+    !gaps.jobs.length &&
+    !gaps.unknown &&
+    state.failing.length + mainRed.length <= CONTAINMENT_LIMIT
+  ) {
+    recordPause(state, false, paths, now);
+    return;
+  }
+  const latest = state.streak.at(-1) ?? state.records.at(-1);
+  // Older releases wrote only a boolean; cap a pre-existing pause using the
+  // start of the red streak. A new pause gets two hours from its observation.
+  const until =
+    state.pause?.until ??
+    (state.recorded && state.recordedPause === undefined && state.redSince
+      ? Date.parse(state.redSince)
+      : now.getTime()) + PAUSE_MS;
+  if (state.pause && until <= now.getTime()) {
+    expirePause(state, paths, now);
+    return;
+  }
+  const files = [
+    ...new Set([...state.failing, ...mainRed].map(({ file }) => file)),
+  ].sort();
+  // A failed check or unnamed coverage gap may affect every area.
+  const wholeProject = state.checks.length > 0 || gaps.unknown;
+  const map = wholeProject ? null : (readAreas?.() ?? null);
+  const scope = pauseScope(map, files, gaps.jobs);
+  if (readAreas && !wholeProject && !scope)
+    out(
+      `Main health test-areas map unavailable or incomplete (${scopeGap(map, files, gaps.jobs)}); using whole-project pause.`,
+    );
+  state.pause = {
+    until,
+    scope,
+    run: latest?.id,
+    files,
+    count: state.failing.length,
+    mainRedQuarantines: mainRed.length,
+    unreadJobs: gaps.jobs.length,
+    unknownCoverage: gaps.unknown,
+  };
+  // Save the deadline before publishing the event, so an interrupted write
+  // cannot start a fresh two-hour window on retry.
+  save();
+  if (until <= now.getTime()) expirePause(state, paths, now);
+  else recordPause(state, state.pause, paths, now);
 }
 
 /** Written aside and renamed, so a reader never sees half a file. */
@@ -627,12 +861,14 @@ export function mainHealthTick({
   github,
   labels,
   out,
+  readAreas,
 }: {
   paths: Paths;
   now: Date;
   github: HealthGitHub;
   labels: HealthLabels;
   out: (line: string) => void;
+  readAreas?: () => ReturnType<typeof parseTestAreas>;
 }): void {
   ensureRoot(paths);
   withLock(join(paths.root, 'main-health.lock'), () => {
@@ -645,11 +881,13 @@ export function mainHealthTick({
       save();
       return;
     }
+    if (expirePause(state, paths, now)) save();
     if (at - state.checked < POLL_MS) return;
     state.checked = at;
     save();
 
     const listed = github.runs();
+    const beforeInfra = latestInfra(state.records);
     // Runs back to the last green one that this tick had no read left for.
     let partial = false;
     let unreadRecent = false;
@@ -659,20 +897,46 @@ export function mainHealthTick({
       // Only as many as the state keeps: an older run would be read again on
       // every tick.
       const newest = [...listed]
-        .sort((a, b) => Date.parse(b.created) - Date.parse(a.created))
+        .sort(
+          (a, b) =>
+            Date.parse(b.created) - Date.parse(a.created) || b.id - a.id,
+        )
         .slice(0, KEPT_RUNS);
+      const isNewer = (
+        other: Pick<FullRun, 'created' | 'id'>,
+        baseRun: Pick<FullRun, 'created' | 'id'>,
+      ) =>
+        Date.parse(baseRun.created) < Date.parse(other.created) ||
+        (Date.parse(baseRun.created) === Date.parse(other.created) &&
+          baseRun.id < other.id);
+      const hasNewerJudged = (run: Pick<FullRun, 'created' | 'id'>) =>
+        [...known.values()].some(
+          (other) =>
+            other.verdict !== 'skip' && !other.unread && isNewer(other, run),
+        );
       for (const run of newest) {
         const had = known.get(run.id);
-        if (had?.updated !== run.updated || had?.unread) {
+        if (
+          had?.updated !== run.updated ||
+          had?.attempt !== run.attempt ||
+          had?.unread ||
+          // Read partial records from before the reader named unread jobs once.
+          (had?.whole === false && had.unreadJobs === undefined)
+        ) {
           if (reads > 0) {
             reads--;
-            const record = github.record(run);
+            const record = github.record(run, {
+              newerJudged: hasNewerJudged(run),
+              newerUnread: unreadRecent,
+            });
             if (record) known.set(run.id, record);
             // A run, or a re-run, whose jobs cannot be read: it may be the
             // green that clears, so nothing is judged for now. A run read
             // before whose second read fails keeps its record and holds nothing.
             else if (
-              (!had || had.updated !== run.updated) &&
+              (!had ||
+                had.updated !== run.updated ||
+                had.attempt !== run.attempt) &&
               at - Date.parse(run.updated) < UNREAD_WAIT_MS
             )
               unreadRecent = true;
@@ -680,6 +944,44 @@ export function mainHealthTick({
         }
         // Nothing older than the newest green run can change the answer.
         if (known.get(run.id)?.verdict === 'green') break;
+      }
+      // A retrying run disappears from `listed` while attempt 2 runs, or if
+      // attempt 2 is cancelled. Re-check once 60 minutes have passed so an
+      // in-progress attempt 2 keeps waiting and a cancelled one fails closed.
+      if (!partial && !unreadRecent) {
+        const listedIds = new Set(listed.map(({ id }) => id));
+        for (const had of [...known.values()]) {
+          if (
+            had.verdict !== 'skip' ||
+            !had.unread ||
+            listedIds.has(had.id) ||
+            at - Date.parse(had.updated) < RETRY_WAIT_MS
+          )
+            continue;
+          if (hasNewerJudged(had)) {
+            const settled = { ...had };
+            delete settled.unread;
+            known.set(had.id, settled);
+            continue;
+          }
+          if (reads > 0) {
+            reads--;
+            const fullRun: FullRun = {
+              id: had.id,
+              ...(had.attempt === undefined ? {} : { attempt: had.attempt }),
+              kind: had.kind,
+              sha: had.sha,
+              created: had.created,
+              updated: had.updated,
+              conclusion: had.conclusion,
+            };
+            const record = github.record(fullRun, {
+              newerJudged: false,
+              newerUnread: false,
+            });
+            if (record) known.set(had.id, record);
+          } else partial = true;
+        }
       }
       state.records = trimmed([...known.values()]);
       const first = [state.oldest, ...listed.map(({ created }) => created)]
@@ -703,25 +1005,39 @@ export function mainHealthTick({
     if (quarantine) state.quarantine = quarantine;
     else out('The quarantine list could not be read; using the last one.');
     const before = state.status;
+    const redSince = state.redSince;
+    const infra = latestInfra(state.records);
     Object.assign(
       state,
       evaluate(state.records, state.oldest, state.quarantine ?? [], now, state),
     );
-    if (before !== state.status)
+    if (redSince !== state.redSince) delete state.pause;
+    if (before !== state.status || (infra && infra !== beforeInfra))
       out(
-        `Main health is ${state.status}${state.reasons.length ? ': ' + state.reasons.join('; ') : ''}.`,
+        `Main health is ${state.status}${state.reasons.length ? ': ' + state.reasons.join('; ') : ''}.${infra ? ' ' + infra + '.' : ''}`,
       );
-    recordPause(state, state.status === 'red', paths, now);
+    updatePause(state, paths, now, readAreas, out, save);
     save();
     syncIssues(state, github, labels, now, save, out);
   });
 }
 
+/** The latest observed full run, even when its verdict was skip. */
+function latestInfra(records: readonly RunRecord[]): string | undefined {
+  const latest = [...records].sort(byStart).at(-1);
+  if (!latest?.infraJobs?.length) return undefined;
+  return `run ${latest.id}: ignored as infra: ${latest.infraJobs.map(code).join(', ')}`;
+}
+
 /** `crewmill status`: the health, the hours since green and whether starts are paused. */
 export function mainHealthLine(root: string, now: Date): string {
   const state = readHealth(root);
+  const infra = state && latestInfra(state.records);
   if (existsSync(offFile(root)))
-    return 'Main health: off (main-health.off); new product task starts are not paused';
+    return [
+      'Main health: off (main-health.off); new product task starts are not paused',
+      ...(infra ? [infra] : []),
+    ].join('; ');
   if (!state) return 'Main health: unknown (not checked yet)';
   const hours = hoursSince(state.since, now);
   const green =
@@ -733,20 +1049,94 @@ export function mainHealthLine(root: string, now: Date): string {
   return [
     `Main health: ${state.status}`,
     green,
-    state.status === 'red'
-      ? `new product task starts are paused (${state.reasons.join('; ')})`
+    state.recorded &&
+    (state.pause?.until ?? Date.parse(state.redSince ?? '') + PAUSE_MS) >
+      now.getTime()
+      ? `new product task starts are paused${state.pause?.scope ? ' in affected areas' : ''} (${state.reasons.join('; ')})`
       : 'new product task starts are not paused',
     ...(state.standing?.open ? [`issue #${state.standing.number}`] : []),
+    ...(infra ? [infra] : []),
   ].join('; ');
 }
 
-/** The watch line for the lead from 12 h without a green full run; repeated daily. */
+/** Routed lift notices and the daily reminder after 12 h without a green run. */
 export function mainHealthAlerts(root: string, now: Date): string[] {
   if (existsSync(offFile(root))) return [];
   const state = readHealth(root);
   const hours = state && hoursSince(state.since, now);
-  if (!state || hours === null || hours < ALERT_AFTER_H) return [];
+  if (!state) return [];
+  const lines: string[] = [];
+  for (const lift of state.lifts ?? []) {
+    if (
+      (lift.run !== undefined &&
+        (!Number.isSafeInteger(lift.run) || lift.run <= 0)) ||
+      !Number.isSafeInteger(lift.until) ||
+      now.getTime() - lift.until >= LIFT_NOTICE_MS ||
+      !Number.isSafeInteger(lift.count) ||
+      lift.count < 0 ||
+      !Array.isArray(lift.files)
+    )
+      continue;
+    // Files are identifiers, unlike free-form test titles in CI output. Link
+    // the run for individual test names and bound the number of identifiers.
+    const files = lift.files.filter(
+      (file) =>
+        typeof file === 'string' &&
+        file.length <= 240 &&
+        /^(?:[A-Za-z0-9_.@-]+\/)*[A-Za-z0-9_.@-]+\.(?:test|spec)\.[cm]?[jt]sx?$/.test(
+          file,
+        ) &&
+        file.split('/').every((part) => part !== '.' && part !== '..') &&
+        !textProblem('file', file),
+    );
+    lines.push(
+      `ACTION main-health-pause-lifted ${lift.run === undefined ? HEALTH_SUBJECT : `run:${lift.run}`} lifted-${lift.until} 120 product task starts resumed after 2 h; ${lift.count} unquarantined failing tests${Number.isSafeInteger(lift.mainRedQuarantines) && lift.mainRedQuarantines! > 0 ? ` and ${lift.mainRedQuarantines} active main-red quarantines` : ''}, ${lift.run === undefined ? 'no full run observed' : `latest run ${lift.run}`}; test files: ${files.slice(0, 12).join(', ') || 'none reported'}${files.length > 12 ? ` and ${files.length - 12} more` : ''}${Number.isSafeInteger(lift.unreadJobs) && lift.unreadJobs! > 0 ? `; ${lift.unreadJobs} unread jobs` : ''}${lift.unknownCoverage === true ? '; partial run without a job list' : ''}${Number.isSafeInteger(state.standing?.number) ? `; issue #${state.standing!.number}` : ''}`,
+    );
+  }
+  if (hours !== null && hours >= ALERT_AFTER_H)
+    lines.push(
+      `ACTION main-green-overdue workflow:ci stale ${hours} hours without a green full run on main${state.standing?.open ? `; issue #${state.standing.number}` : ''}`,
+    );
+  return lines;
+}
+
+/** An entry ends at the close of its `expires` day (UTC). */
+const endOf = (expires: string) =>
+  Date.parse(`${expires}T00:00:00Z`) + 24 * HOUR;
+
+/**
+ * `crewmill status`, and so the desk's daily summary: every entry
+ * of the quarantine list as last read, with its issue, owner and expiry. An
+ * entry that ends within 24 h is flagged: once it lapses its failures count
+ * against main's health again.
+ */
+export function quarantineLines(root: string, now: Date): string[] {
+  const state = readHealth(root);
+  const list = state?.quarantine;
+  if (!list) return [];
+  if (!list.length) return ['Quarantine list: empty'];
+  const at = now.getTime();
+  const rows = [...list]
+    .sort((a, b) => a.expires.localeCompare(b.expires))
+    .map((entry) => {
+      const left = endOf(entry.expires) - at;
+      const flag = !Number.isFinite(left)
+        ? ''
+        : left <= 0
+          ? ' EXPIRED: its failures count against main again'
+          : left <= 24 * HOUR
+            ? ' EXPIRES WITHIN 24 H: land its fix or renew the entry'
+            : '';
+      const name = [entry.project, entry.file, entry.title]
+        .filter(Boolean)
+        .join(' › ');
+      return `${code(name)}: ${entry.issue ? `issue #${entry.issue}` : 'no issue'}, owner ${entry.owner ?? 'none'}, expires ${entry.expires}${flag}`;
+    });
+  const soon = list.filter(
+    (entry) => endOf(entry.expires) - at <= 24 * HOUR,
+  ).length;
   return [
-    `ACTION main-green-overdue workflow:ci stale ${hours} hours without a green full run on main${state.standing?.open ? `; issue #${state.standing.number}` : ''}`,
+    `Quarantine list: ${list.length} test${list.length === 1 ? '' : 's'}${soon ? `, ${soon} expired or expiring within 24 h` : ''}`,
+    ...rows,
   ];
 }

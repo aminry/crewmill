@@ -403,29 +403,28 @@ test('takes independent private snapshots for restore, ignoring links inside the
   );
 });
 
-test('one desk is the Lead of several projects: a Lead of a sibling project’s team may be assigned, nobody else', () => {
+test('a project can seat its own lead while a sibling lead is live', () => {
   const t = setup();
   t.command(['import', t.program]);
-  const desk: PaseoAgent = {
+  const sibling: PaseoAgent = {
     ...t.listing('lead', G5_NEXT),
     labels: { team: 'other-project', role: 'lead' },
   };
-  // Without the sibling teams, a session of another team is refused.
-  expect(() => assignRoster(t.home, 'lead', G5_NEXT, [desk])).toThrow(
+  const local = t.listing('lead', G6);
+  t.agents.push(sibling, local);
+  expect(() => t.command(['assign', 'lead', sibling.id])).toThrow(
     'not live under that team role',
   );
-  expect(() =>
-    assignRoster(t.home, 'lead', G5_NEXT, [desk], ['unrelated']),
-  ).toThrow('not live under that team role');
-  assignRoster(t.home, 'lead', G5_NEXT, [desk], ['other-project']);
-  expect(readRoster(rosterPath(t.home))?.lead).toBe(G5_NEXT);
-  // The sibling teams are for the Lead only: a reviewer still has to be of this project's team.
-  const reviewer: PaseoAgent = {
-    ...t.listing('reviewer', G6),
+  expect(readRoster(rosterPath(t.home))?.lead).toBe(LEAD);
+  expect(t.command(['assign', 'lead', local.id])).toBe(0);
+  expect(readRoster(rosterPath(t.home))?.lead).toBe(local.id);
+
+  const foreignReviewer: PaseoAgent = {
+    ...t.listing('reviewer', G5_NEXT),
     labels: { team: 'other-project', role: 'reviewer' },
   };
   expect(() =>
-    assignRoster(t.home, 'qualityReviewer', G6, [reviewer], ['other-project']),
+    assignRoster(t.home, 'qualityReviewer', G5_NEXT, [foreignReviewer]),
   ).toThrow('not live under that team role');
 });
 
@@ -439,4 +438,69 @@ test('a project with no roster yet gets one when its Lead is assigned', () => {
   fresh.agents.push(fresh.listing('reviewer', G5_NEXT));
   expect(() => fresh.command(['assign', 'reviewer', G5_NEXT])).toThrow();
   expect(existsSync(rosterPath(fresh.home))).toBe(false);
+});
+
+test('crewmill seat init initializes empty seat state without a legacy program and never overwrites existing state', () => {
+  const t = setup();
+  expect(readSeatState(t.home)).toBeNull();
+  expect(t.command(['init', 'extra'])).toBe(2);
+  expect(readSeatState(t.home)).toBeNull();
+  expect(
+    t.command(['init'], {
+      FACTORY_AGENT_ROLE: 'frontend-b',
+      PASEO_AGENT_ID: LIVE_REPLACEMENT,
+    }),
+  ).toBe(2);
+  expect(readSeatState(t.home)).toBeNull();
+
+  expect(t.command(['init'])).toBe(0);
+  expect(t.out.at(-1)).toBe('initialized private factory seat state');
+  expect(readSeatState(t.home)).toEqual({ version: 1, decisions: [] });
+  expect(lstatSync(join(t.home, 'seat-state.json')).mode & 0o777).toBe(0o600);
+  expect(lstatSync(join(t.home, 'handover')).mode & 0o777).toBe(0o700);
+
+  // Stop decisions work once initialized, and repeating init preserves them.
+  expect(t.command(['stop', 'g5', '--reason', 'paused for setup'])).toBe(0);
+  expect(readStoppedRoles(t.home)).toEqual(new Set(['g5', 'reviewer']));
+  expect(t.command(['init'])).toBe(0);
+  expect(t.out.at(-1)).toBe(
+    'private factory seat state is already initialized',
+  );
+  expect(readStoppedRoles(t.home)).toEqual(new Set(['g5', 'reviewer']));
+
+  // Corrupt existing seat state is never overwritten.
+  writeFileSync(join(t.home, 'seat-state.json'), '{not-json');
+  expect(() => t.command(['init'])).toThrow();
+  expect(readFileSync(join(t.home, 'seat-state.json'), 'utf8')).toBe(
+    '{not-json',
+  );
+});
+
+test('crewmill seat init allows the current lead from folded state and refuses a symlinked handover directory', () => {
+  const t = setup();
+  record(
+    t.paths,
+    () => ({
+      by: 'collector:paseo',
+      op: 'set',
+      subject: 'agent:lead',
+      state: 'idle',
+      fields: { agent: LEAD },
+    }),
+    { now: () => NOW },
+  );
+  expect(
+    t.command(['init'], { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: G5 }),
+  ).toBe(2);
+  expect(
+    t.command(['init'], { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: LEAD }),
+  ).toBe(0);
+  expect(readSeatState(t.home)).toEqual({ version: 1, decisions: [] });
+
+  const linked = setup();
+  symlinkSync(join(linked.root, 'outside'), join(linked.home, 'handover'));
+  expect(() => linked.command(['init'])).toThrow(
+    'the private handover path must be a real directory',
+  );
+  expect(readSeatState(linked.home)).toBeNull();
 });

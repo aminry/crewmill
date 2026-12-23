@@ -11,30 +11,49 @@ import { join } from 'node:path';
 import process from 'node:process';
 
 /**
- * The paths whose change needs no G6, the same list as `review.exempt` in
- * .factory/project.yml (a test holds the two equal), so a pull request needs
- * G6 here exactly when the factory merge job asks for it.
+ * Crewmill's per-path review policy, matching `review.policy` in
+ * `.factory/project.yml` (a test holds the two equal), so `guarded-paths`
+ * asks for G6 here exactly when the factory merge job does.
  */
-export const G6_EXEMPT = [
-  /^docs\//,
-  /\.md$/,
-  /^scripts\/factory\/(?:.+\/)?test\//,
-  /^scripts\/factory\/.+\.test\.ts$/,
-  /^scripts\/factory\/(?:landings|status)\.ts$/,
-  /^scripts\/factory\/dashboard\/src\/(?:format|model|types)\.ts$/,
-  /^scripts\/factory\/dashboard\/public\/(?:dashboard\.css|icon[\w-]*\.png)$/,
+export const REVIEW_POLICY_DEFAULT: readonly string[] = ['g6'];
+
+export const REVIEW_POLICY_CLASSES: readonly {
+  name: string;
+  paths: readonly RegExp[];
+  gates: readonly string[];
+}[] = [
+  {
+    name: 'settings',
+    paths: [/^\.factory\/[^/]+\.ya?ml$/],
+    gates: [],
+  },
+  {
+    name: 'docs',
+    paths: [/^docs\//, /\.md$/],
+    gates: [],
+  },
+  {
+    name: 'code',
+    paths: [/^scripts\//],
+    gates: ['g6'],
+  },
 ];
 
 /**
- * Markdown that needs G6 all the same, the same list as
- * `review.scriptReadMarkdown`: every session loads these as its rules.
+ * Markdown that needs the strictest (`default`) review gates all the same, the
+ * same list as `review.scriptReadMarkdown`: every session loads these as its rules.
  */
 export const G6_MARKDOWN = ['AGENTS.md', 'CLAUDE.md'];
 
-export const needsG6 = (path: string): boolean =>
-  path.split('/').includes('..') ||
-  G6_MARKDOWN.includes(path) ||
-  !G6_EXEMPT.some((exempt) => exempt.test(path));
+export const needsG6 = (path: string): boolean => {
+  if (path.split('/').includes('..') || G6_MARKDOWN.includes(path))
+    return REVIEW_POLICY_DEFAULT.includes('g6');
+  for (const cls of REVIEW_POLICY_CLASSES) {
+    if (cls.paths.some((pattern) => pattern.test(path)))
+      return cls.gates.includes('g6');
+  }
+  return REVIEW_POLICY_DEFAULT.includes('g6');
+};
 
 export function plans(directory: string): unknown[] {
   if (!existsSync(directory)) return [];

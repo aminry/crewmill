@@ -17,17 +17,22 @@ import { testWorkers } from './scripts/testing/workers.ts';
 const shared = {
   // Match `pnpm test` (`vitest run --testTimeout=30000`) so direct
   // `pnpm exec vitest run` invocations under full-suite load do not fall
-  // back to Vitest's 5 s default on subprocess-heavy tests (product #3411).
+  // back to Vitest's 5 s default on subprocess-heavy tests.
   testTimeout: 30_000,
-  // Each run has one temp folder that goes with it, and testTempDir's folders
-  // go with their test file.
-  setupFiles: ['./scripts/testing/temp-dir-setup.ts'],
+  // Every test file starts without the factory and Paseo settings of the
+  // session that started the run, as in Factory CI (issue 294). Each run has
+  // one temp folder that goes with it, and testTempDir's folders go with their
+  // test file.
+  setupFiles: [
+    './scripts/testing/session-env-setup.ts',
+    './scripts/testing/temp-dir-setup.ts',
+  ],
 };
 
 // These files bound a chain of real subprocesses (update.sh, then Git, Node and
 // a stand-in pnpm) by the clock. Beside the rest of the suite, whose workers each
 // run subprocess trees of their own, the same chain took long enough to exceed
-// those bounds (product #4812). They run as a second group, once every
+// those bounds. They run as a second group, once every
 // other file has finished, so their bounds do not depend on what else the suite
 // is doing.
 const clockBounded = [

@@ -6,25 +6,24 @@ export type RunWatchHook = (
   id: string,
   args: readonly string[],
   input?: string,
-) => { code: number; stdout: string };
+) => { code: number; stdout: string } | undefined;
 
 export const runWatchHook: RunWatchHook = (id, args, input) => {
   const hook = OPS_HOOKS.watchProbes.find((operation) => operation.id === id);
-  if (hook) {
-    const [factoryHome] = args;
-    try {
-      return runOpsHook(
-        hook,
-        {
-          product: PRODUCT_DIR,
-          productCommit: PRODUCT_CONFIG_COMMIT,
-        },
-        args,
-        { factoryHome, input },
-      );
-    } catch {
-      // Paths and arguments stay out of the watch and collector diagnostics.
-    }
+  if (!hook) return undefined;
+  const [factoryHome] = args;
+  try {
+    return runOpsHook(
+      hook,
+      {
+        product: PRODUCT_DIR,
+        productCommit: PRODUCT_CONFIG_COMMIT,
+      },
+      args,
+      { factoryHome, input },
+    );
+  } catch {
+    // Paths and arguments stay out of the watch and collector diagnostics.
   }
   return { code: 1, stdout: '' };
 };

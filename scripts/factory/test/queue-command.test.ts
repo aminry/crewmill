@@ -4,7 +4,11 @@ import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT } from '../project.ts';
-import { queueCommand, watchQueueCommands } from '../queue-command.ts';
+import {
+  queueCommand,
+  submitQueueCommand,
+  watchQueueCommands,
+} from '../queue-command.ts';
 import type { QueueGate } from '../queue-gate.ts';
 import type { Runner } from '../runner.ts';
 
@@ -60,6 +64,11 @@ function fixture() {
     noGitHub: false,
     loseRetryReply: false,
     failNotice: '',
+    /** The issues GitHub closes when the pull request lands. */
+    closing: [] as number[],
+    /** The pull request's issue events GitHub lists (`base_ref_changed`). */
+    events: [] as { event: string; created_at: string }[],
+    committed: '2026-12-11T18:00:00Z',
   };
   let nextId = BARE;
   const run = vi.fn<Runner>((command, args) => {
@@ -71,6 +80,33 @@ function fixture() {
         resources: { core: { remaining: world.coreRemaining, limit: 5_000 } },
       });
     if (endpoint === `repos/${PRODUCT.repo}/pulls/${PR}`) return ok(world.pull);
+    if (args[1] === 'graphql')
+      return ok({
+        data: {
+          repository: {
+            [`p${PR}`]: {
+              mergeable: 'MERGEABLE',
+              closingIssuesReferences: {
+                totalCount: world.closing.length,
+                nodes: world.closing.map((number) => ({ number })),
+              },
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: world.pull.head.sha,
+                      statusCheckRollup: { contexts: { nodes: [] } },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      });
+    if (endpoint === `${issue}/events?per_page=100`) return ok([world.events]);
+    if (endpoint === `repos/${PRODUCT.repo}/git/commits/${HEAD}`)
+      return ok({ committer: { date: world.committed } });
     if (endpoint === `${issue}/comments` && args.includes('POST')) {
       const body = args[args.indexOf('-f') + 1]!.slice('body='.length);
       world.posts.push(body);
@@ -130,7 +166,13 @@ describe('queue command and acknowledgement watch', () => {
       const { command, world, err } = fixture();
       const gate = vi.fn<QueueGate>(() => ({ state: 'pending', runs: [] }));
       expect(command(verb, [String(PR)], gate)).toBe(1);
-      expect(gate).toHaveBeenLastCalledWith(PR, HEAD, 'builder/issue');
+      expect(gate).toHaveBeenLastCalledWith(
+        PR,
+        HEAD,
+        'builder/issue',
+        false,
+        PRODUCT.base,
+      );
       gate.mockReturnValue({ state: 'failed', runs: [41] });
       expect(command(verb, [String(PR)], gate)).toBe(1);
       expect(err).toHaveBeenLastCalledWith(
@@ -142,6 +184,26 @@ describe('queue command and acknowledgement watch', () => {
       gate.mockReturnValue({ state: 'passed', runs: [] });
       expect(command(verb, [String(PR)], gate)).toBe(0);
       expect(world.posts).toEqual([`@mergifyio ${verb}`]);
+    },
+  );
+
+  test.each([
+    ['capacity', undefined, '(waiting on capacity)'],
+    ['running', undefined, '(running proofs)'],
+    ['fault', undefined, '(gate fault)'],
+    ['fault', 'no-online-runner', '(gate fault: no-online-runner)'],
+  ] as const)(
+    'queue reports when a pending gate is waiting on %s (%s)',
+    (waiting, reason, detail) => {
+      const { command, err } = fixture();
+      const gate = vi.fn<QueueGate>(() => ({
+        state: 'pending',
+        runs: [],
+        waiting,
+        ...(reason ? { reason } : {}),
+      }));
+      expect(command('queue', [String(PR)], gate)).toBe(1);
+      expect(err).toHaveBeenLastCalledWith(expect.stringContaining(detail));
     },
   );
 
@@ -169,6 +231,73 @@ describe('queue command and acknowledgement watch', () => {
     );
     expect(world.posts).toEqual([]);
   });
+
+  test('queues a fix into a release branch, but posts nothing if it is retargeted while the gate runs', () => {
+    // Release flow (issue 505): release/N has its own Mergify queue.
+    const release = fixture();
+    release.world.pull.base = { ref: 'release/25' };
+    expect(release.command('queue')).toBe(0);
+    expect(release.world.posts).toEqual(['@mergifyio queue']);
+    const gated = fixture();
+    gated.world.pull.base = { ref: 'release/25' };
+    const passes = vi.fn<QueueGate>(() => ({ state: 'passed', runs: [] }));
+    expect(gated.command('queue', [String(PR)], passes)).toBe(0);
+    expect(passes).toHaveBeenCalledExactlyOnceWith(
+      PR,
+      HEAD,
+      'builder/issue',
+      false,
+      'release/25',
+    );
+    const moved = fixture();
+    moved.world.pull.base = { ref: 'release/25' };
+    const gate = vi.fn<QueueGate>(() => {
+      moved.world.pull.base = { ref: PRODUCT.base };
+      return { state: 'passed', runs: [] };
+    });
+    expect(moved.command('queue', [String(PR)], gate)).toBe(1);
+    expect(moved.err).toHaveBeenLastCalledWith(
+      expect.stringContaining('changed while the queue gate ran'),
+    );
+    expect(moved.world.posts).toEqual([]);
+    const other = fixture();
+    other.world.pull.base = { ref: 'feature/x' };
+    expect(other.command('queue')).toBe(1);
+    expect(other.err).toHaveBeenLastCalledWith(
+      expect.stringContaining('or a release branch'),
+    );
+  });
+
+  test.each(['release/25', PRODUCT.base])(
+    'refuses a pull request retargeted onto %s after its head was made, before the gate runs',
+    (base) => {
+      const moved = fixture();
+      moved.world.pull.base = { ref: base };
+      moved.world.events = [
+        { event: 'base_ref_changed', created_at: '2026-12-11T18:30:00Z' },
+      ];
+      const gate = vi.fn<QueueGate>(() => ({ state: 'passed', runs: [] }));
+      expect(moved.command('queue', [String(PR)], gate)).toBe(1);
+      expect(moved.err).toHaveBeenLastCalledWith(
+        expect.stringContaining('its base changed at 2026-12-11T18:30:00.000Z'),
+      );
+      expect(gate).not.toHaveBeenCalled();
+      expect(moved.world.posts).toEqual([]);
+      // A retarget before the head was made leaves it queueable.
+      const early = fixture();
+      early.world.pull.base = { ref: base };
+      early.world.events = [
+        { event: 'base_ref_changed', created_at: '2026-12-11T17:30:00Z' },
+      ];
+      expect(early.command('queue')).toBe(0);
+      expect(early.world.posts).toEqual(['@mergifyio queue']);
+      // An unreadable event list posts nothing.
+      const unread = fixture();
+      unread.world.events = [{ event: 'base_ref_changed', created_at: 'x' }];
+      expect(unread.command('queue')).toBe(1);
+      expect(unread.world.posts).toEqual([]);
+    },
+  );
 
   test('refuses stray arguments and an explanation containing a bot command', () => {
     const { command, run } = fixture();
@@ -300,5 +429,112 @@ describe('queue command and acknowledgement watch', () => {
     world.coreRemaining = 5_000;
     expect(check(900_000)).toBe(true);
     expect(world.posts).toEqual(['@mergifyio queue', '@mergifyio queue']);
+  });
+
+  test('reserved requeue with notifyOwner: false checks pending rows before reserving and skips builder ack notice', () => {
+    const { paths, run, world, check, notify } = fixture();
+    const reserve = vi.fn(() => true);
+    const id = submitQueueCommand(
+      { paths, run },
+      PR,
+      HEAD,
+      'requeue',
+      'Reason comment',
+      { notifyOwner: false, reserve },
+    );
+    expect(id).toBe(BARE);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(world.posts).toEqual(['Reason comment', '@mergifyio requeue']);
+
+    // A second reserved request for the same head declines before calling reserve.
+    const reserveAgain = vi.fn(() => true);
+    expect(
+      submitQueueCommand({ paths, run }, PR, HEAD, 'requeue', 'Duplicate', {
+        notifyOwner: false,
+        reserve: reserveAgain,
+      }),
+    ).toBeNull();
+    expect(reserveAgain).not.toHaveBeenCalled();
+
+    // Once Mergify acknowledges, the row clears without waking the builder.
+    world.reactions.push(reaction);
+    expect(check()).toBe(true);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  test('reserved requeue with supersedeQueueBefore supersedes an older pre-dequeue queue row but not a newer one', () => {
+    const { paths, run, world } = fixture();
+    expect(submitQueueCommand({ paths, run }, PR, HEAD, 'queue')).toBe(BARE);
+    const queuedAt = Date.parse(AT);
+
+    // Pre-dequeue queue row (at < supersedeQueueBefore) is superseded by requeue.
+    const reserve = vi.fn(() => true);
+    expect(
+      submitQueueCommand({ paths, run }, PR, HEAD, 'requeue', 'Area requeue', {
+        notifyOwner: false,
+        supersedeQueueBefore: queuedAt + 60_000,
+        reserve,
+      }),
+    ).toBe(BARE + 1);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(world.posts).toEqual([
+      '@mergifyio queue',
+      'Area requeue',
+      '@mergifyio requeue',
+    ]);
+
+    // A pending requeue row still blocks another automatic requeue.
+    const reserveBlocked = vi.fn(() => true);
+    expect(
+      submitQueueCommand({ paths, run }, PR, HEAD, 'requeue', 'Second', {
+        notifyOwner: false,
+        supersedeQueueBefore: queuedAt + 120_000,
+        reserve: reserveBlocked,
+      }),
+    ).toBeNull();
+    expect(reserveBlocked).not.toHaveBeenCalled();
+  });
+});
+
+describe('a closing reference to a Part-of issue', () => {
+  const partOf = [
+    '<!-- factory-owner-role: realtime -->',
+    'Part of #9685',
+    'No-task: Interface-first PR; the full implementation PR will close #9685.',
+  ].join('\n');
+
+  test('crewmill queue refuses it, names the issue and posts nothing', () => {
+    const { command, world, err } = fixture();
+    world.pull.body = partOf;
+    world.closing = [9685];
+    expect(command('queue')).toBe(1);
+    expect(world.posts).toEqual([]);
+    expect(err).toHaveBeenLastCalledWith(
+      expect.stringMatching(
+        /^#\d+ at [0-9a-f]{40} is not queued: GitHub would close #9685 when this lands.*Rephrase/,
+      ),
+    );
+  });
+
+  test('a Fixes declaration, or no closing reference, queues as before', () => {
+    const fixes = fixture();
+    fixes.world.pull.body = `${partOf}\nFixes: #9685`;
+    fixes.world.closing = [9685];
+    expect(fixes.command('queue')).toBe(0);
+    const none = fixture();
+    none.world.pull.body = partOf;
+    expect(none.command('queue')).toBe(0);
+    expect(none.world.posts).toEqual(['@mergifyio queue']);
+  });
+
+  test('an unreadable closing reference posts nothing', () => {
+    const { command, world, run, err } = fixture();
+    const real = run.getMockImplementation()!;
+    run.mockImplementation((cmd, args, opts) =>
+      args[1] === 'graphql' ? unavailable : real(cmd, args, opts),
+    );
+    expect(command('queue')).toBe(1);
+    expect(world.posts).toEqual([]);
+    expect(err).toHaveBeenCalled();
   });
 });

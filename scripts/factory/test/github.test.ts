@@ -10,6 +10,7 @@ import {
   blockFacts,
   ciOf,
   github,
+  githubCollector,
   issueCommentsRest,
   openPullsRest,
   revertsOf,
@@ -28,10 +29,12 @@ import {
 import { statusLines } from '../status.ts';
 import { taskReviewNotice } from '../task-idle.ts';
 import { notifyRoutes, ownerRolesOf } from '../watch-notify.ts';
-import { watchLines } from '../resets/watch.ts';
+import { GREEN_UNMERGED_MIN, watchLines } from '../resets/watch.ts';
 import type { Runner } from '../runner.ts';
-import { stamp } from '../schema.ts';
-import { current } from '../state.ts';
+import { compiledReviewPolicy } from '../review-policy.ts';
+import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
+import { COLLECTOR_FIELDS, stamp } from '../schema.ts';
+import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -88,6 +91,8 @@ interface FakePull {
     summary: string;
   }[];
   mergeable?: string;
+  /** The issues GitHub closes when the pull request lands. */
+  closing?: number[];
   gateTruncated?: boolean;
   missingRollup?: boolean;
   checks?: {
@@ -155,6 +160,14 @@ function fakeGitHub(
   };
   const toGraphqlRollup = (pull: FakePull, query: string) => ({
     mergeable: pull.mergeable,
+    ...(pull.closing
+      ? {
+          closingIssuesReferences: {
+            totalCount: pull.closing.length,
+            nodes: pull.closing.map((number) => ({ number })),
+          },
+        }
+      : {}),
     commits: {
       nodes: [
         {
@@ -631,6 +644,15 @@ describe('landed PRs and task offers', () => {
           paths,
           env: { FACTORY_AGENT_ROLE: 'frontend-a', PASEO_AGENT_ID: agentId },
           runner: (command, args) => {
+            // `next` reads the open pull requests for every claim (issue
+            // 4987); none here.
+            if (
+              command === 'gh' &&
+              args.length === 2 &&
+              args[0] === 'api' &&
+              /^repos\/[^/]+\/[^/]+\/pulls\?state=open&/.test(args[1]!)
+            )
+              return { code: 0, stdout: '[]', stderr: '' };
             expect([command, ...args]).toEqual([
               'paseo',
               'ls',
@@ -1121,7 +1143,7 @@ describe('the GitHub collector', () => {
       state: 'green',
       fields: { ci: 'success' },
     });
-    expect(trainWatch(6)).toEqual([
+    expect(trainWatch(GREEN_UNMERGED_MIN + 1)).toEqual([
       expect.stringMatching(
         /^ACTION train-green-unmerged train:284 green \d+$/,
       ),
@@ -1811,6 +1833,65 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     expect(linked(100)).toEqual(['2b-E3-04.AC1']);
   });
 
+  test('missing historical pulls do not spend the backfill budget every pass', () => {
+    const pulls: FakePull[] = [
+      {
+        number: 100,
+        head: sha('a'),
+        state: 'MERGED',
+        body: 'Refs 2b-E3-04.AC1',
+      },
+    ];
+    landed(Array.from({ length: 41 }, (_, index) => 100 + index));
+    const fake = fakeGitHub(pulls);
+    const views = () =>
+      fake.calls.filter((call) =>
+        new RegExp(String.raw`^gh api repos\/${REPO_RE}\/pulls\/\d+$`).test(
+          call,
+        ),
+      );
+    pass(fake.run);
+    expect(views()).toHaveLength(40);
+    expect(linked(100)).toBeUndefined();
+    fake.calls.length = 0;
+    pass(fake.run);
+    expect(views()).toEqual([`gh api repos/${PRODUCT_REPO}/pulls/100`]);
+    expect(linked(100)).toEqual(['2b-E3-04.AC1']);
+    expect(linked(140)).toBeUndefined();
+    // A previously missing record is still retried once the backoff expires.
+    clock += 24 * 60 * 60_000;
+    pulls.push({
+      number: 140,
+      head: sha('b'),
+      state: 'MERGED',
+      body: 'Refs 2b-E3-04.AC2',
+    });
+    fake.calls.length = 0;
+    pass(fake.run);
+    expect(views()).toHaveLength(40);
+    expect(linked(140)).toEqual(['2b-E3-04.AC2']);
+  });
+
+  test('a transient error reading historical history is retried next pass', () => {
+    landed([100]);
+    const fake = fakeGitHub([
+      {
+        number: 100,
+        head: sha('a'),
+        state: 'MERGED',
+        body: 'Refs 2b-E3-04.AC1',
+      },
+    ]);
+    pass((command, args, options) =>
+      args[0] === 'api' && args[1] === `repos/${PRODUCT_REPO}/pulls/100`
+        ? { code: 1, stdout: '', stderr: 'HTTP 503' }
+        : fake.run(command, args, options),
+    );
+    expect(linked(100)).toBeUndefined();
+    pass(fake.run);
+    expect(linked(100)).toEqual(['2b-E3-04.AC1']);
+  });
+
   test('[Shop#3501] a landing read before branches were kept is read once more for whose it was, if recent', () => {
     // As the live log had 2026-12-09's landings after the event log lost two
     // days: written by the history collector with no owner, the body read once
@@ -1934,6 +2015,29 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     fake.calls.length = 0;
     pass(fake.run);
     expect(fake.calls).not.toContain(`gh api repos/${PRODUCT_REPO}/pulls/30`);
+  });
+
+  test("a landed read clears a role recorded for another project's pull request (issue 342)", () => {
+    writeFileSync(
+      paths.log,
+      `${JSON.stringify({ v: 1, ts: '2026-12-01T13:00:00Z', by: 'collector:github', op: 'set', subject: 'pr:31', state: 'landed', fields: { merged: true, owner_role: 'realtime' } })}\n`,
+      { flag: 'a' },
+    );
+    pass(
+      fakeGitHub([
+        {
+          number: 31,
+          head: sha('c'),
+          state: 'MERGED',
+          branch: 'realtime/issue-3860',
+          body: '<!-- factory-owner-role: realtime -->\n<!-- factory-owner-project: blog -->',
+        },
+      ]).run,
+    );
+    const state = current(paths);
+    expect(state.subjects['pr:31']?.fields.branch).toBe('realtime/issue-3860');
+    expect(state.subjects['pr:31']?.fields.owner_role ?? null).toBeNull();
+    expect(ownerRolesOf(state, 'pr:31')).toEqual([]);
   });
 
   test('records repository provenance for the task runner on open and landed PRs', () => {
@@ -2585,6 +2689,41 @@ test('a ready GitHub draft starts the head timer and guarded paths are read once
   expect(pathReads()).toBe(1);
 });
 
+test('a priority ready head has its guarded paths read after 20 minutes, so its G6 fallback is not two hours (issue 505, item 8)', () => {
+  const pull: FakePull = {
+    number: 81,
+    head: sha('a'),
+    draft: true,
+    // Not train-priority: the revert lane reads a train-priority head's files.
+    labels: [PRODUCT.labels.queuePriority!],
+    paths: ['.github/workflows/ci.yml'],
+  };
+  const fake = fakeGitHub([pull]);
+  const ready = () =>
+    watchLines(current(paths), new Date(clock)).filter((line) =>
+      line.includes(`review-ready pr:81 g6:${pull.head}`),
+    );
+  const pathReads = () =>
+    fake.calls.filter((call) => call.includes('/pulls/81/files?')).length;
+  pass(fake.run);
+  pull.draft = false;
+  pass(fake.run);
+  expect(pathReads()).toBe(0);
+  const readyAt = Date.parse(
+    String(current(paths).subjects['pr:81']?.fields.reviewReadyAt),
+  );
+  // Each pass moves the test clock on, so the limit is set from readyAt.
+  clock = readyAt + 18 * 60_000;
+  pass(fake.run);
+  expect(pathReads()).toBe(0);
+  expect(ready()).toEqual([]);
+  clock = readyAt + 21 * 60_000;
+  pass(fake.run);
+  expect(pathReads()).toBe(1);
+  expect(current(paths).subjects['pr:81']?.fields.reviewGuarded).toBe(true);
+  expect(ready()).toHaveLength(1);
+});
+
 test('G5 approving a head whose only G6 trigger is a path requests G6 at once, queued or not (issue 4152)', () => {
   const head = sha('a');
   const pull: FakePull = {
@@ -2799,7 +2938,13 @@ test.each([
           owner: null,
           role: null,
           branch: 'backend-b/issue-4177',
+          base: PRODUCT.base,
+          held: false,
           refs: [],
+          issues: [],
+          bodyIssues: [],
+          foreign: false,
+          ours: true,
         },
       ],
       state,
@@ -2961,7 +3106,7 @@ test('reports the #3851 queue conflict to its builder once per head and explains
       now,
       stateFile: join(paths.root, 'watch-notified.json'),
       jobFile: join(paths.root, 'watch-job.json'),
-      roster: { lead: '72895962-a7d7-470c-b115-f476fd1fc292', realtime: owner },
+      roster: { lead: 'a1b2c3d4-0000-4000-8000-000000000001', realtime: owner },
       out: () => {},
     });
     return statusLines({
@@ -3031,4 +3176,825 @@ test('reports the #3851 queue conflict to its builder once per head and explains
   pull.labels.pop();
   expect(tick()).toMatch(/#3851.*conflict with main/);
   expect(sent).toHaveLength(2);
+});
+
+test("a queue conflict on another project's pull request wakes no seat of this project, though both projects have its role (issue 342)", () => {
+  const ours = '26b2549d-b1da-4256-a02a-6e46171991f6';
+  const theirs = 'b0000000-0000-4000-8000-000000000002';
+  const marked = (session: string, project: string) =>
+    `<!-- factory-owner: ${session} -->\n<!-- factory-owner-role: realtime -->\n<!-- factory-owner-project: ${project} -->\n\nRefs: issue 3860`;
+  const conflicting = (number: number, body: string): FakePull => {
+    const head = sha(String(number % 10));
+    return {
+      number,
+      head,
+      body,
+      branch: `realtime/issue-3860-${number}`,
+      mergeable: 'MERGEABLE',
+      comments: [`### G5 review of #${number} at ${head}\n\n**APPROVE**`],
+      gateRuns: [
+        {
+          databaseId: 150273749720 + number,
+          externalId: String(number),
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: '',
+        },
+      ],
+      checks: [
+        { ...job('Draft checks'), app: 'github-actions', databaseId: number },
+        {
+          ...job('Draft criterion coverage'),
+          app: 'github-actions',
+          databaseId: number + 1,
+        },
+        {
+          ...job('Pre-queue checks', 'SKIPPED'),
+          app: 'github-actions',
+          databaseId: number + 2,
+        },
+      ],
+    };
+  };
+  const pulls = [
+    conflicting(3861, marked(theirs, 'blog')),
+    conflicting(3862, marked(ours, PROJECT.team)),
+  ];
+  const fake = fakeGitHub(pulls);
+  const sent: string[][] = [];
+  const tick = () => {
+    expect(pass(fake.run)[0]?.ok).toBe(true);
+    const state = current(paths);
+    const now = new Date(clock);
+    notifyRoutes(watchLines(state, now), {
+      ownerRoles: (key) => ownerRolesOf(state, key),
+      run: (command, args) => {
+        expect(command).toBe('paseo');
+        if (args[0] === 'ls')
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              { id: ours, labels: { team: PROJECT.team, role: 'realtime' } },
+              { id: theirs, labels: { team: 'blog', role: 'realtime' } },
+            ]),
+            stderr: '',
+          };
+        sent.push(args);
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      now,
+      stateFile: join(paths.root, 'watch-notified.json'),
+      jobFile: join(paths.root, 'watch-job.json'),
+      roster: { lead: 'a1b2c3d4-0000-4000-8000-000000000001', realtime: ours },
+      out: () => {},
+    });
+    return state;
+  };
+  tick();
+  // The base moved, so each PR's head and updated_at stay the same.
+  for (const pull of pulls) pull.mergeable = 'CONFLICTING';
+  tick();
+  const state = tick();
+  expect(state.subjects['pr:3861']?.fields.branch).toBe(
+    'realtime/issue-3860-3861',
+  );
+  expect(state.subjects['pr:3861']?.fields.owner_role ?? null).toBeNull();
+  expect(ownerRolesOf(state, 'pr:3861')).toEqual([]);
+  expect(ownerRolesOf(state, 'pr:3862')).toEqual(['realtime']);
+  expect(sent.map((args) => args.slice(0, 2))).toEqual([['send', ours]]);
+  expect(sent[0]?.[2]).toContain('#3862 conflicts with main.');
+  expect(sent.flat().join('\n')).not.toContain('#3861');
+});
+
+function policyForTest(
+  policy?: ReviewPolicy,
+  scriptReadMarkdown: string[] = ['AGENTS.md', 'CLAUDE.md'],
+) {
+  const review: ProjectFile['review'] = {
+    g6Approval: G6_APPROVAL,
+    roles: {
+      g5: { label: 'reviewer', header: '### G5 review of #{number} at {head}' },
+      g6: {
+        label: 'security',
+        header: 'g6-{verdict} {head}',
+        verdicts: {
+          APPROVE: 'approved',
+          CHANGES: 'changes',
+          WITHDRAWN: 'withdrawn',
+        },
+      },
+    },
+    exempt: [{ source: '^docs/', flags: '' }],
+    scriptReadMarkdown,
+    ...(policy ? { policy } : {}),
+  };
+  return compiledReviewPolicy(review);
+}
+
+test('a ready pull request GitHub would close a Part-of issue with shows the closing blocker', () => {
+  const policy = policyForTest({
+    maxRounds: 2,
+    default: ['g6'],
+    classes: [
+      {
+        name: 'settings',
+        paths: [{ source: '^\\.factory/[^/]+\\.ya?ml$', flags: '' }],
+        gates: [],
+      },
+    ],
+  });
+  const body = 'Part of #9685\nNo-task: the full PR will close #9685.';
+  const pulls: FakePull[] = [
+    {
+      number: 511,
+      head: sha('a'),
+      paths: ['.factory/project.yml'],
+      body,
+      mergeable: 'MERGEABLE',
+      closing: [9685],
+    },
+    {
+      number: 512,
+      head: sha('b'),
+      paths: ['.factory/project.yml'],
+      body: `${body}\nFixes: #9685`,
+      mergeable: 'MERGEABLE',
+      closing: [9685],
+    },
+  ];
+  const fake = fakeGitHub(pulls);
+  const result = collect([githubCollector(policy)], {
+    paths,
+    run: fake.run,
+    env: {},
+    now: () => new Date((clock += 60_000)),
+  });
+  expect(result[0]?.ok).toBe(true);
+  const state = current(paths);
+  expect(state.subjects['pr:511']?.fields.queueBlockers).toContain(
+    'closes-partial',
+  );
+  expect(state.subjects['pr:512']?.fields.queueBlockers ?? []).not.toContain(
+    'closes-partial',
+  );
+});
+
+test('explicit review.policy records per-PR reviewGates and reviewGuarded, handles failure and 300-file limit, and invalidates cache on policy change', () => {
+  expect(COLLECTOR_FIELDS.has('reviewGates')).toBe(true);
+  const freezeConfig: ReviewPolicy = {
+    maxRounds: 2,
+    default: ['g6'],
+    classes: [
+      {
+        name: 'settings',
+        paths: [{ source: '^\\.factory/[^/]+\\.ya?ml$', flags: '' }],
+        gates: [],
+      },
+      {
+        name: 'docs',
+        paths: [
+          { source: '^docs/', flags: '' },
+          { source: '\\.md$', flags: '' },
+        ],
+        gates: [],
+      },
+      {
+        name: 'code',
+        paths: [{ source: '^scripts/', flags: '' }],
+        gates: ['g6'],
+      },
+    ],
+  };
+  const freezePolicy = policyForTest(freezeConfig);
+  const runWith = (
+    collector: ReturnType<typeof githubCollector>,
+    runner: Runner,
+  ) =>
+    collect([collector], {
+      paths,
+      run: runner,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    });
+
+  const head = sha('a');
+  const pulls: FakePull[] = [
+    { number: 501, head, paths: ['.factory/project.yml'] },
+    { number: 502, head, paths: ['scripts/factory/test/claims.test.ts'] },
+    { number: 503, head, paths: ['AGENTS.md'] },
+    { number: 504, head, draft: true, paths: ['scripts/factory/a.ts'] },
+    {
+      number: 505,
+      head,
+      paths: Array.from({ length: 305 }, (_, index) => `docs/page-${index}.md`),
+    },
+    { number: 506, head, paths: ['README.md'] },
+    {
+      number: 507,
+      head,
+      headRepo: 'fork/Shop',
+      paths: ['scripts/factory/a.ts'],
+    },
+    {
+      number: 508,
+      head,
+      paths: ['scripts/factory/a.ts'],
+      comments: [`g6-approved ${head}`],
+      labels: [G6_APPROVAL],
+    },
+  ];
+  const fake = fakeGitHub(pulls);
+  let fail506 = true;
+  const runner: Runner = (command, args) =>
+    fail506 && args[1]?.includes('/pulls/506/files?')
+      ? { code: 1, stdout: '', stderr: 'temporary failure' }
+      : fake.run(command, args);
+
+  const collector = githubCollector(freezePolicy);
+  expect(runWith(collector, runner)[0]?.ok).toBe(true);
+  const state = current(paths);
+
+  // Ready settings-only PR: empty gate set, not guarded, read immediately without G5 approval.
+  expect(state.subjects['pr:501']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:501']?.fields.reviewGuarded).toBe(false);
+  // Ready test code PR under ^scripts/: requires G6 even though legacy exempt skipped test files.
+  expect(state.subjects['pr:502']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:502']?.fields.reviewGuarded).toBe(true);
+  // Floor path AGENTS.md always uses default ([g6]).
+  expect(state.subjects['pr:503']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:503']?.fields.reviewGuarded).toBe(true);
+  // Draft PR with no G5 approval is not read for paths.
+  expect(state.subjects['pr:504']?.fields.reviewGates).toBeUndefined();
+  expect(state.subjects['pr:504']?.fields.reviewGuarded).toBeUndefined();
+  expect(
+    fake.calls.filter((call) => call.includes('/pulls/504/files?')),
+  ).toEqual([]);
+  // Foreign-head (fork) PR skips file reads and leaves reviewGates / reviewGuarded unset.
+  expect(state.subjects['pr:507']?.fields.foreign_head).toBe(true);
+  expect(state.subjects['pr:507']?.fields.reviewGates).toBeUndefined();
+  expect(state.subjects['pr:507']?.fields.reviewGuarded).toBeUndefined();
+  expect(
+    fake.calls.filter((call) => call.includes('/pulls/507/files?')),
+  ).toEqual([]);
+  // 300+ docs files hit the gate file limit and fail closed to default ([g6]).
+  expect(state.subjects['pr:505']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:505']?.fields.reviewGuarded).toBe(true);
+  // Failed file read fails closed to default ([g6]) and recovers after the 30m retry window.
+  expect(state.subjects['pr:506']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:506']?.fields.reviewGuarded).toBe(true);
+
+  fail506 = false;
+  clock += 30 * 60_000;
+  expect(runWith(collector, runner)[0]?.ok).toBe(true);
+  expect(current(paths).subjects['pr:506']?.fields.reviewGates).toEqual([]);
+  expect(current(paths).subjects['pr:506']?.fields.reviewGuarded).toBe(false);
+
+  // Quiet follow-up tick (head & updatedAt unchanged): watchQueue still refreshes
+  // checks for empty-gate (#501) and G6-approved (#508) PRs without G5 approval.
+  pulls.find((p) => p.number === 501)!.mergeable = 'CONFLICTING';
+  pulls.find((p) => p.number === 508)!.mergeable = 'CONFLICTING';
+  expect(runWith(collector, runner)[0]?.ok).toBe(true);
+  expect(current(paths).subjects['pr:501']?.fields.queueBlockers).toContain(
+    'conflict',
+  );
+  expect(current(paths).subjects['pr:508']?.fields.queueBlockers).toContain(
+    'conflict',
+  );
+  // What Mergify waits on for good is collected too: a conflict names none.
+  expect(current(paths).subjects['pr:508']?.fields.queueDeadChecks).toEqual([]);
+  // A required queue check that died is named, with when it died.
+  const died = '2026-12-01T10:00:00.000Z';
+  Object.assign(
+    pulls.find((p) => p.number === 508)!,
+    {
+      mergeable: 'MERGEABLE',
+      checks: [
+        {
+          name: 'Pre-queue checks',
+          app: 'github-actions',
+          databaseId: 9,
+          status: 'COMPLETED',
+          conclusion: 'CANCELLED',
+          completedAt: died,
+        },
+      ],
+    },
+  );
+  expect(runWith(collector, runner)[0]?.ok).toBe(true);
+  expect(current(paths).subjects['pr:508']?.fields.queueDeadChecks).toContain(
+    'Pre-queue checks: cancelled',
+  );
+  expect(current(paths).subjects['pr:508']?.fields.queueDeadSince).toBe(died);
+  pulls.find((p) => p.number === 508)!.mergeable = 'CONFLICTING';
+  delete pulls.find((p) => p.number === 508)!.checks;
+
+  // Adding a Markdown path to scriptReadMarkdown without changing review.policy
+  // invalidates github-cache.json and elevates #506 (README.md) to default ([g6]).
+  const floorAdded = policyForTest(freezeConfig, [
+    'AGENTS.md',
+    'CLAUDE.md',
+    'README.md',
+  ]);
+  expect(runWith(githubCollector(floorAdded), runner)[0]?.ok).toBe(true);
+  expect(current(paths).subjects['pr:506']?.fields.reviewGates).toEqual(['g6']);
+  expect(current(paths).subjects['pr:506']?.fields.reviewGuarded).toBe(true);
+
+  // Changing review.policy invalidates cached reviewPaths and re-evaluates open PRs.
+  const stricterPolicy = policyForTest({
+    maxRounds: 2,
+    default: ['g5', 'g6'],
+    classes: [
+      {
+        name: 'docs',
+        paths: [
+          { source: '^docs/', flags: '' },
+          { source: '\\.md$', flags: '' },
+        ],
+        gates: [],
+      },
+    ],
+  });
+  expect(runWith(githubCollector(stricterPolicy), runner)[0]?.ok).toBe(true);
+  const updated = current(paths);
+  expect(updated.subjects['pr:501']?.fields.reviewGates).toEqual(['g5', 'g6']);
+  expect(updated.subjects['pr:501']?.fields.reviewGuarded).toBe(true);
+  expect(updated.subjects['pr:506']?.fields.reviewGates).toEqual([]);
+  expect(updated.subjects['pr:506']?.fields.reviewGuarded).toBe(false);
+});
+
+test('explicit review.policy skips reviewPaths when the rollup reports a newer head (headMoved)', () => {
+  const freezePolicy = policyForTest({
+    maxRounds: 2,
+    default: ['g6'],
+    classes: [
+      { name: 'docs', paths: [{ source: '\\.md$', flags: '' }], gates: [] },
+    ],
+  });
+  const listedHead = sha('a');
+  const newerHead = sha('b');
+  const pull: FakePull = {
+    number: 510,
+    head: listedHead,
+    paths: ['README.md'],
+  };
+  const fake = fakeGitHub([pull]);
+  const runner: Runner = (command, args) => {
+    const res = fake.run(command, args);
+    if (args[1] === 'graphql' && res.code === 0) {
+      return {
+        ...res,
+        stdout: res.stdout.replaceAll(listedHead, newerHead),
+      };
+    }
+    return res;
+  };
+  expect(
+    collect([githubCollector(freezePolicy)], {
+      paths,
+      run: runner,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    })[0]?.ok,
+  ).toBe(true);
+  expect(
+    fake.calls.filter((call) => call.includes('/pulls/510/files?')),
+  ).toEqual([]);
+  expect(current(paths).subjects['pr:510']?.fields.reviewGates).toBeUndefined();
+  expect(
+    current(paths).subjects['pr:510']?.fields.reviewGuarded,
+  ).toBeUndefined();
+});
+
+test('explicit review.policy with guardedPathsFloor unions hook-guarded paths, fails closed on hook error and 300+ files, and invalidates cache on toggle', () => {
+  const baseConfig: ReviewPolicy = {
+    maxRounds: 2,
+    default: ['g5', 'g6'],
+    classes: [
+      {
+        name: 'docs',
+        paths: [{ source: '^docs/', flags: '' }],
+        gates: [],
+      },
+      {
+        name: 'tests',
+        paths: [{ source: '^e2e/', flags: '' }],
+        gates: [],
+      },
+      {
+        name: 'auth',
+        paths: [{ source: '^src/auth/', flags: '' }],
+        gates: ['g6'],
+      },
+    ],
+  };
+  const floorOff = policyForTest(baseConfig);
+  const floorOn = policyForTest({ ...baseConfig, guardedPathsFloor: true });
+  const emptyDefaultFloorOn = policyForTest({
+    maxRounds: 2,
+    default: [],
+    guardedPathsFloor: true,
+    classes: [],
+  });
+  const head = sha('c');
+  const pulls: FakePull[] = [
+    { number: 601, head, paths: ['e2e/hosted.spec.ts'] },
+    { number: 602, head, paths: ['src/auth/session.ts'] },
+    { number: 603, head, paths: ['docs/guide.md'] },
+    {
+      number: 604,
+      head,
+      paths: Array.from({ length: 305 }, (_, i) => `docs/p-${i}.md`),
+    },
+  ];
+  const fake = fakeGitHub(pulls);
+  let failHookFor603 = true;
+  const hook = (files: string[]) => {
+    if (failHookFor603 && files.includes('docs/guide.md'))
+      throw new Error('guarded-paths failed');
+    return files.some((file) => file.startsWith('e2e/'));
+  };
+  const runWith = (collector: ReturnType<typeof githubCollector>) =>
+    collect([collector], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    });
+
+  // Floor off: hook-only path (#601) owes nothing; policy G6 path (#602) still owes G6.
+  expect(runWith(githubCollector(floorOff, hook))[0]?.ok).toBe(true);
+  let state = current(paths);
+  expect(state.subjects['pr:601']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:601']?.fields.reviewGuarded).toBe(false);
+  expect(state.subjects['pr:602']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:602']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:603']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:603']?.fields.reviewGuarded).toBe(false);
+
+  // Turning guardedPathsFloor on invalidates cache and re-evaluates open PRs:
+  // #601 (hook-only) now owes G6; #602 (policy G6) stays G6; #603 (hook error)
+  // fails closed to G6 without adding G5; #604 (305 files) fails closed to default.
+  expect(runWith(githubCollector(floorOn, hook))[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:601']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:601']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:602']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:602']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:603']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:603']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:604']?.fields.reviewGates).toEqual(['g5', 'g6']);
+  expect(state.subjects['pr:604']?.fields.reviewGuarded).toBe(true);
+
+  // After 30 minutes when the hook recovers, #603 clears back to [].
+  failHookFor603 = false;
+  clock += 30 * 60_000;
+  expect(runWith(githubCollector(floorOn, hook))[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:603']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:603']?.fields.reviewGuarded).toBe(false);
+
+  // Even when policy.default is empty, guardedPathsFloor still reads paths,
+  // guards #601 via the hook, and fails closed to G6 on 300+ files (#604).
+  expect(runWith(githubCollector(emptyDefaultFloorOn, hook))[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:601']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:601']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:603']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:603']?.fields.reviewGuarded).toBe(false);
+  expect(state.subjects['pr:604']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:604']?.fields.reviewGuarded).toBe(true);
+});
+
+test('explicit review.policy aligns github collector with guarded-config settings and review-free Review gates proofs', () => {
+  const hostPolicy = policyForTest({
+    maxRounds: 2,
+    guardedPathsFloor: true,
+    default: ['g5', 'g6'],
+    classes: [
+      {
+        name: 'host',
+        paths: [
+          { source: '^\\.factory/', flags: '' },
+          { source: '^scripts/ops/', flags: '' },
+        ],
+        gates: ['g6'],
+      },
+      {
+        name: 'product',
+        paths: [{ source: '^src/', flags: '' }],
+        gates: ['g5'],
+      },
+    ],
+  });
+  const routingHead = sha('1');
+  const securityHead = sha('2');
+  const opsHead = sha('3');
+  const releaseHead = sha('4');
+  const labelledHead = sha('5');
+  const objectingHead = sha('6');
+  const withdrawnHead = sha('7');
+  const forkHead = sha('8');
+  const missingBaseHead = sha('9');
+  const pulls: FakePull[] = [
+    // #701: routing-only .factory/project.yml on main -> guarded-config false -> [g5]
+    { number: 701, head: routingHead, paths: ['.factory/project.yml'] },
+    // #702: security .factory/project.yml on main -> guarded-config true -> [g6]
+    { number: 702, head: securityHead, paths: ['.factory/project.yml'] },
+    // #703: fast-lane scripts/ops/** with passing review-free: operations -> []
+    {
+      number: 703,
+      head: opsHead,
+      paths: ['scripts/ops/fast-lane.mjs'],
+      mergeable: 'MERGEABLE',
+      gateRuns: [
+        {
+          databaseId: 10,
+          externalId: '703',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #704: .factory/project.yml targeting release branch -> ignores guarded-config and review-free -> [g6]
+    {
+      number: 704,
+      head: releaseHead,
+      base: 'release/2026-12',
+      paths: ['.factory/project.yml'],
+      gateRuns: [
+        {
+          databaseId: 11,
+          externalId: '704',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #705: review-free check present, but needs-g6 label overrides -> [g6]
+    {
+      number: 705,
+      head: labelledHead,
+      labels: [PRODUCT.labels.needsG6],
+      paths: ['scripts/ops/fast-lane.mjs'],
+      gateRuns: [
+        {
+          databaseId: 12,
+          externalId: '705',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #706: review-free check present, but G5 CHANGES verdict objects -> fails closed to [g6]
+    {
+      number: 706,
+      head: objectingHead,
+      paths: ['scripts/ops/fast-lane.mjs'],
+      comments: [`### G5 review of #706 at ${objectingHead}\n\n**CHANGES**`],
+      gateRuns: [
+        {
+          databaseId: 13,
+          externalId: '706',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #707: review-free check present with G5 WITHDRAWN -> non-objecting, stays []
+    {
+      number: 707,
+      head: withdrawnHead,
+      paths: ['scripts/ops/fast-lane.mjs'],
+      comments: [`### G5 review of #707 at ${withdrawnHead}\n\n**WITHDRAWN**`],
+      gateRuns: [
+        {
+          databaseId: 14,
+          externalId: '707',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #708: fork PR (foreignHead) never honours review-free
+    {
+      number: 708,
+      head: forkHead,
+      headRepo: 'other/shop',
+      paths: ['scripts/ops/fast-lane.mjs'],
+      gateRuns: [
+        {
+          databaseId: 15,
+          externalId: '708',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+    // #709: missing/empty base ref fails closed (never honours guarded-config or review-free)
+    {
+      number: 709,
+      head: missingBaseHead,
+      base: '',
+      paths: ['.factory/project.yml'],
+      gateRuns: [
+        {
+          databaseId: 16,
+          externalId: '709',
+          status: 'COMPLETED',
+          conclusion: 'SUCCESS',
+          summary: 'review-free: operations',
+        },
+      ],
+    },
+  ];
+  const fake = fakeGitHub(pulls);
+  const checkGuarded = (files: string[]) =>
+    files.some(
+      (file) => file.startsWith('.factory/') || file.startsWith('scripts/ops/'),
+    );
+  const checkGuardedConfig = (head?: string) =>
+    head !== routingHead && head !== missingBaseHead;
+  const runPass = () =>
+    collect([githubCollector(hostPolicy, checkGuarded, checkGuardedConfig)], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    });
+
+  expect(runPass()[0]?.ok).toBe(true);
+  let state = current(paths);
+  expect(state.subjects['pr:701']?.fields.reviewGates).toEqual(['g5']);
+  expect(state.subjects['pr:701']?.fields.reviewGuarded).toBe(false);
+  expect(state.subjects['pr:702']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:702']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:703']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:703']?.fields.reviewGuarded).toBe(false);
+  // Internal cache fact reviewFree must never leak into folded state.
+  expect(state.subjects['pr:703']?.fields).not.toHaveProperty('reviewFree');
+  expect(state.subjects['pr:704']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:704']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:705']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:705']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:706']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:706']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:707']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:707']?.fields.reviewGuarded).toBe(false);
+  expect(state.subjects['pr:708']?.fields.foreign_head).toBe(true);
+  expect(state.subjects['pr:708']?.fields.reviewGates).toBeUndefined();
+  expect(state.subjects['pr:709']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:709']?.fields.reviewGuarded).toBe(true);
+
+  // When a check refresh returns an unreadable/null rollup on #703, cached
+  // reviewFree is cleared instead of failing open.
+  pulls[2]!.missingRollup = true;
+  expect(runPass()[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:703']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:703']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:703']?.fields).not.toHaveProperty('reviewFree');
+
+  // Restoring the passing check returns #703 to review-free, then revoking it
+  // returns #703 to path gates ([g6]) with no reviewFree field in state.
+  pulls[2]!.missingRollup = false;
+  pulls[2]!.updatedAt = '2026-12-01T10:05:00Z';
+  expect(runPass()[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:703']?.fields.reviewGates).toEqual([]);
+  expect(state.subjects['pr:703']?.fields.reviewGuarded).toBe(false);
+
+  pulls[2]!.gateRuns = [
+    ...pulls[2]!.gateRuns!,
+    {
+      databaseId: 20,
+      externalId: '703',
+      status: 'COMPLETED',
+      conclusion: 'FAILURE',
+      summary: `- G6 has not approved ${opsHead.slice(0, 8)}`,
+    },
+  ];
+  expect(runPass()[0]?.ok).toBe(true);
+  state = current(paths);
+  expect(state.subjects['pr:703']?.fields.reviewGates).toEqual(['g6']);
+  expect(state.subjects['pr:703']?.fields.reviewGuarded).toBe(true);
+  expect(state.subjects['pr:703']?.fields).not.toHaveProperty('reviewFree');
+});
+
+test('under a check request the collector keeps how the requested checks stand per head, and without one adds nothing', () => {
+  const settings = {
+    kind: 'label' as const,
+    label: 'run-heavy',
+    checks: ['Heavy suite'],
+    alsoRequired: ['Draft checks'],
+  };
+  const pull: FakePull = {
+    number: 601,
+    head: sha('a'),
+    draft: true,
+    checks: [
+      job('Draft checks'),
+      { ...job('Heavy suite', 'SKIPPED'), databaseId: 1 },
+    ],
+  };
+  const fake = fakeGitHub([pull]);
+  const pass = (
+    collector = githubCollector(undefined, undefined, undefined, settings),
+  ) =>
+    collect([collector], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    })[0]?.ok;
+  const fields = () => current(paths).subjects['pr:601']!.fields;
+
+  expect(pass(github)).toBe(true);
+  expect(fields()).not.toHaveProperty('requestedChecks');
+  expect(fields()).not.toHaveProperty('headAt');
+
+  expect(pass()).toBe(true);
+  // The unchanged pull request is not read again: the next head read says it.
+  pull.updatedAt = '2026-12-01T10:05:00Z';
+  expect(pass()).toBe(true);
+  expect(fields().requestedChecks).toBe('absent');
+  expect(fields()).not.toHaveProperty('requiredChecksMissing');
+  const headAt = fields().headAt;
+  expect(typeof headAt).toBe('string');
+
+  // The label event moves updatedAt; the heavy job runs and the cheap one
+  // was left cancelled.
+  pull.updatedAt = '2026-12-01T10:10:00Z';
+  pull.checks = [
+    job('Draft checks', 'CANCELLED'),
+    { ...job('Heavy suite', 'SKIPPED'), databaseId: 1 },
+    { status: 'IN_PROGRESS', name: 'Heavy suite', databaseId: 2 },
+  ];
+  expect(pass()).toBe(true);
+  expect(fields().requestedChecks).toBe('pending');
+  expect(fields().requiredChecksMissing).toEqual(['Draft checks']);
+  expect(fields().headAt).toBe(headAt);
+
+  // A check finishing moves no timestamp: the refresh reads it.
+  pull.checks = [
+    job('Draft checks'),
+    { ...job('Heavy suite', 'SKIPPED'), databaseId: 1 },
+    { ...job('Heavy suite'), databaseId: 2 },
+  ];
+  expect(pass()).toBe(true);
+  expect(fields().requestedChecks).toBe('success');
+  expect(fields()).not.toHaveProperty('requiredChecksMissing');
+});
+
+test('a requested head whose label read came before the heavy run is read again until its requested checks pass', () => {
+  const settings = {
+    kind: 'label' as const,
+    label: 'run-heavy',
+    checks: ['Heavy suite'],
+  };
+  const pull: FakePull = {
+    number: 602,
+    head: sha('a'),
+    draft: true,
+    checks: [
+      job('Draft checks'),
+      { ...job('Heavy suite', 'SKIPPED'), databaseId: 1 },
+    ],
+  };
+  const fake = fakeGitHub([pull]);
+  const pass = () =>
+    collect([githubCollector(undefined, undefined, undefined, settings)], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    })[0]?.ok;
+  const fields = () => current(paths).subjects['pr:602']!.fields;
+  expect(pass()).toBe(true);
+  expect(
+    record(paths, () => ({
+      by: 'lead:88f005b3',
+      op: 'set',
+      subject: 'pr:602',
+      fields: { checks_requested_head: sha('a') },
+    })).written,
+  ).toBe(true);
+  // The label event moves updatedAt; Actions has not created the run yet.
+  pull.updatedAt = '2026-12-01T10:10:00Z';
+  expect(pass()).toBe(true);
+  expect(fields().ci).toBe('success');
+  expect(fields().requestedChecks).toBe('absent');
+  // The run is created and finishes, moving no timestamp.
+  pull.checks = [
+    job('Draft checks'),
+    { ...job('Heavy suite', 'SKIPPED'), databaseId: 1 },
+    { ...job('Heavy suite'), databaseId: 2 },
+  ];
+  expect(pass()).toBe(true);
+  expect(fields().requestedChecks).toBe('success');
 });

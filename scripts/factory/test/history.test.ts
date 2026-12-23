@@ -110,7 +110,7 @@ test('one pass shows what landed and what is done, and asks GitHub for issues at
     fields: { done_at: '2026-11-25T08:30:30Z', issue: 39, wave: '2a' },
   });
   expect(state.subjects['wave:2a']).toMatchObject({
-    title: 'Wave 2a: Foundations and revenue',
+    title: 'Wave 2a: Core and accounts',
   });
   expect(state.subjects['wave:2a'].fields.tasks_done).toBe(1);
   // Started when its first task was really done, not when the factory saw it.

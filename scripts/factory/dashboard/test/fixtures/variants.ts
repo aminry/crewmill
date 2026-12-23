@@ -222,15 +222,10 @@ function live(fixture: { state: FactoryState; log: string }) {
   };
   for (const [id, title, status, started] of [
     ['0', 'Wave 0: Program infrastructure', 'done', '2026-11-25T01:34:16Z'],
-    [
-      '2a',
-      'Wave 2a: Foundations and revenue',
-      'running',
-      '2026-11-25T07:43:13Z',
-    ],
+    ['2a', 'Wave 2a: Core and accounts', 'running', '2026-11-25T07:43:13Z'],
     [
       '2b',
-      'Wave 2b: Presentations and AI; Offline keep',
+      'Wave 2b: Sharing and search; Sync keep',
       'running',
       '2026-12-01T09:00:00Z',
     ],

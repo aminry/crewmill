@@ -1,6 +1,6 @@
 // Fake commands for tests. macOS inspects each new executable file before its
 // first run, one file at a time for the whole machine: about 200 ms each, and
-// several seconds when other work is writing executables too (product #4848).
+// several seconds when other work is writing executables too.
 // So a test does not write a new one. `standIn` links the command's name to one
 // shim made once per run, and writes the script beside the link, where no
 // first run has to wait for it.

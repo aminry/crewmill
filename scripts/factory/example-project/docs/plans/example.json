@@ -29,7 +29,7 @@
     },
     {
       "code": "2a",
-      "title": "Foundations and revenue",
+      "title": "Core and accounts",
       "epics": [
         {
           "key": "E1",
@@ -61,7 +61,7 @@
           "tasks": [
             {
               "id": "2b-E3-04",
-              "title": "Share a drawing by link",
+              "title": "Share a page by link",
               "acceptance": [
                 {
                   "id": "2b-E3-04.AC1"

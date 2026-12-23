@@ -1,0 +1,72 @@
+import { join } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import type { Deps as RecycleDeps } from '../recycle.ts';
+import { homedir } from 'node:os';
+import { commandPaths, type Command } from '../command-registry.ts';
+
+export default {
+  names: ['recycle'],
+  usage: [
+    "crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)",
+  ],
+  async run(rest) {
+    const { PRODUCT } = await import('../project.ts');
+    const { limitOf, recordedLimits } = await import('../limit-resume.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { transcriptContext } = await import('../context.ts');
+    const { defaultScratchRoot } = await import('../scratch.ts');
+    const { recycle } = await import('../recycle.ts');
+    const { current } = await import('../state.ts');
+    const { programDirectory } = await import('../product.ts');
+    const { reportStatus } = await import('../status-report.ts');
+    const paths = await commandPaths();
+    const program = programDirectory();
+    const envSet = process.env.FACTORY_RECYCLE !== undefined;
+    const env = process.env.FACTORY_RECYCLE ?? 'off';
+    if (!program || !['off', 'dry', 'on'].includes(env)) {
+      process.stderr.write(
+        'factory: FACTORY_RECYCLE is off, dry or on, and the product program directory must be found\n',
+      );
+      return 2;
+    }
+    const mode = (
+      rest.includes('--dry') && env === 'on' ? 'dry' : env
+    ) as RecycleDeps['mode'];
+    const checkout = join(program, PRODUCT.checkoutFromProgram);
+    const result = recycle(
+      {
+        paths,
+        run: realRunner,
+        now: () => new Date(),
+        mode,
+        modeFromDefault: !envSet,
+        program,
+        context: (id) => transcriptContext(id),
+        deskStatus: (state, now) => reportStatus(paths, state, now).join('\n'),
+        roster: {
+          command: process.execPath,
+          args: [
+            '--disable-warning=ExperimentalWarning',
+            '--experimental-strip-types',
+            fileURLToPath(new URL('../factory.ts', import.meta.url)),
+            'roster',
+            '--write',
+          ],
+        },
+        tokenNotice: process.env.FACTORY_RECYCLE_TOKENS
+          ? Number(process.env.FACTORY_RECYCLE_TOKENS)
+          : undefined,
+        roots: [join(homedir(), PRODUCT.paseoWorktreeRoot), checkout],
+        checkout,
+        scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+        limit: (id) => limitOf(id, process.env),
+        seenLimits: () => recordedLimits(process.env, new Date()),
+        out: (line) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      },
+      current(paths),
+    );
+    return result === 'failed' ? 1 : 0;
+  },
+} satisfies Command;

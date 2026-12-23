@@ -1,5 +1,16 @@
 # Factory CI. A commit of main runs on the factory Mac only once this passed
 # (scripts/factory/update.sh).
+#
+# Only `pull_request` and `push` start it, with a read-only token (never
+# `pull_request_target`, which would run a fork's code with this repository's
+# token and secrets). In a public repository every job but the project contract
+# suites runs on a GitHub-hosted runner with no secret; in a private one, which
+# no outsider can fork, they run on the run-once factory slots (label
+# `crewmill`), since a private repository pays for hosted minutes.
+# A fork's pull request runs its own copy of this file, so no condition here
+# keeps it off a factory slot: a public repository must have no factory slot
+# registered, which `crewmill doctor` checks (README, "Working on the
+# factory").
 name: CI
 on:
   pull_request:
@@ -16,13 +27,20 @@ jobs:
     # Hermetic: the factory's own tests run against the example project in
     # scripts/factory/example-project/ and need no other repository.
     name: Typecheck, lint and tests
-    runs-on: ${{ vars.FACTORY_CI_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 20
+    permissions:
+      contents: read
+    runs-on: ${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
     steps:
       - &check-fresh-slot
         name: Verify fresh factory slot state
-        if: vars.FACTORY_CI_RUNNER != ''
+        env:
+          SLOT: ${{ github.event.repository.private && 'true' || 'false' }}
         run: |
+          if [[ $SLOT == false ]]; then
+            echo "GitHub-hosted runner: nothing left by an earlier job."
+            exit 0
+          fi
           for directory in /runner-work /runner-cache /runner-home; do
             marker="$directory/.factory-ci-previous-job"
             if [[ $(stat -f -c %T "$directory") != tmpfs || -e $marker || -L $marker ]]; then
@@ -55,6 +73,17 @@ jobs:
         env:
           PRIVATE_SOURCE_REPOSITORY: ${{ github.event.repository.private && github.repository || '' }}
         run: node scripts/ci/check-private-details.ts HEAD
+      # A real address must never land in a public commit (going-public.md).
+      # The private repository's branches predate the rule; its squash commits
+      # already carry noreply addresses.
+      - name: Check commit author and committer emails
+        if: github.event_name == 'pull_request' && !github.event.repository.private
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch -q --no-tags --filter=tree:0 origin "$BASE_SHA" "$HEAD_SHA"
+          node scripts/ci/check-commit-identities.ts "$BASE_SHA" "$HEAD_SHA"
       - run: pnpm install --frozen-lockfile
       - name: Run ShellCheck and actionlint
         run: |
@@ -67,25 +96,228 @@ jobs:
       - run: pnpm test
       - &report-slot-use
         name: Report factory slot resource use
-        if: always() && vars.FACTORY_CI_RUNNER != ''
+        if: always() && github.event.repository.private
         run: |
           df -B1 --output=used /runner-work /runner-cache |
             awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }' >> "$RUNNER_TEMP/factory-slot-use"
           awk '{ if ($1 > work) work = $1; if ($2 > cache) cache = $2 }
                END { printf "Peak sampled work bytes: %.0f; peak sampled cache bytes: %.0f\n", work, cache }' "$RUNNER_TEMP/factory-slot-use"
+          df -B1 --output=size /runner-work /runner-cache |
+            awk 'NR == 2 { work = $1 } NR == 3 { printf "Work tmpfs bytes: %.0f; cache tmpfs bytes: %.0f\n", work, $1 }'
+          if [[ -r /sys/fs/cgroup/memory.peak ]]; then
+            echo "Container peak memory bytes: $(cat /sys/fs/cgroup/memory.peak)"
+          fi
+  # A factory change must not break a project's contract suite, so a pull
+  # request runs each listed project's suite against its merge tree (README,
+  # "Working on the factory"). Not on main: a project's own change must not hold
+  # the factory's update (update.sh reads this workflow's result on main).
+  #
+  # Only for a pull request from a branch of this repository, since a fork's
+  # pull request gets no secret, and only while the repository variable
+  # FACTORY_CONTRACT_CI is not `off` and FACTORY_CONTRACT_PROJECTS is not
+  # exactly `[]`. Either switch skips the job once an installation runs the
+  # suites (README, "Contract runs on the installation"): the merge queue takes
+  # this job's success in place of the installation's `Contract runs` status,
+  # so an empty list must never pass it.
+  contract-projects:
+    name: Contract projects
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FACTORY_CONTRACT_CI != 'off' && vars.FACTORY_CONTRACT_PROJECTS != '[]'
+    runs-on: ${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    # No secret here: this job runs the pull request's code to read its body.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+    steps:
+      - *check-fresh-slot
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: List the projects and the revision of each
+        id: list
+        env:
+          FACTORY_CONTRACT_PROJECTS: ${{ vars.FACTORY_CONTRACT_PROJECTS }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/contract-projects.ts matrix
+      - *report-slot-use
+  contract:
+    name: Contract of ${{ matrix.project.repo }}
+    needs: contract-projects
+    if: needs.contract-projects.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.contract-projects.outputs.matrix) }}
+    # The run-once factory slots: the suite needs the project's deploy key.
+    runs-on: [crewmill]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Verify fresh factory slot state
+        run: |
+          for directory in /runner-work /runner-cache /runner-home; do
+            marker="$directory/.factory-ci-previous-job"
+            if [[ $(stat -f -c %T "$directory") != tmpfs || -e $marker || -L $marker ]]; then
+              echo "::error::Factory runner did not start with fresh tmpfs at $directory."
+              exit 1
+            fi
+            printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_JOB" > "$marker"
+            echo "Fresh tmpfs at $directory."
+          done
+          (
+            while :; do
+              df -B1 --output=used /runner-work /runner-cache |
+                awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }'
+              sleep 2
+            done
+          ) </dev/null >>"$RUNNER_TEMP/factory-slot-use" 2>&1 &
+      # The read-only deploy key goes only to this step, which keeps it in a
+      # file of its own until it exits. It comes before any step that could
+      # run code from the factory merge tree or the project, which a step could
+      # otherwise use to put a git or ssh of its own on the PATH it uses.
+      # SSH goes to GitHub's port 443 (ssh.github.com): the factory slots'
+      # firewall lets out only HTTP, HTTPS and DNS, so port 22 times out.
+      # A paired pull request's merge ref (GitHub keeps it only while the pull
+      # request is open) replaces origin's default branch, and the local branch
+      # keeps the default branch's head to compare it with.
+      - name: Check out the project with its deploy key
+        env:
+          KEY: ${{ secrets[matrix.project.key] }}
+          KEY_NAME: ${{ matrix.project.key }}
+          PROJECT: ${{ matrix.project.repo }}
+          PAIR: ${{ matrix.project.ref }}
+        run: |
+          if [[ -z $KEY ]]; then
+            echo "::error::The secret $KEY_NAME, the deploy key of $PROJECT, is not set."
+            exit 1
+          fi
+          keys=$(mktemp -d "$RUNNER_TEMP/project-ssh.XXXXXX")
+          trap 'rm -rf "$keys"' EXIT
+          (umask 077 && printf '%s\n' "$KEY" | sed '/^[[:space:]]*$/d' > "$keys/key")
+          # GitHub's published host keys (the ssh_keys of api.github.com/meta).
+          cat > "$keys/known_hosts" <<'EOF'
+          [ssh.github.com]:443 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+          [ssh.github.com]:443 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+          [ssh.github.com]:443 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+          EOF
+          export GIT_SSH_COMMAND="ssh -i '$keys/key' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$keys/known_hosts' -o ConnectTimeout=30"
+          git init --quiet --initial-branch=unborn product
+          git -C product remote add origin "ssh://git@ssh.github.com:443/$PROJECT.git"
+          # Apart, so a failed connection (a key not yet added, revoked or
+          # rotated) stops the step with git's own error: GitHub runs a step
+          # with `bash -e`, without pipefail.
+          head=$(git -C product ls-remote --symref origin HEAD)
+          base=$(awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2 }' <<<"$head")
+          if [[ -z $base ]]; then
+            echo "::error::$PROJECT names no default branch."
+            exit 1
+          fi
+          git -C product fetch --quiet --no-tags --depth=1 origin "+refs/heads/$base:refs/remotes/origin/$base"
+          git -C product checkout --quiet --no-track -B "$base" "refs/remotes/origin/$base"
+          if [[ -n $PAIR ]]; then
+            found=0
+            git -C product ls-remote --exit-code origin "$PAIR" >/dev/null || found=$?
+            if [[ $found == 2 ]]; then
+              echo "::error::$PROJECT has no $PAIR: GitHub keeps a pull request's merge ref only while it is open. Change or drop the Contract pair: line and re-run all jobs."
+              exit 1
+            elif [[ $found != 0 ]]; then
+              exit "$found"
+            fi
+            git -C product fetch --quiet --no-tags --depth=2 origin "+$PAIR:refs/remotes/origin/$base"
+          fi
+      - name: Check out the factory merge tree
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: factory
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          package_json_file: factory/package.json
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: factory/.nvmrc
+          package-manager-cache: false
+      # The factory reads the project's settings and hooks at origin/HEAD, so
+      # point it at the revision under test, as if it had landed.
+      - name: Model the project's landing
+        env:
+          PAIR: ${{ matrix.project.ref }}
+        run: |
+          base=$(git -C product symbolic-ref --short HEAD)
+          if [[ -n $PAIR ]]; then
+            onto=$(git -C product rev-parse "refs/remotes/origin/$base^1")
+            echo "Paired head: $(git -C product rev-parse "refs/remotes/origin/$base^2"), merged onto $onto"
+            if [[ $onto != "$(git -C product rev-parse HEAD)" ]]; then
+              echo "::warning::GitHub's $PAIR is merged onto $onto, not the current $base: GitHub refreshes it lazily, and a conflicting pull request keeps its last one."
+            fi
+          fi
+          git -C product remote set-head origin "$base"
+          git -C product checkout --quiet --detach "refs/remotes/origin/$base"
+          echo "Factory merge commit: $(git -C factory rev-parse HEAD)"
+          echo "Project commit: $(git -C product rev-parse HEAD) (${PAIR:-$base})"
+      - name: Stage the project's contract suite
+        working-directory: factory
+        run: |
+          ln -s ../product product
+          bash scripts/ci/stage-contract.sh product
+      # Keep the store beside factory/ and product/ on the work filesystem:
+      # on factory slots the cache tmpfs is 1 GiB (ENOSPC on a project's store),
+      # and beside the trees pnpm hard-links instead of copying each file.
+      - name: Install the factory dependencies
+        working-directory: factory
+        run: pnpm install --frozen-lockfile --store-dir "$GITHUB_WORKSPACE/pnpm-store"
+      - name: Install the project dependencies
+        working-directory: product
+        run: pnpm install --frozen-lockfile --store-dir "$GITHUB_WORKSPACE/pnpm-store"
+      - name: Run the contract tests
+        id: tests
+        working-directory: factory
+        run: pnpm test:contract
+      - name: Typecheck the contract suite
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        working-directory: factory
+        run: pnpm typecheck:contract
+      - name: Report factory slot resource use
+        if: always()
+        run: |
+          df -B1 --output=used /runner-work /runner-cache |
+            awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }' >> "$RUNNER_TEMP/factory-slot-use"
+          awk '{ if ($1 > work) work = $1; if ($2 > cache) cache = $2 }
+               END { printf "Peak sampled work bytes: %.0f; peak sampled cache bytes: %.0f\n", work, cache }' "$RUNNER_TEMP/factory-slot-use"
+          df -B1 --output=size /runner-work /runner-cache |
+            awk 'NR == 2 { work = $1 } NR == 3 { printf "Work tmpfs bytes: %.0f; cache tmpfs bytes: %.0f\n", work, $1 }'
           if [[ -r /sys/fs/cgroup/memory.peak ]]; then
             echo "Container peak memory bytes: $(cat /sys/fs/cgroup/memory.peak)"
           fi
   result:
     name: Factory CI result
     if: always()
-    needs: checks
-    runs-on: ${{ vars.FACTORY_CI_RUNNER || 'ubuntu-24.04' }}
+    needs: [checks, contract-projects, contract]
+    runs-on: ${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - *check-fresh-slot
-      - name: Require the hermetic checks
+      - name: Require the checks
         env:
+          CONTRACT_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FACTORY_CONTRACT_CI != 'off' && vars.FACTORY_CONTRACT_PROJECTS != '[]' && 'true' || 'false' }}
           CHECKS: ${{ needs.checks.result }}
-        run: test "$CHECKS" = success
+          PROJECTS: ${{ needs.contract-projects.result }}
+          MATRIX: ${{ needs.contract-projects.outputs.matrix }}
+          CONTRACT: ${{ needs.contract.result }}
+        run: |
+          echo "Checks $CHECKS, contract projects $PROJECTS, contract suites $CONTRACT (required: $CONTRACT_REQUIRED)."
+          test "$CHECKS" = success
+          if [[ $CONTRACT_REQUIRED == true ]]; then
+            test "$PROJECTS" = success
+            [[ $CONTRACT == success || ($CONTRACT == skipped && $MATRIX == '[]') ]]
+          fi
       - *report-slot-use

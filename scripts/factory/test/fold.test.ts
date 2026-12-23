@@ -132,6 +132,34 @@ describe('field ownership (G5 change 1)', () => {
     );
   });
 
+  // G6 on #562: the reason is the alert's identity and since its age, so an
+  // agent must not forge either on the landing job's health.
+  test('an agent cannot rewrite the landing health reason or failing since', () => {
+    const subject = 'landing:health';
+    const observed = {
+      landing_reason: 'history-unreadable',
+      failing_since: '2026-12-23T06:46:00Z',
+    };
+    const state = fold(
+      ev({
+        by: 'collector:actions',
+        subject,
+        state: 'failed',
+        fields: observed,
+      }),
+      ev({
+        by: AGENT,
+        subject,
+        fields: {
+          landing_reason: 'anything-else',
+          failing_since: '2020-01-01T00:00:00Z',
+        },
+      }),
+    );
+    expect(state.subjects[subject].fields).toEqual(observed);
+    expect(state.problems.ignored).toBe(2);
+  });
+
   test('the plan collector owns task next and done, agents the rest', () => {
     const state = fold(
       ev({
@@ -534,6 +562,27 @@ describe('dependency wait field authority', () => {
     expect(state.problems.ignored).toBe(0);
   });
 
+  test.each([
+    ['narrow it to one ref', 'pr:9792', true],
+    ['narrow it to a list', ['pr:9792'], true],
+    ['add a ref', ['pr:9798', 'pr:9792', 'pr:1'], false],
+    ['keep every ref', ['pr:9798', 'pr:9792'], false],
+    ['swap in a ref it does not hold', 'pr:1', false],
+  ])('the watcher may only drop refs from a set wait: %s', (_, next, ok) => {
+    const held = ['pr:9798', 'pr:9792'];
+    const state = fold(
+      ev({ by: AGENT, subject: issue, fields: { claimed_by: AGENT } }),
+      ev({ by: AGENT, subject: issue, fields: { ...wait, waiting_on: held } }),
+      ev({
+        by: 'collector:dependency-notices',
+        subject: issue,
+        fields: { waiting_on: next },
+      }),
+    );
+    expect(state.subjects[issue].fields.waiting_on).toEqual(ok ? next : held);
+    expect(state.problems.ignored).toBe(ok ? 0 : 1);
+  });
+
   test('a wait cannot be written on a PR or name a different role', () => {
     const pr = 'pr:164';
     const state = fold(
@@ -566,4 +615,264 @@ test('transferring a claim to another role clears its dependency wait', () => {
   );
   expect(state.subjects[issue].fields).toEqual({ claimed_by: operator });
   expect(state.problems.ignored).toBe(0);
+});
+
+test('a release keeps the dependency wait, and a later claim by another role clears it', () => {
+  const operator = 'backend-a:aaaaaaaa';
+  const issue = 'issue:4058';
+  const set = {
+    waiting_on: ['issue:4072', 'pr:166'],
+    waiting_role: 'platform',
+  };
+  const released = fold(
+    ev({ by: AGENT, subject: issue, fields: { claimed_by: AGENT } }),
+    ev({ by: AGENT, subject: issue, fields: set }),
+    ev({ by: AGENT, subject: issue, fields: { claimed_by: null } }),
+  );
+  expect(released.subjects[issue].fields).toEqual(set);
+  const taken = fold(
+    ev({ by: AGENT, subject: issue, fields: { claimed_by: AGENT } }),
+    ev({ by: AGENT, subject: issue, fields: set }),
+    ev({ by: AGENT, subject: issue, fields: { claimed_by: null } }),
+    ev({ by: operator, subject: issue, fields: { claimed_by: operator } }),
+  );
+  expect(taken.subjects[issue].fields).toEqual({ claimed_by: operator });
+});
+
+test('the recycle collector may release a lead handoff but never set one or another desk field', () => {
+  const issue = 'issue:4100';
+  const desk = 'collector:desk-issues';
+  const recycle = 'collector:recycle';
+  const state = fold(
+    ev({ by: desk, subject: issue, fields: { desk_handoff: 'land it' } }),
+    ev({ by: recycle, subject: issue, fields: { desk_handoff: 'mine' } }),
+    ev({ by: recycle, subject: issue, fields: { desk_label_owned: null } }),
+    ev({ by: GITHUB, subject: issue, fields: { desk_handoff: null } }),
+  );
+  expect(state.subjects[issue].fields.desk_handoff).toBe('land it');
+  expect(state.problems.ignored).toBe(3);
+  const released = fold(
+    ev({ by: desk, subject: issue, fields: { desk_handoff: 'land it' } }),
+    ev({ by: recycle, subject: issue, fields: { desk_handoff: null } }),
+  );
+  expect(released.subjects[issue].fields.desk_handoff).toBeUndefined();
+  expect(released.subjects[issue].fields.desk_handoff_cleared).toBeTruthy();
+  expect(released.problems.ignored).toBe(0);
+});
+
+describe('queue-gate outage incident authority', () => {
+  const budget = 'collector:actions-budget';
+  const budgetSubject = 'incident:actions-budget-quota-20261217';
+  const lineSubject = 'incident:remote-test-line-20261217';
+
+  test('lead and collector:actions-budget publish and resolve authorized outages and stamp outage_by', () => {
+    const state = fold(
+      ev({
+        by: budget,
+        subject: budgetSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T04:40:00Z' },
+      }),
+      ev({
+        by: budget,
+        subject: budgetSubject,
+        state: 'resolved',
+        fields: {
+          severity: 'ci',
+          detected: '2026-12-17T04:40:00Z',
+          resolved_at: '2026-12-17T07:16:00Z',
+        },
+      }),
+      ev({
+        by: LEAD,
+        subject: lineSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T10:53:00Z' },
+      }),
+    );
+    expect(state.problems.ignored).toBe(0);
+    expect(state.subjects[budgetSubject]).toMatchObject({
+      state: 'resolved',
+      fields: {
+        detected: '2026-12-17T04:40:00Z',
+        resolved_at: '2026-12-17T07:16:00Z',
+        outage_by: budget,
+      },
+    });
+    expect(state.subjects[lineSubject]).toMatchObject({
+      state: 'open',
+      fields: {
+        detected: '2026-12-17T10:53:00Z',
+        outage_by: LEAD,
+      },
+    });
+  });
+
+  test('ignores unauthorized writers, forbidden states, and forged outage_by fields', () => {
+    const state = fold(
+      ev({
+        by: AGENT,
+        subject: budgetSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T04:40:00Z' },
+      }),
+      ev({
+        by: RM,
+        subject: lineSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T10:53:00Z' },
+      }),
+      ev({
+        by: GITHUB,
+        subject: budgetSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T04:40:00Z' },
+      }),
+      ev({
+        by: budget,
+        subject: lineSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T10:53:00Z' },
+      }),
+      ev({
+        by: budget,
+        subject: budgetSubject,
+        state: 'mitigated',
+        fields: { severity: 'ci', detected: '2026-12-17T04:40:00Z' },
+      }),
+      ev({
+        by: 'seed',
+        subject: budgetSubject,
+        state: 'open',
+        fields: { severity: 'ci', detected: '2026-12-17T04:40:00Z' },
+      }),
+      ev({
+        by: AGENT,
+        op: 'note',
+        subject: budgetSubject,
+        note: 'forged note',
+      }),
+    );
+    expect(state.subjects[budgetSubject]).toBeUndefined();
+    expect(state.subjects[lineSubject]).toBeUndefined();
+    expect(state.problems.ignored).toBe(7);
+
+    // An authorized open outage cannot be resolved or altered by another writer,
+    // and outage_by cannot be forged directly.
+    const protectedState = fold(
+      ev({
+        by: LEAD,
+        subject: budgetSubject,
+        state: 'open',
+        fields: {
+          severity: 'ci',
+          detected: '2026-12-17T04:40:00Z',
+          outage_by: budget,
+        },
+      }),
+      ev({
+        by: AGENT,
+        subject: budgetSubject,
+        state: 'resolved',
+        fields: { resolved_at: '2026-12-17T04:41:00Z' },
+      }),
+      ev({
+        by: AGENT,
+        subject: 'incident:ci-host-power-loss-1',
+        state: 'resolved',
+        fields: {
+          severity: 'ci',
+          detected: '2026-12-01T01:00:00Z',
+          resolved_at: '2026-12-01T02:00:00Z',
+        },
+      }),
+    );
+    expect(protectedState.subjects[budgetSubject]).toMatchObject({
+      state: 'open',
+      fields: { detected: '2026-12-17T04:40:00Z', outage_by: LEAD },
+    });
+    expect(
+      protectedState.subjects[budgetSubject].fields.resolved_at,
+    ).toBeUndefined();
+    expect(
+      protectedState.subjects['incident:ci-host-power-loss-1'],
+    ).toMatchObject({
+      state: 'resolved',
+    });
+    expect(protectedState.problems.ignored).toBe(2);
+  });
+
+  test('choice ask accepts answer "other" with fields.answer_text and refuses invalid option, missing text, or extra text', () => {
+    const opening = ev({
+      by: AGENT,
+      op: 'ask',
+      subject: 'ask:choice-other',
+      fields: {
+        for: 'owner',
+        question: 'Which option?',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'First' },
+          { id: '2', label: 'Second' },
+        ],
+      },
+    });
+    // Invalid option (neither listed nor "other") is ignored.
+    const badOpt = fold(
+      opening,
+      ev({
+        by: LEAD,
+        op: 'resolve',
+        subject: 'ask:choice-other',
+        fields: { answer: '99' },
+      }),
+    );
+    expect(badOpt.subjects['ask:choice-other']!.state).toBe('open');
+    expect(badOpt.problems.ignored).toBe(1);
+
+    // "other" without answer_text is ignored.
+    const noText = fold(
+      opening,
+      ev({
+        by: LEAD,
+        op: 'resolve',
+        subject: 'ask:choice-other',
+        fields: { answer: 'other' },
+      }),
+    );
+    expect(noText.subjects['ask:choice-other']!.state).toBe('open');
+    expect(noText.problems.ignored).toBe(1);
+
+    // Listed option with answer_text is ignored.
+    const extraText = fold(
+      opening,
+      ev({
+        by: LEAD,
+        op: 'resolve',
+        subject: 'ask:choice-other',
+        fields: { answer: '1', answer_text: 'unexpected' },
+      }),
+    );
+    expect(extraText.subjects['ask:choice-other']!.state).toBe('open');
+    expect(extraText.problems.ignored).toBe(1);
+
+    // Valid "other" with answer_text resolves and stores fields.answer_text.
+    const ok = fold(
+      opening,
+      ev({
+        by: LEAD,
+        op: 'resolve',
+        subject: 'ask:choice-other',
+        fields: { answer: 'other', answer_text: 'Try a hybrid approach' },
+      }),
+    );
+    expect(ok.subjects['ask:choice-other']).toMatchObject({
+      state: 'resolved',
+      fields: {
+        answer: 'other',
+        answer_text: 'Try a hybrid approach',
+      },
+    });
+    expect(ok.problems.ignored).toBe(0);
+  });
 });

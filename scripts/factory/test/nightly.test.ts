@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from 'vitest';
+import { parse, stringify } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { OPS_HOOKS, PRODUCT_REPO, RUNNER_CONFIG } from '../project.ts';
@@ -134,3 +135,43 @@ process.exitCode = ${code};`,
     expect(existsSync(calls)).toBe(false);
   },
 );
+
+test('nightly does nothing for a project that declares no nightly-dispatch hook', () => {
+  const home = testTempDir('shop-nightly-none-');
+  const product = projectFixture(join(home, 'product'));
+  const settings = join(product, '.factory', 'project.yml');
+  const config = parse(readFileSync(settings, 'utf8')) as {
+    ops: { scheduled: { id: string }[] };
+  };
+  config.ops.scheduled = config.ops.scheduled.filter(
+    ({ id }) => id !== 'nightly-dispatch',
+  );
+  writeFileSync(settings, stringify(config));
+  fixtureGit(product, 'commit', '-qam', 'Declare no nightly run');
+  fixtureGit(product, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  const calls = join(home, 'gh-asked');
+  standIn(join(home, 'gh'), `#!/bin/sh\necho called >> '${calls}'\nexit 1\n`);
+
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      cli,
+      'nightly',
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        FACTORY_HOME: home,
+        FACTORY_PRODUCT_DIR: product,
+        PATH: `${home}:${process.env.PATH}`,
+      },
+    },
+  );
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
+  expect(result.stdout).toBe('');
+  expect(existsSync(calls)).toBe(false);
+});

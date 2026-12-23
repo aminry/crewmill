@@ -5,6 +5,8 @@
  * items 6 and 7). Browsers only receive rendered views.
  */
 import { readFileSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { readCollectSchedule } from '../../collect-schedule.ts';
 import { buildModel, showsInLog, type Model } from './model.ts';
 import { readLog, sameLog, tailLog } from './log.ts';
 import {
@@ -23,6 +25,12 @@ export interface StoreOptions {
   statePath: string;
   logPath: string;
   timeZone: string;
+  /** Product repository slug (`owner/repo`) for clickable links in multi-project mode. */
+  repository?: string;
+  /** Configured tailnet HTTPS origin for local-page passkey links (never request Host). */
+  tailnetOrigin?: string;
+  /** Project id in multi-project mode, for tailnet deep-links. */
+  project?: string;
   now?: () => number;
   /** The nightly truth check's report, shown on the Brief when it found anything. */
   truthPath?: string;
@@ -191,7 +199,12 @@ export class Store {
     const clock = this.clock();
     this.model =
       this.snapshot.status === 'ok'
-        ? buildModel(this.snapshot.state, clock.now)
+        ? buildModel(
+            this.snapshot.state,
+            clock.now,
+            readCollectSchedule(dirname(this.options.statePath)),
+            this.options.repository,
+          )
         : null;
     const views = renderViews(
       this.snapshot,
@@ -199,6 +212,10 @@ export class Store {
       this.events,
       clock,
       this.truth,
+      {
+        tailnetOrigin: this.options.tailnetOrigin,
+        project: this.options.project,
+      },
     );
     const json = JSON.stringify(views);
     if (json === this.viewsJson) return false;
@@ -210,7 +227,7 @@ export class Store {
       this.events,
       clock,
       this.truth,
-      { passkey: true },
+      { passkey: true, project: this.options.project },
     );
     this.version += 1;
     return true;

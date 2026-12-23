@@ -5,18 +5,19 @@
  * runs one fresh collect of the dashboard's GitHub/Actions/deploy collectors
  * under `collect.lock` and re-checks against fresh live truth so short
  * collector lag (a PR's draft or queue badge changing between 2-minute collect
- * ticks) does not turn the job red; any mismatch surviving the fresh collect
- * still fails. It writes `truth-latest.json` to the data folder, prints the
- * findings, and exits 1 when there are any.
+ * ticks) does not turn the job red. A mismatch after refresh must persist
+ * on the following pass before it fails. It writes `truth-latest.json`
+ * to the data folder, prints confirmed findings, and exits 1 for those or
+ * for a continuous hour without a successful refresh.
  *
  *   node --disable-warning=ExperimentalWarning --experimental-strip-types \
  *     scripts/factory/dashboard/truth.ts
  *
  * install.sh runs it at install and every 15 minutes under launchd.
  */
-import { PRODUCT } from '../project.ts';
+import { DEPLOYMENT_SETTINGS, PRODUCT } from '../project.ts';
+import { truthSourceLabel } from './src/format.ts';
 import { execFile, spawnSync } from 'node:child_process';
-import { chmodSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { collect } from '../collect.ts';
@@ -30,7 +31,15 @@ import { PRODUCT_DIR } from '../product.ts';
 import type { Runner } from '../runner.ts';
 import { loadConfig } from './src/config.ts';
 import { Store } from './src/store.ts';
-import { checkWithRecheck, gatherTruth } from './src/truth.ts';
+import {
+  checkWithRecheck,
+  fetchBase,
+  gatherTruth,
+  truthDeferralExpired,
+  truthExitCode,
+  updateTruthReport,
+  type Run,
+} from './src/truth.ts';
 
 const exec = promisify(execFile);
 const repo = PRODUCT_DIR;
@@ -65,34 +74,42 @@ const readState = () => {
     : null;
 };
 
+const run: Run = async (command, args) =>
+  (await exec(command, args, { cwd: repo, maxBuffer: 16 * 1024 * 1024 }))
+    .stdout;
+
 const gather = async () => {
-  await exec('git', ['fetch', '--quiet', 'origin', PRODUCT.base], {
-    cwd: repo,
+  const { retried } = await fetchBase(run, PRODUCT.base);
+  if (retried)
+    console.error(
+      `truth: another fetch moved origin/${PRODUCT.base} during ours; the retry fetched it`,
+    );
+  return gatherTruth(run, async (url) => {
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(15_000),
+      redirect: 'error',
+    });
+    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+    return response.json();
   });
-  return gatherTruth(
-    async (command, args) =>
-      (await exec(command, args, { cwd: repo, maxBuffer: 16 * 1024 * 1024 }))
-        .stdout,
-    async (url) => {
-      const response = await fetch(url, {
-        signal: AbortSignal.timeout(15_000),
-        redirect: 'error',
-      });
-      if (!response.ok) throw new Error(`${url}: ${response.status}`);
-      return response.json();
-    },
-  );
 };
 
-const collectFresh = async () => {
+const collectFresh = async () =>
   withLock(
     join(paths.root, 'collect.lock'),
     () => {
-      collect([github, history, actions, deploys], { paths, run: repoRunner });
+      const incomplete = collect([github, history, actions, deploys], {
+        paths,
+        run: repoRunner,
+      }).filter((report) => !report.ok);
+      if (incomplete.length)
+        console.error(
+          `truth: fresh collect incomplete (${incomplete.map((report) => report.name).join(', ')})`,
+        );
+      return incomplete.length === 0;
     },
     { timeoutMs: 30_000 },
   );
-};
 
 const result = await checkWithRecheck({
   readState,
@@ -110,28 +127,33 @@ if (!result) {
   process.exit(2);
 }
 
-const { truth, findings, stateAt, rechecked } = result;
-const report = {
-  at: truth.at,
-  stateAt,
-  rechecked,
-  findings,
-  truth,
-};
 const path = join(config.dataDir, 'truth-latest.json');
-writeFileSync(`${path}.tmp`, JSON.stringify(report, null, 2) + '\n', {
-  mode: 0o600,
-});
-chmodSync(`${path}.tmp`, 0o600);
-renameSync(`${path}.tmp`, path);
+const { report, written } = updateTruthReport(path, result);
+if (!written) {
+  console.log(`truth: retained a newer report (${path})`);
+  process.exit(truthExitCode(report));
+}
 
-for (const finding of findings)
+for (const finding of report.findings)
   console.log(
     `MISMATCH ${finding.view}, ${finding.check}: shows ${finding.shown}; truth ${finding.truth}`,
   );
-console.log(
-  findings.length
-    ? `truth: ${findings.length} mismatches (${path})`
-    : `truth: the dashboard agrees with GitHub, production and Actions${rechecked ? ' (after fresh collect)' : ''} (${path})`,
-);
-process.exit(findings.length ? 1 : 0);
+if (truthDeferralExpired(report))
+  console.error(`truth: comparison deferred for at least one hour (${path})`);
+else if (report.deferred)
+  console.log(
+    `truth: comparison deferred until a successful collect (${path})`,
+  );
+else if (report.findings.length)
+  console.log(
+    `truth: ${report.findings.length} confirmed mismatches (${path})`,
+  );
+else if (report.pendingFindings?.length)
+  console.log(
+    `truth: differences awaiting confirmation on the next pass (${path})`,
+  );
+else
+  console.log(
+    `truth: the dashboard agrees with ${truthSourceLabel(DEPLOYMENT_SETTINGS)}${result.rechecked ? ' (after fresh collect)' : ''} (${path})`,
+  );
+process.exit(truthExitCode(report));

@@ -267,22 +267,30 @@ test('records the four accounts from the local Paseo report shape and prints eac
   expect(JSON.stringify(usage)).not.toContain('private label');
 });
 
-test('applies the hard thresholds, keeps real limit errors, and waits when every route is blocked', () => {
+test('applies 100% exhaustion thresholds in the router, keeps usageLimit and real limit errors, and waits when every route is blocked', () => {
   const reset = '2026-12-11T00:05:16.000Z';
-  const usage = parseUsageReports([
+  const soft = parseUsageReports([
     report('codex', [quota('weekly', 90, CLAUDE_RESET)]),
     report('claude', [quota('five_hour', 85, reset, 18000)]),
     recordedReports[2],
   ]);
   const now = new Date(NOW);
-  expect(usageLimit(usage, 'antigravity-gemini', now)).toBe(GEMINI_RESET);
-  expect(usageLimit(usage, 'antigravity-claude', now)).toBe(
+  expect(usageLimit(soft, 'antigravity-gemini', now)).toBe(GEMINI_RESET);
+  expect(usageLimit(soft, 'antigravity-claude', now)).toBe(
     '2026-12-16T16:12:54.000Z',
   );
+  // Below 100% current usage, the router still starts rather than waiting.
+  expect(routeOf('backend-a', routes, {}, now, soft)?.entry).toBe(claude);
+
+  const usage = parseUsageReports([
+    report('codex', [quota('weekly', 100, CLAUDE_RESET)]),
+    report('claude', [quota('five_hour', 100, reset, 18000)]),
+    recordedReports[2],
+  ]);
   expect(routeOf('backend-a', routes, {}, now, usage)).toMatchObject({
     entry: null,
     reason:
-      'no account has room: codex projects 116% at reset (limited until 2026-12-12T13:00:00.044Z, over target), claude has no weekly reading (limited until 2026-12-11T00:05:16.000Z)',
+      'no account has room: codex projects 128% at reset (limited until 2026-12-12T13:00:00.044Z, over target), claude has no weekly reading (limited until 2026-12-11T00:05:16.000Z)',
   });
   expect(routeOf('backend-a', routes, {}, new Date(reset), usage)?.entry).toBe(
     claude,

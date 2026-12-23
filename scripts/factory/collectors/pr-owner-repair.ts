@@ -3,7 +3,7 @@ import { adoptableState, heldByLabel, liveClaim } from '../claims.ts';
 import type { Context } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
 import { readRoster } from '../product.ts';
-import { PRODUCT, TASK_PROJECT } from '../project.ts';
+import { namesTeam, PRODUCT, TASK_PROJECT } from '../project.ts';
 import {
   ownerSessions,
   readOwnerMarkers,
@@ -12,6 +12,7 @@ import {
   writeOwnerBody,
 } from '../pr-owner-markers.ts';
 import { rosterPath } from '../seat-state.ts';
+import { hasParent } from '../session-caps.ts';
 import { recordBatch } from '../state.ts';
 import { writer } from '../task-runner.ts';
 import type { ListedPull } from './github.ts';
@@ -44,7 +45,7 @@ function claimant(
     session.archivedAt !== null ||
     session.labels?.team !== TASK_PROJECT.team ||
     session.labels.role !== seat.role ||
-    'paseo.parent-agent-id' in session.labels ||
+    hasParent(session.labels) ||
     sessions.some(
       (other) =>
         other.id !== session.id &&
@@ -67,9 +68,14 @@ export function repairOwnerMarkers(
 ) {
   const problems = new Map<number, MarkerProblem | null>();
   if (context.env.FACTORY_REPAIR_PR_OWNERS !== '1') return problems;
+  // Another project's pull request is not this project's to repair (issue 342).
   const builders = pulls.filter(
     (pull) =>
       !pull.foreignHead &&
+      ((project) =>
+        project === undefined || namesTeam(project, TASK_PROJECT.team))(
+        readOwnerMarkers(pull.body).project,
+      ) &&
       !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
       BUILDER_SEATS.some(({ role }) => pull.headRefName.startsWith(`${role}/`)),
   );
@@ -78,8 +84,16 @@ export function repairOwnerMarkers(
   if (!sessions) return problems;
 
   for (const pull of builders) {
-    const { owner, role, malformed } = readOwnerMarkers(pull.body);
+    const { owner, role, project, malformed } = readOwnerMarkers(pull.body);
     const known = sessions.find(({ id }) => id === owner);
+    // A body from before the project line whose session another project's
+    // team carries is that project's (issue 342).
+    if (
+      project === undefined &&
+      known?.labels?.team !== undefined &&
+      known.labels.team !== TASK_PROJECT.team
+    )
+      continue;
     const linkedIssues = linkedIssuesOf(pull.body);
     const target = claimant(
       context,
@@ -94,7 +108,7 @@ export function repairOwnerMarkers(
       known.archivedAt === null &&
       known.labels?.team === TASK_PROJECT.team &&
       role === known.labels.role &&
-      !('paseo.parent-agent-id' in known.labels) &&
+      !hasParent(known.labels) &&
       BUILDER_SEATS.some((seat) => seat.role === role) &&
       (!target || target.id === owner)
     ) {
@@ -121,12 +135,18 @@ export function repairOwnerMarkers(
 
     const subject = `pr:${pull.number}`;
     const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
-    const body = withOwnerMarkers(pull.body, target.id, target.role);
+    const body = withOwnerMarkers(
+      pull.body,
+      target.id,
+      target.role,
+      TASK_PROJECT.team,
+    );
     const stamped = readOwnerMarkers(body);
     if (
       stamped.malformed ||
       stamped.owner !== target.id ||
-      stamped.role !== target.role
+      stamped.role !== target.role ||
+      !namesTeam(stamped.project, TASK_PROJECT.team)
     )
       continue;
     const matches = (

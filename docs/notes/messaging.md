@@ -23,6 +23,17 @@ When adding a notice, check every interpolated field against its source and use 
 A prior CI log parser allowed text from a failed test to reach a privileged session through the test name.
 Review the exact notice and cover the boundary with a test.
 
+When adding a routed watch kind or changing a notice's deadline, update the exhaustive route-table test and search for every assertion of the old notice text before running the focused checks.
+The factory suite caught two stale safety-attribution deadline assertions and the missing watch route entries after the local focused checks passed (issue 453).
+
+## Edit builder PR descriptions through the factory
+
+Use `crewmill-task pr-edit` when editing a builder PR from a local body file.
+The file may still contain the owner marker from an archived predecessor after revival, which once sent green CI and merge-conflict notices to missing sessions.
+The task command verifies the live owner and stamps it over cached markers.
+The merge and check-notice passes recover stale markers using the live claim, and log the repair.
+In the shared factory repository, verify the archived predecessor's project identity before any automatic repair, since different projects can use the same branch slot and issue number.
+
 ## Register decisions on the factory desk
 
 When an owner decision is requested in a conversation, register the same decision with `crewmill-task decision` and record the answer or withdrawal there.
@@ -32,6 +43,34 @@ A guessed timestamp once put the sequence of events out of order.
 
 ## Let the factory judge merge eligibility
 
-Before a factory PR can merge, ensure its head contains current main and meets the checks and review rules in the [factory README](../../README.md#landing-this-repository).
-When main advances, compare the patches before asking reviewers to repeat their verdicts.
+A factory PR lands when its exact head meets the checks and review rules in the [factory README](../../README.md#landing-this-repository).
+With the merge queue on, the merge job admits it to Mergify's queue, which tests it on top of main, so the head need not contain current main; with the queue off, it must.
+When you merge main, compare the patches before asking reviewers to repeat their verdicts.
+Only the merge job posts queue commands, each as a whole comment, since Mergify ignores one with prose around it.
+A push or a description edit takes a queued PR out of the queue, so later links go in issue comments (the other project's Mergify cutover).
 The merge job checks for an unchanged patch against the merge base when carrying an approval across heads, after a manual merge once proceeded even though its head was behind.
+
+## Route a pull request only within its own project
+
+When a notice finds a pull request's owner by its role line or branch, check that the pull request's `factory-owner-project` line names this project first.
+The builders of an installation's projects share role names, and the factory repository holds every project's factory pull requests.
+A factory pull request of one project once woke the other project's seat of the same role after its own session ended (issue 342).
+
+## Recover actionable work from a gone pull request owner
+
+A dequeue or CHANGES verdict for a gone builder records an adoption on the current pull request head and releases only that owner's claim on its linked open issues.
+Verified red queue reports also record recovery in projects without stacked-draft auto-requeue.
+The start job rechecks the pull request and sessions before launching a successor, which adopts the existing pull request.
+Keep the recorded notice bound to validated repository, PR, head, session and review or queue identifiers, and leave current claims of other live sessions in place.
+Product dequeue recovery requires Mergify's latest recent dequeue entry and collector observations of the unchanged head before admission and queued within that entry.
+A lingering label after a push or requeue cannot establish this evidence.
+The stacked-draft requeue pass takes precedence over the red report and missed-notice recovery for the entry it already requeued.
+Projects with an `ops.testAreas` hook use ordinary red delivery and verified dequeue recovery until durable stacked-draft requeue receipts govern red retries.
+Keep the potentially slow network reads outside the event lock, and use a bounded final PR and session recheck within it.
+The old session's task remains reserved until it is actually archived, even when its claim or task label is absent.
+Find the recorded recovery by exact predecessor session ID if its old claim or task label no longer names the issue.
+A stopped predecessor with a verified recovery takes the same guarded archive path as a closed predecessor, with the open pull request and worktree carried to the successor.
+A verified factory pull request outside the product fold also establishes left-behind work during the initial claim grace period.
+Repair verified current-head CHANGES notices before bare dequeue observations, which may be stale.
+When no linked issue is open, delivery of the lead's ACTION notice is remembered in a private receipt cache per repository, pull request and head.
+Collector subjects in the event log are reserved for collect heartbeats, so notice receipts use a private cache.

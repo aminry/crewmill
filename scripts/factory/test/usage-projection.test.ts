@@ -20,6 +20,7 @@ import {
   type Reading,
 } from '../usage.ts';
 import { projectUsage, projectionLines } from '../usage-projection.ts';
+import { PROJECT, REPORT_ONLY_ROLES, REVIEW_ROLES } from '../project.ts';
 
 // The projection is checked against the policy it was written for, not the
 // product's live setting, which the owner may change.
@@ -362,7 +363,7 @@ describe('usage history and projection (product issue 4864)', () => {
       sessions: null,
     });
     expect(projectionLines(codex!)).toEqual([
-      '    weekly unknown (stale: last read 2026-12-16T23:09:00.000Z) | open factory sessions unknown | cost per session-hour unknown',
+      '    weekly unknown (stale: last read 2026-12-16T23:09:00.000Z) | open working sessions unknown | cost per session-hour unknown',
     ]);
   });
 
@@ -435,9 +436,15 @@ describe('usage history and projection (product issue 4864)', () => {
     expect(codex!.perSessionHourPct).toBeNull();
     expect(codex!.sessions).toEqual({});
     expect(projectionLines(claude!)).toEqual([
-      '    weekly 48% used, pace line 44% (even pace 29%), burn 1%/h over 6 h and 1%/h over 24 h, projected 168% at reset (over 90%) | 4 open factory sessions (running or idle) | cost per session-hour 0.25%',
+      '    weekly 48% used, pace line 44% (even pace 29%), burn 1%/h over 6 h and 1%/h over 24 h, projected 168% at reset (over 90%) | 4 open working sessions (running or idle, standing seats not counted) | cost per session-hour 0.25%',
       '    one more session at reset: backend-a +0.7% over 2.9 h, 169%; unknown for reviewer',
     ]);
+    expect(projectionLines(claude!, 100)[0]).toContain(
+      'projected 168% at reset (over 100%)',
+    );
+    expect(
+      projectionLines({ ...claude!, projectedPct: 95 }, 100)[0],
+    ).not.toContain('(over ');
 
     // A gap in the polls around the start of the 6 hours leaves that burn
     // unknown rather than guessing across it.
@@ -452,7 +459,101 @@ describe('usage history and projection (product issue 4864)', () => {
     expect(thin!.burn24h).toBeCloseTo(1, 6);
   });
 
-  test('factory sessions by account and role, from the Paseo listing', () => {
+  test("a long-lived idle desk, standing gates and another team's session do not dilute the cost of one more session (product issue 4986)", () => {
+    const reset = '2026-12-22T07:00:00.000Z';
+    const start = Date.parse(reset) - 7 * 24 * 3_600_000;
+    const at = (minute: number) =>
+      new Date(start + minute * 60_000).toISOString();
+    const claude = 'claude/claude-opus-5-5';
+    const live = (id: string, labels: Record<string, string>) => ({
+      id: `${id}-0000-0000-0000-000000000000`,
+      provider: claude,
+      status: 'running',
+      labels,
+    });
+    const shop = (role: string, more: Record<string, string> = {}) => ({
+      team: PROJECT.team,
+      role,
+      ...more,
+    });
+    // A day of five-minute polls on Claude, burning 1% an hour. Four working
+    // sessions are always open: backend-a, one task after another, 3 hours
+    // each; two frontend-a sessions; and a G5 session per review, 2 hours
+    // each.
+    const working = (minute: number) => [
+      live(`aaaa${String(Math.floor(minute / 180)).padStart(4, '0')}`, {
+        ...shop('backend-a'),
+        task: String(100 + Math.floor(minute / 180)),
+      }),
+      live('bbbb0001', shop('frontend-a', { task: '1' })),
+      live('bbbb0002', shop('frontend-a', { task: '2' })),
+      live(`dddd${String(Math.floor(minute / 120)).padStart(4, '0')}`, {
+        ...shop(REVIEW_ROLES.g5.label),
+        review: `r-${Math.floor(minute / 120)}`,
+      }),
+    ];
+    // Open the whole day as well: the desk and the standing G5 and G6 seats,
+    // idle, and a builder of a team outside the installation, at work.
+    const others = [
+      { ...live('eeee0001', shop('lead')), status: 'idle' },
+      { ...live('eeee0002', shop(REVIEW_ROLES.g5.label)), status: 'idle' },
+      { ...live('eeee0003', shop(REVIEW_ROLES.g6.label)), status: 'idle' },
+      live('ffff0001', { team: 'elsewhere', role: 'backend-a', task: '9' }),
+    ];
+    // What the collect tick lists: this installation's one project.
+    const teams = [{ team: PROJECT.team, standing: [...REPORT_ONLY_ROLES] }];
+    const project = (withOthers: boolean) => {
+      const root = testTempDir('shop-usage-history-');
+      const polls: [string, Row[]][] = [];
+      for (let minute = 0; minute <= 24 * 60; minute += 5)
+        polls.push([at(minute), [['claude', 'weekly', minute / 60, reset]]]);
+      let minute = -5;
+      replay(root, polls, () => {
+        minute += 5;
+        return factorySessions(
+          [...working(minute), ...(withOthers ? others : [])],
+          teams,
+        );
+      });
+      const now = new Date(start + 24 * 3_600_000 + 60_000);
+      return byAccount(
+        projectUsage(
+          readUsageHistory(root, now),
+          readUsage(root, now),
+          now,
+          asked({ claude: ['backend-a', REVIEW_ROLES.g5.label] }),
+        ),
+      ).claude!;
+    };
+
+    const seen = project(true);
+    // 1% an hour over the four working sessions, not over the eight open:
+    // counting them all would read 0.125% and halve every role's cost.
+    expect(seen.perSessionHourPct).toBeCloseTo(0.25, 6);
+    expect(seen.sessions).toEqual({
+      'backend-a': 1,
+      'frontend-a': 2,
+      [REVIEW_ROLES.g5.label]: 1,
+    });
+    expect(seen.roles).toEqual([
+      {
+        role: 'backend-a',
+        hours: expect.closeTo(2.9167, 3),
+        pct: expect.closeTo(0.25 * 2.9167, 3),
+        projectedPct: expect.closeTo(168 + 0.25 * 2.9167, 3),
+      },
+      {
+        role: REVIEW_ROLES.g5.label,
+        hours: expect.closeTo(1.9167, 3),
+        pct: expect.closeTo(0.25 * 1.9167, 3),
+        projectedPct: expect.closeTo(168 + 0.25 * 1.9167, 3),
+      },
+    ]);
+    // The same as if those sessions had never been open.
+    expect(seen).toEqual(project(false));
+  });
+
+  test("factory sessions by account and role, from the Paseo listing: the installation's teams, without their standing seats", () => {
     const agent = (
       id: string,
       provider: string,
@@ -460,69 +561,119 @@ describe('usage history and projection (product issue 4864)', () => {
       labels?: Record<string, string>,
       archivedAt?: string,
     ) => ({ id, provider, status, labels, archivedAt, name: 'private name' });
-    const team = (role: string) => ({ team: 'shop', role });
+    const team = (role: string, more: Record<string, string> = {}) => ({
+      team: 'shop',
+      role,
+      ...more,
+    });
+    // The installation's two projects, each with its standing seats.
+    const teams = [
+      { team: 'shop', standing: ['lead', 'reviewer', 'security'] },
+      { team: 'blog', standing: ['blog-lead'] },
+    ];
     expect(
-      factorySessions([
-        agent(
-          '0123abcd-1',
-          'claude/claude-opus-5-5',
-          'running',
-          team('backend-a'),
-        ),
-        agent(
-          '1123abcd-1',
-          'claude/claude-opus-5-5',
-          'idle',
-          team('backend-a'),
-        ),
-        agent('2123abcd-1', 'codex/gpt-6.2-sol', 'idle', team('reviewer')),
-        agent(
-          '3123abcd-1',
-          'antigravity/claude-opus-5-5',
-          'running',
-          team('lead'),
-        ),
-        agent(
-          '4123abcd-1',
-          'antigravity/gemini-4-neon',
-          'idle',
-          team('security'),
-        ),
-        // Closed, failed, archived and the owner's own sessions are not live factory work.
-        agent(
-          '5123abcd-1',
-          'claude/claude-opus-5-5',
-          'closed',
-          team('backend-b'),
-        ),
-        agent(
-          '6123abcd-1',
-          'claude/claude-opus-5-5',
-          'error',
-          team('backend-b'),
-        ),
-        agent(
-          '7123abcd-1',
-          'claude/claude-opus-5-5',
-          'idle',
-          team('backend-b'),
-          '2026-12-16T00:00:00Z',
-        ),
-        agent('8123abcd-1', 'claude/claude-opus-5-5', 'running'),
-        agent(
-          'not an id',
-          'claude/claude-opus-5-5',
-          'running',
-          team('backend-c'),
-        ),
-      ]),
+      factorySessions(
+        [
+          agent(
+            '0123abcd-1',
+            'claude/claude-opus-5-5',
+            'running',
+            team('backend-a', { task: '12' }),
+          ),
+          agent(
+            '1123abcd-1',
+            'claude/claude-opus-5-5',
+            'idle',
+            team('backend-a'),
+          ),
+          // A G5 or G6 session the review runner started for one review is
+          // counted under its gate's role.
+          agent(
+            '2123abcd-1',
+            'codex/gpt-6.2-sol',
+            'idle',
+            team('reviewer', { review: 'r-1' }),
+          ),
+          agent('3123abcd-1', 'antigravity/claude-opus-5-5', 'running', {
+            team: 'blog',
+            role: 'platform-a',
+          }),
+          agent(
+            '4123abcd-1',
+            'antigravity/gemini-4-neon',
+            'idle',
+            team('security', { review: 'r-2' }),
+          ),
+          // Closed, failed, archived and the owner's own sessions are not live factory work.
+          agent(
+            '5123abcd-1',
+            'claude/claude-opus-5-5',
+            'closed',
+            team('backend-b'),
+          ),
+          agent(
+            '6123abcd-1',
+            'claude/claude-opus-5-5',
+            'error',
+            team('backend-b'),
+          ),
+          agent(
+            '7123abcd-1',
+            'claude/claude-opus-5-5',
+            'idle',
+            team('backend-b'),
+            '2026-12-16T00:00:00Z',
+          ),
+          agent('8123abcd-1', 'claude/claude-opus-5-5', 'running'),
+          agent(
+            'not an id',
+            'claude/claude-opus-5-5',
+            'running',
+            team('backend-c'),
+          ),
+          // Standing seats: the desk and the standing gates of either team,
+          // running or idle, are open for days whether or not they work.
+          agent(
+            '9123abcd-1',
+            'claude/claude-opus-5-5',
+            'running',
+            team('lead'),
+          ),
+          agent('a123abcd-1', 'codex/gpt-6.2-sol', 'idle', team('reviewer')),
+          agent(
+            'b123abcd-1',
+            'antigravity/gemini-4-neon',
+            'idle',
+            team('security'),
+          ),
+          agent('c123abcd-1', 'claude/claude-opus-5-5', 'idle', {
+            team: 'blog',
+            role: 'blog-lead',
+          }),
+          // A labelled session of a team outside the installation, even
+          // with a role the installation's builders also have.
+          agent('d123abcd-1', 'claude/claude-opus-5-5', 'running', {
+            team: 'elsewhere',
+            role: 'backend-a',
+            task: '7',
+          }),
+        ],
+        teams,
+      ),
     ).toEqual({
       claude: { 'backend-a': ['0123abcd', '1123abcd'] },
       codex: { reviewer: ['2123abcd'] },
-      'antigravity-claude': { lead: ['3123abcd'] },
+      'antigravity-claude': { 'platform-a': ['3123abcd'] },
       'antigravity-gemini': { security: ['4123abcd'] },
     });
-    expect(factorySessions('not a listing')).toBeNull();
+    expect(factorySessions('not a listing', teams)).toBeNull();
+    // With no team, nothing is a factory session.
+    expect(
+      factorySessions(
+        [agent('0123abcd-1', 'claude/claude-opus-5-5', 'running', team('x'))],
+        [],
+      ),
+    ).toEqual({});
   });
 
   test('crewmill capacity prints each account with its pace, burns, projection and sessions', () => {
@@ -559,12 +710,12 @@ describe('usage history and projection (product issue 4864)', () => {
     expect(lines.slice(0, 5)).toEqual([
       'accounts:',
       '  claude: free | 5-hour 44% used, resets 2026-12-17T00:10:00.000Z (read 2026-12-16T23:09:00.000Z) | weekly 10% used, resets 2026-12-22T07:00:00.000Z (read 2026-12-16T23:09:00.000Z)',
-      '    weekly 10% used, pace line 39% (even pace 24%), burn unknown over 6 h and unknown over 24 h, projected 42% at reset | 1 open factory session (running or idle) | cost per session-hour unknown',
+      '    weekly 10% used, pace line 39% (even pace 24%), burn unknown over 6 h and unknown over 24 h, projected 42% at reset | 1 open working session (running or idle, standing seats not counted) | cost per session-hour unknown',
       '    one more session at reset: unknown for every role',
       '  codex: free | weekly 47% used, resets 2026-12-21T23:19:50.000Z (read 2026-12-16T23:09:00.000Z)',
     ]);
     expect(lines[5]).toBe(
-      '    weekly 47% used, pace line 43% (even pace 28%), burn unknown over 6 h and unknown over 24 h, projected 165% at reset (over 90%) | 2 open factory sessions (running or idle) | cost per session-hour unknown',
+      '    weekly 47% used, pace line 43% (even pace 28%), burn unknown over 6 h and unknown over 24 h, projected 165% at reset (over 90%) | 2 open working sessions (running or idle, standing seats not counted) | cost per session-hour unknown',
     );
   });
 });

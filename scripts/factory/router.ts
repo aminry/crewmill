@@ -1,4 +1,4 @@
-// The headroom router (item B2 of product issue 4863): which account a new
+// The headroom router: which account a new
 // session of a builder, G5, G6 or the desk starts on, and where a session
 // stuck at its usage limit is replaced. It replaced pickEntry and
 // replacementFor, which took the first account of a fixed list that passed a
@@ -7,10 +7,11 @@
 // pace line, while it was heading for 165% of its week.
 //
 // For each role it works in four steps.
-// 1. Hard rules, as before the router: G6 never on Codex (entriesOf), ended
-//    subscriptions and reserved accounts (accountExclusion), limits seen in
-//    errors (capacity.json), and the readings' own limits: 5-hour use at or
-//    above `sessionPct` and weekly use at or above `weeklyPct`.
+// 1. Hard rules: G6 never on Codex (entriesOf), ended subscriptions and
+//    reserved accounts (accountExclusion), limits seen in real errors
+//    (capacity.json), and current usage at 100% (less `margin` for second
+//    sessions) on either the 5-hour or weekly window. Projected quota never
+//    blocks a start.
 // 2. The target: an account whose projected use at its weekly reset (B1,
 //    usage-projection.ts), with one more session of the role, passes the
 //    target is ruled out, unless it is the last option. With no fresh
@@ -18,7 +19,10 @@
 // 3. The rank: the policy's preferred accounts while they stay within target,
 //    then the others within target, then accounts with no reading, then the
 //    ones over target. Inside a tier, by headroom, with the role's own order as
-//    the tie-break inside the band. Starts already placed in the same tick
+//    the tie-break inside the band. For a builder, an account in the
+//    policy's `builderLastResort` is a candidate only when a hard rule rules
+//    out every other account (being over target does not). Starts already
+//    placed in the same tick
 //    divide an account's headroom, so the starts of one tick spread across
 //    accounts in proportion to headroom.
 // 4. No flapping: a role keeps its choice for the dwell unless a hard rule
@@ -29,14 +33,16 @@
 // A working session is never moved: only a new session, or one stuck at its
 // limit, takes a route.
 import type { FactoryState } from './fold.ts';
-import { seatOf, USAGE_POLICY } from './project.ts';
+import { isBuilderRole, seatOf, USAGE_POLICY } from './project.ts';
+import { KNOWN_ACCOUNTS } from './model-routes.ts';
+import { routingSettings } from './project-operations.ts';
+import type { RoutingSettings } from './project-types.ts';
 import type { Draft } from './state.ts';
 import {
   accountExclusion,
   accountOf,
   entriesOf,
   expiredAt,
-  KNOWN_ACCOUNTS,
   limitedUntil,
   REPLACE_GAP_MS,
   type Accounts,
@@ -45,8 +51,9 @@ import {
 } from './capacity.ts';
 import {
   accountEndsAt,
-  usageLimit,
+  usageExhausted,
   usageText,
+  type FactorySessions,
   type HistoryEntry,
   type UsageReadings,
 } from './usage.ts';
@@ -59,29 +66,13 @@ import {
 const HOUR = 60 * 60_000;
 const WEEK = 7 * 24 * HOUR;
 
-/**
- * The routing policy. The lead's ruling within the owner's "Claude wherever
- * possible" (product issue 4863, confirmed by the owner 2026-12-17): Claude
- * accounts first up to the weekly target, overflow by headroom. Product issue
- * 4866 makes these operating settings.
- */
-export interface RoutePolicy {
-  /** Weekly use at reset an account is filled up to. */
-  targetPct: number;
-  /** Accounts preferred while they stay within the target. */
-  preferred: readonly string[];
-  /** Headroom points inside which the role's own order decides, and by which an alternative must be better to switch. */
-  bandPct: number;
-  /** How long a role keeps a choice unless a hard rule fires. */
-  dwellMs: number;
-}
+export type RoutePolicy = RoutingSettings;
 
-export const routePolicy = (): RoutePolicy => ({
-  targetPct: USAGE_POLICY.weeklyPct,
-  preferred: ['claude', 'antigravity-claude'],
-  bandPct: 10,
-  dwellMs: HOUR,
-});
+export const routePolicy = (): RoutePolicy => routingSettings(USAGE_POLICY);
+
+// Before enough history exists to price a start, reserve one weekly
+// percentage point so repeated launches cannot consume the same headroom.
+const DEFAULT_START_COST_PCT = 1;
 
 /** A role's current choice: the account and since when it has held it. */
 export interface Choice {
@@ -122,9 +113,11 @@ export interface Candidate {
   headroom: number | null;
   over: boolean;
   preferred: boolean;
+  /** A builder's last resort: open only when every other account is ruled out by a hard rule. */
+  lastResort: boolean;
   /** Starts this tick has already placed on the account. */
   planned: number;
-  /** 0 preferred within target, 1 other within target, 2 unknown, 3 over target. */
+  /** -1 end-of-window boost, 0 preferred, 1 other within target, 2 unknown, 3 over target. */
   tier: number;
   /** The ranking key: headroom shared among this tick's starts. */
   share: number;
@@ -161,6 +154,8 @@ export interface RouterInput {
   accounts: Accounts;
   usage: UsageReadings;
   history: readonly HistoryEntry[];
+  /** Live account usage from the task runner listing, or from the latest poll when displaying status. */
+  sessions?: FactorySessions | null;
   now: Date;
   inactiveRoles?: ReadonlySet<string>;
   /** The fold, for each role's latest `route:` event; none means no choice is held. */
@@ -190,6 +185,7 @@ export function heldChoice(
 export class Router {
   readonly policy: RoutePolicy;
   private readonly projections = new Map<string, AccountProjection>();
+  private readonly committed = new Map<string, number>();
   private readonly planned = new Map<string, { starts: number; pct: number }>();
   private readonly chosen = new Map<string, Choice>();
   private readonly input: RouterInput;
@@ -219,8 +215,26 @@ export class Router {
         paced: this.paced(account),
       })),
     );
-    for (const projection of projections)
+    for (const projection of projections) {
       this.projections.set(projection.account, projection);
+      const sessions = input.sessions
+        ? Object.entries(input.sessions[projection.account] ?? {}).map(
+            ([role, ids]) => [role, ids.length] as const,
+          )
+        : Object.entries(projection.sessions ?? {});
+      // The smoothed burn includes past consumption. Reserve a whole session
+      // estimate for live work because that burn cannot tell us its remaining
+      // cost, especially just after a launch.
+      const reserved = sessions.reduce(
+        (sum, [role, count]) =>
+          sum +
+          count *
+            (this.measuredCost(projection.account, role) ||
+              DEFAULT_START_COST_PCT),
+        0,
+      );
+      this.committed.set(projection.account, reserved);
+    }
   }
 
   private paced(account: string): boolean {
@@ -248,8 +262,22 @@ export class Router {
       .at(-1);
   }
 
+  private measuredCost(account: string, role: string): number {
+    return (
+      this.projections
+        .get(account)
+        ?.roles.find((one) => one.role === seatOf(role) || one.role === role)
+        ?.pct ?? 0
+    );
+  }
+
   /** Every account the role may start on, in its own order, with the rules applied. */
-  candidates(role: string, margin = 0, avoid?: string): Candidate[] {
+  candidates(
+    role: string,
+    margin = 0,
+    avoid?: string,
+    builderStart = false,
+  ): Candidate[] {
     const { accounts, usage, now, inactiveRoles } = this.input;
     const target = this.policy.targetPct - margin;
     const seen = new Set<string>();
@@ -261,14 +289,20 @@ export class Router {
       let hard: string | null = null;
       let defers = false;
       let until: string | null = null;
-      const excluded = accountExclusion(account, role, now, inactiveRoles);
+      const excluded = accountExclusion(
+        account,
+        role,
+        now,
+        inactiveRoles,
+        this.policy.reserved,
+      );
       if (account === avoid) hard = 'its sessions are stuck at their limit';
       else if (excluded) {
         hard = excluded;
         defers = true;
       } else {
         const error = limitedUntil(accounts, account, now);
-        const reading = usageLimit(usage, account, now, margin, false);
+        const reading = usageExhausted(usage, account, now, margin);
         until = reading && (!error || reading > error) ? reading : error;
         if (until) {
           hard = `limited until ${until}`;
@@ -287,11 +321,7 @@ export class Router {
         line = target;
       } else if (projection?.projectedPct != null) {
         basis = 'projection';
-        // With one more session of the role, when its cost is known.
-        const own = projection.roles.find(
-          (one) => one.role === seatOf(role) || one.role === role,
-        );
-        used = (own?.projectedPct ?? projection.projectedPct) + planned.pct;
+        used = projection.projectedPct;
         line = target;
       } else if (reading) {
         basis = 'pace';
@@ -303,15 +333,37 @@ export class Router {
             100 * (1 - (Date.parse(reading.resetsAt) - now.getTime()) / WEEK),
           ),
         );
-        line =
-          Math.min(
-            this.policy.targetPct,
-            elapsed + USAGE_POLICY.weeklyPaceMarginPct,
-          ) - margin;
+        line = Math.min(
+          target,
+          elapsed + USAGE_POLICY.weeklyPaceMarginPct - margin,
+        );
+      }
+      if (used !== null && (basis === 'projection' || builderStart)) {
+        const cost = this.measuredCost(account, role);
+        used +=
+          planned.pct +
+          (builderStart
+            ? (this.committed.get(account) ?? 0) +
+              (cost || DEFAULT_START_COST_PCT)
+            : cost);
       }
       const headroom = used === null || line === null ? null : line - used;
       const over = headroom !== null && headroom < 0;
       const preferred = this.policy.preferred.includes(account);
+      const lastResort =
+        isBuilderRole(role) &&
+        (this.policy.builderLastResort ?? []).includes(account);
+      const reset = reading
+        ? Math.min(
+            Date.parse(reading.resetsAt),
+            Date.parse(accountEndsAt(account) ?? reading.resetsAt),
+          )
+        : Infinity;
+      const boosted =
+        headroom !== null &&
+        headroom > 0 &&
+        reset > now.getTime() &&
+        reset - now.getTime() <= this.policy.boostHours * HOUR;
       list.push({
         account,
         entry,
@@ -325,8 +377,10 @@ export class Router {
         headroom,
         over,
         preferred,
+        lastResort,
         planned: planned.starts,
-        tier: headroom === null ? 2 : over ? 3 : preferred ? 0 : 1,
+        tier:
+          headroom === null ? 2 : over ? 3 : boosted ? -1 : preferred ? 0 : 1,
         share: shareOf(headroom, planned.starts),
       });
     }
@@ -353,24 +407,60 @@ export class Router {
 
   /**
    * The route of a new session of the role, or why it waits. `margin` keeps
-   * that much room under every limit and the target (a seat's second session),
-   * and then an account over target is no option. `avoid` is the account a
-   * stuck session is on.
+   * that much current-usage room under 100% and lowers the ranking target
+   * (a seat's second session). Projected quota never holds a start back: when
+   * every open account projects over target, the one with the most room is
+   * picked and logged. `avoid` is the account a stuck session is on.
    */
   route(role: string, margin = 0, avoid?: string): Route | null {
-    const candidates = this.candidates(role, margin, avoid);
+    return this.pick(role, margin, avoid);
+  }
+
+  /**
+   * Balance a fresh builder across accounts by projected headroom without ever
+   * holding it back for projected quota. Every accepted start debits its
+   * account for the tick, so starts spread across accounts in proportion to
+   * room. An account is refused only for exclusions, real limit errors, or
+   * current usage at 100% (less `margin` for second sessions).
+   */
+  builderRoute(role: string, margin = 0): Route | null {
+    return this.pick(role, margin, undefined, true);
+  }
+
+  private pick(
+    role: string,
+    margin: number,
+    avoid?: string,
+    builderStart = false,
+  ): Route | null {
+    const candidates = this.candidates(role, margin, avoid, builderStart);
     if (!candidates.length) return null;
-    const open = candidates.filter(
-      (one) => !one.hard && !(margin > 0 && one.over),
-    );
+    const unruled = candidates.filter((one) => !one.hard);
+    // A builder's last resort opens only when a hard rule rules out every
+    // other account (owner, 2026-12-22: Claude last for builders).
+    const allOpen = unruled.some((one) => !one.lastResort)
+      ? unruled.filter((one) => !one.lastResort)
+      : unruled;
+    // For builders, prefer accounts within target so an over-target held choice
+    // switches immediately when another account has room, but never hold a
+    // builder back when every open account projects over target.
+    const open =
+      builderStart && allOpen.some((one) => !one.over)
+        ? allOpen.filter((one) => !one.over)
+        : allOpen;
     const { now } = this.input;
     const held = this.choice(role);
     if (!open.length) {
       const reason = `no account has room: ${comparison(candidates, null)}`;
-      if (margin > 0 || avoid || candidates.some((one) => one.defers))
+      if (
+        builderStart ||
+        margin > 0 ||
+        avoid ||
+        candidates.some((one) => one.defers)
+      )
         return { entry: null, reason, candidates };
       // Only limit errors are known: the first entry, as before the router.
-      const first = candidates[0]!;
+      const first = candidates.find((one) => !one.lastResort) ?? candidates[0]!;
       return {
         entry: first.entry,
         account: first.account,
@@ -392,7 +482,7 @@ export class Router {
     let pick = top;
     let why: string;
     if (current) {
-      const holds = Date.parse(held.since) + this.policy.dwellMs;
+      const holds = Date.parse(held.since) + this.policy.dwellMinutes * 60_000;
       if (current === top) why = whyBest(top, open, this.policy);
       else if (holds > now.getTime()) {
         pick = current;
@@ -430,11 +520,8 @@ export class Router {
    * write for it.
    */
   started(role: string, route: Route & { entry: Entry }, by: string): Draft {
-    const seat = seatOf(role);
-    const projection = this.projections.get(route.account);
     const cost =
-      projection?.roles.find((one) => one.role === seat || one.role === role)
-        ?.pct ?? 0;
+      this.measuredCost(route.account, role) || DEFAULT_START_COST_PCT;
     const planned = this.planned.get(route.account) ?? { starts: 0, pct: 0 };
     this.planned.set(route.account, {
       starts: planned.starts + 1,
@@ -478,7 +565,9 @@ export class Router {
   /** What `crewmill capacity` prints for each role: where a new session would start now, and why. */
   lines(): string[] {
     return Object.keys(this.input.routes).map((role) => {
-      const route = this.route(role);
+      const route = isBuilderRole(role)
+        ? this.builderRoute(role)
+        : this.route(role);
       if (!route) return `  ${role}: no entry`;
       if (!route.entry) return `  ${role} would wait: ${route.reason}`;
       return `  ${role} would start on ${route.entry.provider}/${route.entry.model}: ${route.reason}`;
@@ -498,6 +587,7 @@ function whyBest(
   const rank = peers.some((one) => one.share > top.share)
     ? `within ${policy.bandPct} points of the most headroom, first in the role's order`
     : 'most headroom';
+  if (top.tier === -1) return `unused quota before reset, ${rank}`;
   if (top.tier === 1) return rank;
   return peers.length
     ? `preferred and within target, ${rank}`
@@ -536,6 +626,7 @@ function comparison(
     const notes = [
       ...(one.hard ? [one.hard] : []),
       ...(one.over ? ['over target'] : []),
+      ...(one.lastResort ? ['last resort'] : []),
     ];
     return `${figure(one, short)}${notes.length ? ` (${notes.join(', ')})` : ''}`;
   };
@@ -613,7 +704,7 @@ export function capacityLines(
   for (const [index, name] of names.entries()) {
     const until = limitedUntil(accounts, name, now);
     const limit = accounts[name];
-    const forecast = usageLimit(usage, name, now, 0, false);
+    const forecast = usageExhausted(usage, name, now);
     const readings = usageText(usage, name, now);
     const ended = expiredAt(name, now);
     const capacity = ended

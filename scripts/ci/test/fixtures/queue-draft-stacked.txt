@@ -1,0 +1,90 @@
+> [!NOTE]
+> **This is a merge queue draft opened by Mergify. Nobody needs to act on it.**
+> Mergify opened it for batch **[stylish-rillettes-0555e2](https://dashboard.mergify.com/orgs/example-owner/repos/factory/queues/status?branch=main&batch=0555e281-55d1-4ae4-9ddc-bfe806d22a70)** of the `default` queue, to test [#566](/example-owner/factory/pull/566) before it merges into `main`.
+
+### What this draft tests
+
+Mergify checks that [#566](/example-owner/factory/pull/566) still passes CI once combined with everything queued ahead of it. CI runs on this draft's code, built in this order:
+
+1. `main` at [`c486541`](/example-owner/factory/commit/c48654189fff0dc0763cffd271531dc2e4ddb14d)
+2. the 2 pull requests queued ahead of this batch, listed below, which bring the tip to [`530489a`](/example-owner/factory/commit/530489a0ed069b39c4c17a6a1845396ccdf46d82)
+3. [#566](/example-owner/factory/pull/566), the pull request of this batch
+
+The check is speculative: it assumes the pull requests ahead will merge, so it starts without waiting for them.
+
+### ✨ Where it stands: closed
+
+Pull request [#564](/example-owner/factory/pull/564) ahead in the queue was removed (reason: `checks failed`).
+
+[Follow the `default` queue in the dashboard](https://dashboard.mergify.com/orgs/example-owner/repos/factory/queues/status?branch=main&queues=default)
+
+### What happens next
+
+- Mergify closes this draft.
+- [#566](/example-owner/factory/pull/566) is still in the queue.
+
+> [!TIP]
+> **A red check is not necessarily caused by this batch.** These checks run on a tip that also carries the commits of the 2 pull requests ahead, so a failure here can come from them as much as from [#566](/example-owner/factory/pull/566). [See only this batch's changes](/example-owner/factory/compare/530489a0ed069b39c4c17a6a1845396ccdf46d82...01dfc12fe9eb4c95086a3d581e5cd75948d730c4).
+
+### Queued ahead of this batch
+
+These pull requests entered the queue before this batch and are not part of it.
+
+- [#567](/example-owner/factory/pull/567)
+- [#564](/example-owner/factory/pull/564)
+
+<details>
+<summary>Batch metadata for CI tooling (deprecated)</summary>
+
+> [!WARNING]
+> **This YAML block is deprecated and will be removed on 2027-06-30.** Read the batch's metadata from the git note `refs/notes/mergify/<branch>` that Mergify writes on the head commit of this batch's branch: `mergify ci queue-info` prints it, on any CI. See [Batch Metadata](https://docs.mergify.com/merge-queue/batches/metadata).
+
+```yaml
+---
+all_scopes: false
+checking_base_sha: 530489a0ed069b39c4c17a6a1845396ccdf46d82
+previous_check_retries: []
+previous_failed_batches: []
+pull_requests:
+  - number: 566
+    scopes: []
+queue_base_sha: c48654189fff0dc0763cffd271531dc2e4ddb14d
+scopes: []
+...
+
+```
+
+</details>
+
+<details>
+<summary>Required conditions of queue rule <code>default</code> for merge</summary>
+
+- [ ] `check-success = @github-actions/Factory CI result`
+- [ ] any of [🛡 GitHub repository ruleset rule `protect-main`]:
+  - [ ] `check-neutral = @github-actions/Factory CI result`
+  - [ ] `check-skipped = @github-actions/Factory CI result`
+  - [ ] `check-success = @github-actions/Factory CI result`
+- `-label = hold`
+  - [X] #566
+- [`github-review-approved`](https://docs.mergify.com/configuration/conditions/#pull-request-attributes-github-review-approved) [🛡 GitHub repository ruleset rule `protect-main`]
+  - [X] #566
+
+</details>
+
+<details>
+<summary>Required conditions to stay in the queue</summary>
+
+- `-draft`
+  - [X] #566
+- `-label = hold`
+  - [X] #566
+- [X] `base = main`
+- [X] `check-success = @github-actions/Factory CI result`
+- [`github-review-approved`](https://docs.mergify.com/configuration/conditions/#pull-request-attributes-github-review-approved) [🛡 GitHub repository ruleset rule `protect-main`]
+  - [X] #566
+- [X] any of [🛡 GitHub repository ruleset rule `protect-main`]:
+  - [X] `check-success = @github-actions/Factory CI result`
+  - [ ] `check-neutral = @github-actions/Factory CI result`
+  - [ ] `check-skipped = @github-actions/Factory CI result`
+
+</details>

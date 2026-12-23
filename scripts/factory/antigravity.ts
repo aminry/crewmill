@@ -86,7 +86,7 @@ interface ConversationError {
 
 /**
  * Native error steps, independent of how Paseo displays them.
- * In the captured quota stop (product #3462), Antigravity stored step type
+ * In the captured quota stop, Antigravity stored step type
  * 17 with the error message at payload field 24/3/1. Paseo rendered this as
  * assistant text and left lastError empty. Read the provider error field so
  * quoted warnings in conversation text do not register as quota stops.

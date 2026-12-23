@@ -13,7 +13,7 @@ export function failingTests(log: string): string[] {
     .replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z /gm, '');
   const found = new Set<string>();
   for (const match of plain.matchAll(
-    /\bFAIL\s+(\S+\.(?:test|spec)\.\w+)(?: > (.+))?$/gm,
+    /\bFAIL\s+(?:[A-Za-z0-9_.-]+\s+)?(\S+\.(?:test|spec)\.\w+)(?: > (.+))?$/gm,
   ))
     found.add(match[2] ? `${match[1]} > ${match[2].trim()}` : match[1]!);
   for (const match of plain.matchAll(

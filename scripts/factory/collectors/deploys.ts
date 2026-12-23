@@ -33,8 +33,8 @@ export function deploysCollector(
         'deploys-and-health',
         context,
         [
-          PRODUCT.health.production,
-          PRODUCT.health.staging,
+          PRODUCT.health?.production ?? '',
+          PRODUCT.health?.staging ?? '',
           ...(path ? [resolve(path)] : []),
         ],
         {

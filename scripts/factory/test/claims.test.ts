@@ -17,6 +17,7 @@ import { factoryPaths } from '../log.ts';
 import type { Runner } from '../runner.ts';
 import {
   BUILDER_SEATS,
+  FACTORY,
   TASK_PROJECT,
   PROJECT,
   PRODUCT_REPO,
@@ -59,6 +60,9 @@ function fakePaseo() {
     join(bin, 'paseo'),
     `#!/bin/sh\nprintf '%s\n' '${JSON.stringify(agents)}'\n`,
   );
+  // A claim reads the open pull requests (issue 4987): none, and never the
+  // real GitHub.
+  standIn(join(bin, 'gh'), "#!/bin/sh\nprintf '%s\\n' '[]'\n");
   return `${bin}:${process.env.PATH ?? ''}`;
 }
 
@@ -115,6 +119,14 @@ function setup() {
     const url =
       args[0] === 'api' ? new URL(args[1]!, 'https://x.example/') : null;
     if (url) reads.push(args[1]!);
+    if (args[1] === 'rate_limit')
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          resources: { core: { limit: 5000, remaining: 5000 } },
+        }),
+      };
     const number = url?.pathname.match(/\/issues\/(\d+)$/)?.[1];
     if (number) {
       const issue = issues.find((item) => String(item.number) === number);
@@ -294,7 +306,7 @@ describe('the backlog collector', () => {
   ])('reads the plan tasks an issue depends on (%s)', (cell, ids) => {
     const observation = issueFacts({
       number: 283,
-      title: '2b-E3-07 Browser PDF slide export',
+      title: '2b-E3-07 Browser PDF report export',
       labels: [{ name: 'type:task' }],
       body: `| Field | Value |\n| --- | --- |\n| Depends on | ${cell} |\n`,
     });
@@ -1020,7 +1032,7 @@ describe('crewmill-task claims', () => {
       issue(
         20,
         ['role:frontend', 'size:S', 'wave:2b'],
-        '2b-E3-07 Browser PDF slide export',
+        '2b-E3-07 Browser PDF report export',
         dependingOn('2b-E3-10', '2b-E3-01'),
       ),
       issue(
@@ -1051,7 +1063,7 @@ describe('crewmill-task claims', () => {
       issue(
         20,
         ['role:frontend', 'size:S', 'wave:2b'],
-        '2b-E3-07 Browser PDF slide export',
+        '2b-E3-07 Browser PDF report export',
         dependingOn('2b-E3-10'),
       ),
     ]);
@@ -1499,13 +1511,30 @@ describe('crewmill-task claims', () => {
       expect(liveClaim(state.subjects['issue:1'], t.now(), state)).toBeNull();
     });
 
-    test('a closed session loses the claim at its time, open pull request or not', () => {
+    // Product model trial, 2026-12-21: Paseo lists an unloaded session as
+    // closed, and a message resumes it, so its own open pull request still
+    // holds its claim. Only its activity no longer renews it.
+    test('a closed session keeps the claim past its time through its own open pull request only', () => {
       const t = claimed();
       t.advance(CLAIM_TTL_MS + HOUR);
       agent(t, 'gone', { status: 'closed' });
+      expect(held(t)).toBeNull();
       pr(t, 'draft');
+      expect(held(t)).not.toBeNull();
+      pr(t, 'draft', { refs: ['issue:2'] });
       expect(held(t)).toBeNull();
     });
+
+    test.each(['error', 'missing'])(
+      'a %s session loses the claim at its time, open pull request or not',
+      (status) => {
+        const t = claimed();
+        t.advance(CLAIM_TTL_MS + HOUR);
+        agent(t, 'gone', { status });
+        pr(t, 'draft');
+        expect(held(t)).toBeNull();
+      },
+    );
 
     test('an idle session with no pull request loses the claim at its time', () => {
       const t = claimed();
@@ -1641,6 +1670,66 @@ describe('crewmill-task claims', () => {
           },
         })}\n`,
       );
+
+    test('an urgent issue whose pull request no session owns comes first, whatever its wave', () => {
+      const t = setup();
+      t.set([
+        // A train-priority issue in a listed wave, started afresh.
+        issue(1, ['role:design', 'wave:2a', 'train-priority']),
+        // A train-priority issue in a wave the order does not list, whose
+        // pull request lost its owner: work already under way.
+        issue(2, ['role:backend', 'wave:9z', 'train-priority']),
+        issue(3, ['role:backend', 'wave:2a']),
+      ]);
+      orphan(t, { refs: ['issue:2'], branch: 'backend-b/issue-2-x' });
+      expect(
+        candidates(current(t.paths), 'backend-a', t.now(), ['2a']).map(
+          ({ id }) => Number(id),
+        ),
+      ).toEqual([2, 1, 3]);
+    });
+
+    test("an ordinary issue's pull request with no owner moves it ahead only for its own role", () => {
+      const t = setup();
+      t.set([
+        issue(1, ['role:backend', 'wave:2a']),
+        // Another role's, in a later wave, under way.
+        issue(2, ['role:platform', 'wave:2b']),
+        // Its own role's, in a later wave, under way.
+        issue(3, ['role:backend', 'wave:2b']),
+      ]);
+      orphan(
+        t,
+        { refs: ['issue:2'], branch: 'platform/issue-2-x' },
+        'draft',
+        902,
+      );
+      orphan(
+        t,
+        { refs: ['issue:3'], branch: 'backend-b/issue-3-x' },
+        'draft',
+        903,
+      );
+      expect(
+        candidates(current(t.paths), 'backend-a', t.now(), ['2a', '2b']).map(
+          ({ id }) => Number(id),
+        ),
+      ).toEqual([3, 1, 2]);
+    });
+
+    test('a priority issue is not ordered behind another by its unlisted wave', () => {
+      const t = setup();
+      t.set([
+        issue(1, ['role:backend', 'wave:2a', 'train-priority', 'size:L']),
+        issue(2, ['role:backend', 'wave:9z', 'train-priority', 'size:S']),
+      ]);
+      // Same urgency: the size, not the unlisted wave, breaks the tie.
+      expect(
+        candidates(current(t.paths), 'backend-a', t.now(), ['2a']).map(
+          ({ id }) => Number(id),
+        ),
+      ).toEqual([2, 1]);
+    });
 
     test('the next free seat claims the issue, though the branch names a busy seat, and is told to adopt', () => {
       const t = setup();
@@ -1917,11 +2006,13 @@ describe('crewmill-task claims', () => {
         t: ReturnType<typeof setup>,
         github: unknown[] | 'unreadable',
         ownerArchived = false,
+        calls: string[][] = [],
       ) =>
         t.invoke(
           'backend-a',
           AGENTS['backend-a'],
-          (command) => {
+          (command, args) => {
+            calls.push([command, ...args]);
             if (command === 'paseo')
               return {
                 code: 0,
@@ -1967,6 +2058,23 @@ describe('crewmill-task claims', () => {
         ).toBeUndefined();
       });
 
+      test('reads each list once for all the candidates it checks (issue 4987)', () => {
+        const t = collected();
+        const calls: string[][] = [];
+        const result = nextLive(
+          t,
+          [livePull(`<!-- factory-owner: ${OLD} -->\nRefs: issue 1\n`)],
+          false,
+          calls,
+        );
+        expect(result.out).toContain('issue:2: claimed');
+        const reads = calls.filter(([command]) => command === 'gh');
+        expect(reads.map((call) => call[2]!.split('/pulls?')[0])).toEqual([
+          `repos/${PRODUCT_REPO}`,
+          `repos/${FACTORY.repo}`,
+        ]);
+      });
+
       test('takes it when GitHub shows a marker naming an archived session, and says to adopt (issue 4977)', () => {
         const t = collected();
         const out = nextLive(
@@ -1980,12 +2088,21 @@ describe('crewmill-task claims', () => {
         );
       });
 
+      // Issue 4987: issue 2 rests on no collected pull request, but only
+      // GitHub shows a factory pull request that may name it.
       test('claims nothing it cannot verify when GitHub cannot be read', () => {
         const t = collected();
-        expect(nextLive(t, 'unreadable').out).toContain('issue:2: claimed');
-        expect(
-          current(t.paths).subjects['issue:1'].fields.claimed_by,
-        ).toBeUndefined();
+        const calls: string[][] = [];
+        expect(nextLive(t, 'unreadable', false, calls).out).toContain(
+          'no unblocked task for backend-a',
+        );
+        // The first failed read ends the reading: a slow GitHub holds the
+        // claim lock for one time budget, not one per candidate.
+        expect(calls.filter(([command]) => command === 'gh')).toHaveLength(1);
+        for (const id of ['1', '2'])
+          expect(
+            current(t.paths).subjects[`issue:${id}`].fields.claimed_by,
+          ).toBeUndefined();
       });
     });
 

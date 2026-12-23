@@ -1,12 +1,22 @@
 import { describe, expect, test } from 'vitest';
+import { join } from 'node:path';
+import { readdirSync, statSync, writeFileSync } from 'node:fs';
+import { LockBusyError, withAsyncLock, withLock } from '../../lock.ts';
+import { testTempDir } from '../../../testing/temp-dir.ts';
 import { buildModel } from '../src/model.ts';
 import { renderViews } from '../src/render.ts';
 import {
   checkWithRecheck,
   compare,
+  confirmTruth,
+  fetchBase,
   gatherTruth,
+  REF_RACE_RETRY_MS,
   mergedSince,
   openPulls,
+  readTruthReport,
+  truthExitCode,
+  updateTruthReport,
   type Truth,
 } from '../src/truth.ts';
 import { NOW, tonight } from './fixtures/tonight.ts';
@@ -593,6 +603,40 @@ describe('the staging gate the check expects', () => {
     return truth.stagingGate;
   };
 
+  test('is found among dispatches only, however many landing runs came after it', async () => {
+    const landing = Array.from({ length: 40 }, (_, i) => ({
+      ...dispatch(100 + i, 'success', '03'),
+      event: 'pull_request',
+    }));
+    const truth = await gatherTruth(
+      async (command, args) => {
+        if (command === 'git') return '';
+        if (args[1] === 'view')
+          return JSON.stringify({
+            jobs: [
+              {
+                name: 'deploy',
+                steps: [
+                  { name: 'Run hosted staging suite', conclusion: 'success' },
+                ],
+              },
+            ],
+          });
+        if (!args.includes('staging.yml')) return '[]';
+        // GitHub lists the newest 40 runs of the asked event.
+        const dispatched = args.includes('--event')
+          ? args[args.indexOf('--event') + 1] === 'workflow_dispatch'
+          : false;
+        return JSON.stringify(
+          dispatched ? [dispatch(2, 'success', '02')] : landing,
+        );
+      },
+      async () => ({ build }),
+      Date.parse('2026-12-08T04:00:00Z'),
+    );
+    expect(truth.stagingGate).toMatchObject({ conclusion: 'success' });
+  });
+
   test('is the newest run that ran the hosted suite', async () => {
     const runs = [dispatch(1, 'failure', '01'), dispatch(2, 'success', '02')];
     expect(await expected(runs, { 2: 'success' })).toMatchObject({
@@ -699,6 +743,71 @@ describe('the Brief’s line about the truth check', () => {
     expect(html).toContain('no differences.');
     expect(html).toContain('data-rel="ago">12 min ago</time>');
     expect(html).not.toContain('class="truth"');
+  });
+
+  test('shows pending and deferred reports without claiming the page agrees', () => {
+    for (const deferred of [undefined, true] as const) {
+      const html = renderViews(
+        { status: 'ok', state },
+        buildModel(state, NOW),
+        [],
+        clock,
+        {
+          at: new Date(NOW).toISOString(),
+          findings: [],
+          pendingFindings: [finding],
+          deferred,
+        },
+      ).brief;
+      expect(html).toContain(
+        deferred ? 'was deferred' : 'awaiting confirmation',
+      );
+      expect(html).not.toContain('no differences');
+      expect(html).not.toContain('shows missing #1433');
+    }
+  });
+
+  test('shows an expired deferral and preserves previously confirmed findings in red', () => {
+    for (const findings of [[], [finding]]) {
+      const html = renderViews(
+        { status: 'ok', state },
+        buildModel(state, NOW),
+        [],
+        clock,
+        {
+          at: new Date(NOW).toISOString(),
+          findings,
+          deferred: true,
+          deferredSince: new Date(NOW - 3_600_000).toISOString(),
+        },
+      ).brief;
+      expect(html).toContain('class="truth"');
+      expect(html).toContain('Deferred since');
+      expect(html).toContain('No successful refresh for at least one hour');
+      expect(html).toContain(
+        findings.length
+          ? 'shows missing #1433'
+          : 'No successful refresh for at least one hour',
+      );
+    }
+  });
+
+  test('names pending checks alongside confirmed findings', () => {
+    const html = renderViews(
+      { status: 'ok', state },
+      buildModel(state, NOW),
+      [],
+      clock,
+      {
+        at: new Date(NOW).toISOString(),
+        findings: [finding],
+        pendingFindings: [{ ...finding, check: 'draft badges' }],
+      },
+    ).brief;
+    expect(html).toContain('shows missing #1433');
+    expect(html).toContain(
+      'awaiting confirmation on the next pass (draft badges)',
+    );
   });
 
   test('a report older than two hours is not an answer: it says the check has not run since', () => {
@@ -876,13 +985,555 @@ describe('re-checking once after a fresh collect', () => {
       readState: () => ({ model: baseModel, generatedAt: state.generated_at }),
       gather: async () => shiftedTruth(),
       collectFresh: async () => {
-        throw new Error('collect.lock held');
+        throw new LockBusyError('collect.lock held');
       },
       onCollectError: (error) => errors.push(error),
     });
     expect(errors).toHaveLength(1);
     expect(result?.rechecked).toBe(true);
     expect(result?.findings.map((f) => f.check)).toContain('draft badges');
+  });
+
+  test('marks the findings unconfirmed when the refresh could not run', async () => {
+    const lock = join(testTempDir('truth-lock-'), 'collect.lock');
+    const result = await withAsyncLock(lock, () =>
+      checkWithRecheck({
+        readState: () => ({
+          model: baseModel,
+          generatedAt: state.generated_at,
+        }),
+        gather: async () => shiftedTruth(),
+        collectFresh: async () => withLock(lock, () => {}, { timeoutMs: 0 }),
+      }),
+    );
+    expect(result).toMatchObject({ refreshFailed: true });
+    const report = confirmTruth(result!);
+    expect(report.deferred).toBe(true);
+    expect(report.findings).toEqual([]);
+    expect(report.pendingFindings?.map((f) => f.check)).toContain(
+      'draft badges',
+    );
+  });
+
+  const checkAt = async (generatedAt: string, truth: Truth, refreshed = true) =>
+    (await checkWithRecheck({
+      readState: () => ({ model: baseModel, generatedAt }),
+      gather: async () => truth,
+      collectFresh: async () => refreshed,
+    }))!;
+
+  test('a discrepancy after a successful refresh awaits confirmation, then clears if the next pass agrees', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    expect(first.findings).toEqual([]);
+    expect(truthExitCode(first)).toBe(0);
+    expect(first.pendingFindings?.map((f) => f.check)).toEqual([
+      'draft badges',
+      'queue badges',
+    ]);
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', matchingTruth),
+      first,
+    );
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings).toEqual([]);
+  });
+
+  test('confirms the same discrepancy after a later successful refresh', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth()),
+      first,
+    );
+    expect(next.findings.map((f) => f.check)).toEqual([
+      'draft badges',
+      'queue badges',
+    ]);
+    expect(next.pendingFindings).toEqual([]);
+    const third = confirmTruth(
+      await checkAt('2026-12-01T11:30:00Z', shiftedTruth()),
+      next,
+    );
+    expect(third.findings).toEqual(next.findings);
+  });
+
+  test('a different PR changing between collects is a new candidate', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const different = {
+      ...matchingTruth,
+      openPrs: matchingTruth.openPrs.map((pr) =>
+        pr.n === 1405 ? { ...pr, draft: false, queued: true } : pr,
+      ),
+    };
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', different),
+      first,
+    );
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual([
+      'wrong on #1405',
+      'wrong on #1405',
+    ]);
+  });
+
+  test('the opposite draft discrepancy on the same PR is a new candidate', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const flipped = caughtUpState();
+    const result = await checkWithRecheck({
+      readState: () => ({
+        model: buildModel(flipped, NOW),
+        generatedAt: '2026-12-01T11:15:00Z',
+      }),
+      gather: async () => matchingTruth,
+      collectFresh: async () => {},
+    });
+    const next = confirmTruth(result!, first);
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings?.map((f) => f.check)).toEqual(['draft badges']);
+  });
+
+  test('the opposite queue discrepancy on the same PR is a new candidate', async () => {
+    const expectedQueued = {
+      ...matchingTruth,
+      openPrs: matchingTruth.openPrs.map((pr) =>
+        pr.n === 1399 ? { ...pr, queued: true } : pr,
+      ),
+    };
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', expectedQueued),
+    );
+    expect(first.pendingFindings).toEqual([
+      expect.objectContaining({
+        check: 'queue badges',
+        truth: '#1399 queued',
+        shown: 'wrong on #1399',
+      }),
+    ]);
+    const flipped = structuredClone(state);
+    flipped.subjects!['pr:1399']!.fields = { draft: false, labels: ['queued'] };
+    const result = await checkWithRecheck({
+      readState: () => ({
+        model: buildModel(flipped, NOW),
+        generatedAt: '2026-12-01T11:15:00Z',
+      }),
+      gather: async () => ({
+        ...matchingTruth,
+        openPrs: matchingTruth.openPrs.map((pr) =>
+          pr.n === 1399 ? { ...pr, queued: false } : pr,
+        ),
+      }),
+      collectFresh: async () => {},
+    });
+    const next = confirmTruth(result!, first);
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings).toEqual([
+      expect.objectContaining({
+        check: 'queue badges',
+        truth: '#1399 ready',
+        shown: 'wrong on #1399',
+      }),
+    ]);
+    expect(truthExitCode(next)).toBe(0);
+  });
+
+  test('a deferred refresh preserves evidence but cannot confirm it by itself', async () => {
+    const time = '2026-12-01T11:00:00Z';
+    const check = await checkAt(time, shiftedTruth());
+    const first = confirmTruth(check);
+    expect(confirmTruth(check, first).findings).toEqual([]);
+    const deferred = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth(), false),
+      first,
+    );
+    expect(deferred).toMatchObject({ deferred: true, findings: [] });
+    expect(deferred.pendingFindings).toEqual(first.pendingFindings);
+    expect(deferred.stateAt).toBe(first.stateAt);
+    expect(truthExitCode(deferred)).toBe(0);
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:30:00Z', shiftedTruth()),
+      deferred,
+    );
+    expect(next.findings).toEqual(check.findings);
+    // A report produced by the old job is also insufficient confirmation.
+    expect(
+      confirmTruth(check, {
+        at: first.at,
+        stateAt: '2026-12-01T10:45:00Z',
+        findings: check.findings,
+      }).findings,
+    ).toEqual([]);
+  });
+
+  test('a deferral with no earlier successful refresh cannot establish evidence', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth(), false),
+    );
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth()),
+      first,
+    );
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings).toEqual(first.pendingFindings);
+  });
+
+  test('a previously confirmed mismatch remains red through a deferral', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const confirmed = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth()),
+      first,
+    );
+    const deferred = confirmTruth(
+      await checkAt('2026-12-01T11:30:00Z', shiftedTruth(), false),
+      confirmed,
+    );
+    expect(deferred.findings).toEqual(confirmed.findings);
+    expect(truthExitCode(deferred)).toBe(1);
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:45:00Z', shiftedTruth()),
+      deferred,
+    );
+    expect(next.findings).toEqual(confirmed.findings);
+    expect(truthExitCode(next)).toBe(1);
+  });
+
+  test('a newer initial comparison can clear a confirmed discrepancy while another is deferred', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const confirmed = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth()),
+      first,
+    );
+    const missing = {
+      ...matchingTruth,
+      openPrs: [...matchingTruth.openPrs, { n: 99999, draft: false }],
+    };
+    const deferred = confirmTruth(
+      await checkAt('2026-12-01T11:30:00Z', missing, false),
+      confirmed,
+    );
+    expect(deferred.deferred).toBe(true);
+    expect(deferred.findings).toEqual([]);
+    expect(truthExitCode(deferred)).toBe(0);
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:45:00Z', missing),
+      deferred,
+    );
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual([
+      'missing #99999',
+    ]);
+  });
+
+  test('fails after one hour of deferred comparisons and recovers on a successful check', async () => {
+    const first = confirmTruth(
+      await checkAt(
+        '2026-12-01T11:00:00Z',
+        { ...shiftedTruth(), at: '2026-12-01T11:00:00Z' },
+        false,
+      ),
+    );
+    const before = confirmTruth(
+      await checkAt(
+        '2026-12-01T11:59:00Z',
+        { ...shiftedTruth(), at: '2026-12-01T11:59:00Z' },
+        false,
+      ),
+      first,
+    );
+    expect(truthExitCode(before)).toBe(0);
+    const expired = confirmTruth(
+      await checkAt(
+        '2026-12-01T12:00:00Z',
+        { ...shiftedTruth(), at: '2026-12-01T12:00:00Z' },
+        false,
+      ),
+      before,
+    );
+    expect(expired.deferredSince).toBe(first.at);
+    expect(truthExitCode(expired)).toBe(1);
+    const recovered = confirmTruth(
+      await checkAt('2026-12-01T12:15:00Z', matchingTruth),
+      expired,
+    );
+    expect(recovered.deferredSince).toBeUndefined();
+    expect(truthExitCode(recovered)).toBe(0);
+  });
+
+  test('confirms a missing PR despite an unrelated change to the open count', async () => {
+    const missing = {
+      ...matchingTruth,
+      openPrs: [...matchingTruth.openPrs, { n: 99999, draft: false }],
+    };
+    const first = confirmTruth(await checkAt('2026-12-01T11:00:00Z', missing));
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', {
+        ...missing,
+        openPrs: [
+          ...missing.openPrs,
+          { n: 99998, draft: true, createdAt: new Date(NOW).toISOString() },
+        ],
+      }),
+      first,
+    );
+    expect(next.findings).toContainEqual(
+      expect.objectContaining({ shown: 'missing #99999' }),
+    );
+    expect(truthExitCode(next)).toBe(1);
+  });
+
+  test('confirms each missing PR separately when another appears and then clears', async () => {
+    const missing = {
+      ...matchingTruth,
+      openPrs: [...matchingTruth.openPrs, { n: 99999, draft: false }],
+    };
+    const first = confirmTruth(await checkAt('2026-12-01T11:00:00Z', missing));
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', {
+        ...missing,
+        openPrs: [...missing.openPrs, { n: 99998, draft: false }],
+      }),
+      first,
+    );
+    expect(next.findings.map((f) => f.shown)).toEqual(['missing #99999']);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual([
+      'missing #99998',
+    ]);
+    expect(truthExitCode(next)).toBe(1);
+    const third = confirmTruth(
+      await checkAt('2026-12-01T11:30:00Z', missing),
+      next,
+    );
+    expect(third.findings.map((f) => f.shown)).toEqual(['missing #99999']);
+    expect(third.pendingFindings).toEqual([]);
+  });
+
+  test('confirms individual closed PRs, missing trains and missing merged PR rows as their groups grow', async () => {
+    const at = '2026-12-01T09:00:00Z';
+    const missing = {
+      ...matchingTruth,
+      openPrs: matchingTruth.openPrs.filter((pr) => pr.n !== 1381),
+      landedTrains: [
+        ...matchingTruth.landedTrains,
+        { n: '230', sha: 'a'.repeat(40), at },
+      ],
+      mergedPulls: [{ n: 99999, sha: 'b'.repeat(40), at }],
+    };
+    const first = confirmTruth(await checkAt('2026-12-01T11:00:00Z', missing));
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', {
+        ...missing,
+        openPrs: missing.openPrs.filter((pr) => pr.n !== 1399),
+        landedTrains: [
+          ...missing.landedTrains,
+          { n: '229', sha: 'c'.repeat(40), at },
+        ],
+        mergedPulls: [
+          ...missing.mergedPulls,
+          { n: 99998, sha: 'd'.repeat(40), at },
+        ],
+      }),
+      first,
+    );
+    expect(next.findings.map((f) => f.shown)).toEqual([
+      '#1381',
+      'missing Train 230',
+      'no landing for #99999',
+    ]);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual([
+      '#1399',
+      'missing Train 229',
+      'no landing for #99998',
+    ]);
+  });
+
+  test('tracks every falsely shown landing even when the grouped display truncates its list', async () => {
+    const check = async (ids: string[], generatedAt: string) => {
+      const updated = structuredClone(state);
+      for (const id of ids) {
+        updated.subjects![`train:${id}`] = {
+          kind: 'train',
+          id,
+          state: 'landed',
+          since: '2026-12-01T10:50:00Z',
+          fields: { members: [Number(id.replace('pr-', ''))] },
+        };
+      }
+      return (await checkWithRecheck({
+        readState: () => ({ model: buildModel(updated, NOW), generatedAt }),
+        gather: async () => ({ ...matchingTruth, mainSha: undefined }),
+        collectFresh: async () => {},
+      }))!;
+    };
+    const first = confirmTruth(
+      await check(['1', 'pr-2001'], '2026-12-01T11:00:00Z'),
+    );
+    const next = confirmTruth(
+      await check(
+        ['1', '2', '3', '4', '5', '6', '7', 'pr-2001', 'pr-2002'],
+        '2026-12-01T11:15:00Z',
+      ),
+      first,
+    );
+    expect(next.findings.map((f) => f.shown)).toEqual([
+      '#2001 as landed, though it was not',
+      'Train 1 as landed, though they did not',
+    ]);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual(
+      expect.arrayContaining([
+        '#2002 as landed, though it was not',
+        'Train 7 as landed, though they did not',
+      ]),
+    );
+    expect(next.pendingFindings).toHaveLength(7);
+  });
+
+  test('a growing set of draft and queue discrepancies confirms only the persistent PR', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    const grown = shiftedTruth();
+    grown.openPrs = grown.openPrs.map((pr) =>
+      pr.n === 1405 ? { ...pr, draft: false, queued: true } : pr,
+    );
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', grown),
+      first,
+    );
+    expect(next.findings.map((f) => f.shown)).toEqual([
+      'wrong on #1381',
+      'wrong on #1381',
+    ]);
+    expect(next.pendingFindings?.map((f) => f.shown)).toEqual([
+      'wrong on #1405',
+      'wrong on #1405',
+    ]);
+  });
+
+  test('the same gate discrepancy on different staging builds starts new evidence', async () => {
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', {
+        ...matchingTruth,
+        stagingGate: { conclusion: 'failure', at: '2026-12-01T10:31:00Z' },
+      }),
+    );
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', {
+        ...matchingTruth,
+        stagingSha: 'b'.repeat(40),
+        stagingGate: { conclusion: 'failure', at: '2026-12-01T10:41:00Z' },
+      }),
+      first,
+    );
+    expect(next.findings).toEqual([]);
+    expect(next.pendingFindings?.map((f) => f.check)).toContain(
+      'the gate on the staging build',
+    );
+  });
+
+  test('unexpected refresh errors propagate even with an error observer', async () => {
+    const error = new Error('collect failed');
+    await expect(
+      checkWithRecheck({
+        readState: () => ({
+          model: baseModel,
+          generatedAt: state.generated_at,
+        }),
+        gather: async () => shiftedTruth(),
+        collectFresh: async () => {
+          throw error;
+        },
+        onCollectError: () => {},
+      }),
+    ).rejects.toBe(error);
+  });
+
+  test('loads a previous report from disk and treats unreadable reports as absent', async () => {
+    const path = join(testTempDir('truth-report-'), 'truth-latest.json');
+    expect(readTruthReport(path)).toBeUndefined();
+    const first = confirmTruth(
+      await checkAt('2026-12-01T11:00:00Z', shiftedTruth()),
+    );
+    writeFileSync(path, JSON.stringify(first));
+    const next = confirmTruth(
+      await checkAt('2026-12-01T11:15:00Z', shiftedTruth()),
+      readTruthReport(path),
+    );
+    expect(truthExitCode(next)).toBe(1);
+    writeFileSync(path, '{');
+    expect(readTruthReport(path)).toBeUndefined();
+  });
+
+  test('locks the truth report update and rejects later-arriving older observations', async () => {
+    const root = testTempDir('truth-report-');
+    const path = join(root, 'truth-latest.json');
+    const check = (at: string, stateAt = at) =>
+      checkAt(stateAt, { ...shiftedTruth(), at });
+    const first = await check('2026-12-01T11:00:00Z');
+    const newer = await check('2026-12-01T11:15:00Z');
+    const staleState = await check(
+      '2026-12-01T11:30:00Z',
+      '2026-12-01T11:00:00Z',
+    );
+    expect(updateTruthReport(path, first).written).toBe(true);
+    const before = readTruthReport(path);
+    withLock(`${path}.lock`, () => {
+      expect(() => updateTruthReport(path, newer, 0)).toThrow(LockBusyError);
+      expect(readTruthReport(path)).toEqual(before);
+    });
+    const update = updateTruthReport(path, newer);
+    expect(update.written).toBe(true);
+    expect(truthExitCode(update.report)).toBe(1);
+    expect(updateTruthReport(path, first)).toMatchObject({
+      written: false,
+      report: update.report,
+    });
+    expect(updateTruthReport(path, staleState)).toMatchObject({
+      written: false,
+      report: update.report,
+    });
+    expect(readTruthReport(path)).toEqual(update.report);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readdirSync(root)).toEqual(['truth-latest.json']);
+  });
+
+  test('rejects an older snapshot even when the latest report deferred on a newer one', async () => {
+    const path = join(testTempDir('truth-report-'), 'truth-latest.json');
+    const first = await checkAt('2026-12-01T11:00:00Z', {
+      ...shiftedTruth(),
+      at: '2026-12-01T11:00:00Z',
+    });
+    updateTruthReport(path, first);
+    const deferred = updateTruthReport(
+      path,
+      await checkAt(
+        '2026-12-01T11:30:00Z',
+        {
+          ...shiftedTruth(),
+          at: '2026-12-01T11:30:00Z',
+        },
+        false,
+      ),
+    );
+    expect(deferred.report.stateAt).toBe(first.stateAt);
+    expect(deferred.report.observedStateAt).toBe('2026-12-01T11:30:00Z');
+    const stale = await checkAt('2026-12-01T11:15:00Z', {
+      ...shiftedTruth(),
+      at: '2026-12-01T11:45:00Z',
+    });
+    expect(updateTruthReport(path, stale)).toMatchObject({
+      written: false,
+      report: deferred.report,
+    });
   });
 
   test('returns null without gathering or collecting when no state exists', async () => {
@@ -901,5 +1552,81 @@ describe('re-checking once after a fresh collect', () => {
     expect(result).toBeNull();
     expect(gathers).toBe(0);
     expect(collects).toBe(0);
+  });
+});
+
+describe('fetchBase', () => {
+  /** A failed `git fetch` as promisified execFile rejects with it. */
+  const gitError = (stderr: string) =>
+    Object.assign(
+      new Error(`Command failed: git fetch --quiet origin main\n${stderr}`),
+      { code: 1, stderr },
+    );
+  const RACES = {
+    'Homebrew git 2.53':
+      'error: fetching ref refs/remotes/origin/main failed: incorrect old value provided\n',
+    'Apple git 2.54':
+      "error: cannot lock ref 'refs/remotes/origin/main': is at f72979d7c9f5b2dca6e97a39c5aa0cb0f6f4c853 but expected fce6d45cbf719eb15f36c4b63cc299217b287efd\n",
+  };
+
+  /** A runner that fails with each error in turn, then succeeds. */
+  function stub(...failures: Error[]) {
+    const calls: string[] = [];
+    const waits: number[] = [];
+    return {
+      calls,
+      waits,
+      run: async (command: string, args: string[]) => {
+        calls.push([command, ...args].join(' '));
+        const failure = failures.shift();
+        if (failure) throw failure;
+        return '';
+      },
+      wait: async (ms: number) => {
+        waits.push(ms);
+      },
+    };
+  }
+
+  test('fetches once without waiting when nothing races it', async () => {
+    const { run, wait, calls, waits } = stub();
+    await expect(fetchBase(run, 'main', wait)).resolves.toEqual({
+      retried: false,
+    });
+    expect(calls).toEqual(['git fetch --quiet origin main']);
+    expect(waits).toEqual([]);
+  });
+
+  for (const [git, stderr] of Object.entries(RACES))
+    test(`retries once after a short wait when another fetch moved the ref (${git})`, async () => {
+      const { run, wait, calls, waits } = stub(gitError(stderr));
+      await expect(fetchBase(run, 'main', wait)).resolves.toEqual({
+        retried: true,
+      });
+      expect(calls).toEqual([
+        'git fetch --quiet origin main',
+        'git fetch --quiet origin main',
+      ]);
+      expect(waits).toEqual([REF_RACE_RETRY_MS]);
+    });
+
+  test('fails when the retry loses the race too', async () => {
+    const second = gitError(RACES['Homebrew git 2.53']);
+    const { run, wait, calls } = stub(
+      gitError(RACES['Homebrew git 2.53']),
+      second,
+    );
+    await expect(fetchBase(run, 'main', wait)).rejects.toBe(second);
+    expect(calls).toHaveLength(2);
+  });
+
+  test('fails at once on any other fetch error', async () => {
+    const offline = gitError(
+      "fatal: unable to access 'https://github.com/example/repo.git/': Could not resolve host: github.com\n",
+    );
+    const { run, wait, calls, waits } = stub(offline);
+    await expect(fetchBase(run, 'main', wait)).rejects.toBe(offline);
+    expect(calls).toHaveLength(1);
+    expect(waits).toEqual([]);
   });
 });

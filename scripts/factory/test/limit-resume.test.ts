@@ -148,13 +148,13 @@ describe("Codex's limit wording, in the Mac's own zone", () => {
 });
 
 describe('the Antigravity quota stop recorded on 2026-12-10', () => {
-  // Paseo 72895962 displayed this provider error as an assistant message,
+  // A lead session displayed this provider error as an assistant message,
   // leaving lastError empty. Native step 397 has these time and message fields.
   const message =
     '5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 1h2m31s.';
   const happened = '2026-12-10T12:01:33.949Z';
   const reset = '2026-12-10T13:04:04.949Z';
-  const agent = '72895962-a7d7-470c-b115-f476fd1fc292';
+  const agent = 'a1b2c3d4-0000-4000-8000-000000000001';
   const cascade = '44827fc7-cb14-4721-93f1-69cdbc2718d3';
   const claude: Entry = {
     provider: 'antigravity',

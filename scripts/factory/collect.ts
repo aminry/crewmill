@@ -94,7 +94,7 @@ export function difference(
     state !== undefined &&
     state !== now &&
     !(observation.initialOnly && now !== null) &&
-    (stateAllowed(writer, parsed.kind, state, now) ||
+    (stateAllowed(writer, parsed.kind, state, now, parsed.id) ||
       // A train that closed unmerged hands its members back.
       (now === 'in-train' && state === subject?.fields.in_train_from))
   ) {
@@ -137,12 +137,10 @@ export function difference(
 }
 
 /**
- * Both readers call a collector stale past 10 minutes (the watcher's
- * HEARTBEAT_MAX_MIN, the dashboard's STALE_AFTER). A pass every 2 minutes
- * writes a quiet collector's heartbeat once the last is HEARTBEAT_MS old, so
- * the interval must leave room for those passes: at 10 minutes the heartbeat
- * landed up to 12 minutes after the last, and a healthy collector read stale
- * for the 2 minutes between.
+ * Readers normally call a collector stale past 10 minutes. Repeated
+ * interactive passes need only write a quiet collector's heartbeat every
+ * five minutes. A paced scheduled pass records every observation so its
+ * completed reservation can establish when the next observation is due.
  */
 export const HEARTBEAT_MS = 5 * 60_000;
 
@@ -152,63 +150,98 @@ export interface RunReport {
   error?: string;
   events: number;
   calls: number;
+  elapsedMs: number;
+  githubCommands: number;
+  delegatedCalls: number;
 }
 
-/**
- * Run the collectors and append what changed, all under the log's lock, then
- * write state.json. A collector that throws is reported in its heartbeat and
- * the others still run.
- */
+export interface CollectOptions {
+  paths: Paths;
+  run: Runner;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  /** A paced pass records every actual observation before setting its next due date. */
+  forceHeartbeat?: boolean;
+}
+
+export interface Collected {
+  name: string;
+  result?: CollectorResult;
+  report: RunReport;
+}
+
+/** All collectors start with the same fold and timestamp. */
+export function collectContext(options: CollectOptions, now: Date): Context {
+  return {
+    state: current(options.paths),
+    run: options.run,
+    paths: options.paths,
+    env: options.env ?? process.env,
+    now,
+  };
+}
+
+export function observeCollector(
+  collector: Collector,
+  context: Context,
+): Collected {
+  const started = performance.now();
+  let calls = 0;
+  let githubCommands = 0;
+  const run: Runner = (command, args, opts) => {
+    calls++;
+    if (command === 'gh') githubCommands++;
+    return context.run(command, args, opts);
+  };
+  let result: CollectorResult | undefined;
+  let error: string | undefined;
+  try {
+    result = collector.collect({ ...context, run });
+  } catch (caught) {
+    error = String((caught as Error).message ?? caught).slice(0, 300);
+  }
+  const delegatedCalls = result?.calls ?? 0;
+  return {
+    name: collector.name,
+    result,
+    report: {
+      name: collector.name,
+      ok: !error && !result?.skipped,
+      error: error ?? result?.skipped,
+      events: 0,
+      calls: calls + delegatedCalls,
+      elapsedMs: Math.round(performance.now() - started),
+      githubCommands,
+      delegatedCalls,
+    },
+  };
+}
+
+/** Run the collectors serially for interactive collection and injected runners. */
 export function collect(
   collectors: Collector[],
-  options: {
-    paths: Paths;
-    run: Runner;
-    env?: NodeJS.ProcessEnv;
-    now?: () => Date;
-  },
+  options: CollectOptions,
 ): RunReport[] {
-  // One time for the whole run: its events, heartbeats and snapshot agree.
   const clock = options.now ?? (() => new Date());
-  // Collectors all see the run's start; events are stamped when appended,
-  // under the lock, so the log's times only move forward (G5, #1413).
-  const at = clock();
-  const now = () => at;
-  const reports: RunReport[] = [];
-  const seen: { name: string; result?: CollectorResult; error?: string }[] = [];
-  const start = current(options.paths);
-  for (const collector of collectors) {
-    const calls: string[] = [];
-    const run: Runner = (command, args, opts) => {
-      calls.push(command);
-      return options.run(command, args, opts);
-    };
-    try {
-      const result = collector.collect({
-        state: start,
-        run,
-        paths: options.paths,
-        env: options.env ?? process.env,
-        now: now(),
-      });
-      seen.push({ name: collector.name, result });
-    } catch (error) {
-      seen.push({
-        name: collector.name,
-        error: String((error as Error).message ?? error).slice(0, 300),
-      });
-    }
-    reports.push({
-      name: collector.name,
-      ok: !seen.at(-1)!.error && !seen.at(-1)!.result?.skipped,
-      error: seen.at(-1)!.error ?? seen.at(-1)!.result?.skipped,
-      events: 0,
-      calls: calls.length + (seen.at(-1)!.result?.calls ?? 0),
-    });
-  }
+  const context = collectContext(options, clock());
+  return appendCollected(
+    collectors.map((collector) => observeCollector(collector, context)),
+    options.paths,
+    clock,
+    options.forceHeartbeat,
+  );
+}
 
-  withLock(options.paths.lock, () => {
-    const state = current(options.paths);
+/** Append in collector order, under the log lock, and refresh the snapshot. */
+export function appendCollected(
+  seen: Collected[],
+  paths: Paths,
+  clock: () => Date,
+  forceHeartbeat = false,
+): RunReport[] {
+  const reports = seen.map(({ report }) => report);
+  withLock(paths.lock, () => {
+    const state = current(paths);
     const lines: string[] = [];
     const appended = clock();
     const ts = stamp(appended);
@@ -236,6 +269,7 @@ export function collect(
       const last = state.collectors[name];
       const error = report.error ?? null;
       if (
+        forceHeartbeat ||
         !last ||
         last.ok !== report.ok ||
         last.error !== error ||
@@ -256,8 +290,8 @@ export function collect(
         if (!eventProblem(heartbeat)) lines.push(JSON.stringify(heartbeat));
       }
     }
-    if (lines.length) writeLocked(options.paths, lines);
+    if (lines.length) writeLocked(paths, lines);
   });
-  writeSnapshot(options.paths, clock());
+  writeSnapshot(paths, clock());
   return reports;
 }

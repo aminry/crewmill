@@ -1,11 +1,11 @@
 // `crewmill close-tasks`: the one place the factory writes to a task issue
 // (lead fb98935d). It closes the open issue of a task that is `done` only when
 // landed pull requests name every criterion, and a green nightly ran on a main
-// holding the landing that completed them: the landing run defers visual,
-// accessibility and Lighthouse proof to the nightly (G5 on #1878). Dry unless
+// holding the landing that completed them: the landing run defers some proof
+// to the nightly (`product.nightlyDeferredJobs`, G5). Dry unless
 // `--write`; `close-tasks.off` in the factory home stops every write; a
 // reopened issue is never closed again.
-import { PRODUCT } from './project.ts';
+import { NIGHTLY_DEFERRED_JOBS, PRODUCT } from './project.ts';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { rateProblem } from './collectors/github.ts';
@@ -27,13 +27,6 @@ export const PASS_EVERY_MS = 30 * 60_000;
 
 const REPO = PRODUCT.repo;
 const NIGHTLIES = `repos/${REPO}/actions/workflows/${PRODUCT.workflows.ci}/runs?branch=${PRODUCT.base}&event=schedule&status=success&per_page=10`;
-/** The jobs a nightly must have run and passed: what landing runs defer. */
-const DEFERRED_JOBS = [
-  /^Visual baselines/,
-  /^Accessibility scans/,
-  /^Lighthouse mobile budgets$/,
-  /^Full-run criterion coverage$/,
-];
 
 interface WorkflowRun {
   id: number;
@@ -50,8 +43,16 @@ interface Nightly {
   head: string;
 }
 
-/** The newest scheduled run of main that passed, with every deferred job run. */
-function greenNightly(run: Runner): Nightly | undefined {
+/**
+ * The newest scheduled run of main that passed, with every job the project
+ * says landing runs defer (`product.nightlyDeferredJobs`) run and passed.
+ * A project that names none has no nightly that proves a task.
+ */
+export function greenNightly(
+  run: Runner,
+  deferred: readonly RegExp[] | null = NIGHTLY_DEFERRED_JOBS ?? null,
+): Nightly | undefined {
+  if (!deferred) return undefined;
   const { workflow_runs: runs } = json<{ workflow_runs: WorkflowRun[] }>(
     run,
     'gh',
@@ -73,7 +74,7 @@ function greenNightly(run: Runner): Nightly | undefined {
       'gh',
       ['api', `repos/${REPO}/actions/runs/${item.id}/jobs?per_page=100`],
     );
-    const passed = DEFERRED_JOBS.every((name) => {
+    const passed = deferred.every((name) => {
       const ran = jobs.filter(
         (job) => name.test(job.name) && job.conclusion !== 'skipped',
       );

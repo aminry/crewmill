@@ -1,7 +1,10 @@
 // Private operator decisions. Paseo status never changes seat intent.
 import {
+  chmodSync,
   closeSync,
   fchmodSync,
+  lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -122,13 +125,26 @@ export function saveSeatState(root: string, decisions: SeatDecision[]) {
   );
 }
 
+export function initSeatState(root: string): boolean {
+  refuseRealFactoryHome(root);
+  if (readSeatState(root)) return false;
+  const handover = join(root, HANDOVER_DIR);
+  const existing = lstatSync(handover, { throwIfNoEntry: false });
+  if (existing && !existing.isDirectory())
+    throw new Error('the private handover path must be a real directory');
+  if (!existing) mkdirSync(handover, { recursive: true, mode: 0o700 });
+  chmodSync(handover, 0o700);
+  saveSeatState(root, []);
+  return true;
+}
+
 export function updateSeat(paths: Paths, decision: SeatDecision) {
   ensureRoot(paths);
   return withLock(seatStateLockPath(paths.root), () => {
     const prev = readSeatState(paths.root);
     if (!prev)
       throw new Error(
-        'initialize private seat state with crewmill seat import',
+        'initialize private seat state with crewmill seat init or crewmill seat import',
       );
     saveSeatState(paths.root, [...prev.decisions, decision]);
   });

@@ -19,7 +19,7 @@ With neither file yet, the page says there is no data and fills in by itself whe
 
 It listens on two ports, both on `127.0.0.1` only:
 
-- **8796**, for this Mac: open `http://127.0.0.1:8796/`. (8790, the first choice, is another dashboard's on the owner's Mac.)
+- **8796**, for this Mac: open `http://127.0.0.1:8796/`. (the first choice, is another dashboard's on the owner's Mac.)
 - **8791**, for `tailscale serve` only. It answers only requests whose `Tailscale-User-Login` is the owner's and whose `Host` is the Mac's tailnet name, and refuses everything until `owner_login` is set.
 
 Settings live outside git in `~/.config/crewmill/dashboard.json` (every key is optional):
@@ -49,7 +49,8 @@ The address of a project's page is `/?project=<id>`; its live updates use the sa
 With one project, or with no registry, nothing changes: no pills and no query.
 A registry with no enabled project is an error at startup, not a reason to serve the data folder.
 
-Phone alerts cover all projects through the same devices: with several projects each alert names its project (`[shop] ...`), and one desk usage-limit alert is sent for the shared desk.
+Phone alerts cover all projects through the same devices.
+With several projects, an ask or desk usage-limit alert names its project (`[shop] ...`) and opens that project's dashboard.
 
 On the tailnet page the owner can answer routine asks in the selected project with an installation passkey.
 Each challenge signs the project's repository, and the dashboard folds the answer and sends its notice in a process that loads that project's settings.
@@ -100,15 +101,25 @@ FACTORY_DATA=/tmp/dash-data node --disable-warning=ExperimentalWarning --experim
 
 `truth.ts` checks that the page shows what is true: it builds the dashboard's model from the live state and compares it with GitHub (open PRs and their draft flags, the trains that landed on main in the last day, main's head), the production and staging health endpoints (the builds they run) and Actions (the newest gate on the staging build, the newest production smoke run).
 A staging run dispatched without `gate=true` counts there when it ran the hosted suite, and the page marks it as no release gate.
-It prints each mismatch, writes `~/.local/share/crewmill/truth-latest.json`, and exits 1 when it found any.
-When any mismatch appears on the first read (such as a draft or queue badge that just changed), it runs one fresh collect (`github`, `history`, `actions`, `deploys`) under `collect.lock` and re-checks against fresh live truth before reporting a mismatch; any disagreement that survives the fresh collect still fails.
+It writes `~/.local/share/crewmill/truth-latest.json`, prints each confirmed mismatch, and exits 1 when it found any confirmed mismatch.
+When any mismatch appears on the first read (such as a draft or queue badge that just changed), it runs one fresh collect (`github`, `history`, `actions`, `deploys`) under `collect.lock` and re-checks against fresh live truth.
+If the lock is busy or the collect is incomplete, it records a deferred check and tries again on the next scheduled pass, preserving the previous successful check's evidence.
+A previously confirmed discrepancy stays red while it is still observed, or until a newer snapshot shows it has cleared.
+Deferrals lasting an hour fail the job and are shown in red.
+Differences after the fresh collect await confirmation on the next truth pass, because a change can happen during the refresh itself.
+Only the same finding after successful refreshes of two truth passes on advancing snapshots is reported as a mismatch, even if other passes defer between them.
+Changing aggregate counts, source commits or timestamps do not reset confirmation when the same discrepancy is still shown.
+Each pull request or train in a grouped finding is confirmed individually, with the expected badge direction retained and the gate tied to its staging build.
+The report's read, confirmation and atomic replacement run under its own lock; a late result from an older observation cannot replace the newer report.
 What changed within 10 minutes of the snapshot is left alone, because the collector writes every 2 minutes.
 
 ```sh
 node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/truth.ts
 ```
 
-`install.sh` runs it at install and every 15 minutes, so a collector or dashboard deploy is checked within 15 minutes. The Brief shows the latest report under the briefing: its mismatches in the red pen, or "checked ... no differences" with the check's age; a report older than 2 hours is shown as "has not run since".
+`install.sh` runs it at install and every 15 minutes, so a collector or dashboard deploy is checked within 15 minutes.
+The Brief shows the latest report under the briefing: confirmed mismatches in the red pen, pending or deferred checks, or "checked ... no differences" with the check's age.
+A report older than 2 hours is shown as "has not run since".
 CI runs the comparison and the parsing on fixtures (`test/truth.test.ts`).
 
 ## Checks

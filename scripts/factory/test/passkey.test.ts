@@ -505,6 +505,7 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
       question?: string;
       options?: { id: string; label: string }[];
       answer_kind?: 'choice' | 'text' | 'ack';
+      answer_text?: string;
       signOverrides?: Parameters<typeof signAssertion>[2];
     } = {},
   ) {
@@ -520,6 +521,9 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
       ],
       answer_kind: overrides.answer_kind ?? 'choice',
       answer,
+      ...(overrides.answer_text !== undefined
+        ? { answer_text: overrides.answer_text }
+        : {}),
       note,
       origin: ORIGIN,
       nonce,
@@ -539,7 +543,13 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
       op: 'resolve',
       subject: `ask:${slug}`,
       ...(note ? { note } : {}),
-      fields: { answer, passkey },
+      fields: {
+        answer,
+        ...(overrides.answer_text !== undefined
+          ? { answer_text: overrides.answer_text }
+          : {}),
+        passkey,
+      },
     };
   }
 
@@ -802,6 +812,26 @@ describe('fold verification, condition 6, and crewmill doctor', () => {
               answer: 'TamperedText',
             },
           }),
+        ],
+        expectMatch: /challenge mismatch/,
+      },
+      {
+        name: 'choice other answer_text tampered after signing',
+        slug: 'd6',
+        lines: [
+          JSON.stringify(askEvent('d6')),
+          (() => {
+            const signed = makeOwnerResolve(key, 'd6', 1, 'other', '', {
+              answer_text: 'Original other text',
+            });
+            return JSON.stringify({
+              ...signed,
+              fields: {
+                ...signed.fields,
+                answer_text: 'Tampered other text',
+              },
+            });
+          })(),
         ],
         expectMatch: /challenge mismatch/,
       },

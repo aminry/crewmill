@@ -1,24 +1,58 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { withLock, type LockOptions } from './lock.ts';
-import { ensureRoot, type Paths } from './log.ts';
+import { LockBusyError, withLock, type LockOptions } from './lock.ts';
+import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { repositoryAfterRename } from './legacy-installation.ts';
-import { FACTORY, PRODUCT_REPO } from './project.ts';
+import {
+  CHECK_REQUEST,
+  FACTORY,
+  PRODUCT_REPO,
+  REVIEW_POLICY,
+} from './project.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import { checksWait } from './check-request.ts';
+import { DEFAULT_MAX_REVIEWS_PER_ROLE } from './project-operations.ts';
 import {
   checklistText,
   selfCheckMissing,
   selfCheckTemplate,
+  isHeadLineItem,
+  statedHead,
+  withHeadLine,
 } from './review-checklist.ts';
 import {
   answeredGates,
   carriedGates,
-  g6Required,
+  requiredGates,
+  reviewerLogin,
 } from './review-gates-owed.ts';
-import type { Findings } from './review-findings.ts';
+import {
+  PROOF_PLAN_REFUSAL,
+  rereviewRefusal,
+  sessionVerdicts,
+  spentRereview,
+} from './review-cap.ts';
+import { issueCommentsRest } from './collectors/github.ts';
+import { earlierVerdicts, type Findings } from './review-findings.ts';
+import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';
 import { tierForHead } from './review-tier-read.ts';
+import { limitFor } from './priority-labels.ts';
+import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 import type { FactoryState } from './fold.ts';
@@ -27,9 +61,12 @@ import { current } from './state.ts';
 export const SHA = /^[0-9a-f]{40}$/;
 export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 export const WORKSPACE = /^wks_[0-9a-f]+$/;
-export const REVIEW_LABEL = 'review';
+export { REVIEW_LABEL } from './project-roles.ts';
 export const REVIEW_ROLLOUT = 'review-sessions.on';
-export const MAX_REVIEWS_PER_ROLE = 6;
+export const REVIEW_ARCHIVE = 'review-sessions-archive.jsonl';
+/** Retired review rows stay in the live queue for this long before moving to the archive. */
+export const REVIEW_COMPACT_AFTER_MS = 24 * 60 * 60_000;
+export const MAX_REVIEWS_PER_ROLE = DEFAULT_MAX_REVIEWS_PER_ROLE;
 export const REVIEW_VERDICT_GRACE = 2 * 60_000;
 const MAX_REREVIEW_REASON_BYTES = 500;
 
@@ -46,10 +83,20 @@ export interface ReviewTarget {
   repo: string;
   number: number;
   reviewer: Reviewer;
+  /**
+   * A separate G5 proof-plan review. Only rows from before one-review mode
+   * have one (review-cap.ts): they still read, and are never started again.
+   */
   proofPlan: boolean;
   head: string;
+  /** The pull request body a proof-plan row was asked for. */
   proofRevision?: string;
   rereviewReason?: string;
+  /**
+   * The lead allowed this G5 round beyond the one re-review that one-review
+   * mode gives a pull request (`crewmill review --extra-round`, review-cap.ts).
+   */
+  extraRound?: true;
   /**
    * The pull request's review tier when this was asked, in shadow mode (issue
    * 4879): the highest it had had by then. It is not part of what makes two
@@ -76,6 +123,10 @@ export interface ReviewRequest extends ReviewTarget {
   settledAt?: string;
   /** When a pass last said it could not reconcile the session. */
   troubleLoggedAt?: string;
+  /** When the session's verdict was refused for naming a project (public-text.ts). */
+  publicTextRefusedAt?: string;
+  /** When the factory asked the session, once, to reword a refused verdict. */
+  rewordAskedAt?: string;
   verdict?: {
     word: 'APPROVE' | 'CHANGES' | 'WITHDRAWN';
     id?: number;
@@ -127,7 +178,7 @@ export function pendingFinalReviews(
  */
 export function finalReviewHeads(paths: Paths, repo: string): Set<string> {
   return new Set(
-    readReviews(paths)
+    readAllReviews(paths)
       .filter(
         (row) =>
           row.repo === repo &&
@@ -146,7 +197,7 @@ export interface ReviewPull {
   labels?: { name?: string }[];
   body?: string | null;
   head?: { sha?: string; repo?: { full_name?: string } | null };
-  base?: { sha?: string };
+  base?: { ref?: string; sha?: string };
   changed_files?: number;
 }
 
@@ -154,6 +205,27 @@ export const sameHeadRepo = (
   repo: string,
   pull: ReviewPull | null | undefined,
 ) => pull?.head?.repo?.full_name === repo;
+
+/** Whether a pull request's head is a fork's: another repository GitHub still has. */
+export const forkHead = (repo: string, pull: ReviewPull | null | undefined) =>
+  typeof pull?.head?.repo?.full_name === 'string' &&
+  pull.head.repo.full_name.toLowerCase() !== repo.toLowerCase();
+
+/**
+ * Whether a review may run on a pull request's head: a branch of its own
+ * repository, or a fork's in the factory's repository once it takes outside
+ * contributions (`factory.forks`), which are reviewed as untrusted
+ * (review-prompt.ts).
+ */
+export const reviewableHead = (
+  repo: string,
+  pull: ReviewPull | null | undefined,
+  factory: { repo: string; forks?: boolean } = FACTORY,
+) =>
+  sameHeadRepo(repo, pull) ||
+  (factory.forks === true &&
+    forkHead(repo, pull) &&
+    repo.toLowerCase() === factory.repo.toLowerCase());
 
 export const reviewTarget = (review: Pick<ReviewTarget, 'repo' | 'number'>) =>
   `${review.repo}#${review.number}`;
@@ -165,18 +237,65 @@ export const sameReview = (a: ReviewTarget, b: ReviewTarget) =>
   a.head === b.head &&
   a.proofPlan === b.proofPlan;
 
-export const proofRevision = (body: string | null | undefined) =>
-  createHash('sha256')
-    .update(body ?? '')
-    .digest('hex');
-
-export const currentProofPlan = (review: ReviewTarget, pull: ReviewPull) =>
-  !review.proofPlan || review.proofRevision === proofRevision(pull.body);
-
 export const reviewsEnabled = (paths: Pick<Paths, 'root'>) =>
   existsSync(join(paths.root, REVIEW_ROLLOUT));
 
 const reviewsFile = (paths: Paths) => join(paths.root, 'review-sessions.json');
+const reviewsArchiveFile = (paths: Paths) => join(paths.root, REVIEW_ARCHIVE);
+
+const TERMINAL_STATUSES = new Set<ReviewRequest['status']>([
+  'finished',
+  'stale',
+  'failed',
+]);
+
+function parseReviewRow(raw: unknown): ReviewRequest | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const row = raw as ReviewRequest;
+  if (typeof row.repo !== 'string') return undefined;
+  const repo = repositoryAfterRename(FACTORY.repo, row.repo);
+  if (
+    typeof row.id !== 'string' ||
+    !UUID.test(row.id) ||
+    ![FACTORY.repo, PRODUCT_REPO].includes(repo) ||
+    !Number.isSafeInteger(row.number) ||
+    row.number < 1 ||
+    !['g5', 'g6'].includes(row.reviewer) ||
+    typeof row.proofPlan !== 'boolean' ||
+    (row.proofPlan &&
+      (row.reviewer !== 'g5' ||
+        !/^[0-9a-f]{64}$/.test(row.proofRevision ?? ''))) ||
+    (row.rereviewReason !== undefined &&
+      !validRereviewReason(row.rereviewReason)) ||
+    (row.extraRound !== undefined && row.extraRound !== true) ||
+    typeof row.head !== 'string' ||
+    !SHA.test(row.head) ||
+    typeof row.requestedAt !== 'string' ||
+    !Number.isFinite(Date.parse(row.requestedAt)) ||
+    [row.retryAt, row.settledAt, row.troubleLoggedAt].some(
+      (time) =>
+        time !== undefined &&
+        (typeof time !== 'string' || !Number.isFinite(Date.parse(time))),
+    ) ||
+    !Number.isSafeInteger(row.attempts) ||
+    row.attempts < 0 ||
+    !['queued', 'starting', 'active', 'finished', 'stale', 'failed'].includes(
+      row.status,
+    ) ||
+    (row.workspace !== undefined &&
+      (typeof row.workspace !== 'string' || !WORKSPACE.test(row.workspace))) ||
+    (row.agent !== undefined &&
+      (typeof row.agent !== 'string' || !UUID.test(row.agent)))
+  )
+    return undefined;
+  const { tier, ...rest } = row;
+  const stored = readStoredTier(tier);
+  return {
+    ...rest,
+    repo,
+    ...(stored ? { tier: stored } : {}),
+  };
+}
 
 export function readReviews(paths: Paths): ReviewRequest[] {
   let contents: string;
@@ -186,53 +305,226 @@ export function readReviews(paths: Paths): ReviewRequest[] {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  const rows = JSON.parse(contents) as ReviewRequest[];
+  const raw = JSON.parse(contents) as unknown;
+  if (!Array.isArray(raw)) throw new Error('Unreadable review session state');
+  const rows: ReviewRequest[] = [];
+  for (const item of raw) {
+    const parsed = parseReviewRow(item);
+    if (!parsed) throw new Error('Unreadable review session state');
+    rows.push(parsed);
+  }
+  return rows;
+}
+
+interface ArchiveSlice {
+  rows: ReviewRequest[];
+  /** Byte offset just past the last complete newline-terminated line read. */
+  bytes: number;
+}
+
+function readReviewArchiveFrom(
+  paths: Paths,
+  offset = 0,
+  match?: (row: ReviewRequest) => boolean,
+): ArchiveSlice {
+  const file = reviewsArchiveFile(paths);
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      file,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error('Unreadable review session archive');
+    const start = offset >= 0 && offset <= stat.size ? offset : 0;
+    const length = stat.size - start;
+    if (length <= 0) return { rows: [], bytes: start };
+    const buf = Buffer.alloc(length);
+    let total = 0;
+    while (total < length) {
+      const read = readSync(fd, buf, total, length - total, start + total);
+      if (read === 0) break;
+      total += read;
+    }
+    const slice = buf.subarray(0, total);
+    const lastNewline = slice.lastIndexOf(0x0a);
+    if (lastNewline < 0) return { rows: [], bytes: start };
+    const text = slice.subarray(0, lastNewline).toString('utf8');
+    const rows: ReviewRequest[] = [];
+    const seen = new Set<string>();
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try {
+        const row = parseReviewRow(JSON.parse(line));
+        if (!row || seen.has(row.id)) continue;
+        seen.add(row.id);
+        if (!match || match(row)) rows.push(row);
+      } catch {
+        // A writer stopped mid-line leaves one malformed line; skip it.
+      }
+    }
+    return { rows, bytes: start + lastNewline + 1 };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return { rows: [], bytes: 0 };
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function archiveFileSize(paths: Paths): number {
+  try {
+    const stat = lstatSync(reviewsArchiveFile(paths));
+    if (!stat.isFile()) throw new Error('Unreadable review session archive');
+    return stat.size;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw error;
+  }
+}
+
+function dedupeById(rows: readonly ReviewRequest[]): ReviewRequest[] {
+  const seen = new Set<string>();
+  const unique: ReviewRequest[] = [];
+  for (const row of rows) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    unique.push(row);
+  }
+  return unique;
+}
+
+const byRequestedOrder = (a: ReviewRequest, b: ReviewRequest) =>
+  Date.parse(a.requestedAt) - Date.parse(b.requestedAt);
+
+/**
+ * Retired review rows moved out of the live queue (`review-sessions-archive.jsonl`),
+ * deduplicated by request ID and ordered by `requestedAt`. Readers take only
+ * complete lines so a concurrent append caught mid-line is never read as a row.
+ */
+export function readReviewArchive(paths: Paths): ReviewRequest[] {
+  return readReviewArchiveFrom(paths).rows.sort(byRequestedOrder);
+}
+
+/**
+ * Every review request, deduplicated by request ID and ordered by `requestedAt`.
+ * Reads the live file before the archive so a concurrent compaction that moves
+ * a row from live to archive never hides it from a lock-free reader.
+ */
+export function readAllReviews(paths: Paths): ReviewRequest[] {
+  const live = readReviews(paths);
+  const liveIds = new Set(live.map((row) => row.id));
+  const archived = readReviewArchive(paths).filter(
+    (row) => !liveIds.has(row.id),
+  );
+  return [...archived, ...live].sort(byRequestedOrder);
+}
+
+function appendReviewArchive(paths: Paths, rows: readonly ReviewRequest[]) {
+  if (!rows.length) return;
+  const file = reviewsArchiveFile(paths);
+  ensureRoot(paths);
+  refuseRealFactoryHome(file);
+  const lines = rows.map((row) => JSON.stringify(row));
+  for (const line of lines)
+    if (line.includes('\n'))
+      throw new Error('A review archive line holds a newline');
+  const fd = openSync(
+    file,
+    constants.O_APPEND |
+      constants.O_CREAT |
+      constants.O_RDWR |
+      constants.O_NOFOLLOW,
+    0o600,
+  );
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile())
+      throw new Error('Review session archive must be a regular file');
+    fchmodSync(fd, 0o600);
+    let prefix = '';
+    if (stat.size > 0) {
+      const last = Buffer.alloc(1);
+      readSync(fd, last, 0, 1, stat.size - 1);
+      if (last[0] !== 0x0a) prefix = '\n';
+    }
+    const data = Buffer.from(`${prefix}${lines.join('\n')}\n`, 'utf8');
+    let written = 0;
+    while (written < data.length)
+      written += writeSync(fd, data, written, data.length - written);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Whether a review row is retired (verdict and cost recorded, agent and
+ * workspace archived) and old enough to move out of the live queue.
+ */
+export function isCompactableReview(
+  row: ReviewRequest,
+  now: Date,
+  olderThanMs = REVIEW_COMPACT_AFTER_MS,
+): boolean {
   if (
-    !Array.isArray(rows) ||
-    rows.some(
-      (row) =>
-        !row ||
-        !UUID.test(row.id) ||
-        ![FACTORY.repo, PRODUCT_REPO].includes(
-          repositoryAfterRename(FACTORY.repo, row.repo),
-        ) ||
-        !Number.isSafeInteger(row.number) ||
-        row.number < 1 ||
-        !['g5', 'g6'].includes(row.reviewer) ||
-        typeof row.proofPlan !== 'boolean' ||
-        (row.proofPlan &&
-          (row.reviewer !== 'g5' ||
-            !/^[0-9a-f]{64}$/.test(row.proofRevision ?? ''))) ||
-        (row.rereviewReason !== undefined &&
-          !validRereviewReason(row.rereviewReason)) ||
-        !SHA.test(row.head) ||
-        !Number.isFinite(Date.parse(row.requestedAt)) ||
-        [row.retryAt, row.settledAt, row.troubleLoggedAt].some(
-          (time) => time !== undefined && !Number.isFinite(Date.parse(time)),
-        ) ||
-        !Number.isSafeInteger(row.attempts) ||
-        row.attempts < 0 ||
-        ![
-          'queued',
-          'starting',
-          'active',
-          'finished',
-          'stale',
-          'failed',
-        ].includes(row.status) ||
-        (row.workspace !== undefined && !WORKSPACE.test(row.workspace)) ||
-        (row.agent !== undefined && !UUID.test(row.agent)),
-    )
+    !Number.isFinite(olderThanMs) ||
+    olderThanMs < 0 ||
+    typeof row.archivedAt !== 'string' ||
+    !TERMINAL_STATUSES.has(row.status)
   )
-    throw new Error('Unreadable review session state');
-  return rows.map(({ tier, ...row }) => {
-    const stored = readStoredTier(tier);
-    return {
-      ...row,
-      repo: repositoryAfterRename(FACTORY.repo, row.repo),
-      ...(stored ? { tier: stored } : {}),
-    };
-  });
+    return false;
+  const archived = Date.parse(row.archivedAt);
+  return Number.isFinite(archived) && now.getTime() - archived >= olderThanMs;
+}
+
+/**
+ * Compact already-loaded rows under `review-sessions.lock`: appends and fsyncs
+ * eligible rows to `review-sessions-archive.jsonl` before rewriting the live
+ * file, so a crash between them loses no row (and readers deduplicate by ID).
+ */
+export function compactLoadedReviews(
+  paths: Paths,
+  rows: ReviewRequest[],
+  save: () => void,
+  now: Date,
+  olderThanMs = REVIEW_COMPACT_AFTER_MS,
+): number {
+  const toArchive: ReviewRequest[] = [];
+  const kept: ReviewRequest[] = [];
+  for (const row of rows) {
+    if (isCompactableReview(row, now, olderThanMs)) toArchive.push(row);
+    else kept.push(row);
+  }
+  if (!toArchive.length) return 0;
+  appendReviewArchive(paths, toArchive);
+  const previous = [...rows];
+  rows.splice(0, rows.length, ...kept);
+  try {
+    save();
+  } catch (error) {
+    rows.splice(0, rows.length, ...previous);
+    throw error;
+  }
+  return toArchive.length;
+}
+
+/**
+ * Move retired review rows older than `olderThanMs` from `review-sessions.json`
+ * to `review-sessions-archive.jsonl`. Returns how many rows were moved.
+ */
+export function compactReviews(
+  paths: Paths,
+  now: Date,
+  options: { olderThanMs?: number; lockOptions?: LockOptions } = {},
+): number {
+  const olderThanMs = options.olderThanMs ?? REVIEW_COMPACT_AFTER_MS;
+  return withReviews(
+    paths,
+    (rows, save) => compactLoadedReviews(paths, rows, save, now, olderThanMs),
+    options.lockOptions,
+  );
 }
 
 /**
@@ -254,7 +546,7 @@ export function requestTier(
   state?: FactoryState,
 ): StoredTier | undefined {
   try {
-    const earlier = readReviews(paths)
+    const earlier = readAllReviews(paths)
       .filter((row) => row.repo === repo && row.number === number)
       .map((row) => row.tier);
     if (repo === PRODUCT_REPO)
@@ -269,14 +561,14 @@ export function requestTier(
   }
 }
 
-/** A dispatch pass can start six sessions in a row: requests and verdicts wait. */
-const REVIEW_LOCK_WAIT = 60_000;
+/** How long callers that wait for the review queue or dispatch lock wait before failing. */
+export const REVIEW_LOCK_WAIT = 60_000;
 
-/** Serialize requests, launches and verdicts, even across a manual and scheduled tick. */
+/** Serialize reads and writes of the review session queue across requests, verdicts and dispatch passes. */
 export function withReviews<T>(
   paths: Paths,
   action: (rows: ReviewRequest[], save: () => void) => T,
-  options: LockOptions = { timeoutMs: REVIEW_LOCK_WAIT },
+  options: LockOptions = {},
 ): T {
   ensureRoot(paths);
   return withLock(
@@ -287,7 +579,7 @@ export function withReviews<T>(
         writePrivate(reviewsFile(paths), JSON.stringify(rows) + '\n'),
       );
     },
-    options,
+    { timeoutMs: REVIEW_LOCK_WAIT, ...options },
   );
 }
 
@@ -298,28 +590,116 @@ export function withReviews<T>(
  * stretch the watch pass: the collector read this head's files when it was
  * pushed.
  */
+/** What the review-ready pass reads and writes of a product pull request. */
+export interface ReadyPulls {
+  /** The pull request's body, head and head branch, or null when unreadable. */
+  read(number: number): { body: string; head: string; branch: string } | null;
+  /** Write the body; whether GitHub then holds it. */
+  write(number: number, body: string): boolean;
+  /**
+   * Whether the Draft checks passed on this head, whoever owns the pull
+   * request: the check notice's record when it has one, otherwise the head's
+   * own Draft runs.
+   */
+  green(number: number, head: string, branch: string): boolean;
+  /**
+   * Whether the pull request's own change is the same at both heads, each
+   * against its merge base: the approval-carry rule, so commits since the
+   * stated head only merged the base. Unreadable counts as different.
+   */
+  samePatch(stated: string, head: string): boolean;
+}
+
+/** At most this many pull requests are read for their Self-check in a pass. */
+export const READY_READS = 10;
+
+/** A head whose Draft checks were not green is read again after this long. */
+export const READY_RECHECK_MS = 5 * 60_000;
+
+/**
+ * What the review-ready pass remembers of a head between passes, so that a
+ * head already told about, or not green yet, costs no read each tick: per
+ * pull request, its head, when its checks were last not green, and per gate
+ * the notice already built. The watch tick is its only writer.
+ */
+type ReadyRecord = Record<
+  string,
+  {
+    head: string;
+    notGreenAt?: number;
+    told?: Partial<Record<Reviewer, string>>;
+  }
+>;
+
+const readyFile = (paths: Paths) => join(paths.root, 'review-ready.json');
+
+function readReady(paths: Paths): ReadyRecord {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(readyFile(paths), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {};
+    const record: ReadyRecord = {};
+    for (const [number, entry] of Object.entries(parsed)) {
+      if (!/^[1-9]\d{0,9}$/.test(number) || !entry || typeof entry !== 'object')
+        continue;
+      const { head, notGreenAt, told } = entry as Record<string, unknown>;
+      if (typeof head !== 'string' || !/^[0-9a-f]{40}$/.test(head)) continue;
+      const kept: ReadyRecord[string] = { head };
+      if (typeof notGreenAt === 'number' && Number.isFinite(notGreenAt))
+        kept.notGreenAt = notGreenAt;
+      if (told && typeof told === 'object')
+        for (const gate of ['g5', 'g6'] as const) {
+          const line = (told as Record<string, unknown>)[gate];
+          if (
+            typeof line === 'string' &&
+            line.startsWith(
+              `ACTION review-self-check pr:${number} ${gate}:${head} `,
+            )
+          )
+            (kept.told ??= {})[gate] = line;
+        }
+      record[number] = kept;
+    }
+    return record;
+  } catch {
+    // Missing or damaged: start again from GitHub. At worst a head is read
+    // once more, and its notice is deduplicated by the notice route.
+    return {};
+  }
+}
+
 export function queueOverdueReviews(
   paths: Paths,
   state: FactoryState,
   lines: readonly string[],
   now: Date,
   err: (text: string) => void,
+  pulls?: ReadyPulls,
+  checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
 ): string[] {
   // A damaged queue file costs only this queueing: the lines are still
   // returned, so the notices that follow go out, as each line's own catch did.
   let rows: ReviewRequest[] | undefined;
   try {
-    rows = readReviews(paths);
+    rows = readAllReviews(paths);
   } catch {
     err('crewmill watch: could not queue an overdue review\n');
   }
-  return lines.filter((line) => {
+  const read = new Map<
+    number,
+    { body: string; head: string; branch: string } | null
+  >();
+  const same = new Map<string, boolean>();
+  const before = pulls ? readReady(paths) : {};
+  const ready: ReadyRecord = {};
+  const notices: string[] = [];
+  const kept = lines.filter((line) => {
     const match =
-      /^ACTION review-waiting pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) \d+$/.exec(
+      /^ACTION (review-waiting|review-ready) pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) (\d+)$/.exec(
         line,
       );
     if (!match) return true;
-    const [, number, reviewer, head] = match;
+    const [, kind, number, reviewer, head, age] = match;
     const subject = state.subjects[`pr:${number}`];
     const target: ReviewTarget = {
       repo: PRODUCT_REPO,
@@ -330,7 +710,56 @@ export function queueOverdueReviews(
     };
     // A review already asked for this head stays as it is: nothing to read.
     const asked = rows && standingRequest(rows, target, false) !== undefined;
-    if (rows && subject?.fields.foreign_head === false && !asked) {
+    // A round past the configured limit is the lead's to allow, not the
+    // watch's: the builder's own request says so (review-cap.ts).
+    // Never auto-queue a gate absent from `review.policy.default` or cleared by
+    // the PR's observed policy gates (except an explicit G6 label).
+    const gate = reviewer as Reviewer;
+    const labels = Array.isArray(subject?.fields.labels)
+      ? subject.fields.labels
+      : [];
+    const allowed =
+      gate === 'g5'
+        ? REVIEW_POLICY.gateInDefault('g5') &&
+          (!subject || g5Needed(subject) !== false)
+        : (REVIEW_POLICY.gateInDefault('g6') ||
+            REVIEW_POLICY.guardedPathsFloor ||
+            labelsNeedG6(labels)) &&
+          (!subject || g6Needed(subject) !== false);
+    const limit = REVIEW_POLICY.maxRoundsFor(gate);
+    const capped =
+      limit !== null &&
+      rows !== undefined &&
+      spentRereview(
+        sessionVerdicts(
+          rows,
+          PRODUCT_REPO,
+          Number(number),
+          reviewer as Reviewer,
+        ),
+        limit,
+      ) !== undefined;
+    // Under a check request a review is asked only once the head's
+    // requested checks passed (check-request.ts): before that it is spent.
+    const checksPassed =
+      !subject || checksWait(subject, now.getTime(), checkRequest) === null;
+    if (
+      rows &&
+      subject?.fields.foreign_head === false &&
+      allowed &&
+      checksPassed &&
+      !asked &&
+      !capped &&
+      (kind === 'review-waiting' ||
+        readyToAsk(
+          Number(number),
+          reviewer as Reviewer,
+          head!,
+          // A priority head waits at most PRIORITY_CEILING_MIN for its
+          // Self-check (issue 505, item 8), never for its Draft checks.
+          Number(age) >= limitFor(labels, REVIEW_WAIT_MIN),
+        ))
+    ) {
       try {
         const labels = subject.fields.labels;
         const tier = requestTier(
@@ -367,7 +796,101 @@ export function queueOverdueReviews(
     }
     return false;
   });
+  if (pulls && JSON.stringify(ready) !== JSON.stringify(before))
+    try {
+      writePrivate(readyFile(paths), JSON.stringify(ready) + '\n');
+    } catch {
+      err('crewmill watch: could not record the ready heads\n');
+    }
+  return [...kept, ...notices];
+
+  /**
+   * Whether a review-ready head may be asked now. It waits, telling nobody,
+   * until the Draft checks passed on it: a head ready this long has not moved
+   * for REVIEW_GRACE_MIN, and a review of a red head is spent. Then its
+   * Self-check for the gate must be complete, except for a head line the
+   * factory may write: one missing from an otherwise complete Self-check, or
+   * one naming a head whose own change is this head's (only base merges
+   * since). Otherwise the owner is told once what is missing, and the review
+   * waits for the owner, whom the notice tells how to ask it, or for
+   * REVIEW_WAIT_MIN. A head told about, or not green within READY_RECHECK_MS,
+   * is not read again (review-ready.json), so READY_READS goes to the rest.
+   */
+  function readyToAsk(
+    number: number,
+    gate: Reviewer,
+    head: string,
+    selfCheckDue = false,
+  ): boolean {
+    if (!pulls) return false;
+    const key = String(number);
+    const known = before[key]?.head === head ? before[key] : undefined;
+    const entry = (ready[key] ??= { head });
+    if (entry.head !== head) return false;
+    // Told once for this head and gate: the notice stands, with no read,
+    // until its Self-check wait is over.
+    const told = entry.told?.[gate] ?? known?.told?.[gate];
+    if (told) {
+      (entry.told ??= {})[gate] = told;
+      notices.push(told);
+      if (!selfCheckDue) return false;
+    }
+    const notGreenAt = entry.notGreenAt ?? known?.notGreenAt;
+    if (
+      notGreenAt !== undefined &&
+      now.getTime() - notGreenAt < READY_RECHECK_MS
+    ) {
+      entry.notGreenAt = notGreenAt;
+      return false;
+    }
+    if (!read.has(number)) {
+      if (read.size >= READY_READS) {
+        if (known) Object.assign(entry, known);
+        return false;
+      }
+      const pull = pulls.read(number);
+      read.set(number, pull);
+      if (pull?.head === head && !pulls.green(number, head, pull.branch)) {
+        entry.notGreenAt = now.getTime();
+        read.set(number, null);
+      }
+    }
+    const pull = read.get(number);
+    if (!pull || pull.head !== head) return false;
+    if (told) return true;
+    const missing = selfCheckMissing(pull.body, [gate], head);
+    if (!missing.length || selfCheckDue) return true;
+    const stated = statedHead(pull.body);
+    if (
+      missing.every(isHeadLineItem) &&
+      (stated === undefined || (stated !== null && samePatch(stated, head)))
+    ) {
+      const body = withHeadLine(pull.body, head);
+      if (body !== null && pulls.write(number, body)) {
+        read.set(number, { ...pull, body });
+        err(
+          `crewmill watch: wrote the Self-check head line of ${PRODUCT_REPO}#${number} for ${head}\n`,
+        );
+        return true;
+      }
+    }
+    const notice = `ACTION review-self-check pr:${number} ${gate}:${head} ${missing.map(missingId).join(',')}`;
+    (entry.told ??= {})[gate] = notice;
+    notices.push(notice);
+    return false;
+  }
+
+  /** samePatch once per pair of heads in a pass: each costs two compares. */
+  function samePatch(stated: string, head: string): boolean {
+    const key = `${stated} ${head}`;
+    if (!same.has(key)) same.set(key, pulls!.samePatch(stated, head));
+    return same.get(key)!;
+  }
 }
+
+/** A Self-check gap as one token for a notice line. */
+const missingId = (item: string) =>
+  isHeadLineItem(item) ? 'head-line' : item.startsWith('a ') ? 'section' : item;
 
 /**
  * Whether a plain request for the same review asks a failed one again. A
@@ -382,10 +905,7 @@ export const failedAsksAgain = (row: ReviewRequest) =>
     row.verdict.word === 'APPROVE');
 
 const sameRequests = (rows: readonly ReviewRequest[], target: ReviewTarget) =>
-  rows.filter(
-    (row) =>
-      sameReview(row, target) && row.proofRevision === target.proofRevision,
-  );
+  rows.filter((row) => sameReview(row, target));
 
 /**
  * The request `enqueueReview` returns for a plain request on this target, if
@@ -421,6 +941,27 @@ export function lostRereviewReason(
 }
 
 /**
+ * Whether the latest request for this review is a round the lead allowed
+ * (`--extra-round`) whose session was lost before it tried a verdict: the
+ * plain request a lost notice names asks it again with the same allowance, as
+ * a lost re-review keeps its reason, so the round costs no second trip to the
+ * lead. A row holding a verdict word without a comment ID may have posted it
+ * (`crewmill verdict` saves the word before the post, and the response can be
+ * lost), so that round goes back to the lead.
+ */
+export function lostExtraRound(
+  rows: readonly ReviewRequest[],
+  target: ReviewTarget,
+): boolean {
+  const last = sameRequests(rows, target).at(-1);
+  return (
+    last?.status === 'failed' &&
+    last.extraRound === true &&
+    last.verdict === undefined
+  );
+}
+
+/**
  * Record a request unless an earlier one for the same review stands.
  *
  * A manual request (`retryFailed`) asks a failed session again, archived or
@@ -436,41 +977,70 @@ export function enqueueReview(
   retryFailed = true,
   /** A re-review reason may open the first request on a head whose approval was carried. */
   carried = false,
+  lockOptions?: LockOptions,
 ): ReviewRequest | undefined {
-  return withReviews(paths, (rows, save) => {
-    const reason = target.rereviewReason;
-    let kept: string | undefined;
-    if (reason !== undefined) {
-      const same = sameRequests(rows, target);
-      const reviews = retryFailed
-        ? same.filter((row) => row.status !== 'failed' || row.verdict?.id)
-        : same;
-      const latest = reviews.at(-1);
-      if (!latest && !carried) return undefined;
-      if (
-        latest &&
-        ((latest.status !== 'finished' && latest.status !== 'failed') ||
-          latest.verdict?.word !== 'CHANGES' ||
-          reviews.some((row) => row.rereviewReason === reason))
-      )
-        return latest;
-    } else {
-      const standing = standingRequest(rows, target, retryFailed);
-      if (standing) return standing;
-      kept = lostRereviewReason(rows, target);
-    }
-    const requested: ReviewRequest = {
-      ...target,
-      ...(kept !== undefined ? { rereviewReason: kept } : {}),
-      id: randomUUID(),
-      requestedAt: now.toISOString(),
-      status: 'queued',
-      attempts: 0,
-    };
-    rows.push(requested);
-    save();
-    return requested;
-  });
+  // Read archive matches before taking the queue lock so holds stay brief.
+  let archived = readReviewArchiveFrom(paths, 0, (row) =>
+    sameReview(row, target),
+  );
+  return withReviews(
+    paths,
+    (rows, save) => {
+      const size = archiveFileSize(paths);
+      if (size !== archived.bytes) {
+        if (size > archived.bytes) {
+          const tail = readReviewArchiveFrom(paths, archived.bytes, (row) =>
+            sameReview(row, target),
+          );
+          archived = {
+            rows: [...archived.rows, ...tail.rows],
+            bytes: tail.bytes,
+          };
+        } else {
+          archived = readReviewArchiveFrom(paths, 0, (row) =>
+            sameReview(row, target),
+          );
+        }
+      }
+      const liveIds = new Set(rows.map((row) => row.id));
+      const same = [
+        ...dedupeById(archived.rows).filter((row) => !liveIds.has(row.id)),
+        ...sameRequests(rows, target),
+      ].sort(byRequestedOrder);
+      const reason = target.rereviewReason;
+      let kept: string | undefined;
+      if (reason !== undefined) {
+        const reviews = retryFailed
+          ? same.filter((row) => row.status !== 'failed' || row.verdict?.id)
+          : same;
+        const latest = reviews.at(-1);
+        if (!latest && !carried) return undefined;
+        if (
+          latest &&
+          ((latest.status !== 'finished' && latest.status !== 'failed') ||
+            latest.verdict?.word !== 'CHANGES' ||
+            reviews.some((row) => row.rereviewReason === reason))
+        )
+          return latest;
+      } else {
+        const standing = standingRequest(same, target, retryFailed);
+        if (standing) return standing;
+        kept = lostRereviewReason(same, target);
+      }
+      const requested: ReviewRequest = {
+        ...target,
+        ...(kept !== undefined ? { rereviewReason: kept } : {}),
+        id: randomUUID(),
+        requestedAt: now.toISOString(),
+        status: 'queued',
+        attempts: 0,
+      };
+      rows.push(requested);
+      save();
+      return requested;
+    },
+    lockOptions,
+  );
 }
 
 export function getReviewPull(
@@ -490,11 +1060,17 @@ interface RequestDeps {
   out: (line: string) => void;
   err: (line: string) => void;
   legacy: (target: ReviewTarget) => number;
+  /** Whether the caller is the lead's session or the owner's shell, who may allow an extra G5 round. */
+  lead?: boolean;
+  /** Lock options for taking the review queue lock (tests shorten the wait). */
+  lockOptions?: LockOptions;
+  /** The project's check request; CHECK_REQUEST when absent (tests). */
+  checkRequest?: CheckRequestSettings | null;
 }
 
 export function requestReview(args: string[], deps: RequestDeps): number {
   const usage =
-    'usage: crewmill review <owner/repo>#<pr> [--as g5|g6] [--head <sha>] [--proof-plan] [--again <reason>] [--checklist]';
+    'usage: crewmill review <owner/repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]';
   if (args.length === 1 && args[0] === '--help') {
     deps.out(usage);
     return 0;
@@ -509,6 +1085,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         head: { type: 'string' },
         'proof-plan': { type: 'boolean' },
         again: { type: 'string' },
+        'extra-round': { type: 'boolean' },
         checklist: { type: 'boolean' },
       },
     });
@@ -526,9 +1103,13 @@ export function requestReview(args: string[], deps: RequestDeps): number {
   const number = Number(pr);
   const asked = parsed.values.as;
   const expected = parsed.values.head;
-  const proofPlan = parsed.values['proof-plan'] ?? false;
   const checklist = parsed.values.checklist ?? false;
   const reason = parsed.values.again?.trim();
+  const extra = parsed.values['extra-round'] ?? false;
+  if (parsed.values['proof-plan']) {
+    deps.err(PROOF_PLAN_REFUSAL);
+    return 2;
+  }
   if (
     parsed.positionals.length !== 1 ||
     !repo ||
@@ -536,14 +1117,20 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     !Number.isSafeInteger(number) ||
     number < 1 ||
     (asked !== undefined && asked !== 'g5' && asked !== 'g6') ||
-    (proofPlan && asked === 'g6') ||
-    (checklist && (proofPlan || reason !== undefined)) ||
+    (checklist && (reason !== undefined || extra)) ||
+    (extra && (!asked || REVIEW_POLICY.maxRoundsFor(asked) === null)) ||
     (expected !== undefined && !SHA.test(expected))
   ) {
     deps.err(usage);
     return 2;
   }
-  const reviewer: Reviewer | undefined = proofPlan ? 'g5' : asked;
+  const reviewer: Reviewer | undefined = asked;
+  if (extra && !deps.lead) {
+    deps.err(
+      `crewmill review: --extra-round is the lead's: send the lead a DECISION: asking for another ${reviewer!.toUpperCase()} round`,
+    );
+    return 2;
+  }
 
   if (reason !== undefined && !validRereviewReason(reason)) {
     deps.err(
@@ -570,7 +1157,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     }
     const pull = getReviewPull(deps.run, { repo, number });
     const head = pull.head?.sha;
-    if (!sameHeadRepo(repo, pull)) {
+    if (!reviewableHead(repo, pull)) {
       deps.err(
         'crewmill review: the head must belong to the pull request repository',
       );
@@ -604,15 +1191,16 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       }
       return tier;
     };
+    const extraRounds = new Set<Reviewer>();
     const review = (gate: Reviewer, again?: string): ReviewTarget => {
       const target: ReviewTarget = {
         repo,
         number,
         reviewer: gate,
-        proofPlan,
+        proofPlan: false,
         head,
-        ...(proofPlan ? { proofRevision: proofRevision(pull.body) } : {}),
         ...(again !== undefined ? { rereviewReason: again } : {}),
+        ...(extraRounds.has(gate) ? { extraRound: true as const } : {}),
       };
       // The legacy path records no row, so it reads nothing, and a request
       // already queued for this head is returned as it is, so it reads nothing
@@ -620,52 +1208,160 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       const made =
         enabled &&
         (again !== undefined ||
-          !standingRequest(readReviews(deps.paths), target, true));
+          !standingRequest(readAllReviews(deps.paths), target, true));
       const stored = made ? tierOnce() : undefined;
       return stored ? { ...target, tier: stored } : target;
     };
     const report = (row: ReviewRequest) =>
       deps.out(
-        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${proofPlan ? ' (proof plan)' : ''}`,
+        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
       );
-    // A final review asks every gate the change needs; G5 reviews every change,
-    // and asking G6 says the builder knows it is needed.
-    const gates = (): Reviewer[] =>
-      reviewer === 'g6' ||
-      g6Required(deps.run, repo, { number, labels: pull.labels }, head)
-        ? ['g5', 'g6']
-        : ['g5'];
+    // A final review asks every gate the change needs under the review policy;
+    // when no explicit policy is set, G5 reviews every change and asking G6
+    // says the builder knows it is needed.
+    const gates = (): Reviewer[] => {
+      if (!REVIEW_POLICY.hasExplicitPolicy && reviewer === 'g6')
+        return ['g5', 'g6'];
+      const policyGates = requiredGates(
+        deps.run,
+        repo,
+        { number, labels: pull.labels, base: pull.base },
+        head,
+      );
+      return reviewer && !policyGates.includes(reviewer)
+        ? (['g5', 'g6'] as const).filter(
+            (gate) => gate === reviewer || policyGates.includes(gate),
+          )
+        : policyGates;
+    };
     if (checklist) {
-      deps.out(checklistText(gates(), head));
+      const needed = gates();
+      deps.out(
+        needed.length
+          ? checklistText(needed, head)
+          : `No review gates are required for ${repo}#${number} at ${head}.`,
+      );
       return 0;
     }
-    if (!enabled) return deps.legacy(review(reviewer!));
-    if (proofPlan) {
-      const row = enqueueReview(deps.paths, review('g5', reason), deps.now());
-      if (!row) return noPrevious(deps);
-      report(row);
-      return 0;
+    // Under a check request a product head is reviewed only once its
+    // requested checks passed (check-request.ts), whoever asks; the lead may
+    // still ask, and is told what the head waits on.
+    const checkRequest =
+      deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+    if (checkRequest && repo === PRODUCT_REPO) {
+      const subject = current(deps.paths).subjects[`pr:${number}`];
+      const wait = !subject
+        ? 'unseen'
+        : subject.sha !== head
+          ? 'unseen'
+          : checksWait(subject, deps.now().getTime(), checkRequest);
+      const why =
+        wait === 'unseen'
+          ? `the factory has not collected ${head} yet; ask again in a few minutes`
+          : wait === 'not-requested'
+            ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
+            : wait === 'running'
+              ? `the requested checks have not passed on ${head} yet; ask again once they have`
+              : wait === 'missing'
+                ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
+                : null;
+      if (why && !deps.lead) {
+        deps.err(`crewmill review: ${why}`);
+        return 1;
+      }
+      if (why) deps.err(`crewmill review: asking as the lead, although ${why}`);
+    }
+    // Round cap: a new round past the gate's limit is refused unless the lead
+    // allowed it, and only such a round is marked as the lead's. A request
+    // already standing for this head is no new round, and makes no new row.
+    let comments: ReturnType<typeof issueCommentsRest> | undefined;
+    const readComments = () =>
+      (comments ??= issueCommentsRest(deps.run, number, repo));
+    const gateCapped = (gate: Reviewer) => {
+      const limit = REVIEW_POLICY.maxRoundsFor(gate);
+      if (limit === null) return undefined;
+      const rows = enabled ? readAllReviews(deps.paths) : [];
+      const again = reviewer === gate ? reason : undefined;
+      const asking: ReviewTarget = {
+        repo,
+        number,
+        reviewer: gate,
+        proofPlan: false,
+        head,
+      };
+      if (enabled && again === undefined && standingRequest(rows, asking, true))
+        return undefined;
+      // GitHub's comments hold every verdict, the sessions' records those
+      // GitHub may not attribute to the reviewer's login: either can show it.
+      const spent =
+        spentRereview(
+          earlierVerdicts(
+            readComments(),
+            { number, reviewer: gate, proofPlan: false },
+            reviewerLogin(repo),
+          ),
+          limit,
+        ) ?? spentRereview(sessionVerdicts(rows, repo, number, gate), limit);
+      if (!spent) return undefined;
+      if ((extra && reviewer === gate) || lostExtraRound(rows, asking)) {
+        extraRounds.add(gate);
+        return undefined;
+      }
+      return rereviewRefusal(
+        reviewTarget(asking),
+        spent,
+        repo,
+        number,
+        gate,
+        REVIEW_POLICY.hasExplicitPolicy ? limit : undefined,
+      );
+    };
+    if (!enabled) {
+      const refusal = gateCapped(reviewer!);
+      if (refusal) {
+        deps.err(refusal);
+        return 1;
+      }
+      return deps.legacy(review(reviewer!));
     }
 
     const needed = gates();
-    const missing = selfCheckMissing(pull.body, needed, head);
-    if (missing.length) {
-      deps.err(
-        [
-          `crewmill review: the pull request body needs a self-check for this head before a final review. Missing: ${missing.join(', ')}.`,
-          `Run \`crewmill review '${repo}#${number}' --checklist\` for what each item asks, then add:`,
-          '',
-          selfCheckTemplate(needed, head),
-        ].join('\n'),
-      );
-      return 1;
-    }
     // Every read comes before the first request, so none is left half made.
     const others = needed.filter((gate) => gate !== reviewer);
     const answered = others.length
-      ? answeredGates(deps.run, repo, number, head)
+      ? answeredGates(deps.run, repo, number, head, readComments())
       : new Set<Reviewer>();
-    const carried = carriedGates(deps.run, repo, head);
+    const carried = needed.length
+      ? carriedGates(deps.run, repo, head)
+      : new Map<Reviewer, string>();
+    const capped = new Map<Reviewer, string>();
+    for (const gate of needed) {
+      if (gate !== reviewer && (answered.has(gate) || carried.has(gate)))
+        continue;
+      const refusal = gateCapped(gate);
+      if (refusal) capped.set(gate, refusal);
+    }
+    // A refused requested gate needs no self-check first.
+    if (reviewer && capped.has(reviewer)) {
+      deps.err(capped.get(reviewer)!);
+      return 1;
+    }
+    // The self-check covers the gates that will be asked: not a refused gate.
+    const asking = needed.filter((gate) => !capped.has(gate));
+    if (asking.length) {
+      const missing = selfCheckMissing(pull.body, asking, head);
+      if (missing.length) {
+        deps.err(
+          [
+            `crewmill review: the pull request body needs a self-check for this head before a final review. Missing: ${missing.join(', ')}.`,
+            `Run \`crewmill review '${repo}#${number}' --checklist\` for what each item asks, then add:`,
+            '',
+            selfCheckTemplate(asking, head),
+          ].join('\n'),
+        );
+        return 1;
+      }
+    }
     // The gate named is asked unless its approval is carried to this head,
     // which `--again` overrides, as does a lost re-review asked again; the
     // others only while they owe.
@@ -674,16 +1370,18 @@ export function requestReview(args: string[], deps: RequestDeps): number {
       if (
         from !== undefined &&
         reason === undefined &&
-        lostRereviewReason(readReviews(deps.paths), {
+        lostRereviewReason(readAllReviews(deps.paths), {
           repo,
           number,
           reviewer,
-          proofPlan,
+          proofPlan: false,
           head,
         }) === undefined
       ) {
+        // Name the plain form first: it asks only the gates that still owe,
+        // which is the next step when another gate owes.
         deps.err(
-          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${from}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check; to ask anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
+          `crewmill review: ${reviewer.toUpperCase()} approval is already carried to ${head} from ${from}, so a review would be paid for twice. Check \`crewmill status\` or the Review gates check. To ask only the gates that still owe a verdict on this head, run \`crewmill review '${repo}#${number}' --head ${head}\` without --as; to ask ${reviewer.toUpperCase()} anyway, repeat the command with --again '<why the carried approval is not enough>'.`,
         );
         return 1;
       }
@@ -693,6 +1391,7 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         deps.now(),
         true,
         from !== undefined,
+        deps.lockOptions,
       );
       if (!row) return noPrevious(deps);
       report(row);
@@ -705,13 +1404,31 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         );
         continue;
       }
-      const row = enqueueReview(deps.paths, review(gate), deps.now());
+      if (capped.has(gate)) {
+        deps.err(capped.get(gate)!);
+        continue;
+      }
+      const row = enqueueReview(
+        deps.paths,
+        review(gate),
+        deps.now(),
+        true,
+        false,
+        deps.lockOptions,
+      );
       if (row) report(row);
       asks += 1;
     }
+    if (capped.size > 0) return 1;
     if (!asks) deps.out(`No gate owes a verdict on ${head}`);
     return 0;
-  } catch {
+  } catch (error) {
+    if (error instanceof LockBusyError) {
+      deps.err(
+        'crewmill review: the review queue is busy; run the same command again',
+      );
+      return 1;
+    }
     deps.err(
       'crewmill review: could not read the pull request or record the request',
     );
@@ -720,8 +1437,6 @@ export function requestReview(args: string[], deps: RequestDeps): number {
 }
 
 function noPrevious(deps: RequestDeps): number {
-  deps.err(
-    'crewmill review: --again requires a previous review of this head and phase',
-  );
+  deps.err('crewmill review: --again requires a previous review of this head');
   return 1;
 }

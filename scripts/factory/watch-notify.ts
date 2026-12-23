@@ -1,8 +1,22 @@
 // The launchd watch routes each alert by kind to its owner, the review seat,
 // the desk or the local log. Messages carry fixed words and validated IDs.
-import { PRODUCT, PROJECT } from './project.ts';
+import { priorityLabelled } from './priority-labels.ts';
+import {
+  OPS_HOOKS,
+  PRODUCT,
+  PROJECT,
+  WATCH_ROUTE_OVERRIDES,
+} from './project.ts';
+import { declaredRoutes } from './declared-alerts.ts';
+import {
+  effectiveWatchRoutes,
+  FACTORY_WATCH_KINDS,
+  type WatchRoute as Route,
+} from './watch-routes.ts';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
+import { conditionText } from './approved-waiting.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -20,129 +34,20 @@ export { sendBehavior };
 /** Most lines in one message (message hygiene: at most 8 lines). */
 const MAX_LINES = 8;
 
+const FACTORY_ROUTES: Readonly<Record<string, Route>> = effectiveWatchRoutes(
+  WATCH_ROUTE_OVERRIDES,
+);
+
 /**
- * Which kinds go straight to whom, and how long before a line still present is
- * sent again: `owner`, the builder role that owns the pull request (or the
- * members of the train); `agent`, the agent the line is about; `platform`, the
- * Platform role, and the lead as an INCIDENT line when it has no live session;
- * `lead`. A line stops when its state changes. A `once` line is sent one time
- * for its subject and state, even if it goes and comes back (a re-run).
+ * The alerts the project declares for its watch probes (declared-alerts.ts),
+ * beside the factory's own; a declared kind that is one of the factory's is
+ * left out, and its probe fails each watch pass.
  */
-export const ROUTES: Readonly<
-  Record<
-    string,
-    {
-      to: 'owner' | 'agent' | 'platform' | 'lead' | 'reviewer' | 'log';
-      prefix?: 'INCIDENT' | 'DECISION';
-      everyMin: number;
-      once?: true;
-      /** Include the 4th value token (fault/event/supply count) in the dedup key so count changes re-alert immediately. */
-      includeCount?: true;
-    }
-  >
-> = {
-  'smoke-red': { to: 'lead', everyMin: Infinity, prefix: 'INCIDENT' },
-  'health-not-ok': { to: 'lead', everyMin: Infinity },
-  'release-runner-wait': { to: 'lead', everyMin: Infinity, once: true },
-  'nightly-overdue': { to: 'lead', everyMin: Infinity },
-  // No green full run on main for 12 h (main-health.ts): again every 24 h
-  // while it lasts.
-  'main-green-overdue': { to: 'lead', everyMin: 24 * 60 },
-  'release-freeze-stale': { to: 'lead', everyMin: Infinity, once: true },
-  'merge-bypass': { to: 'lead', everyMin: Infinity, once: true },
-  'merge-bypass-unreadable': {
-    to: 'lead',
-    everyMin: Infinity,
-    prefix: 'INCIDENT',
-  },
-  'app-product-checkout': { to: 'lead', everyMin: Infinity },
-  'factory-release-ci': { to: 'lead', everyMin: Infinity, once: true },
-  'collector-failing': { to: 'lead', everyMin: Infinity, prefix: 'INCIDENT' },
-  'collector-stale': { to: 'lead', everyMin: Infinity, prefix: 'INCIDENT' },
-  'agent-error': { to: 'lead', everyMin: Infinity, prefix: 'INCIDENT' },
-  'ci-host-unreachable': { to: 'lead', everyMin: Infinity },
-  'fleet-readiness-stale': { to: 'lead', everyMin: 60 },
-  'factory-idle': { to: 'log', everyMin: Infinity },
-  'pr-waiting': { to: 'owner', everyMin: Infinity },
-  'pr-conflict': { to: 'owner', everyMin: Infinity, once: true },
-  'gate-budget': { to: 'log', everyMin: Infinity },
-  'reset-over-cap': { to: 'log', everyMin: Infinity },
-  'train-red-unclassified': { to: 'log', everyMin: Infinity },
-  'rm-recycle-due': { to: 'log', everyMin: Infinity },
-  'ask-open': { to: 'lead', everyMin: Infinity, prefix: 'DECISION' },
-  // An open issue no builder seat can start (a retired or unserved role label,
-  // or a capability no builder slot has): once for each issue and label
-  // (issue 4155).
-  'issue-no-seat': {
-    to: 'lead',
-    everyMin: Infinity,
-    once: true,
-    includeCount: true,
-  },
-  'job-failing': { to: 'lead', everyMin: Infinity },
-  'review-waiting': { to: 'reviewer', everyMin: Infinity },
-  // Tell the builder when a landing stalled, went red or sits green.
-  'train-green-unmerged': { to: 'owner', everyMin: 10 },
-  'train-red': { to: 'owner', everyMin: 30 },
-  'train-stalled': { to: 'owner', everyMin: 30 },
-  'main-push-red': { to: 'lead', everyMin: 60 },
-  'main-revert': { to: 'lead', everyMin: Infinity, once: true },
-  'review-gates-red': { to: 'lead', everyMin: Infinity, once: true },
-  // An open Mergify queue draft whose ci.yml ended startup_failure or never
-  // started after 10 minutes (issue 2673): dequeue from stack top and requeue.
-  'queue-draft-no-ci': { to: 'lead', everyMin: 30 },
-  'staging-push-red': { to: 'lead', everyMin: 60 },
-  // A GitHub limit all agents share is running out (watch-probes.ts): once a
-  // limit window.
-  'quota-low': { to: 'lead', everyMin: Infinity, once: true },
-  // Two live sessions of a role, or two builders in one worktree.
-  'duplicate-session': { to: 'lead', everyMin: 30 },
-  'roster-refused': { to: 'lead', everyMin: Infinity },
-  // An older session of the lead or a gate reviewer beside a
-  // newer one: the recycle job only reports it. Once for each older session.
-  'duplicate-seat': { to: 'lead', everyMin: Infinity, once: true },
-  // An unloaded standing role holding work, or a builder with a heartbeat
-  // still pending. An unloaded builder waiting on a claim or PR is normal.
-  'agent-closed': { to: 'lead', everyMin: 30 },
-  // A gate whose handover asks for its successor and that the recycle job has
-  // not replaced: the lead looks.
-  'gate-recycle-ready': { to: 'lead', everyMin: 60 },
-  // The recycle job would start sessions without FACTORY_SCRATCH (scratch.ts): said
-  // at once and hourly while the root stays refused (the lead, 2026-12-07).
-  'scratch-root-refused': { to: 'lead', everyMin: 60 },
-  // The latest program-folder backup left one or more git checkouts out (issue
-  // 2455): once per snapshot day, repeating daily while still the latest backup.
-  'backup-checkout-skipped': { to: 'lead', everyMin: 24 * 60 },
-  // A failure class on the first train to carry it, and again on the second:
-  // each line once (the lead, 2026-12-05).
-  'failure-class-new': { to: 'lead', everyMin: Infinity, once: true },
-  // A session over the context notice, told itself.
-  'recycle-due': { to: 'agent', everyMin: 60 },
-  // The scheduler blocked a ready pull request (its body, a moved head, a red
-  // check, a crash): its owner reads `crewmill-task show` and acts. The line goes
-  // once per block (it is gone when the state changes), and again after 2 hours.
-  'pr-blocked': { to: 'owner', everyMin: 120 },
-  // The nightly full run, which the Platform role reads (docs/OPERATIONS.md):
-  // a red run once, and a daily reminder while none finishes or can be read.
-  'nightly-red': { to: 'platform', everyMin: Infinity, once: true },
-  // An engine's spec or a Lighthouse job red for the first time, once per
-  // class, however many nights it stays red (nightly-classes.ts).
-  'nightly-new-failure': { to: 'platform', everyMin: Infinity, once: true },
-  'nightly-missing': { to: 'platform', everyMin: 24 * 60 },
-  'nightly-unreadable': { to: 'platform', everyMin: 24 * 60 },
-  // Hardware health alerts (issue 2582): deduplicated across
-  // watch restarts in watch-notified.json; count-bearing lines re-alert as soon
-  // as the count changes, and all repeat daily while still open.
-  'hw-psu-ac': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-psu-state': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-psu-redundancy': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-sel-ac-lost': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-battery': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-battery-acked': { to: 'lead', everyMin: 24 * 60, includeCount: true },
-  'hw-sensors-stale': { to: 'lead', everyMin: 24 * 60 },
-  'hw-collector-stale': { to: 'lead', everyMin: 24 * 60 },
-  'hw-collector-failed': { to: 'lead', everyMin: 24 * 60 },
-  'hw-exporter-down': { to: 'lead', everyMin: 24 * 60 },
+const declared = declaredRoutes(OPS_HOOKS.watchProbes, FACTORY_WATCH_KINDS);
+export const DECLARED_ROUTES: Readonly<Record<string, Route>> = declared.routes;
+export const ROUTES: Readonly<Record<string, Route>> = {
+  ...FACTORY_ROUTES,
+  ...DECLARED_ROUTES,
 };
 
 /** How long a `once` send is remembered: long after its run stops being the latest. */
@@ -244,13 +149,33 @@ export function onlyKinds(only: string): Set<string> {
 }
 
 /**
+ * The lines a watch pass goes on with. With `--only`, just those kinds; a
+ * `review-ready` line is the review queue's own input (review-request.ts) and
+ * routes nowhere, so it stays exactly when the pass queues reviews (`--notify`,
+ * reviews on, and `review-waiting` among the kinds) and is dropped otherwise,
+ * so a diagnostic read never prints it (issue 505, item 1).
+ */
+export function kindLines(
+  lines: readonly string[],
+  only: ReadonlySet<string> | undefined,
+  queuesReviews: boolean,
+): string[] {
+  const queues = queuesReviews && (!only || only.has('review-waiting'));
+  return lines.filter((line) => {
+    const kind = line.split(' ')[1] ?? '';
+    if (kind === 'review-ready' && line.startsWith('ACTION ')) return queues;
+    return !only || only.has(kind);
+  });
+}
+
+/**
  * The lines the lead's Haiku watcher is left with: a routed kind goes straight
  * to its agent, so the lead is not woken for it as well (the lead's own
  * escalation, train-red-unclassified, is not routed).
  * That holds only while the job is alive and delivering: a job that has not
  * run for JOB_STALE_MIN minutes (or never ran) hands every routed line back,
  * and says so, and a line the job could not deliver (no live session for it,
- * the lead's included, or a failed send) stays too (G5 and G6 on #1507).
+ * the lead's included, or a failed send) stays too.
  */
 /** Whether the direct-send job ran recently (within JOB_STALE_MIN, not in the future). */
 export function isJobFresh(job: JobRecord | null, now: Date): boolean {
@@ -263,6 +188,7 @@ export function withoutRouted(
   lines: string[],
   job: JobRecord | null,
   now: Date,
+  holdWatchJobStale = false,
 ): string[] {
   const routed = (line: string) =>
     (line.startsWith('ACTION ') || line.startsWith('INCIDENT ')) &&
@@ -271,7 +197,7 @@ export function withoutRouted(
   if (!isJobFresh(job, now))
     return [
       ...lines,
-      ...(job && lines.some(routed)
+      ...(!holdWatchJobStale && job && lines.some(routed)
         ? [
             `ACTION collector-stale collector:watch-job stale ${Math.max(0, Number.isFinite(age) ? Math.floor(age) : 0)}`,
           ]
@@ -287,7 +213,7 @@ type Sent = Record<string, string>;
 
 /**
  * What `paseo ls` lists (archived sessions are left out), or null when it
- * cannot be read. A message to a retired session revives it (G6 on #1493): a
+ * cannot be read. A message to a retired session revives it (G6): a
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
  * unlike `crewmill send`, this timed job never reloads an unloaded session.
  */
@@ -333,6 +259,10 @@ export function ownerRolesOf(
 
 export interface NotifyDeps {
   run: Runner;
+  /** The texts of the raised escalations by subject (escalate.ts). */
+  escalations?: ReadonlyMap<string, string>;
+  /** A subject's labels in the ledger, for priority wording. */
+  labels?: (subject: string) => readonly string[];
   /** `--behavior` of the send; defaults to sendBehavior(process.env). */
   behavior?: 'queue' | 'steer';
   deskContext?: (id: string) => string;
@@ -351,14 +281,36 @@ export interface NotifyDeps {
    * factory-owner marker to a role through the roster's history), for the routes sent
    * to `owner`. A message goes to the role's live session, never to the marker's
    * id: the marker is editable text, and a builder recycles at READY, so its id
-   * is usually archived by the time a line is read (G6, #1587).
+   * is usually archived by the time a line is read (G6).
    */
   ownerRoles?: (subject: string) => (keyof Roster)[];
+  /**
+   * Kinds the lead acknowledged (watch-acks.ts): their due lines are recorded
+   * as delivered and logged, not sent.
+   */
+  acknowledged?: (kind: string) => boolean;
+  /**
+   * Kinds whose probe read was incomplete this pass: keep existing sent keys so
+   * a transient API failure does not clear and duplicate an active alert.
+   */
+  preserveKinds?: ReadonlySet<string>;
   out: (line: string) => void;
 }
 
 /** Kind, subject, state word, and value token: a new state (or new count when includeCount) is a new message. */
 const CONFLICT = /^ACTION pr-conflict pr:([1-9]\d{0,9}) [0-9a-f]{40} 0$/;
+const WAITING =
+  /^ACTION approved-waiting pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w.=,-]{1,300}) (\d+)$/;
+/** Owner kinds whose line, with no live owner, waits for one instead of being spent. */
+const UNTIL_TOLD = new Set([
+  'pr-conflict',
+  'checks-not-requested',
+  'checks-missing',
+]);
+const CHECKS =
+  /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
+const SELF_CHECK =
+  /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
 
 /** A line's identity across ticks: kind, subject and state word, plus count when the route opts in, never elapsed minutes/seconds. */
@@ -399,6 +351,10 @@ function addressees(
   live: (role: keyof Roster) => boolean,
 ): { role: keyof Roster; hint?: string; line?: string }[] {
   const to = ROUTES[kind]!.to;
+  if (kind === 'escalate') {
+    const text = deps.escalations?.get(subject);
+    return text ? [{ role: 'lead', line: `ESCALATE: ${text}` }] : [];
+  }
   if (to === 'lead')
     return [
       kind === 'queue-draft-no-ci'
@@ -406,14 +362,16 @@ function addressees(
             role: 'lead',
             hint: 'dequeue from the top of that stack (@mergifyio dequeue) and queue them again in order',
           }
-        : kind === 'issue-no-seat'
-          ? {
-              role: 'lead',
-              hint: / capability /.test(line)
-                ? 'no builder slot has a capability it needs: change its needs label or close it'
-                : 'no builder can start it: relabel it with a builder role or close it',
-            }
-          : { role: 'lead' },
+        : kind === INCIDENT_KIND
+          ? { role: 'lead', hint: OWNER_STEP }
+          : kind === 'issue-no-seat'
+            ? {
+                role: 'lead',
+                hint: / capability /.test(line)
+                  ? 'no builder slot has a capability it needs: change its needs label or close it'
+                  : 'no builder can start it: relabel it with a builder role or close it',
+              }
+            : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
@@ -430,7 +388,14 @@ function addressees(
       ? [
           {
             role: 'platform',
-            hint: 'your nightly duty (docs/OPERATIONS.md): file one flaky or bug issue, naming the spec file, for each failing test that has none',
+            // Only the nightly's own kinds: a project's declared platform
+            // alert is not a nightly duty.
+            ...(kind.startsWith('nightly-') &&
+            Object.hasOwn(FACTORY_ROUTES, kind)
+              ? {
+                  hint: 'your nightly duty (docs/OPERATIONS.md): file one flaky or bug issue, naming the spec file, for each failing test that has none',
+                }
+              : {}),
           },
         ]
       : [
@@ -479,13 +444,55 @@ function addressees(
   );
   if (kind === 'pr-waiting')
     return owners.filter(live).map((role) => ({ role, hint }));
+  if (kind === 'checks-not-requested' || kind === 'checks-missing') {
+    const parsed = CHECKS.exec(line);
+    if (!parsed) return [];
+    const [, number, head, minutes] = parsed;
+    const hint =
+      kind === 'checks-not-requested'
+        ? `#${number} is green at ${head!.slice(0, 9)} for ${minutes} min with no checks requested, so no review is asked. When this head is ready for review, run crewmill-task request-checks pr:${number} (once per review round).`
+        : `required checks missing on head ${head!.slice(0, 9)} of #${number}, ${minutes} min after its checks were requested: a stall, not a wait. Rerun a cancelled cheap-stage job; for a requested check that was skipped or never created, run crewmill-task request-checks pr:${number} again.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
+  if (kind === 'review-self-check') {
+    const parsed = SELF_CHECK.exec(line);
+    if (!parsed) return [];
+    const [, number, gate, head, missing] = parsed;
+    const ask = `crewmill review '${PRODUCT.repo}#${number}'`;
+    const hint = `#${number} is ready but its ${gate!.toUpperCase()} review cannot be asked for ${head!.slice(0, 9)}: its Self-check is missing ${missing!.split(',').join(', ')}. Run ${ask} --checklist, add them to the body, then ${ask} --head ${head}.`;
+    const live_ = owners.filter(live);
+    return live_.length
+      ? live_.map((role) => ({ role, hint }))
+      : [{ ...noOwner, hint }];
+  }
+  if (kind === 'approved-waiting') {
+    const parsed = WAITING.exec(line);
+    if (!parsed) return [];
+    const [, number, head, conditions, minutes] = parsed;
+    const hint = `approved-waiting stall: #${number} has waited ${minutes} min in Mergify at ${head!.slice(0, 9)} on ${conditionText(conditions!)}. Rerun that check's job, or push; a check that keeps failing needs a fix.`;
+    const live_ = owners.filter(live);
+    return live_.length
+      ? live_.map((role) => ({ role, hint }))
+      : [{ ...noOwner, hint: `no live builder owns it. ${hint}` }];
+  }
   if (kind === 'pr-conflict') {
     const number = CONFLICT.exec(line)?.[1];
     if (!number) return [];
-    return owners.filter(live).map((role) => ({
-      role,
-      hint: `#${number} conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base}, push, request any re-review that ${PRODUCT.reviewGates.name} requires, then queue.`,
-    }));
+    const hint = `#${number} conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base}, push, request any re-review that ${PRODUCT.reviewGates.name} requires, then queue.`;
+    // An owning builder that is not live is told once it is live again, so
+    // nobody else pushes to its branch meanwhile.
+    if (owners.length)
+      return owners.filter(live).map((role) => ({ role, hint }));
+    // An approved pull request no builder owns (the lead's own, or one with
+    // no owner markers) was told to nobody: a priority revert sat
+    // conflicted after both approvals (issue 505, item 3).
+    const priority = priorityLabelled(deps.labels?.(subject) ?? []);
+    return [
+      {
+        role: 'lead',
+        hint: `${priority ? 'priority: ' : ''}no builder owns it. ${hint}`,
+      },
+    ];
   }
   const found = owners.map((role) => (live(role) ? { role, hint } : noOwner));
   if (!found.length)
@@ -505,9 +512,10 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const kind = key.split(' ')[0]!;
     if (
       Object.hasOwn(ROUTES, kind) &&
-      ROUTES[kind]?.once &&
-      (kind === 'pr-conflict' ||
-        (deps.now.getTime() - Date.parse(at)) / 60_000 <= ONCE_KEPT_MIN)
+      (deps.preserveKinds?.has(kind) ||
+        (ROUTES[kind]?.once &&
+          (kind === 'pr-conflict' ||
+            (deps.now.getTime() - Date.parse(at)) / 60_000 <= ONCE_KEPT_MIN)))
     )
       next[key] = at;
   }
@@ -535,6 +543,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
             return refusal;
           }
         : undefined,
+      deps.env,
     );
     const reason =
       why === null
@@ -560,13 +569,19 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       : Infinity;
     if (last && (route.everyMin === Infinity || waited < route.everyMin))
       continue;
+    if (deps.acknowledged?.(match[1]!)) {
+      deps.out(`acknowledged, not sent: ${line}`);
+      next[key] = deps.now.toISOString();
+      continue;
+    }
     const addresseesForLine =
       route.to === 'log'
         ? []
         : addressees(match[1]!, match[2]!, line, deps, live);
     if (!addresseesForLine.length) {
       deps.out(`logged: ${line}`);
-      if (match[1] !== 'pr-conflict') next[key] = deps.now.toISOString();
+      // An owner that is not live now is told once it is: no receipt.
+      if (!UNTIL_TOLD.has(match[1]!)) next[key] = deps.now.toISOString();
       continue;
     }
     for (const to of addresseesForLine)

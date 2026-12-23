@@ -1,5 +1,5 @@
 import { parse } from 'yaml';
-import { PRODUCT, PRODUCT_CONFIG_COMMIT } from './project.ts';
+import { isLandingBase, PRODUCT, PRODUCT_CONFIG_COMMIT } from './project.ts';
 import { checkoutGit, PRODUCT_DIR } from './project-bootstrap.ts';
 
 type QueueBlocker =
@@ -10,7 +10,8 @@ type QueueBlocker =
   | 'checks-pending'
   | 'hold'
   | 'base'
-  | 'fork';
+  | 'fork'
+  | 'closes-partial';
 
 interface QueueCheck {
   name: string;
@@ -23,6 +24,7 @@ interface CheckRun {
   databaseId?: number;
   status?: string;
   conclusion?: string;
+  completedAt?: string;
 }
 
 /** The checks every queue rule requires, read from the reviewed base. */
@@ -57,6 +59,81 @@ function requiredChecks(): QueueCheck[] | null {
 
 let checks: QueueCheck[] | null | undefined;
 
+/** The latest run of a check, by its database id. */
+const latestRun = (runs: CheckRun[], app: string, name: string) =>
+  runs
+    .filter((run) => run.app === app && run.name === name)
+    .reduce<CheckRun | undefined>((latest, run) => {
+      if (run.databaseId === undefined) return latest;
+      return !latest || run.databaseId > latest.databaseId! ? run : latest;
+    }, undefined);
+
+/**
+ * The required queue checks Mergify will wait on for good: each one whose
+ * latest run ended without success (`<name>: cancelled`), or that has no run
+ * while nothing on the head still runs (`<name>: missing`). A conflict, which
+ * GitHub runs no checks for, names none.
+ */
+export function deadQueueChecks(
+  mergeable: string | null | undefined,
+  runs: CheckRun[],
+): string[] | null {
+  return deadQueue(mergeable, runs)?.dead ?? null;
+}
+
+/**
+ * When the checks `deadQueueChecks` names died: the latest completion among
+ * them, or for a missing one the latest completion on the head. Null when none
+ * is dead or no time is known.
+ */
+export function deadQueueSince(
+  mergeable: string | null | undefined,
+  runs: CheckRun[],
+): string | null {
+  return deadQueue(mergeable, runs)?.since ?? null;
+}
+
+function deadQueue(
+  mergeable: string | null | undefined,
+  runs: CheckRun[],
+): { dead: string[]; since: string | null } | null {
+  if (checks === undefined) checks = requiredChecks();
+  if (!checks?.length) return null;
+  if (mergeable === 'CONFLICTING') return { dead: [], since: null };
+  // A status context has no status: only a check run can still be running.
+  const running = runs.some(
+    (run) => run.status !== undefined && run.status !== 'COMPLETED',
+  );
+  const dead: string[] = [];
+  const times: number[] = [];
+  const latestCompletion = () =>
+    Math.max(
+      ...runs
+        .map((run) => Date.parse(run.completedAt ?? ''))
+        .filter(Number.isFinite),
+    );
+  for (const { app, name } of checks) {
+    if (name === PRODUCT.reviewGates.name) continue;
+    const latest = latestRun(runs, app, name);
+    if (latest?.status === 'COMPLETED' && latest.conclusion === 'SUCCESS')
+      continue;
+    if (!latest) {
+      if (!running) {
+        dead.push(`${name}: missing`);
+        times.push(latestCompletion());
+      }
+    } else if (latest.status === 'COMPLETED') {
+      dead.push(`${name}: ${(latest.conclusion ?? 'none').toLowerCase()}`);
+      times.push(Date.parse(latest.completedAt ?? ''));
+    }
+  }
+  const known = times.filter(Number.isFinite);
+  return {
+    dead,
+    since: known.length ? new Date(Math.max(...known)).toISOString() : null,
+  };
+}
+
 export function checkBlockers(
   mergeable: string | null | undefined,
   gatePassed: boolean,
@@ -71,12 +148,7 @@ export function checkBlockers(
   for (const { app, name } of checks) {
     // The PR-specific Review gates result is already checked by App ID.
     if (name === PRODUCT.reviewGates.name) continue;
-    const latest = runs
-      .filter((run) => run.app === app && run.name === name)
-      .reduce<CheckRun | undefined>((latest, run) => {
-        if (run.databaseId === undefined) return latest;
-        return !latest || run.databaseId > latest.databaseId! ? run : latest;
-      }, undefined);
+    const latest = latestRun(runs, app, name);
     if (latest?.status === 'COMPLETED' && latest.conclusion === 'SUCCESS')
       continue;
     // GitHub starts pull_request workflows after conflict resolution. Until
@@ -100,6 +172,14 @@ export function checkBlockers(
   return [...blockers];
 }
 
+/** Add the closing-reference blocker (a null list stays null without it). */
+export function withClosingBlocker(
+  blockers: QueueBlocker[] | null,
+  closesPartial: boolean,
+): QueueBlocker[] | null {
+  return closesPartial ? [...(blockers ?? []), 'closes-partial'] : blockers;
+}
+
 export function queueBlockers(
   pull: {
     baseRefName?: string;
@@ -109,7 +189,7 @@ export function queueBlockers(
   observed: QueueBlocker[] | null | undefined,
 ): QueueBlocker[] | null {
   const blockers: QueueBlocker[] = [];
-  if (pull.baseRefName && pull.baseRefName !== PRODUCT.base)
+  if (pull.baseRefName && !isLandingBase(pull.baseRefName))
     blockers.push('base');
   if (pull.foreignHead) blockers.push('fork');
   if (pull.labels.some(({ name }) => name === 'hold')) blockers.push('hold');
@@ -125,8 +205,10 @@ const REASONS: Record<QueueBlocker, string> = {
   'checks-failed': 'failing pre-queue check',
   'checks-pending': 'waiting for pre-queue checks',
   hold: 'hold label',
-  base: `targets a branch other than ${PRODUCT.base}`,
+  base: `targets a branch other than ${PRODUCT.base} or a release branch`,
   fork: 'head is in a fork',
+  'closes-partial':
+    'GitHub would close a Part-of issue on landing: rephrase the close/fix/resolve wording',
 };
 
 export function queueReason(

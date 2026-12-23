@@ -157,7 +157,7 @@ export function ensureRoot(paths: Paths) {
   refuseRealFactoryHome(paths.root);
   mkdirSync(paths.root, { recursive: true, mode: 0o700 });
   // mkdir's mode only applies to a new directory; an older one is tightened
-  // too (G6, #1412).
+  // too (G6).
   chmodSync(paths.root, 0o700);
 }
 

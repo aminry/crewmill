@@ -1,4 +1,8 @@
-import { PRODUCT } from './project.ts';
+import { isLandingBase, PRODUCT } from './project.ts';
+// One reader of Mergify's draft text for Factory CI and the installation.
+import { namedByTitle } from '../ci/queue-draft.ts';
+
+export { namedByTitle };
 
 const queuePrefix = PRODUCT.mergeQueue.branchPrefix;
 
@@ -41,12 +45,6 @@ interface Draft {
   builtAt?: string;
 }
 
-/** The pull requests a queue draft's title says it checks; the rest are queued ahead. */
-export function namedByTitle(title: string): number[] {
-  const named = /^merge queue: checking ((?:#\d+(?:, | and )?)+)/.exec(title);
-  return [...new Set(named?.[1]!.match(/\d+/g)?.map(Number))];
-}
-
 /**
  * The checked members of a closed queue draft, for routing its failure: those
  * its title names that are open with their head among its commits, so it tested
@@ -62,7 +60,7 @@ export function testedMembers(
     draft.state !== 'closed' ||
     draft.user?.login !== PRODUCT.mergeQueue.bot ||
     !draft.head.ref.startsWith(queuePrefix) ||
-    draft.base.ref !== PRODUCT.base
+    !isLandingBase(draft.base.ref)
   )
     throw new QueueRuleError(
       `#${draft.number} is not a closed queue draft of ${PRODUCT.mergeQueue.bot}.`,
@@ -72,7 +70,7 @@ export function testedMembers(
   const tested = named.filter(
     (pull) =>
       pull.state === 'open' &&
-      pull.base.ref === PRODUCT.base &&
+      pull.base.ref === draft.base.ref &&
       !pull.head.ref.startsWith(queuePrefix) &&
       contained.has(pull.head.sha),
   );
@@ -96,15 +94,17 @@ export function queueCandidates({
     throw new Error(
       `#${draft.number} is not a queue draft: its branch is ${draft.head.ref}.`,
     );
-  if (draft.base.ref !== PRODUCT.base)
+  // A release branch has its own queue (Mergify's release rule): a draft
+  // tests only members on its own base.
+  if (!isLandingBase(draft.base.ref))
     throw new Error(
-      `The ${name} is based on ${draft.base.ref}, not ${PRODUCT.base}.`,
+      `The ${name} is based on ${draft.base.ref}, not ${PRODUCT.base} or a release branch.`,
     );
   complete(draft.number, 'The queue draft ', draftCommits);
 
   const contained = new Set(draftCommits.map((commit) => commit.sha));
   const inDraft = (pull: QueuePull) =>
-    pull.base.ref === PRODUCT.base &&
+    pull.base.ref === draft.base.ref &&
     !pull.head.ref.startsWith(queuePrefix) &&
     contained.has(pull.head.sha);
   const members = open

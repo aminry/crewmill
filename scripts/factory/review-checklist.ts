@@ -127,3 +127,43 @@ export function selfCheckMissing(
   }
   return missing;
 }
+
+/**
+ * The head the Self-check's `Head:` line names: undefined when it has no such
+ * line, null when the line names no full head.
+ */
+export function statedHead(body: string): string | null | undefined {
+  const line = selfCheckSection(body).find((one) => /^Head:/.test(one));
+  if (line === undefined) return undefined;
+  return /^Head:\s*`?([0-9a-f]{40})`?\s*$/.exec(line)?.[1] ?? null;
+}
+
+/** The missing-item name the factory can repair itself: only the head line. */
+export const isHeadLineItem = (item: string) =>
+  item.startsWith('the line "Head: ');
+
+/**
+ * The body with its Self-check's `Head:` line set to this head: an existing
+ * `Head:` line in the section is replaced, otherwise one is put after the
+ * heading. Null when the body has no Self-check section. Only the factory's
+ * review-ready pass calls it, when the head line is all that is missing
+ * (owner, 2026-12-22: three ready pull requests waited two hours for it).
+ */
+export function withHeadLine(body: string, head: string): string | null {
+  const lines = body.split(/\r?\n/);
+  const start = lines.findIndex((line) =>
+    /^#{1,6}\s+self-check\s*$/i.test(line),
+  );
+  if (start < 0) return null;
+  const depth = /^#+/.exec(lines[start]!)![0].length;
+  const heading = new RegExp(`^#{1,${depth}}\\s`);
+  const found = lines.findIndex((line, i) => i > start && heading.test(line));
+  const end = found < 0 ? lines.length : found;
+  const at = lines.findIndex(
+    (line, i) => i > start && i < end && /^Head:/.test(line),
+  );
+  if (at >= 0) lines[at] = `Head: ${head}`;
+  else lines.splice(start + 1, 0, '', `Head: ${head}`);
+  // A body saved from a browser has CRLF line ends: keep them.
+  return lines.join(/\r\n/.test(body) ? '\r\n' : '\n');
+}

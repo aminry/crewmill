@@ -9,14 +9,19 @@ import { join } from 'node:path';
 import {
   isId,
   isNightly,
+  heavyRunHold,
   isRelease,
   mainCIRuns,
+  releaseBranchRuns,
   releaseHold,
+  releaseWindowHold,
+  releaseWindowKey,
   RELEASE_STATE_UNREADABLE,
   type CIProject,
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
+import { withHeavyRuns } from './heavy-runs.ts';
 import { isRecord } from './watch-hook.ts';
 
 const HOUR = 3_600_000;
@@ -162,10 +167,35 @@ export function nightlyAdmission({
   save(root, state);
   if (at - day < DUE_DELAY || existsSync(join(root, 'nightly-dispatch.off')))
     return;
-  const hold = releaseHold(dispatches, freeze());
+  // Today's nightly started or was credited, and none waits in the queue to
+  // be preempted: nothing to hold or record (a hold read now would only log a
+  // deferral for every later heavy run of the day).
+  if (dispatches && schedules) {
+    const today = [...dispatches, ...schedules].filter(
+      (item) => isNightly(item) && !state.cancelled?.includes(item.id),
+    );
+    if (
+      !today.some((item) => item.status === 'queued') &&
+      (state.skipped?.day === day ||
+        today.some((item) => Date.parse(item.created_at) >= day))
+    )
+      return;
+  }
+  const branches = dispatches && releaseBranchRuns(run, project);
+  const hold =
+    releaseWindowHold(root, now) ??
+    releaseHold(
+      dispatches && branches ? [...dispatches, ...branches] : null,
+      freeze(),
+    ) ??
+    heavyRunHold(dispatches, 'nightly');
   if (hold === RELEASE_STATE_UNREADABLE) return;
   if (hold) {
-    if (state.deferredDay !== day || state.deferredReason !== hold) {
+    // A refresh of the window's end time is the same deferral.
+    if (
+      state.deferredDay !== day ||
+      releaseWindowKey(state.deferredReason ?? '') !== releaseWindowKey(hold)
+    ) {
       state.deferredDay = day;
       state.deferredReason = hold;
       out(`Deferred the nightly: ${hold}.`);
@@ -237,6 +267,25 @@ export function nightlyAdmission({
     }
   }
 
+  // The safety net may have been dispatched (or be due and waiting) in the
+  // other job: GitHub may not list it yet.
+  const admitted = withHeavyRuns(root, (heavy) => {
+    const waits = heavy.hold('nightly', at);
+    if (waits) {
+      if (state.deferredDay !== day || state.deferredReason !== waits) {
+        state.deferredDay = day;
+        state.deferredReason = waits;
+        out(`Deferred the nightly: ${waits}.`);
+      }
+      return false;
+    }
+    heavy.dispatched('nightly', at);
+    return true;
+  });
+  if (!admitted) {
+    save(root, state);
+    return;
+  }
   state.dispatchAt = at;
   save(root, state);
   for (const nightly of nightlies) {

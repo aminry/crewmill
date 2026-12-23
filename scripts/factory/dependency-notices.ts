@@ -1,5 +1,6 @@
 import { rateProblem } from './collectors/github.ts';
-import { clearWait, dependencyWait } from './dependency-ref.ts';
+import { liveClaim } from './claims.ts';
+import { clearWait, dependencyWait, storedWait } from './dependency-ref.ts';
 import type { Paths } from './log.ts';
 import { FACTORY, PRODUCT_REPO, ROLE_LABEL, PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
@@ -12,12 +13,13 @@ import {
 } from './send.ts';
 import { current, recordBatch } from './state.ts';
 import { isIssueNumber, taskOf, type SlotSession } from './task-runner.ts';
+import { hasParent } from './session-caps.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 type Wait = NonNullable<ReturnType<typeof dependencyWait>>;
-type Ref = Wait['dependency'];
+type Ref = Wait['refs'][number]['dependency'];
 
 interface Completion {
   outcome?: 'missing' | 'closed-unmerged' | 'not-planned' | 'duplicate';
@@ -154,28 +156,51 @@ interface Deps {
 const url = (ref: Ref) =>
   `https://github.com/${ref.repo}/${ref.kind === 'issue' ? 'issues' : 'pull'}/${ref.number}`;
 
-function notice(wait: Wait, issue: string, { outcome, sha, pull }: Completion) {
-  const { dependency, resume } = wait;
+/** What one ended dependency did, as a sentence. */
+function result(dependency: Ref, { outcome, sha, pull }: Completion) {
   if (outcome) {
-    const result = {
+    const said = {
       missing: 'could not be found on GitHub',
       'closed-unmerged': 'closed without merging',
       'not-planned': 'closed as not planned',
       duplicate: 'closed as a duplicate',
     }[outcome];
-    return `Dependency ${url(dependency)} ${result}. Check the dependency and update your plan for ${url({ kind: 'issue', repo: PRODUCT_REPO, number: issue })}.`;
+    return `Dependency ${url(dependency)} ${said}.`;
   }
-  const result =
+  const said =
     dependency.kind === 'issue'
       ? pull
         ? `closed when ${url(pull)} landed as ${sha}`
         : `closed${sha ? ` by commit ${sha}` : ''}`
       : `landed as ${sha}`;
+  return `Dependency ${url(dependency)} ${said}.`;
+}
+
+/**
+ * The notice for a wait that ended: every dependency landed, or one ended
+ * without landing (then the plan needs a look, whatever the others did).
+ */
+function notice(
+  wait: Wait,
+  issue: string,
+  ended: { dependency: Ref; landed: Completion }[],
+) {
+  const task = url({ kind: 'issue', repo: PRODUCT_REPO, number: issue });
+  const said = ended
+    .map(({ dependency, landed }) => result(dependency, landed))
+    .join(' ');
+  const failed = ended.find(({ landed }) => landed.outcome);
+  if (failed) {
+    const open = wait.refs.length - ended.length;
+    return `${said}${open > 0 ? ` ${open} other ${open === 1 ? 'dependency is' : 'dependencies are'} still open, and the wait is cleared.` : ''} Check the dependency and update your plan for ${task}.`;
+  }
+  const { resume } = wait;
+  const sha = ended.at(-1)?.landed.sha;
   const action =
     resume && sha
       ? `Merge the current base into your pull request ${url(resume)} and verify the updated head.`
-      : `Read the outcome and resume ${url({ kind: 'issue', repo: PRODUCT_REPO, number: issue })}.`;
-  return `Dependency ${url(dependency)} ${result}. ${action}`;
+      : `Read the outcome and resume ${task}.`;
+  return `${said} ${action}`;
 }
 
 type ListedSession = SlotSession & { status?: string };
@@ -201,7 +226,7 @@ function recipient(
   if (
     !session ||
     !session.labels ||
-    'paseo.parent-agent-id' in session.labels ||
+    hasParent(session.labels) ||
     taskOf(state, wait.role, session, now).issue !== issue ||
     listed.some(
       (agent) =>
@@ -209,7 +234,7 @@ function recipient(
         agent?.status !== 'closed' &&
         agent?.labels?.team === PROJECT.team &&
         agent.labels.role === ROLE_LABEL[role] &&
-        !('paseo.parent-agent-id' in agent.labels),
+        !hasParent(agent.labels),
     ) ||
     recipientProblem(listed, id, role, (unloaded) =>
       reloadProblem(run, unloaded),
@@ -252,21 +277,75 @@ export function dependencyNotices(deps: Deps): boolean {
   let ok = true;
   for (const { issue, wait } of pending) {
     try {
-      if (!checked.has(wait.key)) {
-        checked.set(wait.key, undefined);
-        checked.set(wait.key, completion(read, wait.dependency));
+      const ended: { key: string; dependency: Ref; landed: Completion }[] = [];
+      for (const { key, dependency } of wait.refs) {
+        if (!checked.has(key)) {
+          checked.set(key, undefined);
+          checked.set(key, completion(read, dependency));
+        }
+        const landed = checked.get(key);
+        if (landed) ended.push({ key, dependency, landed });
       }
-      const landed = checked.get(wait.key);
-      if (!landed) continue;
+      if (!ended.length) continue;
+      // The wait ends when every ref has landed, or when one ended without
+      // landing; a ref that landed while others are still open is dropped.
+      const finished =
+        ended.length === wait.refs.length ||
+        ended.some(({ landed }) => landed.outcome);
       const subject = `issue:${issue}`;
+      let freed = false;
       const delivered = recordBatch(
         deps.paths,
         (state) => {
-          const latest = dependencyWait(state.subjects[subject]);
-          if (latest?.key !== wait.key || latest.role !== wait.role)
+          const found = state.subjects[subject];
+          const latest = dependencyWait(found);
+          if (
+            latest?.key !== wait.key ||
+            latest.role !== wait.role ||
+            latest.released !== wait.released
+          )
             return { skip: 'the dependency changed before delivery' };
-          const id = recipient(deps, read, state, issue, latest, now());
-          if (!id) return { skip: 'no current session for the waiting task' };
+          if (!finished)
+            return {
+              drafts: [
+                {
+                  by: 'collector:dependency-notices',
+                  op: 'set',
+                  subject,
+                  fields: {
+                    waiting_on: storedWait(
+                      latest.refs
+                        .map(({ key }) => key)
+                        .filter((key) => !ended.some((one) => one.key === key)),
+                    ),
+                  },
+                },
+              ],
+            };
+          // A released wait has no session to tell: ending it frees the issue
+          // for the task runner. An unreleased wait tells its session even
+          // after its claim lapsed (an idle waiter writes nothing for hours);
+          // only when the claim lapsed and no session is found is it freed.
+          // Until its dependencies end, either keeps the issue from being
+          // taken, on purpose (an idle waiter keeps its task).
+          const id = latest.released
+            ? undefined
+            : recipient(deps, read, state, issue, latest, now());
+          if (!id) {
+            if (!latest.released && liveClaim(found, now(), state))
+              return { skip: 'no current session for the waiting task' };
+            freed = true;
+            return {
+              drafts: [
+                {
+                  by: 'collector:dependency-notices',
+                  op: 'set',
+                  subject,
+                  fields: clearWait,
+                },
+              ],
+            };
+          }
           return {
             drafts: [
               {
@@ -280,7 +359,7 @@ export function dependencyNotices(deps: Deps): boolean {
               read('paseo', [
                 'send',
                 id,
-                notice(latest, issue, landed),
+                notice(latest, issue, ended),
                 '--behavior',
                 sendBehavior(deps.env),
                 '--no-wait',
@@ -293,7 +372,11 @@ export function dependencyNotices(deps: Deps): boolean {
       );
       if (delivered.written)
         deps.out(
-          `dependency-notices: told ${wait.role} waiting on ${wait.key}`,
+          !finished
+            ? `dependency-notices: ${ended.map(({ key }) => key).join(', ')} ended; issue ${issue} still waits on the rest of ${wait.key}`
+            : freed
+              ? `dependency-notices: ${wait.key} ended; issue ${issue} is free for the task runner`
+              : `dependency-notices: told ${wait.role} waiting on ${wait.key}`,
         );
       else if (delivered.refused) throw new Error('delivery was refused');
     } catch {

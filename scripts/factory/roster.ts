@@ -218,12 +218,6 @@ export function assignRoster(
   role: Role,
   id: string,
   agents: PaseoAgent[],
-  /**
-   * The session teams a Lead may belong to: this project's, and with several
-   * projects in one installation the other projects', because one desk is the
-   * Lead of them all.
-   */
-  leadTeams: string[] = [PROJECT.team],
 ) {
   const label = ROLE_LABEL[role];
   const title =
@@ -238,9 +232,7 @@ export function assignRoster(
       agent.id === id &&
       agent.status !== 'closed' &&
       agent.labels !== undefined &&
-      (role === 'lead'
-        ? [PROJECT.team, ...leadTeams].includes(agent.labels.team ?? '')
-        : agent.labels.team === PROJECT.team) &&
+      agent.labels.team === PROJECT.team &&
       (label
         ? agent.labels.role === label
         : [undefined, 'lead'].includes(agent.labels.role)),

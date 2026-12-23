@@ -60,6 +60,8 @@ export interface SweepDeps {
   home: string;
   /** A checkout of the repository, for its registered worktrees. */
   repo: string;
+  /** Other checkouts the sweep must protect. */
+  protectedRepos?: readonly string[];
   /** The program folder: its handover files. */
   program: string;
   roster: () => Roster | null;
@@ -350,6 +352,7 @@ const rootCheck = (deps: SweepDeps) => ({
   uid: deps.uid,
   home: deps.home,
   repo: deps.repo,
+  protectedRepos: deps.protectedRepos,
 });
 
 const gib = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(2)} GiB`;

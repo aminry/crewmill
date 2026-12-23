@@ -1,4 +1,4 @@
-// Which landing broke which test (the project issue 4875). A failing
+// Which landing broke which test. A failing
 // test that the previous full run also reported is already known. Each new one
 // is replayed between the most recent earlier full run that did not report it
 // and the red commit, so attribution needs no fully green run. A landing is
@@ -21,7 +21,15 @@ export interface Investigation {
   /** Already failing in the previous full run, `since` being that run. */
   known: { spec: Spec; since: number }[];
   /** New failures whose baseline has not passed a replay yet. */
-  unconfirmed: { spec: Spec; candidates: string[] }[];
+  unconfirmed: {
+    spec: Spec;
+    candidates: string[];
+    failedAtBaseline?: boolean;
+    /** Earliest baseline candidate where this spec failed on replay. */
+    failedHigh?: string;
+  }[];
+  /** Tests that failed when replayed at every baseline candidate (already known). */
+  baselineFailed?: Spec[];
   /** New failures with a passing baseline, not yet reproduced at the red SHA. */
   confirmed: { spec: Spec; low: string }[];
   segments: { low: string; high: string; specs: Spec[] }[];
@@ -29,7 +37,19 @@ export interface Investigation {
   checks: (Culprit & { parentHeld?: boolean })[];
   culprits: Culprit[];
   unexplained: { spec: Spec; reason: string }[];
-  pending?: { sha: string; at: number };
+  pending?: {
+    sha: string;
+    at: number;
+    firstAt?: number;
+    runId?: number;
+    attempts?: number;
+  };
+  /** Replay workflow run IDs already consumed by this investigation. */
+  usedReplays?: number[];
+  /** Consecutive replay workflow failures, including unreadable results. */
+  replayFailures?: number;
+  /** When each landing was first verified, even if notices were undelivered. */
+  attributedAt?: Record<string, number>;
   /** Notices and records already made, so a retried report repeats none. */
   told: string[];
   attempts?: Record<string, number>;
@@ -37,6 +57,8 @@ export interface Investigation {
   uncommented?: number[];
   /** The red issues read for each culprit, so a retry comments without searching. */
   issues?: Record<string, { found: [number, Spec[]][]; unread: boolean }>;
+  /** Open flaky issues read for already-known / baseline-failing tests. */
+  knownIssues?: { found: [number, Spec[]][]; unread: boolean };
 }
 
 export interface Culprit {
@@ -45,6 +67,19 @@ export interface Culprit {
   specs: Spec[];
   /** Tests that did not exist, or were skipped, before the landing. */
   added: Spec[];
+  /** Base SHA where replay passed when attributed by single touching landing. */
+  specChangeBase?: string;
+  /** True when at least one spec for this culprit passed twice-each replay checks. */
+  replayConfirmed?: boolean;
+}
+
+export interface ReplayContext {
+  history?: Commit[];
+  touchingLandings?: (
+    base: string,
+    head: string,
+    file: string,
+  ) => string[] | null;
 }
 
 export function between(history: Commit[], base: string, head?: string) {
@@ -223,25 +258,92 @@ function unusable(outcome: Outcome, failing: boolean, sha: string) {
   return null;
 }
 
+function recordCulprit(
+  work: Investigation,
+  culprit: {
+    sha: string;
+    parent: string;
+    specs: Spec[];
+    added: Spec[];
+    specChangeBase?: string;
+    replayConfirmed?: boolean;
+  },
+) {
+  const found = work.culprits.find((item) => item.sha === culprit.sha);
+  if (found) {
+    found.specs.push(...culprit.specs);
+    found.added.push(...culprit.added);
+    if (culprit.specChangeBase) found.specChangeBase ??= culprit.specChangeBase;
+    if (culprit.replayConfirmed) found.replayConfirmed = true;
+  } else {
+    work.culprits.push({
+      sha: culprit.sha,
+      parent: culprit.parent,
+      specs: [...culprit.specs],
+      added: [...culprit.added],
+      ...(culprit.specChangeBase
+        ? { specChangeBase: culprit.specChangeBase }
+        : {}),
+      ...(culprit.replayConfirmed ? { replayConfirmed: true } : {}),
+    });
+  }
+}
+
 /** Takes the replay `nextReplay` asked for. A null outcome is inconclusive. */
 export function applyReplay(
   work: Investigation,
   replay: { sha: string; specs: Spec[] },
   outcomes: Outcome[] | null,
+  context?: ReplayContext,
 ): void {
   const { sha, specs } = replay;
   const inconclusive = `The targeted replay was inconclusive at ${sha}.`;
   const of = (spec: Spec) => outcomes?.[specs.indexOf(spec)];
   if (work.unconfirmed.length) {
+    const touchCache = new Map<string, string[] | null>();
+    const touching = (base: string, head: string, file: string) => {
+      const key = `${base}..${head}\0${file}`;
+      if (!touchCache.has(key))
+        touchCache.set(
+          key,
+          context?.touchingLandings?.(base, head, file) ?? null,
+        );
+      return touchCache.get(key)!;
+    };
     work.unconfirmed = work.unconfirmed.filter((entry) => {
       if (!specs.includes(entry.spec)) return true;
       const outcome = of(entry.spec);
       if (!outcome) unexplained(work, [entry.spec], inconclusive);
-      else if (outcome === 'passed' || outcome === 'absent')
-        work.confirmed.push({ spec: entry.spec, low: sha });
-      else {
+      else if (outcome === 'passed' || outcome === 'absent') {
+        const upper = entry.failedHigh ?? work.run.head_sha;
+        const range = context?.history && between(context.history, sha, upper);
+        const touched = range ? touching(sha, upper, entry.spec.file) : null;
+        const single = touched?.length === 1 ? touched[0] : undefined;
+        const index =
+          single && range
+            ? range.findIndex((commit) => commit.sha === single)
+            : -1;
+        const landing = index >= 1 ? range![index] : undefined;
+        if (landing && landing.pull !== undefined) {
+          recordCulprit(work, {
+            sha: landing.sha,
+            parent: range![index - 1]!.sha,
+            specs: [entry.spec],
+            added: outcome === 'absent' ? [entry.spec] : [],
+            specChangeBase: sha,
+          });
+        } else {
+          work.confirmed.push({ spec: entry.spec, low: sha });
+        }
+      } else {
+        if (outcome === 'failed') {
+          entry.failedAtBaseline = true;
+          entry.failedHigh = sha;
+        }
         entry.candidates.shift();
         if (entry.candidates.length) return true;
+        if (entry.failedAtBaseline)
+          (work.baselineFailed ??= []).push(entry.spec);
         unexplained(
           work,
           [entry.spec],
@@ -310,16 +412,12 @@ export function applyReplay(
     const added = failed.filter((spec) =>
       check.added.some((item) => sameTest(item, spec)),
     );
-    const found = work.culprits.find((culprit) => culprit.sha === check.sha);
-    if (found) {
-      found.specs.push(...failed);
-      found.added.push(...added);
-    } else
-      work.culprits.push({
-        sha: check.sha,
-        parent: check.parent,
-        specs: failed,
-        added,
-      });
+    recordCulprit(work, {
+      sha: check.sha,
+      parent: check.parent,
+      specs: failed,
+      added,
+      replayConfirmed: true,
+    });
   }
 }

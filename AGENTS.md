@@ -1,98 +1,94 @@
-# Working rules for Crewmill's own sessions
+# Working rules for agents in the Crewmill repository
 
-This file holds the rules for sessions of the Crewmill project: its lead, its builders and its reviewers.
-It applies once this repository runs as a project of the factory (`.factory/project.yml`).
-A session of another project that works on this repository follows its own project's rules.
-Each rule says why it exists; where a case is outside that reason, use judgement, and where a rule looks wrong, say so on the issue or to the lead rather than work around it.
-
-Area knowledge (traps, commands and lessons) is in [`docs/notes/`](docs/notes/README.md), and how the factory works is in the [README](README.md).
-Read the note for the area you are about to touch before you start.
-
-## Why this repository is different
-
-This repository is the factory itself.
-Every installation updates its app from `main` within about 10 minutes (`update.sh`), so a landing changes the factory that runs every project of the installation, this one included.
-That is why most changes need G6, why a red `main` is an incident, and why a change to what a project must provide waits for the other projects' leads.
-
-## Who does what
-
-- The owner talks only to the Crewmill lead about Crewmill.
-- The lead rules on decisions, owns the roster and the backlog, and runs the operations the owner approves: factory releases, installation changes and anything on the factory Mac beyond a builder's own work.
-- The leads of the installation's projects settle shared matters between them (provider accounts, the factory Mac, CI hosts, factory releases) and bring the owner only real decisions.
-- G5 reviews quality: proof plans, tests, assertion changes, and the diff against the issue's completion criteria.
-- G6 reviews security for every change that touches a path outside `review.exempt` in `.factory/project.yml` (docs and Markdown, the factory's tests, and code that only computes and reports): the jobs and commands run with the owner's login, so code there is a security boundary.
-- Reviewers read CI's result on the exact head and do not rerun the suites; a reviewer runs a test only to check a specific doubt, and says which in the verdict.
-- Builders own a task from tests to landing: platform-a, platform-b, platform-c, backend-a, backend-b and backend-c.
-- Use `crewmill roster` to find the live session for a role.
-
-## Messages
-
-- Reach a role with `crewmill send <role> "<message>"`; it finds the role's live session and refuses archived ones, so a retired session is never revived.
-- To the lead, only when you cannot decide within these rules: `DECISION:` (scope, a conflict between agents or reviewers, waiving or changing a test assertion), `BLOCKED:` (a blocker you could not resolve after trying), `OWNER:` (anything for the owner).
-- Send `INCIDENT:` for something broken: `main` red, a job of the installation failing, a security finding, a secret exposure, lost state.
-- Put the options and your recommendation in one message the lead can decide from without opening other files, then keep working.
-- Send no acknowledgements, "done" notices, status updates or CI results, and batch everything into one message: every message wakes a paid session.
-- Send review requests and results directly between builders and G5 or G6, and post verdicts on GitHub.
-
-## Tasks and issues
-
-- Every task has an issue in this repository before work starts, follow-ups included, so progress shows on GitHub and the dashboard.
-- Review findings and things found while working (owner, 2026-12-17): do a small one (about 30 lines or 30 minutes, in files the pull request already touches) in the same pull request, file an issue only for a real defect or risk too big for it, saying why it matters and its size, and file nothing for an optional one.
-  A new task costs about twice the same work done inside an open one.
-- Labels: one `wave:*`, one `epic:*` and one `role:platform` or `role:backend`, which the task runner matches to the seats.
-- Run `crewmill-task claim <issue>` for the assigned issue before starting work; the claim lasts four hours and your `crewmill-task` writes renew it.
-- A claim is coordination only; no gate treats it as permission.
-- The session ends when its pull request lands, its issue closes or you run `crewmill-task release <issue>`.
-
-## How work lands
-
-- Open pull requests as drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>`, which stamps the owner markers the factory routes notices by.
-- Before coding, put a proof plan at the top of the pull request body: per completion criterion, how it is proven on real inputs.
-  Fixtures prove plumbing only.
-- Every pull request names its issue (`Refs: issue N`); one that fixes an issue says `Fixes: issue N` on its own line, and the merge job closes that issue after the merge.
-- Before asking for review, run `pnpm typecheck`, `pnpm lint`, `pnpm format:check` and the tests of the files you touched, and record each command and result under `## Verification`.
-- Run `crewmill review '<repo>#<pr>' --checklist`, check the diff against every item and record the result in the body, then ask once with `crewmill review '<repo>#<pr>' --head <sha>`, which asks every gate the change needs.
-- Wait for each gate's verdict before pushing a fix: a push that changes the pull request's own patch voids its approvals.
-- A clean merge of `main` leaves the patch unchanged, so the merge job carries the approvals (`carried from <sha>` in `crewmill status`).
-- Pull requests land only through the factory merge job (README, "Landing this repository"): squash, on the exact head, with G5 (and G6 where needed) approving that head and `Factory CI result` green.
-  There is no merge queue.
-- Once approved and green, mark the pull request ready; the merge job never merges a draft.
-  Then end your turn and wait for the landing message; do not watch logs or poll GitHub.
-- The label `hold` keeps a pull request from merging; the lead adds or lifts it.
-- If a landing breaks `main` or an installation's jobs, its builder reverts within 15 minutes.
-
-## Quality rules
-
-- The floor never moves: every completion criterion covered, no assertion weakened, no test skipped.
-- New behaviour has a test that fails without the change; tests run against the example project in `scripts/factory/example-project/`, so change the example, not the test, to change what a test sees of a project.
-- Remove or weaken an assertion only with the lead's OK, and name the change in the pull request body for G5.
-- File a `flaky` issue within one hour of any fail-then-pass on the same tree, and find the root cause; do not lengthen timeouts or loosen assertions to hide it.
-- A problem outside your task: fix it in your pull request only when it is small and in files you already touch; otherwise file an issue with the evidence and carry on.
-- The factory's code and docs name no project (`scripts/ci/check-project-names.py`): a project's names, hosts and paths belong in that project's own repository.
-
-## Shared machines and services
-
-- Run heavy suites through the installation's heavy slots, and hold one slot at a time.
-- Put scratch folders and files in the installation's scratch root, not in `/private/tmp`; the scratch sweep deletes only there, and only what nothing uses.
-- Never make a `product` folder inside an installation's `app`: the collect tick stops while one exists.
-- Rehearse an operational change on a scratch installation (its own `FACTORY_HOME`), never on the live one.
-- Do not stop, restart or inspect a container, job or session you did not start.
-- Remove a git worktree only with `git worktree remove <path>` when it has no uncommitted change and its work is pushed or landed; never `--force` or `rm -rf`.
-
-## Sessions and handovers
-
-- Each builder has one session at a time.
-- Keep your handover current at every milestone (push, verdict, merge), so a fresh session continues from it: its top section is current state only, about 2k tokens, ending with a `## History` line.
-- Every token you read comes out of a shared weekly budget: search first, then read the enclosing function or section.
-- A lesson worth keeping goes into `docs/notes/` by pull request, so every provider and every fresh session reads it.
+These rules apply to every agent session that changes this repository: Crewmill's lead, builders and reviewers, and a seat of another project that takes a task here.
+A seat of another project keeps its own project's rules for messages and tasks, and follows this file for how a change here is checked and lands.
+The file holds only what the code cannot tell you; each rule says why, so use judgement outside that reason, and raise a rule that looks wrong on the issue or to the lead.
 
 ## Hard limits
 
-- Never use the em dash character (U+2014); use a plain hyphen.
-- Never add a co-author trailer to commits.
-- Never edit a CHANGELOG or any file marked auto-generated.
+- Use plain hyphens in place of em dashes (U+2014).
+- Commit without co-author trailers.
+- Leave `CHANGELOG` files and files marked auto-generated untouched.
 - Write long Markdown with one full sentence per line.
-- No change to another project's repository, production, data, secrets or settings from a Crewmill session.
-- No change to a live installation (its jobs, launchd agents, homes, switches or state) without the lead; the owner approves anything that moves or deletes an installation.
 - Never print, log or commit secrets.
-- GitHub API: the whole team shares one account's 5,000 requests per hour; do not loop `gh run view` or `gh run watch`, and poll a run no more often than every 150 s.
+- Land a pull request only through the factory merge job; never run `gh pr merge`, merge by hand or post a `@mergifyio` command (only the lead may post `@mergifyio requeue` for a flake).
+  The `main` ruleset and the merge queue check only the squash and `Factory CI result`, so the job alone holds a landing to the active review policy's gates on the exact head, and every session has the owner's login.
+- Change no other project's repository, production, data, secrets or settings from a Crewmill session or task.
+- Change a live installation (its jobs, launchd agents, homes, switches or state) only with the lead, and move or delete one only with the owner.
+  Every installation installs `main` within about 10 minutes of a landing (`update.sh`) and runs it with the owner's login, so a landing changes the factory that runs every project.
+  Rehearse an operational change on a scratch installation with its own `FACTORY_HOME`.
+- Never write a ref by hand (`git update-ref`, `git symbolic-ref`) in a git worktree.
+  Every worktree shares its refs with the others of the same git dir (`git rev-parse --git-common-dir`), and an installation's `product/` can be one of them.
+  One `update-ref refs/remotes/origin/main` in a scratch worktree moved a live installation's `origin/main` and stopped every factory command and job for about half an hour (2026-12-17).
+  Make a scratch merge in a separate clone.
+- Remove a worktree only with `git worktree remove <path>` once it is clean and its work is pushed or landed; never `--force` or `rm -rf`.
+- Do not stop, restart or inspect a container, job or session you did not start.
+- Never make a `product` folder inside an installation's `app`: the collect tick stops while one exists.
+- Name no project in the factory's code and docs (`scripts/ci/check-project-names.py`): a project's names, hosts and paths belong in its own repository.
+- Keep every factory request and all Crewmill text generic: pull request titles and bodies, commit messages, issues, comments and verdicts describe a capability any project could use.
+  The factory's repository is public, so a project's names, numbers, run ids and incidents stay in that project's own issues, which you may link only from the project's side; CI and the factory's own posts refuse a project name (`scripts/ci/project-names-policy.json`).
+  Reword a project-specific request as a generic one, or push back until it is one.
+- Share the GitHub API: one account's 5,000 requests per hour serve every session, so never loop `gh run view` or `gh run watch`, and poll a run at most every 150 seconds.
+
+## Check a change
+
+Run these from the repository root with the Node version in `.nvmrc`, and record each command and its result under `## Verification` in the pull request body.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm typecheck && pnpm lint && pnpm format:check
+pnpm exec vitest run --testTimeout=30000 <the test files you touched>
+python3 -I scripts/ci/check-project-names.py
+node scripts/ci/check-private-details.ts HEAD
+```
+
+- Factory CI runs the whole suite (`pnpm test`) on every push, so run only the tests you touched locally: this repository has no heavy-slot runner, and a local whole-suite run competes with the installation's own test runs.
+- For a shell script or workflow change, also run ShellCheck and actionlint as `.github/workflows/ci.yml` does.
+- Tests run against the example project in `scripts/factory/example-project/`: to change what a test sees of a project, change the example, not the test.
+- New behaviour has a test that fails without the change.
+- When you change what the factory reads from a project, also run the contract suite from a separate clone (README, "Working on the factory").
+- Put scratch files and folders in the installation's scratch root, not in `/private/tmp`, since the scratch sweep deletes only there.
+
+## Land a pull request
+
+- Open a draft with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (with `--repo factory` from another project's seat); it stamps the owner markers the factory routes notices by.
+- Put a proof plan at the top of the body: per completion criterion, how it is proven on real inputs, with fixtures for plumbing only.
+- Name the issue with `Refs: issue N`, or `Fixes: issue N` on its own line, which the merge job closes after the merge.
+- Review requirements and round limits are a project operating setting (`review.policy` in `.factory/project.yml`, overridable via `crewmill config apply` with `reviewPolicy` and inspectable with `crewmill config show`), not a fixed rule.
+  A pull request needs the union of the gates its changed paths match, from none (landing on green `Factory CI result` alone through the merge job) up to G5 and G6.
+  Every `review.scriptReadMarkdown` path (`AGENTS.md`, `CLAUDE.md`) and any path with a `..` segment always requires the policy's `default` gates, which no class can lower, because jobs and commands here run with the owner's login.
+- When the active policy requires one or more gates for your changed paths, run `crewmill review '<repo>#<pr>' --checklist`, check the diff against every item and record the result in the body, then ask once with `crewmill review '<repo>#<pr>' --head <sha>`.
+- Wait for each required gate's verdict before pushing a fix: a push that changes the pull request's own patch voids its approvals, and a clean merge of `main` keeps them (`carried from <sha>` in `crewmill status`).
+- The proof plan gets no review of its own, and the active policy's `maxRounds` sets how many consecutive `CHANGES` rounds a gate gets on one pull request (when absent, one-review mode gives G5 one re-review); past that limit, send the lead a `DECISION:` for a further round (`crewmill review` refuses it without `--extra-round`).
+- Once the head is approved and `Factory CI result` passed on it, mark the pull request ready; that is your whole landing step.
+  The factory merge job then admits it to Mergify's merge queue, which tests it on top of `main` and lands it (or, with the queue switched off, squash-merges it itself), so a moving `main` needs no merge from you.
+  Then end your turn and wait for the message: queued, landed, or why it left the queue or was refused; do not watch logs or poll GitHub.
+- While a pull request is queued, do not push to it or edit its description, since either takes it out of the queue; put later links in an issue comment.
+  After a dequeue, push a fix, or for a conflict or a failure filed as flaky merge `main` and push, and the job admits the new head once it is green and approved.
+- The `hold` label stops a merge; only the lead adds or lifts it.
+- If your landing breaks `main` or an installation's jobs, revert it within 15 minutes.
+
+## Work as a Crewmill seat
+
+- The owner talks only to the Crewmill lead, who rules on decisions and owns the roster, the backlog and the operations the owner approves.
+  The leads of an installation's projects settle shared matters between them (provider accounts, the factory Mac, CI hosts, factory releases).
+- Reach a role with `crewmill send <role> "<message>"` (`crewmill roster` shows the live sessions), and send review requests and results directly between builders and G5 or G6.
+- Write to the lead only when you cannot decide within these rules: `DECISION:` for scope, a conflict between agents or reviewers or an assertion change, `BLOCKED:` for a blocker you could not resolve, and `OWNER:` for the owner.
+  Send `INCIDENT:` for `main` red, a failing installation job, a security finding, an exposed secret or lost state.
+- Put the options and your recommendation in one message and keep working; send no acknowledgements, status or CI results, since every message wakes a paid session.
+- Start every task from an issue in this repository with one `wave:*`, one `epic:*` and `role:platform` or `role:backend`, and claim it with `crewmill-task claim <issue>`.
+  The session ends when its pull request lands, its issue closes or you run `crewmill-task release <issue>`.
+- Do a small review finding or problem found while working (about 30 lines or 30 minutes, in files the pull request touches) in the same pull request, file an issue only for a real defect or risk too big for it, and drop an optional one (owner, 2026-12-17: a new task costs about twice the same work in an open one).
+- Never weaken or remove an assertion or skip a test without the lead's OK, and name such a change in the body for G5.
+- File a `flaky` issue within an hour of any fail-then-pass on the same tree and find the root cause instead of lengthening a timeout.
+- Keep your handover current at every milestone (push, verdict, merge): its top section holds current state only, about 2k tokens, ending with a `## History` line.
+- Write `RECYCLE-OK <item> <utc>` as its first line only when stuck or looping, at the first task or review boundary past about 300k context on a provider without compaction, or when the lead asks.
+- Put a lesson worth keeping in `docs/notes/` by pull request, so every provider and every fresh session reads it.
+
+## Read next
+
+- Before touching an area, read its note in [`docs/notes/`](docs/notes/README.md).
+- When a merge is refused or an approval does not carry, read [Landing this repository](README.md#landing-this-repository).
+- When changing a command or a job, read the [factory reference](scripts/factory/README.md).
+- When changing what a project provides or the factory reads from it, read [How a project plugs in](README.md#how-a-project-plugs-in) and the [contract suite](scripts/factory/contract/README.md).
+- When posting a verdict as G5 or G6, use [`crewmill verdict`](scripts/factory/README.md#post-a-review-verdict).

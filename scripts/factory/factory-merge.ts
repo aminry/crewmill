@@ -1,6 +1,6 @@
 import { repositoryAfterRename } from './legacy-installation.ts';
 // `crewmill factory-merge [--write]`: a repository merges its own pull
-// requests (product #3501), so nobody has to ask the lead to. Today that is
+// requests, so nobody has to ask the lead to. Today that is
 // this repository; what it knows of a repository (its name and base branch,
 // its reviewers and their verdict formats, which paths need which reviewer,
 // the required checks, the merge method, the hold label) is the project
@@ -17,23 +17,44 @@ import { repositoryAfterRename } from './legacy-installation.ts';
 // An approval of an earlier head counts on the head when the pull request's own
 // change is the same at both, each against its merge base with the base branch,
 // as a clean merge of the base leaves it: the rule of the product's Review
-// gates (issue 3348, PR 3352), whose changeDifference this calls. G6 also
-// requires a reproducible merge with matching file modes (issue 3822).
+// gates, whose changeDifference this calls. G6 also
+// requires a reproducible merge with matching file modes.
 // Anything that cannot be read or compared refuses.
 //
 // Only the reviewers' login counts as a reviewer. It merges with
 // `--match-head-commit`, so a push after the reads fails the merge. One merge a
-// pass. A behind PR can advance first by safely merging the current base into
-// its own branch, then waiting for CI before a later pass merges it. A merge GitHub fails with an error of its own (a 5xx, GraphQL's
-// "Something went wrong", a timeout) is tried again in the same pass, after a
-// wait and a fresh read that shows whether the failed call merged it after all;
-// a refusal is told once per head to the session that owns the pull request,
-// so it waits for the landing notice instead of watching for the retry.
+// pass. An approved, green pull request that already contains the current base
+// merges even while another pull request's branch update is pending. Otherwise,
+// up to N (project.branchUpdatesInFlight, default 2, capped by available CI
+// slots) clean behind pull requests can update their branches in parallel to
+// run CI before a later pass merges them. A merge GitHub fails with an error of
+// its own (a 5xx, GraphQL's "Something went wrong", a timeout) is tried again
+// in the same pass, after a wait and a fresh read that shows whether the failed
+// call merged it after all; a refusal is told once per head to the session that
+// owns the pull request, so it waits for the landing notice instead of watching
+// for the retry.
+//
+// With a merge queue (`factory.mergeQueue`) switched on by its repository
+// variable, condition 4 goes and the pass never merges or updates a branch: it
+// posts the queue command on every admitted head instead, which the queue
+// tests on top of the base and lands (factory-queue.ts). It then follows each
+// admitted head (answered, dequeued, landed), takes out a queued pull request
+// whose admission does not hold, reports a landing it did not admit, closes
+// `Fixes:` issues for Mergify landings, and holds the queue while the freeze
+// variable is set. README.md, "Landing this repository".
 //
 // Dry unless `--write` and `factory-merge.on` in the factory home; a writing
 // pass runs at most every PASS_EVERY_MS and prints a pull request's line only
 // when it changed. Requests: see README.md, "Landing".
-import { ownerOf } from './project.ts';
+import {
+  installedGuard,
+  projectNamesIn,
+  type PublicTextGuard,
+} from './public-text.ts';
+import { namesTeam, ownerOf, PROJECT } from './project.ts';
+import { readOwnerMarkers, withoutOwnerLines } from './pr-owner-markers.ts';
+import { FORK_LINK } from './fork-link.ts';
+import { ownerRecovery } from './pr-owner-recovery.ts';
 import { updateFactoryBranch } from './factory-branch-update.ts';
 import {
   chmodSync,
@@ -46,8 +67,15 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { rateProblem } from './collectors/github.ts';
 import type { Paths } from './log.ts';
-import { productPath } from './product.ts';
 import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
+import {
+  CONTRACT_RUNS_SWITCH,
+  contractPlan,
+  contractProblem,
+  readContractState,
+  type ContractTarget,
+} from './contract-runs.ts';
+import { contractTargets } from './contract-targets.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
 import {
   changeDifference,
@@ -72,8 +100,32 @@ import {
   pendingFinalReviews,
   readReviews,
   reviewsEnabled,
+  UUID,
 } from './review-request.ts';
 import type { RunResult, Runner } from './runner.ts';
+import {
+  foldInCount,
+  foldInNotice,
+  foldInReason,
+  pendingFoldIns,
+  releases,
+} from './fold-in-hold.ts';
+import {
+  ACK_MS,
+  AUDIT_PAGE,
+  AUDIT_WINDOW_MS,
+  botReply,
+  DEQUEUE_COMMAND,
+  QUEUE_COMMAND,
+  QUEUED_LABEL,
+  queueNotices,
+  readFreezeState,
+  readQueueMode,
+  unansweredNotice,
+  type BotComment,
+  type QueueEvent,
+  type QueueMode,
+} from './factory-queue.ts';
 
 /** A writing pass runs at most this often. */
 export const PASS_EVERY_MS = 5 * 60_000;
@@ -81,8 +133,10 @@ export const PASS_EVERY_MS = 5 * 60_000;
 export const PULLS_PER_PASS = 10;
 /** A refusal for want of an approval is read again at least this often, even with nothing new. */
 export const REVIEWS_KEPT_MS = 30 * 60_000;
-/** Give the updated head a CI run before another PR moves main again. */
-const UPDATED_CI_WAIT_MS = 30 * 60_000;
+/** Give an updated head a CI run before releasing its in-flight slot. */
+export const UPDATED_CI_WAIT_MS = 30 * 60_000;
+/** Default maximum number of branch updates kept in flight at once. */
+export const DEFAULT_BRANCH_UPDATES_IN_FLIGHT = 2;
 /** A merge GitHub fails with a server error of its own is tried this often in one pass. */
 export const MERGE_TRIES = 3;
 /** The wait before the second try; each later try waits that much longer again. */
@@ -106,7 +160,9 @@ export function neededFor(
 ): string | null {
   if (!reviewer.needed) return 'every change';
   if (files.length === 0 || files.length >= FILE_LIMIT)
-    return 'the list of files may be incomplete';
+    return reviewer.inDefault === false
+      ? null
+      : 'the list of files may be incomplete';
   const paths = files
     .flatMap((file) => [file.filename, file.previous_filename])
     .filter((name): name is string => typeof name === 'string' && name !== '')
@@ -120,10 +176,15 @@ export interface Pull {
   number: number;
   state?: string;
   draft?: boolean;
+  user?: { login?: string } | null;
   created_at?: string;
   updated_at?: string;
   labels?: { name?: string }[];
-  base?: { ref?: string } | null;
+  base?: {
+    ref?: string;
+    /** GitHub's visibility of the base repository; missing counts as private. */
+    repo?: { private?: boolean } | null;
+  } | null;
   head?: {
     ref?: string;
     sha?: string;
@@ -131,7 +192,14 @@ export interface Pull {
   } | null;
   /** Only a single pull request's read has these. */
   merged?: boolean;
+  mergeable?: boolean | null;
+  merged_at?: string | null;
+  merge_commit_sha?: string | null;
+  merged_by?: { login?: string } | null;
+  title?: string;
   body?: string | null;
+  /** A fork's body as read had owner-marker lines, which asRead dropped. */
+  ownerLines?: boolean;
 }
 
 /**
@@ -266,18 +334,217 @@ export function withBlobs(
   });
 }
 
+/**
+ * Whether a pull request's head is not a branch of the repository: a fork's,
+ * or one whose repository GitHub no longer has.
+ */
+export const fromFork = (project: Pick<Project, 'repo'>, pull: Pull) =>
+  pull.head?.repo?.full_name !== project.repo;
+
+/**
+ * A fork's pull request as the merge job reads it: every line of its body
+ * that mentions an owner marker dropped (withoutOwnerLines), since anyone
+ * can write them there. Its notices go to the lead, and no session owns it.
+ */
+export function asRead<T>(project: Pick<Project, 'repo'>, value: T): T {
+  const one = (pull: unknown) => {
+    if (
+      !pull ||
+      typeof pull !== 'object' ||
+      !('head' in pull) ||
+      // GitHub always gives the head's repository, null once a fork is gone.
+      (pull as Pull).head?.repo === undefined ||
+      !fromFork(project, pull as Pull) ||
+      typeof (pull as Pull).body !== 'string'
+    )
+      return pull;
+    const body = withoutOwnerLines((pull as Pull).body!);
+    return {
+      ...(pull as Pull),
+      body,
+      // What was dropped is refused, not landed unread (pullProblem).
+      ...(body !== (pull as Pull).body ? { ownerLines: true } : {}),
+    };
+  };
+  return (Array.isArray(value) ? value.map(one) : one(value)) as T;
+}
+
+/**
+ * Whether the merge job takes pull requests from forks of this repository:
+ * only once the project switched them on (`factory.forks`, off by default,
+ * since a fork's CI must first run on hosted runners with no secrets), only
+ * in the factory's own repository, and only through the merge queue, which
+ * tests the change on top of the base so the job never updates, checks out or
+ * merges a fork's branch itself. Each fork also needs that repository public
+ * (pullProblem): a private one runs every job on the factory's own slots,
+ * with the projects' deploy keys.
+ */
+export const takesForks = (
+  project: Pick<Project, 'repo' | 'forks'>,
+  queueOn: boolean,
+  factoryRepo: string = FACTORY.repo,
+) =>
+  project.forks === true &&
+  queueOn &&
+  project.repo.toLowerCase() === factoryRepo.toLowerCase();
+
+/**
+ * Why a fork's pull request needs this reviewer whatever it changes: every
+ * gate of the policy's default set, and G6, with no path class lowering it.
+ */
+export const forkNeeds = (reviewer: Reviewer): string | null =>
+  reviewer.inDefault !== false || reviewer.requiresCleanMerge
+    ? "it is a fork's pull request"
+    : null;
+
 /** Why the pull request is no candidate at all, or null. Reads nothing. */
-export function pullProblem(project: Project, pull: Pull): string | null {
+export function pullProblem(
+  project: Project,
+  pull: Pull,
+  guard: PublicTextGuard = installedGuard(),
+  forks = false,
+): string | null {
   if (pull.state !== undefined && pull.state !== 'open')
     return 'it is not open';
   if (pull.base?.ref !== project.base) return `its base is not ${project.base}`;
-  if (pull.head?.repo?.full_name !== project.repo)
+  if (
+    fromFork(project, pull) &&
+    (!forks || typeof pull.head?.repo?.full_name !== 'string')
+  )
     return 'its branch is not in this repository';
+  if (fromFork(project, pull) && pull.base?.repo?.private !== false)
+    return "it is a fork's, and the factory takes forks only in a public repository";
   if (!SHA.test(String(pull.head?.sha))) return 'its head cannot be read';
   if (pull.draft !== false) return 'it is a draft';
   if ((pull.labels ?? []).some((label) => label.name === project.holdLabel))
     return `it has the ${project.holdLabel} label`;
+  // The lines asRead dropped would land in main's history unchecked.
+  if (pull.ownerLines)
+    return "its body has owner-marker lines, which a fork's may not";
+  // The factory's repository is public, and a squash lands both in its
+  // history; a project's own pull requests cite the project by design.
+  if (
+    guard.factoryRepo !== undefined &&
+    project.repo.toLowerCase() === guard.factoryRepo &&
+    projectNamesIn(`${pull.title ?? ''}\n${pull.body ?? ''}`, guard.terms)
+      .length
+  )
+    return 'its title or body names a project';
   return null;
+}
+
+/** The most a fork's title and body may hold together, as GitHub caps a body. */
+export const FORK_TEXT_LIMIT = 65_536;
+
+/**
+ * Why a fork's title or body may not land, or null. Which issues a fork closes
+ * is GitHub's own answer (forkClosingProblem), and its commit messages never
+ * reach the base (`.mergify.yml`'s fork rule squashes to `<title> (#<number>)`
+ * alone). The title is that commit's subject, so it names no issue or pull
+ * request at all: no `#` and a digit, no `GH-` and a digit (GitHub's other
+ * spelling of a reference), no issue or pull request URL.
+ */
+export function forkTextProblem(pull: Pull): string | null {
+  const title = pull.title ?? '';
+  if (title.length + (pull.body ?? '').length > FORK_TEXT_LIMIT)
+    return `its title and body are longer than ${FORK_TEXT_LIMIT} characters together`;
+  if (/#\s*\d|\bgh-\d|\/(?:issues|pull)\/\d/i.test(title))
+    return "its title names an issue or pull request (`#` and a digit, `GH-` and a digit, or an issue URL), which a fork's, the subject of its squash commit, may not";
+  return null;
+}
+
+/** An issue GitHub will close when a pull request lands, as `owner/name#N`. */
+export interface ClosingIssue {
+  repo: string;
+  number: number;
+}
+
+/**
+ * Why a fork may not land for the issues GitHub will close with it, or null:
+ * `closingIssues` is GitHub's `closingIssuesReferences` at its head (null when
+ * GitHub would not say), and `linked` the issues of `issueRepo` the lead
+ * linked it to (`crewmill fork-link`). Every issue it closes must be linked.
+ */
+export function forkClosingProblem(
+  closingIssues: readonly ClosingIssue[] | null,
+  linked: ReadonlySet<number>,
+  issueRepo: string,
+): string | null {
+  if (!closingIssues)
+    return 'GitHub would not say which issues it closes at this head';
+  const unlinked = closingIssues.filter(
+    ({ repo, number }) =>
+      repo.toLowerCase() !== issueRepo.toLowerCase() || !linked.has(number),
+  );
+  return unlinked.length
+    ? `it would close ${unlinked.map(({ repo, number }) => `${repo}#${number}`).join(', ')}, which the lead has not linked it to with \`crewmill fork-link\``
+    : null;
+}
+
+/**
+ * The issues GitHub will close when a pull request lands, at `head`, or null
+ * when GitHub would not say: another head, an unreadable answer, or more than
+ * one page of them.
+ */
+export function readClosingIssues(
+  run: Runner,
+  repo: string,
+  number: number,
+  head: string | null,
+): ClosingIssue[] | null {
+  const [owner, name] = repo.split('/');
+  const read = run('gh', [
+    'api',
+    'graphql',
+    '-f',
+    'query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid closingIssuesReferences(first: 100) { totalCount nodes { number repository { nameWithOwner } } } } } }',
+    '-F',
+    `owner=${owner}`,
+    '-F',
+    `name=${name}`,
+    '-F',
+    `number=${number}`,
+  ]);
+  if (read.code !== 0) return null;
+  try {
+    const pull = (
+      JSON.parse(read.stdout) as {
+        data?: {
+          repository?: {
+            pullRequest?: {
+              headRefOid?: unknown;
+              closingIssuesReferences?: {
+                totalCount?: unknown;
+                nodes?: {
+                  number?: unknown;
+                  repository?: { nameWithOwner?: unknown };
+                }[];
+              };
+            } | null;
+          } | null;
+        };
+      }
+    ).data?.repository?.pullRequest;
+    const refs = pull?.closingIssuesReferences;
+    if (
+      !pull ||
+      (head !== null && pull.headRefOid !== head) ||
+      !Array.isArray(refs?.nodes) ||
+      refs.totalCount !== refs.nodes.length
+    )
+      return null;
+    const issues: ClosingIssue[] = [];
+    for (const node of refs.nodes) {
+      const issue = Number(node?.number);
+      const at = node?.repository?.nameWithOwner;
+      if (!Number.isSafeInteger(issue) || issue <= 0 || typeof at !== 'string')
+        return null;
+      issues.push({ repo: at, number: issue });
+    }
+    return issues;
+  } catch {
+    return null;
+  }
 }
 
 export function latestCheck(
@@ -355,7 +622,7 @@ export function carryProblem(
     : `${who} has not approved ${short(head)}: its approval of ${short(approved)} does not carry, ${why}`;
 }
 
-/** Ask the trusted product checkout to reproduce the merge on the pinned base. */
+/** Ask the factory's clean-merge verifier to reproduce the merge on the pinned base. */
 function cleanMergeRefusal(
   run: Runner,
   repository: string,
@@ -378,7 +645,7 @@ function cleanMergeRefusal(
     process.execPath,
     [
       '--experimental-strip-types',
-      productPath('scripts/train/review-clean-merge-run.ts'),
+      join(import.meta.dirname, 'review-clean-merge-run.ts'),
       repository,
       approved,
       head,
@@ -404,6 +671,10 @@ export interface Verdict {
   head: string;
   word: string;
   approves: boolean;
+  /** How many of its findings are `[fold-in]` items, when any (fold-in-hold.ts). */
+  foldIns?: number;
+  /** Set when a release of its head came after it (fold-in-hold.ts). */
+  foldInsDeferred?: true;
 }
 
 /**
@@ -419,18 +690,29 @@ export function verdicts(
   const found = new Map<string, Verdict>();
   for (const { login, body } of comments) {
     if (login !== project.reviewerLogin) continue;
+    // A release defers only the fold-ins of the verdicts posted before it.
+    let released = false;
+    for (const [name, verdict] of found)
+      if (verdict.foldIns && releases(body, verdict.head)) {
+        found.set(name, { ...verdict, foldInsDeferred: true });
+        released = true;
+      }
+    if (released) continue;
     for (const reviewer of project.reviewers) {
       const match = reviewer.header.exec(body);
       const sha = match?.groups?.sha;
       if (!match || !sha) continue;
       const named = match.groups?.number;
       if (named !== undefined && Number(named) !== number) continue;
+      const foldIns = foldInCount(body);
+      const listed = foldIns ? { foldIns } : {};
       if (!reviewer.verdict) {
         const negative = match.groups?.negative;
         found.set(reviewer.name, {
           head: sha,
           word: negative?.toUpperCase() ?? 'APPROVE',
           approves: negative === undefined,
+          ...listed,
         });
         continue;
       }
@@ -442,6 +724,7 @@ export function verdicts(
         head: sha,
         word,
         approves: reviewer.verdict.approves.test(word),
+        ...listed,
       });
     }
   }
@@ -512,10 +795,43 @@ interface Refusal {
   delivery?: 'sent' | 'deferred' | 'desk-pending';
 }
 
+/** A head the pass admitted to the merge queue (factory.mergeQueue). */
+interface Queued {
+  head: string;
+  /** When it was admitted. */
+  at: string;
+  /** The queue command's comment, once GitHub has given its id. */
+  comment?: number;
+  /** The queue has answered the command. */
+  acked?: boolean;
+  /** The command went unanswered: the next admission of this head posts it once more. */
+  retryDue?: boolean;
+  /** The one retry of an unanswered command was posted. */
+  retried?: boolean;
+  /** The desk was told of the unanswered command. */
+  reported?: boolean;
+  /** Queued by somebody else, and found admissible. */
+  adopted?: boolean;
+  /** It left the queue at this head, which is then not admitted again. */
+  dequeued?: { at: string; reason: string };
+  /** The pull request's `updated_at` when its admission last held. */
+  checked?: string;
+}
+
 interface BranchPending {
   owner?: string;
+  delivered?: boolean;
   number: number;
   head: string;
+  at: string;
+}
+
+interface PendingQueueNotice {
+  key: string;
+  message: string;
+  owner?: string | null;
+  ownerlessKey?: string;
+  ownerlessMessage?: string;
   at: string;
 }
 
@@ -528,14 +844,182 @@ interface State {
   reviews: Record<string, Remembered>;
   /** Work left after merge, by repository and factory pull request number. */
   followups: Record<string, Record<string, Followup>>;
-  /** The head whose refused merge each open pull request's owner was told of. */
-  told: Record<string, string>;
+  /** The head and exact recipient of each refused merge notice. */
+  told: Record<string, { head: string; owner: string }>;
   /** Actionable refusals for the current head, scoped to repository and PR. */
   refusals: Record<string, Record<string, Refusal>>;
-  /** The branch just updated by each repository's pass, while its CI is pending. */
-  pending: Record<string, BranchPending>;
+  /** Branches updated by each repository's passes whose CI is still pending. */
+  pending: Record<string, Record<string, BranchPending>>;
   /** Branch updates that need fresh approval, by repository and PR. */
   reviewHeads: Record<string, Record<string, string>>;
+  /** The last list's open pull requests with no session owner marker (unownedPulls). */
+  unowned: Record<string, string>;
+  /** Heads admitted to the merge queue, by repository and PR. */
+  queue: Record<string, Record<string, Queued>>;
+  /** How often each open PR left the queue, by repository and PR. */
+  dequeues: Record<string, Record<string, number>>;
+  /** Admitted heads that landed, kept for the bypass audit, by repository and PR. */
+  landedQueue: Record<string, Record<string, { head: string; at: string }>>;
+  /** Pull requests a freeze put the hold label on, by repository. */
+  held: Record<string, number[]>;
+  /** Queue notices, commands, and closed-PR scans already delivered, by repository and key. */
+  alerts: Record<string, Record<string, string>>;
+  /** Undelivered unadmit/withdrawn notices retried even after Mergify removes `queued`. */
+  pendingNotices: Record<string, Record<string, PendingQueueNotice>>;
+  /** Rollout floor for closed-PR audit when upgrading from a state file without `alerts`/`landedQueue`. */
+  auditSince: Record<string, string>;
+}
+
+function isBranchPending(value: unknown): value is BranchPending {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entry = value as Record<string, unknown>;
+  return (
+    typeof entry.number === 'number' &&
+    Number.isSafeInteger(entry.number) &&
+    entry.number > 0 &&
+    typeof entry.head === 'string' &&
+    SHA.test(entry.head) &&
+    typeof entry.at === 'string' &&
+    Number.isFinite(Date.parse(entry.at)) &&
+    (entry.owner === undefined || typeof entry.owner === 'string') &&
+    (entry.delivered === undefined || typeof entry.delivered === 'boolean')
+  );
+}
+
+function readPending(
+  raw: unknown,
+  repo: string,
+): Record<string, Record<string, BranchPending>> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const normalized: Record<string, Record<string, BranchPending>> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (isBranchPending(value)) {
+      normalized[key] = { [String(value.number)]: value };
+    } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const entries: Record<string, BranchPending> = {};
+      for (const entry of Object.values(value as Record<string, unknown>)) {
+        if (isBranchPending(entry)) entries[String(entry.number)] = entry;
+      }
+      if (Object.keys(entries).length) normalized[key] = entries;
+    }
+  }
+  return transferredWork(normalized, repo);
+}
+
+function readTold(raw: unknown): State['told'] {
+  const told: State['told'] = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return told;
+  for (const [number, value] of Object.entries(raw)) {
+    // An old head-only receipt cannot identify who received the notice.
+    // Discard it so the current exact owner receives one scoped receipt.
+    if (!/^[1-9]\d*$/.test(number) || !value || typeof value !== 'object')
+      continue;
+    const entry = value as Record<string, unknown>;
+    if (
+      typeof entry.head === 'string' &&
+      SHA.test(entry.head) &&
+      typeof entry.owner === 'string' &&
+      UUID.test(entry.owner)
+    )
+      told[number] = { head: entry.head, owner: entry.owner };
+  }
+  return told;
+}
+
+type CiSlotReading =
+  | { kind: 'hosted' }
+  | { kind: 'slots'; count: number }
+  | { kind: 'fallback'; reason: string };
+
+/**
+ * Count online self-hosted CI slots matching `FACTORY_CI_RUNNER`, or return
+ * `hosted` when the repository runs on GitHub-hosted runners (variable unset
+ * or empty). Fails safe to 1 on unreadable runner state or when no repository
+ * runner matches the label (for example, organization-level runners), and
+ * returns 0 only when matching repository runners exist and are all offline.
+ */
+function onlineCiSlots(run: Runner, repo: string): CiSlotReading {
+  const variable = run('gh', [
+    'api',
+    `repos/${repo}/actions/variables/FACTORY_CI_RUNNER`,
+  ]);
+  if (variable.code !== 0) {
+    if (/\bHTTP 404\b/.test(variable.stderr)) return { kind: 'hosted' };
+    return { kind: 'fallback', reason: 'could not read FACTORY_CI_RUNNER' };
+  }
+  let label: string;
+  try {
+    const parsed = JSON.parse(variable.stdout) as { value?: unknown };
+    if (typeof parsed?.value !== 'string')
+      return { kind: 'fallback', reason: 'could not read FACTORY_CI_RUNNER' };
+    label = parsed.value.trim().toLowerCase();
+  } catch {
+    return { kind: 'fallback', reason: 'could not read FACTORY_CI_RUNNER' };
+  }
+  if (!label) return { kind: 'hosted' };
+  const matched = new Set<number>();
+  const online = new Set<number>();
+  for (let page = 1; page <= 10; page += 1) {
+    const result = run('gh', [
+      'api',
+      `repos/${repo}/actions/runners?per_page=100&page=${page}`,
+    ]);
+    if (result.code !== 0)
+      return {
+        kind: 'fallback',
+        reason: 'could not read repository CI runners',
+      };
+    let parsed: { total_count?: unknown; runners?: unknown };
+    try {
+      parsed = JSON.parse(result.stdout) as {
+        total_count?: unknown;
+        runners?: unknown;
+      };
+    } catch {
+      return {
+        kind: 'fallback',
+        reason: 'could not read repository CI runners',
+      };
+    }
+    if (
+      !Array.isArray(parsed?.runners) ||
+      typeof parsed.total_count !== 'number' ||
+      !Number.isSafeInteger(parsed.total_count) ||
+      parsed.total_count < 0 ||
+      (parsed.runners.length === 0 && parsed.total_count > 0)
+    )
+      return {
+        kind: 'fallback',
+        reason: 'could not read repository CI runners',
+      };
+    for (const runner of parsed.runners as {
+      id?: unknown;
+      status?: unknown;
+      labels?: unknown;
+    }[]) {
+      if (
+        typeof runner?.id === 'number' &&
+        Number.isSafeInteger(runner.id) &&
+        runner.id > 0 &&
+        Array.isArray(runner.labels) &&
+        runner.labels.some(
+          (entry: { name?: unknown } | null | undefined) =>
+            typeof entry?.name === 'string' &&
+            entry.name.toLowerCase() === label,
+        )
+      ) {
+        matched.add(runner.id);
+        if (runner.status === 'online') online.add(runner.id);
+      }
+    }
+    if (page * 100 >= parsed.total_count) break;
+  }
+  if (matched.size === 0)
+    return {
+      kind: 'fallback',
+      reason: 'no repository runner matches FACTORY_CI_RUNNER',
+    };
+  return { kind: 'slots', count: online.size };
 }
 
 function transferredRecords<T>(
@@ -574,19 +1058,32 @@ function readState(file: string, repo = FACTORY.repo): State {
         read.followups && typeof read.followups === 'object'
           ? transferredWork(read.followups, repo)
           : {},
-      told: read.told && typeof read.told === 'object' ? read.told : {},
+      told: readTold(read.told),
       refusals:
         read.refusals && typeof read.refusals === 'object'
           ? transferredWork(read.refusals, repo)
           : {},
-      pending:
-        read.pending && typeof read.pending === 'object'
-          ? transferredRecords(read.pending, repo)
-          : {},
+      pending: readPending(read.pending, repo),
       reviewHeads:
         read.reviewHeads && typeof read.reviewHeads === 'object'
           ? transferredWork(read.reviewHeads, repo)
           : {},
+      unowned:
+        read.unowned && typeof read.unowned === 'object' ? read.unowned : {},
+      queue: records(read.queue, repo),
+      dequeues: records(read.dequeues, repo),
+      landedQueue: records(read.landedQueue, repo),
+      held: readHeld(read.held, repo),
+      alerts: records(read.alerts, repo),
+      pendingNotices: records(read.pendingNotices, repo),
+      auditSince:
+        read.auditSince && typeof read.auditSince === 'object'
+          ? transferredRecords(read.auditSince, repo)
+          : typeof read.last === 'string' &&
+              read.alerts === undefined &&
+              read.landedQueue === undefined
+            ? { [repo]: read.last }
+            : {},
     };
   } catch {
     return {
@@ -597,8 +1094,79 @@ function readState(file: string, repo = FACTORY.repo): State {
       refusals: {},
       pending: {},
       reviewHeads: {},
+      unowned: {},
+      queue: {},
+      dequeues: {},
+      landedQueue: {},
+      held: {},
+      alerts: {},
+      pendingNotices: {},
+      auditSince: {},
     };
   }
+}
+
+function records<T>(
+  raw: Record<string, Record<string, T>> | undefined,
+  repo: string,
+): Record<string, Record<string, T>> {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? transferredWork(raw, repo)
+    : {};
+}
+
+function readHeld(
+  raw: Record<string, number[]> | undefined,
+  repo: string,
+): Record<string, number[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const normalized: Record<string, number[]> = {};
+  for (const [key, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue;
+    normalized[key] = [
+      ...new Set(
+        list.filter(
+          (one): one is number =>
+            typeof one === 'number' && Number.isSafeInteger(one) && one > 0,
+        ),
+      ),
+    ];
+  }
+  return transferredRecords(normalized, repo);
+}
+
+/**
+ * The open pull requests from the repository's own branches whose body has no
+ * session owner marker, by number: their branch. `crewmill status` lists those
+ * on a builder branch for adoption. A fork's pull request
+ * cannot establish ownership, and a malformed marker is not a missing one
+ * (adoption refuses it), so neither is listed, nor is another project's.
+ */
+export function unownedPulls(
+  repo: string,
+  pulls: readonly Pull[],
+): Record<string, string> {
+  const unowned: Record<string, string> = {};
+  for (const pull of pulls) {
+    const branch = pull.head?.ref;
+    if (
+      !Number.isSafeInteger(pull.number) ||
+      pull.number <= 0 ||
+      pull.head?.repo?.full_name !== repo ||
+      typeof branch !== 'string' ||
+      (pull.body != null && typeof pull.body !== 'string')
+    )
+      continue;
+    const { owner, project, malformed } = readOwnerMarkers(pull.body ?? '');
+    // Another project's pull request is not this project's to adopt (issue 342).
+    if (
+      owner === undefined &&
+      !malformed &&
+      (project === undefined || namesTeam(project, PROJECT.team))
+    )
+      unowned[pull.number] = branch;
+  }
+  return unowned;
 }
 
 /** The most recent verified factory landing of this exact owner session. */
@@ -678,6 +1246,8 @@ export interface MergeDeps {
   paths: Paths;
   run: Runner;
   now: Date;
+  /** Claim authorization uses the wall clock even when this pass takes time. */
+  clock?: () => Date;
   /** Merges only with this and `factory-merge.on`; else it says what it would do. */
   write: boolean;
   /** The repository and its rules (project.ts); this repository by default. */
@@ -686,9 +1256,14 @@ export interface MergeDeps {
   notify?: (owner: string, message: string) => boolean | 'absent';
   /** Receives branch update refusals with no live builder. */
   notifyDesk?: (message: string) => boolean;
+  recover?: import('./pr-recovery.ts').RecoverPull;
   /** Waits between tries of a merge GitHub failed on its side; blocks by default. */
   wait?: (ms: number) => void;
   scratch?: string;
+  /** The factory's own repository, which alone takes forks (FACTORY by default). */
+  factoryRepo?: string;
+  /** The projects the contract runs cover (contract-targets.ts); the installation's by default. */
+  contractTargets?: () => ContractTarget[];
 }
 
 class Unreadable extends Error {
@@ -712,7 +1287,6 @@ export function factoryMerge(deps: MergeDeps): {
   const lines: string[] = [];
   let failed = false;
   let merged: number | null = null;
-  let advanced: number | null = null;
   const say = (line: string) => lines.push(`factory-merge: ${line}`);
   const stateFile = join(paths.root, 'factory-merge.json');
   const state = readState(stateFile, repo);
@@ -747,11 +1321,16 @@ export function factoryMerge(deps: MergeDeps): {
         ),
         { status: Number(/HTTP (\d{3})/.exec(result.stderr)?.[1]) || 0 },
       );
+    let parsed: T;
     try {
-      return JSON.parse(result.stdout) as T;
+      parsed = JSON.parse(result.stdout) as T;
     } catch {
       throw new Unreadable(`${path.split('?')[0]}: not JSON`);
     }
+    // A fork's body never names an owner here (asRead).
+    return readRepo === repo && /^pulls(?:\?|\/\d+$)/.test(path)
+      ? asRead(project, parsed)
+      : parsed;
   };
 
   try {
@@ -769,16 +1348,86 @@ export function factoryMerge(deps: MergeDeps): {
 
   const landingRules = project.landing;
   const followups = (state.followups[repo] ??= {});
-  const settle = (number: string, job: Followup, justMerged = false) => {
+  // The issues the lead linked a fork's pull request to: the factory login's
+  // comments on it whose whole first line is `fork-fixes N` (crewmill
+  // fork-link). Every factory session holds that login, the same trust as a
+  // verdict comment: only factory sessions post it, and only the lead through
+  // `crewmill fork-link`.
+  const forkLinks = (number: string): Set<number> => {
+    const pages = api<
+      ({ body?: unknown; user?: { login?: string } | null } | null)[][]
+    >(`issues/${number}/comments?per_page=100`, true);
+    if (!Array.isArray(pages) || !pages.every(Array.isArray))
+      throw new Unreadable('pull request comments');
+    const linked = new Set<number>();
+    for (const note of pages.flat()) {
+      if (note?.user?.login !== project.reviewerLogin) continue;
+      const first = String(note.body ?? '').split(/\r?\n/, 1)[0];
+      const match = new RegExp(`^${FORK_LINK} ([1-9]\\d{0,6})$`).exec(
+        first ?? '',
+      );
+      if (match) linked.add(Number(match[1]));
+    }
+    return linked;
+  };
+  // At admission an unreadable link is none: a fork that closes any issue
+  // then waits, and one that closes none needs no link.
+  const forkLinksOrNone = (number: string): Set<number> => {
+    try {
+      return forkLinks(number);
+    } catch (error) {
+      if (!(error instanceof Unreadable)) throw error;
+      return new Set();
+    }
+  };
+  // The backstop after a fork landed: GitHub closed what its references say,
+  // and admission let only linked ones through, so any other closed one is
+  // reopened. Throws Unreadable to be tried again.
+  const reopenUnlinked = (number: string, linked: Set<number>): string[] => {
+    const closing = readClosingIssues(run, repo, Number(number), null);
+    if (!closing) throw new Unreadable('the issues it closed');
+    const issueRepo = landingRules?.issueRepo ?? repo;
+    const reopened: string[] = [];
+    for (const { repo: at, number: issue } of closing) {
+      if (at.toLowerCase() === issueRepo.toLowerCase() && linked.has(issue))
+        continue;
+      const read = api<{ state?: string; pull_request?: unknown }>(
+        `issues/${issue}`,
+        false,
+        at,
+      );
+      if (read?.pull_request || read?.state !== 'closed') continue;
+      const open = run('gh', [
+        'api',
+        '--method',
+        'PATCH',
+        `repos/${at}/issues/${issue}`,
+        '-f',
+        'state=open',
+      ]);
+      if (open.code !== 0) throw new Unreadable('could not reopen');
+      reopened.push(`${at}#${issue}`);
+    }
+    return reopened;
+  };
+  const settle = (
+    number: string,
+    job: Followup,
+    justMerged = false,
+    prefetched?: Pull,
+  ) => {
     if (!landingRules) return;
     if (!job.landing) {
       try {
-        const pull = api<{
-          merged?: boolean;
-          merged_at?: string;
-          merge_commit_sha?: string;
-          body?: string | null;
-        }>(`pulls/${number}`);
+        const pull =
+          prefetched ??
+          api<{
+            merged?: boolean;
+            merged_at?: string | null;
+            merge_commit_sha?: string | null;
+            body?: string | null;
+            head?: Pull['head'];
+          }>(`pulls/${number}`);
         if (pull?.merged === false && !justMerged) {
           // A prior pass saved its intent but did not complete the merge.
           delete followups[number];
@@ -793,14 +1442,42 @@ export function factoryMerge(deps: MergeDeps): {
           (pull.body != null && typeof pull.body !== 'string')
         )
           throw new Unreadable('merge has not been confirmed');
-        const body = pull.body ?? '';
-        const owner = ownerOf(body);
+        // A fork names no owner and no handoff, and its `Fixes:` lines close
+        // only an issue the lead linked it to (forkLinks).
+        const fork = fromFork(project, pull as Pull);
+        const body = fork
+          ? withoutOwnerLines(pull.body ?? '')
+          : (pull.body ?? '');
+        const owner = fork ? null : ownerOf(body);
+        const fixes = fixedIssueLines(body, landingRules.fixLine);
+        const linked = fork ? forkLinks(number) : undefined;
+        const reopened = linked ? reopenUnlinked(number, linked) : [];
+        for (const issue of reopened)
+          say(`#${number}: reopened ${issue}, which the lead had not linked`);
+        if (reopened.length)
+          deps.notifyDesk?.(
+            `https://github.com/${repo}/pull/${number} landed from a fork and GitHub closed ${reopened.join(', ')}, which nobody linked with crewmill fork-link, so the factory reopened it. Check how it passed admission.`,
+          );
+        const issues = linked
+          ? fixes.filter((issue) => linked.has(issue))
+          : fixes;
+        const unlinked = fixes.filter((issue) => !issues.includes(issue));
+        for (const issue of unlinked)
+          say(
+            `#${number}: left issue ${issue} open, the lead has not linked this fork to it`,
+          );
+        // Read once, when the landing is recorded: a link posted later is not
+        // read, so the lead hears of what stays open.
+        if (unlinked.length)
+          deps.notifyDesk?.(
+            `https://github.com/${repo}/pull/${number} landed from a fork naming ${unlinked.map((issue) => `issue ${issue}`).join(', ')} on a Fixes: line that nobody linked with crewmill fork-link, so the factory left it open. Close it by hand if the landing fixed it.`,
+          );
         job.landing = {
           sha,
           at,
           owner,
-          issues: fixedIssueLines(body, landingRules.fixLine),
-          handoffIssues: handoffRefs(body, landingRules.issueRepo),
+          issues,
+          handoffIssues: fork ? [] : handoffRefs(body, landingRules.issueRepo),
           noticePending: owner !== null,
         };
         // The task runner must be able to see this landing before any issue closes.
@@ -905,6 +1582,27 @@ export function factoryMerge(deps: MergeDeps): {
     save();
   }
 
+  // With a merge queue switched on, the pass admits instead of merging:
+  // factory-queue.ts. A switch it cannot read stops both.
+  const queueRules = project.mergeQueue;
+  const mode: QueueMode = queueRules
+    ? readQueueMode(run, repo, queueRules)
+    : { kind: 'off' };
+  if (mode.kind === 'unreadable') {
+    say(`${mode.reason}: nothing is merged or queued this pass`);
+    save();
+    return { lines, failed: true, merged };
+  }
+  const queueOn = mode.kind === 'on';
+  const forks = takesForks(project, queueOn, deps.factoryRepo);
+  const freezeState =
+    mode.kind === 'on' ? mode.freeze : ({ kind: 'off' } as const);
+  const frozen = freezeState.kind !== 'off';
+  if (freezeState.kind === 'unreadable') {
+    failed = true;
+    say(`${freezeState.reason}: treating the merge queue as frozen this pass`);
+  }
+
   let pulls: Pull[];
   try {
     pulls = api<Pull[]>(
@@ -915,6 +1613,610 @@ export function factoryMerge(deps: MergeDeps): {
     say(`could not list the open pull requests: ${(error as Error).message}`);
     return { lines, failed: true, merged };
   }
+  const open = new Map(pulls.map((pull) => [String(pull.number), pull]));
+  const pullUrl = (number: number | string) =>
+    `https://github.com/${repo}/pull/${number}`;
+  const labelled = (pull: Pull, name: string) =>
+    (pull.labels ?? []).some((label) => label.name === name);
+  const queue = (state.queue[repo] ??= {});
+  const dequeues = (state.dequeues[repo] ??= {});
+  const landedQueue = (state.landedQueue[repo] ??= {});
+  const held = (state.held[repo] ??= []);
+  const alerts = (state.alerts[repo] ??= {});
+  const pendingNotices = (state.pendingNotices[repo] ??= {});
+  const auditFloor = Date.parse(state.auditSince[repo] ?? '');
+  for (const [key, notice] of Object.entries(pendingNotices)) {
+    if (!(now.getTime() - Date.parse(notice.at) < 2 * AUDIT_WINDOW_MS)) {
+      say(`dropped expired queue notice ${key}`);
+      delete pendingNotices[key];
+    }
+  }
+  const queuedForRepair = (pull: Pull) => {
+    if (!queueRules) return false;
+    if (labelled(pull, QUEUED_LABEL)) return true;
+    const entry = queue[pull.number];
+    return Boolean(
+      queueOn &&
+      entry &&
+      entry.head === pull.head?.sha &&
+      !entry.dequeued &&
+      !entry.retryDue,
+    );
+  };
+  const recover = merges
+    ? ownerRecovery(paths, run, deps.clock ?? (() => new Date()), say)
+    : undefined;
+  const repairPullOwner = (pull: Pull, expected = pull.number) => {
+    if (!recover || queuedForRepair(pull)) return true;
+    if (
+      pull.number !== expected ||
+      pull.head?.repo?.full_name !== repo ||
+      !pull.head.ref ||
+      !pull.head.sha ||
+      typeof pull.body !== 'string'
+    )
+      return true;
+    const recovered = recover(repo, {
+      number: pull.number,
+      body: pull.body,
+      branch: pull.head.ref,
+      head: pull.head.sha,
+    });
+    if (recovered.kind === 'defer') return false;
+    if (recovered.kind === 'repaired') {
+      pull.body = recovered.pull.body;
+      pull.updated_at = recovered.pull.updated_at ?? pull.updated_at;
+    }
+    return true;
+  };
+  const deferred = new Set(
+    pulls.filter((pull) => !repairPullOwner(pull)).map(({ number }) => number),
+  );
+  state.unowned = unownedPulls(repo, pulls);
+  for (const [key, at] of Object.entries(alerts))
+    if (!(now.getTime() - Date.parse(at) < 2 * AUDIT_WINDOW_MS))
+      delete alerts[key];
+  for (const [number, landing] of Object.entries(landedQueue))
+    if (!(now.getTime() - Date.parse(landing.at) < 2 * AUDIT_WINDOW_MS))
+      delete landedQueue[number];
+  for (const number of Object.keys(dequeues))
+    if (!open.has(number)) delete dequeues[number];
+  /** Posts a comment: its id, or why GitHub did not confirm it. */
+  const postComment = (
+    number: number | string,
+    body: string,
+  ): { id: number } | { error: string } => {
+    const result = run('gh', [
+      'api',
+      '--method',
+      'POST',
+      `repos/${repo}/issues/${number}/comments`,
+      '-f',
+      `body=${body}`,
+    ]);
+    if (result.code !== 0)
+      return { error: firstLine(result.stderr) || `exit ${result.code}` };
+    try {
+      const id = (JSON.parse(result.stdout) as { id?: unknown }).id;
+      return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+        ? { id }
+        : { error: 'GitHub returned no comment id' };
+    } catch {
+      return { error: 'GitHub returned no comment id' };
+    }
+  };
+  /** Posts a comment; its id, or null when GitHub did not confirm it. */
+  const comment = (number: number | string, body: string): number | null => {
+    const posted = postComment(number, body);
+    return 'id' in posted ? posted.id : null;
+  };
+  /** Sends `message` once for `key`, to the owner when named, else to the desk. */
+  const once = (
+    key: string,
+    message: string,
+    owner?: string | null,
+  ): boolean | 'absent' => {
+    if (alerts[key]) return true;
+    const sent = owner
+      ? (deps.notify?.(owner, message) ?? false)
+      : owner === null
+        ? 'absent'
+        : (deps.notifyDesk?.(message) ?? false);
+    if (sent === true || sent === 'absent') {
+      alerts[key] = now.toISOString();
+      save();
+    } else {
+      failed = true;
+      say(`could not deliver ${key.split(':')[0]} notice, will retry`);
+    }
+    return sent;
+  };
+  /**
+   * Delivers `message` to `owner`, falling back to `ownerlessMessage` on the
+   * desk when `owner` has no live session. Marks `ownerKey` delivered only once
+   * either the owner or the desk actually receives it, so a desk failure on an
+   * absent owner retries cleanly on the next pass.
+   */
+  const deliverToOwnerOrDesk = (
+    ownerKey: string,
+    ownerlessKey: string,
+    message: string,
+    ownerlessMessage: string,
+    owner: string | null,
+  ): boolean => {
+    if (alerts[ownerKey] || alerts[ownerlessKey]) return true;
+    // A withdrawal is our own dequeue command. Its notice can precede
+    // Mergify removing the queued label, so a gone-owner recovery may wait
+    // and retry through the existing pending-notice record.
+    const withdrawn = /^withdrawn:([1-9]\d*):([0-9a-f]{40})$/.exec(ownerKey);
+    if (withdrawn && deps.recover) {
+      const recovered = deps.recover({
+        repo,
+        number: Number(withdrawn[1]),
+        head: withdrawn[2]!,
+        notice: { kind: 'dequeue' },
+        factoryAdmission: true,
+      });
+      if (recovered !== null) {
+        if (recovered) {
+          alerts[ownerKey] = now.toISOString();
+          save();
+          return true;
+        }
+        const stillQueued = pulls.some(
+          (pull) =>
+            String(pull.number) === withdrawn[1] &&
+            pull.head?.sha === withdrawn[2] &&
+            labelled(pull, QUEUED_LABEL),
+        );
+        if (!stillQueued) failed = true;
+        say(
+          stillQueued
+            ? `waiting for the queue to release ownerless pull request #${withdrawn[1]}`
+            : `could not record withdrawn ownerless pull request #${withdrawn[1]}, will retry`,
+        );
+        return false;
+      }
+    }
+    const sent = owner ? (deps.notify?.(owner, message) ?? false) : 'absent';
+    if (sent === true) {
+      alerts[ownerKey] = now.toISOString();
+      save();
+      return true;
+    }
+    if (sent === 'absent') {
+      if (once(ownerlessKey, ownerlessMessage) === true) {
+        alerts[ownerKey] = now.toISOString();
+        save();
+        return true;
+      }
+      return false;
+    }
+    failed = true;
+    say(`could not deliver ${ownerKey.split(':')[0]} notice, will retry`);
+    return false;
+  };
+  const deliverDequeue = (number: string, entry: Queued, pull: Pull) => {
+    const message = queueNotices.dequeued(
+      pullUrl(number),
+      entry.head,
+      project.base,
+      entry.dequeued!.reason,
+    );
+    const key = `${number}:${entry.head}:${dequeues[number] ?? 0}`;
+    if (
+      !alerts[`dequeued:${key}`] &&
+      !alerts[`ownerless:${key}`] &&
+      !repairPullOwner(pull, Number(number))
+    )
+      return;
+    if (
+      !alerts[`dequeued:${key}`] &&
+      !alerts[`ownerless:${key}`] &&
+      deps.recover
+    ) {
+      const recovered = deps.recover({
+        repo,
+        number: Number(number),
+        head: entry.head,
+        notice: { kind: 'dequeue' },
+        ...(entry.adopted ? {} : { factoryAdmission: true }),
+      });
+      if (recovered !== null) {
+        if (recovered) {
+          alerts[`dequeued:${key}`] = now.toISOString();
+          save();
+        } else {
+          if (!labelled(pull, QUEUED_LABEL)) failed = true;
+          say(
+            `could not record dequeued ownerless pull request #${number}, will retry`,
+          );
+        }
+        return;
+      }
+    }
+    deliverToOwnerOrDesk(
+      `dequeued:${key}`,
+      `ownerless:${key}`,
+      message,
+      queueNotices.ownerless(message),
+      ownerOf(pull.body),
+    );
+    if ((dequeues[number] ?? 0) >= 2)
+      once(`repeated:${key}`, queueNotices.repeated(message));
+  };
+  /** Pull requests whose freeze hold this pass lifted: still held for the queue. */
+  const lifted = new Set<string>();
+  /** Pull requests whose head moved since admission yet Mergify still holds queued. */
+  const movedInQueue = new Map<string, string>();
+  /** Tracked landings whose desk alert failed this pass and will retry from `queue`. */
+  const pendingLandingAlert = new Set<string>();
+  if (merges && queueRules) {
+    // Retry any undelivered unadmit/withdrawn notices even after Mergify drops `queued`.
+    for (const [key, notice] of Object.entries(pendingNotices)) {
+      const done =
+        notice.owner !== undefined &&
+        notice.ownerlessKey &&
+        notice.ownerlessMessage
+          ? deliverToOwnerOrDesk(
+              notice.key,
+              notice.ownerlessKey,
+              notice.message,
+              notice.ownerlessMessage,
+              notice.owner,
+            )
+          : once(notice.key, notice.message) === true;
+      if (done) {
+        delete pendingNotices[key];
+        save();
+      }
+    }
+    // A freeze holds everything queued or admitted; its end lifts only those holds.
+    if (freezeState.kind === 'on') {
+      for (const pull of pulls) {
+        const entry = queue[pull.number];
+        if (
+          labelled(pull, project.holdLabel) ||
+          !(
+            labelled(pull, QUEUED_LABEL) ||
+            (entry?.head === pull.head?.sha && !entry.dequeued)
+          )
+        )
+          continue;
+        const added = !held.includes(pull.number);
+        if (added) {
+          held.push(pull.number);
+          save();
+        }
+        const hold = run('gh', [
+          'api',
+          '--method',
+          'POST',
+          `repos/${repo}/issues/${pull.number}/labels`,
+          '-f',
+          `labels[]=${project.holdLabel}`,
+        ]);
+        if (hold.code !== 0) {
+          if (added && !serverError(hold)) {
+            held.splice(held.indexOf(pull.number), 1);
+            save();
+          }
+          failed = true;
+          say(`#${pull.number}: could not hold it for the freeze, will retry`);
+          continue;
+        }
+        pull.labels = [...(pull.labels ?? []), { name: project.holdLabel }];
+        say(`#${pull.number}: held for the queue freeze`);
+      }
+    } else if (freezeState.kind === 'off' && held.length > 0) {
+      const rollbackFreeze =
+        queueOn || !queueRules.freezeVariable
+          ? ({ kind: 'off' } as const)
+          : readFreezeState(run, repo, queueRules.freezeVariable);
+      if (rollbackFreeze.kind === 'unreadable') {
+        failed = true;
+        say(
+          `${rollbackFreeze.reason}: keeping the queue freeze holds this pass`,
+        );
+      } else if (rollbackFreeze.kind === 'off') {
+        for (const number of [...held]) {
+          const pull = open.get(String(number));
+          if (pull && labelled(pull, project.holdLabel)) {
+            const lift = run('gh', [
+              'api',
+              '--method',
+              'DELETE',
+              `repos/${repo}/issues/${number}/labels/${encodeURIComponent(project.holdLabel)}`,
+            ]);
+            if (lift.code !== 0 && !/\bHTTP 404\b/.test(lift.stderr)) {
+              failed = true;
+              say(`#${number}: could not lift the freeze's hold, will retry`);
+              continue;
+            }
+            pull.labels = (pull.labels ?? []).filter(
+              (label) => label.name !== project.holdLabel,
+            );
+            lifted.add(String(number));
+            say(`#${number}: lifted the queue freeze's hold`);
+          }
+          held.splice(held.indexOf(number), 1);
+          save();
+        }
+      }
+    }
+
+    // What became of each admitted head: landed, pushed over, answered, dequeued.
+    for (const [number, entry] of Object.entries(queue)) {
+      const url = pullUrl(number);
+      try {
+        const pull = open.get(number);
+        if (!pull) {
+          const read = api<Pull>(`pulls/${number}`);
+          if (read.merged === true) {
+            const byOther =
+              (entry.dequeued && read.merged_by?.login !== queueRules.bot) ||
+              (read.merged_by?.login !== undefined &&
+                read.merged_by.login !== queueRules.bot);
+            if (byOther) {
+              const landedAt = Date.parse(String(read.merged_at ?? ''));
+              const cutoff = Math.max(
+                mode.kind === 'on' ? mode.since : 0,
+                Number.isFinite(auditFloor) ? auditFloor : 0,
+              );
+              const needsBypass =
+                mode.kind === 'on' &&
+                (!Number.isFinite(landedAt) || landedAt >= cutoff);
+              if (
+                !needsBypass ||
+                once(
+                  `bypass:${number}`,
+                  queueNotices.bypass(
+                    url,
+                    read.merge_commit_sha,
+                    project.base,
+                    read.merged_by?.login,
+                  ),
+                ) === true
+              ) {
+                delete queue[number];
+                save();
+              } else {
+                pendingLandingAlert.add(number);
+              }
+              continue;
+            }
+            const landedHead = String(read.head?.sha ?? '');
+            if (landedHead && landedHead !== entry.head) {
+              if (
+                once(
+                  `moved:${number}`,
+                  queueNotices.headMoved(url, entry.head, landedHead),
+                ) === true
+              ) {
+                delete queue[number];
+                landedQueue[number] = {
+                  head: landedHead,
+                  at: now.toISOString(),
+                };
+                save();
+              } else {
+                pendingLandingAlert.add(number);
+              }
+              continue;
+            }
+            delete queue[number];
+            landedQueue[number] = {
+              head: landedHead || entry.head,
+              at: now.toISOString(),
+            };
+            if (landingRules) followups[number] ??= {};
+            save();
+            if (landingRules) settle(number, followups[number]!, false, read);
+            say(`#${number}: landed through the merge queue`);
+          } else if (read.state === 'closed') {
+            delete queue[number];
+            save();
+          }
+          continue;
+        }
+        // A push takes a pull request out of the queue: its new head starts afresh.
+        // If Mergify still holds the new head queued (e.g. a push between reread
+        // and the queue command), record it so the admission audit takes it out.
+        if (pull.head?.sha !== entry.head) {
+          if (queueOn && labelled(pull, QUEUED_LABEL))
+            movedInQueue.set(number, entry.head);
+          delete queue[number];
+          save();
+          continue;
+        }
+        if (entry.dequeued && labelled(pull, QUEUED_LABEL)) {
+          // The lead queued the head again (a flake): judged as anyone's queue entry.
+          queue[number] = {
+            head: entry.head,
+            at: now.toISOString(),
+            acked: true,
+            adopted: true,
+          };
+          save();
+          continue;
+        }
+        if (entry.dequeued) {
+          deliverDequeue(number, entry, pull);
+          continue;
+        }
+        // Switched off, a head the queue does not hold is the merge job's again;
+        // one it holds stays tracked for its landing.
+        if (!queueOn) {
+          if (!labelled(pull, QUEUED_LABEL)) {
+            delete queue[number];
+            save();
+          }
+          continue;
+        }
+        // A freeze's hold (current or just lifted), or the lead's hold on a
+        // queued head, took it out: admitted afresh once lifted.
+        if (
+          lifted.has(number) ||
+          held.includes(pull.number) ||
+          (entry.acked && labelled(pull, project.holdLabel))
+        ) {
+          delete queue[number];
+          save();
+          continue;
+        }
+        // The answer is the queue labelling this pull request after this
+        // command: a label left from an earlier head is not one.
+        const since = Date.parse(entry.at);
+        if (!entry.acked) {
+          const pages = api<QueueEvent[][]>(
+            `issues/${number}/events?per_page=100`,
+            true,
+          );
+          if (!Array.isArray(pages)) throw new Unreadable('events: not a list');
+          if (
+            pages
+              .flat()
+              .some(
+                (event) =>
+                  event?.event === 'labeled' &&
+                  event.label?.name === QUEUED_LABEL &&
+                  event.actor?.login === queueRules.bot &&
+                  Date.parse(String(event.created_at)) >= since - 60_000,
+              )
+          ) {
+            entry.acked = true;
+            delete entry.retryDue;
+            save();
+          }
+        }
+        if (labelled(pull, QUEUED_LABEL)) {
+          if (entry.acked && !entry.adopted)
+            once(
+              `queued:${number}:${entry.head}`,
+              queueNotices.queued(url, entry.head, project.base),
+              ownerOf(pull.body),
+            );
+          if (entry.acked) continue;
+        }
+        if (!labelled(pull, QUEUED_LABEL)) {
+          const pages = api<BotComment[][]>(
+            `issues/${number}/comments?since=${new Date(since - 60_000).toISOString()}&per_page=100`,
+            true,
+          );
+          if (!Array.isArray(pages))
+            throw new Unreadable('comments: not a list');
+          const reply = botReply(
+            pages.flat(),
+            queueRules.bot,
+            since,
+            entry.comment,
+          );
+          if (reply.kind === 'dequeued') {
+            entry.acked = true;
+            delete entry.retryDue;
+            entry.dequeued = { at: now.toISOString(), reason: reply.reason };
+            dequeues[number] = (dequeues[number] ?? 0) + 1;
+            save();
+            say(`#${number}: left the merge queue (${reply.reason})`);
+            deliverDequeue(number, entry, pull);
+            continue;
+          }
+          if (entry.acked) continue;
+        }
+        if (now.getTime() - since < ACK_MS) continue;
+        // The retry is an admission like the first: the pass below posts it
+        // only if the head still passes every rule.
+        if (!entry.retried && !entry.retryDue) {
+          entry.retryDue = true;
+          save();
+        }
+        if (entry.reported) continue;
+        if (deps.notifyDesk?.(unansweredNotice(url, entry.comment))) {
+          entry.reported = true;
+          save();
+        } else {
+          failed = true;
+          say(`#${number}: could not tell the desk of the unanswered command`);
+        }
+      } catch (error) {
+        if (!(error instanceof Unreadable)) throw error;
+        failed = true;
+        say(`#${number}: could not read its queue entry: ${error.message}`);
+      }
+    }
+  }
+  /**
+   * A pull request in the queue whose admission does not hold on its head:
+   * the pass takes it out. One it admitted tells its owner; one somebody else
+   * queued (or whose head moved since admission) is an incident.
+   */
+  const unadmit = (
+    pull: Pull,
+    number: number,
+    head: string,
+    at: string,
+    why: string,
+    movedFrom?: string,
+  ) => {
+    tell(number, `${at}: in the merge queue, but ${why}: dequeue`);
+    if (!merges) return;
+    const key = `${number}:${head}`;
+    // Until Mergify has taken it out, a later pass still sees it queued.
+    const ours =
+      !movedFrom &&
+      (alerts[`taken:${key}`] !== undefined ||
+        (queue[number]?.head === head && !queue[number]!.adopted));
+    if (!alerts[`dequeue:${key}`]) {
+      if (comment(number, DEQUEUE_COMMAND) === null) {
+        failed = true;
+        say(`#${number}: could not post ${DEQUEUE_COMMAND}, will retry`);
+        return;
+      }
+      alerts[`dequeue:${key}`] = now.toISOString();
+      if (ours) alerts[`taken:${key}`] = now.toISOString();
+      delete queue[number];
+      save();
+    }
+    if (!ours) {
+      const noticeKey = movedFrom ? `movedInQueue:${key}` : `unadmitted:${key}`;
+      const noticeMessage = movedFrom
+        ? queueNotices.movedInQueue(pullUrl(number), movedFrom, head)
+        : queueNotices.unadmitted(pullUrl(number), head, why);
+      if (once(noticeKey, noticeMessage) !== true) {
+        pendingNotices[noticeKey] = {
+          key: noticeKey,
+          message: noticeMessage,
+          at: now.toISOString(),
+        };
+        save();
+      }
+      return;
+    }
+    const ownerKey = `withdrawn:${key}`;
+    const ownerlessKey = `ownerless:withdrawn:${key}`;
+    const message = queueNotices.withdrawn(pullUrl(number), head, why);
+    const ownerlessMessage = queueNotices.ownerless(message);
+    const owner = ownerOf(pull.body);
+    if (
+      !deliverToOwnerOrDesk(
+        ownerKey,
+        ownerlessKey,
+        message,
+        ownerlessMessage,
+        owner,
+      )
+    ) {
+      pendingNotices[ownerKey] = {
+        key: ownerKey,
+        message,
+        owner,
+        ownerlessKey,
+        ownerlessMessage,
+        at: now.toISOString(),
+      };
+      save();
+    }
+  };
 
   const refusals = (state.refusals[repo] ??= {});
   for (const number of Object.keys(refusals)) {
@@ -932,15 +2234,14 @@ export function factoryMerge(deps: MergeDeps): {
   const openNumbers = new Set(pulls.map((pull) => String(pull.number)));
   for (const number of Object.keys(reviewHeads))
     if (!openNumbers.has(number)) delete reviewHeads[number];
-  const refreshReviewers = (['g5', 'g6'] as const).map((role) => ({
-    role,
-    name: project.reviewers.find(({ name }) => name.toLowerCase() === role)
-      ?.name,
-  }));
+  const refreshReviewers = (['g5', 'g6'] as const).flatMap((role) => {
+    const reviewer = project.reviewers.find(
+      ({ name }) => name.toLowerCase() === role,
+    );
+    return reviewer ? [{ role, reviewer }] : [];
+  });
   const canRefresh =
-    merges &&
-    reviewsEnabled(paths) &&
-    refreshReviewers.every(({ name }) => name);
+    merges && reviewsEnabled(paths) && refreshReviewers.length > 0;
   const refuse = (
     pull: Pull,
     head: string,
@@ -1015,21 +2316,24 @@ export function factoryMerge(deps: MergeDeps): {
   };
 
   const notifyUpdated = (updated: BranchPending) => {
-    if (!updated.owner) return;
+    if (!updated.owner || updated.delivered) return;
     const sent = deps.notify?.(
       updated.owner,
       `https://github.com/${repo}/pull/${updated.number} branch updated to ${short(updated.head)} with ${project.base}. The factory is waiting for CI.`,
     );
-    if (sent === true || sent === 'absent') delete updated.owner;
+    if (sent === true || sent === 'absent') updated.delivered = true;
   };
-  const pending = state.pending[repo];
-  // Let the updated branch finish its first CI run before advancing another
-  // PR. A red run, new head, withdrawal, or overdue run releases the pass.
-  const waiting =
-    pending && now.getTime() - Date.parse(pending.at) < UPDATED_CI_WAIT_MS
-      ? pending
-      : undefined;
-  delete state.pending[repo];
+  const pending = (state.pending[repo] ??= {});
+  for (const [key, entry] of Object.entries(pending)) {
+    const current = pulls.find((pull) => String(pull.number) === key);
+    if (
+      !current ||
+      pullProblem(project, current, undefined, forks) !== null ||
+      current.head?.sha !== entry.head ||
+      !(now.getTime() - Date.parse(entry.at) < UPDATED_CI_WAIT_MS)
+    )
+      delete pending[key];
+  }
   pulls.sort((a, b) => {
     if (a.created_at && b.created_at && a.created_at !== b.created_at)
       return a.created_at.localeCompare(b.created_at);
@@ -1042,6 +2346,12 @@ export function factoryMerge(deps: MergeDeps): {
   const tell = (number: number, line: string) => {
     said[number] = line;
     if (!keeps || state.said[number] !== line) say(line);
+  };
+  /** Fails the pass and says why, even when an earlier pass said the same. */
+  const failTell = (number: number, line: string) => {
+    failed = true;
+    said[number] = line;
+    say(line);
   };
   const trees = new Map<string, { tree?: unknown; truncated?: unknown }>();
   const tree = (sha: string) => {
@@ -1085,70 +2395,234 @@ export function factoryMerge(deps: MergeDeps): {
     return known;
   };
 
+  interface UpdateCandidate {
+    pull: Pull;
+    number: number;
+    head: string;
+    at: string;
+    base: string;
+    branch: string;
+    change: Comparison;
+    reviewed: { head: string; change: ChangedFile[] }[];
+    carry: (atHead: string) => string[];
+  }
+  const updateCandidates: UpdateCandidate[] = [];
+
   let judged = 0;
   for (const pull of pulls) {
     const number = Number(pull.number);
     if (!Number.isSafeInteger(number) || number <= 0) continue;
     const head = String(pull.head?.sha ?? '');
     const at = `#${number} at ${short(head) || '?'}`;
-    const problem = pullProblem(project, pull);
+    // The queue's own draft pull requests are its business (bot author required).
+    if (
+      queueRules &&
+      pull.user?.login === queueRules.bot &&
+      String(pull.head?.ref).startsWith(queueRules.branchPrefix)
+    )
+      continue;
+    const problem = pullProblem(project, pull, undefined, forks);
     if (problem) {
+      if (
+        queueRules &&
+        queueOn &&
+        labelled(pull, QUEUED_LABEL) &&
+        pull.head?.repo?.full_name !== project.repo
+      ) {
+        unadmit(pull, number, head, at, problem);
+        continue;
+      }
       resolveRefusal(number);
       tell(number, `${at}: not merged, ${problem}`);
       continue;
     }
+    const movedFrom = movedInQueue.get(String(number));
+    if (movedFrom) {
+      unadmit(
+        pull,
+        number,
+        head,
+        at,
+        `head moved from ${short(movedFrom)} to ${short(head)} since admission`,
+        movedFrom,
+      );
+      continue;
+    }
+    const entry = queue[number]?.head === head ? queue[number] : undefined;
+    if (entry?.dequeued) {
+      resolveRefusal(number);
+      tell(
+        number,
+        `${at}: not queued, it left the merge queue (${entry.dequeued.reason}); waiting for a new head`,
+      );
+      continue;
+    }
+    if (
+      queueRules &&
+      queueOn &&
+      entry?.acked &&
+      !labelled(pull, QUEUED_LABEL)
+    ) {
+      resolveRefusal(number);
+      tell(
+        number,
+        `${at}: not queued, it left the merge queue; waiting for a new head`,
+      );
+      continue;
+    }
+    // In the queue (the job's or somebody else's): the pass only checks that
+    // its admission still holds. With the switch off, only the queue's label counts.
+    const inQueue =
+      queueRules !== undefined &&
+      (labelled(pull, QUEUED_LABEL) ||
+        (queueOn && entry !== undefined && !entry.dequeued && !entry.retryDue));
+    if (!inQueue && deferred.has(number)) {
+      tell(number, `${at}: not merged, owner marker repair deferred`);
+      continue;
+    }
+    if (inQueue && (!queueOn || freezeState.kind === 'on')) {
+      resolveRefusal(number);
+      tell(
+        number,
+        `${at}: not merged, it is in the merge queue${freezeState.kind === 'on' ? ', which is frozen' : ''}`,
+      );
+      continue;
+    }
+    if (
+      inQueue &&
+      entry?.checked !== undefined &&
+      entry.checked !== '' &&
+      entry.checked === pull.updated_at
+    ) {
+      resolveRefusal(number);
+      tell(
+        number,
+        labelled(pull, QUEUED_LABEL)
+          ? `${at}: in the merge queue`
+          : `${at}: waiting for the merge queue to answer`,
+      );
+      continue;
+    }
+    if (!inQueue && frozen) {
+      resolveRefusal(number);
+      tell(number, `${at}: not queued, the merge queue is frozen`);
+      continue;
+    }
     // After a merge the base has moved: the rest wait for their own merge of it.
-    if (merged !== null) {
+    if (!inQueue && merged !== null) {
       tell(
         number,
         `${at}: not merged, ${project.base} moved (#${merged} merged)`,
       );
       continue;
     }
-    if (advanced !== null) {
-      tell(
-        number,
-        `${at}: not merged, waiting after #${advanced}'s branch update`,
-      );
-      continue;
-    }
+    const waiting = pending[number];
+    const listedOwner = ownerOf(pull.body) ?? undefined;
     if (
+      !inQueue &&
       merges &&
-      waiting?.number === number &&
-      waiting.head === head &&
-      waiting.owner === ownerOf(pull.body)
-    )
-      notifyUpdated(waiting);
-    if (judged >= PULLS_PER_PASS) {
-      said[number] = state.said[number] ?? '';
-      continue;
+      waiting?.head === head &&
+      listedOwner &&
+      (!waiting.delivered || waiting.owner !== listedOwner)
+    ) {
+      try {
+        const latest = api<Pull>(`pulls/${number}`);
+        if (
+          latest.number !== number ||
+          pullProblem(project, latest, undefined, forks) ||
+          latest.head?.sha !== head ||
+          latest.head.ref !== pull.head?.ref
+        ) {
+          tell(
+            number,
+            `${at}: not merged, pull request changed before branch-update notice`,
+          );
+          continue;
+        }
+        if (!repairPullOwner(latest, number)) {
+          tell(number, `${at}: not merged, owner marker repair deferred`);
+          continue;
+        }
+        const markers = readOwnerMarkers(latest.body ?? '');
+        if (!markers.malformed && markers.owner) {
+          if (waiting.owner !== markers.owner) {
+            waiting.owner = markers.owner;
+            waiting.delivered = false;
+          }
+          notifyUpdated(waiting);
+        }
+        pull.body = latest.body;
+        pull.updated_at = latest.updated_at;
+      } catch (error) {
+        if (!(error instanceof Unreadable)) throw error;
+        failTell(number, `${at}: not merged, could not read ${error.message}`);
+        continue;
+      }
     }
-    judged += 1;
+    if (!inQueue) {
+      if (judged >= PULLS_PER_PASS) {
+        said[number] = state.said[number] ?? '';
+        continue;
+      }
+      judged += 1;
+    }
     const updated = String(pull.updated_at ?? '');
     const kept = state.reviews[number];
     if (
+      !inQueue &&
       kept &&
       kept.updated === updated &&
       now.getTime() - Date.parse(kept.at) < REVIEWS_KEPT_MS
     ) {
+      delete pending[number];
       tell(number, `${at}: not merged, ${kept.reason}`);
       continue;
     }
     delete state.reviews[number];
     try {
+      const readChecks = () => {
+        let checks: string | null = null;
+        let awaitingCi = false;
+        for (const check of project.requiredChecks) {
+          const runs = api<{ check_runs?: CheckRun[] }>(
+            `commits/${head}/check-runs?check_name=${encodeURIComponent(check.name)}&filter=all&per_page=100`,
+          ).check_runs;
+          if (!Array.isArray(runs))
+            throw new Unreadable('check runs: not a list');
+          const latest = latestCheck(check, runs, head);
+          checks = checkRunProblem(check, latest, head);
+          if (checks) {
+            awaitingCi = latest?.status !== 'completed';
+            break;
+          }
+        }
+        // The installation's own contract runs, while switched on (contract-runs.ts).
+        if (!checks && existsSync(join(paths.root, CONTRACT_RUNS_SWITCH))) {
+          const targets = (
+            deps.contractTargets ?? (() => contractTargets(run, project.repo))
+          )();
+          const contract = contractProblem(
+            readContractState(paths.root),
+            head,
+            contractPlan(pull.body ?? '', targets),
+          );
+          if (contract) {
+            checks = contract.problem;
+            awaitingCi = contract.awaiting;
+          }
+        }
+        return { checks, awaitingCi };
+      };
       const pages = api<{ user?: { login?: string }; body?: string }[][]>(
         `issues/${number}/comments?per_page=100`,
         true,
       );
       if (!Array.isArray(pages)) throw new Unreadable('comments: not a list');
-      const found = verdicts(
-        project,
-        number,
-        pages.flat().map((comment) => ({
-          login: comment.user?.login,
-          body: String(comment.body ?? ''),
-        })),
-      );
+      const comments = pages.flat().map((comment) => ({
+        login: comment.user?.login,
+        body: String(comment.body ?? ''),
+      }));
+      const found = verdicts(project, number, comments);
       // The reviewers every change needs, before any other request.
       const verdict = project.reviewers
         .filter((reviewer) => !reviewer.needed)
@@ -1157,65 +2631,78 @@ export function factoryMerge(deps: MergeDeps): {
         )
         .find((reason) => reason !== null);
       if (verdict) {
+        delete pending[number];
         resolveRefusal(number);
         state.reviews[number] = {
           updated,
           at: now.toISOString(),
           reason: verdict,
         };
-        tell(number, `${at}: not merged, ${verdict}`);
+        if (inQueue) unadmit(pull, number, head, at, verdict);
+        else tell(number, `${at}: not merged, ${verdict}`);
         continue;
       }
-      let checks: string | null = null;
-      let awaitingCi = false;
-      for (const check of project.requiredChecks) {
-        const runs = api<{ check_runs?: CheckRun[] }>(
-          `commits/${head}/check-runs?check_name=${encodeURIComponent(check.name)}&filter=all&per_page=100`,
-        ).check_runs;
-        if (!Array.isArray(runs))
-          throw new Unreadable('check runs: not a list');
-        const latest = latestCheck(check, runs, head);
-        checks = checkRunProblem(check, latest, head);
+      if (!inQueue) {
+        const { checks, awaitingCi } = readChecks();
         if (checks) {
-          awaitingCi = latest?.status !== 'completed';
-          break;
+          resolveRefusal(number);
+          if (!awaitingCi) delete pending[number];
+          tell(number, `${at}: not merged, ${checks}`);
+          continue;
         }
       }
-      if (checks) {
-        resolveRefusal(number);
-        if (awaitingCi && waiting?.number === number && waiting.head === head) {
-          state.pending[repo] = waiting;
-          advanced = number;
-        }
-        tell(number, `${at}: not merged, ${checks}`);
+      delete pending[number];
+      const change = compare(head);
+      if (!change) {
+        const reason = `GitHub would not compare it with ${project.base}`;
+        if (inQueue) unadmit(pull, number, head, at, reason);
+        else tell(number, `${at}: not merged, ${reason}`);
         continue;
       }
+      const fork = fromFork(project, pull);
+      // GitHub's own answer to which issues it closes, at this head, against
+      // the lead's links; a fork's own commit messages never land.
+      const closes = fork
+        ? (forkTextProblem(pull) ??
+          forkClosingProblem(
+            readClosingIssues(run, project.repo, number, head),
+            forkLinksOrNone(String(number)),
+            landingRules?.issueRepo ?? project.repo,
+          ))
+        : null;
+      if (closes) {
+        if (inQueue) unadmit(pull, number, head, at, closes);
+        else tell(number, `${at}: not merged, ${closes}`);
+        continue;
+      }
+      const needs = (reviewer: Reviewer) =>
+        fork ? forkNeeds(reviewer) : neededFor(reviewer, change.files);
       if (reviewHeads[number] === head) {
-        const outstanding = refreshReviewers
-          .map(({ role, name }) => ({
+        const requiredRefresh = refreshReviewers.filter(
+          ({ reviewer }) => needs(reviewer) !== null,
+        );
+        const outstanding = requiredRefresh
+          .map(({ role, reviewer }) => ({
             role,
-            verdict: name ? found.get(name) : undefined,
+            verdict: found.get(reviewer.name),
           }))
           .filter(({ verdict }) => verdict?.head !== head || !verdict.approves);
-        if (outstanding.length) {
+        if (!requiredRefresh.length) {
+          delete reviewHeads[number];
+          save();
+        } else if (outstanding.length) {
           resolveRefusal(number);
-          if (
-            waiting?.number === number &&
-            waiting.head === head &&
-            outstanding.every(({ verdict }) => verdict?.head !== head)
-          ) {
-            state.pending[repo] = waiting;
-            advanced = number;
+          const waitingFor = `waiting for fresh ${outstanding.map(({ role }) => role.toUpperCase()).join(' and ')} approval`;
+          if (inQueue) {
+            unadmit(pull, number, head, at, waitingFor);
+            continue;
           }
-          tell(
-            number,
-            `${at}: not merged, waiting for fresh ${outstanding.map(({ role }) => role.toUpperCase()).join(' and ')} approval`,
-          );
+          tell(number, `${at}: not merged, ${waitingFor}`);
           if (canRefresh) {
             const fresh = api<Pull>(`pulls/${number}`);
             if (
               fresh.number === number &&
-              !pullProblem(project, fresh) &&
+              !pullProblem(project, fresh, undefined, forks) &&
               fresh.head?.sha === head &&
               fresh.updated_at === pull.updated_at
             ) {
@@ -1259,25 +2746,33 @@ export function factoryMerge(deps: MergeDeps): {
           continue;
         }
       }
-      const change = compare(head);
-      if (!change) {
-        tell(
-          number,
-          `${at}: not merged, GitHub would not compare it with ${project.base}`,
-        );
-        continue;
-      }
-      const baseRefusal = baseProblem(project, change, head);
+      // The queue tests a head on the current base itself, so only an empty
+      // change keeps it out (a head the base already has, moved on or not); a
+      // conflict is read before admission.
+      const baseRefusal = queueOn
+        ? change.status === 'ahead' || change.status === 'diverged'
+          ? null
+          : `${short(head)} changes nothing`
+        : baseProblem(project, change, head);
       const refused: { reviewer: string; reason: string }[] = [];
       const approvedBy: { reviewer: string; head: string }[] = [];
       const reviewed = [{ head, change: change.files }];
       for (const reviewer of project.reviewers) {
-        const needed = neededFor(reviewer, change.files);
+        const needed = needs(reviewer);
         if (needed === null) continue;
         const given = found.get(reviewer.name);
         const verdict = verdictProblem(reviewer, given, head, needed);
         if (verdict) {
           refused.push({ reviewer: reviewer.name, reason: verdict });
+          continue;
+        }
+        // A fork's approval counts on its exact head alone: a carry would read
+        // and merge the fork's objects on this machine.
+        if (fork && given!.head !== head) {
+          refused.push({
+            reviewer: reviewer.name,
+            reason: `a fork's approval counts only on its exact head, not ${short(given!.head)}`,
+          });
           continue;
         }
         const approved = given!.head;
@@ -1319,6 +2814,34 @@ export function factoryMerge(deps: MergeDeps): {
         approvedBy.flatMap(({ reviewer, head }) =>
           head === atHead ? [] : [`${reviewer} carried from ${short(head)}`],
         );
+      // An approval that lists fold-in items holds its exact head out of the
+      // queue, and out of a branch update that would stand in for the push,
+      // until a newer head or the lead's release (fold-in-hold.ts).
+      const foldIns = inQueue
+        ? []
+        : pendingFoldIns(
+            [...found].map(([reviewer, verdict]) => ({
+              reviewer,
+              head: verdict.head,
+              word: verdict.approves ? 'APPROVE' : verdict.word,
+              ...(verdict.foldIns ? { foldIns: verdict.foldIns } : {}),
+              ...(verdict.foldInsDeferred
+                ? { foldInsDeferred: true as const }
+                : {}),
+            })),
+            head,
+          );
+      if (!refused.length && foldIns.length) {
+        resolveRefusal(number);
+        tell(number, `${at}: not merged, ${foldInReason(foldIns)}`);
+        if (merges)
+          once(
+            `fold-ins:${number}:${head}`,
+            foldInNotice(number, head, foldIns),
+            ownerOf(pull.body) ?? null,
+          );
+        continue;
+      }
       const base = change.base_commit?.sha;
       const branch = pull.head?.ref;
       if (
@@ -1339,86 +2862,27 @@ export function factoryMerge(deps: MergeDeps): {
           );
           continue;
         }
-        let current: Pull | undefined;
-        // The pull endpoint can retain an old base SHA. The updater checks
-        // the compare endpoint's base SHA directly against the Git ref.
-        const readCurrent = () => {
-          const fresh = api<Pull>(`pulls/${number}`);
-          current =
-            fresh.number === number &&
-            !pullProblem(project, fresh) &&
-            fresh.head?.sha === head &&
-            fresh.head.ref === branch &&
-            fresh.updated_at === pull.updated_at
-              ? fresh
-              : undefined;
-          return current !== undefined;
-        };
-        const update = updateFactoryBranch({
-          run,
-          project,
-          scratch: deps.scratch ?? process.env.FACTORY_SCRATCH,
+        updateCandidates.push({
+          pull,
+          number,
+          head,
+          at,
           base,
           branch,
-          head,
-          // The head's own side is read with its objects only now.
-          reviewed: reviewed.map((side) =>
-            side.head === head
-              ? { head, change: withObjects(head, change).files }
-              : side,
-          ),
-          current: readCurrent,
-          retryable: serverError,
-          beforeReviewPush: canRefresh
-            ? (next) => {
-                reviewHeads[number] = next;
-                save();
-              }
-            : undefined,
+          change,
+          reviewed,
+          carry,
         });
-        if (update.kind === 'updated') {
-          delete refusals[number];
-          advanced = number;
-          const updated = {
-            owner: ownerOf(current?.body) ?? undefined,
-            number,
-            head: update.head,
-            at: now.toISOString(),
-          };
-          state.pending[repo] = updated;
-          save();
-          notifyUpdated(updated);
-          const nextSteps = update.needsReview
-            ? ['waiting for CI and fresh reviews']
-            : [...carry(update.head), 'waiting for CI'];
-          tell(
-            number,
-            `${at}: updated branch to ${short(update.head)}, ${nextSteps.join(', ')}`,
-          );
-        } else {
-          if (update.attemptedPush) advanced = number;
-          if (
-            update.kind === 'conflict' ||
-            update.kind === 'approval' ||
-            update.kind === 'push'
-          ) {
-            if (readCurrent()) {
-              const files = update.overlappingFiles ?? [];
-              const overlap = files.length
-                ? `Overlapping files include ${files.join(', ')}.`
-                : 'No overlapping files could be listed.';
-              refuse(current!, head, update.kind, {
-                branchUpdate: true,
-                message: `https://github.com/${repo}/pull/${number} at ${head} could not update its branch. Reason: ${update.detail}. ${overlap} ${refusalActions[update.kind]}`,
-              });
-            } else delete refusals[number];
-          } else if (update.kind === 'stale') {
-            delete refusals[number];
-          }
-          if (update.kind === 'unreadable' || update.kind === 'push')
-            failed = true;
-          tell(number, `${at}: not updated, ${update.detail}`);
-        }
+        continue;
+      }
+      if (inQueue && refused.length) {
+        unadmit(
+          pull,
+          number,
+          head,
+          at,
+          refused.map(({ reason }) => reason).join('; '),
+        );
         continue;
       }
       if (baseRefusal || refused.length) {
@@ -1454,15 +2918,19 @@ export function factoryMerge(deps: MergeDeps): {
             continue;
           }
           const fresh = api<Pull>(`pulls/${number}`);
+          if (!repairPullOwner(fresh, number)) {
+            tell(number, `${at}: not merged, owner marker repair deferred`);
+            continue;
+          }
           if (
             fresh.number === number &&
-            !pullProblem(project, fresh) &&
+            !pullProblem(project, fresh, undefined, forks) &&
             fresh.head?.sha === head &&
             fresh.updated_at === pull.updated_at &&
             ownerOf(fresh.body) === ownerOf(pull.body)
           ) {
             const reason =
-              change.status === 'identical'
+              change.status === 'identical' || (queueOn && baseRefusal !== null)
                 ? 'identical'
                 : !baseRefusal
                   ? 'missing-reviews'
@@ -1478,26 +2946,118 @@ export function factoryMerge(deps: MergeDeps): {
       }
       resolveRefusal(number);
       const why = [
-        `${approvedBy.map(({ reviewer }) => reviewer).join(' and ')} approved`,
+        approvedBy.length
+          ? `${approvedBy.map(({ reviewer }) => reviewer).join(' and ')} approved`
+          : 'no review required',
         ...carry(head),
         `${project.requiredChecks.map((check) => check.name).join(', ')} green`,
-        `contains ${project.base}`,
+        ...(existsSync(join(paths.root, CONTRACT_RUNS_SWITCH))
+          ? ['contract runs passed']
+          : []),
+        ...(queueOn ? [] : [`contains ${project.base}`]),
       ].join(', ');
+      if (inQueue) {
+        const { checks } = readChecks();
+        if (checks) {
+          tell(
+            number,
+            labelled(pull, QUEUED_LABEL)
+              ? `${at}: in the merge queue, ${checks}`
+              : `${at}: waiting for the merge queue to answer`,
+          );
+          continue;
+        }
+        // Still admissible: one it did not queue (a lead's command) is adopted.
+        if (merges) {
+          queue[number] = entry ?? {
+            head,
+            at: now.toISOString(),
+            acked: true,
+            adopted: true,
+          };
+          queue[number].checked = String(pull.updated_at ?? '');
+          save();
+        }
+        tell(
+          number,
+          labelled(pull, QUEUED_LABEL)
+            ? `${at}: in the merge queue (${why})`
+            : `${at}: waiting for the merge queue to answer`,
+        );
+        continue;
+      }
       if (!merges) {
         tell(
           number,
-          `${at}: would merge (${why})${deps.write ? '; factory-merge.on is not there' : ''}`,
+          `${at}: would ${queueOn ? 'queue' : 'merge'} (${why})${deps.write ? '; factory-merge.on is not there' : ''}`,
         );
         continue;
       }
       // The list may be a minute old: the pull request is read once more.
-      const reread = api<Pull>(`pulls/${number}`);
+      let reread = api<Pull>(`pulls/${number}`);
       const again =
-        pullProblem(project, reread) ??
+        pullProblem(project, reread, undefined, forks) ??
         (reread.head?.sha !== head ? 'its head moved' : null);
       if (again) {
         delete refusals[number];
         tell(number, `${at}: not merged, ${again}`);
+        continue;
+      }
+      if (!repairPullOwner(reread, number)) {
+        tell(number, `${at}: not merged, owner marker repair deferred`);
+        continue;
+      }
+      if (queueOn) {
+        if (reread.mergeable === false) {
+          tell(
+            number,
+            `${at}: not queued, merging ${project.base} would conflict`,
+          );
+          refuse(reread, head, 'conflict', { branchUpdate: true });
+          continue;
+        }
+        if (reread.mergeable !== true) {
+          tell(
+            number,
+            `${at}: not queued, GitHub has not yet worked out whether it merges cleanly`,
+          );
+          continue;
+        }
+        // Kept before the command, so a lost answer cannot post a second one.
+        const prior = entry?.retryDue ? entry : undefined;
+        queue[number] = {
+          head,
+          at: now.toISOString(),
+          ...(prior && { retried: true, reported: prior.reported }),
+        };
+        // A head taken out before and admitted again is followed afresh.
+        for (const kind of [
+          'dequeue',
+          'taken',
+          'withdrawn',
+          'ownerless:withdrawn',
+          'unadmitted',
+          'movedInQueue',
+        ])
+          delete alerts[`${kind}:${number}:${head}`];
+        for (const kind of ['withdrawn', 'unadmitted', 'movedInQueue'])
+          delete pendingNotices[`${kind}:${number}:${head}`];
+        save();
+        const posted = postComment(number, QUEUE_COMMAND);
+        if ('error' in posted) {
+          if (prior) queue[number] = prior;
+          else delete queue[number];
+          save();
+          failTell(
+            number,
+            `${at}: not queued, GitHub did not confirm the queue command: ${posted.error}`,
+          );
+          continue;
+        }
+        queue[number].comment = posted.id;
+        delete refusals[number];
+        save();
+        tell(number, `${at}: ${prior ? 'queued again' : 'queued'} (${why})`);
         continue;
       }
       if (landingRules) {
@@ -1528,9 +3088,14 @@ export function factoryMerge(deps: MergeDeps): {
           break;
         }
         moved =
-          pullProblem(project, fresh) ??
+          pullProblem(project, fresh, undefined, forks) ??
           (fresh.head?.sha !== head ? 'its head moved' : null);
         if (moved) break;
+        if (!repairPullOwner(fresh, number)) {
+          moved = 'owner marker repair deferred';
+          break;
+        }
+        reread = fresh;
         result = attempt();
         tries += 1;
       }
@@ -1540,10 +3105,9 @@ export function factoryMerge(deps: MergeDeps): {
         continue;
       }
       if (result.code !== 0 && !landedAnyway) {
-        failed = true;
         const why = firstLine(result.stderr);
         const ours = serverError(result);
-        tell(
+        failTell(
           number,
           `${at}: merge refused by GitHub${ours ? ` (an error on GitHub's side, ${tries} tries)` : ''}: ${why}`,
         );
@@ -1556,24 +3120,259 @@ export function factoryMerge(deps: MergeDeps): {
           });
         } else {
           delete refusals[number];
-          if (owner && state.told[number] !== head) {
+          if (
+            owner &&
+            (state.told[number]?.head !== head ||
+              state.told[number]?.owner !== owner)
+          ) {
             const sent = deps.notify?.(
               owner,
               `${pullUrl} at ${short(head)} is approved and green, but GitHub failed the merge on its side (${why}). The factory tries again on its next pass, every ${PASS_EVERY_MS / 60_000} minutes, and messages you when it lands. Nothing for you to do: do not watch the factory's logs or GitHub for it.`,
             );
-            if (sent === true || sent === 'absent') state.told[number] = head;
+            if (sent === true || sent === 'absent')
+              state.told[number] = { head, owner };
           }
         }
         continue;
       }
       delete refusals[number];
       merged = number;
+      alerts[`closed:${number}`] = now.toISOString();
       tell(number, `${at}: merged (${why})`);
       if (landingRules) settle(String(number), followups[number]!, true);
     } catch (error) {
       if (!(error instanceof Unreadable)) throw error;
+      failTell(number, `${at}: not merged, could not read ${error.message}`);
+    }
+  }
+  if (merged !== null) {
+    for (const candidate of updateCandidates)
+      tell(
+        candidate.number,
+        `${candidate.at}: not merged, ${project.base} moved (#${merged} merged)`,
+      );
+  } else if (updateCandidates.length > 0) {
+    const configuredMax =
+      typeof project.branchUpdatesInFlight === 'number' &&
+      Number.isSafeInteger(project.branchUpdatesInFlight) &&
+      project.branchUpdatesInFlight >= 1
+        ? project.branchUpdatesInFlight
+        : DEFAULT_BRANCH_UPDATES_IN_FLIGHT;
+    const staticSlotCap =
+      typeof project.ciSlots === 'number' &&
+      Number.isSafeInteger(project.ciSlots) &&
+      project.ciSlots >= 1
+        ? project.ciSlots
+        : null;
+    let maxInFlight =
+      staticSlotCap !== null
+        ? Math.min(configuredMax, staticSlotCap)
+        : configuredMax;
+    const uncertainInFlight: number[] = [];
+    const inFlightNumbers = () =>
+      [
+        ...new Set([
+          ...Object.values(pending).map((entry) => entry.number),
+          ...uncertainInFlight,
+        ]),
+      ].sort((a, b) => a - b);
+    if (inFlightNumbers().length < maxInFlight) {
+      const reading = onlineCiSlots(run, repo);
+      if (reading.kind === 'slots') {
+        maxInFlight = Math.min(maxInFlight, reading.count);
+      } else if (reading.kind === 'fallback') {
+        say(`${reading.reason}; capping branch updates in flight to 1`);
+        maxInFlight = Math.min(maxInFlight, 1);
+      }
+    }
+    for (const candidate of updateCandidates) {
+      const { pull, number, head, at, base, branch, change, reviewed, carry } =
+        candidate;
+      const active = inFlightNumbers();
+      if (active.length >= maxInFlight) {
+        if (maxInFlight === 0) {
+          tell(number, `${at}: not updated, waiting for an online CI slot`);
+        } else {
+          const waitingText =
+            active.length === 1
+              ? `waiting after #${active[0]}'s branch update`
+              : `waiting after branch updates (${active.map((id) => `#${id}`).join(', ')})`;
+          tell(number, `${at}: not merged, ${waitingText}`);
+        }
+        continue;
+      }
+      try {
+        let current: Pull | undefined;
+        // The pull endpoint can retain an old base SHA. The updater checks
+        // the compare endpoint's base SHA directly against the Git ref.
+        const readCurrent = () => {
+          const fresh = api<Pull>(`pulls/${number}`);
+          current =
+            fresh.number === number &&
+            !pullProblem(project, fresh, undefined, forks) &&
+            fresh.head?.sha === head &&
+            fresh.head.ref === branch &&
+            repairPullOwner(fresh, number) &&
+            fresh.updated_at === pull.updated_at
+              ? fresh
+              : undefined;
+          return current !== undefined;
+        };
+        const update = updateFactoryBranch({
+          run,
+          project,
+          scratch: deps.scratch ?? process.env.FACTORY_SCRATCH,
+          base,
+          branch,
+          head,
+          // The head's own side is read with its objects only now.
+          reviewed: reviewed.map((side) =>
+            side.head === head
+              ? { head, change: withObjects(head, change).files }
+              : side,
+          ),
+          current: readCurrent,
+          retryable: serverError,
+          beforeReviewPush: canRefresh
+            ? (next) => {
+                reviewHeads[number] = next;
+                save();
+              }
+            : undefined,
+        });
+        if (update.kind === 'updated') {
+          delete refusals[number];
+          const updated: BranchPending = {
+            owner: ownerOf(current?.body) ?? undefined,
+            number,
+            head: update.head,
+            at: now.toISOString(),
+          };
+          pending[number] = updated;
+          save();
+          notifyUpdated(updated);
+          const nextSteps = update.needsReview
+            ? ['waiting for CI and fresh reviews']
+            : [...carry(update.head), 'waiting for CI'];
+          tell(
+            number,
+            `${at}: updated branch to ${short(update.head)}, ${nextSteps.join(', ')}`,
+          );
+        } else {
+          if (update.kind === 'unreadable' && update.attemptedPush)
+            uncertainInFlight.push(number);
+          if (
+            update.kind === 'conflict' ||
+            update.kind === 'approval' ||
+            update.kind === 'push'
+          ) {
+            if (readCurrent()) {
+              const files = update.overlappingFiles ?? [];
+              const overlap = files.length
+                ? `Overlapping files include ${files.join(', ')}.`
+                : 'No overlapping files could be listed.';
+              refuse(current!, head, update.kind, {
+                branchUpdate: true,
+                message: `https://github.com/${repo}/pull/${number} at ${head} could not update its branch. Reason: ${update.detail}. ${overlap} ${refusalActions[update.kind]}`,
+              });
+            } else delete refusals[number];
+          } else if (update.kind === 'stale') {
+            delete refusals[number];
+          }
+          if (update.kind === 'unreadable' || update.kind === 'push')
+            failTell(number, `${at}: not updated, ${update.detail}`);
+          else tell(number, `${at}: not updated, ${update.detail}`);
+        }
+      } catch (error) {
+        if (!(error instanceof Unreadable)) throw error;
+        failTell(number, `${at}: not merged, could not read ${error.message}`);
+      }
+    }
+  }
+  // Audit recent landings and settle any Mergify landing the pass did not
+  // track while open (e.g. lead-queued PRs or in-place merges before adoption):
+  // - While the queue is on, a landing of a head the pass did not admit is an
+  //   INCIDENT for the lead.
+  // - Any landing merged by the queue bot gets the same follow-up (closing
+  //   `Fixes:` issues and telling the owner) whether the switch is on or off.
+  if (merges && queueRules && (mode.kind === 'on' || landingRules)) {
+    try {
+      const closed = api<Pull[]>(
+        `pulls?state=closed&base=${encodeURIComponent(project.base)}&sort=updated&direction=desc&per_page=${AUDIT_PAGE}`,
+      );
+      if (!Array.isArray(closed)) throw new Unreadable('pulls: not a list');
+      for (const pull of closed) {
+        const landedAt = Date.parse(String(pull.merged_at ?? ''));
+        if (
+          !Number.isFinite(landedAt) ||
+          now.getTime() - landedAt > AUDIT_WINDOW_MS ||
+          (Number.isFinite(auditFloor) && landedAt < auditFloor)
+        )
+          continue;
+        const number = String(pull.number);
+        if (alerts[`closed:${number}`] || pendingLandingAlert.has(number))
+          continue;
+        const admitted = landedQueue[number]?.head ?? queue[number]?.head;
+        const bypassNeeded =
+          mode.kind === 'on' &&
+          landedAt >= mode.since &&
+          (admitted === undefined || admitted !== pull.head?.sha);
+        const alreadySettled =
+          landedQueue[number] !== undefined ||
+          followups[number] !== undefined ||
+          String(merged) === number;
+        if (!bypassNeeded && (alreadySettled || !landingRules)) {
+          alerts[`closed:${number}`] = now.toISOString();
+          save();
+          continue;
+        }
+        try {
+          // GitHub's closed-pulls list omits `merged_by`; read the single PR once.
+          const read =
+            pull.merged_by === undefined ||
+            (!alreadySettled &&
+              landingRules &&
+              pull.merged_by?.login === queueRules.bot)
+              ? api<Pull>(`pulls/${number}`)
+              : pull;
+          if (bypassNeeded) {
+            once(
+              `bypass:${number}`,
+              queueNotices.bypass(
+                pullUrl(number),
+                read.merge_commit_sha ?? pull.merge_commit_sha,
+                project.base,
+                read.merged_by?.login,
+              ),
+            );
+          }
+          if (
+            !alreadySettled &&
+            landingRules &&
+            read.merged === true &&
+            read.merged_by?.login === queueRules.bot
+          ) {
+            followups[number] ??= {};
+            save();
+            settle(number, followups[number]!, false, read);
+            say(`#${number}: landed through the merge queue`);
+          }
+          if (!bypassNeeded || alerts[`bypass:${number}`]) {
+            alerts[`closed:${number}`] = now.toISOString();
+            save();
+          }
+        } catch (error) {
+          if (!(error instanceof Unreadable)) throw error;
+          failed = true;
+          say(
+            `#${number}: could not audit the closed pull request: ${error.message}`,
+          );
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Unreadable)) throw error;
       failed = true;
-      tell(number, `${at}: not merged, could not read ${error.message}`);
+      say(`could not read the closed pull requests: ${error.message}`);
     }
   }
   for (const number of Object.keys(state.reviews))
@@ -1581,6 +3380,7 @@ export function factoryMerge(deps: MergeDeps): {
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
   state.said = said;
+  if (merged !== null) delete state.unowned[merged];
   save();
   return { lines, failed, merged };
 }

@@ -33,6 +33,7 @@ export function collectWatchHook(
     [resolve(context.paths.root), context.now.toISOString(), ...args],
     JSON.stringify(state),
   );
+  if (!answer) return { observations: [] };
   const result = answer.code === 0 ? hookRecord(answer.stdout) : null;
   if (
     !result ||

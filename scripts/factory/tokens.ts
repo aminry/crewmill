@@ -1,4 +1,4 @@
-// Token accounting by billing class (issue 3347), read from the transcripts
+// Token accounting by billing class, read from the transcripts
 // Claude Code writes for each session.
 //
 // Paseo gives dollars only. A transcript has every request's usage: uncached
@@ -221,12 +221,7 @@ export interface RequestTokens {
   output: number;
 }
 
-/** One request's list price in dollars, or null when the model has none here. */
-export function listPrice(model: string, tokens: RequestTokens): number | null {
-  const price = priceOf(model);
-  if (!price) return null;
-  const prompt = tokens.input + tokens.write5m + tokens.write1h + tokens.read;
-  const rates = price.long && prompt > price.long.over ? price.long : price;
+function priceAtRates(rates: Rates, tokens: RequestTokens): number {
   return (
     (tokens.input * rates.input +
       tokens.write5m * rates.cacheWrite5m +
@@ -235,6 +230,27 @@ export function listPrice(model: string, tokens: RequestTokens): number | null {
       tokens.output * rates.output) /
     1_000_000
   );
+}
+
+/** One request's list price in dollars, or null when the model has none here. */
+export function listPrice(model: string, tokens: RequestTokens): number | null {
+  const price = priceOf(model);
+  if (!price) return null;
+  const prompt = tokens.input + tokens.write5m + tokens.write1h + tokens.read;
+  const rates = price.long && prompt > price.long.over ? price.long : price;
+  return priceAtRates(rates, tokens);
+}
+
+/**
+ * Cumulative token list price on the standard rate card, or null when the model
+ * has none here: multi-turn session totals must not trigger per-request long-context tiers.
+ */
+export function standardListPrice(
+  model: string,
+  tokens: RequestTokens,
+): number | null {
+  const price = priceOf(model);
+  return price ? priceAtRates(price, tokens) : null;
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}T/;
@@ -479,7 +495,7 @@ function claudeFiles(
   return files;
 }
 
-// Codex (issue 3501). Codex writes one rollout per thread, under
+// Codex. Codex writes one rollout per thread, under
 // sessions/YYYY/MM/DD while it is live and archived_sessions/ once archived:
 // each response is a `token_usage_record` line with its `response_id`, the
 // thread's model is on its `turn_context` lines, and a subagent's thread (an
@@ -716,7 +732,7 @@ function codexRollouts(dirs: ContextDirs, from: number) {
   return new Map([...bySession].filter(([session]) => own.has(session)));
 }
 
-// Antigravity (issue 3501). The Antigravity CLI keeps one SQLite database per
+// Antigravity. The Antigravity CLI keeps one SQLite database per
 // conversation (a "cascade"), <cascade id>.db under ~/.gemini/antigravity-cli/
 // conversations (the IDE's under ~/.gemini/antigravity/conversations). Each
 // model call is a `gen_metadata` row, a protocol buffer: its field 1 holds the

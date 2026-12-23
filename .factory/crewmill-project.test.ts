@@ -1,0 +1,360 @@
+// This repository's own settings as a project of the factory
+// (.factory/project.yml) and its input command (scripts/ci/factory-input.ts).
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { expect, test } from 'vitest';
+import { parse } from 'yaml';
+import { testTempDir } from '../scripts/testing/temp-dir.ts';
+import { projectFixture } from '../scripts/factory/test/project-fixture.ts';
+import {
+  GITHUB_ACTIONS_APP_ID,
+  loadProjectFile,
+} from '../scripts/factory/project-file.ts';
+import { compiledReviewPolicy } from '../scripts/factory/review-policy.ts';
+import { LOCAL_PRODUCT_KEYS } from '../scripts/factory/local-settings.ts';
+import {
+  G6_MARKDOWN,
+  input,
+  needsG6,
+  REVIEW_POLICY_CLASSES,
+  REVIEW_POLICY_DEFAULT,
+} from '../scripts/ci/factory-input.ts';
+
+const root = resolve(import.meta.dirname, '..');
+const yaml = readFileSync(join(root, '.factory/project.yml'), 'utf8');
+const script = join(root, 'scripts/ci/factory-input.ts');
+
+// A job ignores a field its factory version does not know (issue 393), so a
+// check of this file itself rejects one: a misspelt field fails here.
+function load(text = yaml) {
+  return loadProjectFile(
+    projectFixture(testTempDir('crewmill-project-'), text),
+    undefined,
+    { unknownFields: 'reject' },
+  );
+}
+
+function run(...args: string[]) {
+  return spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      script,
+      ...args,
+    ],
+    { cwd: testTempDir('crewmill-input-'), encoding: 'utf8', timeout: 10_000 },
+  );
+}
+
+test('a field the factory does not know fails the check of this file', () => {
+  expect(() =>
+    loadProjectFile(
+      projectFixture(
+        testTempDir('crewmill-project-misspelt-'),
+        yaml.replace(/^task:$/m, 'task:\n  misspeltField: true'),
+      ),
+      undefined,
+      { unknownFields: 'reject' },
+    ),
+  ).toThrow('project.task contains an unknown field');
+  expect(yaml).toMatch(/^task:$/m);
+});
+
+test('the factory loads the project file as it loads any project', () => {
+  expect(load().product.repo).toBe('aminry/crewmill');
+});
+
+// The cutover to the public repository replaces one name everywhere
+// (docs/notes/going-public.md): no other repository name and no second spelling.
+// A fork's pull request takes Mergify's fork rule, which squashes it to its
+// title and number only, and the default rule takes only a branch of this
+// repository. Mergify's own `from-fork` tells them apart, so the file names no
+// repository and the cutover has nothing to replace there (going-public.md).
+test('the merge queue squashes a fork to its title alone and tells it apart without a repository name', () => {
+  const text = readFileSync(join(root, '.mergify.yml'), 'utf8');
+  expect(text).not.toMatch(
+    /head-repo-full-name|repository-(?:full-)?name|aminry\//,
+  );
+  const mergify = parse(text) as {
+    queue_rules: {
+      name: string;
+      queue_conditions: string[];
+      merge_conditions: unknown[];
+      merge_method?: string;
+      commit_message_format?: unknown;
+      commit_message_template?: unknown;
+    }[];
+  };
+  const [fork, own, ...rest] = mergify.queue_rules;
+  expect(rest).toEqual([]);
+  // First, so a bare queue command never routes a fork to the default rule.
+  expect(fork!.name).toBe('fork');
+  expect(fork!.queue_conditions).toContain('from-fork');
+  expect(own!.queue_conditions).toContain('-from-fork');
+  // The same conditions otherwise, so a fork waits on what a branch waits on.
+  const others = (rule: { queue_conditions: string[] }) =>
+    rule.queue_conditions.filter((one) => !/^-?from-fork$/.test(one));
+  expect(others(fork!)).toEqual(others(own!));
+  // And the same merge conditions, checked on the queue draft: the contract
+  // suites bind a fork's draft as they bind a branch's.
+  expect(fork!.merge_conditions).toEqual(own!.merge_conditions);
+  // `<title> (#<number>)` with no body and no trailer: no commit message, no
+  // body and no commit author of a fork reaches main. Mergify rejects the old
+  // commit_message_template key.
+  expect(fork!.merge_method).toBe('squash');
+  expect(fork!.commit_message_format).toEqual({
+    title: 'pr-title',
+    body: 'empty',
+  });
+  expect(fork!.commit_message_template).toBeUndefined();
+  expect(own!.commit_message_format).toBeUndefined();
+  expect(own!.commit_message_template).toBeUndefined();
+});
+
+test('the file names its repository only as the three repository fields', () => {
+  const config = load();
+  const repo = config.product.repo;
+  expect([config.factory.repo, config.factory.landing?.issueRepo]).toEqual([
+    repo,
+    repo,
+  ]);
+  // Every `<owner>/` reference: a second repository name would survive the
+  // cutover's replacement of this one.
+  const owner = config.product.owner;
+  const mentions = yaml
+    .split('\n')
+    .filter((line) => line.toLowerCase().includes(`${owner.toLowerCase()}/`));
+  expect(mentions.map((line) => line.trim())).toEqual([
+    `repo: ${repo}`,
+    `repo: ${repo}`,
+    `issueRepo: ${repo}`,
+  ]);
+  const flipped = load(yaml.replaceAll(repo, 'aminry/crewmill-next'));
+  expect([
+    flipped.product.repo,
+    flipped.factory.repo,
+    flipped.factory.landing?.issueRepo,
+  ]).toEqual([
+    'aminry/crewmill-next',
+    'aminry/crewmill-next',
+    'aminry/crewmill-next',
+  ]);
+});
+
+test('six platform and backend seats under a team of their own', () => {
+  const config = load();
+  expect(config.builderSeats.map(({ role, label }) => [role, label])).toEqual([
+    ['platform-a', 'platform'],
+    ['platform-b', 'platform'],
+    ['platform-c', 'platform'],
+    ['backend-a', 'backend'],
+    ['backend-b', 'backend'],
+    ['backend-c', 'backend'],
+  ]);
+  expect(config.task.maxBuilderSessions).toBe(6);
+  expect(config.project.team).toBe('crewmill');
+  expect(config.task.waveOrder).toEqual(['factory']);
+  expect(
+    config.task.capabilities
+      ?.flatMap(({ slots }) => slots)
+      .every((slot) => config.builderSeats.some(({ role }) => role === slot)),
+  ).toBe(true);
+});
+
+test('pull requests land through the factory merge job of this repository', () => {
+  const config = load();
+  expect(config.factory.repo).toBe(config.product.repo);
+  expect(config.factory.landing?.issueRepo).toBe(config.product.repo);
+  expect(config.factory.mergeQueue).toEqual({
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'FACTORY_MERGE_QUEUE',
+    value: 'mergify',
+    freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+  });
+  const workflow: { jobs: { result: { name: string } } } = parse(
+    readFileSync(
+      join(root, '.github/workflows', config.product.workflows.ci),
+      'utf8',
+    ),
+  );
+  expect(config.factory.requiredChecks.map(({ name }) => name)).toEqual([
+    workflow.jobs.result.name,
+    // Runs again on an edit of the title or body (public-text.yml).
+    'Public text',
+  ]);
+  expect(config.product.queueChecks).toEqual([workflow.jobs.result.name]);
+  // No project code runs but the input command; fleetSpendReport is read-only data.
+  expect(config.ops).toEqual({
+    scheduled: [],
+    watchProbes: [],
+    fleetSpendReport: 'fleet/spend.json',
+  });
+  // No check carries approvals here: a branch's workflow could publish one.
+  expect(config.product.reviewGates.appId).not.toBe(GITHUB_ACTIONS_APP_ID);
+  expect(config.product.reviewGates.appId).toBeLessThanOrEqual(2 ** 31 - 1);
+});
+
+test('a fix line names an issue of this repository', () => {
+  const config = load();
+  const { source, flags } = config.factory.landing!.fixLine;
+  const repo = config.product.repo;
+  const fixLine = new RegExp(source, flags);
+  expect(fixLine.exec('Fixes: issue 12')?.[1]).toBe('12');
+  // A repository-named line could close another repository's issue of the
+  // same number once development moves to the public repository.
+  for (const line of [
+    'Fixes: #12',
+    'Fixes: other#12',
+    'Fixes: issue 0',
+    'Fixes: issue 12 and 13',
+    `Fixes: ${repo.split('/')[1]}#12`,
+    `Fixes: ${repo}#12`,
+    'Fixes: crewmill#12',
+  ])
+    expect(fixLine.test(line)).toBe(false);
+});
+
+test('the input command asks for G6 exactly where the merge job does', () => {
+  const { review } = load();
+  const policy = compiledReviewPolicy(review);
+  expect(REVIEW_POLICY_DEFAULT).toEqual(review.policy?.default);
+  expect(
+    REVIEW_POLICY_CLASSES.map(({ name, paths, gates }) => ({
+      name,
+      paths: paths.map(({ source, flags }) => ({ source, flags })),
+      gates,
+    })),
+  ).toEqual(
+    review.policy?.classes.map(({ name, paths, gates }) => ({
+      name,
+      paths: paths.map(({ source, flags }) => ({
+        source: new RegExp(source, flags).source,
+        flags,
+      })),
+      gates,
+    })),
+  );
+  expect(G6_MARKDOWN).toEqual(review.scriptReadMarkdown);
+  for (const path of [
+    '.factory/project.yml',
+    'README.md',
+    'docs/notes/sessions.md',
+  ]) {
+    expect(needsG6(path), path).toBe(false);
+    expect(needsG6(path), path).toBe(policy.gatesForPath(path).includes('g6'));
+  }
+  for (const path of [
+    '.factory/crewmill-project.test.ts',
+    '.github/workflows/ci.yml',
+    'scripts/ci/factory-input.ts',
+    'scripts/factory/test/claims.test.ts',
+    'scripts/factory/collectors/test/fixture.json',
+    'scripts/factory/status.ts',
+    'scripts/factory/dashboard/public/icon-192.png',
+    'scripts/factory/update.sh',
+    'scripts/factory/owner-keys.json',
+    'package.json',
+    'AGENTS.md',
+    'CLAUDE.md',
+    'docs/../scripts/factory/update.sh',
+    'scripts/factory/../../README.md',
+  ]) {
+    expect(needsG6(path), path).toBe(true);
+    expect(needsG6(path), path).toBe(policy.gatesForPath(path).includes('g6'));
+  }
+});
+
+test('the input command answers the factory over stdout', () => {
+  expect(
+    JSON.parse(
+      run('guarded-paths', 'docs/a.md', 'README.md', '.factory/project.yml')
+        .stdout,
+    ),
+  ).toBe(false);
+  expect(
+    JSON.parse(
+      run('guarded-paths', 'docs/a.md', '.factory/crewmill-project.test.ts')
+        .stdout,
+    ),
+  ).toBe(true);
+  expect(
+    JSON.parse(
+      run('guarded-paths', 'docs/a.md', 'scripts/factory/test/claims.test.ts')
+        .stdout,
+    ),
+  ).toBe(true);
+  expect(JSON.parse(run('plans', join(root, 'no-such-plans')).stdout)).toEqual(
+    [],
+  );
+  expect(JSON.parse(run('staging-budget').stdout)).toBeNull();
+  expect(run('deploy').status).not.toBe(0);
+  expect(() => input('plans', [])).toThrow('plans requires a directory');
+});
+
+test('Crewmill review policy requires no AI review for docs and settings, G6 for code and floor paths, and at most two rounds', () => {
+  const { review } = load();
+  expect(review.policy).toEqual({
+    maxRounds: 2,
+    default: ['g6'],
+    classes: [
+      {
+        name: 'settings',
+        paths: [{ source: '^\\.factory/[^/]+\\.ya?ml$', flags: '' }],
+        gates: [],
+      },
+      {
+        name: 'docs',
+        paths: [
+          { source: '^docs/', flags: '' },
+          { source: '\\.md$', flags: '' },
+        ],
+        gates: [],
+      },
+      {
+        name: 'code',
+        paths: [{ source: '^scripts/', flags: '' }],
+        gates: ['g6'],
+      },
+    ],
+  });
+  const policy = compiledReviewPolicy(review);
+  expect(policy.maxRoundsFor('g5')).toBe(2);
+  expect(policy.maxRoundsFor('g6')).toBe(2);
+  expect(policy.gatesForPaths(['.factory/project.yml'])).toEqual([]);
+  expect(policy.gatesForPaths(['.factory/crewmill-project.test.ts'])).toEqual([
+    'g6',
+  ]);
+  expect(
+    policy.gatesForPaths([
+      '.factory/project.yml',
+      '.factory/crewmill-project.test.ts',
+    ]),
+  ).toEqual(['g6']);
+  expect(
+    policy.gatesForPaths(['docs/notes/messaging.md', 'README.md']),
+  ).toEqual([]);
+  expect(policy.gatesForPaths(['scripts/factory/factory-merge.ts'])).toEqual([
+    'g6',
+  ]);
+  expect(
+    policy.gatesForPaths(['README.md', 'scripts/factory/factory-merge.ts']),
+  ).toEqual(['g6']);
+  expect(policy.gatesForPaths(['AGENTS.md'])).toEqual(['g6']);
+  expect(policy.gatesForPaths(['CLAUDE.md'])).toEqual(['g6']);
+  expect(policy.gatesForPaths(['docs/../scripts/factory/update.sh'])).toEqual([
+    'g6',
+  ]);
+  expect(policy.gatesForPaths(['.github/workflows/ci.yml'])).toEqual(['g6']);
+});
+
+// A public release ships this file (docs/notes/going-public.md): nothing in it
+// ties the project to one installation's machine or person.
+test('the file names no installation-local detail', () => {
+  const { product } = load();
+  for (const key of LOCAL_PRODUCT_KEYS)
+    expect(product[key], key).toBeUndefined();
+  expect(yaml).not.toMatch(/prj_[a-z0-9]+|-(?:Users|home)-[^\s/-]+-/i);
+});

@@ -16,6 +16,7 @@ import {
   classifyCancelledQueueAttempt,
   queueRuns,
   readQueueRuns,
+  rootFailures,
 } from '../queue-runs.ts';
 
 const now = new Date('2026-12-10T13:30:00Z');
@@ -65,6 +66,58 @@ function setup() {
 }
 
 describe('queue CI run history', () => {
+  test('records how many pull requests each failed draft checked, from the run title', () => {
+    const { root, context, api, jobs } = setup();
+    api.total_count = api.workflow_runs.length;
+    jobs.jobs[0]!.conclusion = 'failure';
+    const [failed, cancelled] = api.workflow_runs as Record<string, unknown>[];
+    // As Mergify titles a batch draft and a single draft (the product issue 5104).
+    // The real batch draft #2583's title.
+    failed!.display_title =
+      'merge queue: checking #2501 + #2505 + #2506 together on probe/civ2-queue (34d946b)';
+    cancelled!.display_title =
+      'merge queue: checking #5115 on main (7987468), stacked on #5112';
+
+    queueRuns.collect(context);
+
+    expect(readQueueRuns(root)?.runs).toEqual([
+      { at: '2026-12-10T13:00:00Z', result: 'failed', checked: 3 },
+      {
+        at: '2026-12-10T13:00:00Z',
+        result: 'failed',
+        checkedAttempt: '2/1',
+        checked: 1,
+      },
+    ]);
+    expect(rootFailures(readQueueRuns(root)!.runs)).toEqual({
+      failed: 2,
+      batches: 1,
+    });
+  });
+
+  test('drops a saved run whose member count is not a positive whole number', () => {
+    const { root } = setup();
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, 'queue-runs.json'),
+      JSON.stringify({
+        version: 2,
+        at: now.toISOString(),
+        complete: true,
+        runs: [
+          { at: now.toISOString(), result: 'failed', checked: 0 },
+          { at: now.toISOString(), result: 'failed', checked: 2 },
+        ],
+      }),
+    );
+    expect(readQueueRuns(root)).toEqual({
+      version: 2,
+      at: now.toISOString(),
+      complete: false,
+      runs: [{ at: now.toISOString(), result: 'failed', checked: 2 }],
+    });
+  });
+
   test('collects only Mergify CI failures and cancellations and caches partial results', () => {
     const { root, context, calls } = setup();
     expect(readQueueRuns(root)).toBeNull();
@@ -119,6 +172,41 @@ describe('queue CI run history', () => {
       runs: [{ result: expected, checkedAttempt: `${id}/1` }],
     });
   });
+
+  test.each([
+    ['cancelled', 'skipped', 'success', 'cancelled'],
+    ['cancelled', 'skipped', 'failure', 'failed'],
+    ['success', 'skipped', 'cancelled', 'failed'],
+    ['success', 'cancelled', 'success', 'cancelled'],
+  ] as const)(
+    'classifies placement %s, classification %s and watcher %s as %s',
+    (placement, classification, watcher, expected) => {
+      const { root, context, api, jobs, calls } = setup();
+      api.workflow_runs = [api.workflow_runs[1]];
+      api.total_count = 1;
+      jobs.jobs = [
+        completedJob('Prepare CI placement', placement),
+        completedJob('Classify changed paths', classification),
+        failedStep('CI result', "Report the run's result"),
+        completedJob('train-watch', watcher),
+      ];
+      jobs.total_count = jobs.jobs.length;
+
+      queueRuns.collect(context);
+
+      expect(calls.at(-1)).toMatch(
+        /\/runs\/2\/attempts\/1\/jobs\?per_page=100$/,
+      );
+      expect(readQueueRuns(root)).toMatchObject({
+        complete: true,
+        runs: [{ result: expected, checkedAttempt: '2/1' }],
+      });
+      expect(rootFailures(readQueueRuns(root)!.runs)).toEqual({
+        failed: expected === 'failed' ? 1 : 0,
+        batches: 0,
+      });
+    },
+  );
 
   test('counts watcher-cancelled runs as failures when a job failed', () => {
     const { root, context, jobs, api } = setup();
@@ -357,6 +445,34 @@ describe('failures of summary jobs on cancelled CI attempts', () => {
       expect(
         classifyCancelledQueueAttempt({ total_count: jobs.length, jobs }),
       ).toBe('failed');
+    },
+  );
+
+  // The example project's product.browserReportJobs.
+  test.each([
+    ['Full-run criterion coverage', 'Require a report from every shard'],
+    ['CI result', "Report the run's result"],
+  ])(
+    "reads %s as cancelled when a job of the project's browserReportJobs was cancelled, and only such a job",
+    (job, step) => {
+      const classify = (producer: string) => {
+        const jobs = [
+          failedStep(job, step),
+          completedJob(chromiumShard, 'success'),
+          completedJob(producer, 'cancelled'),
+        ];
+        return classifyCancelledQueueAttempt({
+          total_count: jobs.length,
+          jobs,
+        });
+      };
+      for (const producer of [
+        'Accessibility scans (2)',
+        'Visual baselines on the private pool (1)',
+        'Lighthouse mobile budgets',
+      ])
+        expect(classify(producer), producer).toBe('cancelled');
+      expect(classify('Lighthouse desktop budgets')).toBe('failed');
     },
   );
 

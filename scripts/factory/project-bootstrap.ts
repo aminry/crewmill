@@ -10,6 +10,8 @@ export const FACTORY_SCRATCH = '.cache/crewmill';
 export const FACTORY_CONFIG = '.config/crewmill';
 export const CREWMILL_JOB_PREFIX = 'io.github.crewmill.';
 export const FACTORY_CI = 'ci.yml';
+export const refRecovery =
+  'If the ref is wrong, run git fetch origin in the product checkout and retry.';
 
 export function productDirectory(checkout: string, env: NodeJS.ProcessEnv) {
   if (env.FACTORY_PRODUCT_DIR) return resolve(env.FACTORY_PRODUCT_DIR);
@@ -63,8 +65,17 @@ export function originRepo(cwd: string): string | null {
   }
 }
 
+// The installed app's origin does not change while a process runs, and
+// `repositoryAfterRename` asks for it once per review row: without the cache a
+// 1,700-row review queue ran a git command per row under the queue lock, about
+// a minute per hold (issue 357).
+let factoryRepo: { value: string | undefined } | undefined;
+
 export function installedFactoryRepo() {
-  return originRepo(resolve(import.meta.dirname, '../..'))?.toLowerCase();
+  factoryRepo ??= {
+    value: originRepo(resolve(import.meta.dirname, '../..'))?.toLowerCase(),
+  };
+  return factoryRepo.value;
 }
 
 export function factoryJobPrefixes(repo = installedFactoryRepo()) {
@@ -143,10 +154,47 @@ export function defaultBranch(checkout: string) {
     ).trim();
   } catch {
     throw new Error(
-      'Cannot resolve the default-branch ref origin/HEAD in ' + checkout,
+      `Cannot resolve the default-branch ref origin/HEAD in ${checkout}. Run git fetch origin and git remote set-head origin --auto in that checkout.`,
     );
   }
   return { ref, branch: ref.slice(prefix.length), commit };
+}
+
+/**
+ * The commit to read a project's file at when the project is the factory's own
+ * repository: the running app's commit, while it is on the checkout's default
+ * branch. update.sh moves the product checkout at once but installs a release
+ * only once its CI passes, so the newest project file can be one written for
+ * the next release, which the running app may reject (it stopped every job of
+ * that project until the release was installed by hand). Undefined reads the
+ * default branch, as for every other project: also when the app's commit is not
+ * on it, such as a development checkout, or the checkout is behind the app.
+ */
+export function ownProjectRevision(
+  checkout: string,
+  appRoot = resolve(import.meta.dirname, '../..'),
+) {
+  const repo = originRepo(appRoot)?.toLowerCase();
+  if (!repo || originRepo(checkout)?.toLowerCase() !== repo) return undefined;
+  let head: string;
+  try {
+    head = checkoutGit(
+      appRoot,
+      'rev-parse',
+      '--verify',
+      'HEAD^{commit}',
+    ).trim();
+  } catch {
+    return undefined;
+  }
+  const loaded = defaultBranch(checkout);
+  if (head === loaded.commit) return undefined;
+  try {
+    checkoutGit(checkout, 'merge-base', '--is-ancestor', head, loaded.commit);
+  } catch {
+    return undefined;
+  }
+  return { branch: loaded.branch, commit: head };
 }
 
 /** A running or retired installation is protected in tests even without its config. */

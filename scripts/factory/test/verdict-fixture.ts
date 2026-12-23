@@ -7,6 +7,7 @@ import type { Roster } from '../product.ts';
 import { FACTORY, PRODUCT_REPO, PROJECT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { postVerdict } from '../verdict.ts';
+import type { RecoverPull } from '../pr-recovery.ts';
 
 export const HEAD = 'a'.repeat(40);
 export const OLD = 'b'.repeat(40);
@@ -37,6 +38,9 @@ export function setup(
     /** The platform seat also runs a second session. */
     second?: boolean;
     afterPost?: { head?: string; state?: string; hasLabel?: boolean };
+    recover?: RecoverPull;
+    /** The head's repository, a fork's when it is not `repo`. */
+    headRepo?: string;
   } = {},
 ) {
   const repo = options.repo ?? PRODUCT_REPO;
@@ -61,7 +65,8 @@ export function setup(
     calls.push([command, ...args]);
     if (command === 'gh' && args[1] === `${base}/pulls/${NUMBER}`)
       return success({
-        head: { sha: head, repo: { full_name: repo } },
+        head: { sha: head, repo: { full_name: options.headRepo ?? repo } },
+        base: { repo: { full_name: repo } },
         state,
         body: `<!-- factory-owner: ${options.owner ?? BOUND_OWNER} -->\n<!-- factory-owner-role: realtime -->`,
         labels: labels.map((name) => ({ name })),
@@ -152,6 +157,7 @@ export function setup(
         env: { PASEO_AGENT_ID: options.actor ?? `session-${reviewer}` },
         out: (line) => calls.push(['out', line]),
         err: (line) => err.push(line),
+        recover: options.recover,
       },
     );
   const factoryVerdict = (name: string) =>

@@ -11,6 +11,7 @@ import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { json, type Runner } from '../runner.ts';
+import { rateProblem } from './github.ts';
 
 interface Issue {
   number: number;
@@ -115,7 +116,7 @@ export function readBundleMembers(
 }
 
 /**
- * Read every open non-PR issue via GitHub REST (zero GraphQL cost, issue 1650).
+ * Read every open non-PR issue via GitHub REST (zero GraphQL cost).
  * Fails closed if the open list exceeds MAX_PAGES so a truncated list can never
  * falsely close open issues.
  */
@@ -303,7 +304,7 @@ export function issueFacts(issue: Issue, blockers: string[] = []) {
     labels.find((label) => label.startsWith(prefix))?.slice(prefix.length) ??
     null;
   // Only a task issue is its plan task: a follow-up titled with the ID is not,
-  // and would be hidden once that task is done (G5 on #1440).
+  // and would be hidden once that task is done (G5).
   const task = labels.includes(LABELS.task);
   const bundle = labels.includes(BUNDLE_LABEL);
   const summary = issue.sub_issues_summary;
@@ -322,6 +323,7 @@ export function issueFacts(issue: Issue, blockers: string[] = []) {
     title: issue.title.slice(0, 200),
     fields: {
       backlog: tracked(issue),
+      labels: [...labels].sort(),
       issue_parent: issueParent(issue.parent_issue_url),
       bundle: bundle || null,
       bundle_total: bundle ? count(summary?.total) : null,
@@ -417,6 +419,8 @@ function epicTitles(issues: Issue[]) {
 export const backlog: Collector = {
   name: 'backlog',
   collect({ run, state }) {
+    const skipped = rateProblem(run);
+    if (skipped) return { observations: [], skipped };
     const all = openIssues(run);
     const titleOf = epicTitles(all);
     // One read of an issue's blockers per pass, however often it is observed.

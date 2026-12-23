@@ -7,11 +7,13 @@ factory_scripts=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd 
 # shellcheck source=scripts/factory/project-env.sh
 . "$factory_scripts/project-env.sh"
 load_factory_bootstrap "$factory_scripts" --skip-legacy
+home=${FACTORY_HOME:-$HOME/$project_home}
+log="$home/reviews.log"
+# Refresh the installation's log even on a quiet pass or before a long fan-out.
+if [[ -d $home ]]; then touch "$log"; fi
 # With several projects, this runs once for each of them (project-env.sh).
 fan_out_projects "$factory_scripts" "${BASH_SOURCE[0]}" "$@"
-home=${FACTORY_HOME:-$HOME/$project_home}
 product="$home/product"
-log="$home/reviews.log"
 if [[ -f $log ]] && (($(wc -c <"$log") > 1000000)); then
   tail -n 1000 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
 fi

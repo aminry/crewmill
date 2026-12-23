@@ -10,6 +10,7 @@ import {
   projectEnv,
   readRegistry,
   RegistryError,
+  seatProject,
 } from './projects.ts';
 import {
   realProjectDeps,
@@ -18,6 +19,7 @@ import {
   type ProjectDeps,
 } from './project-command.ts';
 import { resolve } from 'node:path';
+import { commandRegistry } from './command-registry.ts';
 import { originRepo } from './project-bootstrap.ts';
 
 export { originRepo } from './project-bootstrap.ts';
@@ -73,15 +75,6 @@ export function realRouteDeps(env = process.env): RouteDeps {
   };
 }
 
-// Commands that are not about one project.
-const INSTALLATION_VERBS = new Set([
-  'project',
-  'init',
-  'installations',
-  'onboard',
-  'offboard',
-]);
-
 /**
  * The command line to run in this process, or an exit status when the command
  * was already run for its project (or refused).
@@ -97,11 +90,19 @@ export async function routeToProject(
     deps.err('factory: --project needs a project id');
     return { code: 2 };
   }
+  // `models` aggregates every registered project in one process and handles `--project` itself.
+  if (verb === 'models') {
+    return {
+      argv:
+        flag !== undefined ? [verb, '--project', flag, ...argv.slice(1)] : argv,
+    };
+  }
+  const installation =
+    verb !== undefined && (await commandRegistry()).get(verb)?.installation;
   try {
     // What is about the installations of this Mac does not read a project
     // registry: a broken one must not block the command that lists or removes them.
-    if (!flag && verb !== undefined && INSTALLATION_VERBS.has(verb))
-      return { argv };
+    if (!flag && installation) return { argv };
     const registry = readRegistry(root);
     if (!registry) {
       if (flag) {
@@ -110,9 +111,12 @@ export async function routeToProject(
       }
       return { argv };
     }
-    if (verb !== undefined && INSTALLATION_VERBS.has(verb)) return { argv };
-    // The overview names every project; a status for one is asked for by name.
-    if (verb === 'status' && !flag && !env.FACTORY_PROJECT_ID)
+    if (installation) return { argv };
+    const callerProject =
+      flag || env.FACTORY_PROJECT_ID ? null : seatProject(registry, root, env);
+    // The overview names every project; a status for one is asked for by name
+    // or from a seat of that project.
+    if (verb === 'status' && !flag && !env.FACTORY_PROJECT_ID && !callerProject)
       return {
         code: await runForProjects(
           registry,
@@ -126,6 +130,7 @@ export async function routeToProject(
       flag,
       env,
       repoOf: () => deps.repoOf(deps.cwd),
+      seatOf: () => callerProject,
     });
     if (!entry) {
       deps.err(
@@ -133,8 +138,9 @@ export async function routeToProject(
       );
       return { code: 2 };
     }
-    // The session cap counts every project's builders: `recycle` needs them.
-    const starts = verb === 'recycle';
+    // The session cap counts every project's builders and review sessions:
+    // `recycle` and `reviews` need them.
+    const starts = verb === 'recycle' || verb === 'reviews';
     if (isProjectEnv(registry, root, entry, env, starts)) return { argv };
     const code = deps.rerun(
       deps.self(argv),

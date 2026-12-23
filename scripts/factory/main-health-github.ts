@@ -2,9 +2,12 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Judgement } from './actions-budget.ts';
+import { ROLL_UPS, isNoVerdict, isRollUp } from './ci-jobs.ts';
 import { jobLog } from './job-log.ts';
 import { checkedSpec, fullTitle } from './main-safety-github.ts';
 import {
+  RETRY_WAIT_MS,
   STANDING_MARKER,
   STANDING_TITLE,
   type FailedCheck,
@@ -13,10 +16,20 @@ import {
   type HealthGitHub,
   type OpenIssue,
   type Quarantined,
+  type RecordContext,
   type RunKind,
   type RunRecord,
 } from './main-health.ts';
-import { isNightly, isRelease, mainCIRuns, type CIRun } from './release-ci.ts';
+import {
+  coversFullRun,
+  greenReleaseRuns,
+  isId,
+  isNightly,
+  isRelease,
+  mainCIRuns,
+  standingReleases,
+  type CIRun,
+} from './release-ci.ts';
 import type { Runner } from './runner.ts';
 
 /**
@@ -24,7 +37,7 @@ import type { Runner } from './runner.ts';
  * safety net. A test carries its name (`test`) when the report named one.
  */
 export const TESTS_MARKER = 'MAIN_SAFETY_SPECS';
-/** The per-test browser report a full run uploads (product issue 4881). */
+/** The per-test browser report a full run uploads. */
 export const REPORT_ARTIFACT = 'full-run-test-report';
 export const REPORT_FILE = 'full-run-tests.json';
 const MAX_REPORT_BYTES = 2_000_000;
@@ -64,7 +77,9 @@ export interface HealthConfig {
 interface Job {
   id: number;
   name: string;
+  status?: string;
   conclusion: string | null;
+  run_attempt?: number;
   steps?: { name: string; conclusion: string | null }[];
 }
 
@@ -80,6 +95,74 @@ export function kindOf(run: CIRun): RunKind | null {
 export interface Listed {
   tests: FailedTest[];
   whole: boolean;
+}
+
+interface InfraJob {
+  job: string;
+  step: string;
+  attempt: number;
+}
+
+interface ReportEvidence {
+  runId: number;
+  sha: string;
+  attempt: number;
+  partial: boolean;
+  missingShards: string[];
+  infraJobs: InfraJob[];
+  retrying: boolean;
+}
+
+interface BrowserReport {
+  tests: FailedTest[] | null;
+  whole: boolean;
+  /** Existing report field, including on reports predating infra metadata. */
+  attempt?: number;
+  /** Absent on legacy reports; null when the new fields are malformed. */
+  evidence?: ReportEvidence | null;
+}
+
+const jobName = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  value.trim().length > 0 &&
+  value.length <= 300 &&
+  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+
+function reportEvidence(
+  value: Record<string, unknown>,
+): ReportEvidence | null | undefined {
+  const { runId, sha, attempt, partial, missingShards, infraJobs, retrying } =
+    value;
+  if (
+    !['partial', 'missingShards', 'infraJobs', 'retrying'].some((key) =>
+      Object.hasOwn(value, key),
+    )
+  )
+    return undefined;
+  if (
+    !isId(runId) ||
+    typeof sha !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(sha) ||
+    !isId(attempt) ||
+    typeof partial !== 'boolean' ||
+    !Array.isArray(missingShards) ||
+    missingShards.length > 300 ||
+    !missingShards.every(jobName) ||
+    partial !== Boolean(missingShards.length) ||
+    !Array.isArray(infraJobs) ||
+    infraJobs.length > 300 ||
+    !infraJobs.every(
+      (entry) =>
+        entry &&
+        jobName(entry.job) &&
+        jobName(entry.step) &&
+        isId(entry.attempt) &&
+        entry.attempt <= attempt,
+    ) ||
+    typeof retrying !== 'boolean'
+  )
+    return null;
+  return { runId, sha, attempt, partial, missingShards, infraJobs, retrying };
 }
 
 /** The failing tests a log line lists, or null when it has no readable list. */
@@ -127,7 +210,9 @@ export function reportTests(text: string): FailedTest[] | null {
   return reportListed(text)?.tests ?? null;
 }
 
-export function reportListed(text: string): Listed | null {
+export function reportListed(
+  text: string,
+): (Listed & Pick<BrowserReport, 'attempt' | 'evidence'>) | null {
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -150,9 +235,13 @@ export function reportListed(text: string): Listed | null {
         : [];
     })
     .slice(0, MAX_TESTS);
+  const report = value as Record<string, unknown>;
+  const evidence = reportEvidence(report);
   return {
     tests: listed,
     whole: failed.length <= MAX_TESTS && listed.length === failed.length,
+    ...(isId(report.attempt) ? { attempt: report.attempt } : {}),
+    ...(evidence === undefined ? {} : { evidence }),
   };
 }
 
@@ -167,16 +256,32 @@ export function quarantineList(text: string): Quarantined[] | null {
   if (!Array.isArray(tests)) return null;
   const optional = (field: unknown) =>
     field === undefined || typeof field === 'string';
-  return tests.every(
-    (entry: Partial<Quarantined> | null) =>
-      typeof entry?.file === 'string' &&
-      typeof entry.expires === 'string' &&
-      /^\d{4}-\d\d-\d\d$/.test(entry.expires) &&
-      optional(entry.project) &&
-      optional(entry.title),
+  if (
+    !tests.every(
+      (entry: Partial<Quarantined> | null) =>
+        typeof entry?.file === 'string' &&
+        typeof entry.expires === 'string' &&
+        /^\d{4}-\d\d-\d\d$/.test(entry.expires) &&
+        optional(entry.project) &&
+        optional(entry.title),
+    )
   )
-    ? (tests as Quarantined[])
-    : null;
+    return null;
+  // The tracking issue and the owner are shown in the status, so only a
+  // number and a role-shaped name are kept.
+  return (tests as Quarantined[]).map(
+    ({ file, project, title, expires, issue, owner, reason }) => ({
+      file,
+      ...(project === undefined ? {} : { project }),
+      ...(title === undefined ? {} : { title }),
+      expires,
+      ...(reason === 'main-red' ? { reason } : {}),
+      ...(Number.isSafeInteger(issue) && issue! > 0 ? { issue } : {}),
+      ...(typeof owner === 'string' && /^[a-z][a-z0-9-]{0,40}$/.test(owner)
+        ? { owner }
+        : {}),
+    }),
+  );
 }
 
 export function healthGitHub(
@@ -184,6 +289,8 @@ export function healthGitHub(
   project: HealthProject,
   config: HealthConfig,
   now: Date,
+  /** The Actions budget verdict on a run (actions-budget.ts). */
+  budget?: (id: number) => Judgement | null,
 ): HealthGitHub {
   const { repo, base } = project;
   const read = (args: string[]) => run('gh', args, { timeoutMs: 20_000 });
@@ -205,6 +312,15 @@ export function healthGitHub(
       ...fields.flatMap((field) => ['-f', field]),
     ]).code === 0;
 
+  let listedRuns: FullRun[] | undefined;
+  let activeAttempts = new Map<number, number>();
+  const settledVerdicts = new Map<number, RunRecord['verdict']>();
+
+  const isNewer = (candidate: FullRun, baseRun: FullRun) =>
+    Date.parse(candidate.created) > Date.parse(baseRun.created) ||
+    (Date.parse(candidate.created) === Date.parse(baseRun.created) &&
+      candidate.id > baseRun.id);
+
   function jobs(id: number): Job[] | null {
     const all: Job[] = [];
     for (let page = 1; page <= 3; page++) {
@@ -223,9 +339,7 @@ export function healthGitHub(
    * `tests: null` is a report that is there and cannot be used: the log line
    * stands in, and the run is not whole.
    */
-  function report(
-    id: number,
-  ): { tests: FailedTest[] | null; whole: boolean } | null | undefined {
+  function report(id: number): BrowserReport | null | undefined {
     const listed = api<{
       artifacts: {
         name: string;
@@ -269,82 +383,252 @@ export function healthGitHub(
     }
   }
 
-  function record(full: FullRun): RunRecord | null {
+  function recordOne(full: FullRun, context?: RecordContext): RunRecord | null {
     const listed = jobs(full.id);
     if (!listed) return null;
     const evidence = listed.find((job) => job.name === config.evidenceJob);
-    const empty = { ...full, tests: [], checks: [] };
-    if (full.conclusion === 'success')
-      return {
-        ...empty,
-        verdict: evidence?.conclusion === 'success' ? 'green' : 'skip',
-      };
-    const checks: FailedCheck[] = listed.flatMap((job) =>
-      (job.steps ?? [])
-        .filter(
-          (step) =>
-            step.conclusion === 'failure' &&
-            config.checkSteps.includes(step.name),
-        )
-        .map((step) => ({ job: job.name, step: step.name })),
+    const empty = {
+      id: full.id,
+      ...(full.attempt === undefined ? {} : { attempt: full.attempt }),
+      kind: full.kind,
+      sha: full.sha,
+      created: full.created,
+      updated: full.updated,
+      conclusion: full.conclusion,
+      tests: [],
+      checks: [],
+    };
+    // The report already carries its run identity. In a failed-jobs rerun,
+    // a job that passed earlier can retain an earlier attempt than the run.
+    const latestAttempt = Math.max(
+      0,
+      ...listed.map((job) => (isId(job.run_attempt) ? job.run_attempt : 0)),
     );
-    let tests: FailedTest[] = [];
-    let readAll = false;
-    let unread = false;
-    if (evidence && evidence.conclusion !== 'skipped') {
-      const log = jobLog(run, repo, evidence.id);
-      const browser = report(full.id);
-      // What the jobs showed stands meanwhile, and the run is read again.
-      unread =
-        (log.code !== 0 || browser === null) &&
-        now.getTime() - Date.parse(full.updated) < LOG_WAIT_MS;
-      const marker = log.code === 0 ? markerTests(log.stdout) : null;
-      const logged = marker?.tests ?? [];
-      // The report names every browser test. The log line adds the unit
-      // suites, and stands alone for a run without a report.
-      tests = browser?.tests
-        ? [...logged.filter((test) => !test.project), ...browser.tests]
-        : logged;
-      readAll =
-        !unread &&
-        marker !== null &&
-        marker.whole &&
-        (browser === undefined || (browser !== null && browser.whole));
+    const anyJobInProgress = listed.some((job) =>
+      job.status !== undefined
+        ? job.status !== 'completed'
+        : job.conclusion === null,
+    );
+    const currentAttempt =
+      !anyJobInProgress &&
+      (full.attempt === undefined ||
+        latestAttempt === 0 ||
+        full.attempt === latestAttempt) &&
+      (activeAttempts.get(full.id) ?? 0) <= (full.attempt ?? 0);
+    const success = full.conclusion === 'success' && currentAttempt;
+    if (success && evidence?.conclusion !== 'success')
+      return { ...empty, verdict: 'skip' };
+    const browser = report(full.id);
+    if (success && browser === null) return null;
+    const published = browser?.evidence;
+    const metadata =
+      published &&
+      published.runId === full.id &&
+      published.sha === full.sha &&
+      (full.attempt === undefined || full.attempt === latestAttempt) &&
+      published.attempt === latestAttempt
+        ? published
+        : null;
+    // Legacy artifacts can also outlive a failed-jobs rerun. On attempt one
+    // old reports without an attempt are still readable as before.
+    const staleLegacyReport =
+      browser !== null &&
+      browser !== undefined &&
+      published === undefined &&
+      latestAttempt > 0 &&
+      (latestAttempt > 1 || browser.attempt !== undefined) &&
+      browser.attempt !== latestAttempt;
+    const failedJobs = listed.filter(
+      (job) => job.conclusion !== 'success' && job.conclusion !== 'skipped',
+    );
+    const infra = new Set(
+      (metadata?.infraJobs ?? []).flatMap((entry) => {
+        const matching = listed.filter((job) => job.name === entry.job);
+        const job = matching[0];
+        return matching.length === 1 &&
+          job &&
+          (RED.has(job.conclusion ?? '') || job.conclusion === 'cancelled') &&
+          job.run_attempt === entry.attempt
+          ? [entry.job]
+          : [];
+      }),
+    );
+    const infraJobs = [...infra];
+    const infraFields = infraJobs.length ? { infraJobs } : {};
+    const age = now.getTime() - Date.parse(full.updated);
+    const retryAttemptInProgress =
+      published !== null &&
+      published !== undefined &&
+      published.runId === full.id &&
+      published.sha === full.sha &&
+      published.retrying &&
+      (full.attempt === undefined || full.attempt === published.attempt) &&
+      ((activeAttempts.get(full.id) ?? 0) > published.attempt ||
+        listed.some(
+          (job) =>
+            isId(job.run_attempt) &&
+            job.run_attempt > published.attempt &&
+            (job.status !== undefined
+              ? job.status !== 'completed'
+              : job.conclusion === null),
+        ));
+    if (browser?.whole && (metadata?.retrying || retryAttemptInProgress)) {
+      const superseded =
+        context?.newerJudged ??
+        listedRuns?.some((other) => {
+          const verdict = settledVerdicts.get(other.id);
+          return (
+            isNewer(other, full) && (verdict === 'green' || verdict === 'red')
+          );
+        }) ??
+        false;
+      if (superseded) return { ...empty, ...infraFields, verdict: 'skip' };
+      if (context?.newerUnread || retryAttemptInProgress || age < RETRY_WAIT_MS)
+        return { ...empty, ...infraFields, verdict: 'skip', unread: true };
     }
+    if (
+      success &&
+      (browser === undefined ||
+        (browser?.whole === true &&
+          browser.tests !== null &&
+          published === undefined &&
+          !staleLegacyReport))
+    )
+      return { ...empty, verdict: 'green' };
+    if (
+      success &&
+      metadata &&
+      !metadata.retrying &&
+      !metadata.partial &&
+      !failedJobs.length &&
+      browser?.whole &&
+      !browser.tests?.length
+    )
+      return { ...empty, verdict: 'green' };
+    // A run that failed only on the Actions budget or artifact quota says
+    // nothing about main; unreadable, it is judged as before.
+    if (!success && budget?.(full.id)?.verdict === 'budget')
+      return { ...empty, ...infraFields, verdict: 'skip' };
+    const checks: FailedCheck[] = listed
+      .filter((job) => !infra.has(job.name))
+      .flatMap((job) =>
+        (job.steps ?? [])
+          .filter(
+            (step) =>
+              step.conclusion === 'failure' &&
+              config.checkSteps.includes(step.name),
+          )
+          .map((step) => ({ job: job.name, step: step.name })),
+      );
+    // A passed evidence job may be carried from before a failed-jobs rerun.
+    // Its old marker cannot account for test failures on the newer attempt.
+    const currentEvidence =
+      (latestAttempt === 0 || evidence?.run_attempt === latestAttempt) &&
+      (full.attempt === undefined || full.attempt === latestAttempt);
+    const log =
+      evidence && evidence.conclusion !== 'skipped' && currentEvidence
+        ? jobLog(run, repo, evidence.id)
+        : undefined;
+    const marker = log?.code === 0 ? markerTests(log.stdout) : null;
+    const logged = marker?.tests ?? [];
+    // A report from another attempt cannot explain this attempt. Otherwise
+    // retain its readable tests even if its completeness metadata is invalid.
+    const reportTests =
+      (published && !metadata) || staleLegacyReport ? null : browser?.tests;
+    const tests = reportTests
+      ? [...logged.filter((test) => !test.project), ...reportTests]
+      : logged;
+    const unread =
+      ((log?.code !== undefined && log.code !== 0) ||
+        browser === null ||
+        staleLegacyReport ||
+        (!!published && !metadata)) &&
+      age < LOG_WAIT_MS;
+    const readAll =
+      marker?.whole === true &&
+      !staleLegacyReport &&
+      (browser === undefined ||
+        (browser?.whole === true &&
+          (published === undefined || metadata !== null))) &&
+      !unread;
+
+    // A partial report names the omitted shards, even when Actions says one
+    // passed or skipped. A matching current-attempt infra entry is the only
+    // reason to disregard a missing shard.
+    const testSteps = config.testSteps ?? [];
+    const unreadJobs = new Set(
+      (metadata?.missingShards ?? []).filter((name) => !infra.has(name)),
+    );
+    // A roll-up job only reports others (ci-jobs.ts). When it failed beside a
+    // job it reports, that job carries the failure and is judged itself, so
+    // the roll-up adds no unread coverage; failing alone, it is unexplained.
+    // Every red browser run of 2026-12-21 was paused whole for the roll-up.
+    const reportsAFailure = (rollUp: string) =>
+      failedJobs.some(
+        (other) =>
+          other.name !== rollUp &&
+          !isRollUp(other.name) &&
+          !isNoVerdict(other.name) &&
+          ROLL_UPS[rollUp]!.test(other.name),
+      );
+    for (const job of failedJobs) {
+      if (infra.has(job.name)) continue;
+      const failed = (job.steps ?? []).filter(
+        (step) => step.conclusion === 'failure',
+      );
+      const explained =
+        job.conclusion === 'failure' &&
+        failed.length > 0 &&
+        ((isRollUp(job.name) &&
+          !failed.some((step) => config.checkSteps.includes(step.name)) &&
+          reportsAFailure(job.name)) ||
+          failed.every((step) =>
+            testSteps.some((prefix) => step.name.startsWith(prefix)),
+          ));
+      if (!explained || !readAll) unreadJobs.add(job.name);
+    }
+    // A missing or unreadable aggregator cannot certify the other jobs. Even
+    // an infra marker on the aggregator cannot excuse missing test evidence.
+    if (
+      !readAll ||
+      (evidence?.conclusion !== 'success' && !infra.has(config.evidenceJob))
+    )
+      unreadJobs.add(config.evidenceJob);
+    const whole =
+      readAll &&
+      testSteps.length > 0 &&
+      (evidence?.conclusion === 'success' || infra.has(config.evidenceJob)) &&
+      unreadJobs.size === 0;
+    // A successful partial run must prove its missing jobs, just as it would
+    // in a failed run.
+    const green =
+      success &&
+      metadata !== null &&
+      !metadata.retrying &&
+      browser?.whole &&
+      !tests.length &&
+      !checks.length &&
+      whole;
+    if (green) return { ...empty, ...infraFields, verdict: 'green' };
     return {
       ...empty,
+      ...infraFields,
       verdict: 'red',
       tests,
       checks,
-      whole: readAll && explained(listed, evidence),
+      whole,
+      unreadJobs: [...unreadJobs],
       ...(unread ? { unread: true } : {}),
     };
   }
 
-  /**
-   * Whether every failed job is one whose failures the lists above name: the
-   * evidence job passed (every shard reported), and each other failed job
-   * failed only in a test-run step of the project's `testSteps`.
-   */
-  function explained(listed: Job[], evidence: Job | undefined): boolean {
-    const testSteps = config.testSteps ?? [];
-    if (!testSteps.length || evidence?.conclusion !== 'success') return false;
-    return listed
-      .filter(
-        (job) => job.conclusion !== 'success' && job.conclusion !== 'skipped',
-      )
-      .every((job) => {
-        const failed = (job.steps ?? []).filter(
-          (step) => step.conclusion === 'failure',
-        );
-        return (
-          job.conclusion === 'failure' &&
-          failed.length > 0 &&
-          failed.every((step) =>
-            testSteps.some((prefix) => step.name.startsWith(prefix)),
-          )
-        );
-      });
+  function record(full: FullRun, context?: RecordContext): RunRecord | null {
+    const result = recordOne(full, context);
+    if (result) {
+      if (result.unread) settledVerdicts.delete(result.id);
+      else settledVerdicts.set(result.id, result.verdict);
+    }
+    return result;
   }
 
   function issues(query: string[]): OpenIssue[] | null {
@@ -390,31 +674,96 @@ export function healthGitHub(
     );
   };
 
+  /**
+   * The base's first-parent history, newest first, as the safety net reads it
+   * (main-safety-github.ts), or empty when git cannot say.
+   */
+  const baseHistory = (): string[] => {
+    const listed = run('git', [
+      '--no-replace-objects',
+      '-C',
+      project.checkout,
+      'rev-list',
+      '--first-parent',
+      '-n',
+      '201',
+      '--end-of-options',
+      `refs/remotes/origin/${base}`,
+    ]);
+    if (listed.code !== 0) return [];
+    const shas = listed.stdout.trim().split('\n');
+    return shas.every((sha) => /^[a-f0-9]{40}$/u.test(sha)) ? shas : [];
+  };
+
   return {
     runs: () => {
       const ci = { repo, base, workflow: project.workflow };
       const dispatched = mainCIRuns(run, ci, 'workflow_dispatch');
       const scheduled = mainCIRuns(run, ci, 'schedule');
       if (!dispatched || !scheduled) return null;
-      return [...dispatched, ...scheduled].flatMap((item) => {
+      const active = new Map<number, number>();
+      const completed: FullRun[] = [];
+      for (const item of [...dispatched, ...scheduled]) {
         const kind = kindOf(item);
+        if (!kind) continue;
+        if (item.status !== 'completed') {
+          if (isId(item.run_attempt)) {
+            const prev = active.get(item.id) ?? 0;
+            if (item.run_attempt > prev) active.set(item.id, item.run_attempt);
+          }
+          continue;
+        }
         const { conclusion } = item;
-        return kind &&
-          item.status === 'completed' &&
-          conclusion &&
-          (conclusion === 'success' || RED.has(conclusion))
-          ? [
-              {
-                id: item.id,
-                kind,
-                sha: item.head_sha,
-                created: item.created_at,
-                updated: item.updated_at,
-                conclusion,
-              },
-            ]
+        if (conclusion && (conclusion === 'success' || RED.has(conclusion)))
+          completed.push({
+            id: item.id,
+            ...(isId(item.run_attempt) ? { attempt: item.run_attempt } : {}),
+            kind,
+            sha: item.head_sha,
+            created: item.created_at,
+            updated: item.updated_at,
+            conclusion,
+          });
+      }
+      // A green release Full CI on a commit of the base can stand for a green
+      // full run for that commit (process review 2026-12-22 pm,
+      // recommendation 3): only when the commit is in the base's first-parent
+      // history at or after the newest commit another full run tested, and
+      // the run passed every lane the newest green safety net passed. A red or
+      // cancelled release run says nothing about the base; an unreadable list,
+      // history or job list counts nothing.
+      const releases = (greenReleaseRuns(run, ci) ?? []).filter(
+        (item) => !completed.some(({ id }) => id === item.id),
+      );
+      const reference = completed
+        .filter(
+          ({ kind, conclusion }) =>
+            kind === 'safety net' && conclusion === 'success',
+        )
+        .sort((a, b) => Date.parse(b.created) - Date.parse(a.created))[0];
+      const standing =
+        releases.length && reference
+          ? standingReleases(
+              releases,
+              baseHistory(),
+              completed.map(({ sha }) => sha),
+              (item) => coversFullRun(run, repo, item.id, reference.id),
+            )
           : [];
-      });
+      for (const item of standing)
+        completed.push({
+          id: item.id,
+          ...(isId(item.run_attempt) ? { attempt: item.run_attempt } : {}),
+          kind: 'release',
+          sha: item.head_sha,
+          created: item.created_at,
+          updated: item.updated_at,
+          conclusion: 'success',
+        });
+      listedRuns = completed;
+      activeAttempts = active;
+      settledVerdicts.clear();
+      return completed;
     },
     record,
     quarantine: () => {

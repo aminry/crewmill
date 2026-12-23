@@ -241,6 +241,7 @@ const tickCommands = [
     'collect',
     'capacity --collect',
     'watch --watch-job --notify',
+    'project collect-start',
     'collect',
     'refresh-workflows --write',
     'auto-queue --write',
@@ -248,6 +249,7 @@ const tickCommands = [
     'host-offline --write',
     'factory-merge --write',
     'close-tasks --write',
+    'project collect-finish 1',
   ],
 ];
 
@@ -277,8 +279,11 @@ function scheduledTick(job: string) {
       'installation.ts',
       'project-file.ts',
       'project-operations.ts',
+      'local-settings.ts',
       'model-routes.ts',
       'project-roles.ts',
+      'review-policy.ts',
+      'watch-routes.ts',
       'project.schema.json',
       'project.ts',
     ])

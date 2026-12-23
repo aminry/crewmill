@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { get, request } from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -302,6 +302,7 @@ describe('phone alerts across projects', () => {
     const given = announce.mock.calls.at(-1)![0] as {
       key: string;
       title: string;
+      project: string;
     }[];
     expect(given).toHaveLength(asks.length * 2);
     expect(given.map(({ key }) => key)).toEqual([
@@ -311,6 +312,42 @@ describe('phone alerts across projects', () => {
     expect(given.every(({ title }) => /^\[(shop|blog)\] /.test(title))).toBe(
       true,
     );
+    expect(given.map(({ project }) => project)).toEqual([
+      ...asks.map(() => 'shop'),
+      ...asks.map(() => 'blog'),
+    ]);
+  });
+
+  test('reports simultaneous desk limits for both projects', () => {
+    const shop = project('shop', 'tonight');
+    const blog = project('blog', 'tonight');
+    const incident = {
+      session: '12345678',
+      account: 'claude',
+      until: new Date(NOW + 30 * 60_000).toISOString(),
+      observedAt: new Date(NOW).toISOString(),
+    };
+    for (const { dir } of [shop, blog]) {
+      const path = join(dir, 'state.json');
+      const snapshot = JSON.parse(readFileSync(path, 'utf8'));
+      snapshot.subjects['agent:lead'] = {
+        kind: 'agent',
+        id: 'lead',
+        fields: { desk_limit: incident },
+      };
+      writeFileSync(path, JSON.stringify(snapshot));
+    }
+    const announceDeskLimit = vi.fn();
+    dashboard = createDashboard({
+      projects: [shop.entry, blog.entry],
+      access: { localPort: 0 },
+      publicDir: join(here, '../public'),
+      alerts: { announce: vi.fn(), announceDeskLimit } as unknown as Alerts,
+    });
+    expect(announceDeskLimit.mock.calls).toEqual([
+      [incident, new Date(NOW), 'shop'],
+      [incident, new Date(NOW), 'blog'],
+    ]);
   });
 
   test('stay as they were for one project', () => {

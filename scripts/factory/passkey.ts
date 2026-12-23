@@ -1,5 +1,5 @@
 // WebAuthn passkey verification and canonical challenge hashing for owner
-// answers on the factory dashboard (product #2603, G6 access model + V1-V5).
+// answers on the factory dashboard (G6 access model + V1-V5).
 //
 // Uses only node:crypto (zero external dependencies). Both the dashboard server
 // and the event fold share this module so an owner resolve event in events.jsonl
@@ -78,7 +78,7 @@ export interface AskOptionBound {
 
 /**
  * Exact structure hashed with SHA-256(canonicalJson(payload)) to produce the
- * 32-byte WebAuthn challenge (G6 ruling A on product #2603).
+ * 32-byte WebAuthn challenge (G6 ruling A).
  */
 export interface AskChallengePayload {
   v: 1 | 2;
@@ -90,8 +90,10 @@ export interface AskChallengePayload {
   /** Every option in display order (empty for text/ack asks). */
   options: AskOptionBound[];
   answer_kind: 'choice' | 'text' | 'ack';
-  /** Option ID for choice, exact text for text, literal "ack" for ack. */
+  /** Option ID (or "other") for choice, exact text for text, literal "ack" for ack. */
   answer: string;
+  /** Free-text answer when answer_kind === 'choice' and answer === 'other'. */
+  answer_text?: string;
   /** Optional owner note, always present ("" when empty), exact characters. */
   note: string;
   /** Configured dashboard tailnet HTTPS origin (never derived from Host/Origin). */
@@ -566,6 +568,7 @@ export function buildAskChallengePayload(input: {
   options: readonly AskOptionBound[];
   answer_kind: 'choice' | 'text' | 'ack';
   answer: string;
+  answer_text?: string;
   note: string;
   origin: string;
   nonce: string;
@@ -584,6 +587,9 @@ export function buildAskChallengePayload(input: {
         : [],
     answer_kind: input.answer_kind,
     answer: input.answer,
+    ...(input.answer_text !== undefined
+      ? { answer_text: input.answer_text }
+      : {}),
     note: input.note,
     origin: input.origin,
     nonce: input.nonce,
@@ -764,7 +770,7 @@ export function verifyWebAuthnAssertion(
 
   // 10. Sign count (bytes 33..36): intentionally NOT required to increase.
   // Synced passkeys (e.g. iCloud Keychain) always report a sign count of 0
-  // (G6 V1 on product #2603).
+  // (G6 V1).
 
   // 11. ES256 (ECDSA-SHA256, ASN.1 DER) signature over authData || SHA-256(clientDataJSON).
   const sigBytes = decodeBase64Url(assertion.signature);

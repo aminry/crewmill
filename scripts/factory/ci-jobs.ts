@@ -21,7 +21,7 @@ export const isNoVerdict = (name: string) =>
   name === 'train-watch' || /\(advisory\)/i.test(name);
 
 /** What Actions writes on a job it ends at its `timeout-minutes`. */
-const AT_LIMIT = 'The job has exceeded the maximum execution time of ';
+export const AT_LIMIT = 'The job has exceeded the maximum execution time of ';
 
 /**
  * Whether a cancelled job can have been ended by its time limit: Actions ends

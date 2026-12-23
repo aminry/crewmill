@@ -27,8 +27,12 @@ test('marks overdue owner asks in the brief', () => {
     NOW - 25 * 60 * 60_000,
   ).toISOString();
   const html = views(state).brief;
-  expect(html).toMatch(
-    /data-key="ask:outlook-sign-in"[^>]*><div class="who">[^]*?<strong class="pen">Overdue<\/strong>/,
+  const card = html.slice(
+    html.indexOf('data-key="ask:outlook-sign-in"'),
+    html.indexOf('</article>', html.indexOf('data-key="ask:outlook-sign-in"')),
+  );
+  expect(card).toMatch(
+    /<div class="who">[^]*?<strong class="pen">Overdue<\/strong>/,
   );
 });
 
@@ -36,14 +40,60 @@ const clock: Clock = { now: NOW, timeZone: 'America/Los_Angeles' };
 const logged = (list = events): LoggedEvent[] =>
   list.map((event, i) => ({ at: i * 100, next: i * 100 + 100, event }));
 
-function views(state: FactoryState) {
+function views(
+  state: FactoryState,
+  truth?: import('../src/render.ts').TruthReport,
+) {
   return renderViews(
     { status: 'ok', state },
     buildModel(state, NOW),
     logged(),
     clock,
+    truth,
   );
 }
+
+test('omits deploy views for a project without staging or production', () => {
+  const { state } = tonight();
+  state.deploymentSettings = {
+    productionHealth: false,
+    stagingHealth: false,
+    productionSmoke: false,
+    stagingWorkflow: false,
+  };
+  for (const n of [220, 221, 222]) {
+    state.subjects!['train:' + n] = {
+      ...state.subjects!['train:231']!,
+      id: String(n),
+    };
+  }
+  delete state.production;
+  delete state.main?.unreleased;
+  expect(buildModel(state, NOW).landed.length).toBeGreaterThan(5);
+  const html = views(state, { at: new Date(NOW).toISOString(), findings: [] });
+  expect(html.brief).toContain('Checked against GitHub <time');
+  expect(html.landing).not.toContain('not in production');
+  expect(html.brief).not.toContain('id="prod"');
+  expect(html.brief).not.toContain('Production runs');
+  expect(html.landing).not.toMatch(/class="station (production|staging)\b/);
+  expect(html.landing).toContain('class="station main has"');
+  expect(html.landing).toContain('--stations:5');
+});
+
+test('renders deploy details with only a production health endpoint', () => {
+  const { state } = tonight();
+  state.deploymentSettings = {
+    productionHealth: true,
+    stagingHealth: false,
+    productionSmoke: false,
+    stagingWorkflow: false,
+  };
+  const fields = state.subjects!['deploy:4j']!.fields!;
+  delete fields.smoke;
+  expect(views(state).brief).toContain('<div class="muted">train 228</div>');
+  delete fields.trains;
+  expect(views(state).brief).not.toContain('<div class="muted"></div>');
+});
 
 describe('the briefing', () => {
   test('says what needs the owner, what lands next and what runs', () => {
@@ -128,16 +178,182 @@ describe('Needs you, read-only in phase 1', () => {
   test('lists a routine ask’s options, marks the recommended one, and says how to answer', () => {
     const html = views(tonight().state).brief;
     expect(html).toContain('Waiting on you');
-    const card = html.slice(html.indexOf('data-key="ask:dashboard-push"'));
+    const card = html.slice(
+      html.indexOf('data-key="ask:dashboard-push"'),
+      html.indexOf('</article>', html.indexOf('data-key="ask:dashboard-push"')),
+    );
+    expect(card).toContain('No summary recorded.');
     expect(card).toContain(
       tonight().state.subjects!['ask:dashboard-push']!.fields!.question,
     );
     expect(card).toContain(
-      '<li class="option recommended">Turn them on<span class="rec">Recommended</span></li><li class="option">Not now</li>',
+      '<li class="option recommended"><div class="option-body"><div class="option-head"><span class="option-label">Turn them on</span><span class="rec">Recommended</span></div></div></li><li class="option"><div class="option-body"><div class="option-head"><span class="option-label">Not now</span></div></div></li>',
     );
     expect(card).toContain(
       'Answer on the tailnet URL with your passkey or in the desk session.',
     );
+  });
+
+  test('renders summary, Markdown comment body, recommended-option reason, GitHub links and Seattle time in order', () => {
+    const { state } = tonight();
+    state.repository = 'acme/shop';
+    state.subjects!['ask:packages-cut'] = {
+      kind: 'ask',
+      id: 'packages-cut',
+      title: 'Cut shared packages before release?',
+      state: 'open',
+      since: '2026-12-01T10:50:00Z',
+      role: 'lead',
+      links: [
+        'issue:3621',
+        'pr:3640',
+        'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+      ],
+      fields: {
+        for: 'owner',
+        question: 'Cut shared packages before release?',
+        summary:
+          'We need to decide whether to split the shared packages before the release cut. Waiting keeps the cut smaller, while splitting now unblocks two follow-up PRs.',
+        options: [
+          { id: '1', label: 'Split now' },
+          { id: '2', label: 'Wait until after release' },
+        ],
+        recommend: '1',
+        recommend_why: 'Unblocks both pending PRs with low migration risk.',
+        answer_kind: 'choice',
+        context:
+          'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+      },
+    };
+    state.asks_open!.push('ask:packages-cut');
+    state.ask_bodies = {
+      'ask:packages-cut': {
+        comment_id: '7869187002',
+        body: [
+          '## Trade-offs',
+          '',
+          'See [issue #3621](https://github.com/acme/shop/issues/3621) and [blocked link](https://evil.example/x).',
+          '',
+          '<script>alert(1)</script>',
+          '',
+          '- **Split now**: unblocks PR #3640',
+          '- **Wait**: delays two builders',
+        ].join('\n'),
+        url: 'https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+        issue: '3621',
+        repo: 'acme/shop',
+        fetched_at: '2026-12-01T10:54:00Z',
+      },
+    };
+
+    // Even when rendered with a UTC clock, the ask card shows Seattle time (PST/PDT).
+    const utcClock: Clock = { now: NOW, timeZone: 'UTC' };
+    const rendered = renderViews(
+      { status: 'ok', state },
+      buildModel(state, NOW),
+      logged(),
+      utcClock,
+    );
+    const start = rendered.brief.indexOf('data-key="ask:packages-cut"');
+    const card = rendered.brief.slice(
+      start,
+      rendered.brief.indexOf('</article>', start),
+    );
+    expect(card).not.toContain('No summary recorded.');
+    expect(card).toContain('split the shared packages before the release cut');
+    expect(card).toContain('<h4>Trade-offs</h4>');
+    expect(card).toContain(
+      '<a href="https://github.com/acme/shop/issues/3621" target="_blank" rel="noopener noreferrer">issue #3621</a>',
+    );
+    expect(card).not.toContain('https://evil.example/x');
+    expect(card).not.toContain('<script>alert(1)</script>');
+    expect(card).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(card).toContain(
+      '<p class="option-why">Unblocks both pending PRs with low migration risk.</p>',
+    );
+    expect(card).toContain(
+      '<a class="ask-link" href="https://github.com/acme/shop/issues/3621" target="_blank" rel="noopener noreferrer">Issue #3621</a>',
+    );
+    expect(card).toContain(
+      '<a class="ask-link" href="https://github.com/acme/shop/issues/3621#issuecomment-7869187002" target="_blank" rel="noopener noreferrer">Comment</a>',
+    );
+    expect(card).toContain(
+      '<a class="ask-link" href="https://github.com/acme/shop/pull/3640" target="_blank" rel="noopener noreferrer">PR #3640</a>',
+    );
+    expect(card).toContain('Asked by lead');
+    expect(card).toContain('Dec 1, 2:50 AM PST');
+
+    // Verify exact required section order: summary -> body -> options -> links -> who.
+    const idxSummary = card.indexOf('class="ask-summary"');
+    const idxBody = card.indexOf('class="ask-body"');
+    const idxOptions = card.indexOf('class="options"');
+    const idxLinks = card.indexOf('class="ask-links"');
+    const idxWho = card.indexOf('class="who"');
+    expect(idxSummary).toBeGreaterThan(0);
+    expect(idxBody).toBeGreaterThan(idxSummary);
+    expect(idxOptions).toBeGreaterThan(idxBody);
+    expect(idxLinks).toBeGreaterThan(idxOptions);
+    expect(idxWho).toBeGreaterThan(idxLinks);
+
+    // Passkey view also renders the recommended option with its one-line reason.
+    const tailnet = renderViews(
+      { status: 'ok', state },
+      buildModel(state, NOW),
+      logged(),
+      utcClock,
+      undefined,
+      { passkey: true },
+    );
+    const tailnetStart = tailnet.brief.indexOf('data-key="ask:packages-cut"');
+    const tailnetCard = tailnet.brief.slice(
+      tailnetStart,
+      tailnet.brief.indexOf('</article>', tailnetStart),
+    );
+    expect(tailnetCard).toContain(
+      '<span class="option-why">Unblocks both pending PRs with low migration risk.</span>',
+    );
+
+    // Summer timestamp renders in Seattle daylight time (PDT).
+    state.subjects!['ask:packages-cut']!.since = '2026-07-01T16:30:00Z';
+    const summer = renderViews(
+      { status: 'ok', state },
+      buildModel(state, Date.parse('2026-07-01T17:00:00Z')),
+      logged(),
+      { now: Date.parse('2026-07-01T17:00:00Z'), timeZone: 'UTC' },
+    );
+    expect(summer.brief).toContain('Jul 1, 9:30 AM PDT');
+  });
+
+  test('renders a card without a linked comment body or summary cleanly', () => {
+    const { state } = tonight();
+    state.subjects!['ask:bare-legacy'] = {
+      kind: 'ask',
+      id: 'bare-legacy',
+      title: 'Legacy ask with no summary or comment',
+      state: 'open',
+      since: '2026-12-01T10:50:00Z',
+      role: 'platform',
+      fields: {
+        for: 'owner',
+        question: 'Legacy ask with no summary or comment',
+        options: [
+          { id: '1', label: 'Proceed' },
+          { id: '2', label: 'Hold' },
+        ],
+        answer_kind: 'choice',
+      },
+    };
+    state.asks_open!.push('ask:bare-legacy');
+    const html = views(state).brief;
+    const start = html.indexOf('data-key="ask:bare-legacy"');
+    const card = html.slice(start, html.indexOf('</article>', start));
+    expect(card).toContain(
+      '<p class="ask-summary no-summary">No summary recorded.</p>',
+    );
+    expect(card).not.toContain('class="ask-body"');
+    expect(card).not.toContain('class="ask-links"');
+    expect(card).toContain('Asked by platform');
+    expect(card).toContain('Dec 1, 2:50 AM PST');
   });
 
   test('marks a desk-recorded owner answer as relayed and unverified', () => {
@@ -255,7 +471,7 @@ test('the Gantt draws a lane per wave, its target and the now line', () => {
   expect(html.match(/<li class="lane /g)).toHaveLength(3);
   expect(html.match(/class="target"/g)).toHaveLength(3);
   expect(html).toContain(
-    'aria-label="Wave 2a · Foundations and revenue: 97 of 109 tasks done, target Dec 3"',
+    'aria-label="Wave 2a · Core and accounts: 97 of 109 tasks done, target Dec 3"',
   );
   // Every position stays on the chart.
   for (const [, value] of html.matchAll(/left:(-?[\d.]+)%/g))
@@ -401,9 +617,9 @@ test('a single-epic card says its follow-up count once, and an unstarted label-o
   expect(wave4Card).toContain(
     '<h3>Wave 4</h3><p class="counts">follow-ups 1 open, 1 done</p><ul>',
   );
-  const wave2aCard = card('Wave 2a · Foundations and revenue');
+  const wave2aCard = card('Wave 2a · Core and accounts');
   expect(wave2aCard).toContain(
-    '<h3>Wave 2a · Foundations and revenue</h3><p class="counts">plan 97/109 · follow-ups 3 open, 2 done</p><ul>',
+    '<h3>Wave 2a · Core and accounts</h3><p class="counts">plan 97/109 · follow-ups 3 open, 2 done</p><ul>',
   );
 });
 
@@ -708,9 +924,9 @@ describe('what the live collector writes, on the page', () => {
     expect(html.match(/class="span"/g)).toHaveLength(2);
     expect(html).toContain('Started Nov 24');
     expect(html).not.toContain('class="target"');
-    // "Wave 2a: Foundations and revenue" splits like "Wave 2a · ...".
+    // "Wave 2a: Core and accounts" splits like "Wave 2a · ...".
     expect(html).toContain(
-      '<b>Wave 2a<span class="rest"> · Foundations and revenue</span></b>',
+      '<b>Wave 2a<span class="rest"> · Core and accounts</span></b>',
     );
   });
 });
@@ -848,5 +1064,154 @@ describe('responsive layout fixes (Shop#1927)', () => {
     expect(css).toMatch(
       /@media \(max-width: 720px\) \{[\s\S]*?\.row \.what \.members-rest \{[^}]*display:\s*none;[\s\S]*?\.row \.what \.members-more \{[^}]*display:\s*inline;/,
     );
+  });
+});
+
+describe('answer on the card: local link, 3-step tailnet confirm UI and Seattle answered time (issue 444)', () => {
+  test('local view shows read-only options plus one Answer with your passkey link to configured tailnetOrigin, never on gated asks', () => {
+    const { state } = tonight();
+    state.subjects!['ask:prod-gate'] = {
+      kind: 'ask',
+      id: 'prod-gate',
+      title: 'Approve production cutover?',
+      state: 'open',
+      since: '2026-12-01T10:00:00Z',
+      role: 'lead',
+      fields: {
+        for: 'owner',
+        question: 'Approve production cutover?',
+        summary: 'Requires direct owner approval in the desk session.',
+        answer_kind: 'choice',
+        approval: 'production',
+        options: [
+          { id: '1', label: 'Cut over now' },
+          { id: '2', label: 'Wait' },
+        ],
+      },
+    };
+    state.asks_open = [...(state.asks_open ?? []), 'ask:prod-gate'];
+
+    const model = buildModel(state, NOW);
+    const rendered = renderViews(
+      { status: 'ok', state },
+      model,
+      [],
+      clock,
+      undefined,
+      { tailnetOrigin: 'https://mac.example.ts.net:8445' },
+    );
+    const localCard =
+      /<article[^>]*id="ask-dashboard-push"[\s\S]*?<\/article>/.exec(
+        rendered.brief,
+      )?.[0];
+    expect(localCard).toBeDefined();
+    expect(localCard).not.toContain('<button');
+    expect(localCard).not.toContain('ask-confirm');
+    expect(localCard).toContain(
+      '<a class="ask-passkey-link" href="https://mac.example.ts.net:8445/#ask-dashboard-push" rel="noopener noreferrer">Answer with your passkey</a>',
+    );
+
+    // Multi-project mode preserves ?project=<id> in the deep link.
+    const multi = renderViews(
+      { status: 'ok', state },
+      model,
+      [],
+      clock,
+      undefined,
+      { tailnetOrigin: 'https://mac.example.ts.net:8445', project: 'demo' },
+    );
+    expect(multi.brief).toContain(
+      'href="https://mac.example.ts.net:8445/?project=demo#ask-dashboard-push"',
+    );
+
+    // Non-https tailnetOrigin is rejected and produces no link.
+    const unsafe = renderViews(
+      { status: 'ok', state },
+      model,
+      [],
+      clock,
+      undefined,
+      { tailnetOrigin: 'javascript:alert(1)' },
+    );
+    expect(unsafe.brief).not.toContain('ask-passkey-link');
+    expect(unsafe.brief).not.toContain('javascript:');
+
+    // Gated ask never renders an Answer with your passkey link.
+    const gatedCard = /<article[^>]*id="ask-prod-gate"[\s\S]*?<\/article>/.exec(
+      rendered.brief,
+    )?.[0];
+    expect(gatedCard).toBeDefined();
+    expect(gatedCard).toContain('Give your approval in the desk session.');
+    expect(gatedCard).not.toContain('ask-passkey-link');
+    expect(gatedCard).not.toContain('option-btn');
+  });
+
+  test('tailnet view renders option buttons, Other answer input, and hidden confirm step with Back and Confirm with passkey', () => {
+    const { state } = tonight();
+    const model = buildModel(state, NOW);
+    const rendered = renderViews(
+      { status: 'ok', state },
+      model,
+      [],
+      clock,
+      undefined,
+      { passkey: true },
+    );
+    const card = /<article[^>]*id="ask-dashboard-push"[\s\S]*?<\/article>/.exec(
+      rendered.brief,
+    )?.[0];
+    expect(card).toBeDefined();
+    expect(card).toContain('class="ask-controls"');
+    expect(card).toContain('class="option-btn"');
+    expect(card).toContain(
+      'for="ask-other-dashboard-push">Other answer</label>',
+    );
+    expect(card).toContain('class="ask-other-text"');
+    expect(card).toContain('data-answer-other="true"');
+    expect(card).toContain('<div class="ask-confirm" hidden>');
+    expect(card).toContain('class="ask-confirm-choice"');
+    expect(card).toContain(
+      'class="ask-confirm-submit">Confirm with passkey</button>',
+    );
+    expect(card).toContain('class="ask-confirm-back">Back</button>');
+    expect(card).not.toContain('ask-passkey-link');
+  });
+
+  test('answered ask row shows Other answer text and time in Seattle time regardless of clock timezone', () => {
+    const { state } = tonight();
+    state.subjects!['ask:custom-reply'] = {
+      kind: 'ask',
+      id: 'custom-reply',
+      title: 'How should we split packages?',
+      state: 'resolved',
+      since: '2026-12-01T11:30:00Z',
+      fields: {
+        for: 'owner',
+        question: 'How should we split packages?',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Keep separate' },
+          { id: '2', label: 'Merge now' },
+        ],
+        answer: 'other',
+        answer_text: 'Keep separate until Wave 3 finishes',
+        answered_by: 'owner:phone',
+        answered_at: '2026-12-01T11:30:00Z',
+        answered_via: 'passkey',
+      },
+    };
+    const model = buildModel(state, NOW);
+    const rendered = renderViews({ status: 'ok', state }, model, [], {
+      now: NOW,
+      timeZone: 'UTC',
+    });
+    const answeredRow =
+      /<li class="row answered" data-key="answered:ask:custom-reply"[\s\S]*?<\/li>/.exec(
+        rendered.brief,
+      )?.[0];
+    expect(answeredRow).toBeDefined();
+    expect(answeredRow).toContain('Other: Keep separate until Wave 3 finishes');
+    // 2026-12-01T11:30:00Z is Dec 1, 3:30 AM PST in Seattle even when clock is UTC.
+    expect(answeredRow).toContain('Dec 1, 3:30 AM PST');
   });
 });

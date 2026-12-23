@@ -6,6 +6,7 @@ import {
   PRODUCT_DIR,
   factoryJobPrefixes,
   installedFactoryRepo,
+  refRecovery,
 } from './project-bootstrap.ts';
 
 interface LegacyScratch {
@@ -65,14 +66,29 @@ export function loadLegacyInstallation(
   checkout: string,
   factoryRepo = installedFactoryRepo(),
 ): LegacyInstallation | undefined {
-  const path = '.factory/legacy-installation.json';
-  let commit: string;
+  let branch: ReturnType<typeof defaultBranch>;
   try {
-    ({ commit } = defaultBranch(checkout));
+    branch = defaultBranch(checkout);
   } catch {
     // Bootstrap also runs before a project checkout exists.
     return undefined;
   }
+  try {
+    return readLegacyInstallation(checkout, branch.commit, factoryRepo);
+  } catch (error) {
+    throw new Error(
+      `${(error as Error).message} at ${branch.ref} (${branch.commit}) in ${checkout}. Check with crewmill doctor. ${refRecovery}`,
+      { cause: error },
+    );
+  }
+}
+
+function readLegacyInstallation(
+  checkout: string,
+  commit: string,
+  factoryRepo: string | undefined,
+): LegacyInstallation | undefined {
+  const path = '.factory/legacy-installation.json';
   const entry = checkoutGit(checkout, 'ls-tree', commit, '--', path);
   if (!entry) return undefined;
   if (!/^100644 blob /.test(entry))

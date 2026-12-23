@@ -759,4 +759,177 @@ describe('dashboard passkey answering (G6 rulings A/B/C & V1-V5)', () => {
     }
     expect(t.refusals.length).toBeLessThanOrEqual(5);
   });
+
+  test('local page links each open non-gated card to configured tailnetOrigin regardless of Host, and never links gated asks', async () => {
+    const t = await setup();
+    const localPage = await httpCall(t.ports.local, '/', {
+      headers: { Host: `localhost:${t.ports.local}` },
+    });
+    expect(localPage.status).toBe(200);
+    // Routine card links to configured ORIGIN, never localhost:<port>.
+    const routineCard = localPage.body.slice(
+      localPage.body.indexOf('id="ask-fleet-routing"'),
+      localPage.body.indexOf(
+        '</article>',
+        localPage.body.indexOf('id="ask-fleet-routing"'),
+      ),
+    );
+    expect(routineCard).toContain(`href="${ORIGIN}/#ask-fleet-routing"`);
+    expect(routineCard).toContain('Answer with your passkey');
+    expect(routineCard).not.toContain('localhost');
+    expect(routineCard).not.toContain('<button');
+    // Approval (gated) card gets NO passkey link.
+    const gatedCard = localPage.body.slice(
+      localPage.body.indexOf('id="ask-prod-deploy"'),
+      localPage.body.indexOf(
+        '</article>',
+        localPage.body.indexOf('id="ask-prod-deploy"'),
+      ),
+    );
+    expect(gatedCard).not.toContain('ask-passkey-link');
+    expect(gatedCard).not.toContain('Answer with your passkey');
+  });
+
+  test('choice ask accepts passkey-verified "other" free-text answer, refuses invalid/missing/tampered text, and renders answered card in Seattle time', async () => {
+    const t = await setup();
+    // 1. Refuse answer not in options and not "other".
+    const invalidOpt = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({ ask: 'fleet-routing', answer: 'not-an-option' }),
+    });
+    expect(invalidOpt.status).toBe(400);
+
+    // 2. Refuse "other" without free-text answer_text.
+    const missingText = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({ ask: 'fleet-routing', answer: 'other' }),
+    });
+    expect(missingText.status).toBe(400);
+
+    // 3. Refuse answer_text on a listed option.
+    const extraText = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: '1',
+        answer_text: 'should not be here',
+      }),
+    });
+    expect(extraText.status).toBe(400);
+
+    // 4. Refuse "other" on an approval-class (gated) ask.
+    const gatedOther = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'prod-deploy',
+        answer: 'other',
+        answer_text: 'Bypass approval',
+      }),
+    });
+    expect(gatedOther.status).toBe(403);
+
+    // 5. Tampered answer_text on submit is refused (400).
+    const chTamper = JSON.parse(
+      (
+        await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+          method: 'POST',
+          headers: t.tailnetHeaders,
+          body: JSON.stringify({
+            ask: 'fleet-routing',
+            answer: 'other',
+            answer_text: 'Original choice text',
+          }),
+        })
+      ).body,
+    ) as { nonce: string; challenge: string };
+    const tamperRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: 'other',
+        answer_text: 'Tampered choice text',
+        nonce: chTamper.nonce,
+        assertion: makeAssertion(t.key, chTamper.challenge),
+      }),
+    });
+    expect(tamperRes.status).toBe(400);
+    expect(current(t.paths).subjects['ask:fleet-routing']!.state).toBe('open');
+
+    // 6. Valid "other" + answer_text with passkey succeeds end to end.
+    const freeText = 'Defer fleet routing until Wave 3';
+    const chRes = await httpCall(t.ports.tailnet, '/api/ask/challenge', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: 'other',
+        answer_text: freeText,
+        note: 'Internal builder note',
+      }),
+    });
+    expect(chRes.status).toBe(200);
+    const ch = JSON.parse(chRes.body) as { nonce: string; challenge: string };
+    const ansRes = await httpCall(t.ports.tailnet, '/api/ask/answer', {
+      method: 'POST',
+      headers: t.tailnetHeaders,
+      body: JSON.stringify({
+        ask: 'fleet-routing',
+        answer: 'other',
+        answer_text: freeText,
+        note: 'Internal builder note',
+        nonce: ch.nonce,
+        assertion: makeAssertion(t.key, ch.challenge),
+      }),
+    });
+    expect(ansRes.status).toBe(200);
+    expect(JSON.parse(ansRes.body)).toMatchObject({
+      ok: true,
+      ask: 'fleet-routing',
+      answer: 'other',
+      answer_text: freeText,
+      device: 'iphone',
+    });
+
+    // Fold independently verifies the passkey assertion with answer_text.
+    const folded = current(t.paths, {
+      ownerKeys: [t.key.ownerKey],
+      ownerOrigin: ORIGIN,
+    });
+    expect(folded.subjects['ask:fleet-routing']).toMatchObject({
+      state: 'resolved',
+      fields: {
+        answer: 'other',
+        answer_text: freeText,
+        answered_by: 'owner:iphone',
+        answered_via: 'passkey',
+      },
+    });
+    // Lead notice contains identifiers only (never freeText or note, G6 V4).
+    expect(t.notices).toEqual([
+      'OWNER ANSWER: ask:fleet-routing option:other (read with crewmill-task show ask:fleet-routing)',
+    ]);
+    // Asker receives the free-text answer and note.
+    expect(t.askerNotices).toEqual([
+      `OWNER ANSWER: ask:fleet-routing ${JSON.stringify({ answer: 'other', text: freeText, note: 'Internal builder note' })}`,
+    ]);
+
+    // Tailnet page moves ask out of Waiting on you and shows it under Answered in Seattle time.
+    const page = await httpCall(t.ports.tailnet, '/', {
+      headers: { Host: RP_ID, 'Tailscale-User-Login': OWNER_LOGIN },
+    });
+    expect(page.body).not.toContain('data-ask-slug="fleet-routing"');
+    const answeredRow =
+      /<li class="row answered" data-key="answered:ask:fleet-routing"[\s\S]*?<\/li>/.exec(
+        page.body,
+      )?.[0];
+    expect(answeredRow).toBeDefined();
+    expect(answeredRow).toContain(`Other: ${freeText}`);
+    // 2026-12-10T05:00:00Z is Dec 9, 9:00 PM PST in Seattle.
+    expect(answeredRow).toContain('Dec 9, 9:00 PM PST');
+  });
 });

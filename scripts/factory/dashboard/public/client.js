@@ -32,8 +32,9 @@ function show(view) {
 }
 
 addEventListener('hashchange', () => {
+  const name = location.hash.slice(1);
   show(current());
-  scrollTo(0, 0);
+  if (!name || VIEWS.includes(name)) scrollTo(0, 0);
 });
 show(current());
 
@@ -104,7 +105,19 @@ function apply(payload) {
         const slug = card.dataset.askSlug;
         const note = card.querySelector('.ask-note')?.value ?? '';
         const text = card.querySelector('.ask-text')?.value ?? '';
-        if (slug && (note || text)) drafts.set(slug, { note, text });
+        const otherText = card.querySelector('.ask-other-text')?.value ?? '';
+        const pendingAnswer = card.dataset.pendingAnswer ?? '';
+        const pendingText = card.dataset.pendingText;
+        const pendingLabel = card.dataset.pendingLabel ?? '';
+        if (slug && (note || text || otherText || pendingAnswer))
+          drafts.set(slug, {
+            note,
+            text,
+            otherText,
+            pendingAnswer,
+            pendingText,
+            pendingLabel,
+          });
       }
     }
     root.innerHTML = payload[view];
@@ -114,9 +127,19 @@ function apply(payload) {
         if (!saved) continue;
         const note = card.querySelector('.ask-note');
         const text = card.querySelector('.ask-text');
+        const otherText = card.querySelector('.ask-other-text');
         if (note && saved.note) note.value = saved.note;
         if (text && saved.text) text.value = saved.text;
+        if (otherText && saved.otherText) otherText.value = saved.otherText;
+        if (saved.pendingAnswer && saved.pendingLabel) {
+          card.dataset.pendingAnswer = saved.pendingAnswer;
+          if (saved.pendingText !== undefined)
+            card.dataset.pendingText = saved.pendingText;
+          card.dataset.pendingLabel = saved.pendingLabel;
+        }
       }
+      if (view === 'brief')
+        window.dispatchEvent(new window.CustomEvent('factory:brief-updated'));
     }
     // New items rise in; redraws of known items do not.
     for (const el of root.querySelectorAll('[data-key]')) {

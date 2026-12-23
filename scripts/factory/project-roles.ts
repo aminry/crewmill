@@ -1,7 +1,14 @@
 import type { BuilderSeat, Role } from './project-types.ts';
 
 /**
- * The role a seat's second session runs under (issue 4838). A session, its
+ * The label that marks a session the review runner started for one review
+ * (review-runner.ts), whatever its role: a G5 or G6 session that ends with
+ * its review, unlike a standing seat of the same role.
+ */
+export const REVIEW_LABEL = 'review';
+
+/**
+ * The role a seat's second session runs under. A session, its
  * roster row, handover, claims and pull requests are all kept by role, so a
  * second session beside one whose pull request waits gets a role of its own,
  * and every notice still reaches the session that owns the pull request.

@@ -66,7 +66,7 @@ function readPatch(
       additions: lines.filter((line) => line.startsWith('+')).length,
       deletions: lines.filter((line) => line.startsWith('-')).length,
       patch,
-      // The objects of a file without a patch stand in for it (issue 4868).
+      // The objects of a file without a patch stand in for it.
       ...(patch === undefined
         ? {
             blobs: {

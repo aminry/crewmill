@@ -1,7 +1,7 @@
 // The daily cost report (phase2-plan.md section 8, step 6): dollars by role and
 // per merged pull request, from Paseo's own metrics, and tokens by billing class
-// from the session transcripts (issue 3347), Codex's and Antigravity's priced
-// at list price since Paseo reports $0 for them (issue 3501).
+// from the session transcripts, Codex's and Antigravity's priced
+// at list price since Paseo reports $0 for them.
 //
 // Paseo reports each session's cumulative cost (`LastUsage.CostUsd`) but only
 // the last turn's tokens: a snapshot of every session's cumulative cost is taken
@@ -13,11 +13,15 @@
 // session wins.
 import { perClosedIssueLines } from './task-metrics.ts';
 import { readTaskCosts } from './task-runner.ts';
+import { fleetSpendReportLines, readFleetSpend } from './fleet-spend.ts';
+import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -25,13 +29,19 @@ import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import type { Runner } from './runner.ts';
+import { withLock } from './lock.ts';
 import {
+  OPS_HOOKS,
   PROJECT,
+  PROJECT_CONFIG,
   REVIEW_ROLES,
   seatOf,
   type ProjectConfig,
 } from './project.ts';
-import { readReviews } from './review-request.ts';
+import type { ProjectFile } from './project-types.ts';
+import { PRODUCT_DIR } from './product.ts';
+import { analyzeProjectModels, renderWeeklyModelSection } from './models.ts';
+import { readAllReviews } from './review-request.ts';
 import { BASELINE, reviewCostSummary } from './review-cost.ts';
 import {
   addUsage,
@@ -162,7 +172,7 @@ export function readSnapshots(paths: Paths): Snapshot[] {
 export function costSnapshots(paths: Paths): Snapshot[] {
   return [
     ...readSnapshots(paths),
-    ...readReviews(paths).flatMap((review) => {
+    ...readAllReviews(paths).flatMap((review) => {
       const cost = review.cost;
       if (!cost || !review.agent) return [];
       return [
@@ -403,7 +413,7 @@ export function landingRole(
  * A day's spend per role. Snapshots are walked in chronological order, summing
  * each session's positive deltas on `day`: a counter drop (daemon restart or
  * session reload) starts a new baseline instead of subtracting or zeroing the
- * day (issue 2632). A session created on `day` starts from 0 at birth; an older
+ * day. A session created on `day` starts from 0 at birth; an older
  * session first seen on `day` establishes its baseline at its first reading.
  * Landed pull requests are counted from the folded event log by `fields.landed_at`
  * (falling back to `since`) and credited by `landingRole`.
@@ -823,6 +833,8 @@ export function render(
   title: string,
   project: ProjectConfig = PROJECT,
   taskComparisons: string[] = [],
+  fleetSpendLines: string[] = [],
+  modelOutcomeLines: string[] = [],
 ): string {
   const total = reports.reduce((sum, report) => sum + report.total, 0);
   const estimated = reports.reduce((sum, report) => sum + report.estimated, 0);
@@ -912,6 +924,7 @@ export function render(
       '',
     );
   lines.push(...renderSessions(reports, project), ...renderTokens(reports));
+  if (modelOutcomeLines.length) lines.push(...modelOutcomeLines);
   const partial = reports.filter((report) => report.snapshots < 2);
   lines.push(
     "How this is measured: Paseo reports each session's cumulative dollars, so a day's spend sums each session's positive changes between snapshots (a counter drop starts a new baseline rather than subtracting or zeroing the day). A session that is running reads 0 and is measured at its next idle snapshot, so a busy day can be under-counted until then.",
@@ -922,6 +935,7 @@ export function render(
     lines.push(
       `Under 2 snapshots on ${partial.map((report) => report.day).join(', ')}: only partly measured.`,
     );
+  if (fleetSpendLines.length) lines.push('', ...fleetSpendLines);
   return `${lines.join('\n')}\n`;
 }
 
@@ -944,7 +958,18 @@ function taskComparisons(
   );
 }
 
-/** Take a snapshot, and write yesterday's report once it is missing. */
+/** Replace a daily report atomically. The caller holds its write lock. */
+function writeDailyReport(path: string, text: string) {
+  const temp = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, text, { mode: 0o600, flag: 'wx' });
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+/** Take a snapshot and write yesterday's report, refreshing only its published fleet section. */
 export function tick(
   deps: Deps,
   state: FactoryState,
@@ -964,26 +989,52 @@ export function tick(
   );
   const yesterday = dayBefore(today, 1);
   const path = join(reportDir(deps.paths), `${yesterday}.md`);
-  if (existsSync(path)) return;
-  // Nothing measured that day, or before it, is not a report.
-  if (!snapshots.some((one) => one.ts.slice(0, 10) <= yesterday)) return;
+  const fleet = readFleetSpend(deps.paths.root, OPS_HOOKS.fleetSpendReport);
+  const row =
+    fleet.status === 'published' ? fleet.days.get(yesterday) : undefined;
+  // Keep the existing session-data requirement when there is no published fleet row either.
+  if (!row && !snapshots.some((one) => one.ts.slice(0, 10) <= yesterday))
+    return;
   mkdirSync(reportDir(deps.paths), { recursive: true, mode: 0o700 });
-  writeFileSync(
-    path,
-    render(
-      [
-        dayReport(snapshots, state, yesterday, undefined, {
-          roles: sessionRoles(snapshots, [], deps.dirs.agentsDir, deps.project),
-          project: deps.project,
-        }),
-      ],
-      `Cost, ${yesterday} (UTC)`,
-      deps.project,
-      taskComparisons(deps.paths, state, yesterday, today),
-    ),
-    { mode: 0o600 },
-  );
-  out(`wrote ${path}`);
+  withLock(`${path}.lock`, () => {
+    const fleetLines = fleetSpendReportLines(fleet, [yesterday]);
+    if (existsSync(path)) {
+      // A later publisher pass can complete yesterday's row after the first
+      // report was written. Preserve every byte of the session cost report.
+      if (!row) return;
+      const previous = readFileSync(path, 'utf8');
+      const start = previous.lastIndexOf('\n## AWS spot fleet\n');
+      const oldSection = start === -1 ? '' : previous.slice(start);
+      const asOf = /, as of (\S+)/.exec(oldSection)?.[1];
+      if (asOf && Date.parse(asOf) > Date.parse(row.asOf)) return;
+      const prefix =
+        start === -1 ? previous + '\n' : previous.slice(0, start + 1);
+      const updated = prefix + fleetLines.join('\n') + '\n';
+      if (updated !== previous) writeDailyReport(path, updated);
+      return;
+    }
+    writeDailyReport(
+      path,
+      render(
+        [
+          dayReport(snapshots, state, yesterday, undefined, {
+            roles: sessionRoles(
+              snapshots,
+              [],
+              deps.dirs.agentsDir,
+              deps.project,
+            ),
+            project: deps.project,
+          }),
+        ],
+        `Cost, ${yesterday} (UTC)`,
+        deps.project,
+        taskComparisons(deps.paths, state, yesterday, today),
+        fleetLines,
+      ),
+    );
+    out(`wrote ${path}`);
+  });
 }
 
 /** The seven days ending the day before `today`, oldest first, with the transcripts still on disk read. */
@@ -993,6 +1044,11 @@ export function weekReport(
   today: string,
   dirs: ContextDirs,
   project: ProjectConfig = PROJECT,
+  options: {
+    config?: ProjectFile;
+    checkout?: string;
+    prPaths?: ReadonlyMap<string, readonly string[]>;
+  } = {},
 ) {
   const snapshots = costSnapshots(paths);
   const days = [7, 6, 5, 4, 3, 2, 1].map((back) => dayBefore(today, back));
@@ -1001,6 +1057,17 @@ export function weekReport(
     tokens: readSessionTokens(dirs, days, project.team),
   };
   const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
+  const modelSummary = analyzeProjectModels({
+    id: project.team,
+    home: paths.root,
+    config: options.config ?? PROJECT_CONFIG,
+    checkout: options.checkout ?? PRODUCT_DIR,
+    since: `${days[0]}T00:00:00.000Z`,
+    until: `${today}T00:00:00.000Z`,
+    now: new Date(`${today}T00:00:00.000Z`),
+    liveTokens: live,
+    ...(options.prPaths ? { prPaths: options.prPaths } : {}),
+  });
   return render(
     days.map((day) =>
       dayReport(snapshots, state, day, live, { roles, project }),
@@ -1008,6 +1075,11 @@ export function weekReport(
     `Cost, ${days[0]} to ${days[6]} (UTC)`,
     project,
     taskComparisons(paths, state, days[0]!, today),
+    fleetSpendReportLines(
+      readFleetSpend(paths.root, OPS_HOOKS.fleetSpendReport),
+      days,
+    ),
+    renderWeeklyModelSection(modelSummary),
   );
 }
 
@@ -1039,6 +1111,10 @@ export function oneDayReport(
     `Cost, ${day} (UTC)`,
     project,
     taskComparisons(paths, state, day, dayBefore(day, -1)),
+    fleetSpendReportLines(
+      readFleetSpend(paths.root, OPS_HOOKS.fleetSpendReport),
+      [day],
+    ),
   );
 }
 

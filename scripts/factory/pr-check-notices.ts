@@ -1,13 +1,29 @@
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   issueCommentsRest,
   openPullsRest,
   rateProblem,
 } from './collectors/github.ts';
+import {
+  FLEET_WATCHDOG_STATE,
+  pendingFleetWatchdogRuns,
+} from './fleet-watchdog.ts';
+import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
-import { FACTORY, FACTORY_CI, PRODUCT, ownerOf } from './project.ts';
+import {
+  FACTORY,
+  FACTORY_CI,
+  PRODUCT,
+  PROJECT,
+  isLandingBase,
+  namesTeam,
+  ownerOf,
+  ownerProjectOf,
+  sharedRepository,
+} from './project.ts';
 import { reviewsOnHead } from './review-facts.ts';
-import { carryNote, g6Required } from './review-gates-owed.ts';
+import { carryNote, requiredGates } from './review-gates-owed.ts';
 import {
   pendingFinalReviews,
   type ReviewActivity,
@@ -17,6 +33,8 @@ import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 import { handoffRefs } from './task-runner.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
+import { ownerRecovery } from './pr-owner-recovery.ts';
+import type { Paths } from './log.ts';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -31,22 +49,42 @@ const failures = new Set([
 ]);
 
 const draftCheck = 'Draft checks';
-const draftWorkflow = 'draft-checks.yml';
+const draftInputs = 'Draft inputs';
+const draftUnitTests = 'Draft unit tests';
+const draftBundles = 'Draft bundles';
+const draftCoverage = 'Draft criterion coverage';
+const preQueueCheck = 'Pre-queue checks';
+const downloadDraftInputs = 'Download the draft inputs';
+/** The project's Draft workflow file, whose jobs this pass reports. */
+export const draftWorkflow = 'draft-checks.yml';
 const REVIEW_RECHECK_MS = 10 * 60_000;
 const RETRY_START_MS = 5 * 60_000;
+const factoryContractJob = 'Factory contract / Factory contract tests';
 const productJobs = [
   draftCheck,
-  'Draft inputs',
-  'Draft unit tests',
-  'Draft bundles',
-  'Factory contract / Factory contract tests',
-  'Draft criterion coverage',
-  'Pre-queue checks',
+  draftInputs,
+  draftUnitTests,
+  draftBundles,
+  factoryContractJob,
+  draftCoverage,
+  preQueueCheck,
 ];
-const factoryJobs = [
+const factoryRequiredJobs = [
   'Typecheck, lint and tests',
   ...FACTORY.requiredChecks.map((check) => check.name),
 ];
+const factoryJobs = [
+  'Typecheck, lint and tests',
+  'Contract projects',
+  ...FACTORY.requiredChecks.map((check) => check.name),
+];
+// A notice names a failed job only when the name is known, since the PR's own
+// workflow names its jobs. Each contract suite's job carries a listed project's
+// repository (.github/workflows/ci.yml), so only that exact shape passes.
+const factoryMatrixJobs = {
+  after: 'Contract projects',
+  name: /^Contract of [A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/,
+};
 
 const repositories = [
   {
@@ -61,8 +99,9 @@ const repositories = [
     repo: FACTORY.repo,
     workflow: FACTORY_CI,
     label: 'Factory CI',
-    requiredJobs: factoryJobs,
+    requiredJobs: factoryRequiredJobs,
     jobs: factoryJobs,
+    matrixJobs: factoryMatrixJobs,
   },
 ];
 
@@ -81,10 +120,13 @@ interface WorkflowRun {
 }
 
 interface Job {
+  id?: number;
   name: string;
   status: string;
   conclusion: string | null;
-  steps?: { name: string; conclusion: string | null }[];
+  started_at?: string | null;
+  completed_at?: string | null;
+  steps?: { name: string; status?: string; conclusion: string | null }[];
 }
 
 interface LatestPull {
@@ -139,10 +181,13 @@ interface Notice {
   slotRefusal: boolean;
   result: Result;
   failedJobs: string[];
+  /** The attempt's complete job list, read once; never saved. */
+  jobs: Job[];
 }
 
 interface Deps {
   run: Runner;
+  paths?: Paths;
   stateFile: string;
   owners: ReadonlySet<string>;
   sleepers?: ReadonlyMap<string, { role: string; issue: string | null }>;
@@ -165,32 +210,93 @@ function readDeliveries(file: string): Record<string, Delivery> {
   }
 }
 
-type Api = <T>(path: string) => T;
+export type Api = <T>(path: string) => T;
 type Repository = (typeof repositories)[number];
 
-function isDraftSlotRefusal(jobs: Job[]) {
-  const failed = jobs.filter(
-    (job) => !['success', 'skipped'].includes(job.conclusion ?? ''),
-  );
-  const job = failed[0];
-  if (
-    failed.length !== 1 ||
-    job?.conclusion !== 'failure' ||
-    !productJobs.includes(job.name)
-  )
-    return false;
-  const stopped = job.steps?.filter(
-    (step) => !['success', 'skipped'].includes(step.conclusion ?? ''),
-  );
+const incomplete = ({ conclusion }: { conclusion?: string | null }) =>
+  !['success', 'skipped'].includes(conclusion ?? '');
+
+/**
+ * The job failed at the required step, with at most the allowed dependent
+ * failure steps and no other non-success, non-skipped step.
+ */
+function failedOnlyAt(
+  job: Job,
+  required: string,
+  allowedFollowups: readonly string[] = [],
+) {
+  const stopped = job.steps?.filter(incomplete);
   return (
-    stopped?.length === 1 &&
-    stopped[0]?.name === 'Require a draft slot' &&
-    stopped[0].conclusion === 'failure'
+    job.conclusion === 'failure' &&
+    stopped !== undefined &&
+    stopped.length > 0 &&
+    stopped.some((step) => step.name === required) &&
+    stopped.every(
+      (step) =>
+        step.conclusion === 'failure' &&
+        (step.name === required || allowedFollowups.includes(step.name)),
+    )
+  );
+}
+
+/**
+ * Whether a failed job only followed the refused one, so the rerun of the
+ * failed jobs judges it again (issues 283, 296).
+ * - The Mergify lane runs Pre-queue checks after a failed job, and it stops at
+ *   the step that reads the needed results; anywhere else it failed on its own.
+ * - After a refused Draft inputs, Draft checks, Draft bundles and Draft unit
+ *   tests still run on !cancelled() without the draft-inputs artifact, so each
+ *   fails at Download the draft inputs; Draft unit tests also runs its test
+ *   step on !cancelled(), which fails reading the missing inputs before any
+ *   test runs.
+ * - Draft criterion coverage runs after Draft unit tests and Draft inputs and,
+ *   without unit-test reports, can fail at Check acceptance criteria.
+ */
+function followedRefusal(job: Job, refused: Job) {
+  if (job.name === preQueueCheck)
+    return failedOnlyAt(job, 'Require the checks of this run');
+  if (refused.name === draftInputs) {
+    if (job.name === draftCheck || job.name === draftBundles)
+      return failedOnlyAt(job, downloadDraftInputs);
+    if (job.name === draftUnitTests)
+      return failedOnlyAt(job, downloadDraftInputs, [
+        'Test the changes and the linked criteria',
+      ]);
+  }
+  return (
+    job.name === draftCoverage &&
+    (refused.name === draftUnitTests || refused.name === draftInputs) &&
+    failedOnlyAt(job, 'Check acceptance criteria')
+  );
+}
+
+/** One draft job was refused a slot, and every other failure only followed it. */
+function isDraftSlotRefusal(jobs: Job[]) {
+  const failed = jobs.filter(incomplete);
+  // A called workflow's job ("caller / callee"), such as the factory contract
+  // tests, runs code that `sameWorkflow` does not compare, so its step names
+  // do not count as a refusal.
+  const refused = failed.filter(
+    (job) =>
+      productJobs.includes(job.name) &&
+      !job.name.includes(' / ') &&
+      failedOnlyAt(job, 'Require a draft slot'),
+  );
+  const [only] = refused;
+  return (
+    refused.length === 1 &&
+    only !== undefined &&
+    failed.every((job) => job === only || followedRefusal(job, only))
   );
 }
 
 /** The retry can spend runner time only when the PR kept the protected base's workflow. */
-function sameWorkflow(api: Api, workflow: string, head: string, base: string) {
+export function sameWorkflow(
+  api: Api,
+  workflow: string,
+  head: string,
+  base: string,
+) {
   const blob = (ref: string) =>
     api<{ sha?: string; type?: string }>(
       `contents/.github/workflows/${workflow}?ref=${ref}`,
@@ -267,14 +373,94 @@ function cancelledOnly(
   );
 }
 
+/** GitHub's own notes on a job a person, the API or a concurrency group cancelled. */
+const CANCELLED_BY = [
+  'The run was canceled by ',
+  'Canceling since a higher priority',
+];
+/** At most this many long cancelled jobs have their annotations read. */
+const LIMIT_READS = 5;
+
+/**
+ * Why a cancelled run is not one GitHub ended, or null when it is: a cancelled
+ * job lost its runner (a step never finished, which only the runner reports),
+ * or a long cancelled job carries GitHub's failure-level time-limit note and
+ * no job carries GitHub's note of a person's, the API's or a concurrency
+ * group's cancel. A step can print an annotation, so the time-limit note alone
+ * is not trusted; GitHub's cancel note cannot be removed by the run. Every
+ * factory and builder command runs with the owner's login, so "canceled by"
+ * names the owner for a builder's deliberate cancel too. A builder's cancel of
+ * a head waiting on a baseline refresh was rerun within minutes and took Draft
+ * runners from a saturated lane (2026-12-22). Anything
+ * unreadable gives no rerun.
+ */
+function cancelledByGitHub(
+  read: Runner,
+  repo: string,
+  jobs: readonly Job[],
+): string | null {
+  const cancelled = jobs.filter((job) => job.conclusion === 'cancelled');
+  if (
+    cancelled.some(
+      (job) =>
+        Array.isArray(job.steps) &&
+        lostRunner({
+          status: job.status,
+          steps: job.steps.map((step) => ({
+            name: step.name,
+            status: step.status ?? 'completed',
+            conclusion: step.conclusion,
+          })),
+        }),
+    )
+  )
+    return null;
+  const long = cancelled.filter(
+    (job) =>
+      validId(job.id ?? 0) &&
+      mayHaveHitItsLimit(job.started_at, job.completed_at),
+  );
+  if (!long.length) return 'it was cancelled by a person or the API';
+  if (long.length > LIMIT_READS)
+    return `more than ${LIMIT_READS} long jobs were cancelled`;
+  let atLimit = false;
+  for (const job of long) {
+    const listed = read('gh', [
+      'api',
+      `repos/${repo}/check-runs/${job.id}/annotations?per_page=100`,
+    ]);
+    let notes: unknown;
+    try {
+      notes = listed.code === 0 ? JSON.parse(listed.stdout) : null;
+    } catch {
+      notes = null;
+    }
+    if (!Array.isArray(notes) || notes.length >= 100)
+      return 'its job annotations could not be read whole';
+    for (const note of notes as {
+      message?: unknown;
+      annotation_level?: unknown;
+    }[]) {
+      const message = typeof note?.message === 'string' ? note.message : '';
+      if (CANCELLED_BY.some((start) => message.startsWith(start)))
+        return 'it was cancelled by a person or the API';
+      if (note.annotation_level === 'failure' && message.startsWith(AT_LIMIT))
+        atLimit = true;
+    }
+  }
+  return atLimit ? null : 'it was cancelled by a person or the API';
+}
+
 function checkResult(
   api: Api,
   config: Repository,
   runs: WorkflowRun[],
   previous?: Result,
+  pendingCancels?: ReadonlySet<number>,
 ): Notice | null {
   for (const run of runs) {
     if (run.status !== 'completed') return null;
+    if (pendingCancels?.has(run.id)) return null;
     const result =
       run.conclusion === 'success'
         ? 'green'
@@ -294,16 +480,27 @@ function checkResult(
       jobs.some((job) => job.name === name && job.conclusion === 'success'),
     );
     if (result === 'green' && !hasRequiredJobs) continue;
-    const failedJobs = config.jobs.filter((name) =>
-      jobs.some(
-        (job) => job.name === name && failures.has(job.conclusion ?? ''),
+    const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
+    const matrixJobs = [
+      ...new Set(
+        jobs.map(({ name }) => name).filter((name) => matrix?.name.test(name)),
       ),
-    );
+    ].sort();
+    const failedJobs = config.jobs
+      .flatMap((name) =>
+        name === matrix?.after ? [name, ...matrixJobs] : name,
+      )
+      .filter((name) =>
+        jobs.some(
+          (job) => job.name === name && failures.has(job.conclusion ?? ''),
+        ),
+      );
     return {
       runId: run.id,
       attempt: run.run_attempt,
       result,
       failedJobs,
+      jobs,
       slotRefusal:
         config.repo === PRODUCT.repo &&
         run.path === `.github/workflows/${draftWorkflow}` &&
@@ -323,7 +520,7 @@ export function greenPreQueueChecksSince(
 ): number | null {
   const product = {
     ...repositories[0]!,
-    requiredJobs: [draftCheck, 'Draft criterion coverage', 'Pre-queue checks'],
+    requiredJobs: [draftCheck, draftCoverage, preQueueCheck],
   };
   const api: Api = (path) =>
     json(run, 'gh', ['api', `repos/${product.repo}/${path}`]);
@@ -346,16 +543,21 @@ export function greenPreQueueChecksSince(
 
 /**
  * A marker wins. For an unmarked PR the branch must name a sleeping builder's
- * active claim. The shared factory repo also needs a reference to this product.
+ * active claim. The shared factory repo also needs a reference to this product
+ * or this project's `factory-owner-project` line. A PR whose project line names
+ * another project is not this project's, even on a branch of a role both
+ * projects have (issue 342).
  */
-function checkOwner(
-  deps: Deps,
+export function checkOwner(
+  deps: Pick<Deps, 'sleepers'>,
   repo: string,
   branch: string,
   pull: { body: string | null; title?: string },
 ) {
   const marked = ownerOf(pull.body);
   if (marked) return marked;
+  const project = ownerProjectOf(pull.body);
+  if (project !== null && !namesTeam(project, PROJECT.team)) return null;
   const body = pull.body ?? '';
   const landing = FACTORY.landing;
   const productName = PRODUCT.repo.split('/')[1]!.toLowerCase();
@@ -364,7 +566,10 @@ function checkOwner(
     const stem = `${role}/issue-${issue}`;
     if (branch !== stem && !branch.startsWith(`${stem}-`)) continue;
     if (
-      repo === PRODUCT.repo ||
+      namesTeam(project, PROJECT.team) ||
+      // A project's own repository holds only its pull requests; the factory
+      // repository, even as this project's own, holds every project's.
+      (repo === PRODUCT.repo && !sharedRepository()) ||
       handoffRefs(body, PRODUCT.repo).includes(issue) ||
       (landing?.issueRepo === PRODUCT.repo &&
         fixedIssueLines(body, landing.fixLine).includes(Number(issue))) ||
@@ -388,18 +593,17 @@ function reviewOwed(
   if (requested('g5') && requested('g6')) return [];
 
   const factory = repo === FACTORY.repo;
+  const comments = issueCommentsRest(read, number, repo);
   const verdicts = reviewsOnHead(
     number,
     head,
     factory ? FACTORY.reviewerLogin : PRODUCT.owner,
-    issueCommentsRest(read, number, repo),
+    comments,
   );
   const missing = (reviewer: Reviewer) =>
     !requested(reviewer) &&
     !verdicts.some((verdict) => verdict.reviewer.toLowerCase() === reviewer);
-  const owed: Reviewer[] = missing('g5') ? ['g5'] : [];
-  if (!missing('g6')) return owed;
-  return g6Required(read, repo, pull, head) ? [...owed, 'g6'] : owed;
+  return requiredGates(read, repo, { ...pull, comments }, head).filter(missing);
 }
 
 /** The scheduled watcher calls this under its lock. Persist each successful send. */
@@ -414,6 +618,12 @@ export function prCheckNotices(deps: Deps): boolean {
   }
   const deliveries = readDeliveries(deps.stateFile);
   const save = () => writePrivate(deps.stateFile, JSON.stringify(deliveries));
+  const pendingFleetCancels = pendingFleetWatchdogRuns(
+    join(deps.paths?.root ?? dirname(deps.stateFile), FLEET_WATCHDOG_STATE),
+  );
+  const recover =
+    deps.paths &&
+    ownerRecovery(deps.paths, deps.run, () => new Date(), deps.out);
   let ok = true;
   for (const config of repositories) {
     const api: Api = (path) =>
@@ -441,6 +651,19 @@ export function prCheckNotices(deps: Deps): boolean {
           );
       }
       for (const pull of pulls) {
+        if (!pull.foreignHead && recover) {
+          const recovered = recover(config.repo, {
+            number: pull.number,
+            body: pull.body,
+            branch: pull.headRefName,
+            head: pull.headRefOid,
+          });
+          if (recovered.kind === 'defer') continue;
+          if (recovered.kind === 'repaired') {
+            pull.body = recovered.pull.body;
+            pull.updatedAt = recovered.pull.updated_at ?? pull.updatedAt;
+          }
+        }
         const owner = checkOwner(deps, config.repo, pull.headRefName, pull);
         const head = pull.headRefOid;
         if (
@@ -463,13 +686,15 @@ export function prCheckNotices(deps: Deps): boolean {
         const priorHead = delivered?.head === head ? delivered : undefined;
         const retry = priorHead?.retry;
         const priorOwner = priorHead?.owner === owner ? priorHead : undefined;
+        const conflictHeads =
+          delivered?.owner === owner ? delivered.conflictHeads : undefined;
         const asleep = deps.sleepers?.has(owner) === true;
         const reviewRequests = deps.reviews;
         const check = {
           head,
           owner,
           result: previous,
-          conflictHeads: delivered?.conflictHeads,
+          conflictHeads,
           retry,
           reviewWake: priorOwner?.reviewWake,
           reviewCheckedAt: priorOwner?.reviewCheckedAt,
@@ -486,8 +711,9 @@ export function prCheckNotices(deps: Deps): boolean {
             pull.labels.some(({ name }) => name === FACTORY.holdLabel)
           ) &&
           reviewRequests !== undefined &&
-          pull.baseRefName ===
-            (config.repo === FACTORY.repo ? FACTORY.base : PRODUCT.base) &&
+          (config.repo === FACTORY.repo
+            ? pull.baseRefName === FACTORY.base
+            : isLandingBase(pull.baseRefName)) &&
           Date.now() - (check.reviewCheckedAt ?? 0) >= REVIEW_RECHECK_MS;
         if (previous === 'green' && !asleep && !retry?.cancelNoticePending)
           continue;
@@ -506,8 +732,8 @@ export function prCheckNotices(deps: Deps): boolean {
             config,
             workflowRuns.runs,
             checkReviews && previous === 'green' ? undefined : previous,
+            config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
           );
-          const conflictHeads = delivered?.conflictHeads;
           const checkConflict =
             config.repo === PRODUCT.repo &&
             pull.isDraft &&
@@ -653,6 +879,15 @@ export function prCheckNotices(deps: Deps): boolean {
           let retried = retry;
           const retryCancelled =
             !retry && cancelledOnly(config, workflowRuns, notice);
+          // Read last: only a run every other check would rerun.
+          const endedByGitHub = () => {
+            const declined = cancelledByGitHub(read, config.repo, notice.jobs);
+            if (declined)
+              deps.out(
+                `pr-check-notices: ${subject}: not rerunning cancelled run ${notice.runId}: ${declined}`,
+              );
+            return !declined;
+          };
           const retrySlot =
             !retry && notice.slotRefusal && latest.draft === true;
           const defaultBase =
@@ -662,7 +897,8 @@ export function prCheckNotices(deps: Deps): boolean {
             base?.ref === defaultBase &&
             base.repo?.full_name === config.repo &&
             SHA.test(base.sha) &&
-            sameWorkflow(api, config.workflow, head, base.sha)
+            sameWorkflow(api, config.workflow, head, base.sha) &&
+            (!retryCancelled || endedByGitHub())
           ) {
             if (
               retryCancelled &&
@@ -673,6 +909,7 @@ export function prCheckNotices(deps: Deps): boolean {
               )
             )
               continue;
+
             const fresh = readPull();
             if (
               !matches(fresh) ||
@@ -748,4 +985,36 @@ export function prCheckNotices(deps: Deps): boolean {
     }
   }
   return ok;
+}
+
+/**
+ * Whether the Draft checks passed on the pull request's head. The check
+ * notice's record answers first with no GitHub read, but it holds a result
+ * only for a pull request with a live owner it told; any other head is read:
+ * its Draft runs, then the jobs of the newest finished one (two requests). A
+ * run with no pull request named counts only for its own pull request, as on
+ * a shared branch, and anything unreadable is not green.
+ */
+export function draftChecksGreen(
+  run: Runner,
+  stateFile: string,
+  pull: { number: number; headRefOid: string; headRefName: string },
+): boolean {
+  const config = repositories[0]!;
+  let delivery: Delivery | undefined;
+  try {
+    delivery = readDeliveries(stateFile)[`${config.repo}#${pull.number}`];
+  } catch {
+    // A damaged record answers nothing: the head is read instead.
+  }
+  if (delivery?.head === pull.headRefOid && delivery.result !== undefined)
+    return delivery.result === 'green';
+  try {
+    const api: Api = (path) =>
+      json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
+    const { runs } = pullWorkflowRuns(api, config, pull, true, 10);
+    return checkResult(api, config, runs)?.result === 'green';
+  } catch {
+    return false;
+  }
 }

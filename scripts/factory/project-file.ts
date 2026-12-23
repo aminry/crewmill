@@ -1,33 +1,81 @@
 import { createRequire } from 'node:module';
 import type { ErrorObject, ValidateFunction } from 'ajv';
-import { checkoutGit, defaultBranch } from './project-bootstrap.ts';
+import {
+  checkoutGit,
+  defaultBranch,
+  refRecovery,
+} from './project-bootstrap.ts';
 import schema from './project.schema.json' with { type: 'json' };
-import { modelRouteOrder } from './model-routes.ts';
+import { KNOWN_ACCOUNTS, modelRouteOrder } from './model-routes.ts';
 import { withSecondSeats } from './project-roles.ts';
+import { validateReviewPolicy } from './review-policy.ts';
+import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
 import type { ProjectFile } from './project-types.ts';
 
 const PROJECT_FILE = '.factory/project.yml';
 export const GITHUB_ACTIONS_APP_ID = 15368;
 
 const require = createRequire(import.meta.url);
-let validate: ValidateFunction<ProjectFile> | undefined;
+type Validator = ValidateFunction<ProjectFile>;
+type Schema = { [keyword: string]: unknown };
+let strictValidator: Validator | undefined;
+let knownSchemas: ((pointer: string) => Validator) | undefined;
 
+const KNOWN_ID = 'project-known-fields';
+
+function ajv(strictTypes: boolean) {
+  const { default: Ajv2020 } =
+    require('ajv/dist/2020.js') as typeof import('ajv/dist/2020.js');
+  return new Ajv2020({ ownProperties: true, strictTypes }).addFormat(
+    'regex',
+    (source: string) => {
+      try {
+        new RegExp(source);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  );
+}
+
+/** The schema as written, which rejects a field it does not know. */
 function validator() {
-  if (!validate) {
-    const { default: Ajv2020 } =
-      require('ajv/dist/2020.js') as typeof import('ajv/dist/2020.js');
-    validate = new Ajv2020({ ownProperties: true })
-      .addFormat('regex', (source: string) => {
-        try {
-          new RegExp(source);
-          return true;
-        } catch {
-          return false;
-        }
-      })
-      .compile<ProjectFile>(schema);
+  strictValidator ??= ajv(true).compile<ProjectFile>(schema);
+  return strictValidator;
+}
+
+function withoutClosedObjects(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutClosedObjects);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).flatMap(([key, child]) =>
+      key === 'additionalProperties' && child === false
+        ? []
+        : [[key, withoutClosedObjects(child)]],
+    ),
+  );
+}
+
+/**
+ * The schema with every `additionalProperties: false` taken out, which checks
+ * only the fields it knows, at a JSON pointer into it ('' for the whole file).
+ * strictTypes is off: a branch of anyOf or oneOf checked on its own has no
+ * type of its parent, and the schema as written is checked with it on.
+ */
+function knownFields(pointer: string): Validator {
+  if (!knownSchemas) {
+    const known = ajv(false).addSchema({
+      ...(withoutClosedObjects(schema) as Schema),
+      $id: KNOWN_ID,
+    });
+    knownSchemas = (at) => {
+      const found = known.getSchema<ProjectFile>(KNOWN_ID + '#' + at);
+      if (!found) throw new Error('The project schema has no ' + at);
+      return found;
+    };
   }
-  return validate;
+  return knownSchemas(pointer);
 }
 
 // Keep diagnostics to schema paths and constraints. An unknown key may itself
@@ -46,24 +94,177 @@ function schemaIssue(error: ErrorObject) {
   return path + ' ' + (error.message ?? 'fails the project schema');
 }
 
+/** The watch probe ids the factory runs by name, each with its own arguments. */
+export const FACTORY_CALLED_PROBES: readonly string[] = [
+  'actions',
+  'deploys-and-health',
+  'fleet-readiness',
+  'hardware',
+  'merge-freeze',
+  'mergify-bypass',
+  'mergify-queue',
+  'push-and-nightly',
+  'release-freeze',
+];
+
 function assertDistinct(values: string[], path: string) {
   if (new Set(values).size !== values.length)
     throw new Error(path + ' contains duplicate values');
 }
 
+/**
+ * What a reader does with a field this app's schema does not know. A job
+ * ignores it: it reads the project's default branch, which can carry a field
+ * that a later factory version added before this installation runs that
+ * version (issue 393). A check of the file itself rejects it.
+ */
+export type UnknownFields = 'ignore' | 'reject';
+
+function jsonPointer(key: string) {
+  return '/' + key.replaceAll('~', '~0').replaceAll('/', '~1');
+}
+
+function schemaAt(ref: string): { pointer: string; node: Schema } {
+  if (!ref.startsWith('#/')) throw new Error('Unsupported schema reference');
+  const pointer = ref.slice(1);
+  let node: unknown = schema;
+  for (const part of pointer.slice(1).split('/'))
+    node = (node as Schema)[part.replaceAll('~1', '/').replaceAll('~0', '~')];
+  return { pointer, node: node as Schema };
+}
+
+/**
+ * Takes out of `data` each field that `node` (at `pointer` in the schema) does
+ * not know, and adds the path of the object that held it to `dropped`. The
+ * branches of anyOf and oneOf that `data` fits decide what is known there.
+ */
+function dropUnknownFields(
+  data: unknown,
+  node: Schema,
+  pointer: string,
+  path: string,
+  dropped: Set<string>,
+) {
+  if (typeof node.$ref === 'string') {
+    const target = schemaAt(node.$ref);
+    dropUnknownFields(data, target.node, target.pointer, path, dropped);
+  }
+  for (const keyword of ['allOf', 'anyOf', 'oneOf']) {
+    const branches = node[keyword];
+    if (!Array.isArray(branches)) continue;
+    const fitting = branches.flatMap((branch: Schema, index) => {
+      const at = `${pointer}/${keyword}/${index}`;
+      return keyword === 'allOf' || knownFields(at)(data)
+        ? [{ branch, at }]
+        : [];
+    });
+    for (const { branch, at } of fitting)
+      dropUnknownFields(data, branch, at, path, dropped);
+  }
+  if (Array.isArray(data)) {
+    const items = node.items;
+    if (items && typeof items === 'object')
+      data.forEach((item, index) =>
+        dropUnknownFields(
+          item,
+          items as Schema,
+          pointer + '/items',
+          `${path}[${index}]`,
+          dropped,
+        ),
+      );
+    return;
+  }
+  if (!data || typeof data !== 'object') return;
+  const record = data as Record<string, unknown>;
+  const properties = (node.properties ?? {}) as Record<string, Schema>;
+  const rest = node.additionalProperties;
+  for (const key of Object.keys(record)) {
+    if (Object.hasOwn(properties, key))
+      dropUnknownFields(
+        record[key],
+        properties[key]!,
+        pointer + '/properties' + jsonPointer(key),
+        path + '.' + key,
+        dropped,
+      );
+    else if (rest === false) {
+      delete record[key];
+      dropped.add(path);
+    } else if (rest && typeof rest === 'object')
+      dropUnknownFields(
+        record[key],
+        rest as Schema,
+        pointer + '/additionalProperties',
+        path + '.' + key,
+        dropped,
+      );
+  }
+}
+
+/**
+ * Checks `data` against the schema. With unknown fields ignored, a file that
+ * fails only for fields this app does not know loses those fields and passes;
+ * a field it knows must still be valid. Returns the paths of the objects that
+ * lost a field, without the field names (see schemaIssue).
+ */
+function schemaChecked(
+  data: unknown,
+  unknownFields: UnknownFields,
+): { config: ProjectFile; ignored: string[] } {
+  const strict = validator();
+  if (strict(data)) return { config: data, ignored: [] };
+  if (unknownFields === 'reject')
+    throw new Error(schemaIssue(strict.errors![0]!));
+  const known = knownFields('');
+  if (!known(data)) throw new Error(schemaIssue(known.errors![0]!));
+  const copy = structuredClone(data);
+  const dropped = new Set<string>();
+  dropUnknownFields(copy, schema as Schema, '', 'project', dropped);
+  if (!strict(copy)) throw new Error(schemaIssue(strict.errors![0]!));
+  return { config: copy, ignored: [...dropped].sort() };
+}
+
+/** Checks a whole project file and rejects a field this app does not know. */
 export function validateProjectConfig(
   data: unknown,
   branch: string,
 ): ProjectFile {
-  const validate = validator();
-  if (!validate(data)) throw new Error(schemaIssue(validate.errors![0]));
-  const config = data;
+  return checkProjectConfig(data, branch, 'reject').config;
+}
+
+function checkProjectConfig(
+  data: unknown,
+  branch: string,
+  unknownFields: UnknownFields,
+): { config: ProjectFile; ignored: string[] } {
+  const { config, ignored } = schemaChecked(data, unknownFields);
   if (config.product.base !== branch)
     throw new Error(
       'project.product.base must match the default branch ' + branch,
     );
   if (config.product.repo.split('/')[0] !== config.product.owner)
     throw new Error('project.product.repo must match project.product.owner');
+  // pr-priority.ts counts a pull request's own train-priority, release-critical
+  // and main-red labels (main-health.ts MAIN_RED_LABEL) as priority, so a queue
+  // label equal to one would derive priority from its own write and never come
+  // off (G6 on issue 505).
+  const { queuePriority, trainPriority, releaseCritical } =
+    config.product.labels;
+  if (
+    queuePriority !== undefined &&
+    [trainPriority, releaseCritical, 'main-red'].includes(queuePriority)
+  )
+    throw new Error(
+      'project.product.labels.queuePriority must differ from trainPriority, releaseCritical and main-red',
+    );
+  const checkRequest = config.checks?.request;
+  if (checkRequest?.kind === 'label' && !checkRequest.label)
+    throw new Error('project.checks.request needs a label for kind label');
+  if (checkRequest?.kind === 'dispatch' && !checkRequest.workflow)
+    throw new Error(
+      'project.checks.request needs a workflow for kind dispatch',
+    );
   // The factory reads carried approvals from the review gates check, and any
   // branch's workflow can publish a GitHub Actions check of any name.
   if (config.product.reviewGates.appId === GITHUB_ACTIONS_APP_ID)
@@ -106,11 +307,26 @@ export function validateProjectConfig(
       throw new Error(
         'project.usage.reserved contains an unknown routing role',
       );
-  const lowerCap = config.task.maxBuilderSessionsWithoutAccount;
-  if (lowerCap && lowerCap.limit > config.task.maxBuilderSessions)
-    throw new Error(
-      'project.task.maxBuilderSessionsWithoutAccount.limit exceeds maxBuilderSessions',
-    );
+  const policy = config.usage.routingPolicy;
+  const reserved = Object.entries(policy?.reserved ?? {});
+  if (
+    [
+      ...(policy?.preferred ?? []),
+      ...(policy?.builderLastResort ?? []),
+      ...reserved.map(([account]) => account),
+    ].some((account) => !KNOWN_ACCOUNTS.includes(account))
+  )
+    throw new Error('project.usage.routingPolicy contains an unknown account');
+  for (const [account, roles] of reserved) {
+    if (roles.some((role) => !capacityRoles.has(role)))
+      throw new Error(
+        'project.usage.routingPolicy.reserved contains an unknown routing role',
+      );
+    if (account === 'codex' && roles.includes(g6.label))
+      throw new Error(
+        'project.usage.routingPolicy.reserved cannot assign G6 to Codex',
+      );
+  }
   assertDistinct(
     [
       'lead',
@@ -153,25 +369,87 @@ export function validateProjectConfig(
       ...config.ops.scheduled,
       ...config.ops.watchProbes,
       ...(config.ops.queueGate ? [config.ops.queueGate] : []),
+      ...(config.ops.testAreas ? [config.ops.testAreas] : []),
     ].map((hook) => hook.id),
     'project.ops hook IDs',
   );
+  assertDistinct(
+    config.ops.watchProbes.flatMap(({ alerts }) =>
+      (alerts ?? []).map(({ kind }) => kind),
+    ),
+    'project.ops.watchProbes alert kinds',
+  );
+  // The factory runs these probes by name with arguments of their own; a
+  // declared alert would run the same entrypoint again with the watch's.
+  for (const probe of config.ops.watchProbes)
+    if (probe.alerts && FACTORY_CALLED_PROBES.includes(probe.id))
+      throw new Error(
+        `project.ops.watchProbes ${probe.id} is run by the factory by name and cannot declare alerts`,
+      );
+  for (const [ruleIndex, rule] of (config.workKinds?.rules ?? []).entries()) {
+    for (const [pathIndex, spec] of (rule.paths ?? []).entries()) {
+      try {
+        new RegExp(spec.source, spec.flags);
+      } catch {
+        throw new Error(
+          `project.workKinds.rules[${ruleIndex}].paths[${pathIndex}] is not a valid regular expression`,
+        );
+      }
+    }
+  }
+  validateReviewPolicy(config.review);
+  for (const kind of Object.keys(config.watch?.routes ?? {}))
+    if (!FACTORY_WATCH_KINDS.has(kind))
+      throw new Error(
+        'project.watch.routes contains an unknown factory watch kind',
+      );
   modelRouteOrder(config);
-  return config;
+  return { config, ignored };
+}
+
+/**
+ * The commits of the project files whose ignored fields this process or the
+ * job that started it has reported, comma-separated (project-env.sh exports
+ * it), so a job's tick reports them once and not in each command it runs. An
+ * installation of several projects can read a few files that each have one.
+ */
+export const FIELDS_WARNED_ENV = 'FACTORY_PROJECT_FIELDS_WARNED';
+const FIELDS_WARNED_LIMIT = 16;
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** The warned commits in an environment value, without anything else. */
+export function fieldsWarned(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .filter((commit) => COMMIT.test(commit))
+    .slice(-FIELDS_WARNED_LIMIT);
+}
+
+function warnIgnored(location: string, commit: string, ignored: string[]) {
+  const warned = fieldsWarned(process.env[FIELDS_WARNED_ENV]);
+  if (!ignored.length || warned.includes(commit)) return;
+  process.env[FIELDS_WARNED_ENV] = [...warned, commit]
+    .slice(-FIELDS_WARNED_LIMIT)
+    .join(',');
+  process.stderr.write(
+    `${location}: warning: this factory version does not know a field in ${ignored.join(', ')} and ignores it until the installation runs a version that knows it\n`,
+  );
 }
 
 export function loadProjectSnapshot(
   checkout: string,
   candidate?: { branch: string; commit: string },
+  { unknownFields = 'ignore' }: { unknownFields?: UnknownFields } = {},
 ): { config: ProjectFile; commit: string } {
   let location = PROJECT_FILE + ' (' + checkout + ')';
+  let recovery = '';
   try {
     const loaded = candidate ?? defaultBranch(checkout);
     const { branch, commit } = loaded;
-    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit))
-      throw new Error('Expected a full commit SHA');
+    if (!COMMIT.test(commit)) throw new Error('Expected a full commit SHA');
     const ref = 'ref' in loaded ? loaded.ref : commit;
     location = ref + ':' + PROJECT_FILE + ' (' + checkout + ')';
+    if (!candidate) recovery = ` Check with crewmill doctor. ${refRecovery}`;
     const tree = checkoutGit(checkout, 'ls-tree', commit, '--', PROJECT_FILE);
     const blob = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(tree)?.[1];
     if (!blob)
@@ -215,13 +493,15 @@ export function loadProjectSnapshot(
     } catch {
       throw new Error('Invalid YAML: aliases are unsupported');
     }
-    const config = validateProjectConfig(data, branch);
+    const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+    warnIgnored(location, commit, ignored);
     return { config, commit };
   } catch (error) {
     throw new Error(
       location +
         ': ' +
-        (error instanceof Error ? error.message : 'Cannot load configuration'),
+        (error instanceof Error ? error.message : 'Cannot load configuration') +
+        recovery,
       { cause: error },
     );
   }
@@ -230,6 +510,7 @@ export function loadProjectSnapshot(
 export function loadProjectFile(
   checkout: string,
   candidate?: { branch: string; commit: string },
+  options?: { unknownFields?: UnknownFields },
 ): ProjectFile {
-  return loadProjectSnapshot(checkout, candidate).config;
+  return loadProjectSnapshot(checkout, candidate, options).config;
 }

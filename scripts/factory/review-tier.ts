@@ -1,4 +1,4 @@
-// The review tier of a pull request head (issue 4879, item D1 of #4878).
+// The review tier of a pull request head.
 //
 // Shadow mode: the tier says how deep a review the change would need under the
 // owner's draft policy, and nothing in the factory acts on it yet. It is a pure

@@ -1,9 +1,12 @@
-// GitHub and first-parent evidence for the main CI safety net (#3617).
+// GitHub and first-parent evidence for the main CI safety net.
 import { jobLog } from './job-log.ts';
 import { landingOf } from './landings.ts';
 import { MERGE_BOT } from './mergify-landed.ts';
-import { PRODUCT } from './project.ts';
+import { namedByTitle } from './queue-members.ts';
+import { coversFullRun, greenReleaseRuns } from './release-ci.ts';
+import { MAIN_SAFETY_SUITE_ROOTS, PRODUCT } from './project.ts';
 import { json, type Runner } from './runner.ts';
+import { parse } from 'yaml';
 
 export const fullTitle = 'Main CI safety net';
 const replayFile = 'main-safety-replay.yml';
@@ -21,6 +24,38 @@ const lanes = [
 export const SHA = /^[0-9a-f]{40}$/;
 export const validId = (id: unknown): id is number =>
   typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
+
+/** The inputs `startFull` sends; the CI workflow must declare each one. */
+export const FULL_RUN_INPUTS = ['mainSafetyNet', 'real-stack'];
+
+/**
+ * Whether a CI workflow can take the safety net's dispatch: it declares a
+ * `workflow_dispatch` trigger with every input in `FULL_RUN_INPUTS`. A
+ * project whose CI takes no such dispatch (its push CI already runs the
+ * whole suite) has no safety net, and GitHub would refuse every dispatch.
+ * Unparseable text counts as dispatchable, so a read problem keeps trying.
+ */
+export function fullRunDispatchable(workflow: string): boolean {
+  let doc: unknown;
+  try {
+    doc = parse(workflow);
+  } catch {
+    return true;
+  }
+  if (!doc || typeof doc !== 'object') return true;
+  const on = (doc as Record<string, unknown>).on;
+  if (on === 'workflow_dispatch') return false;
+  if (Array.isArray(on)) return false;
+  if (!on || typeof on !== 'object') return false;
+  if (!('workflow_dispatch' in on)) return false;
+  const trigger = (on as Record<string, unknown>).workflow_dispatch;
+  const inputs =
+    trigger && typeof trigger === 'object'
+      ? (trigger as Record<string, unknown>).inputs
+      : undefined;
+  if (!inputs || typeof inputs !== 'object') return false;
+  return FULL_RUN_INPUTS.every((name) => name in inputs);
+}
 
 export interface Run {
   id: number;
@@ -80,16 +115,23 @@ const TITLE_LIMIT = 300;
 /** `unrun` exists at the commit and was stopped from running there. */
 export type Outcome = 'passed' | 'failed' | 'absent' | 'unrun';
 
-const suites: Record<string, string> = {
-  worker: 'apps/worker/',
-  web: 'apps/web/',
-  shared: 'packages/shared/',
-  program: 'packages/program/',
-  helpers: 'scripts/',
-  smoke: 'scripts/smoke/',
-  stack: 'scripts/stack/',
-  browser: 'apps/web/e2e/',
-  e2e: 'apps/web/e2e/',
+/** Each suite's path roots when the project declares none (`mainSafety.suiteRoots`). */
+export const DEFAULT_SUITE_ROOTS: Readonly<Record<string, readonly string[]>> =
+  {
+    worker: ['apps/worker/'],
+    web: ['apps/web/'],
+    shared: ['packages/shared/'],
+    program: ['packages/program/'],
+    helpers: ['scripts/'],
+    smoke: ['scripts/smoke/'],
+    stack: ['scripts/stack/'],
+    browser: ['apps/web/e2e/'],
+    e2e: ['apps/web/e2e/'],
+  };
+/** The suites and their roots: a suite the project declares replaces its default roots. */
+const suites: Readonly<Record<string, readonly string[]>> = {
+  ...DEFAULT_SUITE_ROOTS,
+  ...MAIN_SAFETY_SUITE_ROOTS,
 };
 const projects: Record<string, string[]> = {
   browser: ['chromium', 'firefox', 'webkit'],
@@ -103,7 +145,21 @@ const projects: Record<string, string[]> = {
   ],
 };
 
-export function checkedSpec(raw: unknown): Spec | null {
+const specKey = (spec: Spec) =>
+  JSON.stringify([
+    spec.suite,
+    spec.file,
+    spec.project ?? null,
+    spec.test ?? null,
+  ]);
+
+const SAFE_SPEC_FILE =
+  /^[A-Za-z0-9_-][A-Za-z0-9._/-]*\.(test|spec)\.[cm]?[jt]sx?$/;
+
+export function checkedSpec(
+  raw: unknown,
+  roots: Readonly<Record<string, readonly string[]>> = suites,
+): Spec | null {
   if (!raw || typeof raw !== 'object') return null;
   const { suite, file, project, test } = raw as Partial<Spec>;
   if (
@@ -113,11 +169,11 @@ export function checkedSpec(raw: unknown): Spec | null {
         test.length > TITLE_LIMIT ||
         /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(test))) ||
     typeof suite !== 'string' ||
-    !Object.hasOwn(suites, suite) ||
+    !Object.hasOwn(roots, suite) ||
     typeof file !== 'string' ||
-    !file.startsWith(suites[suite]!) ||
+    !roots[suite]!.some((root) => file.startsWith(root)) ||
     file.length > 240 ||
-    !/^[A-Za-z0-9_-][A-Za-z0-9._/-]*\.(test|spec)\.[cm]?[jt]sx?$/.test(file) ||
+    !SAFE_SPEC_FILE.test(file) ||
     file.split('/').some((part) => !part || part === '.' || part === '..')
   )
     return null;
@@ -265,13 +321,40 @@ export function safetyGitHub(run: Runner, product: string) {
       dispatches(fullPath).filter(
         ({ display_title }) => display_title === fullTitle,
       ),
+    /**
+     * Green release `Full CI` runs on a release branch or tag (`greenReleaseRuns`);
+     * the tick counts one only when its commit is in the base's history. An
+     * unreadable list counts nothing.
+     */
+    releaseRuns: (): Run[] =>
+      greenReleaseRuns(read, {
+        repo: PRODUCT.repo,
+        base: PRODUCT.base,
+        workflow: fullPath,
+      }) ?? [],
+    /** Whether a release run passed every lane a green safety net passed (`coversFullRun`). */
+    covers: (release: number, reference: number): boolean =>
+      validId(release) &&
+      validId(reference) &&
+      coversFullRun(read, PRODUCT.repo, release, reference),
     cancelFull: (id: number) =>
       validId(id) &&
       run('gh', ['run', 'cancel', String(id), '-R', PRODUCT.repo], {
         timeoutMs: 20_000,
       }).code === 0,
     startFull: () =>
-      dispatch(fullPath, 'mainSafetyNet=true', 'real-stack=true'),
+      dispatch(fullPath, ...FULL_RUN_INPUTS.map((name) => `${name}=true`)),
+    /** Whether the base branch's CI workflow takes the safety net's dispatch. */
+    canStartFull: (): boolean => {
+      const shown = read('git', [
+        '--no-replace-objects',
+        '-C',
+        product,
+        'show',
+        `refs/remotes/origin/${PRODUCT.base}:.github/workflows/${fullPath}`,
+      ]);
+      return shown.code !== 0 || fullRunDispatchable(shown.stdout);
+    },
     history: (): Commit[] => {
       // A completed Actions run can name a commit newer than the last local
       // refresh. Do not classify it against stale history and discard it.
@@ -327,9 +410,12 @@ export function safetyGitHub(run: Runner, product: string) {
       recentPulls ??= api<Pull[]>(
         `pulls?state=all&base=${PRODUCT.base}&sort=created&direction=desc&per_page=100`,
       );
-      const draftTitle = new RegExp(
-        `\\b(?:checking|merged) #${commit.pull}\\b`,
-      );
+      // A batch draft names its members "checking #1 + #2 together".
+      const merged = new RegExp(`\\bmerged #${commit.pull}\\b`);
+      const draftTitle = {
+        test: (title: string) =>
+          merged.test(title) || namedByTitle(title).includes(commit.pull!),
+      };
       for (const pull of recentPulls) {
         if (
           !validId(pull.number) ||
@@ -422,12 +508,65 @@ export function safetyGitHub(run: Runner, product: string) {
         `sha=${sha}`,
         `specs=${JSON.stringify(specs)}`,
       ),
-    replay: (id: number, sha: string, after: number) =>
-      dispatches(replayFile).find(
+    replay: (
+      id: number,
+      sha: string,
+      after: number,
+      exclude?: readonly number[],
+      passingAfter = after,
+    ) => {
+      if (!validId(id) || !SHA.test(sha)) return undefined;
+      const expectedTitle = `Main CI safety replay at ${sha} for ${id}`;
+      const forRunAndSha = dispatches(replayFile)
+        .filter(
+          (item) =>
+            item.display_title === expectedTitle && !exclude?.includes(item.id),
+        )
+        .sort((a, b) => b.id - a.id);
+      const passed = forRunAndSha.find(
         (item) =>
-          item.display_title === `Main CI safety replay at ${sha} for ${id}` &&
-          Date.parse(item.created_at) >= after,
-      ),
+          item.status === 'completed' &&
+          item.conclusion === 'success' &&
+          Date.parse(item.created_at) >= passingAfter,
+      );
+      if (passed) return passed;
+      const matches = forRunAndSha.filter(
+        (item) => Date.parse(item.created_at) >= after,
+      );
+      return matches.find((item) => item.status !== 'completed') ?? matches[0];
+    },
+    /** First-parent commits in `base..head` that changed `file`, or null when git cannot say. */
+    touchingLandings: (
+      base: string,
+      head: string,
+      file: string,
+    ): string[] | null => {
+      if (
+        !SHA.test(base) ||
+        !SHA.test(head) ||
+        file.length > 240 ||
+        !SAFE_SPEC_FILE.test(file) ||
+        file.split('/').some((part) => !part || part === '.' || part === '..')
+      )
+        return null;
+      const result = read('git', [
+        '--no-replace-objects',
+        '-C',
+        product,
+        'log',
+        '--first-parent',
+        '-m',
+        '--format=%H',
+        '--end-of-options',
+        `${base}..${head}`,
+        '--',
+        file,
+      ]);
+      if (result.code !== 0) return null;
+      const shas = result.stdout.trim().split('\n').filter(Boolean);
+      if (!shas.every((item) => SHA.test(item))) return null;
+      return [...new Set(shas)];
+    },
     /** Open issues that mention a spec file, or null when GitHub did not say. */
     openIssues: (file: string): RedIssue[] | null => {
       const response = read('gh', [
@@ -493,7 +632,7 @@ export function safetyGitHub(run: Runner, product: string) {
       ).code === 0,
     outcomes: (id: number, specs: Spec[]): Outcome[] | null => {
       const report = logEvidence(id, 'replay', 'MAIN_SAFETY_REPLAY');
-      if (report?.length !== specs.length) return null;
+      if (!report?.length) return null;
       const bySpec = new Map<string, Outcome>();
       for (const item of report) {
         const spec = checkedSpec(item);
@@ -504,9 +643,12 @@ export function safetyGitHub(run: Runner, product: string) {
           !['passed', 'failed', 'absent', 'unrun'].includes(outcome)
         )
           return null;
-        bySpec.set(JSON.stringify(spec), outcome);
+        const key = specKey(spec);
+        const previous = bySpec.get(key);
+        if (previous !== undefined && previous !== outcome) return null;
+        bySpec.set(key, outcome);
       }
-      const outcomes = specs.map((spec) => bySpec.get(JSON.stringify(spec)));
+      const outcomes = specs.map((spec) => bySpec.get(specKey(spec)));
       return outcomes.every(
         (outcome): outcome is Outcome => outcome !== undefined,
       )

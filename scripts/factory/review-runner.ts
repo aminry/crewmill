@@ -1,50 +1,77 @@
 import { lstatSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { paseoProjectIdAt } from './local-settings.ts';
+import type { FactoryState } from './fold.ts';
 import {
   accountExclusion,
   accountOf,
   inactiveCapacityRoles,
   mergeAccounts,
   readAccounts,
+  readCleared,
   type Accounts,
   type Entry,
   type Routes,
 } from './capacity.ts';
 import { issueCommentsRest } from './collectors/github.ts';
 import type { SeenLimit } from './limit-resume.ts';
-import { LockBusyError } from './lock.ts';
-import { sharedRoot, type Paths } from './log.ts';
+import { LockBusyError, withLock, type LockOptions } from './lock.ts';
+import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
+import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
-import { PRODUCT, REVIEW_ROLES, TASK_PROJECT } from './project.ts';
+import {
+  GATES,
+  isBuilderRole,
+  PRODUCT,
+  REVIEW_ROLES,
+  REVIEW_SESSION_LIMITS,
+  TASK_PROJECT,
+} from './project.ts';
+import type { ReviewSessionSettings } from './project-types.ts';
 import { earlierVerdicts } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
 import {
+  pullUrgency,
   readDispatch,
+  startOrder,
   writeDispatch,
+  type Dispatch,
   type DispatchSource,
+  type InstallationCapWait,
 } from './review-dispatch.ts';
 import {
-  currentProofPlan,
+  compactLoadedReviews,
   getReviewPull,
-  MAX_REVIEWS_PER_ROLE,
   occupiesSlot,
   readReviews,
   REVIEW_LABEL,
+  REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
   reviewTarget,
   reviewsEnabled,
-  sameHeadRepo,
+  reviewableHead,
   SHA,
   UUID,
   withReviews,
   WORKSPACE,
   type ReviewRequest,
+  type Reviewer,
 } from './review-request.ts';
+import {
+  installationCounts,
+  projectCapsOf,
+  readPendingLaunches,
+  recordPendingLaunch,
+  withInstallationLaunchLock,
+  type PendingLaunch,
+  type ProjectCaps,
+} from './session-caps.ts';
 import { json, type Runner } from './runner.ts';
+import { sendBehavior } from './send.ts';
 import { ensureScratchRoot } from './scratch.ts';
 import { readSeatState, readStoppedRoles } from './seat-state.ts';
 import { readUsage, type UsageReadings } from './usage.ts';
@@ -71,6 +98,8 @@ interface Deps {
   accounts: Accounts;
   usage: UsageReadings;
   inactiveRoles?: ReadonlySet<string>;
+  /** The fold the caller already read; the pass reads it once otherwise. */
+  state?: FactoryState;
   /** The tick's router (router.ts); without one, the pass makes its own from the factory home. */
   router?: Router;
   /** Who runs this pass: the recycle pass unless it is the review job's. */
@@ -80,6 +109,14 @@ interface Deps {
   out: (line: string) => void;
   /** A request that will get no verdict: whoever waits for it is told. */
   lost?: (review: ReviewRequest) => void;
+  /** The steps a supervised pass reports (pass-watchdog.ts); untimed without. */
+  steps?: PassSteps;
+  /** Per-role review session limits; defaults to the project's operating settings. */
+  reviewLimits?: Pick<ReviewSessionSettings, 'g5' | 'g6'>;
+  /** The installation's session cap and sibling projects (session-caps.ts). */
+  projectCaps?: ProjectCaps;
+  /** Lock options for `installation-launch.lock` (tests shorten the bounded wait). */
+  launchLockOptions?: LockOptions;
 }
 
 const TURN_GRACE = 15 * 60_000;
@@ -89,6 +126,25 @@ const SETTLED_FOR = 10 * 60_000;
 const TROUBLE_REPEAT = 60 * 60_000;
 const LAUNCH_ATTEMPTS = 3;
 const START_RETRY = 5 * 60_000;
+
+/** What a review session reads when its verdict was refused for naming a project. */
+export const REWORD_PROMPT =
+  'Your verdict was not posted: it named a project, and the factory\'s repository is public. Reword the verdict file so it names no project, its repository or a check name that holds one (say "a project" or "the first registered project"), keep every finding, and run the same crewmill verdict command again. Then end the turn.';
+
+/** Ask the session once to reword its refused verdict; false when the message did not go. */
+function askToReword(run: Runner, agent: string) {
+  return (
+    run('paseo', [
+      'send',
+      agent,
+      REWORD_PROMPT,
+      '--behavior',
+      // From the job, with no agent sender, Paseo takes `steer` (send.ts).
+      sendBehavior(process.env),
+      '--no-wait',
+    ]).code === 0
+  );
+}
 
 const occupant = (agent: Agent, review: ReviewRequest) =>
   agent.labels?.team === TASK_PROJECT.team &&
@@ -105,10 +161,29 @@ const workspaces = (run: Runner) =>
     '--json',
   ]);
 
-function openWorkspace(
-  deps: Deps,
+/**
+ * The Paseo project a review workspace opens in: the configured one, else the
+ * one Paseo project whose folder is the checkout (local-settings.ts), else ''
+ * and no workspace opens.
+ */
+export function reviewProjectId(
+  run: Runner,
+  configured: string,
+  checkout: string,
+) {
+  if (configured) return configured;
+  return paseoProjectIdAt(
+    json<unknown>(run, 'paseo', ['project', 'ls', '--json']),
+    checkout,
+  );
+}
+
+/** Exported for its test; `configured` is the project file's or installation's ID. */
+export function openWorkspace(
+  deps: Pick<Deps, 'run'>,
   cwd: string,
   title: string,
+  configured = PRODUCT.paseoProjectId,
 ): string | undefined {
   try {
     mkdirSync(cwd, { mode: 0o700 });
@@ -121,6 +196,10 @@ function openWorkspace(
   const known = workspaces(deps.run).filter((one) => one.cwd === cwd);
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
+  const project = known[0]
+    ? configured
+    : reviewProjectId(deps.run, configured, join(homedir(), PRODUCT.checkout));
+  if (!known[0] && !project) return;
   const workspace =
     known[0] ??
     json<Workspace>(deps.run, 'paseo', [
@@ -131,7 +210,7 @@ function openWorkspace(
       '--path',
       cwd,
       '--project',
-      PRODUCT.paseoProjectId,
+      project,
       '--title',
       title,
       '--json',
@@ -141,31 +220,103 @@ function openWorkspace(
     : undefined;
 }
 
+const listAgents = (run: Runner): Agent[] => {
+  const listed = json<Agent[]>(run, 'paseo', ['ls', '--json', '--background']);
+  if (!Array.isArray(listed))
+    throw new Error('Unreadable review session listing');
+  return listed;
+};
+
+/**
+ * Whether starting a review is blocked by the installation's total session cap.
+ * When builders alone fill the cap with zero review sessions running anywhere
+ * in the installation, one review is allowed to start so waiting builders can
+ * receive verdicts and finish instead of deadlocking (issue 367).
+ */
+function installationBlocked(
+  agents: readonly Agent[],
+  rows: readonly ReviewRequest[],
+  caps: ProjectCaps,
+  pendingLaunches: readonly PendingLaunch[] = [],
+  archivedIds: ReadonlySet<string> = new Set(),
+): InstallationCapWait | null {
+  if (caps.installation === undefined) return null;
+  const counts = installationCounts(
+    agents,
+    rows,
+    TASK_PROJECT.team,
+    isBuilderRole,
+    GATES,
+    caps.siblings,
+    pendingLaunches,
+    archivedIds,
+  );
+  if (counts.total >= caps.installation && counts.totalReviews > 0)
+    return { limit: caps.installation, running: counts.total };
+  return null;
+}
+
 /**
  * What a start did with its row: `launched` took a review slot, `stale` marked
  * a superseded request without launching, `held` put the row back for the next
- * pass (the account has no room), `unconfirmed` left it for reconciliation.
- * The caller counts slots from the row itself, so only `held` changes its loop.
+ * pass (the account has no room or the cap listing could not be read), `busy`
+ * put it back because `installation-launch.lock` was busy past its bounded
+ * wait, `lock-error` put it back because `installation-launch.lock` could not
+ * be taken, `capped` put it back because the installation session cap is full,
+ * `unconfirmed` left it for reconciliation.
  */
-type StartOutcome = 'launched' | 'stale' | 'held' | 'unconfirmed';
+type StartOutcome =
+  | {
+      outcome:
+        'launched' | 'stale' | 'held' | 'busy' | 'lock-error' | 'unconfirmed';
+    }
+  | { outcome: 'capped'; wait: InstallationCapWait };
+
+interface ReviewCapGuard {
+  check: (startingId: string) => InstallationCapWait | 'unreadable' | null;
+  recordLaunch: (agentId: string | undefined, role: string) => void;
+}
+
+/**
+ * Re-read one review row under `review-sessions.lock`, apply a targeted update
+ * and keep the caller's copy in sync, so slow GitHub and Paseo calls never
+ * hold the queue lock or overwrite concurrent requests and verdicts.
+ */
+type EditReview = <T>(
+  review: ReviewRequest,
+  action: (current: ReviewRequest, save: () => void) => T,
+) => T;
 
 function startReview(
   deps: Deps,
   review: ReviewRequest,
   entry: Entry,
-  save: () => void,
+  edit: EditReview,
+  capGuard?: ReviewCapGuard,
 ): StartOutcome {
+  // A proof plan gets no review of its own in one-review mode (review-cap.ts):
+  // a request left from before is retired without a session.
+  if (review.proofPlan) {
+    edit(review, (current, save) => {
+      delete current.retryAt;
+      current.status = 'stale';
+      save();
+    });
+    return { outcome: 'stale' };
+  }
   const pull = getReviewPull(deps.run, review);
   const head = pull.head?.sha;
   if (
     pull.state === 'closed' ||
-    !sameHeadRepo(review.repo, pull) ||
-    !currentProofPlan(review, pull) ||
+    !reviewableHead(review.repo, pull) ||
     (head && SHA.test(head) && head !== review.head)
   ) {
-    review.status = 'stale';
-    save();
-    return 'stale';
+    edit(review, (current, save) => {
+      delete current.retryAt;
+      current.status = 'stale';
+      save();
+    });
+    return { outcome: 'stale' };
   }
   if (pull.state !== 'open' || head !== review.head)
     throw new Error('Unreadable review head');
@@ -176,7 +327,7 @@ function startReview(
     reviewerLogin(review.repo),
   );
   const prompt = reviewPrompt(deps.run, review, pull, earlier);
-  review.round = earlier.length + 1;
+  const round = earlier.length + 1;
   const root = ensureScratchRoot(deps.scratch, {
     uid: process.getuid!(),
     home: homedir(),
@@ -184,29 +335,43 @@ function startReview(
   if ('refused' in root)
     throw new Error('The review scratch root could not be opened');
   const cwd = join(root.root, `review-${review.id}`);
-  const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}${review.proofPlan ? ' proof plan' : ''}`;
+  const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
-  review.status = 'starting';
-  review.attempts += 1;
-  review.startedAt = deps.now().toISOString();
-  save();
+  edit(review, (current, save) => {
+    delete current.retryAt;
+    current.round = round;
+    current.status = 'starting';
+    current.attempts += 1;
+    current.startedAt = deps.now().toISOString();
+    save();
+  });
   const workspace = review.workspace ?? openWorkspace(deps, cwd, title);
   if (!workspace) throw new Error('The review workspace could not be opened');
-  review.workspace = workspace;
-  save();
+  edit(review, (current, save) => {
+    current.workspace = workspace;
+    save();
+  });
   const latest = getReviewPull(deps.run, review);
   if (
     latest.state === 'closed' ||
-    !sameHeadRepo(review.repo, latest) ||
-    !currentProofPlan(review, latest) ||
+    !reviewableHead(review.repo, latest) ||
     (latest.head?.sha && latest.head.sha !== review.head)
   ) {
-    review.status = 'stale';
-    save();
-    return 'stale';
+    edit(review, (current, save) => {
+      current.status = 'stale';
+      save();
+    });
+    return { outcome: 'stale' };
   }
   if (latest.state !== 'open' || latest.head?.sha !== review.head)
-    return 'unconfirmed';
+    return { outcome: 'unconfirmed' };
+  const rollbackStart = () =>
+    edit(review, (current, save) => {
+      current.status = 'queued';
+      current.attempts -= 1;
+      delete current.startedAt;
+      save();
+    });
   const role = REVIEW_ROLES[review.reviewer].label;
   if (
     accountExclusion(
@@ -216,65 +381,124 @@ function startReview(
       inactiveCapacityRoles(readStoppedRoles(deps.paths.root), true),
     )
   ) {
-    review.status = 'queued';
-    review.attempts -= 1;
-    delete review.startedAt;
-    save();
-    return 'held';
+    rollbackStart();
+    return { outcome: 'held' };
   }
-  const env = { ...process.env };
-  delete env.PASEO_AGENT_ID;
-  const started = deps.run(
-    'paseo',
-    [
-      'run',
-      '--no-wait',
-      '--title',
-      title,
-      '--provider',
-      `${entry.provider}/${entry.model}`,
-      '--thinking',
-      entry.thinking,
-      '--mode',
-      entry.mode,
-      '--workspace',
-      workspace,
-      '--label',
-      `team=${TASK_PROJECT.team}`,
-      '--label',
-      `role=${role}`,
-      '--label',
-      `${REVIEW_LABEL}=${review.id}`,
-      '--env',
-      `FACTORY_AGENT_ROLE=${review.reviewer}`,
-      '--env',
-      `FACTORY_SCRATCH=${root.root}`,
-      '--env',
-      `FACTORY_HOME=${deps.paths.root}`,
-      ...(process.env.FACTORY_PROJECT_ID
-        ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
-        : []),
-      '--json',
-      prompt,
-    ],
-    { env },
-  );
-  // If the response was lost, the next pass adopts the agent by its unique label and workspace.
-  if (started.code !== 0) return 'unconfirmed';
-  const result = JSON.parse(started.stdout) as {
-    id?: string;
-    agentId?: string;
-    Id?: string;
+  const launchAgent = (): StartOutcome => {
+    const env = { ...process.env };
+    delete env.PASEO_AGENT_ID;
+    const started = deps.run(
+      'paseo',
+      [
+        'run',
+        '--no-wait',
+        '--title',
+        title,
+        '--provider',
+        `${entry.provider}/${entry.model}`,
+        '--thinking',
+        entry.thinking,
+        '--mode',
+        entry.mode,
+        '--workspace',
+        workspace,
+        '--label',
+        `team=${TASK_PROJECT.team}`,
+        '--label',
+        `role=${role}`,
+        '--label',
+        `${REVIEW_LABEL}=${review.id}`,
+        '--env',
+        `FACTORY_AGENT_ROLE=${review.reviewer}`,
+        '--env',
+        `FACTORY_SCRATCH=${root.root}`,
+        '--env',
+        `FACTORY_HOME=${deps.paths.root}`,
+        ...(process.env.FACTORY_PROJECT_ID
+          ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
+          : []),
+        '--json',
+        prompt,
+      ],
+      { env },
+    );
+    // If the response was lost, the next pass adopts the agent by its unique label and workspace.
+    if (started.code !== 0) {
+      capGuard?.recordLaunch(undefined, role);
+      return { outcome: 'unconfirmed' };
+    }
+    const result = JSON.parse(started.stdout) as {
+      id?: string;
+      agentId?: string;
+      Id?: string;
+    };
+    const agent = result.agentId ?? result.id ?? result.Id;
+    if (!agent || !UUID.test(agent)) {
+      capGuard?.recordLaunch(undefined, role);
+      return { outcome: 'unconfirmed' };
+    }
+    capGuard?.recordLaunch(agent, role);
+    edit(review, (current, save) => {
+      current.agent = agent;
+      current.status = 'active';
+      save();
+    });
+    deps.out(
+      `review started: ${review.reviewer} ${reviewTarget(review)} at ${review.head}`,
+    );
+    return { outcome: 'launched' };
   };
-  const agent = result.agentId ?? result.id ?? result.Id;
-  if (!agent || !UUID.test(agent)) return 'unconfirmed';
-  review.agent = agent;
-  review.status = 'active';
-  save();
-  deps.out(
-    `review started: ${review.reviewer} ${reviewTarget(review)} at ${review.head}`,
-  );
-  return 'launched';
+  if (!capGuard) return launchAgent();
+  // Lock order: review-dispatch.lock -> installation-launch.lock -> review-sessions.lock.
+  // Serialize the fresh Paseo listing, cap check, `paseo run`, pending-launch
+  // record, and active-row save across concurrent jobs and sibling projects
+  // without holding the lock across GitHub reads or workspace creation.
+  let enteredLaunchLock = false;
+  let completedOutcome: StartOutcome | undefined;
+  try {
+    return (deps.steps ?? untimedSteps).during(
+      'installation launch lock',
+      STEP_LIMIT,
+      () =>
+        withInstallationLaunchLock(
+          deps.paths,
+          () => {
+            enteredLaunchLock = true;
+            const blocked = capGuard.check(review.id);
+            if (blocked) {
+              rollbackStart();
+              return blocked === 'unreadable'
+                ? { outcome: 'held' }
+                : { outcome: 'capped', wait: blocked };
+            }
+            completedOutcome = launchAgent();
+            return completedOutcome;
+          },
+          deps.launchLockOptions,
+        ),
+    );
+  } catch (error) {
+    if (completedOutcome?.outcome === 'launched') {
+      deps.out(
+        `REVIEW ACTION: launched ${review.reviewer} ${reviewTarget(review)}, but releasing installation launch lock failed`,
+      );
+      return completedOutcome;
+    }
+    if (!enteredLaunchLock) {
+      rollbackStart();
+      if (error instanceof LockBusyError) {
+        deps.out(
+          `busy: installation launch lock is held; deferring ${review.reviewer} ${reviewTarget(review)}`,
+        );
+        return { outcome: 'busy' };
+      }
+      deps.out(
+        `REVIEW ACTION: could not take installation launch lock before starting ${review.reviewer} ${reviewTarget(review)}`,
+      );
+      return { outcome: 'lock-error' };
+    }
+    throw error;
+  }
 }
 
 interface InspectedReview {
@@ -290,7 +514,7 @@ function retireReview(
   review: ReviewRequest,
   agent: Agent | undefined,
   listed: Agent[],
-  save: () => void,
+  edit: EditReview,
 ) {
   if (review.archivedAt) return;
   const time = deps.now();
@@ -340,13 +564,16 @@ function retireReview(
       Number.isFinite(amount) &&
       amount > 0
     ) {
-      review.cost = {
-        amount,
-        at: now,
-        model: inspected.Model ?? 'unknown',
-        created: inspected.CreatedAt ?? review.startedAt ?? now,
-      };
-      save();
+      edit(review, (current, save) => {
+        if (current.cost) return;
+        current.cost = {
+          amount,
+          at: now,
+          model: inspected.Model ?? 'unknown',
+          created: inspected.CreatedAt ?? current.startedAt ?? now,
+        };
+        save();
+      });
     }
     if (
       !inspected.Archived &&
@@ -363,8 +590,11 @@ function retireReview(
     deps.run('paseo', ['workspace', 'archive', known.workspaceId]).code !== 0
   )
     return;
-  review.archivedAt = now;
-  save();
+  edit(review, (current, save) => {
+    if (current.archivedAt) return;
+    current.archivedAt = now;
+    save();
+  });
 }
 
 export function tickReviews(deps: Deps) {
@@ -373,220 +603,490 @@ export function tickReviews(deps: Deps) {
     deps.out('dry: review sessions are driven by the next live recycle pass');
     return;
   }
+  const steps = deps.steps ?? untimedSteps;
+  const step = <T>(name: string, body: () => T) =>
+    steps.during(name, STEP_LIMIT, body);
   // The router is made only when a review is to start: it reads the usage
   // history and the fold.
+  let folded = deps.state;
+  const fold = () => (folded ??= current(deps.paths));
   let made = deps.router;
   const router = () =>
-    (made ??= new Router({
-      routes: deps.routes,
-      accounts: deps.accounts,
-      usage: deps.usage,
-      history: readUsageHistory(sharedRoot(deps.paths), deps.now()),
-      now: deps.now(),
-      inactiveRoles: deps.inactiveRoles,
-      state: current(deps.paths),
-    }));
-  /** The `route:` events of the reviews started, written once the review state is let go. */
-  const routed: Draft[] = [];
-  const dispatchPass = (rows: ReviewRequest[], save: () => void) => {
-    /** Passes are seconds apart: trouble with one review is not said by each. */
-    const trouble = (review: ReviewRequest, line: string) => {
-      const now = deps.now();
-      if (
-        now.getTime() - Date.parse(review.troubleLoggedAt ?? '') <
-        TROUBLE_REPEAT
-      )
-        return;
-      deps.out(line);
-      review.troubleLoggedAt = now.toISOString();
-      save();
-    };
-    const source = deps.source ?? 'recycle';
-    // Recorded only when the pass gets through: one that cannot list the
-    // sessions must not read as a working dispatcher in `crewmill status`.
-    const dispatch = {
-      ...readDispatch(deps.paths),
-      [source]: deps.now().toISOString(),
-    };
-    if (rows.every((row) => row.archivedAt)) {
-      writeDispatch(deps.paths, { ...dispatch, noRoom: [] });
-      return;
+    (made ??= step(
+      'read routes',
+      () =>
+        new Router({
+          routes: deps.routes,
+          accounts: deps.accounts,
+          usage: deps.usage,
+          history: readUsageHistory(sharedRoot(deps.paths), deps.now()),
+          now: deps.now(),
+          inactiveRoles: deps.inactiveRoles,
+          state: fold(),
+        }),
+    ));
+  // The urgency of the due reviews comes from the same fold as the router's,
+  // read once a pass; an unreadable fold leaves them in asked order, since
+  // the order is only a preference.
+  const urgency = (row: ReviewRequest) => {
+    try {
+      return pullUrgency(fold(), row);
+    } catch {
+      return 0;
     }
-    const listed = json<Agent[]>(deps.run, 'paseo', [
-      'ls',
-      '--json',
-      '--background',
-    ]);
-    if (!Array.isArray(listed))
-      throw new Error('Unreadable review session listing');
-    const failed = new Set(rows.filter((row) => row.status === 'failed'));
-    for (const review of rows) {
-      if (review.archivedAt || review.status === 'queued') continue;
-      const matches = listed.filter((agent) => occupant(agent, review));
-      if (
-        matches.length > 1 ||
-        (review.agent &&
-          matches.length === 1 &&
-          matches[0]?.id !== review.agent)
-      ) {
-        trouble(
-          review,
-          `REVIEW ACTION: ambiguous session for ${reviewTarget(review)} ${review.reviewer} at ${review.head}`,
-        );
-        continue;
-      }
-      const agent = matches[0];
-      try {
-        if (review.status === 'starting') {
-          if (agent) {
-            review.agent = agent.id;
-            review.status = 'active';
-          } else {
-            if (
-              deps.now().getTime() - Date.parse(review.startedAt ?? '') <
-              TURN_GRACE
-            )
-              continue;
-            const known = workspaces(deps.run).find(
-              (one) => one.cwd === join(deps.scratch, `review-${review.id}`),
-            );
-            if (known && WORKSPACE.test(known.workspaceId))
-              review.workspace = known.workspaceId;
-            review.status =
-              review.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
-          }
-          save();
-        }
-        const settled =
-          agent?.status === 'idle' ||
-          agent?.status === 'closed' ||
-          agent?.status === 'error';
-        // A settled session may only be between turns, waiting for work of its
-        // own: it has ended when it stays so. An archived one has ended.
-        if (review.status === 'active' && agent) {
-          if (settled && !review.settledAt) {
-            review.settledAt = deps.now().toISOString();
-            save();
-          } else if (!settled && review.settledAt) {
-            delete review.settledAt;
-            save();
-          }
-        }
-        const past = (since: string | undefined, span: number) =>
-          deps.now().getTime() - Date.parse(since ?? '') >= span;
-        const archived = () => {
-          if (agent || !review.agent) return false;
-          const inspected = json<InspectedReview>(deps.run, 'paseo', [
-            'inspect',
-            review.agent,
-            '--json',
-          ]);
-          return inspected.Id === review.agent && inspected.Archived === true;
-        };
-        if (
-          review.status === 'active' &&
-          ((settled &&
-            past(review.startedAt, TURN_GRACE) &&
-            past(review.settledAt, SETTLED_FOR)) ||
-            archived())
-        ) {
-          review.status = 'failed';
-          save();
-          deps.out(
-            `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} ended without a verdict; request it again`,
-          );
-        }
-        if (['finished', 'stale', 'failed'].includes(review.status))
-          retireReview(deps, review, agent, listed, save);
-      } catch {
-        trouble(
-          review,
-          `REVIEW ACTION: could not reconcile ${review.reviewer} ${reviewTarget(review)}`,
-        );
-      }
-    }
-
-    for (const review of rows) {
-      if (review.status !== 'failed' || failed.has(review)) continue;
-      try {
-        deps.lost?.(review);
-      } catch {
-        deps.out(
-          `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
-        );
-      }
-    }
-
-    const noRoom: ('g5' | 'g6')[] = [];
-    for (const reviewer of ['g5', 'g6'] as const) {
-      const remaining =
-        MAX_REVIEWS_PER_ROLE -
-        rows.filter((row) => row.reviewer === reviewer && occupiesSlot(row))
-          .length;
-      const queued = rows.filter(
-        (row) => row.reviewer === reviewer && row.status === 'queued',
-      );
-      if (remaining <= 0 || !queued.length) continue;
-      const label = REVIEW_ROLES[reviewer].label;
-      const pick = router().route(label);
-      if (!pick?.entry || !pick.room) {
-        noRoom.push(reviewer);
-        continue;
-      }
-      const due = queued.filter(
-        (row) => !(Date.parse(row.retryAt ?? '') > deps.now().getTime()),
-      );
-      // A superseded request is marked stale without launching, so it must not
-      // use up one of the `remaining` launches: keep picking until that many
-      // reviews have started or the due rows run out.
-      let slots = remaining;
-      for (const review of due) {
-        if (slots <= 0) break;
-        delete review.retryAt;
-        let failed = false;
-        try {
-          // The account's exclusion is the same for every row behind this one.
-          // Each launch takes its own route: the one before it moved the
-          // role's choice and its account's share of headroom.
-          const route = router().route(label);
-          if (!route?.entry || !route.room) break;
-          const outcome = startReview(deps, review, route.entry, save);
-          if (outcome === 'held') break;
-          if (outcome === 'launched')
-            routed.push(router().started(label, route, 'collector:reviews'));
-        } catch {
-          failed = true;
-          // Only a start that never began: a 'starting' row is reconciled above.
-          if (review.status === 'queued') {
-            review.retryAt = new Date(
-              deps.now().getTime() + START_RETRY,
-            ).toISOString();
-            save();
-          }
-          deps.out(
-            `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head}`,
-          );
-        }
-        // A start that began, or that failed on a read, uses one of the
-        // launches (a failing GitHub or Paseo call is not retried for every row
-        // in one pass); a superseded row used none.
-        if (failed || occupiesSlot(review)) slots -= 1;
-      }
-    }
-    writeDispatch(deps.paths, { ...dispatch, noRoom });
   };
+  /** The `route:` events of the reviews started, written once the dispatch pass finishes. */
+  const routed: Draft[] = [];
+  const queueLock = deps.skipIfBusy ? { timeoutMs: 0 } : undefined;
+  const editReview: EditReview = (review, action) =>
+    step(`save review ${review.id}`, () =>
+      withReviews(
+        deps.paths,
+        (rows, save) => {
+          const current = rows.find((one) => one.id === review.id);
+          if (!current) throw new Error('Review request disappeared');
+          const result = action(current, save);
+          for (const key of Object.keys(review) as (keyof ReviewRequest)[]) {
+            if (!(key in current)) delete review[key];
+          }
+          Object.assign(review, current);
+          return result;
+        },
+        queueLock,
+      ),
+    );
+  let entered = false;
+  const dispatchPass = () => {
+    entered = true;
+    try {
+      let compactFailed = false;
+      const rows = step('read review queue', () =>
+        withReviews(
+          deps.paths,
+          (stored, save) => {
+            try {
+              compactLoadedReviews(deps.paths, stored, save, deps.now());
+            } catch {
+              compactFailed = true;
+            }
+            return stored;
+          },
+          queueLock,
+        ),
+      );
+      /** Passes are seconds apart: trouble with one review is not said by each. */
+      const trouble = (review: ReviewRequest, line: string) => {
+        const now = deps.now();
+        if (
+          now.getTime() - Date.parse(review.troubleLoggedAt ?? '') <
+          TROUBLE_REPEAT
+        )
+          return;
+        editReview(review, (current, save) => {
+          current.troubleLoggedAt = now.toISOString();
+          save();
+        });
+        deps.out(line);
+      };
+      const source = deps.source ?? 'recycle';
+      // Recorded only when the pass gets through: one that cannot list the
+      // sessions must not read as a working dispatcher in `crewmill status`.
+      const dispatch = {
+        ...step('read dispatch', () => readDispatch(deps.paths)),
+        [source]: deps.now().toISOString(),
+      };
+      if (compactFailed) {
+        const now = deps.now();
+        if (
+          !(
+            now.getTime() - Date.parse(dispatch.compactTroubleLoggedAt ?? '') <
+            TROUBLE_REPEAT
+          )
+        ) {
+          dispatch.compactTroubleLoggedAt = now.toISOString();
+          deps.out('REVIEW ACTION: could not compact review session archive');
+        }
+      }
+      const baseDispatch = (): Pick<
+        Dispatch,
+        'job' | 'recycle' | 'compactTroubleLoggedAt'
+      > => ({
+        ...(dispatch.job ? { job: dispatch.job } : {}),
+        ...(dispatch.recycle ? { recycle: dispatch.recycle } : {}),
+        ...(dispatch.compactTroubleLoggedAt
+          ? { compactTroubleLoggedAt: dispatch.compactTroubleLoggedAt }
+          : {}),
+      });
+      if (rows.every((row) => row.archivedAt)) {
+        writeDispatch(deps.paths, { ...baseDispatch(), noRoom: [] });
+        return;
+      }
+      const listed = listAgents(deps.run);
+      const wasFailed = new Set(
+        rows.filter((row) => row.status === 'failed').map((row) => row.id),
+      );
+      const retiredAgents = new Set<string>();
+      try {
+        for (const review of rows) {
+          if (review.archivedAt || review.status === 'queued') continue;
+          step(`reconcile review ${review.id}`, () => {
+            const matches = listed.filter((agent) => occupant(agent, review));
+            if (
+              matches.length > 1 ||
+              (review.agent &&
+                matches.length === 1 &&
+                matches[0]?.id !== review.agent)
+            ) {
+              trouble(
+                review,
+                `REVIEW ACTION: ambiguous session for ${reviewTarget(review)} ${review.reviewer} at ${review.head}`,
+              );
+              return;
+            }
+            const agent = matches[0];
+            try {
+              let retire = ['finished', 'stale', 'failed'].includes(
+                review.status,
+              );
+              if (review.status === 'starting') {
+                if (agent) {
+                  editReview(review, (current, save) => {
+                    if (current.status !== 'starting') return;
+                    current.agent = agent.id;
+                    current.status = 'active';
+                    save();
+                  });
+                } else {
+                  if (
+                    deps.now().getTime() - Date.parse(review.startedAt ?? '') <
+                    TURN_GRACE
+                  )
+                    return;
+                  const known = workspaces(deps.run).find(
+                    (one) =>
+                      one.cwd === join(deps.scratch, `review-${review.id}`),
+                  );
+                  retire = editReview(review, (current, save) => {
+                    if (current.status !== 'starting') return false;
+                    if (known && WORKSPACE.test(known.workspaceId))
+                      current.workspace = known.workspaceId;
+                    current.status =
+                      current.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
+                    save();
+                    return current.status === 'failed';
+                  });
+                }
+              }
+              const settled =
+                agent?.status === 'idle' ||
+                agent?.status === 'closed' ||
+                agent?.status === 'error';
+              // A settled session may only be between turns, waiting for work of its
+              // own: it has ended when it stays so. An archived one has ended.
+              if (review.status === 'active' && agent) {
+                if (settled && !review.settledAt) {
+                  editReview(review, (current, save) => {
+                    if (current.status !== 'active' || current.settledAt)
+                      return;
+                    current.settledAt = deps.now().toISOString();
+                    save();
+                  });
+                } else if (!settled && review.settledAt) {
+                  editReview(review, (current, save) => {
+                    if (current.status !== 'active' || !current.settledAt)
+                      return;
+                    delete current.settledAt;
+                    save();
+                  });
+                }
+              }
+              const past = (since: string | undefined, span: number) =>
+                deps.now().getTime() - Date.parse(since ?? '') >= span;
+              const archived = () => {
+                if (agent || !review.agent) return false;
+                const inspected = json<InspectedReview>(deps.run, 'paseo', [
+                  'inspect',
+                  review.agent,
+                  '--json',
+                ]);
+                return (
+                  inspected.Id === review.agent && inspected.Archived === true
+                );
+              };
+              const ended =
+                review.status === 'active' &&
+                settled &&
+                past(review.startedAt, TURN_GRACE) &&
+                past(review.settledAt, SETTLED_FOR);
+              // A verdict the public-text guard refused (it named a project)
+              // gets one request to reword it before the review counts as lost.
+              // The row is claimed before the message goes, so a pass that
+              // fails after sending never sends it twice.
+              if (
+                ended &&
+                agent?.status === 'idle' &&
+                review.publicTextRefusedAt &&
+                !review.rewordAskedAt &&
+                editReview(review, (current, save) => {
+                  if (current.status !== 'active' || current.rewordAskedAt)
+                    return false;
+                  current.rewordAskedAt = deps.now().toISOString();
+                  delete current.settledAt;
+                  save();
+                  return true;
+                }) &&
+                askToReword(deps.run, agent.id)
+              ) {
+                deps.out(
+                  `REVIEW: asked ${review.reviewer} ${reviewTarget(review)} to reword a verdict that named a project`,
+                );
+                return;
+              }
+              if (ended || (review.status === 'active' && archived())) {
+                const markedFailed = editReview(review, (current, save) => {
+                  if (current.status !== 'active') return false;
+                  current.status = 'failed';
+                  save();
+                  return true;
+                });
+                if (markedFailed) {
+                  retire = true;
+                  deps.out(
+                    `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} ended without a verdict; request it again`,
+                  );
+                }
+              }
+              if (retire) {
+                retireReview(deps, review, agent, listed, editReview);
+                if (review.archivedAt && review.agent)
+                  retiredAgents.add(review.agent);
+              }
+            } catch (error) {
+              if (deps.skipIfBusy && error instanceof LockBusyError)
+                throw error;
+              trouble(
+                review,
+                `REVIEW ACTION: could not reconcile ${review.reviewer} ${reviewTarget(review)}`,
+              );
+            }
+          });
+        }
+      } finally {
+        for (const review of rows) {
+          if (review.status !== 'failed' || wasFailed.has(review.id)) continue;
+          try {
+            step(`tell about review ${review.id}`, () => deps.lost?.(review));
+          } catch {
+            deps.out(
+              `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
+            );
+          }
+        }
+      }
+
+      const reviewLimits = deps.reviewLimits ?? REVIEW_SESSION_LIMITS;
+      const caps = deps.projectCaps ?? projectCapsOf(process.env);
+      let liveListed = listed.filter((agent) => !retiredAgents.has(agent.id));
+      const pendingLaunches = () =>
+        caps.installation !== undefined
+          ? readPendingLaunches(deps.paths, deps.now().getTime())
+          : [];
+      // Re-list Paseo immediately before each launch when an installation cap
+      // is configured, failing closed if the listing cannot be read, and record
+      // each launch under `installation-launch.lock` so Paseo listing lag
+      // cannot cause overshoot across sibling projects.
+      const capGuard: ReviewCapGuard | undefined =
+        caps.installation !== undefined
+          ? {
+              check: (startingId) => {
+                let fresh: Agent[];
+                try {
+                  fresh = listAgents(deps.run);
+                } catch {
+                  deps.out(
+                    `REVIEW ACTION: could not check installation session cap before starting review ${startingId}`,
+                  );
+                  return 'unreadable';
+                }
+                liveListed = fresh.filter(
+                  (agent) => !retiredAgents.has(agent.id),
+                );
+                const stored = withReviews(
+                  deps.paths,
+                  (currentRows) => currentRows,
+                  queueLock,
+                );
+                return installationBlocked(
+                  liveListed,
+                  stored.filter((one) => one.id !== startingId),
+                  caps,
+                  pendingLaunches(),
+                  retiredAgents,
+                );
+              },
+              recordLaunch: (agentId, role) => {
+                try {
+                  const now = deps.now();
+                  recordPendingLaunch(
+                    deps.paths,
+                    {
+                      ...(agentId ? { id: agentId } : {}),
+                      kind: 'review',
+                      team: TASK_PROJECT.team,
+                      role,
+                      at: now.toISOString(),
+                    },
+                    liveListed,
+                    now.getTime(),
+                  );
+                } catch {
+                  // The session has already started; keep going with Paseo's listing.
+                }
+              },
+            }
+          : undefined;
+
+      const noRoom: Reviewer[] = [];
+      const atInstallationCap: Reviewer[] = [];
+      let installationCap: InstallationCapWait | undefined;
+      let launchLockUnavailable = false;
+      for (const reviewer of ['g5', 'g6'] as const) {
+        if (launchLockUnavailable) break;
+        const currentRows = step('read review queue', () =>
+          withReviews(deps.paths, (stored) => stored, queueLock),
+        );
+        const remaining =
+          reviewLimits[reviewer] -
+          currentRows.filter(
+            (row) => row.reviewer === reviewer && occupiesSlot(row),
+          ).length;
+        const queued = currentRows.filter(
+          (row) => row.reviewer === reviewer && row.status === 'queued',
+        );
+        if (remaining <= 0 || !queued.length) continue;
+        const preBlocked = installationBlocked(
+          liveListed,
+          currentRows,
+          caps,
+          pendingLaunches(),
+          retiredAgents,
+        );
+        if (preBlocked) {
+          atInstallationCap.push(reviewer);
+          installationCap = preBlocked;
+          continue;
+        }
+        const label = REVIEW_ROLES[reviewer].label;
+        const pick = router().route(label);
+        if (!pick?.entry || !pick.room) {
+          noRoom.push(reviewer);
+          continue;
+        }
+        const due = startOrder(
+          queued.filter(
+            (row) => !(Date.parse(row.retryAt ?? '') > deps.now().getTime()),
+          ),
+          urgency,
+        );
+        // A superseded request is marked stale without launching, so it must not
+        // use up one of the `remaining` launches: keep picking until that many
+        // reviews have started or the due rows run out.
+        let slots = remaining;
+        for (const review of due) {
+          if (slots <= 0) break;
+          const loopBlocked = installationBlocked(
+            liveListed,
+            currentRows,
+            caps,
+            pendingLaunches(),
+            retiredAgents,
+          );
+          if (loopBlocked) {
+            atInstallationCap.push(reviewer);
+            installationCap = loopBlocked;
+            break;
+          }
+          let failed = false;
+          try {
+            // The account's exclusion is the same for every row behind this one.
+            // Each launch takes its own route: the one before it moved the
+            // role's choice and its account's share of headroom.
+            const route = router().route(label);
+            if (!route?.entry || !route.room) break;
+            const started = step(`start review ${review.id}`, () =>
+              startReview(deps, review, route.entry, editReview, capGuard),
+            );
+            if (started.outcome === 'held') break;
+            if (
+              started.outcome === 'busy' ||
+              started.outcome === 'lock-error'
+            ) {
+              launchLockUnavailable = true;
+              break;
+            }
+            if (started.outcome === 'capped') {
+              atInstallationCap.push(reviewer);
+              installationCap = started.wait;
+              break;
+            }
+            if (started.outcome === 'launched')
+              routed.push(router().started(label, route, 'collector:reviews'));
+          } catch (error) {
+            if (deps.skipIfBusy && error instanceof LockBusyError) throw error;
+            failed = true;
+            // Only a start that never began: a 'starting' row is reconciled above.
+            if (review.status === 'queued') {
+              editReview(review, (current, save) => {
+                if (current.status !== 'queued') return;
+                current.retryAt = new Date(
+                  deps.now().getTime() + START_RETRY,
+                ).toISOString();
+                save();
+              });
+            }
+            deps.out(
+              `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head}`,
+            );
+          }
+          // A start that began, or that failed on a read, uses one of the
+          // launches (a failing GitHub or Paseo call is not retried for every row
+          // in one pass); a superseded row used none.
+          if (failed || occupiesSlot(review)) slots -= 1;
+        }
+      }
+      step('save dispatch', () =>
+        writeDispatch(deps.paths, {
+          ...baseDispatch(),
+          noRoom,
+          ...(atInstallationCap.length && installationCap
+            ? { atInstallationCap, installationCap }
+            : {}),
+        }),
+      );
+    } catch (error) {
+      if (deps.skipIfBusy && error instanceof LockBusyError) {
+        deps.out('busy: review queue lock is held; skipped dispatch pass');
+        return;
+      }
+      throw error;
+    }
+  };
+  ensureRoot(deps.paths);
   try {
-    withReviews(
-      deps.paths,
+    withLock(
+      join(deps.paths.root, 'review-dispatch.lock'),
       dispatchPass,
-      deps.skipIfBusy ? { timeoutMs: 0 } : undefined,
+      deps.skipIfBusy ? { timeoutMs: 0 } : { timeoutMs: REVIEW_LOCK_WAIT },
     );
   } catch (error) {
-    if (!deps.skipIfBusy || !(error instanceof LockBusyError)) throw error;
+    if (entered || !deps.skipIfBusy || !(error instanceof LockBusyError))
+      throw error;
   } finally {
     for (const draft of routed)
       try {
-        record(deps.paths, () => draft, { now: deps.now });
+        step('record route', () =>
+          record(deps.paths, () => draft, { now: deps.now }),
+        );
       } catch {
         // The review has started: a lost route event only shortens its
         // role's hold on the account.
@@ -608,31 +1108,34 @@ export function dispatchReviews(
     'mode' | 'accounts' | 'usage' | 'inactiveRoles' | 'source' | 'skipIfBusy'
   > & { seenLimits: () => SeenLimit[] },
 ) {
-  if (!reviewsEnabled(deps.paths)) return;
-  if (!readSeatState(deps.paths.root)) {
+  const steps = deps.steps ?? untimedSteps;
+  const step = <T>(name: string, body: () => T) =>
+    steps.during(name, STEP_LIMIT, body);
+  if (!step('read review switch', () => reviewsEnabled(deps.paths))) return;
+  if (!step('read seat state', () => readSeatState(deps.paths.root))) {
     deps.out('DOUBT: private factory seat state must be initialized');
     return;
   }
   // Reading every session's limits costs too much for a pass with no request.
-  const waiting = readReviews(deps.paths).some(
-    (row) => row.status === 'queued',
+  const waiting = step('read review queue', () =>
+    readReviews(deps.paths).some((row) => row.status === 'queued'),
   );
   const now = deps.now();
   const shared = sharedRoot(deps.paths);
+  const limits = waiting
+    ? step('read session limits', () => deps.seenLimits())
+    : [];
   tickReviews({
     ...deps,
     mode: 'on',
     source: 'job',
     skipIfBusy: true,
-    accounts: mergeAccounts(
-      readAccounts(shared),
-      waiting ? deps.seenLimits() : [],
-      now,
+    accounts: step('read accounts', () =>
+      mergeAccounts(readAccounts(shared), limits, now, readCleared(shared)),
     ),
-    usage: readUsage(shared, now),
-    inactiveRoles: inactiveCapacityRoles(
-      readStoppedRoles(deps.paths.root),
-      true,
+    usage: step('read usage', () => readUsage(shared, now)),
+    inactiveRoles: step('read stopped roles', () =>
+      inactiveCapacityRoles(readStoppedRoles(deps.paths.root), true),
     ),
   });
 }

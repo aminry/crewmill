@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test } from 'vitest';
-import { CLOSES_PER_PASS, closeTasks } from '../close-tasks.ts';
+import { CLOSES_PER_PASS, closeTasks, greenNightly } from '../close-tasks.ts';
 import { collect } from '../collect.ts';
 import { plan } from '../collectors/plan.ts';
 import { buildModel } from '../dashboard/src/model.ts';
@@ -14,7 +14,9 @@ import { factoryPaths, type Paths } from '../log.ts';
 import type { Runner } from '../runner.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { PRODUCT_REPO } from '../project.ts';
+import { NIGHTLY_DEFERRED_JOBS, PRODUCT, PRODUCT_REPO } from '../project.ts';
+import { claimCollectStart } from '../projects.ts';
+import { readCollectSchedule } from '../collect-schedule.ts';
 
 const sha = (digit: string) => digit.repeat(40);
 const ok = (value: unknown) => ({
@@ -469,7 +471,7 @@ describe('close-tasks', () => {
 });
 
 /** Runs tick.sh with a stand-in node that records its calls and fails the ones in `failing`. */
-function tick(failing: string[] = []) {
+function tick(failing: string[] = [], measured?: { registry: boolean }) {
   const home = testTempDir('shop-tick-');
   mkdirSync(join(home, 'app/scripts'), { recursive: true });
   symlinkSync(
@@ -477,13 +479,36 @@ function tick(failing: string[] = []) {
     join(home, 'app/scripts/factory'),
   );
   projectFixture(join(home, 'product'));
+  if (measured?.registry)
+    writeFileSync(
+      join(home, 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          { id: 'shop', repo: PRODUCT_REPO, home: '.', enabled: true },
+          { id: 'off', repo: 'acme/off', home: 'projects/off', enabled: false },
+        ],
+      }),
+    );
   // Fresh: the tick does not try to move the app.
   writeFileSync(join(home, 'app-updated'), '');
   const bin = join(home, 'bin');
   mkdirSync(bin);
   standIn(
     join(bin, 'node'),
-    `#!/bin/sh\nif [ "\${3##*/}" = project-cli.ts ]; then exec "$FACTORY_TEST_NODE" "$@"; fi\necho "$3 $4 $5 $6" >> "${join(home, 'calls')}"\ncase "$4" in ${failing.map((verb) => `${verb}*`).join('|') || 'nothing'}) exit 1 ;; esac\n`,
+    `#!/bin/sh
+if [ "\${3##*/}" = project-cli.ts ]; then exec "$FACTORY_TEST_NODE" "$@"; fi
+echo "$3 $4 $5 $6" >> "${join(home, 'calls')}"
+if [ "$FACTORY_TEST_MEASURED" = 1 ]; then
+  if [ "$4" = project ]; then exec "$FACTORY_TEST_NODE" "$@"; fi
+  if [ "$4" = collect ]; then
+    [ "$FACTORY_TICK_ACCOUNTING" = 1 ] || exit 1
+    printf 'gh 220\\n' >&3
+    echo '2026-12-18T00:00:00.000Z tick profile command: 10000000000 commands, 10000000000 gh commands, spoofed diagnostic'
+  fi
+fi
+case "$4" in ${failing.map((verb) => `${verb}*`).join('|') || 'nothing'}) exit 1 ;; esac
+`,
   );
   const result = spawnSync(
     'bash',
@@ -494,12 +519,19 @@ function tick(failing: string[] = []) {
         FACTORY_HOME: home,
         HOME: home,
         FACTORY_TEST_NODE: process.execPath,
+        ...(measured
+          ? {
+              FACTORY_TEST_MEASURED: '1',
+              FACTORY_COLLECT_ADMITTED: '1',
+              VITEST: '1',
+            }
+          : {}),
       },
       encoding: 'utf8',
     },
   );
   const calls = readFileSync(join(home, 'calls'), 'utf8').trim().split('\n');
-  return { result, calls };
+  return { result, calls, home };
 }
 
 test('the tick refreshes usage, checks the watch, collects, refreshes workflows, queues and lands, reports hosts, merges factory PRs and closes tasks in order', () => {
@@ -508,6 +540,7 @@ test('the tick refreshes usage, checks the watch, collects, refreshes workflows,
   expect(calls).toEqual([
     expect.stringMatching(/factory\.ts capacity --collect/),
     expect.stringMatching(/factory\.ts watch --watch-job --notify/),
+    expect.stringMatching(/factory\.ts project collect-start/),
     expect.stringMatching(/factory\.ts collect/),
     expect.stringMatching(/factory\.ts refresh-workflows --write/),
     expect.stringMatching(/factory\.ts auto-queue --write/),
@@ -515,63 +548,145 @@ test('the tick refreshes usage, checks the watch, collects, refreshes workflows,
     expect.stringMatching(/factory\.ts host-offline --write/),
     expect.stringMatching(/factory\.ts factory-merge --write/),
     expect.stringMatching(/factory\.ts close-tasks --write/),
+    expect.stringMatching(/factory\.ts project collect-finish 1/),
   ]);
 });
 
 test('a failed subscription usage refresh leaves watch, collect and task closing running', () => {
   const { result, calls } = tick(['capacity']);
   expect(result.status).toBe(0);
-  expect(calls).toHaveLength(9);
+  expect(calls).toHaveLength(11);
   expect(calls[1]).toMatch(/factory\.ts watch --watch-job --notify/);
-  expect(calls[2]).toMatch(/factory\.ts collect/);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls[3]).toMatch(/factory\.ts collect/);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
   expect(result.stdout).toContain('the subscription usage pass failed');
 });
 
 test('a failed watch health probe leaves collect and task closing running', () => {
   const { result, calls } = tick(['watch']);
   expect(result.status).toBe(0);
-  expect(calls[2]).toMatch(/factory\.ts collect/);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls[3]).toMatch(/factory\.ts collect/);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
   expect(result.stdout).toContain('the watch job health probe failed');
 });
 
 test('a failed factory-merge pass does not hold back the task closing, and says so', () => {
   const { result, calls } = tick(['factory-merge']);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
-  expect(calls).toHaveLength(9);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls).toHaveLength(11);
   expect(result.stdout).toContain('the factory-merge pass failed');
 });
 
 test('a failed workflow refresh still queues, lands and closes tasks', () => {
   const { result, calls } = tick(['refresh-workflows']);
   expect(result.status).toBe(0);
-  expect(calls[4]).toMatch(/factory\.ts auto-queue --write/);
-  expect(calls[5]).toMatch(/factory\.ts landed --write/);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
-  expect(calls).toHaveLength(9);
+  expect(calls[5]).toMatch(/factory\.ts auto-queue --write/);
+  expect(calls[6]).toMatch(/factory\.ts landed --write/);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls).toHaveLength(11);
   expect(result.stdout).toContain('the workflow refresh pass failed');
 });
 
 test('a failed auto-queue pass leaves landing and task closing running', () => {
   const { result, calls } = tick(['auto-queue']);
   expect(result.status).toBe(0);
-  expect(calls[5]).toMatch(/factory\.ts landed --write/);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
-  expect(calls).toHaveLength(9);
+  expect(calls[6]).toMatch(/factory\.ts landed --write/);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls).toHaveLength(11);
   expect(result.stdout).toContain('the auto-queue pass failed');
 });
 
 test('a failed landing pass does not hold back the task closing, and says so', () => {
   const { result, calls } = tick(['landed']);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
-  expect(calls).toHaveLength(9);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls).toHaveLength(11);
   expect(result.stdout).toContain('the landing pass failed');
 });
 
 test('a failed host-offline pass does not hold back the task closing, and says so', () => {
   const { result, calls } = tick(['host-offline']);
-  expect(calls[8]).toMatch(/factory\.ts close-tasks --write/);
-  expect(calls).toHaveLength(9);
+  expect(calls[9]).toMatch(/factory\.ts close-tasks --write/);
+  expect(calls).toHaveLength(11);
   expect(result.stdout).toContain('the host-offline pass failed');
+});
+
+test.each([false, true])(
+  'a complete expensive tick extends the next admission with registry=%s',
+  (registry) => {
+    const { result, home, calls } = tick([], { registry });
+    expect(result.status, result.stderr).toBe(0);
+    expect(
+      calls.filter((call) => call.includes('project collect-start')),
+    ).toHaveLength(1);
+    expect(
+      calls.filter((call) => call.includes('project collect-finish 1')),
+    ).toHaveLength(1);
+    const [started, next] = readFileSync(join(home, 'collect-start'), 'utf8')
+      .trim()
+      .split(' ')
+      .map(Number);
+    expect(next! - started!).toBe(495000);
+    expect(readCollectSchedule(home)).toEqual({ started, next });
+    expect(
+      claimCollectStart(home, {}, () => started! + 400_000),
+    ).toBeUndefined();
+    expect(claimCollectStart(home, {}, () => next! - 1)).toBeUndefined();
+    expect(claimCollectStart(home, {}, () => next!)).toBe(next);
+  },
+);
+
+describe("the nightly's deferred jobs come from the project (product.nightlyDeferredJobs)", () => {
+  const runs =
+    (jobs: Job[]): Runner =>
+    (_, args) =>
+      args[1]!.includes('/jobs?')
+        ? { code: 0, stdout: JSON.stringify({ jobs }), stderr: '' }
+        : {
+            code: 0,
+            stdout: JSON.stringify({
+              workflow_runs: [
+                {
+                  id: 41,
+                  head_sha: 'a'.repeat(40),
+                  head_branch: PRODUCT.base,
+                  event: 'schedule',
+                  path: `.github/workflows/${PRODUCT.workflows.ci}`,
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ],
+            }),
+            stderr: '',
+          };
+
+  test('the example project names its own, and the code names none', () => {
+    expect(NIGHTLY_DEFERRED_JOBS?.map(({ source }) => source)).toEqual([
+      '^Visual baselines',
+      '^Accessibility scans',
+      '^Lighthouse mobile budgets$',
+      '^Full-run criterion coverage$',
+    ]);
+    expect(
+      readFileSync(join(import.meta.dirname, '../close-tasks.ts'), 'utf8'),
+    ).not.toMatch(/Lighthouse|Visual baselines|Accessibility scans/);
+  });
+
+  test('a nightly proves a task only with each named job run and passed', () => {
+    expect(greenNightly(runs(greenJobs))).toEqual({
+      id: 41,
+      head: 'a'.repeat(40),
+    });
+    expect(
+      greenNightly(
+        runs(greenJobs.filter((job) => !job.name.startsWith('Lighthouse'))),
+      ),
+    ).toBeUndefined();
+    // A project whose landing runs defer nothing: any green nightly.
+    expect(greenNightly(runs([]), [])).toEqual({
+      id: 41,
+      head: 'a'.repeat(40),
+    });
+    // A project that names none has no nightly that proves a task.
+    expect(greenNightly(runs(greenJobs), null)).toBeUndefined();
+  });
 });

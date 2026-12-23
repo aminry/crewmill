@@ -82,8 +82,8 @@ export default function setup(
   const run = createRunTemp();
   // A fresh, empty home for the run. `crewmill status` and the collectors read
   // the session records under the home folder, so with the real one a test's
-  // cost grew with this machine's history, and its result could depend on it
-  // (product #4848). A test which builds a child's environment from nothing
+  // cost grew with this machine's history, and its result could depend on it.
+  // A test which builds a child's environment from nothing
   // passes this HOME on, or the child finds the real one.
   const previousHome = process.env.HOME;
   const home = join(run.record.path, 'home');

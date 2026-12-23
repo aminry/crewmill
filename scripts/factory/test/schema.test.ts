@@ -3,9 +3,12 @@ import { applyEvent, emptyState } from '../fold.ts';
 import {
   COLLECTOR_FIELDS,
   eventProblem,
+  isQueueOutageIncident,
   MAX_TEXT,
+  mayWriteQueueOutageIncident,
   parseSubject,
   parseWriter,
+  QUEUE_OUTAGE_COLLECTOR,
   stamp,
   stateAllowed,
   textProblem,
@@ -267,6 +270,44 @@ describe('events', () => {
         fields: { ...ask.fields, context: 'https://x.example' },
       }),
     ).toMatch(/file:/);
+    expect(
+      eventProblem({
+        ...ask,
+        fields: {
+          ...ask.fields,
+          summary: 'Plain summary of the allocation trade-off.',
+          recommend_why: 'Avoids blocking batch 7.',
+          context:
+            'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+        },
+        links: [
+          'issue:3621',
+          'issue:3621#issuecomment-7869187002',
+          'comment:7869187002',
+        ],
+      }),
+    ).toBeUndefined();
+    expect(
+      eventProblem({
+        ...ask,
+        fields: { ...ask.fields, summary: '   ' },
+      }),
+    ).toMatch(/summary/);
+    expect(
+      eventProblem({
+        ...ask,
+        fields: {
+          for: 'owner',
+          question: 'Q?',
+          answer_kind: 'choice',
+          options: [
+            { id: '1', label: 'A' },
+            { id: '2', label: 'B' },
+          ],
+          recommend_why: 'No recommendation set',
+        },
+      }),
+    ).toMatch(/recommend_why/);
   });
 });
 
@@ -399,4 +440,117 @@ test('stamps the clock to the second, in UTC', () => {
   expect(stamp(new Date('2026-12-01T10:41:07.987Z'))).toBe(
     '2026-12-01T10:41:07Z',
   );
+});
+
+describe('queue-gate outage incident authority', () => {
+  const lead = { type: 'agent', role: 'lead' } as const;
+  const builder = { type: 'agent', role: 'platform' } as const;
+  const rm = { type: 'agent', role: 'rm' } as const;
+  const g5 = { type: 'agent', role: 'g5' } as const;
+  const g6 = { type: 'agent', role: 'g6' } as const;
+  const budgetCollector = {
+    type: 'collector',
+    name: QUEUE_OUTAGE_COLLECTOR,
+  } as const;
+  const githubCollector = { type: 'collector', name: 'github' } as const;
+  const seed = { type: 'seed' } as const;
+  const owner = { type: 'owner', device: 'macbook' } as const;
+
+  test('identifies only queue-gate outage incident subjects', () => {
+    expect(isQueueOutageIncident('incident:actions-budget-quota')).toBe(true);
+    expect(
+      isQueueOutageIncident('incident:actions-budget-quota-20261217'),
+    ).toBe(true);
+    expect(isQueueOutageIncident('incident:remote-test-line')).toBe(true);
+    expect(isQueueOutageIncident('incident:remote-test-line-20261217')).toBe(
+      true,
+    );
+    expect(isQueueOutageIncident('incident:actions-budget-quotas')).toBe(false);
+    expect(isQueueOutageIncident('incident:remote-test-lines')).toBe(false);
+    expect(isQueueOutageIncident('incident:unrelated-ci-attribution')).toBe(
+      false,
+    );
+    expect(isQueueOutageIncident('pr:123')).toBe(false);
+  });
+
+  test('restricts outage incident writes and states to lead and collector:actions-budget', () => {
+    for (const id of [
+      'actions-budget-quota',
+      'actions-budget-quota-20261217',
+      'remote-test-line',
+      'remote-test-line-20261217',
+    ]) {
+      expect(mayWriteQueueOutageIncident(lead, id)).toBe(true);
+      for (const state of ['open', 'mitigated', 'resolved'])
+        expect(stateAllowed(lead, 'incident', state, null, id)).toBe(true);
+      for (const denied of [
+        builder,
+        rm,
+        g5,
+        g6,
+        githubCollector,
+        seed,
+        owner,
+      ]) {
+        expect(mayWriteQueueOutageIncident(denied, id)).toBe(false);
+        for (const state of ['open', 'mitigated', 'resolved'])
+          expect(stateAllowed(denied, 'incident', state, null, id)).toBe(false);
+      }
+    }
+
+    // collector:actions-budget only owns actions-budget-quota* open/resolved.
+    expect(
+      mayWriteQueueOutageIncident(
+        budgetCollector,
+        'actions-budget-quota-20261217',
+      ),
+    ).toBe(true);
+    expect(
+      stateAllowed(
+        budgetCollector,
+        'incident',
+        'open',
+        null,
+        'actions-budget-quota-20261217',
+      ),
+    ).toBe(true);
+    expect(
+      stateAllowed(
+        budgetCollector,
+        'incident',
+        'resolved',
+        'open',
+        'actions-budget-quota-20261217',
+      ),
+    ).toBe(true);
+    expect(
+      stateAllowed(
+        budgetCollector,
+        'incident',
+        'mitigated',
+        'open',
+        'actions-budget-quota-20261217',
+      ),
+    ).toBe(false);
+    expect(
+      mayWriteQueueOutageIncident(budgetCollector, 'remote-test-line-20261217'),
+    ).toBe(false);
+    expect(
+      stateAllowed(
+        budgetCollector,
+        'incident',
+        'open',
+        null,
+        'remote-test-line-20261217',
+      ),
+    ).toBe(false);
+
+    // Non-outage incidents remain writable by roster agents and not collectors.
+    expect(stateAllowed(builder, 'incident', 'open', null, 'prod-smoke')).toBe(
+      true,
+    );
+    expect(
+      stateAllowed(budgetCollector, 'incident', 'open', null, 'prod-smoke'),
+    ).toBe(false);
+  });
 });

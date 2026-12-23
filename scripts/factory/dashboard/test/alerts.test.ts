@@ -30,6 +30,7 @@ const ask = (key: string, title = key) =>
     from: 'lead',
     options: [],
     answerKind: 'choice',
+    links: [],
   }) as AskView;
 
 let dir: string;
@@ -110,6 +111,47 @@ describe('announcing asks', () => {
     again.announce([ask('ask:new', 'Pick a direction')]);
     await again.pending;
     expect(sent).toEqual([]);
+  });
+
+  test('sends each desk limit once and links phone alerts to the project', async () => {
+    const deliver = vi.spyOn(push, 'deliver');
+    try {
+      const now = new Date(NOW);
+      const incident = {
+        session: '12345678',
+        account: 'claude',
+        until: new Date(NOW + 10 * 60_000).toISOString(),
+        observedAt: now.toISOString(),
+      };
+      const alerts = make();
+      alerts.announce([], NOW);
+      alerts.subscribe(phone);
+      await alerts.pending;
+      deliver.mockClear();
+
+      alerts.announceDeskLimit(incident, now, 'shop');
+      alerts.announceDeskLimit(incident, now, 'blog');
+      alerts.announce([{ ...ask('blog:ask:policy'), project: 'blog' }], NOW);
+      await alerts.pending;
+      expect(deliver.mock.calls.map(([, message]) => message.url)).toEqual([
+        '/?project=shop#brief',
+        '/?project=blog#brief',
+        '/?project=blog#brief',
+      ]);
+      expect(deliver.mock.calls.map(([, message]) => message.tag)).toEqual([
+        expect.stringMatching(/^shop:desk-limit-/),
+        expect.stringMatching(/^blog:desk-limit-/),
+        'blog:ask:policy',
+      ]);
+
+      const again = make();
+      again.announceDeskLimit(incident, now, 'shop');
+      again.announceDeskLimit(incident, now, 'blog');
+      await again.pending;
+      expect(deliver).toHaveBeenCalledTimes(3);
+    } finally {
+      deliver.mockRestore();
+    }
   });
 
   test('sends one title-only four-hour reminder per device, including across a restart', async () => {

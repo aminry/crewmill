@@ -5,7 +5,8 @@
 // both pass a check that only one should (an ask resolved twice, say).
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { PRODUCT_REPO } from './project.ts';
+import { readAskBodies } from './ask-bodies.ts';
+import { DEPLOYMENT_SETTINGS, PRODUCT_REPO } from './project.ts';
 import {
   applyEvent,
   type CheckedRevocation,
@@ -34,6 +35,9 @@ import {
 import {
   type FactoryEvent,
   eventProblem,
+  isQueueOutageIncident,
+  mayWriteQueueOutageIncident,
+  parseWriter,
   SCHEMA_VERSION,
   stamp,
 } from './schema.ts';
@@ -73,6 +77,19 @@ function needsAskBackfill(state: FactoryState): boolean {
       return true;
   }
   return false;
+}
+
+function needsOutageBackfill(state: FactoryState): boolean {
+  return Object.entries(state.subjects).some(([key, subject]) => {
+    if (!isQueueOutageIncident(key)) return false;
+    const by = subject.fields.outage_by;
+    if (typeof by !== 'string') return true;
+    const writer = parseWriter(by, true);
+    return (
+      typeof writer === 'string' ||
+      !mayWriteQueueOutageIncident(writer, subject.id)
+    );
+  });
 }
 
 type OwnerOptions = Pick<FoldOptions, 'ownerKeys' | 'ownerOrigin'> & {
@@ -138,7 +155,8 @@ export function current(
   if (
     state.owner_log_scope !== scope ||
     state.owner_key_revocations !== revision ||
-    needsAskBackfill(state)
+    needsAskBackfill(state) ||
+    needsOutageBackfill(state)
   )
     state = emptyState();
 
@@ -188,6 +206,11 @@ export function writeSnapshot(
   ensureRoot(paths);
   const state = current(paths, options);
   state.generated_at = stamp(now);
+  state.deploymentSettings = DEPLOYMENT_SETTINGS;
+  state.repository = PRODUCT_REPO;
+  const askBodies = readAskBodies(paths.root, state.asks_open);
+  if (Object.keys(askBodies).length) state.ask_bodies = askBodies;
+  else delete state.ask_bodies;
   const temp = `${paths.state}.${process.pid}.tmp`;
   writeFileSync(temp, `${JSON.stringify(state)}\n`, { mode: 0o600 });
   renameSync(temp, paths.state);

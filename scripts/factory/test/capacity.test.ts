@@ -1,11 +1,16 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
   capacityPath,
+  clearAccount,
+  clearedPath,
   entriesOf,
   mergeAccounts,
   readAccounts,
+  readCleared,
   refreshAccounts,
   type Accounts,
   type Entry,
@@ -317,6 +322,74 @@ describe('the kept account limits', () => {
     expect(readAccounts(root)).toEqual({});
   });
 
+  test('a clear ignores limits seen before it, kept or newly read, but not one seen after (an account switch)', () => {
+    const root = testTempDir('shop-capacity-');
+    const sessionId = '8fd15195-9488-4d94-b796-e0ab1df207bb';
+    // The old account's weekly limit, seen at 23:45Z and kept.
+    expect(
+      refreshAccounts(
+        root,
+        [seen('codex', '2026-12-10T07:27:00Z', sessionId)],
+        NOW,
+      ),
+    ).toEqual(CODEX_OUT);
+    const at = clearAccount(root, 'codex', new Date('2026-12-09T23:50:00Z'));
+    expect(at).toBe('2026-12-09T23:50:00.000Z');
+    expect(statSync(clearedPath(root)).mode & 0o777).toBe(0o600);
+    expect(readCleared(root)).toEqual({ codex: at });
+    expect(readAccounts(root)).toEqual({});
+    // Paseo still records the old session's limit error: it no longer counts.
+    expect(
+      refreshAccounts(
+        root,
+        [seen('codex', '2026-12-10T07:27:00Z', sessionId)],
+        NOW,
+      ),
+    ).toEqual({});
+    // A limit the new account reports after the clear counts again.
+    const later = {
+      ...seen(
+        'codex',
+        '2026-12-10T07:27:00Z',
+        '22222222-2222-4222-8222-222222222222',
+      ),
+      seen: new Date('2026-12-09T23:55:00Z'),
+    };
+    expect(refreshAccounts(root, [later], NOW)).toEqual({
+      codex: {
+        until: '2026-12-10T07:27:00.000Z',
+        seen: '2026-12-09T23:55:00.000Z',
+        session: '22222222',
+      },
+    });
+    expect(() => clearAccount(root, '../x', NOW)).toThrow('not an account');
+  });
+
+  test('anything in capacity-cleared.json that is not a clear time is left out', () => {
+    const root = testTempDir('shop-capacity-');
+    writeFileSync(
+      clearedPath(root),
+      JSON.stringify({
+        claude: '2026-12-09T23:50:00.000Z',
+        'Bad Name': '2026-12-09T23:50:00.000Z',
+        codex: 'soon',
+        devin: 7,
+      }),
+    );
+    expect(readCleared(root)).toEqual({ claude: '2026-12-09T23:50:00.000Z' });
+    writeFileSync(clearedPath(root), '[1]');
+    expect(readCleared(root)).toEqual({});
+    writeFileSync(clearedPath(root), '{not json');
+    expect(readCleared(root)).toEqual({});
+  });
+
+  test('a clear refuses the real factory home', () => {
+    const real = join(userInfo().homedir, '.local', 'share', 'crewmill-demo');
+    expect(() => clearAccount(real, 'claude', NOW)).toThrow(
+      /real factory home/,
+    );
+  });
+
   test('anything in the file that is not a limit is left out', () => {
     const root = testTempDir('shop-capacity-');
     writeFileSync(
@@ -336,7 +409,7 @@ describe('the kept account limits', () => {
 
 /** An account without a weekly reading: its projection is unknown, never zero (item B1). */
 const NO_READING =
-  '    weekly unknown (no weekly reading) | open factory sessions unknown | cost per session-hour unknown';
+  '    weekly unknown (no weekly reading) | open working sessions unknown | cost per session-hour unknown';
 
 describe('crewmill capacity', () => {
   test('each account, limited until when or free, and where each role would start now and why', () => {
@@ -360,8 +433,8 @@ describe('crewmill capacity', () => {
         NO_READING,
         'roles:',
         "  security would start on antigravity/gemini-4-neon: antigravity-gemini has no weekly reading vs claude unknown (limited until 2026-12-10T05:00:00.000Z) (no reading: the role's own order)",
-        '  backend-a would start on codex/gpt-6.2-sol: every entry is limited, so the first one: codex has no weekly reading (limited until 2026-12-10T07:27:00.000Z), claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
-        '  design would start on claude/claude-sonnet-5-5: every entry is limited, so the first one: claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
+        '  backend-a would wait: no account has room: codex has no weekly reading (limited until 2026-12-10T07:27:00.000Z), claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
+        '  design would wait: no account has room: claude has no weekly reading (limited until 2026-12-10T05:00:00.000Z)',
       ],
     );
   });

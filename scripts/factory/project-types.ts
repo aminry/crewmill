@@ -34,6 +34,8 @@ export interface Reviewer {
   verdict?: { approves: RegExp; word: RegExp };
   /** Whether a change to this path needs this reviewer; absent: every change does. */
   needed?: (path: string) => boolean;
+  /** Whether an incomplete or empty file list fails closed to this reviewer (true when absent). */
+  inDefault?: boolean;
   /** Earlier approvals also require a reproducible merge with matching modes. */
   requiresCleanMerge?: boolean;
 }
@@ -57,10 +59,38 @@ export interface Project {
   requiredChecks: readonly RequiredCheck[];
   /** How `gh pr merge` merges (the repository's ruleset allows only this). */
   mergeMethod: 'squash' | 'merge' | 'rebase';
+  /**
+   * Whether the merge job and the reviewers take pull requests from forks
+   * (outside contributions). Off unless `true`: switch it on only once a
+   * fork's CI runs on GitHub-hosted runners with no secrets.
+   */
+  forks?: boolean;
   /** A label that keeps a pull request from being merged. */
   holdLabel: string;
+  /** Maximum branch updates kept in flight at once (default 2). */
+  branchUpdatesInFlight?: number;
+  /** Optional cap on available CI slots for concurrent branch updates. */
+  ciSlots?: number;
   /** The issue repository and its standalone fix directive, capturing the issue number. */
   landing?: { issueRepo: string; fixLine: RegExp };
+  /**
+   * The repository's merge queue, absent for none. While the repository
+   * variable `variable` is `value`, the merge job asks this queue to land an
+   * admitted pull request instead of merging it itself.
+   */
+  mergeQueue?: FactoryMergeQueue;
+}
+
+/** A factory repository's merge queue (Mergify), as `factory.mergeQueue` names it. */
+export interface FactoryMergeQueue {
+  /** The queue's GitHub login, which acknowledges commands and merges. */
+  bot: string;
+  /** The branches of the queue's own draft pull requests. */
+  branchPrefix: string;
+  variable: string;
+  value: string;
+  /** Optional repository variable that freezes the queue when non-empty. */
+  freezeVariable?: string;
 }
 
 export interface ProjectConfig {
@@ -92,29 +122,151 @@ export interface RegexSpec {
   flags: string;
 }
 
-export interface WatchProbe {
+/** One rule mapping issue/PR labels or changed paths to a work kind for `crewmill models`. */
+export interface WorkKindRule {
+  kind: string;
+  /** Exact issue or pull request labels that match this kind. */
+  labels?: string[];
+  /** Regular expressions matched against a pull request's changed paths. */
+  paths?: RegexSpec[];
+  /** Whether any changed path (default) or every changed path must match `paths`. */
+  pathsMatch?: 'any' | 'all';
+}
+
+/** Project-configured mapping from issue labels and PR paths to work kinds. */
+export interface WorkKindsConfig {
+  /** Fallback kind when no rule matches (for example, `feature`). */
+  default: string;
+  /** Evaluated in order; the first matching rule wins. */
+  rules: WorkKindRule[];
+}
+
+/**
+ * A watch alert a project's probe raises (declared-alerts.ts): its kind, who
+ * gets it (the lead, or only the local log), and how many minutes before a
+ * line still present is sent again; `once` sends it one time for its subject
+ * and state.
+ */
+export interface DeclaredAlert {
+  kind: string;
+  to: 'lead' | 'platform' | 'log';
+  everyMin: number;
+  once?: true;
+}
+
+/** A hook of the project's the factory runs (ops-hook.ts). */
+export interface OpsHook {
   id: string;
   source: 'product';
   entrypoint: string;
 }
 
-export type ScheduledHook = WatchProbe &
+export interface WatchProbe extends OpsHook {
+  /** Alerts the factory runs this probe for every watch pass. */
+  alerts?: DeclaredAlert[];
+}
+
+export type ScheduledHook = OpsHook &
   (
     | { trigger: 'collect-tick' | 'watch-tick' }
     | { trigger: 'interval'; intervalSeconds: number }
   );
 
+/** Target of a factory watch alert route. */
+export type WatchRouteTarget =
+  'owner' | 'agent' | 'platform' | 'lead' | 'reviewer' | 'log';
+
+/** Project/operating override for one of the factory's own watch kinds. */
+export interface WatchRouteOverride {
+  to?: WatchRouteTarget;
+  /** Repeat interval in minutes, or `null` for never repeating while the state is unchanged. */
+  everyMin?: number | null;
+  once?: boolean;
+}
+
+/** One ordered path class in `review.policy`. */
+export interface ReviewPolicyClass {
+  name: string;
+  paths: RegexSpec[];
+  gates: string[];
+}
+
+/** Per-path review gate policy and per-gate round limit. */
+export interface ReviewPolicy {
+  /** Review rounds per gate on one PR (first plus re-reviews); null = no limit. */
+  maxRounds: number | null;
+  /** Gates for a path no class matches (and for floor paths); must be the strictest set. */
+  default: string[];
+  /** Evaluated in order; first match wins. */
+  classes: ReviewPolicyClass[];
+  /**
+   * When true, the product's `guarded-paths` hook acts as a G6 floor: any
+   * path set the hook guards owes G6 in addition to the policy's gates.
+   * Settable only in `.factory/project.yml` (not via `crewmill config apply`).
+   */
+  guardedPathsFloor?: boolean;
+}
+
+/** Effective per-role review session limits, editable by the lead. */
+export interface ReviewSessionSettings {
+  maxPerRole: number;
+  g5: number;
+  g6: number;
+}
+
+/** Effective post-merge main safety-net cadence and automatic revert settings. */
+export interface MainSafetySettings {
+  dueMinutes: number;
+  dueLandings: number;
+  revert: boolean;
+}
+
+/** Lead-notice reduction settings, enabled by default for every project. */
+export interface NoticeSettings {
+  releaseRunnerWaitPerRun: boolean;
+  releaseRunnerWaitMin: number;
+  releaseRunnerWaitSkipOwnHolders: boolean;
+  collectorStaleRestartHoldMin: number;
+  taskDigestMinutes: number;
+  skipBackstopOnProgress: boolean;
+  measurementSelfPost: boolean;
+}
+
+/** Weekly routing preferences and gate reservations, editable by the lead. */
+export interface RoutingSettings {
+  targetPct: number;
+  secondSessionMarginPct: number;
+  preferred: readonly string[];
+  bandPct: number;
+  dwellMinutes: number;
+  boostHours: number;
+  reserved: Record<string, string[]>;
+  /** Accounts a builder starts on only when every other account is ruled out by a hard rule. */
+  builderLastResort: readonly string[];
+}
+
 export interface ProjectFile {
   version: 1;
+  queueGate?: {
+    waitLimitMinutes?: number;
+    maxCapacityWaitMinutes?: number;
+  };
+  mainSafety?: Partial<MainSafetySettings> & {
+    /** Path roots per main-safety suite; a declared suite replaces its default roots. */
+    suiteRoots?: Record<string, string[]>;
+  };
+  notices?: Partial<NoticeSettings>;
   product: {
     repo: string;
     owner: string;
     name: string;
     base: string;
     paseoProject: string;
-    paseoProjectId: string;
+    /** Installation-local (local-settings.ts): derived when absent. */
+    paseoProjectId?: string;
     paseoWorktreeRoot: string;
-    paseoWorktrees: string;
+    /** Installation-local (local-settings.ts): derived when absent. */
+    paseoWorktrees?: string;
     checkout: string;
     programDir: string;
     checkoutFromProgram: string;
@@ -123,13 +275,14 @@ export interface ProjectFile {
     teamDoc: string;
     ledger: string;
     releaseLog: string;
-    memoryDir: string;
-    health: {
-      production: string;
-      staging: string;
+    /** Installation-local (local-settings.ts): derived when absent. */
+    memoryDir?: string;
+    health?: {
+      production?: string;
+      staging?: string;
     };
     workerPackage: string;
-    databases: {
+    databases?: {
       production: string;
       search: string;
       staging: string;
@@ -145,6 +298,12 @@ export interface ProjectFile {
       deferred: string[];
       blocked: string;
       trainPriority: string;
+      /**
+       * The label the project's merge queue priority rules match (Mergify
+       * `priority_rules`). Unset: the factory derives no pull request
+       * priority label (pr-priority.ts).
+       */
+      queuePriority?: string;
       releaseCritical: string;
       flaky: string;
       bug: string;
@@ -156,8 +315,8 @@ export interface ProjectFile {
     };
     workflows: {
       ci: string;
-      staging: string;
-      productionSmoke: string;
+      staging?: string;
+      productionSmoke?: string;
       reviewGates: string;
     };
     reviewGates: {
@@ -165,12 +324,23 @@ export interface ProjectFile {
       appId: number;
       /**
        * The same App's neutral check that says whether each earlier approval
-       * carried to the head, and why not (product issue 4869). Unset: the
+       * carried to the head, and why not. Unset: the
        * project's gate publishes none, and no carry decision is read.
        */
       carryName?: string;
     };
     queueChecks: string[];
+    /**
+     * The jobs a green nightly of the base branch must have run and passed
+     * before close-tasks closes a task: the proof landing runs defer to it.
+     * Unset: close-tasks closes nothing; `[]` defers nothing.
+     */
+    nightlyDeferredJobs?: RegexSpec[];
+    /**
+     * The browser report jobs of a merge-queue CI run whose results its
+     * criterion-coverage job collects (queue-runs.ts). Unset: none.
+     */
+    browserReportJobs?: RegexSpec[];
     prCheck: {
       start: string;
       end: string;
@@ -252,6 +422,10 @@ export interface ProjectFile {
     };
     exempt: RegexSpec[];
     scriptReadMarkdown: string[];
+    /** Per-role review session limits (default 6 per role; optional g5 and g6 overrides). */
+    sessions?: Partial<ReviewSessionSettings>;
+    /** Per-path review gate policy and per-gate round limit. */
+    policy?: ReviewPolicy;
   };
   standing: {
     reviewer: {
@@ -289,6 +463,10 @@ export interface ProjectFile {
     requiredChecks: RequiredCheck[];
     mergeMethod: Project['mergeMethod'];
     holdLabel: string;
+    forks?: boolean;
+    branchUpdatesInFlight?: number;
+    ciSlots?: number;
+    mergeQueue?: FactoryMergeQueue;
     landing?: {
       issueRepo: string;
       fixLine: RegexSpec;
@@ -301,6 +479,7 @@ export interface ProjectFile {
     notebookDir?: string;
     startsPerTick: number;
     maxBuilderSessions: number;
+    /** @deprecated Use the headroom-based admission policy. */
     maxBuilderSessionsWithoutAccount?: { account: string; limit: number };
     /**
      * How many seats may run a second session at once, beside one whose pull
@@ -310,6 +489,8 @@ export interface ProjectFile {
     waveOrder?: string[];
     /** Waves eligible for fresh task starts. Omit to allow every wave. */
     startWaves?: string[];
+    /** Allow free seats to start urgent issues in one tick without two-tick agreement (default true). */
+    urgentFastStart?: boolean;
     modelRoutes?: Record<string, ModelRoute[]>;
     capabilities?: { name: string; label: string; slots: string[] }[];
     bundleChangedLines?: number;
@@ -327,8 +508,9 @@ export interface ProjectFile {
     secondSessionMarginPct?: number;
     accounts?: Record<string, { endsAt: string }>;
     reserved?: Record<string, string[]>;
+    routingPolicy?: Partial<RoutingSettings>;
   };
-  resetRecipes: Record<string, unknown>;
+  resetRecipes?: Record<string, unknown>;
   /** Stop-the-line on a red main (main-health.ts); absent switches it off. */
   mainHealth?: {
     /** The full-run job that runs only when the suites ran, and logs what failed. */
@@ -343,11 +525,39 @@ export interface ProjectFile {
     /** Labels for the standing issue, besides `main-red`. */
     standingLabels?: string[];
   };
+  /** Heavy pre-review checks that run only when the builder asks (`crewmill-task request-checks`); absent runs them as today. */
+  checks?: {
+    request?: CheckRequestSettings;
+  };
+  /** Optional mapping from issue/PR labels and changed paths to work kinds (`crewmill models`). */
+  workKinds?: WorkKindsConfig;
+  /** Optional overrides for the factory's own watch alert routes and repeat intervals. */
+  watch?: {
+    routes?: Record<string, WatchRouteOverride>;
+  };
   ops: {
     scheduled: ScheduledHook[];
     watchProbes: WatchProbe[];
     operatorCommands?: Record<string, string>;
+    /** A project-published v1 daily spend report under its FACTORY_HOME. */
+    fleetSpendReport?: 'fleet/spend.json';
     /** Runs a head's queue-only lanes before the factory queues it. */
-    queueGate?: WatchProbe;
+    queueGate?: OpsHook;
+    /** Maps failing test files and issue labels to areas for main-health pauses. */
+    testAreas?: OpsHook;
   };
+}
+
+/** How a builder asks for a pull request's heavy pre-review checks on one head. */
+export interface CheckRequestSettings {
+  /** `label`: remove and add `label` once per head; `dispatch`: dispatch `workflow` with the head ref and sha. */
+  kind: 'label' | 'dispatch';
+  label?: string;
+  workflow?: string;
+  /** The check runs a request starts; the head is green for review only when all of them passed. */
+  checks: string[];
+  /** Cheap-stage checks that must still exist on the requested head. */
+  alsoRequired?: string[];
+  /** How long after a request the `alsoRequired` checks may take to appear (default 120). */
+  graceSeconds?: number;
 }

@@ -2,6 +2,25 @@
 import type { Entry } from './capacity.ts';
 import type { ProjectFile } from './project-types.ts';
 
+export const ANTIGRAVITY_CLAUDE = 'antigravity-claude';
+export const ANTIGRAVITY_GEMINI = 'antigravity-gemini';
+/** The owner's accounts, each printed as limited or free. */
+export const KNOWN_ACCOUNTS = [
+  'claude',
+  'codex',
+  ANTIGRAVITY_CLAUDE,
+  ANTIGRAVITY_GEMINI,
+  'devin',
+];
+
+/** The quota account used by a Paseo provider and model. */
+export function accountOf(provider: string, model: string | null): string {
+  if (provider !== 'antigravity') return provider;
+  if (model?.startsWith('claude-')) return ANTIGRAVITY_CLAUDE;
+  if (model?.startsWith('gemini-')) return ANTIGRAVITY_GEMINI;
+  return provider;
+}
+
 export const DEFAULTS = {
   provider: 'claude',
   model: 'claude-sonnet-5-5',

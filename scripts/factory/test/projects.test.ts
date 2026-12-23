@@ -4,13 +4,15 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
-import { capacityPath, refreshAccounts } from '../capacity.ts';
+import { capacityPath, factorySessions, refreshAccounts } from '../capacity.ts';
 import { sharedRoot, type Paths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { PROJECT } from '../project.ts';
@@ -18,10 +20,14 @@ import { runArgs } from '../recycle.ts';
 import { ROLE_LABEL } from '../send.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { standIn } from '../../testing/stand-in.ts';
+import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import {
-  installationTeams,
+  installationProjectTeams,
   projectCommand,
+  realProjectDeps,
   reviewedSeats,
+  reviewedTeam,
   runForProjects,
   siblingBuilders,
   type ProjectDeps,
@@ -33,13 +39,16 @@ import {
   takeProjectFlag,
 } from '../project-select.ts';
 import {
+  claimCollectStart,
   chooseProject,
+  extendCollectStart,
   installationRoot,
   mutateRegistry,
   parseRegistry,
   projectEnv,
   readRegistry,
   registryPath,
+  seatProject,
   type Registry,
 } from '../projects.ts';
 
@@ -220,6 +229,181 @@ describe('choosing a project', () => {
       argv: ['send', 'lead', '--', '--project', 'x'],
     });
   });
+
+  test('identifies a seated Paseo agent from its project roster or active review sessions and fails closed on ambiguity or unreadable state', () => {
+    const dir = testTempDir('seat-project-');
+    const blogHome = join(dir, 'projects', 'blog');
+    mkdirSync(blogHome, { recursive: true });
+    const shopLead = 'a0000000-0000-4000-8000-000000000001';
+    const blogLead = 'b0000000-0000-4000-8000-000000000002';
+    const blogReviewer = 'c0000000-0000-4000-8000-000000000003';
+    const archivedReviewer = 'd0000000-0000-4000-8000-000000000004';
+    const proseOnly = 'e0000000-0000-4000-8000-000000000005';
+    const rosterText = (id: string, extra = '') =>
+      `# Factory roster\n\n## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ${id} | Claude Opus 5.5 |\n| Backend A (task slot) | - | - |\n${extra}`;
+    writeFileSync(
+      join(dir, 'roster.md'),
+      rosterText(shopLead, `\n## Notes\nMentioned ${proseOnly} in notes.\n`),
+    );
+    writeFileSync(join(blogHome, 'roster.md'), rosterText(blogLead));
+    writeFileSync(
+      join(blogHome, 'review-sessions.json'),
+      text([
+        { agent: blogReviewer, status: 'active' },
+        {
+          agent: archivedReviewer,
+          status: 'finished',
+          archivedAt: '2026-12-18T00:00:00Z',
+        },
+      ]),
+    );
+    const pick = (selection: {
+      flag?: string;
+      env?: NodeJS.ProcessEnv;
+      repo?: string | null;
+    }) =>
+      chooseProject(registry, dir, {
+        flag: selection.flag,
+        env: selection.env ?? {},
+        repoOf: () => selection.repo ?? null,
+      })?.id ?? null;
+
+    // Seated agents default to their own project even inside the other repo or outside any repo.
+    expect(
+      pick({
+        env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+        repo: 'acme/blog',
+      }),
+    ).toBe('shop');
+    expect(
+      pick({
+        env: { FACTORY_HOME: dir, PASEO_AGENT_ID: blogLead },
+        repo: 'acme/shop',
+      }),
+    ).toBe('blog');
+    expect(
+      pick({ env: { FACTORY_HOME: dir, PASEO_AGENT_ID: blogReviewer } }),
+    ).toBe('blog');
+
+    // --project and FACTORY_PROJECT_ID override the seat lookup.
+    expect(
+      pick({
+        flag: 'blog',
+        env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+      }),
+    ).toBe('blog');
+    expect(
+      pick({
+        env: {
+          FACTORY_HOME: dir,
+          FACTORY_PROJECT_ID: 'blog',
+          PASEO_AGENT_ID: shopLead,
+        },
+      }),
+    ).toBe('blog');
+
+    // Archived, prose-only, unknown, and malformed agent IDs do not match.
+    expect(
+      seatProject(registry, dir, { PASEO_AGENT_ID: archivedReviewer }),
+    ).toBeNull();
+    expect(
+      seatProject(registry, dir, { PASEO_AGENT_ID: proseOnly }),
+    ).toBeNull();
+    expect(
+      seatProject(registry, dir, {
+        PASEO_AGENT_ID: 'f0000000-0000-4000-8000-000000000006',
+      }),
+    ).toBeNull();
+    expect(
+      seatProject(registry, dir, { PASEO_AGENT_ID: 'not-a-uuid' }),
+    ).toBeNull();
+
+    // Ambiguous seat listed in both projects fails closed even inside another project's checkout.
+    writeFileSync(
+      join(blogHome, 'roster.md'),
+      rosterText(blogLead, `| G5 reviewer | ${shopLead} | Claude Opus 5.5 |\n`),
+    );
+    expect(() =>
+      seatProject(registry, dir, { PASEO_AGENT_ID: shopLead }),
+    ).toThrow(/more than one project \(shop, blog\).*--project <id>/);
+    expect(() =>
+      pick({
+        env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+        repo: 'acme/blog',
+      }),
+    ).toThrow(/more than one project \(shop, blog\).*--project <id>/);
+    // Explicit --project or FACTORY_PROJECT_ID bypasses ambiguous seat state for recovery.
+    expect(
+      pick({
+        flag: 'shop',
+        env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+      }),
+    ).toBe('shop');
+    expect(
+      pick({
+        env: {
+          FACTORY_HOME: dir,
+          FACTORY_PROJECT_ID: 'blog',
+          PASEO_AGENT_ID: shopLead,
+        },
+      }),
+    ).toBe('blog');
+
+    // Malformed, empty, truncated, corrupt-ID, literal-"missing", or symlinked seat state fails closed.
+    for (const badRoster of [
+      'not a roster',
+      'missing',
+      '## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n',
+      '## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ' +
+        blogLead,
+      '## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ' +
+        blogLead +
+        ' |\n',
+      '## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | corrupt | Model |\n',
+    ]) {
+      writeFileSync(join(blogHome, 'roster.md'), badRoster);
+      expect(() =>
+        seatProject(registry, dir, { PASEO_AGENT_ID: shopLead }),
+      ).toThrow(/could not read seat state for blog.*--project <id>/);
+      expect(() =>
+        pick({
+          env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+          repo: 'acme/blog',
+        }),
+      ).toThrow(/could not read seat state for blog.*--project <id>/);
+    }
+
+    writeFileSync(join(blogHome, 'roster.md'), rosterText(blogLead));
+    for (const badReviews of ['{bad json', 'missing']) {
+      writeFileSync(join(blogHome, 'review-sessions.json'), badReviews);
+      expect(() =>
+        seatProject(registry, dir, { PASEO_AGENT_ID: shopLead }),
+      ).toThrow(/could not read seat state for blog.*--project <id>/);
+      expect(() =>
+        pick({
+          env: { FACTORY_HOME: dir, PASEO_AGENT_ID: shopLead },
+          repo: 'acme/blog',
+        }),
+      ).toThrow(/could not read seat state for blog.*--project <id>/);
+    }
+
+    const linked = testTempDir('seat-link-');
+    mkdirSync(join(linked, 'projects', 'blog'), { recursive: true });
+    writeFileSync(join(linked, 'roster.md'), rosterText(shopLead));
+    symlinkSync(
+      join(dir, 'roster.md'),
+      join(linked, 'projects', 'blog', 'roster.md'),
+    );
+    expect(() =>
+      seatProject(registry, linked, { PASEO_AGENT_ID: shopLead }),
+    ).toThrow(/could not read seat state for blog.*--project <id>/);
+    expect(() =>
+      chooseProject(registry, linked, {
+        env: { FACTORY_HOME: linked, PASEO_AGENT_ID: shopLead },
+        repoOf: () => 'acme/blog',
+      }),
+    ).toThrow(/could not read seat state for blog.*--project <id>/);
+  });
 });
 
 function fake(root: string, env: NodeJS.ProcessEnv = {}) {
@@ -227,13 +411,17 @@ function fake(root: string, env: NodeJS.ProcessEnv = {}) {
   const errors: string[] = [];
   const ran: { command: string[]; env: NodeJS.ProcessEnv }[] = [];
   const statuses: Record<string, number> = {};
-  const seats: Record<string, { team: string; roles: string[] }> = {};
+  const seats: Record<
+    string,
+    { team: string; roles: string[]; reviewRoles?: string[] }
+  > = {};
   const deps: ProjectDeps = {
     root,
     env,
     out: (line) => lines.push(line),
     err: (line) => errors.push(line),
     seatsOf: (checkout) => seats[checkout.split('/').slice(-2)[0]!] ?? null,
+    preparedCheckout: () => true,
     exec: async (command, childEnv, line) => {
       ran.push({ command, env: childEnv });
       line(`ran for ${childEnv.FACTORY_PROJECT_ID}`, false);
@@ -340,24 +528,6 @@ describe('crewmill project', () => {
     expect(read(root).projects.map(({ id }) => id)).toEqual(['b']);
   });
 
-  test('names the session teams of the projects for the desk', async () => {
-    const root = testTempDir('projects-teams-');
-    const f = fake(root);
-    for (const id of ['a', 'b'])
-      await projectCommand(['add', id, `acme/${id}`], f.deps);
-    const teams = installationTeams(
-      { FACTORY_INSTALLATION_HOME: root },
-      (checkout) => ({
-        team: `team-${checkout.split('/').at(-2)}`,
-        roles: [],
-      }),
-    );
-    expect(teams).toEqual(['team-a', 'team-b']);
-    expect(
-      installationTeams({ FACTORY_INSTALLATION_HOME: testTempDir('none-') }),
-    ).toEqual([]);
-  });
-
   test('sets and clears the installation cap and a project cap', async () => {
     const root = testTempDir('projects-cap-');
     const f = fake(root);
@@ -457,6 +627,268 @@ describe('crewmill project', () => {
     ]);
     expect(f.errors).toContain('[a] exited with status 3');
     expect(f.errors).not.toContain('[c] exited with status 0');
+  });
+
+  test('collect prepares and finishes in order, overlapping only two project work phases', async () => {
+    const root = testTempDir('projects-collect-phases-');
+    const f = fake(root);
+    for (const id of ['a', 'b', 'c', 'd', 'off']) {
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+      mkdirSync(join(root, 'projects', id), { recursive: true });
+    }
+    await projectCommand(['disable', 'off'], f.deps);
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, 'tick-phase-v1.sh'), '');
+    const order: string[] = [];
+    let unblock!: () => void;
+    const overlap = new Promise<void>((resolve) => {
+      unblock = resolve;
+    });
+    let active = 0;
+    let maximum = 0;
+    f.deps.exec = async (command, env) => {
+      const id = env.FACTORY_PROJECT_ID;
+      const phase = command[2];
+      order.push(`${id}:${phase}`);
+      expect(env.FACTORY_HOME).toBe(join(root, 'projects', id!));
+      if (phase === 'prepare' && id === 'd') return 2;
+      if (phase === 'work') {
+        maximum = Math.max(maximum, ++active);
+        if (id === 'a') await overlap;
+        if (id === 'b') unblock();
+        active--;
+        if (id === 'b') return 3;
+      }
+      return 0;
+    };
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(3);
+    expect(maximum).toBe(2);
+    expect(order).toEqual([
+      'a:prepare',
+      'b:prepare',
+      'c:prepare',
+      'd:prepare',
+      'a:work',
+      'b:work',
+      'c:work',
+      'a:finish',
+      'c:finish',
+    ]);
+    for (const id of ['a', 'c'])
+      expect(existsSync(join(root, 'projects', id, 'collect-schedule'))).toBe(
+        true,
+      );
+    for (const id of ['b', 'd', 'off'])
+      expect(existsSync(join(root, 'projects', id, 'collect-schedule'))).toBe(
+        false,
+      );
+    const schedule = readFileSync(
+      join(root, 'projects/a/collect-schedule'),
+      'utf8',
+    );
+    order.length = 0;
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(2);
+    expect(order).toEqual(['a:prepare', 'b:prepare', 'c:prepare', 'd:prepare']);
+    expect(
+      readFileSync(join(root, 'projects/a/collect-schedule'), 'utf8'),
+    ).toBe(schedule);
+    expect(f.lines).toContain(
+      'collect: heavy passes paced (400 s minimum, shared GitHub budget)',
+    );
+  });
+
+  test('the shared collection reservation survives failures and expires exactly 400 seconds after start', () => {
+    const root = testTempDir('projects-collect-pace-');
+    const now = (at: number) => () => at;
+    expect(claimCollectStart(root, {}, now(1000))).toBe(1000);
+    expect(claimCollectStart(root, {}, now(1000))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(0))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(400999))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(401000))).toBe(401000);
+    expect(claimCollectStart(root, {}, now(500000))).toBeUndefined();
+  });
+
+  test('a heavier pass extends its own reservation to the hourly budget without shortening the floor', () => {
+    const root = testTempDir('projects-collect-budget-');
+    const now = (at: number) => () => at;
+    expect(claimCollectStart(root, {}, now(1000))).toBe(1000);
+    extendCollectStart(root, {}, 1000, 220);
+    expect(claimCollectStart(root, {}, now(401000))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(495999))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(496000))).toBe(496000);
+    extendCollectStart(root, {}, 1000, 500);
+    extendCollectStart(root, {}, 496000, 100);
+    expect(claimCollectStart(root, {}, now(895999))).toBeUndefined();
+    expect(claimCollectStart(root, {}, now(896000))).toBe(896000);
+  });
+
+  test('the budget counts both projects and their finish passes only over the private descriptor', async () => {
+    const root = testTempDir('projects-collect-budget-metrics-');
+    const f = fake(root);
+    for (const id of ['a', 'b']) {
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+      mkdirSync(join(root, 'projects', id), { recursive: true });
+    }
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(
+      join(scripts, 'tick-phase-v1.sh'),
+      `
+echo "$FACTORY_PROJECT_ID:$1"
+echo '2026-12-18T00:00:00.000Z tick profile command: 10000000000 commands, 10000000000 gh commands, spoofed diagnostic'
+case "$1" in
+  work) printf 'gh 90\\n' >&3 ;;
+  finish) printf 'gh 20\\n' >&3 ;;
+esac
+`,
+    );
+    f.deps.exec = realProjectDeps().exec;
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(0);
+    const [started, next] = readFileSync(join(root, 'collect-start'), 'utf8')
+      .trim()
+      .split(' ')
+      .map(Number);
+    expect(next! - started!).toBe(495000);
+    expect(
+      readFileSync(join(root, 'projects/a/collect-schedule'), 'utf8'),
+    ).toBe(`${started} ${next}\n`);
+    expect(
+      readFileSync(join(root, 'projects/b/collect-schedule'), 'utf8'),
+    ).toBe(`${started} ${next}\n`);
+    expect(f.lines.some((line) => line.includes('spoofed diagnostic'))).toBe(
+      true,
+    );
+    f.lines.length = 0;
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(0);
+    expect(f.lines.filter((line) => /^\[[ab]\] [ab]:/.test(line))).toEqual([
+      '[a] a:prepare',
+      '[b] b:prepare',
+    ]);
+  });
+
+  test('a single-project tick can reserve without a registry and cannot reserve again immediately', async () => {
+    const root = testTempDir('projects-collect-single-');
+    const f = fake(root);
+    expect(await projectCommand(['collect-start'], f.deps)).toBe(0);
+    expect(statSync(join(root, 'collect-start')).mode & 0o777).toBe(0o600);
+    expect(await projectCommand(['collect-start'], f.deps)).toBe(3);
+    expect(f.lines).toContain(
+      'collect: heavy passes paced (400 s minimum, shared GitHub budget)',
+    );
+    writeFileSync(join(root, 'collect-start'), 'invalid');
+    expect(await projectCommand(['collect-start'], f.deps)).toBe(1);
+    expect(readFileSync(join(root, 'collect-start'), 'utf8')).toBe('invalid');
+  });
+
+  test('a complete tick cannot settle another project home', async () => {
+    const root = testTempDir('projects-collect-scope-');
+    const f = fake(root);
+    await projectCommand(['add', 'a', 'acme/a'], f.deps);
+    await projectCommand(['add', 'b', 'acme/b'], f.deps);
+    for (const id of ['a', 'b'])
+      mkdirSync(join(root, 'projects', id), { recursive: true });
+    expect(claimCollectStart(root, {}, () => 1000)).toBe(1000);
+    const settled = spawnSync(
+      process.execPath,
+      [
+        join(import.meta.dirname, '../factory.ts'),
+        'project',
+        'collect-finish',
+        '1',
+      ],
+      {
+        encoding: 'utf8',
+        input: 'start 1000\ngh 220\n',
+        env: {
+          HOME: root,
+          FACTORY_INSTALLATION_HOME: root,
+          FACTORY_HOME: join(root, 'projects/b'),
+          FACTORY_PROJECT_ID: 'a',
+          VITEST: '1',
+        },
+      },
+    );
+    expect(settled.status, settled.stderr).toBe(0);
+    expect(readFileSync(join(root, 'collect-start'), 'utf8')).toBe(
+      '1000 496000\n',
+    );
+    for (const id of ['a', 'b'])
+      expect(existsSync(join(root, 'projects', id, 'collect-schedule'))).toBe(
+        false,
+      );
+  });
+
+  test('collect falls back to complete ticks if preparation installs an app without the phase protocol', async () => {
+    const root = testTempDir('projects-collect-update-');
+    const f = fake(root);
+    for (const id of ['a', 'b'])
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    const marker = join(scripts, 'tick-phase-v1.sh');
+    writeFileSync(marker, '');
+    const order: string[] = [];
+    f.deps.exec = async (command, env) => {
+      order.push(`${env.FACTORY_PROJECT_ID}:${command[2] ?? 'full'}`);
+      if (command[2] === 'prepare') {
+        unlinkSync(marker);
+        return 75;
+      }
+      return 0;
+    };
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(0);
+    expect(order).toEqual(['a:prepare', 'a:full', 'b:full']);
+    expect(f.errors).not.toContain('[a] prepare exited with status 75');
+    expect(f.lines).toContain(
+      '[a] app no longer supports phased collection; running complete ticks',
+    );
+  });
+
+  test('protocol fallback preserves a genuine earlier preparation failure', async () => {
+    const root = testTempDir('projects-collect-update-error-');
+    const f = fake(root);
+    for (const id of ['a', 'b'])
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    const protocol = join(scripts, 'tick-phase-v1.sh');
+    writeFileSync(protocol, '');
+    f.deps.exec = async (command, env) => {
+      if (command[2] !== 'prepare') return 0;
+      if (env.FACTORY_PROJECT_ID === 'a') return 2;
+      unlinkSync(protocol);
+      return 75;
+    };
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(2);
+    expect(f.errors).toContain('[a] prepare exited with status 2');
+    expect(f.errors).not.toContain('[b] prepare exited with status 75');
+  });
+
+  test('a product behind its reviewed checkout runs without another project using the update lock', async () => {
+    const root = testTempDir('projects-collect-behind-');
+    const f = fake(root);
+    for (const id of ['a', 'b']) {
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+      mkdirSync(join(root, 'projects', id), { recursive: true });
+    }
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, 'tick-phase-v1.sh'), '');
+    f.deps.preparedCheckout = (checkout) =>
+      checkout === join(root, 'projects/b/product');
+    let active = 0;
+    let maximum = 0;
+    f.deps.exec = async (command) => {
+      if (command[2] === 'work') {
+        maximum = Math.max(maximum, ++active);
+        await Promise.resolve();
+        active--;
+      }
+      return 0;
+    };
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(0);
+    expect(maximum).toBe(1);
   });
 
   test("runs nothing when a project's own list is empty of enabled ones", async () => {
@@ -646,23 +1078,154 @@ describe('routing a command to its project', () => {
     expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('b');
   });
 
+  test('defaults commands including status to the caller seat project and still allows --project to override', async () => {
+    const r = setup();
+    await register(r);
+    const seatA = 'a0000000-0000-4000-8000-000000000011';
+    const seatB = 'b0000000-0000-4000-8000-000000000022';
+    for (const [id, agent] of [
+      ['a', seatA],
+      ['b', seatB],
+    ] as const) {
+      const home = join(r.root, 'projects', id);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(
+        join(home, 'roster.md'),
+        `## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ${agent} | Claude Opus 5.5 |\n`,
+      );
+    }
+
+    // Seat identified only by PASEO_AGENT_ID (no FACTORY_PROJECT_ID) defaults status, send, and config to its project.
+    r.deps.env = { FACTORY_HOME: r.root, PASEO_AGENT_ID: seatB };
+    expect(await routeToProject(['status'], r.deps)).toEqual({ code: 7 });
+    expect(r.f.ran).toEqual([]);
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('b');
+
+    r.reruns.length = 0;
+    expect(await routeToProject(['config', 'show'], r.deps)).toEqual({
+      code: 7,
+    });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('b');
+
+    r.reruns.length = 0;
+    expect(await routeToProject(['send', 'lead', 'hi'], r.deps)).toEqual({
+      code: 7,
+    });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('b');
+
+    // --project overrides both PASEO_AGENT_ID and FACTORY_PROJECT_ID.
+    r.reruns.length = 0;
+    expect(await routeToProject(['--project', 'a', 'status'], r.deps)).toEqual({
+      code: 7,
+    });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('a');
+
+    r.reruns.length = 0;
+    r.deps.env = {
+      FACTORY_HOME: r.root,
+      FACTORY_PROJECT_ID: 'a',
+      PASEO_AGENT_ID: seatA,
+    };
+    expect(await routeToProject(['status'], r.deps)).toEqual({ code: 7 });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('a');
+    r.reruns.length = 0;
+    expect(
+      await routeToProject(['config', 'show', '--project', 'b'], r.deps),
+    ).toEqual({ code: 7 });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('b');
+  });
+
+  test('fails closed on ambiguous or unreadable seat state instead of falling through to repo or status fan-out', async () => {
+    const r = setup();
+    await register(r);
+    const shared = 'a0000000-0000-4000-8000-000000000099';
+    const roster = (id: string) =>
+      `## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ${id} | Claude Opus 5.5 |\n`;
+    for (const id of ['a', 'b']) {
+      const home = join(r.root, 'projects', id);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, 'roster.md'), roster(shared));
+    }
+    r.deps.env = { FACTORY_HOME: r.root, PASEO_AGENT_ID: shared };
+    r.deps.repoOf = () => 'acme/b';
+
+    // Ambiguous seat: both status and send exit 2 with no fan-out and no rerun.
+    expect(await routeToProject(['status'], r.deps)).toEqual({ code: 2 });
+    expect(r.f.ran).toEqual([]);
+    expect(r.reruns).toEqual([]);
+    expect(r.f.errors.join('\n')).toContain(
+      'seated in more than one project (a, b)',
+    );
+
+    r.f.errors.length = 0;
+    expect(await routeToProject(['send', 'lead', 'hi'], r.deps)).toEqual({
+      code: 2,
+    });
+    expect(r.reruns).toEqual([]);
+    expect(r.f.errors.join('\n')).toContain('name one with --project <id>');
+
+    // Unreadable/symlinked seat file in project b: status and send still fail closed.
+    writeFileSync(join(r.root, 'projects', 'b', 'roster.md'), 'missing');
+    r.f.errors.length = 0;
+    expect(await routeToProject(['status'], r.deps)).toEqual({ code: 2 });
+    expect(r.f.ran).toEqual([]);
+    expect(r.reruns).toEqual([]);
+    expect(r.f.errors.join('\n')).toContain('could not read seat state for b');
+
+    r.f.errors.length = 0;
+    expect(await routeToProject(['send', 'lead', 'hi'], r.deps)).toEqual({
+      code: 2,
+    });
+    expect(r.reruns).toEqual([]);
+    expect(r.f.errors.join('\n')).toContain('could not read seat state for b');
+
+    // Explicit --project still bypasses unreadable seat state for recovery.
+    expect(await routeToProject(['--project', 'a', 'status'], r.deps)).toEqual({
+      code: 7,
+    });
+    expect(r.reruns[0]?.env.FACTORY_PROJECT_ID).toBe('a');
+  });
+
   test('leaves the project commands to the installation', async () => {
     const r = setup();
     await register(r);
     expect(await routeToProject(['project', 'list'], r.deps)).toEqual({
       argv: ['project', 'list'],
     });
+    expect(
+      await routeToProject(['models', '--since', '2026-12-10'], r.deps),
+    ).toEqual({
+      argv: ['models', '--since', '2026-12-10'],
+    });
+    expect(
+      await routeToProject(['--project', 'a', 'models', '--json'], r.deps),
+    ).toEqual({
+      argv: ['models', '--project', 'a', '--json'],
+    });
   });
 
-  test("counts the other projects' sessions when it runs recycle", async () => {
+  test("counts the other projects' sessions when it runs recycle or reviews", async () => {
     const r = setup();
     await register(r);
-    r.f.seats.b = { team: 'team-b', roles: ['b-1'] };
+    r.f.seats.b = {
+      team: 'team-b',
+      roles: ['b-1'],
+      reviewRoles: ['reviewer', 'security'],
+    };
     r.deps.repoOf = () => 'acme/a';
-    await routeToProject(['recycle'], r.deps);
-    expect(r.reruns[0]?.env.FACTORY_SIBLING_BUILDERS).toBe(
-      JSON.stringify([{ team: 'team-b', roles: ['b-1'] }]),
-    );
+    for (const verb of ['recycle', 'reviews']) {
+      r.reruns.length = 0;
+      await routeToProject([verb], r.deps);
+      expect(r.reruns[0]?.env.FACTORY_SIBLING_BUILDERS).toBe(
+        JSON.stringify([
+          {
+            team: 'team-b',
+            roles: ['b-1'],
+            reviewRoles: ['reviewer', 'security'],
+          },
+        ]),
+      );
+    }
   });
 });
 
@@ -689,6 +1252,493 @@ describe('the factory command in an installation with two projects', () => {
         },
       },
     );
+
+  test('seats and messages two project leads from one installation', () => {
+    const root = testTempDir('project-desks-');
+    const shop = 'a0000000-0000-4000-8000-000000000001';
+    const blog = 'b0000000-0000-4000-8000-000000000002';
+    exampleProjectCheckout(join(root, 'product'));
+    const blogHome = join(root, 'projects/blog');
+    projectFixture(
+      join(blogHome, 'product'),
+      defaultProjectYaml()
+        .replace('team: shop', 'team: blog')
+        .replace('repo: acme/shop', 'repo: acme/blog'),
+    );
+    writeFileSync(
+      registryPath(root),
+      text(registryOf(entry('shop', { home: '.' }), entry('blog'))),
+    );
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const deliveries = join(root, 'deliveries');
+    const agents = [
+      {
+        id: shop,
+        status: 'idle',
+        provider: 'claude/claude-opus-5-5',
+        labels: { team: 'shop', role: 'lead' },
+      },
+      {
+        id: blog,
+        status: 'idle',
+        provider: 'claude/claude-opus-5-5',
+        labels: { team: 'blog', role: 'lead' },
+      },
+    ];
+    standIn(
+      join(bin, 'paseo'),
+      `#!/bin/sh
+case "$1" in
+  ls) printf '%s\n' '${text(agents)}' ;;
+  send) printf '%s %s\n' "$2" "$3" >> "$TEST_DELIVERIES" ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    const command = (...args: string[]) =>
+      run(root, args, {
+        PATH: `${bin}:${process.env.PATH}`,
+        TEST_DELIVERIES: deliveries,
+      });
+    for (const [project, lead] of [
+      ['shop', shop],
+      ['blog', blog],
+    ] as const) {
+      const assigned = command(
+        '--project',
+        project,
+        'seat',
+        'assign',
+        'lead',
+        lead,
+      );
+      expect(assigned.status, assigned.stderr).toBe(0);
+      const sent = command(
+        '--project',
+        project,
+        'send',
+        'lead',
+        'DECISION: review rollout',
+      );
+      expect(sent.status, sent.stdout + sent.stderr).toBe(0);
+    }
+    const refused = command(
+      '--project',
+      'blog',
+      'seat',
+      'assign',
+      'lead',
+      shop,
+    );
+    expect(refused.status).not.toBe(0);
+    expect(refused.stdout + refused.stderr).toContain(
+      'not live under that team role',
+    );
+    expect(readFileSync(join(root, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${shop} |`,
+    );
+    expect(readFileSync(join(blogHome, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${blog} |`,
+    );
+    expect(readFileSync(deliveries, 'utf8').trim().split('\n')).toEqual([
+      `${shop} [shop] DECISION: review rollout`,
+      `${blog} [blog] DECISION: review rollout`,
+    ]);
+  });
+
+  const setupTwoProjectSeats = (prefix: string) => {
+    const root = testTempDir(prefix);
+    const shopLead = 'a0000000-0000-4000-8000-000000000001';
+    const blogLead = 'b0000000-0000-4000-8000-000000000002';
+    const blogReviewer = 'c0000000-0000-4000-8000-000000000003';
+    exampleProjectCheckout(join(root, 'product'));
+    const blogHome = join(root, 'projects/blog');
+    projectFixture(
+      join(blogHome, 'product'),
+      defaultProjectYaml()
+        .replace('team: shop', 'team: blog')
+        .replace('repo: acme/shop', 'repo: acme/blog')
+        .replace('maxBuilderSessions: 12', 'maxBuilderSessions: 4'),
+    );
+    writeFileSync(
+      registryPath(root),
+      text(registryOf(entry('shop', { home: '.' }), entry('blog'))),
+    );
+    const roster = (lead: string) =>
+      `# Factory roster\n\n## Roster\n| Role or slot | Current agent ID | Model |\n| --- | --- | --- |\n| Lead | ${lead} | Claude Opus 5.5 |\n`;
+    writeFileSync(join(root, 'roster.md'), roster(shopLead));
+    writeFileSync(join(blogHome, 'roster.md'), roster(blogLead));
+    writeFileSync(
+      join(blogHome, 'review-sessions.json'),
+      text([{ agent: blogReviewer, status: 'active' }]),
+    );
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const deliveries = join(root, 'deliveries');
+    const agents = [
+      {
+        id: shopLead,
+        status: 'idle',
+        provider: 'claude/claude-opus-5-5',
+        labels: { team: 'shop', role: 'lead' },
+      },
+      {
+        id: blogLead,
+        status: 'idle',
+        provider: 'claude/claude-opus-5-5',
+        labels: { team: 'blog', role: 'lead' },
+      },
+    ];
+    standIn(
+      join(bin, 'paseo'),
+      `#!/bin/sh
+case "$1" in
+  ls) printf '%s\\n' '${text(agents)}' ;;
+  send) printf '%s %s\\n' "$2" "$3" >> "$TEST_DELIVERIES" ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    const taskEntry = resolve(import.meta.dirname, '../task.ts');
+    const command = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+      run(root, args, {
+        PATH: `${bin}:${process.env.PATH}`,
+        TEST_DELIVERIES: deliveries,
+        ...extra,
+      });
+    const taskCommand = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+      spawnSync(
+        process.execPath,
+        [
+          '--disable-warning=ExperimentalWarning',
+          '--experimental-strip-types',
+          taskEntry,
+          ...args,
+        ],
+        {
+          encoding: 'utf8',
+          cwd: root,
+          env: {
+            PATH: `${bin}:${process.env.PATH}`,
+            HOME: root,
+            FACTORY_HOME: root,
+            FACTORY_PRODUCT_DIR: join(root, 'product'),
+            ...extra,
+          },
+        },
+      );
+    return {
+      root,
+      blogHome,
+      shopLead,
+      blogLead,
+      blogReviewer,
+      deliveries,
+      command,
+      taskCommand,
+    };
+  };
+
+  test.each([
+    { project: 'shop', other: 'blog', max: 12, otherMax: 4 },
+    { project: 'blog', other: 'shop', max: 4, otherMax: 12 },
+  ] as const)(
+    'defaults send, status and config for the $project seat via FACTORY_PROJECT_ID and lets --project override',
+    ({ project, other, max, otherMax }) => {
+      const f = setupTwoProjectSeats(`project-seat-env-${project}-`);
+      const lead = project === 'shop' ? f.shopLead : f.blogLead;
+      const env = { FACTORY_PROJECT_ID: project, PASEO_AGENT_ID: lead };
+
+      const cfg = f.command(['config', 'show'], env);
+      expect(cfg.status, cfg.stderr).toBe(0);
+      expect(JSON.parse(cfg.stdout).maxBuilderSessions).toBe(max);
+
+      const status = f.command(['status'], env);
+      expect(status.status, status.stderr).toBe(0);
+      expect(status.stdout).toContain(`at most ${max} across`);
+      expect(status.stdout).not.toMatch(/^\[(shop|blog)\] /m);
+
+      const sent = f.command(['send', 'lead', `own-${project}`], env);
+      expect(sent.status, sent.stdout + sent.stderr).toBe(0);
+
+      const overrideCfg = f.command(
+        ['--project', other, 'config', 'show'],
+        env,
+      );
+      expect(overrideCfg.status, overrideCfg.stderr).toBe(0);
+      expect(JSON.parse(overrideCfg.stdout).maxBuilderSessions).toBe(otherMax);
+
+      expect(readFileSync(f.deliveries, 'utf8').trim().split('\n')).toEqual([
+        `${lead} [${project}] own-${project}`,
+      ]);
+    },
+  );
+
+  test.each([
+    { project: 'shop', other: 'blog', max: 12 },
+    { project: 'blog', other: 'shop', max: 4 },
+  ] as const)(
+    'defaults send, status and config for the $project seat via PASEO_AGENT_ID without FACTORY_PROJECT_ID and lets --project override',
+    ({ project, other, max }) => {
+      const f = setupTwoProjectSeats(`project-seat-roster-${project}-`);
+      const lead = project === 'shop' ? f.shopLead : f.blogLead;
+      const otherLead = other === 'shop' ? f.shopLead : f.blogLead;
+      const env = { PASEO_AGENT_ID: lead };
+
+      const cfg = f.command(['config', 'show'], env);
+      expect(cfg.status, cfg.stderr).toBe(0);
+      expect(JSON.parse(cfg.stdout).maxBuilderSessions).toBe(max);
+
+      const status = f.command(['status'], env);
+      expect(status.status, status.stderr).toBe(0);
+      expect(status.stdout).toContain(`at most ${max} across`);
+      expect(status.stdout).not.toMatch(/^\[(shop|blog)\] /m);
+
+      const sent = f.command(['send', 'lead', `own-${project}`], env);
+      expect(sent.status, sent.stdout + sent.stderr).toBe(0);
+
+      const overrideSend = f.command(
+        ['--project', other, 'send', 'lead', `over-${other}`],
+        env,
+      );
+      expect(
+        overrideSend.status,
+        overrideSend.stdout + overrideSend.stderr,
+      ).toBe(0);
+
+      expect(readFileSync(f.deliveries, 'utf8').trim().split('\n')).toEqual([
+        `${lead} [${project}] own-${project}`,
+        `${otherLead} [${other}] over-${other}`,
+      ]);
+    },
+  );
+
+  test('defaults config for an active reviewer seat and crewmill-task via PASEO_AGENT_ID without FACTORY_PROJECT_ID', () => {
+    const f = setupTwoProjectSeats('project-seat-reviewer-task-');
+
+    const reviewerCfg = f.command(['config', 'show'], {
+      PASEO_AGENT_ID: f.blogReviewer,
+    });
+    expect(reviewerCfg.status, reviewerCfg.stderr).toBe(0);
+    expect(JSON.parse(reviewerCfg.stdout).maxBuilderSessions).toBe(4);
+
+    const blogNote = f.taskCommand(['note', 'pr:7', 'blog seat note'], {
+      FACTORY_AGENT_ROLE: 'lead',
+      PASEO_AGENT_ID: f.blogLead,
+    });
+    expect(blogNote.status, blogNote.stderr).toBe(0);
+    expect(readFileSync(join(f.blogHome, 'events.jsonl'), 'utf8')).toContain(
+      'blog seat note',
+    );
+    expect(existsSync(join(f.root, 'events.jsonl'))).toBe(false);
+
+    const shopOverride = f.taskCommand(
+      ['--project', 'shop', 'note', 'pr:8', 'shop override note'],
+      { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: f.blogLead },
+    );
+    expect(shopOverride.status, shopOverride.stderr).toBe(0);
+    expect(readFileSync(join(f.root, 'events.jsonl'), 'utf8')).toContain(
+      'shop override note',
+    );
+  });
+
+  test('refuses send, config and crewmill-task from the owner shell without --project', () => {
+    const f = setupTwoProjectSeats('project-owner-shell-');
+    for (const args of [
+      ['send', 'lead', 'owner-hi'],
+      ['config', 'show'],
+    ]) {
+      const refused = f.command(args);
+      expect(refused.status).toBe(2);
+      expect(refused.stderr).toContain('(shop, blog)');
+      expect(refused.stderr).toContain('name one with --project <id>');
+    }
+    const refusedTask = f.taskCommand(['note', 'pr:9', 'owner-note'], {
+      FACTORY_AGENT_ROLE: 'lead',
+    });
+    expect(refusedTask.status).toBe(2);
+    expect(refusedTask.stderr).toContain('(shop, blog)');
+    expect(refusedTask.stderr).toContain('name one with --project <id>');
+  });
+
+  test('a second project initializes seat state without a legacy brief so recycle plans its seats', () => {
+    const root = testTempDir('project-seat-init-');
+    const blogLead = 'b0000000-0000-4000-8000-000000000002';
+    const blogProjectId = 'prj_b1b2c3d4e5f60708';
+    exampleProjectCheckout(join(root, 'product'));
+    const blogHome = join(root, 'projects/blog');
+    const blogCheckout = join(blogHome, 'product');
+    projectFixture(
+      blogCheckout,
+      defaultProjectYaml()
+        .replace('team: shop', 'team: blog')
+        .replace('repo: acme/shop', 'repo: acme/blog')
+        .replace('paseoProject: shop', 'paseoProject: blog')
+        .replace(/paseoProjectId: \S+/, `paseoProjectId: ${blogProjectId}`)
+        .replace('prefix: shop', 'prefix: blog'),
+    );
+    mkdirSync(join(blogCheckout, '.superpowers/program/handover'), {
+      recursive: true,
+    });
+    writeFileSync(
+      registryPath(root),
+      text(registryOf(entry('shop', { home: '.' }), entry('blog'))),
+    );
+    writeFileSync(
+      join(blogHome, 'events.jsonl'),
+      `${text({
+        v: 1,
+        ts: '2026-12-17T22:00:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: 'issue:42',
+        state: 'open',
+        fields: { task_role: 'backend', wave: 'factory' },
+      })}\n`,
+    );
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const agents = [
+      {
+        id: blogLead,
+        status: 'idle',
+        provider: 'claude/claude-opus-5-5',
+        labels: { team: 'blog', role: 'lead' },
+      },
+    ];
+    const inspected = {
+      Id: blogLead,
+      Name: 'lead',
+      Mode: 'auto',
+      Model: 'claude-opus-5-5',
+      Cwd: blogCheckout,
+      Archived: false,
+      CreatedAt: '2026-12-17T20:00:00Z',
+      UpdatedAt: '2026-12-17T22:00:00Z',
+      LastUsage: {},
+    };
+    const issue = {
+      number: 42,
+      title: 'Initialize blog seats',
+      state: 'open',
+      body: '',
+      labels: [{ name: 'role:backend' }, { name: 'wave:factory' }],
+    };
+    standIn(
+      join(bin, 'paseo'),
+      `#!/bin/sh
+case "$1" in
+  project) printf '%s\n' '${text([{ projectId: blogProjectId, name: 'blog' }])}' ;;
+  ls) printf '%s\n' '${text(agents)}' ;;
+  inspect) printf '%s\n' '${text(inspected)}' ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    standIn(
+      join(bin, 'gh'),
+      `#!/bin/sh
+case "$*" in
+  *"/issues/42"*) printf '%s\n' '${text(issue)}' ;;
+  *"/pulls?"*) printf '[]\n' ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+    const command = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+      run(root, args, {
+        PATH: `${bin}:${process.env.PATH}`,
+        FACTORY_SCRATCH: join(root, 'scratch'),
+        ...extra,
+      });
+
+    expect(
+      command(['--project', 'blog', 'seat', 'assign', 'lead', blogLead]).status,
+    ).toBe(0);
+    // Before seat init: recycle refuses with DOUBT.
+    const before = command(['--project', 'blog', 'recycle', '--dry'], {
+      FACTORY_RECYCLE: 'dry',
+    });
+    expect(before.status, before.stderr).toBe(0);
+    expect(before.stdout).toContain(
+      'DOUBT: private factory seat state must be initialized',
+    );
+    expect(before.stdout).not.toContain('DRY: would start');
+
+    // Initialize seat state with no legacy program.
+    const init = command(['--project', 'blog', 'seat', 'init']);
+    expect(init.status, init.stderr).toBe(0);
+    expect(init.stdout).toContain('initialized private factory seat state');
+    expect(
+      JSON.parse(readFileSync(join(blogHome, 'seat-state.json'), 'utf8')),
+    ).toEqual({ version: 1, decisions: [] });
+
+    // After seat init: recycle plans the second project's seats (and does not refuse).
+    const after = command(['--project', 'blog', 'recycle', '--dry'], {
+      FACTORY_RECYCLE: 'dry',
+    });
+    expect(after.status, after.stderr).toBe(0);
+    expect(after.stdout).not.toContain('DOUBT:');
+    expect(after.stdout).toContain(
+      'waiting: backend-a: it has no session and issue 42 is ready',
+    );
+  });
+
+  test('recycle refuses a placeholder Paseo project with DOUBT and exit 0, and notes the default mode when FACTORY_RECYCLE is unset', () => {
+    const root = testTempDir('project-placeholder-');
+    exampleProjectCheckout(join(root, 'product'));
+    const draftHome = join(root, 'projects/draft');
+    const draftCheckout = join(draftHome, 'product');
+    projectFixture(
+      draftCheckout,
+      defaultProjectYaml()
+        .replace('team: shop', 'team: draft')
+        .replace('repo: acme/shop', 'repo: acme/draft')
+        .replace(/paseoProjectId: \S+/, 'paseoProjectId: prj_0000000000000000'),
+    );
+    mkdirSync(join(draftCheckout, '.superpowers/program/handover'), {
+      recursive: true,
+    });
+    writeFileSync(
+      registryPath(root),
+      text(registryOf(entry('shop', { home: '.' }), entry('draft'))),
+    );
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const paseoCalls = join(root, 'paseo-calls');
+    standIn(
+      join(bin, 'paseo'),
+      `#!/bin/sh
+printf '%s\n' "$*" >> "$TEST_PASEO_CALLS"
+exit 1
+`,
+    );
+    const command = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+      run(root, args, {
+        PATH: `${bin}:${process.env.PATH}`,
+        TEST_PASEO_CALLS: paseoCalls,
+        ...extra,
+      });
+
+    expect(command(['--project', 'draft', 'seat', 'init']).status).toBe(0);
+
+    // Unset FACTORY_RECYCLE: explains the mode came from the default, not the installation.
+    const defaulted = command(['--project', 'draft', 'recycle', '--dry']);
+    expect(defaulted.status, defaulted.stderr).toBe(0);
+    expect(defaulted.stdout).toContain('FACTORY_RECYCLE is unset');
+    expect(defaulted.stdout).toContain('not from the installation');
+
+    // Enabled recycle on placeholder paseoProjectId: refuses with DOUBT, exit 0, and starts nothing.
+    const refused = command(['--project', 'draft', 'recycle'], {
+      FACTORY_RECYCLE: 'on',
+    });
+    expect(refused.status, refused.stderr).toBe(0);
+    expect(refused.stdout).toContain(
+      'DOUBT: product.paseoProjectId (prj_0000000000000000) is a placeholder',
+    );
+    expect(existsSync(paseoCalls)).toBe(false);
+  });
 
   test('lists, orders and serves each project from its own home', () => {
     const root = testTempDir('projects-real-');
@@ -790,7 +1840,7 @@ describe('crewmill-task in an installation with two projects and no project at i
             FACTORY_HOME: root,
             FACTORY_PRODUCT_DIR: join(root, 'product'),
             FACTORY_AGENT_ROLE: 'lead',
-            PASEO_AGENT_ID: '72895962-a7d7-470c-b115-f476fd1fc292',
+            PASEO_AGENT_ID: 'a1b2c3d4-0000-4000-8000-000000000001',
           },
         },
       );
@@ -945,6 +1995,9 @@ describe('the registry under concurrent and hostile use', () => {
         { VITEST: 'true' },
       ),
     ).toThrow(/real factory home/);
+    expect(() => claimCollectStart(real, { VITEST: 'true' })).toThrow(
+      /real factory home/,
+    );
   });
 
   test('refuses it as well when the caller passes a thin environment, or a folder inside it', () => {
@@ -1060,17 +2113,98 @@ describe('the other projects whose builders count', () => {
 });
 
 describe('the settings of a project that counts towards the cap', () => {
-  test('are read from the reviewed file, with the team and every builder role', () => {
+  test('are read from the reviewed file, with the team and every builder and review role', () => {
     const seats = reviewedSeats(exampleProjectCheckout(testTempDir('seats-')));
     expect(seats?.team).toBe('shop');
     // Twelve seats, and each one's second session.
     expect(seats?.roles).toHaveLength(24);
     expect(seats?.roles).toContain('backend-a');
     expect(seats?.roles).toContain('backend-a-2');
+    expect(seats?.reviewRoles).toEqual(['reviewer', 'security']);
   });
 
   test('are not read from a folder that is not a project checkout', () => {
     expect(reviewedSeats(testTempDir('seats-none-'))).toBeNull();
+  });
+});
+
+describe('the teams whose sessions the usage projection learns from (product issue 4986)', () => {
+  test('are read from the reviewed file: the team and its standing seats', () => {
+    expect(reviewedTeam(exampleProjectCheckout(testTempDir('team-')))).toEqual({
+      team: 'shop',
+      standing: [
+        'lead',
+        'alpha-lead',
+        'reviewer',
+        'security',
+        'g5-alpha',
+        'g5-alpha-2',
+      ],
+    });
+    expect(reviewedTeam(testTempDir('team-none-'))).toBeNull();
+  });
+
+  test("are the registry's projects' teams, so a session of a team outside the installation is left out", () => {
+    const root = testTempDir('projects-teams-real-');
+    exampleProjectCheckout(join(root, 'product'));
+    exampleProjectCheckout(join(root, 'projects/blog/product'), (settings) => {
+      (settings.project as { team: string }).team = 'blog';
+      settings.reportOnlyRoles = ['blog-lead'];
+    });
+    writeFileSync(
+      registryPath(root),
+      text({
+        version: 1,
+        projects: [
+          { id: 'shop', repo: 'acme/shop', home: '.', enabled: true },
+          {
+            id: 'blog',
+            repo: 'acme/blog',
+            home: 'projects/blog',
+            enabled: false,
+          },
+          // Its settings cannot be read: it adds no team.
+          {
+            id: 'gone',
+            repo: 'acme/gone',
+            home: 'projects/gone',
+            enabled: true,
+          },
+        ],
+      }),
+    );
+    const own = { team: 'shop', standing: ['lead'] };
+    const env = { FACTORY_INSTALLATION_HOME: root };
+    // The project the collect tick serves comes first, as its loaded
+    // settings say; a disabled project's sessions may still run and spend.
+    const teams = installationProjectTeams(own, env);
+    expect(teams).toEqual([own, { team: 'blog', standing: ['blog-lead'] }]);
+    const session = (id: string, team: string, role: string) => ({
+      id: `${id}-0000-0000-0000-000000000000`,
+      provider: 'claude/claude-opus-5-5',
+      status: 'running',
+      labels: { team, role },
+    });
+    expect(
+      factorySessions(
+        [
+          session('0123abcd', 'shop', 'backend-a'),
+          session('1123abcd', 'blog', 'backend-a'),
+          session('2123abcd', 'blog', 'blog-lead'),
+          session('3123abcd', 'elsewhere', 'backend-a'),
+        ],
+        teams,
+      ),
+    ).toEqual({ claude: { 'backend-a': ['0123abcd', '1123abcd'] } });
+    // Without a registry, or with one that cannot be read, the installation
+    // is the one project.
+    expect(
+      installationProjectTeams(own, {
+        FACTORY_INSTALLATION_HOME: testTempDir('none-'),
+      }),
+    ).toEqual([own]);
+    writeFileSync(registryPath(root), 'not json');
+    expect(installationProjectTeams(own, env)).toEqual([own]);
   });
 });
 
@@ -1170,8 +2304,8 @@ describe('the environment of a session the runner starts', () => {
     expect(pinned('reviewer')).toEqual(['FACTORY_PROJECT_ID=shop']);
   });
 
-  test('does not pin the desk, which serves every project', () => {
-    expect(pinned('lead')).toEqual([]);
+  test('pins the desk to the project it serves', () => {
+    expect(pinned('lead')).toEqual(['FACTORY_PROJECT_ID=shop']);
   });
 });
 

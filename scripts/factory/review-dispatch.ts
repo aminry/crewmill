@@ -2,9 +2,12 @@
 // recycle pass as the fallback, and what `crewmill status` says about the queue.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
+import { priorityLabelled } from './priority-labels.ts';
+import { PRODUCT, REVIEW_SESSION_LIMITS } from './project.ts';
+import type { ReviewSessionSettings } from './project-types.ts';
 import {
-  MAX_REVIEWS_PER_ROLE,
   occupiesSlot,
   type ReviewRequest,
   type Reviewer,
@@ -22,11 +25,20 @@ const RECYCLE_DOWN_MS = 15 * 60_000;
 
 export type DispatchSource = 'job' | 'recycle';
 
-/** The last pass of each source, and the roles that pass found no account for. */
+export interface InstallationCapWait {
+  limit: number;
+  running: number;
+}
+
+/** The last pass of each source, and why queued roles could not start. */
 export interface Dispatch {
   job?: string;
   recycle?: string;
   noRoom?: Reviewer[];
+  atInstallationCap?: Reviewer[];
+  installationCap?: InstallationCapWait;
+  /** When a pass last logged that the review archive could not be compacted. */
+  compactTroubleLoggedAt?: string;
 }
 
 const file = (paths: Pick<Paths, 'root'>) =>
@@ -44,14 +56,31 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
     typeof value === 'string' && Number.isFinite(Date.parse(value))
       ? value
       : undefined;
+  const roles = (value: unknown) =>
+    Array.isArray(value)
+      ? (['g5', 'g6'] as const).filter((one) => value.includes(one))
+      : [];
+  const capRaw = body.installationCap as Record<string, unknown> | undefined;
+  const installationCap =
+    capRaw &&
+    typeof capRaw === 'object' &&
+    !Array.isArray(capRaw) &&
+    Number.isSafeInteger(capRaw.limit) &&
+    (capRaw.limit as number) >= 1 &&
+    Number.isSafeInteger(capRaw.running) &&
+    (capRaw.running as number) >= 0
+      ? { limit: capRaw.limit as number, running: capRaw.running as number }
+      : undefined;
+  const atInstallationCap = roles(body.atInstallationCap);
+  const compactTroubleLoggedAt = time(body.compactTroubleLoggedAt);
   return {
     job: time(body.job),
     recycle: time(body.recycle),
-    noRoom: Array.isArray(body.noRoom)
-      ? (['g5', 'g6'] as const).filter((one) =>
-          (body.noRoom as unknown[]).includes(one),
-        )
-      : [],
+    noRoom: roles(body.noRoom),
+    ...(atInstallationCap.length && installationCap
+      ? { atInstallationCap, installationCap }
+      : {}),
+    ...(compactTroubleLoggedAt ? { compactTroubleLoggedAt } : {}),
   };
 }
 
@@ -84,6 +113,8 @@ export function reviewQueueLines(
   rows: readonly ReviewRequest[],
   dispatch: Dispatch,
   now: Date,
+  limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+  state?: FactoryState,
 ): string[] {
   const at = now.getTime();
   const lines: string[] = [];
@@ -91,15 +122,22 @@ export function reviewQueueLines(
     const role = rows.filter(
       (row) => row.reviewer === reviewer && !row.archivedAt,
     );
-    const queued = role.filter((row) => row.status === 'queued');
+    const queued = startOrder(
+      role.filter((row) => row.status === 'queued'),
+      (row) => (state ? pullUrgency(state, row) : 0),
+    );
     if (!queued.length) continue;
     const busy = role.filter(occupiesSlot).length;
+    const limit = limits[reviewer];
     const why =
-      busy >= MAX_REVIEWS_PER_ROLE
-        ? ` (waiting: all ${MAX_REVIEWS_PER_ROLE} slots in use)`
-        : dispatch.noRoom?.includes(reviewer)
-          ? ' (waiting: no provider account has room)'
-          : '';
+      busy >= limit
+        ? ` (waiting: all ${limit} slots in use)`
+        : dispatch.atInstallationCap?.includes(reviewer) &&
+            dispatch.installationCap
+          ? ` (waiting: installation session cap ${dispatch.installationCap.running}/${dispatch.installationCap.limit} reached)`
+          : dispatch.noRoom?.includes(reviewer)
+            ? ' (waiting: no provider account has room)'
+            : '';
     const places = queued.map((row, index) => {
       const age = Math.max(
         0,
@@ -109,9 +147,44 @@ export function reviewQueueLines(
         Date.parse(row.retryAt ?? '') > at
           ? `, start failed, retries ${clock(Date.parse(row.retryAt!))}`
           : '';
-      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number}${row.proofPlan ? ' proof plan' : ''} (${age} min${retry})`;
+      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${age} min${retry})`;
     });
     lines.push(`  ${reviewer.toUpperCase()} queue${why}: ${places.join(', ')}`);
   }
   return lines.length ? [...lines, `  ${nextPass(dispatch, at)}`] : [];
+}
+
+/**
+ * The reviews in the order they start: the most urgent pull request's first,
+ * each level in asked order (issue 505, item 7: a priority revert
+ * waited in line like any other). The urgency is asked only when there is a
+ * choice.
+ */
+export function startOrder<T>(
+  rows: readonly T[],
+  urgency: (row: T) => number,
+): T[] {
+  if (rows.length < 2) return [...rows];
+  return rows
+    .map((row, index) => ({ row, index, rank: urgency(row) }))
+    .sort((a, b) => b.rank - a.rank || a.index - b.index)
+    .map(({ row }) => row);
+}
+
+/**
+ * A product pull request's urgency from its labels, as `issueUrgency` ranks
+ * issues (claims.ts): release-critical 2, train-priority 1, else 0.
+ */
+export function pullUrgency(
+  state: FactoryState,
+  row: Pick<ReviewRequest, 'repo' | 'number'>,
+): number {
+  if (row.repo !== PRODUCT.repo) return 0;
+  const labels = state.subjects[`pr:${row.number}`]?.fields.labels;
+  if (!Array.isArray(labels)) return 0;
+  return labels.includes(PRODUCT.labels.releaseCritical)
+    ? 2
+    : priorityLabelled(labels)
+      ? 1
+      : 0;
 }

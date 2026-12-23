@@ -6,6 +6,8 @@
  */
 
 export const DEFAULT_TIME_ZONE = 'America/Los_Angeles';
+/** Seattle time (Pacific Time, PST/PDT), used on owner decision cards. */
+export const SEATTLE_TIME_ZONE = DEFAULT_TIME_ZONE;
 
 const MINUTE = 60_000;
 
@@ -37,6 +39,20 @@ export function clockTime(iso: string | undefined, clock: Clock) {
       // Some ICU versions put a narrow no-break space before AM and PM.
       .replace(/\u202f/g, ' ')
   );
+}
+
+/** "Dec 1, 2:50 AM PST" or "Jul 1, 9:30 AM PDT" */
+export function seattleTime(iso: string | undefined) {
+  if (!valid(iso)) return '';
+  return formatter(SEATTLE_TIME_ZONE, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  })
+    .format(new Date(iso))
+    .replace(/\u202f/g, ' ');
 }
 
 /** "Tuesday, December 1" */
@@ -94,4 +110,24 @@ export function until(iso: string | undefined, now: number) {
 export function age(iso: string | undefined, now: number) {
   const text = ago(iso, now);
   return text === 'now' ? 'under a minute' : text.replace(/ ago$/, '');
+}
+
+/** Sources read by the truth checker for this project's deployment settings. */
+export function truthSourceLabel(
+  settings?: import('../../fold.ts').DeploymentSettings,
+  conjunction: 'and' | 'or' = 'and',
+): string {
+  if (!settings) return 'GitHub, production ' + conjunction + ' Actions';
+  const sources = ['GitHub'];
+  if (settings.productionHealth) sources.push('production');
+  if (settings.stagingHealth) sources.push('staging');
+  if (
+    settings.productionSmoke ||
+    (settings.stagingWorkflow && settings.stagingHealth)
+  )
+    sources.push('Actions');
+  const last = sources.pop()!;
+  return sources.length
+    ? sources.join(', ') + ' ' + conjunction + ' ' + last
+    : last;
 }

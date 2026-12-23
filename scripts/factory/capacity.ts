@@ -1,6 +1,6 @@
-// The capacity router's plumbing (product issue 3403): which provider
+// The capacity router's plumbing: which provider
 // account has room. The router that picks a role's entry from it is in
-// router.ts (product issue 4865). On 2026-12-08 every Claude session sat at its limit from 10:48Z until a
+// router.ts. On 2026-12-08 every Claude session sat at its limit from 10:48Z until a
 // person woke them, while the other accounts had room.
 //
 // An account is limited until the reset its sessions' limit errors name
@@ -10,11 +10,20 @@
 // dropped once its reset has passed.
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { accountOf, ANTIGRAVITY_GEMINI } from './model-routes.ts';
 import { withLock } from './lock.ts';
 import { refuseRealFactoryHome } from './log.ts';
 import type { SeenLimit } from './limit-resume.ts';
 import { GATES, seatOf, USAGE_POLICY } from './project.ts';
+import type { ProjectTeam } from './project-command.ts';
+import { REVIEW_LABEL } from './project-roles.ts';
 import { accountEndsAt, type FactorySessions } from './usage.ts';
+
+export {
+  accountOf,
+  ANTIGRAVITY_CLAUDE,
+  ANTIGRAVITY_GEMINI,
+} from './model-routes.ts';
 
 /** One way to run a role's session: the `paseo run` provider, model, thinking and mode. */
 export interface Entry {
@@ -37,42 +46,44 @@ export interface Limit {
 /** The limits, keyed by quota account. */
 export type Accounts = Record<string, Limit>;
 
-export const ANTIGRAVITY_CLAUDE = 'antigravity-claude';
-export const ANTIGRAVITY_GEMINI = 'antigravity-gemini';
-/** The owner's accounts, each printed as limited or free. */
-export const KNOWN_ACCOUNTS = [
-  'claude',
-  'codex',
-  ANTIGRAVITY_CLAUDE,
-  ANTIGRAVITY_GEMINI,
-  'devin',
-];
-
-/** The quota account used by a Paseo provider and model. */
-export function accountOf(provider: string, model: string | null): string {
-  if (provider !== 'antigravity') return provider;
-  if (model?.startsWith('claude-')) return ANTIGRAVITY_CLAUDE;
-  if (model?.startsWith('gemini-')) return ANTIGRAVITY_GEMINI;
-  return provider;
-}
-
 /**
- * The factory's live sessions by quota account and role, from `paseo ls
- * --json`: every session with a team and a role label that is not closed,
- * failed or archived, whatever project of the installation it works for,
- * since they all spend the same accounts.
+ * The factory's live working sessions by quota account and role, from `paseo
+ * ls --json`, for the usage history: every session that is not closed, failed
+ * or archived, of a team of `teams` (the installation's projects, whichever
+ * one it works for, since they all spend the same accounts), less the
+ * standing seats.
+ *
+ * A standing seat (the desk, a standing G5 or G6 seat: a report-only role of
+ * its team) stays open for days and mostly idle, so counting its hours would
+ * make one more builder session look cheaper than it is (product issue
+ * 4986). A session the review runner started for one review keeps its gate's
+ * role but ends with the review, so it is counted. A labelled session of
+ * another team spends the accounts outside this installation, like the
+ * owner's own sessions, and is left out too.
  */
-export function factorySessions(listing: unknown): FactorySessions | null {
+export function factorySessions(
+  listing: unknown,
+  teams: readonly ProjectTeam[],
+): FactorySessions | null {
   if (!Array.isArray(listing)) return null;
-  const sessions: FactorySessions = {};
+  const standing = new Map(
+    teams.map(({ team, standing }) => [team, new Set(standing)]),
+  );
+  const sessions = Object.create(null) as FactorySessions;
   for (const agent of listing) {
     const { id, provider, status, archivedAt, labels } = (agent ??
       {}) as Record<string, unknown>;
-    const { team, role } = (labels ?? {}) as Record<string, unknown>;
+    const {
+      team,
+      role,
+      [REVIEW_LABEL]: review,
+    } = (labels ?? {}) as Record<string, unknown>;
     if (
       typeof team !== 'string' ||
+      !standing.has(team) ||
       typeof role !== 'string' ||
       !/^[a-z][a-z0-9-]{0,63}$/.test(role) ||
+      (standing.get(team)!.has(role) && review === undefined) ||
       typeof id !== 'string' ||
       !/^[0-9a-f]{8}/.test(id) ||
       typeof provider !== 'string' ||
@@ -84,7 +95,10 @@ export function factorySessions(listing: unknown): FactorySessions | null {
     const [vendor, ...model] = provider.split('/');
     const account = accountOf(vendor!, model.join('/') || null);
     if (!ACCOUNT.test(account)) continue;
-    ((sessions[account] ??= {})[role] ??= []).push(id.slice(0, 8));
+    const roles = (sessions[account] ??= Object.create(
+      null,
+    ) as FactorySessions[string]);
+    (roles[role] ??= []).push(id.slice(0, 8));
   }
   return sessions;
 }
@@ -114,6 +128,63 @@ const ACCOUNT = /^[a-z][a-z0-9-]{0,31}$/;
 const SHORT = /^[0-9a-f]{8}$/;
 
 export const capacityPath = (root: string) => join(root, 'capacity.json');
+
+/**
+ * When the lead or owner last cleared each account's limit (`crewmill capacity
+ * --clear`), for example after switching the account a provider signs in with:
+ * a limit seen before then is ignored, kept or newly read alike.
+ */
+export const clearedPath = (root: string) =>
+  join(root, 'capacity-cleared.json');
+
+/** Each account's clear time; anything that is not one is left out. */
+export function readCleared(root: string): Record<string, string> {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(clearedPath(root), 'utf8'));
+  } catch {
+    return {};
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+  return Object.fromEntries(
+    Object.entries(body).filter(
+      ([account, at]) =>
+        ACCOUNT.test(account) &&
+        typeof at === 'string' &&
+        Number.isFinite(Date.parse(at)),
+    ),
+  ) as Record<string, string>;
+}
+
+/**
+ * Record that the account's limit is cleared at `now` and drop its kept limit:
+ * limit errors seen before `now` no longer limit it. Returns the clear time.
+ */
+export function clearAccount(root: string, account: string, now: Date) {
+  if (!ACCOUNT.test(account)) throw new Error(`not an account: ${account}`);
+  refuseRealFactoryHome(root);
+  return withLock(join(root, 'capacity.lock'), () => {
+    const at = now.toISOString();
+    const write = (path: string, body: unknown) => {
+      const temp = `${path}.${process.pid}.tmp`;
+      try {
+        writeFileSync(temp, `${JSON.stringify(body, null, 2)}\n`, {
+          mode: 0o600,
+        });
+        renameSync(temp, path);
+      } finally {
+        rmSync(temp, { force: true });
+      }
+    };
+    write(clearedPath(root), { ...readCleared(root), [account]: at });
+    const kept = readAccounts(root);
+    if (Object.hasOwn(kept, account)) {
+      delete kept[account];
+      write(capacityPath(root), kept);
+    }
+    return at;
+  });
+}
 
 /** The limits kept in the factory home; anything that is not one is left out. */
 export function readAccounts(root: string): Accounts {
@@ -149,10 +220,15 @@ export function mergeAccounts(
   kept: Accounts,
   seen: readonly SeenLimit[],
   now: Date,
+  cleared: Readonly<Record<string, string>> = {},
 ): Accounts {
   const merged: Accounts = {};
   const add = (provider: string, limit: Limit) => {
     if (Date.parse(limit.until) <= now.getTime()) return;
+    const clear = Object.hasOwn(cleared, provider)
+      ? Date.parse(cleared[provider]!)
+      : NaN;
+    if (Date.parse(limit.seen) <= clear) return;
     const have = merged[provider];
     if (!have || Date.parse(limit.until) > Date.parse(have.until))
       merged[provider] = limit;
@@ -184,7 +260,7 @@ export function refreshAccounts(
   // replaces it at a time, or a limit another one just recorded is lost.
   return withLock(join(root, 'capacity.lock'), () => {
     const kept = readAccounts(root);
-    const merged = mergeAccounts(kept, seen, now);
+    const merged = mergeAccounts(kept, seen, now, readCleared(root));
     if (JSON.stringify(merged) !== JSON.stringify(kept)) {
       const path = capacityPath(root);
       const temp = `${path}.${process.pid}.tmp`;
@@ -237,10 +313,10 @@ export function accountExclusion(
   role: string,
   now: Date,
   inactiveRoles?: ReadonlySet<string>,
+  reserved = USAGE_POLICY.routingPolicy?.reserved ?? USAGE_POLICY.reserved,
 ): string | null {
   const ended = expiredAt(account, now);
   if (ended) return 'subscription ended at ' + ended;
-  const reserved = USAGE_POLICY.reserved;
   if (!reserved || !Object.hasOwn(reserved, account)) return null;
   const roles = reserved[account]!;
   if (roles.includes(seatOf(role))) return null;

@@ -31,12 +31,76 @@ export interface RefreshWork {
   workflows: string[];
   close?: RefreshClose;
   notice?: { kind: 'conflicts' | 'reopened'; head: string };
+  /** The base change that queued the work (`before..after`), for the log and for the workflows' old triggers. */
+  range?: { before: string; after: string };
+  /** The Draft checks run the refresh waits on, so the wait is logged once. */
+  waiting?: number;
+  /**
+   * The head of a draft the refresh leaves alone (logged once): a push to the
+   * draft picks up the new workflow, so a new head drops the work.
+   */
+  draft?: string;
+  /** The head of a fast-lane revert the refresh leaves alone (logged once). */
+  lane?: string;
+}
+
+/**
+ * A pull request the refresh reopened, checked until its head ends with a
+ * successful Pre-queue checks job (issue 505): `at` the reopen, `checked` the
+ * last look (the batch takes the longest unchecked first), `rerun` the one
+ * rerun the factory asked and whether GitHub refused it.
+ */
+export interface PrequeueVerify {
+  head: string;
+  at: number;
+  checked?: number;
+  rerun?: { run: number; job?: number; at: number; failed?: true };
+}
+
+/**
+ * A pull request the refresh reopened, checked until its head ends with a
+ * successful Pre-queue checks job (issue 505): `at` the reopen, `checked` the
+ * last look (the batch takes the longest unchecked first), `rerun` the one
+ * rerun the factory asked and whether GitHub refused it.
+ */
+export interface PrequeueVerify {
+  head: string;
+  at: number;
+  checked?: number;
+  rerun?: { run: number; job?: number; at: number; failed?: true };
 }
 
 interface RefreshState {
   base?: string;
   work: RefreshWork[];
   closed: Record<string, RefreshClose>;
+  verify?: Record<string, PrequeueVerify>;
+}
+
+const isTime = (value: unknown) =>
+  typeof value === 'number' &&
+  Number.isSafeInteger(value) &&
+  value >= 0 &&
+  Number.isFinite(new Date(value).getTime());
+
+function validVerify(verify: unknown): boolean {
+  if (verify === undefined) return true;
+  if (!isRecord(verify)) return false;
+  return Object.entries(verify).every(
+    ([number, row]) =>
+      /^[1-9]\d*$/.test(number) &&
+      isId(Number(number)) &&
+      isRecord(row) &&
+      isSha(row.head) &&
+      isTime(row.at) &&
+      (row.checked === undefined || isTime(row.checked)) &&
+      (row.rerun === undefined ||
+        (isRecord(row.rerun) &&
+          isId(row.rerun.run) &&
+          (row.rerun.job === undefined || isId(row.rerun.job)) &&
+          (row.rerun.failed === undefined || row.rerun.failed === true) &&
+          isTime(row.rerun.at))),
+  );
 }
 
 function validClose(close: unknown): close is RefreshClose {
@@ -61,7 +125,14 @@ function validWork(work: unknown): work is RefreshWork {
     !work.workflows.every(
       (path) => typeof path === 'string' && PR_WORKFLOW_PATH.test(path),
     ) ||
-    (work.close !== undefined && !validClose(work.close))
+    (work.close !== undefined && !validClose(work.close)) ||
+    (work.range !== undefined &&
+      (!isRecord(work.range) ||
+        !isSha(work.range.before) ||
+        !isSha(work.range.after))) ||
+    (work.waiting !== undefined && !isId(work.waiting)) ||
+    (work.draft !== undefined && !isSha(work.draft)) ||
+    (work.lane !== undefined && !isSha(work.lane))
   )
     return false;
   const { notice } = work;
@@ -86,6 +157,7 @@ export function readRefreshState(root: string): RefreshState {
       new Set(state.work.map(({ number }) => number)).size !==
         state.work.length ||
       !isRecord(state.closed) ||
+      !validVerify(state.verify) ||
       (state.base === undefined &&
         (state.work.length > 0 || Object.keys(state.closed).length > 0)) ||
       !Object.entries(state.closed).every(

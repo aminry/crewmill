@@ -19,6 +19,7 @@ import { install } from './product-pin-fixture.ts';
 vi.setConfig({ testTimeout: 180_000 });
 
 const DESK = '11111111-1111-4111-8111-111111111111';
+const SHOP_DESK = '22222222-2222-4222-8222-222222222222';
 const lead = (id: string) =>
   `<!-- roster -->\n| Role | Session | Model |\n| --- | --- | --- |\n| Lead | ${id} | x |\n`;
 
@@ -103,6 +104,11 @@ describe('crewmill onboard, the arguments', () => {
     [['acme/shop', '--join', 'demo', '--name', 'x'], /--name is for --new/],
     [['acme/shop', '--join', 'demo', '--skip', 'nonsense'], /no part/],
     [['acme/shop', '--join'], /--join needs a value/],
+    [['acme/shop', '--join', 'demo', '--lead', 'invalid'], /session UUID/],
+    [
+      ['acme/shop', '--new', '--name', 'shop', '--lead', SHOP_DESK],
+      /--lead is for --join/,
+    ],
     [['acme/shop', '--join', 'demo', '--bogus'], /unknown option/],
     [['--join', 'demo'], /name the repository/],
     [['not a repo', '--join', 'demo'], /name the repository/],
@@ -181,16 +187,17 @@ describe('crewmill onboard --join', () => {
     expect(f.calls).toEqual([]);
   });
 
-  test('clones, lists the project and seats the desk, in that order, with the caller’s settings removed', async () => {
+  test('clones, registers and sends the named lead to the new project’s seat command', async () => {
     const f = setup({
-      PASEO_AGENT_ID: DESK,
-      FACTORY_AGENT_ROLE: 'lead',
       FACTORY_HOME: '/other',
       FACTORY_PROJECT_ID: 'zzz',
       PATH: '/bin',
     });
     expect(
-      await onboardCommand(['acme/shop', '--join', 'demo', '--yes'], f.deps),
+      await onboardCommand(
+        ['acme/shop', '--join', 'demo', '--yes', '--lead', SHOP_DESK],
+        f.deps,
+      ),
     ).toBe(0);
     expect(f.calls.map(({ command, args }) => [command, ...args])).toEqual([
       [
@@ -201,17 +208,20 @@ describe('crewmill onboard --join', () => {
         join(f.root, 'projects/shop/product'),
       ],
       [factory(f.home), 'project', 'add', 'shop', 'acme/shop'],
-      [factory(f.home), '--project', 'shop', 'seat', 'assign', 'lead', DESK],
+      [
+        factory(f.home),
+        '--project',
+        'shop',
+        'seat',
+        'assign',
+        'lead',
+        SHOP_DESK,
+      ],
     ]);
     for (const call of f.calls) {
       expect(call.env.FACTORY_HOME).toBeUndefined();
       expect(call.env.FACTORY_PROJECT_ID).toBeUndefined();
       expect(call.env.PATH).toBe('/bin');
-    }
-    // The seat commands run as the owner's shell: the check was made here, against the desk.
-    for (const call of f.calls.slice(2)) {
-      expect(call.env.PASEO_AGENT_ID).toBeUndefined();
-      expect(call.env.FACTORY_AGENT_ROLE).toBeUndefined();
     }
   });
 
@@ -219,7 +229,7 @@ describe('crewmill onboard --join', () => {
     const f = setup();
     mkdirSync(join(f.root, 'projects/shop/product/.git'), { recursive: true });
     f.state.origin = 'acme/shop';
-    writeFileSync(join(f.root, 'projects/shop/roster.md'), lead(DESK));
+    writeFileSync(join(f.root, 'projects/shop/roster.md'), lead(SHOP_DESK));
     writeFileSync(
       join(f.root, 'projects.json'),
       JSON.stringify({
@@ -273,28 +283,30 @@ describe('crewmill onboard --join', () => {
     expect(f.calls.map(({ args }) => args[0])).toEqual(['repo', 'project']);
   });
 
-  test('a session that is not the desk may not seat it', async () => {
-    const f = setup({ PASEO_AGENT_ID: '22222222-2222-4222-8222-222222222222' });
-    expect(
-      await onboardCommand(['acme/shop', '--join', 'demo', '--yes'], f.deps),
-    ).toBe(1);
-    expect(f.err.join('\n')).toContain("only the owner's shell or the desk");
-    expect(f.calls.some(({ args }) => args.includes('seat'))).toBe(false);
-  });
-
-  test('a caller that claims a role without being the desk may not seat it', async () => {
-    for (const claim of [
-      { FACTORY_AGENT_ROLE: 'frontend-b' },
-      { FACTORY_AGENT_ROLE: 'lead' },
-    ]) {
-      const f = setup(claim);
+  test.each([
+    { PASEO_AGENT_ID: DESK, FACTORY_AGENT_ROLE: 'lead' },
+    { FACTORY_AGENT_ROLE: 'frontend-b' },
+  ])(
+    'passes the caller identity to the scoped seat authorization: %j',
+    async (caller) => {
+      const f = setup(caller);
+      const inherit = f.deps.inherit;
+      f.deps.inherit = (command, args, env) => {
+        const result = inherit(command, args, env);
+        return args.includes('seat') ? 2 : result;
+      };
       expect(
-        await onboardCommand(['acme/shop', '--join', 'demo', '--yes'], f.deps),
+        await onboardCommand(
+          ['acme/shop', '--join', 'demo', '--yes', '--lead', SHOP_DESK],
+          f.deps,
+        ),
       ).toBe(1);
-      expect(f.err.join('\n')).toContain('only the owner');
-      expect(f.calls.some(({ args }) => args.includes('seat'))).toBe(false);
-    }
-  });
+      expect(f.err.join('\n')).toContain('seat failed (status 2)');
+      const seat = f.calls.find(({ args }) => args.includes('seat'));
+      expect(seat?.env.PASEO_AGENT_ID).toBe(caller.PASEO_AGENT_ID);
+      expect(seat?.env.FACTORY_AGENT_ROLE).toBe(caller.FACTORY_AGENT_ROLE);
+    },
+  );
 
   test('a repository named in another case is the project already listed', async () => {
     const f = setup();
@@ -304,13 +316,28 @@ describe('crewmill onboard --join', () => {
     expect(f.out.join('\n')).toContain('ok      register');
   });
 
-  test('an installation whose first project has no Lead has no desk to share', async () => {
+  test('without an explicit lead, leaves the new roster unseated even when the first project has a desk', async () => {
     const f = setup();
-    writeFileSync(join(f.root, 'projects/old/roster.md'), '');
     expect(
       await onboardCommand(['acme/shop', '--join', 'demo', '--yes'], f.deps),
     ).toBe(1);
-    expect(f.err.join('\n')).toContain('no Lead in its roster');
+    expect(f.err.join('\n')).toContain("choose shop's Lead with --lead");
+    expect(f.calls.some(({ args }) => args.includes('seat'))).toBe(false);
+    expect(readFileSync(join(f.root, 'projects/old/roster.md'), 'utf8')).toBe(
+      lead(DESK),
+    );
+  });
+
+  test('refuses to seat a sibling’s existing Lead', async () => {
+    const f = setup();
+    expect(
+      await onboardCommand(
+        ['acme/shop', '--join', 'demo', '--yes', '--lead', DESK],
+        f.deps,
+      ),
+    ).toBe(1);
+    expect(f.err.join('\n')).toContain('that session already leads old');
+    expect(f.calls.some(({ args }) => args.includes('seat'))).toBe(false);
   });
 
   test('another project under the same id is refused, and --id gets around it', async () => {

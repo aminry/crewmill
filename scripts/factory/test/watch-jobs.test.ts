@@ -1,9 +1,14 @@
-import { utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FACTORY_JOB_PREFIX } from '../project.ts';
-import { jobLines } from '../watch-jobs.ts';
+import {
+  collectTickCeilingMs,
+  jobLines,
+  jobRestartHeld,
+} from '../watch-jobs.ts';
+import { withoutRouted } from '../watch-notify.ts';
 import type { Runner } from '../runner.ts';
 
 const start = Date.parse('2026-12-10T12:00:00Z');
@@ -11,9 +16,9 @@ const cost = `${FACTORY_JOB_PREFIX}cost`;
 const watch = `${FACTORY_JOB_PREFIX}watch`;
 const dashboard = `${FACTORY_JOB_PREFIX}dashboard`;
 
-function setup() {
+function setup(periodic = cost) {
   const root = testTempDir('watch-jobs-');
-  for (const label of [cost, watch, dashboard, 'com.other-service'])
+  for (const label of [periodic, watch, dashboard, 'com.other-service'])
     writeFileSync(join(root, `${label}.plist`), '');
   const log = join(root, 'cost.log');
   writeFileSync(log, '');
@@ -21,35 +26,53 @@ function setup() {
   let runs = 3;
   let exit = 0;
   let signal: string | null = null;
+  let costSignal: string | null = null;
   let dashboardExit: number | null = 0;
   let dashboardPid: number | null = 42;
+  let costPid: number | null = null;
+  let elapsed = '';
+  let interval = '3600';
   const run: Runner = (command, args) => {
     const label = args[1]?.split('/').at(-1);
     let stdout: string;
     if (command === 'launchctl') {
-      expect([cost, watch, dashboard]).toContain(label);
-      const running = label === dashboard && dashboardPid !== null;
-      const pid = running ? `\tpid = ${dashboardPid}\n` : '';
+      expect([periodic, watch, dashboard]).toContain(label);
+      const livePid =
+        label === dashboard
+          ? dashboardPid
+          : label === periodic
+            ? costPid
+            : null;
+      const running = livePid !== null;
+      const pid = running ? `\tpid = ${livePid}\n` : '';
       const properties =
         label === dashboard
           ? '\tproperties = keepalive | runatload | inferred program\n'
           : '';
       const exitCode = label === dashboard ? dashboardExit : exit;
+      const terminatingSignal = label === dashboard ? signal : costSignal;
       const lastExit =
-        signal !== null && label === dashboard
-          ? `\tlast terminating signal = ${signal}\n`
+        terminatingSignal !== null
+          ? `\tlast terminating signal = ${terminatingSignal}\n`
           : exitCode === null
             ? ''
             : `\tlast exit code = ${exitCode}\n`;
       stdout = `\tstate = ${running ? 'running' : 'not running'}\n${pid}\truns = ${runs}\n${lastExit}\tstdout path = ${log}\n${properties}`;
+    } else if (command === '/bin/ps') {
+      expect(args).toEqual(['-o', 'etime=', '-p', String(costPid)]);
+      stdout = elapsed;
     } else {
       expect(command).toBe('/usr/bin/plutil');
-      stdout = args.at(-1)?.endsWith(`${cost}.plist`) ? '3600' : '';
+      stdout = args.at(-1)?.endsWith(`${periodic}.plist`) ? interval : '';
     }
     return { code: stdout ? 0 : 1, stdout, stderr: '' };
   };
+  const collectCeiling = (prefix = FACTORY_JOB_PREFIX) =>
+    collectTickCeilingMs({ run, uid: 501, agents: root }, prefix);
   return {
     root,
+    collectCeiling,
+    collectFresh: () => collectCeiling() !== undefined,
     read: (minutes: number, scope: 'watch' | 'other' | 'all' = 'other') =>
       jobLines({
         run,
@@ -62,6 +85,16 @@ function setup() {
     setDashboardPid: (pid: number | null) => {
       dashboardPid = pid;
     },
+    setCostPid: (pid: number | null, age = '') => {
+      costPid = pid;
+      elapsed = age;
+    },
+    setInterval: (seconds: string) => {
+      interval = seconds;
+    },
+    setRuns: (count: number) => {
+      runs = count;
+    },
     setExit: (code: number) => {
       exit = code;
       dashboardExit = code;
@@ -71,6 +104,9 @@ function setup() {
     },
     setSignal: (name: string | null) => {
       signal = name;
+    },
+    setCostSignal: (name: string | null) => {
+      costSignal = name;
     },
     ran: (count = 1) => {
       runs += count;
@@ -115,6 +151,139 @@ test('a quiet successful periodic job and a running service do not alert', () =>
     t.ran();
     expect(t.read(time)).toEqual([]);
   }
+});
+
+test('a live periodic run is fresh past the normal staleness window', () => {
+  const t = setup();
+  t.setInterval('20');
+  t.setCostPid(123, '00:05');
+  expect(t.read(0)).toEqual([]);
+  t.setCostPid(123, '16:05');
+  expect(t.read(16)).toEqual([]);
+});
+
+test('a long quiet run completing successfully refreshes the idle job', () => {
+  const t = setup();
+  t.setInterval('20');
+  t.setCostPid(123, '00:05');
+  expect(t.read(0)).toEqual([]);
+  t.setCostPid(123, '16:05');
+  expect(t.read(16)).toEqual([]);
+  // launchd counts starts, so the counter need not change on exit.
+  t.setCostPid(null);
+  expect(t.read(17)).toEqual([]);
+  expect(t.read(27)).toEqual([`INCIDENT job-failing job:${cost} stale 10`]);
+});
+
+test('a running periodic job reaches the ceiling even with fresh output', () => {
+  const t = setup();
+  t.setInterval('20');
+  t.setCostPid(123, '29:59');
+  expect(t.read(30)).toEqual([]);
+  t.wrote(31);
+  t.setCostPid(123, '31:00');
+  expect(t.read(31)).toEqual([`INCIDENT job-failing job:${cost} stale 31`]);
+});
+
+test('a fractional live-run ceiling is enforced to the second', () => {
+  const t = setup();
+  t.setInterval('610');
+  t.setCostPid(123, '30:29');
+  expect(t.read(31)).toEqual([]);
+  t.setCostPid(123, '30:30');
+  expect(t.read(31)).toEqual([`INCIDENT job-failing job:${cost} stale 30`]);
+});
+
+test('a running collect retry after a failed exit does not defer collector alerts', () => {
+  const t = setup(`${FACTORY_JOB_PREFIX}collect`);
+  t.setInterval('120');
+  t.setCostPid(123, '04:00');
+  t.setExit(1);
+  expect(t.collectFresh()).toBe(false);
+  t.setExit(0);
+  expect(t.collectFresh()).toBe(true);
+  t.setCostSignal('SIGTERM');
+  expect(t.collectFresh()).toBe(false);
+});
+
+test('the supplied installation prefix selects the same collect job for young, overdue and absent samples', () => {
+  const prefix = 'com.example.root.factory.';
+  const t = setup(`${prefix}collect`);
+  t.setInterval('610');
+  t.setCostPid(123, '30:29');
+  expect(t.collectCeiling(prefix)).toBe(30.5 * 60_000);
+  t.setCostPid(123, '30:30');
+  expect(t.collectCeiling(prefix)).toBeUndefined();
+  t.setCostPid(null);
+  expect(t.collectCeiling(prefix)).toBeUndefined();
+});
+
+test('a live recycle fan-out at 32 minutes stays fresh until 33 minutes', () => {
+  const recycle = `${FACTORY_JOB_PREFIX}recycle`;
+  const t = setup(recycle);
+  t.setInterval('600');
+  t.setCostPid(123, '32:00');
+  expect(t.read(32)).toEqual([]);
+  t.setCostPid(123, '33:00');
+  expect(t.read(33)).toEqual([`INCIDENT job-failing job:${recycle} stale 33`]);
+});
+
+test('a collect tick only defers stale alerts with a measured live run below its ceiling', () => {
+  const t = setup(`${FACTORY_JOB_PREFIX}collect`);
+  t.setInterval('120');
+  expect(t.collectFresh()).toBe(false);
+  t.setCostPid(123, '04:00');
+  expect(t.collectFresh()).toBe(true);
+  t.setCostPid(123, '29:59');
+  expect(t.collectFresh()).toBe(true);
+  t.setCostPid(123, '30:00');
+  expect(t.collectFresh()).toBe(false);
+  t.setCostPid(123);
+  expect(t.collectFresh()).toBe(false);
+  t.setCostPid(123, '04:00');
+  t.setInterval('');
+  expect(t.collectFresh()).toBe(false);
+});
+
+test('an hourly live job keeps its existing three-interval freshness window', () => {
+  const t = setup();
+  t.setCostPid(123, '00:32:00');
+  expect(t.read(32)).toEqual([]);
+  t.setCostPid(123, '03:00:00');
+  expect(t.read(180)).toEqual([`INCIDENT job-failing job:${cost} stale 180`]);
+});
+
+test('detects an already overdue live run on the first watch sample', () => {
+  const t = setup();
+  t.setCostPid(123, '1-02:03:04');
+  expect(t.read(0)).toEqual([`INCIDENT job-failing job:${cost} stale 1563`]);
+});
+
+test('when ps cannot read the PID, the same run still ages and a new PID starts fresh', () => {
+  const t = setup();
+  t.setInterval('20');
+  t.setCostPid(123, '10:00');
+  expect(t.read(10)).toEqual([]);
+  t.setCostPid(123);
+  expect(t.read(30)).toEqual([`INCIDENT job-failing job:${cost} stale 30`]);
+  t.setCostPid(124);
+  t.ran();
+  expect(t.read(32)).toEqual([]);
+});
+
+test('a live periodic run does not hide a previous failed exit', () => {
+  const t = setup();
+  t.setCostPid(123, '00:10');
+  t.setExit(1);
+  expect(t.read(0)).toEqual([`INCIDENT job-failing job:${cost} exit 1`]);
+});
+
+test('a periodic job that has never run still goes stale', () => {
+  const t = setup();
+  t.setRuns(0);
+  t.setInterval('20');
+  expect(t.read(0)).toEqual([]);
+  expect(t.read(10)).toEqual([`INCIDENT job-failing job:${cost} stale 10`]);
 });
 
 test('a live KeepAlive PID supersedes its previous nonzero exit', () => {
@@ -213,4 +382,134 @@ test('does not carry the old undifferentiated restart history into crash counts'
     }),
   );
   expect(t.read(2)).toEqual([]);
+});
+
+test('first tick after a launchd restart holds collector-stale for 15 minutes and respects holdMin=0', () => {
+  const root = testTempDir('watch-restart-hold-');
+  let runs = 1;
+  let exit: number | null = 0;
+  let signal: string | null = null;
+  let launchctlCode = 0;
+  let pid: number | null = null;
+  let elapsed = '';
+  const run: Runner = (command) => {
+    if (command === 'launchctl') {
+      if (launchctlCode !== 0)
+        return { code: launchctlCode, stdout: '', stderr: 'not loaded' };
+      const exitLine =
+        signal !== null
+          ? `\tlast terminating signal = ${signal}\n`
+          : exit !== null
+            ? `\tlast exit code = ${exit}\n`
+            : '';
+      return {
+        code: 0,
+        stdout: `\tstate = ${pid ? 'running' : 'not running'}\n${pid ? `\tpid = ${pid}\n` : ''}\truns = ${runs}\n${exitLine}`,
+        stderr: '',
+      };
+    }
+    if (command === '/bin/ps') return { code: 0, stdout: elapsed, stderr: '' };
+    return { code: 0, stdout: '120', stderr: '' };
+  };
+  const at = (min: number) => new Date(start + min * 60_000);
+  const check = (
+    min: number,
+    holdMin = 15,
+    opts?: { lastActivityMs?: number; persist?: boolean; rootDir?: string },
+  ) =>
+    collectTickCeilingMs(
+      {
+        run,
+        uid: 501,
+        agents: root,
+        root: opts?.rootDir ?? root,
+        now: at(min),
+      },
+      FACTORY_JOB_PREFIX,
+      holdMin,
+      opts,
+    );
+  // Setting turned off (holdMin=0): no restart hold.
+  expect(check(0, 0)).toBeUndefined();
+  // Default 15m hold active through 14m, expires at 15m, and stays expired without recovery.
+  expect(check(0, 15, { lastActivityMs: start - 20 * 60_000 })).toBe(Infinity);
+  expect(check(14, 15, { lastActivityMs: start - 20 * 60_000 })).toBe(Infinity);
+  expect(
+    check(15, 15, { lastActivityMs: start - 20 * 60_000 }),
+  ).toBeUndefined();
+  expect(
+    check(20, 15, { lastActivityMs: start - 20 * 60_000 }),
+  ).toBeUndefined();
+  // Recovery after restart #1 (lastActivityMs > startedAt) without any runs=2 call starts a fresh 15m hold on restart #2.
+  expect(check(60, 15, { lastActivityMs: start + 40 * 60_000 })).toBe(Infinity);
+  expect(check(74, 15, { lastActivityMs: start + 40 * 60_000 })).toBe(Infinity);
+  expect(
+    check(75, 15, { lastActivityMs: start + 40 * 60_000 }),
+  ).toBeUndefined();
+  // A fresh live PID on a restarted tick also starts a new bounded window without prior runs=2.
+  pid = 88;
+  elapsed = '02:00';
+  expect(check(80, 15)).toBe(Infinity);
+  pid = 99;
+  elapsed = '01:00';
+  expect(check(100, 15)).toBe(Infinity);
+  // Advancing to runs=2 clears the restart hold (and a subsequent runs=1 restarts it).
+  runs = 2;
+  pid = null;
+  expect(check(100, 15)).toBeUndefined();
+  runs = 1;
+  pid = 99;
+  // Failed exit, terminating signal, and launchctl error all fail closed immediately.
+  exit = 1;
+  expect(check(101, 15)).toBeUndefined();
+  exit = 0;
+  signal = 'Killed: 9';
+  expect(check(101, 15)).toBeUndefined();
+  signal = null;
+  launchctlCode = 1;
+  expect(check(101, 15)).toBeUndefined();
+  launchctlCode = 0;
+  // Corrupt non-object JSON never throws and recovers cleanly.
+  pid = null;
+  for (const bad of ['123', '"bad"', '[]']) {
+    writeFileSync(join(root, 'watch-restart-hold-collect.json'), bad);
+    expect(check(120, 15)).toBe(Infinity);
+  }
+  // Unwritable root when not running fails closed without leaking temp files.
+  const ro = testTempDir('watch-restart-hold-ro-');
+  chmodSync(ro, 0o500);
+  try {
+    expect(check(130, 15, { rootDir: ro })).toBeUndefined();
+    expect(readdirSync(ro)).toEqual([]);
+  } finally {
+    chmodSync(ro, 0o700);
+  }
+  // Read-only callers (persist=false) fail closed when no record or live elapsed exists.
+  const freshRoot = testTempDir('watch-restart-hold-status-');
+  expect(
+    check(130, 15, { rootDir: freshRoot, persist: false }),
+  ).toBeUndefined();
+  expect(readdirSync(freshRoot)).toEqual([]);
+  // watch-job restart hold uses its own file, suppresses collector:watch-job in withoutRouted, and respects holdMin=0.
+  const staleJob = { at: new Date(start).toISOString(), refused: [] };
+  const lines = ['ACTION pr-waiting pr:1 ready 45'];
+  const held = jobRestartHeld(
+    { run, uid: 501, root, now: at(140) },
+    `${FACTORY_JOB_PREFIX}watch`,
+    15,
+    { kind: 'watch', lastActivityMs: start },
+  );
+  expect(held).toBe(true);
+  expect(withoutRouted(lines, staleJob, at(140), held)).toEqual(lines);
+  const off = jobRestartHeld(
+    { run, uid: 501, root, now: at(140) },
+    `${FACTORY_JOB_PREFIX}watch`,
+    0,
+    { kind: 'watch', lastActivityMs: start },
+  );
+  expect(off).toBe(false);
+  expect(withoutRouted(lines, staleJob, at(140), off)).toEqual([
+    ...lines,
+    'ACTION collector-stale collector:watch-job stale 140',
+  ]);
 });

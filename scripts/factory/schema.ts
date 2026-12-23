@@ -3,7 +3,13 @@
 // is the single statement of what a valid event is and who may write what; the
 // CLI refuses an invalid event before writing it, and the fold skips and counts
 // one that reached the log anyway, since any local process can append.
-import { PLAN_ID, RETIRED_ROLES, WRITER_ROLES } from './project.ts';
+import { parseCommentRef } from './ask-links.ts';
+import {
+  PLAN_ID,
+  RETIRED_ROLES,
+  TASK_PROJECT,
+  WRITER_ROLES,
+} from './project.ts';
 import { OPERATIONS_SUBJECT } from './project-operations.ts';
 import { OWNER_DEVICE, passkeyFieldProblem } from './passkey.ts';
 
@@ -24,6 +30,8 @@ export const KINDS = [
   'wave',
   'incident',
   'smoke',
+  // The product's landing job health, from the actions watch hook.
+  'landing',
   'ref',
   'collector',
   // Where a new session of a role started and why (router.ts): the router's
@@ -79,6 +87,9 @@ export const STATES: Record<Kind, readonly string[]> = {
   incident: ['open', 'mitigated', 'resolved'],
   // The latest production-smoke.yml run (collector-owned).
   smoke: ['passed', 'failed'],
+  // Whether the product's landing job can read its history and still deploys
+  // (collector-owned, from the actions watch hook).
+  landing: ['ok', 'failed'],
   // A named ref, today `ref:main`: the head of main.
   ref: [],
   // Only `collect` heartbeats name a collector.
@@ -107,6 +118,7 @@ export const COLLECTOR_STATES: Record<Kind, readonly string[]> = {
   wave: [],
   incident: [],
   smoke: STATES.smoke,
+  landing: STATES.landing,
   ref: [],
   collector: [],
   route: [],
@@ -149,6 +161,7 @@ export const AGENT_STATES: Record<Kind, readonly string[]> = {
   wave: [],
   incident: STATES.incident,
   smoke: [],
+  landing: [],
   ref: [],
   collector: [],
   route: [],
@@ -163,7 +176,16 @@ export const COLLECTOR_FIELDS = new Set([
   'labels',
   'draft',
   'reviewReadyAt',
+  // How a head's requested checks stand (check-request.ts).
+  'requestedChecks',
+  'headAt',
+  'requiredChecksMissing',
   'reviewGuarded',
+  'reviewGates',
+  // The required queue checks Mergify waits on for good (approved-waiting.ts).
+  'queueDeadChecks',
+  // When those checks ended, which starts the 20 minutes (approved-waiting.ts).
+  'queueDeadSince',
   // The review tier of the head and why: the highest one the pull request has had (review-tier.ts).
   'reviewTier',
   'merged',
@@ -241,6 +263,9 @@ export const COLLECTOR_FIELDS = new Set([
   // The truth collectors' (smoke runs, main's head, gates).
   'at',
   'run',
+  // The product landing job's health (collectors/actions.ts, landing:health).
+  'landing_reason',
+  'failing_since',
   'failed_jobs',
   'ci_activity',
   'limit_reset',
@@ -261,12 +286,18 @@ export const COLLECTOR_FIELDS = new Set([
   'bundle_g6',
   'bundle_pr_problem',
   'task_role',
+  // Only main health's collector may publish the task-start pause.
+  'paused',
+  'pause_until',
+  'pause_scope',
   'required_capabilities',
   'size',
   'plan_id',
   'blocked_label',
   'desk_handoff_comment',
   'desk_label_owned',
+  // The desk saw its blocked label on a handoff-held issue (desk-issues.ts).
+  'desk_label_seen',
   'desk_answers',
   'deferred_label',
   'train_priority',
@@ -301,6 +332,7 @@ export const COLLECTOR_FIELDS = new Set([
   'draft_wake',
   'quiet_retry',
   'released_claim',
+  'pr_recovery',
   'handoff_refs',
   'foreign_head',
   // Fold-managed ask metadata (passkey instance binding & verification receipt).
@@ -308,6 +340,8 @@ export const COLLECTOR_FIELDS = new Set([
   'asked_by',
   'answered_via',
   'answered_key',
+  // Fold-managed queue-gate outage writer provenance.
+  'outage_by',
 ]);
 
 /**
@@ -347,7 +381,7 @@ const NAME = /^[a-z][a-z0-9-]{0,31}$/;
 /**
  * Who wrote an event, from its `by`. `owner:<device>` is accepted only on an
  * ask `resolve` carrying `fields.passkey`, which the fold verifies against
- * origin/main's committed owner-keys.json (G6 High 2, product #2603).
+ * origin/main's committed owner-keys.json (G6 High 2).
  */
 export function parseWriter(by: unknown, replay = false): Writer | string {
   if (typeof by !== 'string') return '`by` is missing';
@@ -387,6 +421,7 @@ const ID_PATTERNS: Record<Kind, RegExp> = {
   wave: /^[a-z0-9][a-z0-9.-]{0,15}$/,
   incident: /^[a-z0-9][a-z0-9-]{0,63}$/,
   smoke: NAME,
+  landing: /^health$/,
   ref: NAME,
   collector: NAME,
   route: NAME,
@@ -437,7 +472,7 @@ const SECRETS: [string, RegExp][] = [
     'a credential assignment',
     /\b(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*\S{8,}/i,
   ],
-  // A command line's flag form, `--token value` (G6, #1413).
+  // A command line's flag form, `--token value` (G6).
   [
     'a credential flag',
     /--(?:token|password|passwd|secret|api[_-]?key|auth)[= ]\S{8,}/i,
@@ -445,6 +480,11 @@ const SECRETS: [string, RegExp][] = [
 ];
 
 /** Why a string may not be written, or undefined when it may. */
+/** The kind of secret this text looks like it holds, if any, at any length. */
+export function secretIn(text: string): string | undefined {
+  return SECRETS.find(([, pattern]) => pattern.test(text))?.[0];
+}
+
 export function textProblem(where: string, text: string): string | undefined {
   if (text.length > MAX_TEXT)
     return `${where} is ${text.length} characters (at most ${MAX_TEXT}); put the evidence in a file and link it`;
@@ -468,7 +508,7 @@ function* strings(value: unknown, path: string): Generator<[string, string]> {
 }
 
 export const LINK =
-  /^(?:pr:[\w.-]+\/[\w.-]+#\d+|pr:\d+|issue:\d+|commit:[0-9a-f]{7,40}|run:\d+|file:[^\s]+|url:https:\/\/[^\s]+)$/;
+  /^(?:pr:[\w.-]+\/[\w.-]+#\d+|pr:\d+#issuecomment-[1-9]\d{0,14}|pr:\d+|issue:\d+#issuecomment-[1-9]\d{0,14}|issue:\d+|comment:[1-9]\d{0,14}|commit:[0-9a-f]{7,40}|run:\d+|file:[^\s]+|url:https:\/\/[^\s]+)$/;
 
 export interface FactoryEvent {
   v: number;
@@ -602,7 +642,7 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
     const fieldsObj = event.fields as Record<string, unknown>;
     if (writer.type === 'owner') {
       for (const key of Object.keys(fieldsObj))
-        if (key !== 'answer' && key !== 'passkey')
+        if (key !== 'answer' && key !== 'answer_text' && key !== 'passkey')
           return `owner resolve may not set fields.${key}`;
       const pkProblem = passkeyFieldProblem(fieldsObj.passkey);
       if (pkProblem) return pkProblem;
@@ -629,12 +669,18 @@ export function eventProblem(raw: unknown, replay = false): string | undefined {
     const problem = textProblem(where, text);
     if (problem) return problem;
   }
-  if (op === 'ask') return askProblem(event.fields);
+  if (op === 'ask') return askProblem(event.fields, replay);
   if (op === 'resolve') {
-    const answer = (event.fields as Record<string, unknown> | undefined)
-      ?.answer;
+    const fieldsObj = event.fields as Record<string, unknown> | undefined;
+    const answer = fieldsObj?.answer;
     if (typeof answer !== 'string' || !answer.trim())
       return 'a resolve needs `fields.answer`';
+    if (
+      fieldsObj?.answer_text !== undefined &&
+      (typeof fieldsObj.answer_text !== 'string' ||
+        !fieldsObj.answer_text.trim())
+    )
+      return '`fields.answer_text` must be non-empty text';
   }
   if (op === 'withdraw') {
     const reason = (event.fields as Record<string, unknown> | undefined)
@@ -667,7 +713,7 @@ export interface AskOption {
 }
 
 /** An ask's fields (section 9.5): the shape the dashboard renders. */
-function askProblem(raw: unknown): string | undefined {
+function askProblem(raw: unknown, replay = false): string | undefined {
   const fields = (raw ?? {}) as Record<string, unknown>;
   if (!(ASK_FOR as readonly string[]).includes(fields.for as string))
     return `an ask's \`for\` is one of ${ASK_FOR.join(', ')}`;
@@ -691,6 +737,8 @@ function askProblem(raw: unknown): string | undefined {
         !label.trim()
       )
         return 'every option is {id, label}';
+      if (!replay && id === 'other')
+        return 'option ID "other" is reserved for free-text answers';
       if (ids.has(id)) return `option ID "${id}" is given twice`;
       ids.add(id);
     }
@@ -699,10 +747,25 @@ function askProblem(raw: unknown): string | undefined {
   } else if (options !== undefined || fields.recommend !== undefined)
     return 'only a choice has options and a recommendation';
   if (
-    fields.context !== undefined &&
-    (typeof fields.context !== 'string' || !fields.context.startsWith('file:'))
+    fields.summary !== undefined &&
+    (typeof fields.summary !== 'string' || !fields.summary.trim())
   )
-    return "an ask's `context` is a file: link";
+    return "an ask's `summary` must be non-empty text";
+  if (fields.recommend_why !== undefined) {
+    if (fields.recommend === undefined)
+      return "an ask's `recommend_why` needs a `recommend` option";
+    if (
+      typeof fields.recommend_why !== 'string' ||
+      !fields.recommend_why.trim()
+    )
+      return "an ask's `recommend_why` must be non-empty text";
+  }
+  if (
+    fields.context !== undefined &&
+    (typeof fields.context !== 'string' ||
+      (!fields.context.startsWith('file:') && !parseCommentRef(fields.context)))
+  )
+    return "an ask's `context` is a file: link or a GitHub issue comment link";
   if (
     fields.due !== undefined &&
     (typeof fields.due !== 'string' || !TS.test(fields.due))
@@ -716,6 +779,44 @@ function askProblem(raw: unknown): string | undefined {
   return undefined;
 }
 
+/** The collector that publishes automatic Actions budget/quota outages. */
+export const QUEUE_OUTAGE_COLLECTOR = 'actions-budget';
+
+const QUEUE_OUTAGE_INCIDENT_ID =
+  /^(?:actions-budget-quota|remote-test-line)(?:-|$)/;
+const ACTIONS_BUDGET_INCIDENT_ID = /^actions-budget-quota(?:-|$)/;
+const QUEUE_OUTAGE_COLLECTOR_STATES = ['open', 'resolved'] as const;
+
+/** Whether an incident subject is read as a queue-gate outage window. */
+export function isQueueOutageIncident(subject: Subject | string): boolean {
+  const parsed = typeof subject === 'string' ? parseSubject(subject) : subject;
+  return (
+    typeof parsed !== 'string' &&
+    parsed.kind === 'incident' &&
+    QUEUE_OUTAGE_INCIDENT_ID.test(parsed.id)
+  );
+}
+
+/**
+ * Who may publish, update or resolve a queue-gate outage incident: the lead
+ * (or configured desk role) for any outage kind, and `collector:actions-budget`
+ * for `actions-budget-quota*` incidents only.
+ */
+export function mayWriteQueueOutageIncident(
+  writer: Writer,
+  id: string,
+): boolean {
+  if (!QUEUE_OUTAGE_INCIDENT_ID.test(id)) return false;
+  if (writer.type === 'agent')
+    return writer.role === 'lead' || writer.role === TASK_PROJECT.desk;
+  if (writer.type === 'collector')
+    return (
+      writer.name === QUEUE_OUTAGE_COLLECTOR &&
+      ACTIONS_BUDGET_INCIDENT_ID.test(id)
+    );
+  return false;
+}
+
 /**
  * Whether this writer may move a subject of this kind to this state, given the
  * state it is in now (section 10.1).
@@ -725,7 +826,21 @@ export function stateAllowed(
   kind: Kind,
   state: string,
   current: string | null,
+  id?: string,
 ): boolean {
+  if (
+    kind === 'incident' &&
+    id !== undefined &&
+    QUEUE_OUTAGE_INCIDENT_ID.test(id)
+  ) {
+    if (!STATES.incident.includes(state)) return false;
+    if (!mayWriteQueueOutageIncident(writer, id)) return false;
+    if (writer.type === 'collector')
+      return (QUEUE_OUTAGE_COLLECTOR_STATES as readonly string[]).includes(
+        state,
+      );
+    return true;
+  }
   if (writer.type === 'seed') return true;
   if (writer.type === 'owner') return false;
   // Only the reset job says that staging was changed (step4-design.md).

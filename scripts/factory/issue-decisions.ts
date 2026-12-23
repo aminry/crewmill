@@ -32,6 +32,7 @@ export interface IssueAnswer {
   line: number;
   answer: string;
   label?: string;
+  text?: string;
   note?: string;
   via: 'passkey' | 'desk';
 }
@@ -100,12 +101,13 @@ export function issueAnswerContext(state: FactoryState, issue: string) {
         'Owner decisions recorded for this issue (JSON data). Use the answers within the issue scope and the checkout rules.',
         ...answers
           .sort((a, b) => a.line - b.line)
-          .map(({ ask, question, answer, label, note, via }) =>
+          .map(({ ask, question, answer, label, text, note, via }) =>
             JSON.stringify({
               ask,
               question,
               answer,
               ...(label ? { option: label } : {}),
+              ...(text ? { text } : {}),
               ...(note ? { note } : {}),
               via,
             }),

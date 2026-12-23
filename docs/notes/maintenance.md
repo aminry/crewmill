@@ -4,7 +4,18 @@
 
 When adding a project-specific factory behavior, check the project config and keep the product's rules, conventions and task list in the product repository.
 The owner wants the factory to remain a small conductor usable across projects.
-The December harness cleanup moved the first project's rules into its checkout's `AGENTS.md`, with area notes under `docs/agents/`, which `task.rules` and `task.areas` now name.
+The December harness cleanup moved a project's rules into its checkout's `AGENTS.md`, with area notes under `docs/agents/`, which `task.rules` and `task.areas` now name.
+
+## Land a new project field in two steps
+
+When adding a field to `scripts/factory/project.schema.json`, expect every installation to read a project file with that field before it runs the factory version that knows it.
+An installation reads `.factory/project.yml` from its product checkout's default branch, which moves within minutes of a landing, but installs the factory's code only once main's CI passes on that commit, about 25 to 35 minutes later.
+Until then its reader leaves the field out and prints one warning line per job tick that names the object holding it, so the field takes effect only from the install.
+So make a new field optional, give its absence the earlier behaviour, and do not rely on it before the installations run the version that adds it.
+A change to a field the installed version already knows still stops every job until the install, because that reader rejects a known field it finds invalid: a new enum value, a value of a type it did not accept, or a new kind of scheduled hook.
+Land such a change as the reader first and the project file's change in a later pull request.
+Checks of the file itself still reject a field they do not know (`project-cli.ts validate`, `crewmill init` and `.factory/crewmill-project.test.ts`), so a misspelt field fails its pull request rather than being ignored where the project's CI runs one of them (contract README).
+Before issue 393, #368 and #375 each stopped this repository's collect, recycle and reviews jobs for about 30 minutes this way.
 
 ## Check repository scans after moving a path
 
@@ -16,19 +27,27 @@ Use the shared test helpers declared by the product's factory contract.
 
 A test that needs a fake command (`gh`, `paseo`, `pnpm` and so on) calls `standIn(path, script)` from `scripts/testing/stand-in.ts`, not `writeFileSync` with an executable mode.
 macOS inspects each new executable file before its first run, one file at a time for the whole machine, which took about 200 ms each on the factory Mac and several seconds once others were queued.
-Tests with time limits failed on that wait while other sessions loaded the Mac (product issue #4848).
+Tests with time limits failed on that wait while other sessions loaded the Mac.
 
 ## Pass HOME to a child whose environment a test builds
 
 A test run has a fresh, empty `HOME` in its temp folder, with none of this machine's session records.
 A child process given an environment without `HOME` finds the real home from the user database, so build it with `HOME: process.env.HOME`.
-`crewmill status` read about 11,000 files and folders of the factory Mac's own session records from there, which CI never showed, and tests with time limits failed on the Mac (product issue #4848).
+`crewmill status` read about 11,000 files and folders of the factory Mac's own session records from there, which CI never showed, and tests with time limits failed on the Mac.
 
 ## Keep a subprocess test to one behaviour
 
 Put one behaviour, and as few real process runs as it needs, in each test case that starts `update.sh` or `crewmill`.
-Each run takes longer on a busy Mac and the case's time limit covers their sum: one scenario of fourteen runs took 16 to 54 seconds against its 30 second limit at a load average near 35 (product #4852).
+Each run takes longer on a busy Mac and the case's time limit covers their sum: one scenario of fourteen runs took 16 to 54 seconds against its 30 second limit at a load average near 35.
 To time such a case under load, run it on the Mac as it is and record the load average; `taskpolicy -b` slowed one test file so much that it printed nothing in ten minutes.
+When a test repeatedly inspects a project's log, keep one child process under that project's environment and run the real readers on each request.
+In issue #343, restarting Node for every inspection reloaded the same project configuration through Git and multiplied startup latency, while the event log and committed owner keys still needed to be read anew each time.
+
+## Keep the reason a child command failed
+
+Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.
+A test of `crewmill init` failed once on an unchanged tree and its cause could not be found: the fetch error carried no Git output, and a removal error in a `finally` block would have replaced the validation error (issue 376).
+Node's `rmSync` reports a tree it cannot empty as `ENOTEMPTY`, so give it retries for a child that may still be writing as it exits.
 
 ## Rehearse on a copy of factory data
 
@@ -36,6 +55,16 @@ When proving a state or collector change on realistic inputs, use a private scra
 Set both `FACTORY_HOME` and `FACTORY_DATA` when a dashboard reader participates.
 The dashboard once wrote a generated file to the live data root because just the home was overridden.
 Use explicit scoped commands, and rehearse installers separately from the scheduled tick, which runs write passes.
+
+## Judge job and truth freshness on completed observations
+
+The launchd run counter and log mtime can stand still during a healthy multi-project pass.
+Use the running PID's elapsed time, with a bounded ceiling, to judge a periodic run while it is in progress.
+Apply the same ceiling to stale collector-heartbeat alerts during a live multi-project collect tick and keep the separate collector-failure alarm.
+Resolve the shared launchd label from the installation root's reviewed product settings, and bound both the tick age and each individual heartbeat age so closely scheduled passes cannot defer stale heartbeats indefinitely.
+A truth comparison can race the collector even after requesting a refresh, because the source can change between the collect and the comparison.
+Defer when the refresh cannot complete and confirm a discrepancy on a later successful refresh before raising a job-failing incident.
+Confirm each subject of a grouped discrepancy separately and serialize report updates so overlapping manual and timer checks cannot erase newer evidence.
 
 ## Pass an environment object to factoryPaths
 
@@ -47,13 +76,50 @@ Daily backups of the two authoritative files were added after the incident.
 
 Order jobs on the same head by workflow run ID, then by job ID for attempts of that run.
 GitHub can assign a higher job ID to a late attempt of an older run and leave the unresolved conditional job name on a cancellation.
-In issue #4509, two such cancellations kept the collector red after Draft checks had passed on the same head.
+Once, two such cancellations kept the collector red after Draft checks had passed on the same head.
+
+## Match upstream path producers when counting cancelled queue attempts
+
+When a workflow moves path preparation to a new job, check the producer display-name patterns in `queue-runs.ts` against the workflow's dependencies.
+Issue #486 found that cancellation of `Prepare CI placement` could skip `Classify changed paths` and make the propagated `CI result` failure count as a root failure.
+Keep both producer names recognized while workflows change, and check the attempt-specific jobs for independent failures and complete evidence.
+
+## Keep infrastructure exemptions tied to a job attempt
+
+A full-run report can outlive the attempt that produced it, and GitHub's latest-jobs listing may include a job carried from an earlier attempt.
+Match the report's run identity to the current workflow attempt and match each infra entry to the unique latest job's own attempt before disregarding that failure.
+The evidence log and a legacy artifact must also belong to the current attempt before they can explain red test jobs.
+An unmarked missing shard, an ambiguous job name or an unread aggregate must still prevent quarantine alone from clearing a red streak.
+A pending retry marker expires 60 minutes after attempt completion (`updated_at`) and is dropped once a newer eligible full run is judged, while an in-progress attempt 2 keeps waiting until it finishes and replaces the attempt-1 verdict.
 
 ## Check the collector before interpreting an empty backlog
 
 When a task just landed and a dependent item is absent, check the prerequisite in the factory fold while the collector catches up.
 A dependent task remained absent for several minutes after the prerequisite landed.
 The current job and session's task rules still govern whether to run a claim command.
+
+## Profile the collect tick from its log
+
+`collect.log` includes `tick profile` lines with each pass's elapsed time and exit status, elapsed time per collector, and the total tick time.
+Timing lines go to standard output so successful jobs keep the error stream quiet, and log rotation runs even when the product-checkout guard stops collection.
+The command summary counts direct runner invocations of `gh`, API requests (one per `gh api` invocation or per successful JSON-slurped page), unexpanded GitHub commands, and lock acquisition time.
+Collector lines distinguish direct GitHub commands from delegated calls reported by hooks.
+One CLI invocation can make multiple requests, and hooks can call GitHub independently, so the counts do not measure total rate-limit consumption.
+`update.sh` calls GitHub directly when the app target changes, and `app-release.py` acquires the shared app-update lock outside the Node runner and lock instrumentation.
+Account for that release-check request and update-lock wait separately during installed measurement.
+Use the same measurements before and after a change, and keep live profiling read-only.
+Historical landed-body reads can return 404 for numbers inherited from older repository history.
+The collector retries those after a day and uses its forty-read allowance for other history in the meantime, while retrying transient errors the next tick.
+With several projects, preparation (including the shared app update and subscription poll) and factory merge/task closing stay in priority order.
+The work between them runs for up to two projects at a time, with distinct project homes and checkouts.
+Inside collection, the read-only collector lanes observe the same starting fold and reviewed settings, while the parent retains the collect lock and appends observations in collector order.
+The installation reserves the start of heavy collection and factory merging at least 400 seconds apart in `collect-start`, including failed attempts, to preserve the old hourly GitHub command rate as ticks get shorter.
+After a pass, the measured direct GitHub command count can extend the next start to project no more than 1,600 commands per hour at that cost, including when only one project is enabled or no registry exists.
+Only a private inherited descriptor carries counts into the reservation; the numeric summaries in the log are for observation.
+The completed reservation records each observed project's next eligible start in its `collect-schedule` file, and freshness readers allow one 120-second schedule interval and the 180-second full-tick target beyond that time.
+Actual collector and snapshot timestamps stay as observed, errors still show, and an observation missing its due window goes stale even if another project runs or preparation succeeds.
+Preparation and watch health still run on every scheduled tick; the backlog also checks the shared 40% quota floor before reading issues.
+When changing the command order in `tick.sh`, run the shell-entrypoint fixtures as well as the collector tests, including `close-tasks.test.ts` and its exact pass-order and failure-continuation assertions.
 
 
 ## Verify private-fork security reporting from the base repository
@@ -65,3 +131,16 @@ Ordinary `crewmill collect` stays read-only on GitHub.
 Check the live PR's label and current head status when verifying the rollout.
 GitHub displays commit statuses by SHA, so another PR can show the same status if it shares the head commit.
 The factory ignores this status on same-repository PRs when it reports their CI results.
+
+## Keep main health separate from the task-start pause
+
+A red full-CI streak still tracks its issues while contained failures leave product starts running.
+Only a failed budget or coverage check, an unexplained job's coverage gap, or more than five distinct unquarantined failures plus active `main-red` quarantine identities may pause starts, and the task runner enforces the persisted deadline even when the watch cannot read new evidence.
+The reviewed project hook supplies the area mapping, so a missing or incomplete map never establishes that work is disjoint from a failure.
+The 60-minute safety revert deadline starts when attribution is verified, independently of delivery of the builder's notice.
+
+## Require declared test steps before using queue job logs
+
+A whole-job Actions log can retain failing-test output from a step that passed on retry, even when Typecheck, Lint or Build is the only failed step.
+Before classifying a stacked queue failure as test-only, check every failed own-job step against the reviewed `mainHealth.testSteps` prefixes and reject explicit `checkSteps` failures.
+Missing, empty or incomplete test-step declarations keep the ordinary dequeue path, so new PR test lanes need specific prefixes in the project's reviewed settings before they become eligible for automatic requeue.

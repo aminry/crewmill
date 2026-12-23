@@ -24,7 +24,10 @@ Use the corresponding private file for the other standing seats.
 Builder task sessions still read and write `.superpowers/program/handover/<slot>.md` in the product program folder.
 Standing seats update their handovers frequently and the files can include local session and incident details.
 
-## Migrate existing factory-home state
+## Initialize or migrate factory-home state
+
+For a new project with no legacy program, run `crewmill seat init` (or `crewmill --project <id> seat init` in a shared installation) from the owner shell or the project's current lead session before enabling recycling.
+The command creates an empty `seat-state.json` and owner-only `handover/` directory and never overwrites existing seat state.
 
 The owner or lead should seed `roster.md`, `seat-state.json` and `handover/` using the reviewed implementation of `crewmill seat import <legacy-program>` before the first tick on the new app.
 The import copies the recognized roster, explicit standing stops, and existing standing handover files without editing their sources.

@@ -213,14 +213,19 @@ describe('the added builder is taken up end to end', () => {
     const err: string[] = [];
     const code = run(['next'], {
       env: { FACTORY_AGENT_ROLE: ADDED.role, PASEO_AGENT_ID: ADDED_ID },
-      runner: () => ({
+      runner: (command) => ({
         code: 0,
-        stdout: JSON.stringify([
-          {
-            id: ADDED_ID,
-            labels: { team: PROJECT.team, role: ADDED.role, task: '900' },
-          },
-        ]),
+        // `next` reads the open pull requests (issue 4987): none.
+        stdout: JSON.stringify(
+          command === 'gh'
+            ? []
+            : [
+                {
+                  id: ADDED_ID,
+                  labels: { team: PROJECT.team, role: ADDED.role, task: '900' },
+                },
+              ],
+        ),
         stderr: '',
       }),
       out: (line) => out.push(line),

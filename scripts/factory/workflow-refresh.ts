@@ -1,7 +1,10 @@
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import type { FactoryState } from './fold.ts';
 import { withLock } from './lock.ts';
-import { hasPendingQueueCommand } from './queue-command.ts';
+import { gatesApproved } from './review-facts.ts';
+import type { CompiledReviewPolicy } from './review-policy.ts';
+import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
 import {
   openPullsRest,
   rateProblem,
@@ -30,9 +33,11 @@ interface Pull extends PullClosure {
   body?: string | null;
   merge_commit_sha?: string | null;
   mergeable?: boolean | null;
+  changed_files?: number;
   head: { sha: string; ref: string; repo?: { full_name: string } | null };
   base?: { sha?: string; ref: string; repo?: { full_name: string } | null };
   labels?: { name: string }[];
+  draft?: boolean;
 }
 
 interface Deps {
@@ -44,7 +49,43 @@ interface Deps {
   run: Runner;
   now: () => Date;
   notify: (pull: Pull, message: string) => boolean | 'absent';
+  /** The lead, for a head whose Pre-queue checks the factory cannot get green. */
+  lead: (message: string) => boolean;
   out: (line: string) => void;
+  /**
+   * Whether every review gate the active policy requires approved this head
+   * (the factory's collected state); a draft is refreshed only when it is.
+   */
+  approved?: (number: number, head: string) => boolean;
+  /**
+   * Whether the pull request at this head is a fast-lane revert
+   * (revert-lane.ts), which is never refreshed; undefined when that could
+   * not be read, which leaves it for the next tick.
+   */
+  fastLane?: (
+    number: number,
+    head: string,
+    labels: readonly { name: string }[],
+  ) => boolean | undefined;
+}
+
+/**
+ * Whether every review gate the active policy requires approved this exact
+ * head of the product pull request, by the factory's collected state.
+ */
+export function approvedAt(
+  state: Pick<FactoryState, 'subjects'>,
+  number: number,
+  head: string,
+  policy?: CompiledReviewPolicy,
+): boolean {
+  const subject = state.subjects[`pr:${number}`];
+  return (
+    subject !== undefined &&
+    SHA.test(head) &&
+    subject.sha === head &&
+    gatesApproved(subject, policy)
+  );
 }
 
 function isProductPull(pull: ListedPull) {
@@ -59,6 +100,22 @@ function isProductPull(pull: ListedPull) {
 
 const queued = (pull: { labels?: { name: string }[] }) =>
   pull.labels?.some(({ name }) => name === 'queued');
+
+/**
+ * Queued, or asked to be: a posted `@mergifyio queue` for this head counts
+ * until Mergify dequeues it, since Mergify labels a pull request `queued` only
+ * once its checks pass, which can take hours (issue 505).
+ */
+const held = (
+  deps: Deps,
+  pull: { number: number; labels?: { name: string }[] },
+  head: string,
+) =>
+  queued(pull) ||
+  (!pull.labels?.some(({ name }) => name === 'dequeued') &&
+    queueRequested(deps.root, pull.number, head, deps.now().getTime()));
+
+const inQueue = (deps: Deps, pull: Pull) => held(deps, pull, pull.head.sha);
 
 function openOnBase(pull: Pull, number: number) {
   return (
@@ -95,8 +152,84 @@ function pullRequestTrigger(checkout: string, commit: string, path: string) {
   )
     return null;
   if (on && typeof on === 'object' && Object.hasOwn(on, 'pull_request'))
-    return (on as { pull_request?: { types?: string[] } | null }).pull_request;
+    return (on as { pull_request?: PullTrigger | null }).pull_request;
   return undefined;
+}
+
+interface PullTrigger {
+  types?: string[];
+  paths?: unknown;
+  'paths-ignore'?: unknown;
+}
+
+/**
+ * A GitHub path filter pattern as a regular expression: `*` within one path
+ * segment, `**` across segments, `[...]` a simple class and a leading `!`
+ * handled by the caller. Null for any other syntax, which the caller treats as
+ * matching, so an unmodelled filter refreshes as before.
+ */
+export function pathPattern(glob: string): RegExp | null {
+  if (!glob || /[?+{}\\]/.test(glob)) return null;
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]!;
+    if (c === '*') {
+      if (glob[i + 1] !== '*') out += '[^/]*';
+      else if (glob[i + 2] === '/') {
+        out += '(?:.*/)?';
+        i += 2;
+      } else {
+        out += '.*';
+        i += 1;
+      }
+    } else if (c === '[') {
+      const end = glob.indexOf(']', i + 1);
+      const body = end < 0 ? '' : glob.slice(i + 1, end);
+      if (!/^[\w.-]+$/.test(body)) return null;
+      out += `[${body}]`;
+      i = end;
+    } else out += c.replace(/[.^$|()\]]/g, '\\$&');
+  }
+  try {
+    return new RegExp(`^${out}$`);
+  } catch {
+    // A class such as `[z-a]` that no regular expression accepts.
+    return null;
+  }
+}
+
+/**
+ * Whether a workflow with this `pull_request` trigger runs for a pull request
+ * changing `files` (null: unknown), by its `paths` or `paths-ignore` filter.
+ * Anything this reader cannot decide counts as running.
+ */
+export function triggerRuns(
+  trigger: PullTrigger | null,
+  files: readonly string[] | null,
+): boolean {
+  const paths = trigger?.paths;
+  const ignore = trigger?.['paths-ignore'];
+  if (paths === undefined && ignore === undefined) return true;
+  if (files === null || !files.length) return true;
+  if (paths !== undefined && ignore !== undefined) return true;
+  const list = paths ?? ignore;
+  if (!Array.isArray(list) || !list.every((one) => typeof one === 'string'))
+    return true;
+  const patterns = (list as string[]).map((one) => ({
+    negated: one.startsWith('!'),
+    pattern: pathPattern(one.startsWith('!') ? one.slice(1) : one),
+  }));
+  if (patterns.some(({ pattern }) => !pattern)) return true;
+  // The last pattern that matches a file decides it, as in GitHub's filters.
+  const matched = (file: string) => {
+    let hit = false;
+    for (const { negated, pattern } of patterns)
+      if (pattern!.test(file)) hit = !negated;
+    return hit;
+  };
+  return paths !== undefined
+    ? files.some(matched)
+    : files.some((file) => !matched(file));
 }
 
 function draftChecksRunOnReopen(checkout: string, base: string) {
@@ -169,6 +302,89 @@ function testMergeUsesWorkflows(
 }
 
 const pullPath = (work: RefreshWork) => `pulls/${work.number}`;
+
+/** The workflow change that queued the work, for the log. */
+const cause = (work: RefreshWork) =>
+  `${work.workflows.join(', ')}${work.range ? ` (${work.range.before.slice(0, 7)}..${work.range.after.slice(0, 7)})` : ''}`;
+
+/**
+ * The id of an unfinished Draft checks run on the pull request's head, or
+ * null. A refresh closes the pull request, which cancels that run and starts
+ * every job again, so it waits for the run to end.
+ */
+function unfinishedDraftRun(api: Api, pull: Pull): number | null {
+  const query = new URLSearchParams({
+    event: 'pull_request',
+    head_sha: pull.head.sha,
+    per_page: '20',
+  });
+  const { workflow_runs: runs } = api<{
+    workflow_runs: { id: number; head_sha: string; status: string | null }[];
+  }>(`actions/workflows/draft-checks.yml/runs?${query}`);
+  if (!Array.isArray(runs)) throw new Error('unreadable Draft checks runs');
+  const open = runs.find(
+    (one) => one.head_sha === pull.head.sha && one.status !== 'completed',
+  );
+  if (!open) return null;
+  // Odd data must not let a close cancel the run: retry instead.
+  if (!Number.isSafeInteger(open.id) || open.id <= 0)
+    throw new Error('unreadable Draft checks run id');
+  return open.id;
+}
+
+/** The files a pull request changes (both names of a rename), or null when unknown or past GitHub's 300-file filter limit. */
+function changedFiles(api: Api, pull: Pull): string[] | null {
+  const count = pull.changed_files;
+  if (!Number.isSafeInteger(count) || count! < 0 || count! >= 300) return null;
+  const files: string[] = [];
+  let seen = 0;
+  for (let page = 1; (page - 1) * 100 < count!; page++) {
+    const rows = api<{ filename?: unknown; previous_filename?: unknown }[]>(
+      `pulls/${pull.number}/files?per_page=100&page=${page}`,
+    );
+    if (!Array.isArray(rows)) return null;
+    // `changed_files` counts rows; a rename adds two names to one row.
+    seen += rows.length;
+    for (const row of rows)
+      for (const name of [row.filename, row.previous_filename])
+        if (typeof name === 'string') files.push(name);
+  }
+  return seen >= count! ? files : null;
+}
+
+/**
+ * Whether any changed workflow runs for this pull request: one whose
+ * `pull_request` trigger has no path filter, or whose filter matches its
+ * files. A workflow the base no longer runs on pull requests counts, since
+ * dropping it changes the checks the test merge carries. So does one whose old
+ * trigger ran on it: a landing that adds a path filter leaves the test merge
+ * with the old run's result, which the refresh replaces.
+ */
+function workflowsApply(
+  api: Api,
+  checkout: string,
+  base: string,
+  work: RefreshWork,
+  pull: Pull,
+) {
+  let files: string[] | null | undefined;
+  const runs = (trigger: PullTrigger) =>
+    triggerRuns(trigger, (files ??= changedFiles(api, pull)));
+  return work.workflows.some((path) => {
+    const trigger = pullRequestTrigger(checkout, base, path);
+    if (trigger === undefined || trigger === null) return true;
+    if (runs(trigger)) return true;
+    if (!work.range) return false;
+    // An old trigger that cannot be read counts as running.
+    let before: PullTrigger | null | undefined;
+    try {
+      before = pullRequestTrigger(checkout, work.range.before, path);
+    } catch {
+      return true;
+    }
+    return before === null || (before !== undefined && runs(before));
+  });
+}
 const setPullState = (api: Api, work: RefreshWork, state: 'open' | 'closed') =>
   api<Pull>(pullPath(work), '--method', 'PATCH', '-f', `state=${state}`);
 
@@ -262,8 +478,12 @@ function recoverClose(
     if (close.closedAt) {
       // Keep the exact closure visible to a collector racing the reopen response.
       state.closed[work.number] = close;
-      if (openOnBase(pull, work.number))
+      if (openOnBase(pull, work.number)) {
         work.notice = { kind: 'reopened', head: pull.head.sha };
+        // The reopen run can be superseded or end without its Pre-queue
+        // checks, and Mergify then waits on it for good.
+        (state.verify ??= {})[work.number] = { head: pull.head.sha, at: now };
+      }
     } else if (now <= close.requestedAt + CLOSE_WINDOW_MS) {
       // A timed-out write may still be in flight.
       throw new Error('close receipt still pending');
@@ -277,12 +497,19 @@ function recoverClose(
 function reserveClose(
   deps: Deps,
   work: RefreshWork,
-  head: string,
+  pull: Pull,
   actor: number,
   save: Save,
 ) {
+  const head = pull.head.sha;
   return withLock(join(deps.root, 'queue-commands.lock'), () => {
-    if (hasPendingQueueCommand(deps.root, work.number, head)) return false;
+    // Under the lock queue commands are written with, so a request recorded
+    // since the earlier look still holds the close.
+    if (
+      hasPendingQueueCommand(deps.root, work.number, head) ||
+      inQueue(deps, pull)
+    )
+      return false;
     work.close = { head, actor, requestedAt: deps.now().getTime() };
     save();
     return true;
@@ -305,8 +532,26 @@ function refreshOne(
   if (work.notice && work.notice.head !== pull.head.sha) delete work.notice;
 
   if (!work.notice) {
-    if (queued(pull)) return false;
+    if (inQueue(deps, pull)) return false;
     if (testMergeUsesWorkflows(api, checkout, base, work, pull)) return true;
+    // Decide first, so a pull request that is not refreshed never waits.
+    if (!workflowsApply(api, checkout, base, work, pull)) {
+      deps.out(
+        `workflow-refresh: #${work.number} not refreshed: ${cause(work)} does not run on its changed files`,
+      );
+      return true;
+    }
+    const running = unfinishedDraftRun(api, pull);
+    if (running !== null) {
+      if (work.waiting !== running) {
+        work.waiting = running;
+        save();
+        deps.out(
+          `workflow-refresh: #${work.number} waits for Draft checks run ${running} to end before refreshing for ${cause(work)}`,
+        );
+      }
+      return false;
+    }
     const head = pull.head.sha;
     const merge = inspectDraftMerge(
       run,
@@ -323,7 +568,10 @@ function refreshOne(
     if (
       !openOnBase(fresh, work.number) ||
       fresh.head.sha !== head ||
-      queued(fresh) ||
+      inQueue(deps, fresh) ||
+      (fresh.draft === true && !deps.approved?.(work.number, head)) ||
+      (deps.fastLane !== undefined &&
+        deps.fastLane(work.number, head, fresh.labels ?? []) !== false) ||
       fresh.merge_commit_sha !== pull.merge_commit_sha ||
       currentBase(api) !== base
     )
@@ -338,7 +586,9 @@ function refreshOne(
     else {
       // A mergeable PR with no test merge SHA may still be getting its first run.
       if (!fresh.merge_commit_sha) return false;
-      if (actor === undefined || !reserveClose(deps, work, head, actor, save))
+      // A rerun asked since the first look keeps the head and run id.
+      if (unfinishedDraftRun(api, fresh) !== null) return false;
+      if (actor === undefined || !reserveClose(deps, work, fresh, actor, save))
         return false;
       const closed = setPullState(api, work, 'closed');
       // The successful PATCH receipt identifies this close even when the
@@ -368,10 +618,214 @@ function refreshOne(
     work.notice.kind === 'conflicts'
       ? `Draft checks refresh skipped for ${subject} because it conflicts with ${PRODUCT.base}. Merge ${PRODUCT.base}, resolve the conflicts, and push.`
       : `The factory reopened ${subject} to refresh GitHub's test merge. GitHub starts Draft checks from the updated workflow when the PR is mergeable. The refresh kept its task claim.`;
-  deps.out(`workflow-refresh: #${work.number} ${work.notice.kind}`);
+  deps.out(
+    `workflow-refresh: #${work.number} ${work.notice.kind} for ${cause(work)}`,
+  );
   if (deps.notify(pull, message) === false)
     throw new Error('could not deliver the notice');
   return true;
+}
+
+/** The Draft checks job Mergify requires before a pull request queues. */
+const PREQUEUE_JOB = 'Pre-queue checks';
+/** How long after a reopen or rerun a missing run still counts as starting. */
+const VERIFY_GRACE_MS = 10 * 60_000;
+/** GitHub's clock may run behind ours by this much. */
+const CLOCK_SLACK_MS = 60_000;
+const VERIFY_BATCH = 5;
+/** How long a reopened pull request is checked before it is dropped. */
+const VERIFY_MAX_MS = 24 * 60 * 60_000;
+
+interface Job {
+  id: number;
+  name?: string;
+  status?: string | null;
+  conclusion?: string | null;
+}
+
+/**
+ * The newest Draft checks run on the head, started since `since`, that has a
+ * Pre-queue checks job ("(ignored label)" runs have none), with that job and
+ * the run's other jobs; 'wait' while any Draft checks run on the head runs.
+ */
+function prequeueJob(
+  api: Api,
+  head: string,
+  since: number,
+): { run: number; job: Job; others: Job[] } | 'wait' | null {
+  const query = new URLSearchParams({
+    event: 'pull_request',
+    head_sha: head,
+    per_page: '20',
+  });
+  const { workflow_runs: runs } = api<{
+    workflow_runs: {
+      id: number;
+      head_sha: string;
+      status: string | null;
+      created_at?: string;
+      run_started_at?: string;
+    }[];
+  }>(`actions/workflows/draft-checks.yml/runs?${query}`);
+  if (!Array.isArray(runs)) throw new Error('unreadable Draft checks runs');
+  const own = runs.filter((one) => one.head_sha === head);
+  if (own.some((one) => one.status !== 'completed')) return 'wait';
+  const recent = own
+    .filter(
+      (one) =>
+        Number.isSafeInteger(one.id) &&
+        Date.parse(one.run_started_at ?? one.created_at ?? '') >=
+          since - CLOCK_SLACK_MS,
+    )
+    .sort((a, b) => b.id - a.id)
+    .slice(0, 3);
+  for (const one of recent) {
+    const { jobs } = api<{ jobs: Job[] }>(
+      `actions/runs/${one.id}/jobs?per_page=100`,
+    );
+    if (!Array.isArray(jobs)) throw new Error('unreadable Draft checks jobs');
+    // A run whose every job skipped (the refresh's own close, an ignored
+    // event) ran nothing: it is no run with the job.
+    if (
+      jobs.length &&
+      jobs.every(
+        (entry) =>
+          entry.status === 'completed' && entry.conclusion === 'skipped',
+      )
+    )
+      continue;
+    const job = jobs.find((entry) => entry.name === PREQUEUE_JOB);
+    if (job && Number.isSafeInteger(job.id) && job.id > 0)
+      return {
+        run: one.id,
+        job,
+        others: jobs.filter((entry) => entry !== job),
+      };
+  }
+  return null;
+}
+
+/**
+ * After a refresh reopened a pull request, see that its head ends with a
+ * successful Pre-queue checks job, and rerun only what that needs, once per
+ * head: the job alone when every other job of its run passed or was skipped,
+ * otherwise the run's failed and cancelled jobs. A second miss, or no run
+ * with the job to rerun, goes to the lead.
+ */
+function verifyPrequeue(
+  deps: Deps,
+  run: Runner,
+  api: Api,
+  state: State,
+  save: Save,
+) {
+  const now = deps.now().getTime();
+  const say = (line: string) => deps.out(`workflow-refresh: ${line}`);
+  // Never checked first, then the longest unchecked, so entries that stay put
+  // cannot block the rest.
+  const due = Object.entries(state.verify ?? {})
+    .sort(
+      ([, a], [, b]) =>
+        Number(a.checked !== undefined) - Number(b.checked !== undefined) ||
+        (a.checked ?? a.at) - (b.checked ?? b.at),
+    )
+    .slice(0, VERIFY_BATCH);
+  for (const [key, verify] of due) {
+    const number = Number(key);
+    const drop = () => {
+      delete state.verify![key];
+      save();
+    };
+    if (now - verify.at > VERIFY_MAX_MS) {
+      say(
+        `#${number} ${PREQUEUE_JOB} check dropped: 24 hours since the refresh reopened it`,
+      );
+      drop();
+      continue;
+    }
+    verify.checked = now;
+    save();
+    try {
+      const pull = api<Pull>(`pulls/${number}`);
+      if (
+        pull.number !== number ||
+        pull.state !== 'open' ||
+        pull.merged ||
+        pull.merged_at ||
+        pull.head?.sha !== verify.head
+      ) {
+        drop();
+        continue;
+      }
+      const since = verify.rerun?.at ?? verify.at;
+      const found = prequeueJob(api, verify.head, since);
+      if (found === 'wait') continue;
+      if (
+        found?.job.status === 'completed' &&
+        found.job.conclusion === 'success'
+      ) {
+        say(
+          `#${number} Pre-queue checks passed at ${verify.head.slice(0, 7)} after the refresh`,
+        );
+        drop();
+        continue;
+      }
+      if (!found && now - since < VERIFY_GRACE_MS) continue;
+      const subject = `${PRODUCT.repo}#${number} at ${verify.head}`;
+      if (verify.rerun || !found) {
+        const message = `ESCALATE: ${subject} has no successful ${PREQUEUE_JOB} after the workflow refresh, so Mergify keeps it waiting, ${
+          verify.rerun?.failed
+            ? `GitHub refused the factory's one rerun of Draft checks run ${verify.rerun.run}`
+            : verify.rerun
+              ? `the factory reran it once in Draft checks run ${verify.rerun.run} and it ended ${found?.job.conclusion ?? 'without the job'}`
+              : 'no Draft checks run since the reopen has the job to rerun'
+        }, decide whether to rerun Draft checks (toggle the ${PRODUCT.labels.noTask} label) or push.`;
+        if (deps.lead(message)) {
+          say(`#${number} ${PREQUEUE_JOB} escalated to the lead`);
+          drop();
+        }
+        continue;
+      }
+      const single = found.others.every(
+        (job) =>
+          job.status === 'completed' &&
+          ['success', 'skipped', 'neutral'].includes(job.conclusion ?? ''),
+      );
+      // Record first: an ambiguous reply must not spend a second rerun.
+      verify.rerun = {
+        run: found.run,
+        ...(single ? { job: found.job.id } : {}),
+        at: now,
+      };
+      save();
+      const path = single
+        ? `actions/jobs/${found.job.id}/rerun`
+        : `actions/runs/${found.run}/rerun-failed-jobs`;
+      const posted = run('gh', [
+        'api',
+        `repos/${PRODUCT.repo}/${path}`,
+        '--method',
+        'POST',
+      ]);
+      if (posted.code !== 0) {
+        verify.rerun.failed = true;
+        save();
+      }
+      const what = single
+        ? `the ${PREQUEUE_JOB} job`
+        : 'the failed and cancelled jobs';
+      say(
+        `#${number} ${posted.code === 0 ? 'reran' : 'could not rerun'} ${what} of Draft checks run ${found.run}: it ended ${found.job.conclusion ?? 'without a result'} after the refresh`,
+      );
+      if (posted.code === 0)
+        deps.notify(
+          pull,
+          `The factory reran ${what} of Draft checks run ${found.run} for ${subject}: after the workflow refresh its ${PREQUEUE_JOB} ended ${found.job.conclusion ?? 'without a result'}, and Mergify requires it. Nothing to do unless it fails again.`,
+        );
+    } catch {
+      say(`#${number} could not check ${PREQUEUE_JOB}; will retry`);
+    }
+  }
 }
 
 const currentBase = (api: Api) =>
@@ -405,6 +859,11 @@ export function refreshWorkflows(deps: Deps): boolean {
       return true;
     }
     if (!SHA.test(state.base)) throw new Error('invalid recorded base SHA');
+    if (Object.keys(state.verify ?? {}).length) {
+      const limited = rateProblem(run);
+      if (limited) say(limited);
+      else verifyPrequeue(deps, run, api, state, save);
+    }
     if (state.base === base && !state.work.length) return true;
 
     // Restore any interrupted close before throttling, discovery or more closes.
@@ -448,10 +907,18 @@ export function refreshWorkflows(deps: Deps): boolean {
     if (workflows.length) {
       for (const { number } of pulls) {
         const work = state.work.find((entry) => entry.number === number);
+        const range = { before: state.base, after: base };
         if (work) {
           work.workflows = [...new Set([...work.workflows, ...workflows])];
+          work.range = {
+            before: work.range?.before ?? state.base,
+            after: base,
+          };
           delete work.notice;
-        } else state.work.push({ number, workflows });
+          // A push before this landing did not run its workflow: mark again.
+          delete work.draft;
+          delete work.lane;
+        } else state.work.push({ number, workflows, range });
       }
     }
     state.base = base;
@@ -460,8 +927,85 @@ export function refreshWorkflows(deps: Deps): boolean {
         delete state.closed[number];
     save();
 
+    // A draft is refreshed only once it is approved: its next push picks up
+    // the new workflow, and a reopen is a full Draft checks run (owner,
+    // 2026-12-23: only run CI when it is needed).
+    const unapprovedDraft = (number: number, isDraft: boolean, head: string) =>
+      isDraft && !deps.approved?.(number, head);
+    const kept: RefreshWork[] = [];
+    let changed = false;
+    const lane = new Set<number>();
+    for (const work of state.work) {
+      const listed = byNumber.get(work.number);
+      const inLane =
+        listed && !work.close
+          ? deps.fastLane?.(work.number, listed.headRefOid, listed.labels)
+          : false;
+      if (inLane === undefined && deps.fastLane) {
+        // Unknown this tick: no refresh, and asked again on the next.
+        lane.add(work.number);
+        kept.push(work);
+        continue;
+      }
+      if (listed && inLane) {
+        lane.add(work.number);
+        if (work.lane !== listed.headRefOid) {
+          work.lane = listed.headRefOid;
+          changed = true;
+          say(
+            `#${work.number} not refreshed: it is a fast-lane revert, and a reopen would restart its Draft checks`,
+          );
+        }
+        kept.push(work);
+        continue;
+      }
+      if (work.lane) {
+        delete work.lane;
+        changed = true;
+      }
+      if (listed && work.draft && listed.headRefOid !== work.draft) {
+        say(
+          `#${work.number} not refreshed: its push to ${listed.headRefOid.slice(0, 8)} picked up ${cause(work)}`,
+        );
+        changed = true;
+        continue;
+      }
+      if (
+        listed &&
+        !work.close &&
+        !work.notice &&
+        unapprovedDraft(work.number, listed.isDraft, listed.headRefOid) &&
+        work.draft !== listed.headRefOid
+      ) {
+        work.draft = listed.headRefOid;
+        changed = true;
+        say(
+          `#${work.number} not refreshed while it is an unapproved draft: its next push picks up ${cause(work)}`,
+        );
+      } else if (
+        listed &&
+        work.draft &&
+        !unapprovedDraft(work.number, listed.isDraft, listed.headRefOid)
+      ) {
+        delete work.draft;
+        changed = true;
+      }
+      kept.push(work);
+    }
+    state.work = kept;
+    if (changed) save();
     const batch = state.work
-      .filter((work) => !queued(byNumber.get(work.number) ?? {}))
+      .filter((work) => {
+        // A held pull request, a fast-lane revert or an unapproved draft
+        // takes no batch slot and no pull read.
+        const listed = byNumber.get(work.number);
+        return (
+          !listed ||
+          (!held(deps, listed, listed.headRefOid) &&
+            !lane.has(work.number) &&
+            !unapprovedDraft(work.number, listed.isDraft, listed.headRefOid))
+        );
+      })
       .slice(0, BATCH_SIZE);
     let ok = true;
     for (const work of batch) {

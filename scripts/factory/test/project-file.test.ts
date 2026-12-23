@@ -2,11 +2,12 @@ import { spawnSync } from 'node:child_process';
 import { rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { MAIN_RED_LABEL } from '../main-health.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
-import { loadProjectFile } from '../project-file.ts';
+import { FIELDS_WARNED_ENV, loadProjectFile } from '../project-file.ts';
 import {
   FACTORY,
   G6_EXEMPT,
@@ -15,6 +16,7 @@ import {
   PROJECT,
   TASK_PROJECT,
   USAGE_POLICY,
+  CHECK_REQUEST,
   needsG6Review,
 } from '../project.ts';
 import type { ProjectFile } from '../project-types.ts';
@@ -112,6 +114,20 @@ console.log(JSON.stringify([
   }
 });
 
+test('fleet spend publication is optional and the example declares the fixed home-relative file', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  expect(config.ops.fleetSpendReport).toBe('fleet/spend.json');
+  expect(loadProjectFile(PRODUCT_DIR).ops.fleetSpendReport).toBe(
+    'fleet/spend.json',
+  );
+  delete config.ops.fleetSpendReport;
+  const older = projectFixture(
+    testTempDir('project-before-fleet-spend-'),
+    stringify(config),
+  );
+  expect(loadProjectFile(older).ops.fleetSpendReport).toBeUndefined();
+});
+
 test('loads a declared queue gate into the operational hooks', () => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
   config.ops.queueGate = {
@@ -192,6 +208,47 @@ test.each([
     stringify(config),
   );
   expect(() => loadProjectFile(checkout)).toThrow(message);
+});
+
+test.each([
+  [
+    'trainPriority',
+    (config: ProjectFile) => config.product.labels.trainPriority,
+  ],
+  [
+    'releaseCritical',
+    (config: ProjectFile) => config.product.labels.releaseCritical,
+  ],
+  ['main-red', () => MAIN_RED_LABEL],
+])('rejects a queue priority label equal to %s', (_, same) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.product.labels.queuePriority = same(config);
+  const checkout = projectFixture(
+    testTempDir('project-queue-priority-'),
+    stringify(config),
+  );
+  expect(() => loadProjectFile(checkout)).toThrow(
+    'project.product.labels.queuePriority must differ from trainPriority, releaseCritical and main-red',
+  );
+});
+
+test('loads a project with or without a queue priority label', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  const declared = projectFixture(
+    testTempDir('project-queue-priority-'),
+    stringify(config),
+  );
+  expect(loadProjectFile(declared).product.labels.queuePriority).toBe(
+    'priority',
+  );
+  delete config.product.labels.queuePriority;
+  const undeclared = projectFixture(
+    testTempDir('project-queue-priority-'),
+    stringify(config),
+  );
+  expect(loadProjectFile(undeclared).product.labels.queuePriority).toBe(
+    undefined,
+  );
 });
 
 test.each([undefined, 'docs/team/role-notebooks'])(
@@ -343,9 +400,15 @@ test.each([
     'project.task.maxBuilderSessions must be integer',
   ],
   [
-    'nested unknown field',
-    (yaml: string) => yaml.replace(/^task:$/m, 'task:\n  unknownField: test'),
-    'project.task contains an unknown field',
+    'a known field that is invalid beside an unknown one',
+    (yaml: string) =>
+      yaml
+        .replace(/^task:$/m, 'task:\n  unknownField: test')
+        .replace(
+          /^ {2}maxBuilderSessions: .*$/m,
+          '  maxBuilderSessions: "six"',
+        ),
+    'project.task.maxBuilderSessions must be integer',
   ],
   [
     'invalid pattern',
@@ -396,6 +459,75 @@ test.each([
     },
     'project.ops.scheduled[0]',
   ],
+  ...(
+    [
+      ['a declared alert routed to the owner', { to: 'owner' }],
+      ['a declared alert kind with a space', { kind: 'stock low' }],
+      ['a declared alert with no interval', { everyMin: undefined }],
+      ['a declared alert of the hardware kinds', { kind: 'hw-psu-ac' }],
+    ] as const
+  ).map(
+    ([name, change]) =>
+      [
+        name,
+        (yaml: string) => {
+          const project = parse(yaml) as ProjectFile;
+          project.ops.watchProbes.unshift({
+            id: 'stock-alerts',
+            source: 'product',
+            entrypoint: 'scripts/ops/stock.ts',
+            alerts: [
+              JSON.parse(
+                JSON.stringify({
+                  kind: 'stock-low',
+                  to: 'lead',
+                  everyMin: 60,
+                  ...change,
+                }),
+              ),
+            ],
+          });
+          return stringify(project);
+        },
+        'project.ops.watchProbes[0]',
+      ] as [string, (yaml: string) => string, string],
+  ),
+  [
+    'one alert kind declared by two probes',
+    (yaml: string) => {
+      const project = parse(yaml) as ProjectFile;
+      for (const id of ['stock-a', 'stock-b'])
+        project.ops.watchProbes.unshift({
+          id,
+          source: 'product',
+          entrypoint: `scripts/ops/${id}.ts`,
+          alerts: [{ kind: 'disk-low', to: 'platform', everyMin: 60 }],
+        });
+      return stringify(project);
+    },
+    'project.ops.watchProbes alert kinds contains duplicate values',
+  ],
+  [
+    'declared alerts on a probe the factory runs by name',
+    (yaml: string) => {
+      const project = parse(yaml) as ProjectFile;
+      const hardware = project.ops.watchProbes.find(
+        ({ id }) => id === 'hardware',
+      )!;
+      hardware.alerts = [{ kind: 'disk-low', to: 'lead', everyMin: 60 }];
+      return stringify(project);
+    },
+    'project.ops.watchProbes hardware is run by the factory by name and cannot declare alerts',
+  ],
+  [
+    'an arbitrary fleet spend report path',
+    (yaml: string) =>
+      yaml.replace(
+        'fleetSpendReport: fleet/spend.json',
+        'fleetSpendReport: ../../private.json',
+      ),
+    'project.ops.fleetSpendReport',
+  ],
   [
     'a queue gate that reuses another hook ID',
     (yaml: string) => {
@@ -418,6 +550,238 @@ test.each([
   expect(result.status).toBe(1);
   expect(result.stdout).toBe('');
   expect(result.stderr).toContain(message);
+});
+
+// Fields the schema does not have where they stand: a check of the file
+// refuses them, and a job leaves them out and warns (issue 393).
+test.each([
+  [
+    'a declared alert with free text',
+    (project: ProjectFile) => {
+      project.ops.watchProbes.unshift({
+        id: 'stock-notes',
+        source: 'product',
+        entrypoint: 'scripts/ops/stock-notes.ts',
+        alerts: [
+          JSON.parse(
+            JSON.stringify({
+              kind: 'stock-noted',
+              to: 'lead',
+              everyMin: 60,
+              note: 'restock',
+            }),
+          ),
+        ],
+      });
+    },
+    'project.ops.watchProbes[0].alerts[0]',
+  ],
+  [
+    'declared alerts on the queue gate',
+    (project: ProjectFile) => {
+      project.ops.queueGate = {
+        id: 'queue-gate',
+        source: 'product',
+        entrypoint: 'scripts/ops/gate.ts',
+        alerts: [{ kind: 'stock-low', to: 'lead', everyMin: 60 }],
+      } as unknown as ProjectFile['ops']['queueGate'];
+    },
+    'project.ops.queueGate',
+  ],
+])(
+  'a check of the file refuses %s, which a job leaves out',
+  (_name, revise, path) => {
+    const project = parse(defaultProjectYaml()) as ProjectFile;
+    revise(project);
+    const checkout = projectFixture(
+      testTempDir('project-check-refuses-'),
+      stringify(project),
+    );
+    const check = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        cliPath,
+        'validate',
+        checkout,
+      ],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    expect(check.status).toBe(1);
+    expect(check.stderr).toContain(path + ' contains an unknown field');
+    const job = shellSettings(checkout);
+    expect(job.status).toBe(0);
+    expect(job.stderr).toContain(
+      `warning: this factory version does not know a field in ${path} and ignores it`,
+    );
+  },
+);
+
+// A project file as a later factory version may write it before this
+// installation runs that version (issue 393): with `future`, it has a new
+// section, a new field of a known section and a new field of an interval hook,
+// the second kind of scheduled hook (a oneOf branch of the schema).
+function futureProjectYaml(future: boolean) {
+  const project = parse(defaultProjectYaml()) as Record<string, unknown> &
+    ProjectFile;
+  project.ops.scheduled.unshift({
+    id: 'future-interval',
+    source: 'product',
+    entrypoint: 'scripts/ops/future.sh',
+    trigger: 'interval',
+    intervalSeconds: 600,
+    ...(future ? { futureHookField: 'hook' } : {}),
+  });
+  if (!future) return stringify(project);
+  return stringify({
+    ...project,
+    futureSection: { futureNested: 'section' },
+    task: { ...project.task, futureTaskField: true },
+  });
+}
+
+/** What a job's tick does first: load the settings, then run a command. */
+function tickSettings(checkout: string) {
+  return spawnSync(
+    'sh',
+    [
+      '-ec',
+      [
+        '. "$1/project-env.sh"',
+        'load_factory_project "$1"',
+        'printf "%s\\n" "$project_repo" "$project_report_id" "$project_retired_jobs"',
+        'node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" interval future-interval',
+      ].join('\n'),
+      'tick',
+      resolve(import.meta.dirname, '..'),
+    ],
+    {
+      env: { ...process.env, FACTORY_PRODUCT_DIR: checkout },
+      encoding: 'utf8',
+      timeout: 20_000,
+    },
+  );
+}
+
+test('a job goes on with fields this factory version does not know and reports them once per tick', () => {
+  const known = tickSettings(
+    projectFixture(testTempDir('project-known-'), futureProjectYaml(false)),
+  );
+  expect([known.status, known.stderr]).toEqual([0, '']);
+
+  const future = tickSettings(
+    projectFixture(testTempDir('project-future-'), futureProjectYaml(true)),
+  );
+  expect(future.status).toBe(0);
+  expect(future.stdout).toBe(known.stdout);
+  // The interval hook keeps intervalSeconds, which the other kind lacks.
+  expect(future.stdout.trimEnd().split('\n').at(-1)).toBe('600');
+  const lines = future.stderr.trimEnd().split('\n');
+  expect(lines).toHaveLength(1);
+  expect(lines[0]).toContain('refs/remotes/origin/main:.factory/project.yml (');
+  expect(lines[0]).toContain(
+    ': warning: this factory version does not know a field in project, project.ops.scheduled[0], project.task and ignores it',
+  );
+  // A field's name is project text, which a log line leaves out.
+  expect(lines[0]).not.toMatch(/future(Section|Nested|TaskField|HookField)/);
+});
+
+test('the warned commit an environment carries adds no shell settings field', () => {
+  const checkout = projectFixture(testTempDir('project-warned-env-'));
+  const fields = (value?: string) => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        cliPath,
+        'shell',
+      ],
+      {
+        env: {
+          ...process.env,
+          FACTORY_PRODUCT_DIR: checkout,
+          FACTORY_PROJECT_FIELDS_WARNED: value,
+        },
+        encoding: 'utf8',
+        timeout: 10_000,
+      },
+    );
+    expect([result.status, result.stderr]).toEqual([0, '']);
+    expect(result.stdout.split('\n')).toHaveLength(2);
+    return result.stdout.trimEnd().split('\t');
+  };
+  const plain = fields();
+  expect(plain[14]).toBe('-');
+  expect(fields('a\tb\nc')).toEqual(plain);
+  const commits = ['a'.repeat(40), 'b'.repeat(64)].join(',');
+  const warned = [...plain];
+  warned[14] = commits;
+  expect(fields(commits)).toEqual(warned);
+  // Only full SHAs pass, 40 or 64 hex digits.
+  expect(fields(`${'c'.repeat(41)},${commits},x\ty`)).toEqual(warned);
+});
+
+test('a reader leaves out the fields it does not know, and a check of the file rejects them', () => {
+  const checkout = projectFixture(
+    testTempDir('project-future-read-'),
+    futureProjectYaml(true),
+  );
+  const other = projectFixture(
+    testTempDir('project-future-other-'),
+    futureProjectYaml(true).replace(
+      'futureNested: section',
+      'futureNested: other',
+    ),
+  );
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const inherited = process.env[FIELDS_WARNED_ENV];
+  try {
+    const known = parse(futureProjectYaml(false));
+    expect(loadProjectFile(checkout)).toStrictEqual(known);
+    expect(loadProjectFile(checkout)).toStrictEqual(known);
+    // Once in a process, as in a job's tick.
+    expect(stderr.mock.calls).toHaveLength(1);
+    expect(String(stderr.mock.calls[0]![0])).toContain(
+      'does not know a field in project, project.ops.scheduled[0], project.task',
+    );
+    // Each project file once, when a process reads several of them.
+    expect(loadProjectFile(other)).toStrictEqual(known);
+    loadProjectFile(checkout);
+    loadProjectFile(other);
+    expect(stderr.mock.calls).toHaveLength(2);
+    expect(String(stderr.mock.calls[1]![0])).toContain(other);
+  } finally {
+    stderr.mockRestore();
+    if (inherited === undefined) delete process.env[FIELDS_WARNED_ENV];
+    else process.env[FIELDS_WARNED_ENV] = inherited;
+  }
+  expect(() =>
+    loadProjectFile(checkout, undefined, { unknownFields: 'reject' }),
+  ).toThrow('project contains an unknown field');
+
+  const validate = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      cliPath,
+      'validate',
+      checkout,
+    ],
+    { encoding: 'utf8', timeout: 10_000 },
+  );
+  expect(validate.status).toBe(1);
+  expect(validate.stderr).toContain('project contains an unknown field');
+
+  const nested = projectFixture(
+    testTempDir('project-future-nested-'),
+    defaultProjectYaml().replace(/^task:$/m, 'task:\n  unknownField: test'),
+  );
+  expect(() =>
+    loadProjectFile(nested, undefined, { unknownFields: 'reject' }),
+  ).toThrow('project.task contains an unknown field');
 });
 
 test('the real product file supplies task policy, review gates, reset config and operational declarations', () => {
@@ -444,8 +808,9 @@ test('the real product file supplies task policy, review gates, reset config and
 });
 
 test('every active operation resolves to a tracked product entrypoint', () => {
-  const { scheduled, watchProbes, operatorCommands } = OPS_HOOKS;
-  const declarations = [...scheduled, ...watchProbes];
+  const { scheduled, watchProbes, operatorCommands, testAreas } = OPS_HOOKS;
+  expect(testAreas?.id).toBe('test-areas');
+  const declarations = [...scheduled, ...watchProbes, testAreas!];
   expect(declarations.map(({ source }) => source)).toEqual(
     declarations.map(() => 'product'),
   );
@@ -600,7 +965,7 @@ test('loads the current project and its account-specific capacity settings', () 
   candidate.task.maxBuilderSessions = 12;
   candidate.task.maxBuilderSessionsWithoutAccount = {
     account: 'codex',
-    limit: 6,
+    limit: 18,
   };
   candidate.usage.weeklyPaceMarginPct = 15;
   candidate.usage.accounts = { codex: { endsAt: '2026-12-12T08:00:00Z' } };
@@ -637,11 +1002,10 @@ test.each([
     edit: (config: ProjectFile) => {
       config.task.maxBuilderSessionsWithoutAccount = {
         account: 'codex',
-        limit: config.task.maxBuilderSessions + 1,
+        limit: 0,
       };
     },
-    message:
-      'project.task.maxBuilderSessionsWithoutAccount.limit exceeds maxBuilderSessions',
+    message: 'project.task.maxBuilderSessionsWithoutAccount.limit must be >=',
   },
 ])('rejects bad capacity settings: $message', ({ edit, message }) => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
@@ -665,4 +1029,462 @@ test('refuses GitHub Actions as the app of the review gates check', () => {
   expect(() => loadProjectFile(checkout)).toThrow(
     'project.product.reviewGates.appId must not be GitHub Actions',
   );
+});
+
+test('accepts an optional factory.mergeQueue with optional freezeVariable and refuses invalid fields', () => {
+  const plain = loadProjectFile(
+    projectFixture(
+      testTempDir('project-factory-queue-none-'),
+      defaultProjectYaml(),
+    ),
+  );
+  expect(plain.factory.mergeQueue).toBeUndefined();
+  const valid = parse(defaultProjectYaml()) as ProjectFile;
+  const queue = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'FACTORY_MERGE_QUEUE',
+    value: 'mergify',
+    freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+  };
+  valid.factory.mergeQueue = queue;
+  expect(
+    loadProjectFile(
+      projectFixture(testTempDir('project-factory-queue-'), stringify(valid)),
+    ).factory.mergeQueue,
+  ).toEqual(queue);
+
+  const withoutFreeze = { ...queue };
+  delete (withoutFreeze as Partial<typeof queue>).freezeVariable;
+  valid.factory.mergeQueue = withoutFreeze;
+  expect(
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-factory-queue-nofreeze-'),
+        stringify(valid),
+      ),
+    ).factory.mergeQueue,
+  ).toEqual(withoutFreeze);
+
+  for (const [label, invalid] of [
+    ['missing-variable', { ...queue, variable: undefined }],
+    ['empty-freeze', { ...queue, freezeVariable: '' }],
+  ] as const) {
+    const bad = parse(defaultProjectYaml()) as unknown as {
+      factory: Record<string, unknown>;
+    };
+    bad.factory.mergeQueue = invalid;
+    expect(() =>
+      loadProjectFile(
+        projectFixture(
+          testTempDir(`project-factory-queue-bad-${label}-`),
+          stringify(bad),
+        ),
+      ),
+    ).toThrow('project.factory.mergeQueue');
+  }
+});
+
+test('accepts positive integer factory.branchUpdatesInFlight and factory.ciSlots and rejects invalid values', () => {
+  const valid = parse(defaultProjectYaml()) as ProjectFile;
+  valid.factory.branchUpdatesInFlight = 3;
+  valid.factory.ciSlots = 2;
+  const loaded = loadProjectFile(
+    projectFixture(testTempDir('project-factory-parallel-'), stringify(valid)),
+  );
+  expect(loaded.factory.branchUpdatesInFlight).toBe(3);
+  expect(loaded.factory.ciSlots).toBe(2);
+
+  for (const [field, bad] of [
+    ['branchUpdatesInFlight', 0],
+    ['branchUpdatesInFlight', -1],
+    ['branchUpdatesInFlight', 1.5],
+    ['ciSlots', 0],
+    ['ciSlots', '2'],
+  ] as const) {
+    const config = parse(defaultProjectYaml()) as unknown as {
+      factory: Record<string, unknown>;
+    };
+    config.factory[field] = bad;
+    const checkout = projectFixture(
+      testTempDir('project-factory-parallel-bad-'),
+      stringify(config),
+    );
+    expect(() => loadProjectFile(checkout)).toThrow(`project.factory.${field}`);
+  }
+});
+
+test('accepts optional review.sessions limits and rejects invalid bounds or unknown fields', () => {
+  const valid = parse(defaultProjectYaml()) as ProjectFile;
+  valid.review.sessions = { maxPerRole: 8, g5: 10, g6: 8 };
+  const loaded = loadProjectFile(
+    projectFixture(testTempDir('project-review-sessions-'), stringify(valid)),
+  );
+  expect(loaded.review.sessions).toEqual({ maxPerRole: 8, g5: 10, g6: 8 });
+
+  for (const [sessions, message, mode] of [
+    [{ maxPerRole: 0 }, 'project.review.sessions.maxPerRole', 'ignore'],
+    [{ g5: 100 }, 'project.review.sessions.g5', 'ignore'],
+    [{ g6: 1.5 }, 'project.review.sessions.g6', 'ignore'],
+    [{ g7: 8 }, 'project.review.sessions contains an unknown field', 'reject'],
+  ] as const) {
+    const config = parse(defaultProjectYaml()) as unknown as {
+      review: Record<string, unknown>;
+    };
+    config.review.sessions = sessions;
+    const checkout = projectFixture(
+      testTempDir('project-review-sessions-bad-'),
+      stringify(config),
+    );
+    // A job leaves out an unknown field; a check of the file refuses it.
+    expect(() =>
+      loadProjectFile(checkout, undefined, { unknownFields: mode }),
+    ).toThrow(message);
+  }
+});
+
+test('accepts optional workKinds and validates its rules and path regexes', () => {
+  const withKinds = parse(defaultProjectYaml()) as ProjectFile;
+  expect(withKinds.workKinds?.default).toBe('feature');
+  const loaded = loadProjectFile(
+    projectFixture(testTempDir('project-work-kinds-'), stringify(withKinds)),
+  );
+  expect(loaded.workKinds?.rules.map((r) => r.kind)).toContain('CI/tooling');
+
+  const withoutKinds = parse(defaultProjectYaml()) as ProjectFile;
+  delete withoutKinds.workKinds;
+  expect(
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-work-kinds-omitted-'),
+        stringify(withoutKinds),
+      ),
+    ).workKinds,
+  ).toBeUndefined();
+
+  const badRegex = parse(defaultProjectYaml()) as ProjectFile;
+  badRegex.workKinds = {
+    default: 'feature',
+    rules: [{ kind: 'docs', paths: [{ source: '[unclosed', flags: '' }] }],
+  };
+  expect(() =>
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-work-kinds-bad-rx-'),
+        stringify(badRegex),
+      ),
+    ),
+  ).toThrow('is not a valid regular expression');
+
+  const emptyRule = parse(defaultProjectYaml()) as unknown as {
+    workKinds: unknown;
+  };
+  emptyRule.workKinds = { default: 'feature', rules: [{ kind: 'docs' }] };
+  expect(() =>
+    loadProjectFile(
+      projectFixture(
+        testTempDir('project-work-kinds-empty-rule-'),
+        stringify(emptyRule),
+      ),
+    ),
+  ).toThrow('project.workKinds.rules[0]');
+});
+
+test('accepts queueGate.waitLimitMinutes and queueGate.maxCapacityWaitMinutes independently and rejects invalid values', () => {
+  for (const queueGate of [
+    { waitLimitMinutes: 30 },
+    { maxCapacityWaitMinutes: 90 },
+    { maxCapacityWaitMinutes: 0 },
+    { waitLimitMinutes: 20, maxCapacityWaitMinutes: 180 },
+  ]) {
+    const config = parse(defaultProjectYaml()) as ProjectFile;
+    config.queueGate = queueGate;
+    const loaded = loadProjectFile(
+      projectFixture(testTempDir('project-queue-gate-cfg-'), stringify(config)),
+    );
+    expect(loaded.queueGate).toEqual(queueGate);
+  }
+
+  for (const bad of [
+    { waitLimitMinutes: 0 },
+    { maxCapacityWaitMinutes: -1 },
+    { maxCapacityWaitMinutes: 1.5 },
+    { maxCapacityWaitMinutes: 10081 },
+  ]) {
+    const config = parse(defaultProjectYaml()) as Record<string, unknown>;
+    config.queueGate = bad;
+    const checkout = projectFixture(
+      testTempDir('project-queue-gate-cfg-bad-'),
+      stringify(config),
+    );
+    expect(() => loadProjectFile(checkout)).toThrow('project.queueGate');
+  }
+
+  // An unknown queueGate field: a check of the file refuses it, and a job's
+  // reader leaves it out beside the known fields (issue 393).
+  const config = parse(defaultProjectYaml()) as Record<string, unknown>;
+  config.queueGate = { waitLimitMinutes: 30, unknown: 1 };
+  const checkout = projectFixture(
+    testTempDir('project-queue-gate-cfg-unknown-'),
+    stringify(config),
+  );
+  expect(() =>
+    loadProjectFile(checkout, undefined, { unknownFields: 'reject' }),
+  ).toThrow('project.queueGate contains an unknown field');
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const inherited = process.env[FIELDS_WARNED_ENV];
+  try {
+    expect(loadProjectFile(checkout).queueGate).toStrictEqual({
+      waitLimitMinutes: 30,
+    });
+    expect(String(stderr.mock.calls[0]![0])).toContain('project.queueGate');
+  } finally {
+    stderr.mockRestore();
+    if (inherited === undefined) delete process.env[FIELDS_WARNED_ENV];
+    else process.env[FIELDS_WARNED_ENV] = inherited;
+  }
+});
+
+test('validates review.policy, watch.routes and task.urgentFastStart in project.yml', () => {
+  const valid = parse(defaultProjectYaml()) as Record<string, unknown>;
+  (valid.task as Record<string, unknown>).urgentFastStart = false;
+  (valid.review as Record<string, unknown>).policy = {
+    maxRounds: 2,
+    default: ['g6'],
+    guardedPathsFloor: true,
+    classes: [
+      {
+        name: 'settings',
+        paths: [{ source: '^\\.factory/', flags: '' }],
+        gates: [],
+      },
+      {
+        name: 'docs',
+        paths: [
+          { source: '^docs/', flags: '' },
+          { source: '\\.md$', flags: '' },
+        ],
+        gates: [],
+      },
+      {
+        name: 'code',
+        paths: [{ source: '^scripts/', flags: '' }],
+        gates: ['g6'],
+      },
+    ],
+  };
+  valid.watch = {
+    routes: {
+      'hw-cpu-pressure': { to: 'platform', everyMin: 120 },
+      'main-push-red': { everyMin: null, once: true },
+    },
+  };
+  const loaded = loadProjectFile(
+    projectFixture(testTempDir('project-policy-valid-'), stringify(valid)),
+    undefined,
+    { unknownFields: 'reject' },
+  );
+  expect(loaded.task.urgentFastStart).toBe(false);
+  expect(loaded.review.policy?.maxRounds).toBe(2);
+  expect(loaded.review.policy?.guardedPathsFloor).toBe(true);
+  expect(loaded.watch?.routes?.['hw-cpu-pressure']).toEqual({
+    to: 'platform',
+    everyMin: 120,
+  });
+
+  const badCases: [string, (cfg: Record<string, unknown>) => void][] = [
+    [
+      'unknown gate',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: 2,
+          default: ['g7'],
+          classes: [],
+        };
+      },
+    ],
+    [
+      'unknown gate',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: 2,
+          default: ['g6'],
+          classes: [
+            {
+              name: 'code',
+              paths: [{ source: '^scripts/', flags: '' }],
+              gates: ['g7'],
+            },
+          ],
+        };
+      },
+    ],
+    [
+      'must include every gate used by class code',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: 2,
+          default: ['g5'],
+          classes: [
+            {
+              name: 'code',
+              paths: [{ source: '^scripts/', flags: '' }],
+              gates: ['g5', 'g6'],
+            },
+          ],
+        };
+      },
+    ],
+    [
+      'duplicate values',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: null,
+          default: ['g5', 'g6'],
+          classes: [
+            {
+              name: 'docs',
+              paths: [{ source: '^docs/', flags: '' }],
+              gates: [],
+            },
+            {
+              name: 'docs',
+              paths: [{ source: '\\.md$', flags: '' }],
+              gates: [],
+            },
+          ],
+        };
+      },
+    ],
+    [
+      'unknown factory watch kind',
+      (cfg) => {
+        cfg.watch = { routes: { 'not-a-factory-kind': { to: 'log' } } };
+      },
+    ],
+    [
+      'project.task.urgentFastStart',
+      (cfg) => {
+        (cfg.task as Record<string, unknown>).urgentFastStart = 'yes';
+      },
+    ],
+    [
+      'project.review.policy.guardedPathsFloor',
+      (cfg) => {
+        (cfg.review as Record<string, unknown>).policy = {
+          maxRounds: 2,
+          default: ['g6'],
+          guardedPathsFloor: 'yes',
+          classes: [],
+        };
+      },
+    ],
+  ];
+  for (const [message, mutate] of badCases) {
+    const bad = parse(defaultProjectYaml()) as Record<string, unknown>;
+    mutate(bad);
+    const checkout = projectFixture(
+      testTempDir('project-policy-bad-'),
+      stringify(bad),
+    );
+    expect(() =>
+      loadProjectFile(checkout, undefined, { unknownFields: 'reject' }),
+    ).toThrow(message);
+  }
+});
+
+test('mainSafety.suiteRoots accepts folder roots and refuses bad suite names and roots', async () => {
+  const { validateProjectConfig } = await import('../project-file.ts');
+  const withRoots = (suiteRoots: unknown) => {
+    const config = parse(defaultProjectYaml()) as Record<string, unknown>;
+    config.mainSafety = { suiteRoots };
+    return () => validateProjectConfig(config, 'main');
+  };
+
+  expect(
+    withRoots({ web: ['apps/web/', 'packages/ui/'] })().mainSafety?.suiteRoots,
+  ).toEqual({ web: ['apps/web/', 'packages/ui/'] });
+  for (const bad of [
+    { web: ['packages/ui'] },
+    { web: ['../ui/'] },
+    { web: ['packages/./ui/'] },
+    { web: ['/abs/'] },
+    { web: [] },
+    { web: ['a/', 'a/'] },
+    { 'Bad name': ['apps/x/'] },
+    { '-x': ['apps/x/'] },
+    { ['a'.repeat(41)]: ['apps/x/'] },
+    { extra: ['apps/x'] },
+    { extra: ['../x/'] },
+    { extra: [] },
+    { extra: 'apps/x/' },
+    Object.fromEntries(
+      Array.from({ length: 31 }, (_, i) => [`s${i}`, ['apps/x/']]),
+    ),
+    { web: 'apps/web/' },
+  ])
+    expect(withRoots(bad), JSON.stringify(bad)).toThrow();
+});
+
+test('mainSafety.suiteRoots adds a suite a project names itself, checked like a built-in one', async () => {
+  const { validateProjectConfig } = await import('../project-file.ts');
+  const config = parse(defaultProjectYaml()) as Record<string, unknown>;
+  config.mainSafety = {
+    suiteRoots: { 'web-isolated': ['apps/web/src/'], web: ['apps/web/'] },
+  };
+  expect(validateProjectConfig(config, 'main').mainSafety?.suiteRoots).toEqual({
+    'web-isolated': ['apps/web/src/'],
+    web: ['apps/web/'],
+  });
+});
+
+test('the example project requests no checks, so every check runs as today', () => {
+  expect(CHECK_REQUEST).toBeNull();
+});
+
+test('loads a label check request with its required checks', () => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  config.checks = {
+    request: {
+      kind: 'label',
+      label: 'run-heavy',
+      checks: ['Heavy suite'],
+      alsoRequired: ['Draft checks'],
+      graceSeconds: 60,
+    },
+  };
+  const checkout = projectFixture(
+    testTempDir('project-check-request-'),
+    stringify(config),
+  );
+  expect(loadProjectFile(checkout).checks?.request).toEqual(
+    config.checks.request,
+  );
+});
+
+test.each([
+  [
+    'a label kind without a label',
+    { kind: 'label', checks: ['Heavy suite'] },
+    'project.checks.request needs a label for kind label',
+  ],
+  [
+    'a dispatch kind without a workflow',
+    { kind: 'dispatch', checks: ['Heavy suite'] },
+    'project.checks.request needs a workflow for kind dispatch',
+  ],
+  [
+    'an unknown kind',
+    { kind: 'comment', label: 'x', checks: ['Heavy suite'] },
+    'kind',
+  ],
+  ['no checks', { kind: 'label', label: 'x', checks: [] }, 'checks'],
+])('rejects a check request with %s', (_, request, message) => {
+  const config = parse(defaultProjectYaml()) as ProjectFile;
+  (config as { checks?: unknown }).checks = { request };
+  const checkout = projectFixture(
+    testTempDir('project-check-request-'),
+    stringify(config),
+  );
+  expect(() => loadProjectFile(checkout)).toThrow(message);
 });

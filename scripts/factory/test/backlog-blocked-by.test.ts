@@ -36,6 +36,7 @@ function world(
     failBlockers?: boolean;
     /** What the dependencies read returns, whatever the issue's blockers are. */
     respond?: (issue: number) => unknown;
+    remaining?: number;
   } = {},
 ) {
   const paths = factoryPaths({ FACTORY_HOME: testTempDir('shop-blocked-by-') });
@@ -63,6 +64,12 @@ function world(
   const run: Runner = (command, args) => {
     const path = args[1] ?? '';
     calls.push(path);
+    if (path === 'rate_limit')
+      return ok({
+        resources: {
+          core: { limit: 5000, remaining: options.remaining ?? 5000 },
+        },
+      });
     if (path.startsWith(`${endpoint}?state=open&`))
       return ok(issues.filter((one) => one.state === 'open').map(shape));
     if (path.startsWith(`${endpoint}?state=closed&`))
@@ -120,6 +127,18 @@ const waiting = (state: ReturnType<typeof current>, number: number) =>
   state.subjects[`issue:${number}`]?.fields.waiting_for_issues;
 
 describe('GitHub "blocked by" issue dependencies', () => {
+  test('backlog skips all issue reads below the shared quota floor and preserves its state', () => {
+    const quota = { remaining: 5000 };
+    const w = world([issue(20)], quota);
+    expect(w.sync().state.subjects['issue:20']?.state).toBe('open');
+    quota.remaining = 1999;
+    w.calls.length = 0;
+    const skipped = w.sync();
+    expect(skipped.ok).toBe(false);
+    expect(w.calls).toEqual(['rate_limit']);
+    expect(skipped.state.subjects['issue:20']?.state).toBe('open');
+    expect(skipped.state.collectors.backlog?.error).toContain('under 40%');
+  });
   test('an issue blocked only through GitHub waits for its open blocker', () => {
     const w = world([...blockers, issue(20, { blockedBy: [11, 12] })]);
     const { ok: collected, state } = w.sync();

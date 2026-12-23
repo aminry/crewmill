@@ -762,11 +762,27 @@ describe('a notice from one project of an installation with several', () => {
     return t.calls.find((call) => call[1] === 'send')![3];
   };
 
-  test('names its project when it goes to the desk, which all the projects share', () => {
+  test('names the project when it goes to its own desk', () => {
     expect(messageTo('lead', { FACTORY_PROJECT_ID: 'blog' })).toBe(
       '[blog] ACTION review-waiting pr:7',
     );
   });
+
+  test.each([
+    { team: 'sibling', role: 'lead' },
+    { role: 'lead' },
+    { team: PROJECT.team, role: 'platform' },
+  ])(
+    'refuses a stale or invalid lead row in a shared installation: %j',
+    (labels) => {
+      const t = setup({
+        env: { FACTORY_PROJECT_ID: 'shop' },
+        agents: [{ id: ID.lead, status: 'idle', labels }],
+      });
+      expect(t.send('lead', 'DECISION: decide rollout').code).toBe(1);
+      expect(t.calls.map((call) => call[1])).toEqual(['ls']);
+    },
+  );
 
   test('is left as it is for a builder or a reviewer, who belong to one project', () => {
     expect(messageTo('platform', { FACTORY_PROJECT_ID: 'blog' })).toBe(

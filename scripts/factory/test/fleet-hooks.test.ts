@@ -94,12 +94,12 @@ test.each([0, 1])(
   },
 );
 
-test('a missing declaration does not start the offline reporter', () => {
+test('a project with no host-offline declaration passes quietly without starting the reporter', () => {
   const { calls, run } = setup(0, false);
   const result = run('host-offline', '--write');
-  expect(result.status).toBe(1);
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
   expect(result.stdout).toBe('');
-  expect(result.stderr).toContain('host-offline product hook is missing');
   expect(existsSync(calls)).toBe(false);
 });
 

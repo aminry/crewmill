@@ -1,5 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { PRODUCT, RUNNER_CONFIG } from './project.ts';
+import { mainCIRuns } from './release-ci.ts';
 import type { Runner } from './runner.ts';
 import {
   hookRecord,
@@ -7,6 +8,7 @@ import {
   runWatchHook,
   type RunWatchHook,
 } from './watch-hook.ts';
+import { holdBudgetAlerts } from './actions-budget.ts';
 import { mergeBypassAlerts } from './mergify-hook.ts';
 import { quotaLines, type WatchState } from './watch-probes.ts';
 
@@ -28,7 +30,7 @@ export const watchSettings = {
   ciAddress: RUNNER_CONFIG.hosts[0]?.address ?? '',
 };
 
-const healthUrls = [PRODUCT.health.production, PRODUCT.health.staging].map(
+const healthUrls = Object.values(PRODUCT.health ?? {}).map(
   (url) => `https://${new URL(url).hostname}/api/health`,
 );
 
@@ -82,13 +84,14 @@ export function readWatchEvidence(
   state: WatchState,
   checkReachability: boolean,
   invoke: RunWatchHook = runWatchHook,
-): WatchEvidence | null {
+): WatchEvidence | null | undefined {
   const result = invoke('push-and-nightly', [
     resolve(dirname(state.stateFile)),
     state.now.toISOString(),
     JSON.stringify(watchSettings),
     checkReachability ? 'reachability' : 'push',
   ]);
+  if (!result) return undefined;
   if (result.code !== 0) return null;
   const evidence = hookRecord(result.stdout);
   if (
@@ -116,17 +119,55 @@ export function readWatchEvidence(
   };
 }
 
+/** Report push failures since the last green run for products without a watch hook. */
+function mainPushLines(run: Runner): string[] | null {
+  const runs = mainCIRuns(
+    run,
+    {
+      repo: PRODUCT.repo,
+      base: PRODUCT.base,
+      workflow: PRODUCT.workflows.ci,
+    },
+    'push',
+  );
+  if (!runs) return null;
+  const lines: string[] = [];
+  for (const item of runs.sort(
+    (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+  )) {
+    if (item.status !== 'completed') continue;
+    if (item.conclusion === 'success') break;
+    if (
+      ['failure', 'timed_out', 'startup_failure'].includes(
+        item.conclusion ?? '',
+      )
+    )
+      lines.push(
+        `ACTION main-push-red run:${item.id} failed 0 landings since the last green run: unknown`,
+      );
+  }
+  return lines;
+}
+
 interface Options {
   all?: boolean;
   kinds?: ReadonlySet<string>;
   hardware?: (externalAnswered: boolean, urls?: readonly string[]) => string[];
   fallback?: (failure: MainPushFailure) => string[];
+  /**
+   * Whether to hold a run's alert because its only failure is the Actions
+   * budget or artifact quota (actions-budget.ts), and the incident's lines.
+   */
+  budget?: {
+    hold: (kind: string, id: number) => boolean;
+    lines: () => string[];
+  };
 }
 
 export function watchOperations(
   run: Runner,
   state: WatchState,
-  { all, kinds, hardware, fallback }: Options,
+  { all, kinds, hardware, fallback, budget }: Options,
   getEvidence = readWatchEvidence,
   readBypass = (state: WatchState) =>
     mergeBypassAlerts(
@@ -139,7 +180,26 @@ export function watchOperations(
     !!all ||
     !!kinds?.has('health-not-ok') ||
     !!kinds?.has('ci-host-unreachable');
-  const evidence = getEvidence(state, checkReachability);
+  const read = getEvidence(state, checkReachability);
+  // Held before anything reads it: a held push to main opens no revert.
+  const evidence = read && budget ? holdBudgetAlerts(read, budget.hold) : read;
+  const pushed =
+    evidence === undefined && (!kinds || kinds.has('main-push-red'))
+      ? mainPushLines(run)
+      : undefined;
+  const main =
+    pushed === undefined
+      ? (evidence?.main.lines ?? [])
+      : pushed && budget
+        ? holdBudgetAlerts(
+            {
+              main: { lines: pushed, failures: [] },
+              reviewGates: [],
+              nightly: [],
+            },
+            budget.hold,
+          ).main.lines
+        : pushed;
   const bypass =
     all ||
     !kinds ||
@@ -152,13 +212,19 @@ export function watchOperations(
     ...(evidence?.reachability ?? []),
     ...quotaLines(run),
     ...(evidence?.staging ?? []),
-    ...(evidence?.main.lines ?? []),
+    ...(main ?? []),
     ...(fallback && evidence ? evidence.main.failures.flatMap(fallback) : []),
     ...(evidence?.reviewGates ?? []),
+    ...(budget ? budget.lines() : []),
   ];
   const bypassLines = bypass ? readBypass(state) : [];
   return {
-    failed: !evidence,
+    error:
+      evidence === null
+        ? 'Push and nightly hook failed'
+        : main === null
+          ? 'Main push CI could not be read'
+          : undefined,
     bypassFailed: bypassLines === null,
     lines: [
       ...lines,

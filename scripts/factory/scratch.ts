@@ -6,7 +6,7 @@
 // and not just named like one.
 import { FACTORY_SCRATCH } from './project-bootstrap.ts';
 import { legacyScratches } from './legacy-installation.ts';
-import { FACTORY_PATHS, PRODUCT } from './project.ts';
+import { FACTORY_PATHS } from './project.ts';
 import {
   lstatSync,
   mkdirSync,
@@ -20,7 +20,19 @@ import { dirname, isAbsolute, join, normalize } from 'node:path';
 
 /** The marker's name; a file of this name and text is what makes a folder a scratch root. */
 export const MARKER = '.factory-scratch-root';
-export const MARKER_TEXT = `${PRODUCT.name} factory scratch root.\nThe scratch sweep deletes unused folders directly inside this one, and nothing outside it. Remove this file and the sweep refuses to look here.\n`;
+const MARKER_NOTICE =
+  'The scratch sweep deletes unused folders directly inside this one, and nothing outside it. Remove this file and the sweep refuses to look here.\n';
+export const MARKER_TEXT = `Crewmill scratch root.\n${MARKER_NOTICE}`;
+const LEGACY_MARKER_SUFFIX = ` factory scratch root.\n${MARKER_NOTICE}`;
+
+function isScratchMarker(text: string): boolean {
+  if (text === MARKER_TEXT) return true;
+  if (!text.endsWith(LEGACY_MARKER_SUFFIX)) return false;
+  // Earlier releases used a project's name. Permit a single printable name
+  // and require the rest of the historical marker verbatim.
+  const name = text.slice(0, -LEGACY_MARKER_SUFFIX.length);
+  return name.trim().length > 0 && !/[\p{C}\p{Zl}\p{Zp}]/u.test(name);
+}
 
 /** Where the root is by default: the user's own cache, never a shared temp folder. */
 export function scratchRoots(home: string) {
@@ -48,6 +60,8 @@ export interface RootCheck {
   home: string;
   /** The factory's own checkout: a root holding it, or inside it, is refused. */
   repo?: string;
+  /** Additional checkouts to protect by their paths and real paths. */
+  protectedRepos?: readonly string[];
   /** Folders that are never a root; tests name more, the default is `SHARED`. */
   shared?: readonly string[];
 }
@@ -58,13 +72,13 @@ export interface RootCheck {
  */
 export function rootFault(
   root: string,
-  { uid, home, repo, shared = SHARED }: RootCheck,
+  { uid, home, repo, protectedRepos, shared = SHARED }: RootCheck,
 ): 'missing' | string | null {
   if (!isAbsolute(root) || normalize(root) !== root || root.endsWith('/'))
     return 'the scratch root is not a normal absolute path';
   // Judged by its name first: a forbidden folder that does not exist (such as
   // /private/var/tmp on Linux) is refused, never `missing` and so never made.
-  const lexical = forbidden(root, { home, repo, shared });
+  const lexical = forbidden(root, { home, repo, protectedRepos, shared });
   if (lexical) return lexical;
   let found;
   try {
@@ -87,7 +101,7 @@ export function rootFault(
   }
   // The same again by real path: a link or a moved folder may lead there.
   for (const path of [real]) {
-    const fault = forbidden(path, { home, repo, shared });
+    const fault = forbidden(path, { home, repo, protectedRepos, shared });
     if (fault) return fault;
   }
   try {
@@ -112,7 +126,7 @@ export function rootFault(
     }
     if (!marker.isFile() || marker.uid !== uid)
       return 'the scratch root has no marker file of its own';
-    if (readFileSync(markerPath, 'utf8') !== MARKER_TEXT)
+    if (!isScratchMarker(readFileSync(markerPath, 'utf8')))
       return 'the scratch root’s marker is not the factory’s';
   } catch {
     return 'the scratch root has no marker file';
@@ -132,10 +146,17 @@ function within(folder: string, path: string) {
  */
 function forbidden(
   path: string,
-  { home, repo, shared = SHARED }: Pick<RootCheck, 'home' | 'repo' | 'shared'>,
+  {
+    home,
+    repo,
+    protectedRepos = [],
+    shared = SHARED,
+  }: Pick<RootCheck, 'home' | 'repo' | 'protectedRepos' | 'shared'>,
 ): string | null {
   const homes = [home, realpathOr(home)];
-  const repos = repo ? [repo, realpathOr(repo)] : [];
+  const repos = [...(repo ? [repo] : []), ...protectedRepos].flatMap(
+    (folder) => [folder, realpathOr(folder)],
+  );
   if (shared.includes(path) || homes.some((one) => within(one, path)))
     return 'the scratch root is a shared or home folder';
   if (repos.some((one) => within(one, path) || within(path, one)))

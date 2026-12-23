@@ -45,34 +45,39 @@ export function readPlans(directory: string): Plan[] {
 export const needsG6 = (labels: readonly string[]): boolean =>
   labelsNeedG6(labels);
 
+export const PROJECT_CONFIG_PATH = '.factory/project.yml';
+
+/**
+ * Whether a single-file `.factory/project.yml` edit at `head` still needs G6
+ * according to the product's optional `guarded-config` exact-blob comparison.
+ * Absent, unreadable, or failing commands fail closed (`true`).
+ */
+export function guardedConfig(head?: string): boolean {
+  if (!head || !/^[a-f0-9]{40}$/.test(head)) return true;
+  // The optional project command checks its own exact-head comparison.
+  // Older projects still require the path's original review.
+  try {
+    const yaml = createRequire(import.meta.url).resolve('yaml');
+    return (
+      readInput<unknown>('guarded-config', [
+        PRODUCT.repo,
+        PRODUCT.base,
+        head,
+        yaml,
+      ]) !== false
+    );
+  } catch {
+    return true;
+  }
+}
+
 export function guardedPaths(files: string[], head?: string): boolean {
   if (!files.length) return false;
   const guarded = readInput<unknown>('guarded-paths', files);
   if (typeof guarded !== 'boolean')
     throw new Error('Invalid project review-path verdict');
-  if (
-    guarded &&
-    files.length === 1 &&
-    files[0] === '.factory/project.yml' &&
-    head &&
-    /^[a-f0-9]{40}$/.test(head)
-  ) {
-    // The optional project command checks its own exact-head comparison.
-    // Older projects still require the path's original review.
-    try {
-      const yaml = createRequire(import.meta.url).resolve('yaml');
-      return (
-        readInput<unknown>('guarded-config', [
-          PRODUCT.repo,
-          PRODUCT.base,
-          head,
-          yaml,
-        ]) !== false
-      );
-    } catch {
-      return true;
-    }
-  }
+  if (guarded && files.length === 1 && files[0] === PROJECT_CONFIG_PATH)
+    return guardedConfig(head);
   return guarded;
 }
 

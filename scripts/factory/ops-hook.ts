@@ -8,7 +8,7 @@ import {
   defaultBranch,
   gitEnvironment,
 } from './project-bootstrap.ts';
-import type { WatchProbe } from './project-types.ts';
+import type { OpsHook } from './project-types.ts';
 
 export interface OpsCheckout {
   product: string;
@@ -364,7 +364,7 @@ function advanceUnderUpdateLock(
 }
 
 function operationLaunch(
-  hook: WatchProbe,
+  hook: OpsHook,
   checkout: OpsCheckout,
   args: readonly string[],
   factoryHome?: string,
@@ -408,7 +408,7 @@ function operationLaunch(
 
 /** Start a declared operation which needs acknowledgements from the factory. */
 export function startOpsHook(
-  hook: WatchProbe,
+  hook: OpsHook,
   checkout: OpsCheckout,
   args: readonly string[],
   factoryHome: string,
@@ -423,7 +423,7 @@ export function startOpsHook(
 
 /** Run a declared operation in a separate process from the reviewed product checkout. */
 export function runOpsHook(
-  hook: WatchProbe,
+  hook: OpsHook,
   checkout: OpsCheckout,
   args: readonly string[],
   options: {

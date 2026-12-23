@@ -320,7 +320,7 @@ const idOrNull = (value: unknown): value is number | null =>
   value === null || positiveId(value);
 
 /** The closed draft's checked members, read from GitHub. Throws when unverified. */
-function readTestedMembers(run: Runner, number: number): number[] {
+export function readTestedMembers(run: Runner, number: number): number[] {
   const read = <T>(path: string, ...flags: string[]) =>
     json<T>(run, 'gh', ['api', ...flags, `repos/${PRODUCT.repo}/${path}`]);
   const pull = <T extends QueuePull>(asked: number) => {
@@ -412,16 +412,78 @@ function verifyMembers(
   return members;
 }
 
+/** `#1`, `#1 and #2`, `#1, #2 and #3`. */
+const numbered = (numbers: number[]) =>
+  numbers
+    .map((one) => `#${one}`)
+    .join(', ')
+    .replace(/, (#\d+)$/, ' and $1');
+
+/**
+ * The owner's message for a pull request Mergify dequeued. With `batch`, the
+ * draft checked it with those members, and Mergify split the batch and blamed
+ * it without testing it alone.
+ */
+export function dequeueMessage({
+  member,
+  draft,
+  jobs,
+  flake,
+  run,
+  batch,
+}: {
+  member: number | null;
+  draft: number;
+  jobs: string[];
+  flake: number | null;
+  run: number | null;
+  batch?: number[];
+}): string {
+  const who = member ? `#${member}` : 'a pull request (members unknown)';
+  const failed = batch?.length
+    ? `${who} after splitting batch queue draft #${draft}, which checked it with ${numbered(batch)}: the batch failed in ${jobs.join(', ')}`
+    : `${who}: queue draft #${draft} failed in ${jobs.join(', ')}`;
+  return `Mergify dequeued ${failed}${flake === null ? '' : `; matches flaky issue #${flake}`}${
+    run ? `. Run: https://github.com/${PRODUCT.repo}/actions/runs/${run}` : ''
+  }.${member ? ' The failing tests are on the pull request.' : ''}${
+    batch?.length
+      ? ' It was not tested alone: if the change cannot reach those tests, treat them as a flake.'
+      : ''
+  }`;
+}
+
+/** A batch list is other pull requests than the blamed member, each once. */
+function validBatch(
+  batch: unknown,
+  member: unknown,
+): batch is number[] | undefined {
+  if (batch === undefined) return true;
+  return (
+    positiveId(member) &&
+    list(batch, positiveId) &&
+    batch.length > 0 &&
+    batch.length < 128 &&
+    new Set(batch).size === batch.length &&
+    !batch.includes(member)
+  );
+}
+
 function routedReply(
   event: Record<string, unknown>,
   context: ReturnType<typeof queueContext>,
   notify: QueueNotify,
+  skipDequeue?: ReadonlySet<string>,
+  recover?: (
+    member: number,
+    draft: number,
+    run: number | null,
+  ) => boolean | null,
 ) {
   const { notice } = event;
   if (!isRecord(notice)) throw new Error('invalid queue notice');
   const { member } = notice;
   if (event.type === 'dequeue') {
-    const { draft, flake, jobs, repeated, run } = notice;
+    const { draft, flake, jobs, repeated, run, batch } = notice;
     if (
       !idOrNull(member) ||
       !positiveId(draft) ||
@@ -431,16 +493,33 @@ function routedReply(
       !jobs.length ||
       jobs.length > 100 ||
       typeof repeated !== 'boolean' ||
+      !validBatch(batch, member) ||
       !list(event.receipts, isRole) ||
       (member === null
         ? context.drafts[draft]?.length
         : !context.drafts[draft]?.includes(member))
     )
       throw new Error('invalid dequeue notice');
-    const message = `Mergify dequeued ${member ? `#${member}` : 'a pull request (members unknown)'}: queue draft #${draft} failed in ${jobs.join(', ')}${flake === null ? '' : `; matches flaky issue #${flake}`}${
-      run ? `. Run: https://github.com/${PRODUCT.repo}/actions/runs/${run}` : ''
-    }.${member ? ' The failing tests are on the pull request.' : ''}`;
+    if (member !== null && skipDequeue?.has(`${draft}:${member}`))
+      return { receipts: event.receipts, failedRoles: [] };
+    // Only members the factory recorded for the draft are named. A partner
+    // Mergify landed before a late verification is not among them: the owner
+    // then gets the plain message, never none.
+    const named =
+      batch?.every((one) => context.drafts[draft]?.includes(one)) === true;
+    const message = dequeueMessage({
+      member,
+      draft,
+      jobs,
+      flake,
+      run,
+      ...(named ? { batch } : {}),
+    });
     const receipts = event.receipts;
+    const recovered =
+      member === null ? null : (recover?.(member, draft, run) ?? null);
+    if (recovered !== null)
+      return { receipts, failedRoles: recovered ? [] : ['lead'] };
     const failedRoles = notifyDequeue(
       notify,
       member === null ? [] : (context.owners[member] ?? []),
@@ -491,6 +570,8 @@ export async function readRedReport(
   write: boolean,
   state: FactoryState,
   notify: QueueNotify,
+  skipDequeue?: ReadonlySet<string>,
+  recover?: import('./pr-recovery.ts').RecoverPull,
 ): Promise<PassResult> {
   const { root } = paths;
   const hook = scheduled('mergify-red');
@@ -579,7 +660,26 @@ export async function readRedReport(
           }
           await send(child, posted);
         } else {
-          await send(child, routedReply(event, stateForHook, notify));
+          await send(
+            child,
+            routedReply(
+              event,
+              stateForHook,
+              notify,
+              skipDequeue,
+              (member, draft, run) => {
+                const head = state.subjects[`pr:${member}`]?.sha;
+                return head && recover
+                  ? recover({
+                      repo: PRODUCT.repo,
+                      number: member,
+                      head,
+                      notice: { kind: 'red', draft, run },
+                    })
+                  : null;
+              },
+            ),
+          );
         }
       }
     }

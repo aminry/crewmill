@@ -13,8 +13,9 @@ import {
   type SafetyGitHub,
   type Spec,
 } from '../main-safety-github.ts';
-import { redIssues } from '../main-safety-report.ts';
+import { flakyIssues, redIssues } from '../main-safety-report.ts';
 import { mainSafetyTick } from '../main-safety.ts';
+import { PRODUCT } from '../project.ts';
 
 const session = 'a1234567-a123-a123-a123-a12345678912';
 
@@ -27,6 +28,8 @@ interface World {
   result: (spec: Spec, index: number) => Outcome;
   diagnosed: number;
   issues?: RedIssue[];
+  /** Optional `git log --format=%H base..head -- file` results. */
+  touching?: (base: string, head: string, file: string) => string[] | null;
 }
 
 /** Drives the real tick until it is done with the newest run. */
@@ -49,10 +52,20 @@ function world(given: World) {
   );
   const position = (sha: string) =>
     given.commits.findIndex((commit) => commit.sha === sha);
-  const replays: { sha: string; specs: Spec[] }[] = [];
+  const replays: {
+    id: number;
+    forRun: number;
+    sha: string;
+    specs: Spec[];
+    at: number;
+  }[] = [];
+  let now = Date.parse('2026-12-16T00:00:00Z');
   const github: SafetyGitHub = {
     fullRuns: vi.fn(() => [...given.runs]),
+    releaseRuns: vi.fn(() => []),
+    covers: vi.fn(() => false),
     startFull: vi.fn(() => true),
+    canStartFull: vi.fn(() => true),
     cancelFull: vi.fn(() => true),
     history: vi.fn(() => given.commits),
     skipped: vi.fn(() => []),
@@ -64,21 +77,39 @@ function world(given: World) {
       merge_commit_sha: commit.sha,
       body: `<!-- factory-owner: ${session} -->\n<!-- factory-owner-role: frontend-a -->`,
       user: { login: 'builder', type: 'User' },
-      base: { ref: 'main', repo: { full_name: 'o/r' } },
-      head: { ref: 'b', sha: commit.sha, repo: { full_name: 'o/r' } },
+      base: { ref: 'main', repo: { full_name: PRODUCT.repo } },
+      head: { ref: 'b', sha: commit.sha, repo: { full_name: PRODUCT.repo } },
     })),
     failures: vi.fn((id) => given.failures[id] ?? null),
-    startReplay: vi.fn((_, sha, specs) => {
-      replays.push({ sha, specs });
+    startReplay: vi.fn((forRun, sha, specs) => {
+      replays.push({ id: replays.length + 1, forRun, sha, specs, at: now });
       return true;
     }),
-    replay: vi.fn((_, sha) => ({
-      ...given.runs[0]!,
-      id: replays.length,
-      head_sha: sha,
-      status: 'completed',
-      conclusion: 'success',
-    })),
+    replay: vi.fn((forRun, sha, after, exclude, passingAfter = after) => {
+      const match = [...replays]
+        .reverse()
+        .find(
+          (entry) =>
+            entry.forRun === forRun &&
+            entry.sha === sha &&
+            !exclude?.includes(entry.id) &&
+            entry.at >= Math.min(after, passingAfter),
+        );
+      if (!match) return undefined;
+      return {
+        ...given.runs[0]!,
+        id: match.id,
+        display_title: `Main CI safety replay at ${sha} for ${forRun}`,
+        head_sha: sha,
+        created_at: new Date(match.at).toISOString(),
+        status: 'completed',
+        conclusion: 'success',
+      };
+    }),
+    touchingLandings: vi.fn(
+      (base: string, head: string, file: string) =>
+        given.touching?.(base, head, file) ?? [],
+    ),
     outcomes: vi.fn((id: number, specs: Spec[]) => {
       const { sha } = replays[id - 1]!;
       return specs.map((spec) => given.result(spec, position(sha)));
@@ -92,7 +123,9 @@ function world(given: World) {
   const notify = vi.fn<Parameters<typeof mainSafetyTick>[0]['notify']>(
     () => true,
   );
-  let now = Date.parse('2026-12-16T00:00:00Z');
+  const revert = vi.fn<
+    NonNullable<Parameters<typeof mainSafetyTick>[0]['revert']>
+  >(() => ({ done: true, lines: [] }));
   const tick = () => {
     now += 4 * 60_000;
     mainSafetyTick({
@@ -100,6 +133,7 @@ function world(given: World) {
       now: new Date(now),
       github,
       releaseHold: () => null,
+      revert,
       notify,
       owner: () => 'frontend-a',
       out: () => {},
@@ -123,7 +157,18 @@ function world(given: World) {
           .split('\n')
           .map((line) => JSON.parse(line) as Record<string, unknown>)
       : [];
-  return { github, notify, told, events, replays, tick, settle, state, paths };
+  return {
+    github,
+    notify,
+    revert,
+    told,
+    events,
+    replays,
+    tick,
+    settle,
+    state,
+    paths,
+  };
 }
 
 // Runs, first-parent landings and failing tests as they were on main from
@@ -167,7 +212,7 @@ const file = (spec: Spec) => spec.file.slice(spec.file.lastIndexOf('/') + 1);
 // product's specs on these commits.
 const broke: Record<string, number> = {
   'editor-clipboard-paste.spec.ts': 4432,
-  'editor-drawing-lock.spec.ts': 4407,
+  'editor-page-lock.spec.ts': 4407,
   'soft-site-pages.spec.ts': 4548,
 };
 
@@ -266,7 +311,7 @@ describe('per-test attribution on the safety net history', () => {
       issues: [
         {
           number: 4505,
-          title: 'Pasting Mermaid text in Firefox never opens the panel',
+          title: 'Pasting Markdown text in Firefox never opens the panel',
           body: 'editor-clipboard-paste.spec.ts:27',
           labels: ['flaky'],
         },
@@ -277,10 +322,10 @@ describe('per-test attribution on the safety net history', () => {
     const builders = h.told().filter(([role]) => role === 'frontend-a');
     expect(builders).toHaveLength(2);
     expect(builders[0]![1]).toContain(`#4407 at ${sha(4407)}`);
-    expect(builders[0]![1]).toContain('editor-drawing-lock.spec.ts [webkit]');
-    expect(builders[0]![1]).toContain('editor-drawing-lock.spec.ts [firefox]');
+    expect(builders[0]![1]).toContain('editor-page-lock.spec.ts [webkit]');
+    expect(builders[0]![1]).toContain('editor-page-lock.spec.ts [firefox]');
     expect(builders[1]![1]).toContain(`#4432 at ${sha(4432)}`);
-    expect(builders[1]![1]).toContain('pasted Mermaid text');
+    expect(builders[1]![1]).toContain('pasted Markdown text');
     expect(builders[1]![1]).toContain('Open issues naming them: #4505.');
     expect(h.github.comment).toHaveBeenCalledExactlyOnceWith(
       4505,
@@ -412,6 +457,69 @@ describe('per-test attribution', () => {
       ['lead', expect.stringContaining('had not reported it')],
     ]);
     expect(h.events()).toEqual([]);
+    expect(h.revert).not.toHaveBeenCalled();
+  });
+
+  test('a baseline failure stays already known: one comment on its flaky issue and no revert', () => {
+    const h = world({
+      runs: [red(202, 6), red(201, 2, 'success')],
+      commits: main,
+      failures: { 202: [named('a'), named('b')] },
+      diagnosed: 201,
+      result: from({ a: 1, b: 1 }),
+      issues: [
+        {
+          number: 88,
+          title: 'Flaky boards spec',
+          body: 'boards.spec.ts fails intermittently',
+          labels: ['flaky'],
+        },
+        {
+          number: 89,
+          title: 'Non-flaky boards issue',
+          body: 'boards.spec.ts "a"',
+          labels: ['bug'],
+        },
+      ],
+    });
+    h.settle();
+
+    expect(h.revert).not.toHaveBeenCalled();
+    expect(h.events()).toEqual([]);
+    expect(h.github.comment).toHaveBeenCalledExactlyOnceWith(
+      88,
+      expect.stringContaining('<!-- factory-main-safety: run 202 known -->'),
+    );
+    const posted = vi.mocked(h.github.comment).mock.calls[0]![1];
+    expect(posted).toContain('already known');
+    expect(posted).toContain('No revert is opened.');
+    expect(posted).toContain('`a`');
+    expect(posted).toContain('`b`');
+  });
+
+  test('an already-failing test from the previous full run posts one comment on its flaky issue and no revert', () => {
+    const h = world({
+      runs: [red(203, 4), red(202, 2), red(201, 1, 'success')],
+      commits: main,
+      failures: { 202: [named('old')], 203: [named('old')] },
+      diagnosed: 202,
+      result: from({}),
+      issues: [
+        {
+          number: 88,
+          title: 'Flaky boards spec',
+          body: 'boards.spec.ts',
+          labels: ['flaky'],
+        },
+      ],
+    });
+    h.settle();
+
+    expect(h.revert).not.toHaveBeenCalled();
+    expect(h.github.comment).toHaveBeenCalledExactlyOnceWith(
+      88,
+      expect.stringContaining('<!-- factory-main-safety: run 203 known -->'),
+    );
   });
 
   test('a test that does not reproduce is listed, while its neighbour is traced', () => {
@@ -655,7 +763,7 @@ describe('per-test attribution', () => {
     for (let n = 0; n < 9 && h.state().diagnosed < 202; n++) h.tick();
 
     expect(h.told()[0]![1]).toContain('A later full run passed.');
-    expect(h.told()[0]![1]).not.toContain('within 15 minutes');
+    expect(h.told()[0]![1]).not.toContain('within 60 minutes');
   });
 
   test('a later red run that is silent about a test is not a pass', () => {
@@ -668,7 +776,7 @@ describe('per-test attribution', () => {
     });
     for (let n = 0; n < 9 && h.state().diagnosed < 202; n++) h.tick();
 
-    expect(h.told()[0]![1]).toContain('within 15 minutes');
+    expect(h.told()[0]![1]).toContain('within 60 minutes');
     expect(h.told()[0]![1]).not.toContain('A later full run passed.');
   });
 
@@ -682,7 +790,7 @@ describe('per-test attribution', () => {
     });
     for (let n = 0; n < 9 && h.state().diagnosed < 202; n++) h.tick();
 
-    expect(h.told()[0]![1]).toContain('within 15 minutes');
+    expect(h.told()[0]![1]).toContain('within 60 minutes');
   });
 
   test('a refused notice is retried without repeating what was delivered', () => {
@@ -1018,6 +1126,268 @@ describe('per-test attribution', () => {
       ['frontend-a', expect.stringContaining(`#1003 at ${at(3)}`)],
     ]);
   });
+
+  test('passing base replay plus one touching landing per spec gives three attributions and queues reverts', () => {
+    // Replays the live case: 4 failing WebKit/Firefox specs across 3 spec files,
+    // base passes, and exactly one landing in base..head touched each spec file.
+    const specA1: Spec = {
+      suite: 'e2e',
+      file: 'apps/web/e2e/local/alpha.spec.ts',
+      project: 'local-webkit',
+      test: 'alpha webkit',
+    };
+    const specA2: Spec = {
+      suite: 'e2e',
+      file: 'apps/web/e2e/local/alpha.spec.ts',
+      project: 'local-firefox',
+      test: 'alpha firefox',
+    };
+    const specB: Spec = {
+      suite: 'e2e',
+      file: 'apps/web/e2e/local/beta.spec.ts',
+      project: 'local-webkit',
+      test: 'beta webkit',
+    };
+    const specC: Spec = {
+      suite: 'e2e',
+      file: 'apps/web/e2e/local/gamma.spec.ts',
+      project: 'local-firefox',
+      test: 'gamma firefox',
+    };
+    const rangeCommits: Commit[] = [
+      {
+        sha: 'e9f8909aa'.padEnd(40, '0'),
+        tree: '1'.repeat(40),
+        pull: 6290,
+        time: 1,
+      },
+      {
+        sha: 'a62970000'.padEnd(40, '0'),
+        tree: '2'.repeat(40),
+        pull: 9297,
+        time: 2,
+      },
+      {
+        sha: 'b62980000'.padEnd(40, '0'),
+        tree: '3'.repeat(40),
+        pull: 6298,
+        time: 3,
+      },
+      {
+        sha: 'c62990000'.padEnd(40, '0'),
+        tree: '4'.repeat(40),
+        pull: 9299,
+        time: 4,
+      },
+      {
+        sha: 'd63110000'.padEnd(40, '0'),
+        tree: '5'.repeat(40),
+        pull: 9311,
+        time: 5,
+      },
+      {
+        sha: '81b358ce4'.padEnd(40, '0'),
+        tree: '6'.repeat(40),
+        pull: 6312,
+        time: 6,
+      },
+    ];
+    const baseSha = rangeCommits[0]!.sha;
+    const headSha = rangeCommits[5]!.sha;
+    const sha9297 = rangeCommits[1]!.sha;
+    const sha9299 = rangeCommits[3]!.sha;
+    const sha9311 = rangeCommits[4]!.sha;
+    const h = world({
+      runs: [
+        {
+          id: 10513045853,
+          head_sha: headSha,
+          conclusion: 'failure',
+          status: 'completed',
+          created_at: '2026-12-19T16:46:47Z',
+          display_title: 'Main CI safety net',
+          head_branch: 'main',
+          event: 'workflow_dispatch',
+        },
+        {
+          id: 10492562404,
+          head_sha: baseSha,
+          conclusion: 'success',
+          status: 'completed',
+          created_at: '2026-12-19T13:22:28Z',
+          display_title: 'Main CI safety net',
+          head_branch: 'main',
+          event: 'workflow_dispatch',
+        },
+      ],
+      commits: rangeCommits,
+      failures: { 10513045853: [specA1, specA2, specB, specC] },
+      diagnosed: 10492562404,
+      result: (_spec, index) => (index === 0 ? 'passed' : 'failed'),
+      touching: (base, head, file) => {
+        expect(base).toBe(baseSha);
+        expect(head).toBe(headSha);
+        if (file === specA1.file) return [sha9297];
+        if (file === specB.file) return [sha9311];
+        if (file === specC.file) return [sha9299];
+        return [];
+      },
+      issues: [
+        {
+          number: 901,
+          title: 'alpha flake',
+          body: 'alpha.spec.ts',
+          labels: ['flaky'],
+        },
+      ],
+    });
+    h.settle();
+
+    // Only the single base replay ran; no bisection replays needed.
+    expect(h.replays).toHaveLength(1);
+    expect(h.replays[0]!.sha).toBe(baseSha);
+    // Three distinct landings attributed (#9297 gets both alpha specs).
+    expect(
+      h
+        .events()
+        .map(
+          (event) => (event.fields as { pull_request: number }).pull_request,
+        ),
+    ).toEqual([9297, 9311, 9299]);
+    expect(h.told().map(([, message]) => message)).toEqual([
+      expect.stringContaining(`#9297 at ${sha9297}`),
+      expect.stringContaining(`#9311 at ${sha9311}`),
+      expect.stringContaining(`#9299 at ${sha9299}`),
+    ]);
+    expect(h.told()[0]![1]).toContain('alpha.spec.ts [webkit]');
+    expect(h.told()[0]![1]).toContain('alpha.spec.ts [firefox]');
+    expect(h.revert).toHaveBeenCalledTimes(3);
+    expect(h.revert.mock.calls.map(([landing]) => landing.pull)).toEqual([
+      9297, 9311, 9299,
+    ]);
+    expect(h.github.comment).toHaveBeenCalledExactlyOnceWith(
+      901,
+      expect.stringContaining(
+        'only landing in that range that changed the failing spec file',
+      ),
+    );
+  });
+
+  test('a stale pending incident SHA is not reused when starting the requested replay', () => {
+    const staleSha = 'f'.repeat(40);
+    const h = world({
+      runs: [red(202, 5), red(201, 2, 'success')],
+      commits: main,
+      failures: { 202: [named('a')] },
+      diagnosed: 201,
+      result: from({ a: 4 }),
+      touching: () => [at(4)],
+    });
+    // Persist an investigation with a stale pending SHA from an earlier incident.
+    writeFileSync(
+      join(h.paths.root, 'main-safety.json'),
+      JSON.stringify({
+        checked: 0,
+        skipped: {},
+        diagnosed: 201,
+        investigation: {
+          run: red(202, 5),
+          known: [],
+          unconfirmed: [{ spec: named('a'), candidates: [at(2)] }],
+          confirmed: [],
+          segments: [],
+          checks: [],
+          culprits: [],
+          unexplained: [],
+          pending: { sha: staleSha, at: 1, runId: 199 },
+          told: [],
+        },
+      }),
+    );
+    h.settle();
+
+    expect(h.replays.map(({ sha }) => sha)).toEqual([at(2)]);
+    expect(h.replays.map(({ sha }) => sha)).not.toContain(staleSha);
+    expect(h.told()).toEqual([
+      ['frontend-a', expect.stringContaining(`#1004 at ${at(4)}`)],
+    ]);
+  });
+
+  test('two touching landings for a failing spec still bisect and replay parent and landing twice', () => {
+    const h = world({
+      runs: [red(202, 8), red(201, 1, 'success')],
+      commits: main,
+      failures: { 202: [named('a')] },
+      diagnosed: 201,
+      result: from({ a: 6 }),
+      touching: () => [at(6), at(3)],
+    });
+    h.settle();
+
+    // Must not skip straight to attribution: replays base, head, bisects, and checks twice.
+    expect(h.replays.length).toBeGreaterThan(1);
+    expect(h.replays.map(({ sha }) => sha).slice(0, 2)).toEqual([at(1), at(8)]);
+    expect(h.replays.map(({ sha }) => sha).slice(-2)).toEqual([at(5), at(6)]);
+    expect(h.told()).toEqual([
+      ['frontend-a', expect.stringContaining(`#1006 at ${at(6)}`)],
+    ]);
+  });
+
+  test('a fallback baseline bounds spec-change attribution to commits before the failing candidate', () => {
+    const h = world({
+      runs: [red(203, 6), red(202, 4), red(201, 2, 'success')],
+      commits: main,
+      // Run 202 did not report it, though it already failed at commit 4.
+      failures: { 203: [named('a')], 202: [named('other')] },
+      diagnosed: 202,
+      result: from({ a: 3 }),
+      // Commit 5 touched the spec file AFTER commit 4; commit 3 broke app code.
+      touching: (base, head) =>
+        base === at(2) && head === at(6) ? [at(5)] : [],
+    });
+    h.settle();
+
+    // Must NOT blame #1005 (after failing candidate at(4)); bisects to #1003.
+    expect(h.told()).toEqual([
+      ['frontend-a', expect.stringContaining(`#1003 at ${at(3)}`)],
+    ]);
+  });
+
+  test('falls back to bisection when touchingLandings fails or returns a non-landing commit', () => {
+    // Git failure (null) falls back to bisection and traces the true culprit.
+    const gitFailed = world({
+      runs: [red(202, 6), red(201, 1, 'success')],
+      commits: main,
+      failures: { 202: [named('a')] },
+      diagnosed: 201,
+      result: from({ a: 4 }),
+      touching: () => null,
+    });
+    gitFailed.settle();
+    expect(gitFailed.replays.length).toBeGreaterThan(1);
+    expect(gitFailed.told()).toEqual([
+      ['frontend-a', expect.stringContaining(`#1004 at ${at(4)}`)],
+    ]);
+
+    // A single touching commit without a pull request number (pull === undefined)
+    // does not shortcut; attribution bisects to the actual breaking landing.
+    const commitsWithDirect = main.map((item, idx) =>
+      idx === 2 ? { sha: item.sha, tree: item.tree, time: item.time } : item,
+    );
+    const nonLanding = world({
+      runs: [red(202, 6), red(201, 1, 'success')],
+      commits: commitsWithDirect,
+      failures: { 202: [named('a')] },
+      diagnosed: 201,
+      result: from({ a: 5 }),
+      touching: () => [at(3)],
+    });
+    nonLanding.settle();
+    expect(nonLanding.replays.length).toBeGreaterThan(1);
+    expect(nonLanding.told()).toEqual([
+      ['frontend-a', expect.stringContaining(`#1005 at ${at(5)}`)],
+    ]);
+  });
 });
 
 test('picks the red issue that quotes the test, else one naming its file, flaky first', () => {
@@ -1042,4 +1412,6 @@ test('picks the red issue that quotes the test, else one naming its file, flaky 
   ).toEqual([3]);
   expect(redIssues(named('another'), issues)).toEqual([1]);
   expect(redIssues(named('another'), [issues[2]!, issues[3]!])).toEqual([3]);
+  expect(flakyIssues(spec, issues)).toEqual([1]);
+  expect(flakyIssues(spec, [issues[2]!, issues[3]!])).toEqual([]);
 });

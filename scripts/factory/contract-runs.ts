@@ -1,0 +1,1617 @@
+// `crewmill contract-runs [--write]`: the installation, not public CI, runs
+// each project's contract suite against the factory's own pull requests
+// (README, "Working on the factory").
+//
+// A public factory repository cannot give its CI a project's deploy key, and
+// its logs would show a private project's tests to anyone. So the factory's
+// own project on an installation runs them here instead, from clean scratch
+// clones, as `stage-contract.sh` and `pnpm test:contract` describe:
+//
+//   - for each open pull request of the factory from a branch of its own
+//     repository (never a fork's: its code would run as the owner) and for the
+//     factory's base branch, at most once per head;
+//   - against each other enabled project of the installation, in the
+//     registry's order, numbered `Contract: project <n>`, at the project's
+//     default branch or the merge ref a `Contract pair:` line names;
+//   - a head that changes only documentation or GitHub settings is "not
+//     affected" and runs nothing.
+//
+// It posts a commit status per project with only the context and one word
+// (running, passed, failed, not affected), never log text, the project's name
+// or a link, and keeps the full output in `contract-runs/` in the factory
+// home, readable only by the owner. The merge job requires every project to
+// have passed, or been not affected, on the exact head while
+// `contract-runs.on` is in the factory home (contractProblem); the same file
+// lets this job run at all. Dry otherwise: it prints what it would run.
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import type { Runner } from './runner.ts';
+import { LockBusyError, withLock, type LockOptions } from './lock.ts';
+import { forkHold, readComments } from './fork-release.ts';
+import type { Project } from './project-types.ts';
+import { FACTORY, G6_NAME } from './project.ts';
+import { contractPairs } from '../ci/contract-projects.ts';
+import { queueDraftMembers } from '../ci/queue-draft.ts';
+
+export const CONTRACT_RUNS_STATE = 'contract-runs.json';
+export const CONTRACT_QUEUE_STATE = 'contract-runs-queue.json';
+
+/**
+ * The two lanes, each a process with a lock and a state file of its own:
+ * `queue` runs only the merge queue's drafts and starts on every tick one is
+ * waiting, so a draft never waits behind pull requests; `pulls` runs pull
+ * requests and the base branch, at most PULL_HEADS_PER_PASS heads a pass.
+ */
+export type Lane = 'queue' | 'pulls';
+export const laneLock = (lane: Lane) =>
+  lane === 'queue' ? 'contract-runs-queue.lock' : 'contract-runs.lock';
+/** Heads a `pulls` pass starts runs for; the rest wait for the next pass. */
+export const PULL_HEADS_PER_PASS = 3;
+export const CONTRACT_RUNS_SWITCH = 'contract-runs.on';
+export const CONTRACT_RUNS_LOGS = 'contract-runs';
+/**
+ * The one status over every project that the merge queue requires
+ * (.mergify.yml): passed when each passed or was not affected, failed when
+ * one failed, running until then.
+ */
+export const CONTRACT_RUNS_CONTEXT = 'Contract runs';
+/** Logs kept, newest first. */
+export const LOGS_KEPT = 200;
+/** Heads kept in the state besides the ones still open. */
+const HEADS_KEPT = 200;
+/** No new run starts once a pass has taken this long. */
+export const PASS_BUDGET_MS = 20 * 60_000;
+const INSTALL_TIMEOUT_MS = 15 * 60_000;
+const TEST_TIMEOUT_MS = 20 * 60_000;
+const TYPECHECK_TIMEOUT_MS = 10 * 60_000;
+const FETCH_TIMEOUT_MS = 5 * 60_000;
+
+const SHA = /^[0-9a-f]{40}$/;
+
+/** A project whose suite runs: its place gives the status its name. */
+export interface ContractTarget {
+  /** `Contract: project <n>`, the only name anything public shows. */
+  context: string;
+  /** `owner/name`, for `Contract pair:` lines; never posted. */
+  repo: string;
+  /** Where its checkout fetches from (the project checkout's origin). */
+  url: string;
+}
+
+export type ResultState = 'passed' | 'failed' | 'skipped';
+
+export interface ContractResult {
+  state: ResultState;
+  at: string;
+  /** Why, in words that name no project: for the log and the merge job. */
+  reason?: string;
+  /** The factory merge tree and the project commit it ran on. */
+  factory?: string;
+  project?: string;
+  log?: string;
+}
+
+export interface HeadRecord {
+  /** `pr:<n>` or the base branch. */
+  subject: string;
+  /** The `Contract pair:` refs it was run with, so a body change runs it again. */
+  pairs: string;
+  /** Every target's context when it was planned. */
+  contexts: string[];
+  results: Record<string, ContractResult>;
+  /** Statuses already posted, by context, so a pass posts each once. */
+  posted?: Record<string, string>;
+  /** When the lead was told of a red run on the base branch. */
+  incident?: string;
+  /** Why this head is held and ran nothing (a fork's, fork-release.ts). */
+  held?: string;
+  at: string;
+}
+
+/** A fork's hold as last read, kept until its head or its update time moves. */
+export interface ForkHoldRecord {
+  head: string;
+  updatedAt: string;
+  /** Why it is held, or null once cleared (fork-release.ts). */
+  hold: string | null;
+}
+
+export interface ContractState {
+  version: 1;
+  heads: Record<string, HeadRecord>;
+  /**
+   * By pull request number. A verdict or a release is a new comment, which
+   * moves the pull request's update time, so an unchanged one needs no read.
+   */
+  forks?: Record<string, ForkHoldRecord>;
+  /** Open fork pull requests past FORK_TRACK_LIMIT at the last pass, for `crewmill status`. */
+  untrackedForks?: number;
+}
+
+/**
+ * Comment reads of forks a pass makes at most: anyone can open fork pull
+ * requests, and every session shares one API budget (AGENTS.md). A fork not
+ * read stays held.
+ */
+export const FORK_READS_PER_PASS = 10;
+
+export const emptyContractState = (): ContractState => ({
+  version: 1,
+  heads: {},
+});
+
+/** Each lane keeps its own state, so the two never overwrite each other. */
+export const stateFile = (lane: Lane) =>
+  lane === 'queue' ? CONTRACT_QUEUE_STATE : CONTRACT_RUNS_STATE;
+
+export function readContractState(
+  root: string,
+  lane: Lane = 'pulls',
+): ContractState {
+  try {
+    const value = JSON.parse(
+      readFileSync(join(root, stateFile(lane)), 'utf8'),
+    ) as ContractState;
+    if (
+      value?.version === 1 &&
+      value.heads &&
+      typeof value.heads === 'object' &&
+      !Array.isArray(value.heads)
+    )
+      return value;
+  } catch {
+    // Missing or unreadable: nothing has run.
+  }
+  return emptyContractState();
+}
+
+function writeContractState(root: string, state: ContractState, lane: Lane) {
+  const file = join(root, stateFile(lane));
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+  chmodSync(temp, 0o600);
+  renameSync(temp, file);
+}
+
+/** Whether a record has a final result for every target it planned. */
+export const recordComplete = (record: HeadRecord) =>
+  record.contexts.every((context) => record.results[context]);
+
+/** What a head's runs are planned for: the targets and the body's pair lines. */
+export interface ContractPlan {
+  contexts: string[];
+  /** The pair refs as JSON, or `error:<why>` for a malformed pair line. */
+  pairs: string;
+}
+
+export function contractPlan(
+  body: string,
+  targets: readonly ContractTarget[],
+): ContractPlan {
+  let pairs: string;
+  try {
+    pairs = JSON.stringify(pairRefs(body, targets));
+  } catch (error) {
+    pairs = `error:${error instanceof Error ? error.message : String(error)}`;
+  }
+  return { contexts: targets.map((target) => target.context), pairs };
+}
+
+/**
+ * A queue draft's plan: the pair lines of every pull request it holds, since
+ * it holds their code. A draft holding a fork's open pull request that is not
+ * released at its current head (fork-release.ts) fails with FORK_BATCH and
+ * runs nothing; contractRuns holds such a draft first, so this is the second
+ * guard. A member that merged meanwhile is on the base branch,
+ * and its project side is meant to land right after it, so it pairs nothing.
+ * A member that cannot be read, none at all, or two members pairing one
+ * project differently fail the plan. With `keepMerged`, a merged member's
+ * pair lines count as when it was open.
+ */
+export function batchPlan(
+  members: readonly BatchMember[],
+  targets: readonly ContractTarget[],
+  { keepMerged = false }: { keepMerged?: boolean } = {},
+): ContractPlan {
+  const contexts = targets.map((target) => target.context);
+  const fail = (why: string): ContractPlan => ({
+    contexts,
+    pairs: `error:${why}`,
+  });
+  if (!members.length) return fail('the queue draft names no pull request');
+  // Before any pair line: a fork's code never runs here, whatever it pairs.
+  if (
+    members.some(
+      (member) =>
+        !member.merged &&
+        member.body !== null &&
+        member.isCrossRepository !== false &&
+        !member.released,
+    )
+  )
+    return fail(FORK_BATCH);
+  const merged: Record<string, string> = Object.fromEntries(
+    contexts.map((context) => [context, '']),
+  );
+  for (const member of members) {
+    if (member.merged && !keepMerged) continue;
+    const { number, body } = member;
+    if (body === null) return fail(`#${number} of the batch is not open`);
+    let refs: Record<string, string>;
+    try {
+      refs = pairRefs(body, targets);
+    } catch (error) {
+      return fail(
+        `#${number}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    for (const [context, ref] of Object.entries(refs)) {
+      if (!ref) continue;
+      if (merged[context] && merged[context] !== ref)
+        return fail(
+          `the batch pairs ${context} with ${merged[context]} and, in #${number}, with ${ref}`,
+        );
+      merged[context] = ref;
+    }
+  }
+  return { contexts, pairs: JSON.stringify(merged) };
+}
+
+const samePlan = (record: HeadRecord, plan: ContractPlan) =>
+  record.pairs === plan.pairs &&
+  record.contexts.join('\n') === plan.contexts.join('\n');
+
+/**
+ * Why the contract runs do not pass `head`, or null; `awaiting` when they may
+ * still: the merge job's condition while `contract-runs.on` is there. With
+ * `plan`, a record run for other targets or other pair lines does not count.
+ */
+export function contractProblem(
+  state: ContractState,
+  head: string,
+  plan?: ContractPlan,
+): { problem: string; awaiting: boolean } | null {
+  const short = head.slice(0, 8);
+  const record = state.heads[head];
+  if (!record)
+    return {
+      problem: `the contract runs have not run on ${short}`,
+      awaiting: true,
+    };
+  if (record.held)
+    return {
+      problem: `the contract runs hold ${short}: ${record.held}`,
+      awaiting: true,
+    };
+  if (plan && !samePlan(record, plan))
+    return {
+      problem: `the contract runs have not run on ${short} with the current projects and pair lines`,
+      awaiting: true,
+    };
+  for (const context of record.contexts) {
+    const result = record.results[context];
+    if (result && result.state === 'failed')
+      return { problem: `${context} failed on ${short}`, awaiting: false };
+  }
+  if (!recordComplete(record))
+    return {
+      problem: `the contract runs are still running on ${short}`,
+      awaiting: true,
+    };
+  return null;
+}
+
+/** Markdown the factory's own scripts read (review.scriptReadMarkdown, the command reference). */
+const SCRIPT_READ_MARKDOWN =
+  /^(?:AGENTS\.md|CLAUDE\.md|README\.md|scripts\/.*\.md)$/;
+
+/** Paths a contract suite never reads: a head that changes only these runs nothing. */
+export function unaffecting(path: string) {
+  return (
+    (/\.md$/i.test(path) && !SCRIPT_READ_MARKDOWN.test(path)) ||
+    path.startsWith('docs/') ||
+    path.startsWith('.github/') ||
+    path === 'LICENSE' ||
+    path === 'NOTICE' ||
+    path === '.mergify.yml'
+  );
+}
+
+export interface OpenPull {
+  number: number;
+  headRefOid: string;
+  headRefName: string;
+  isDraft: boolean;
+  isCrossRepository: boolean;
+  body: string;
+  updatedAt: string;
+  title?: string;
+  author?: { login?: string; is_bot?: boolean };
+  createdAt?: string;
+}
+
+/**
+ * Open fork pull requests a pass tracks at most, the newest by creation (lead
+ * ruling on #579's G6 finding 4): anyone can open any number, and each tracked
+ * one costs a comment read whenever it moves. The rest run nothing, are not
+ * read and get no status; `crewmill status` shows how many wait.
+ */
+export const FORK_TRACK_LIMIT = 20;
+
+interface RestPull {
+  number?: unknown;
+  draft?: unknown;
+  title?: unknown;
+  body?: unknown;
+  updated_at?: unknown;
+  created_at?: unknown;
+  user?: { login?: unknown; type?: unknown } | null;
+  head?: {
+    sha?: unknown;
+    ref?: unknown;
+    repo?: { full_name?: unknown } | null;
+  } | null;
+}
+
+/**
+ * Every open pull request of the repository, page by page to the end, so no
+ * number of fork pull requests pushes the factory's own out of the list. A
+ * head whose repository GitHub no longer has is a fork's.
+ */
+export function listOpenPulls(run: Runner, repo: string): OpenPull[] {
+  const listed = run('gh', [
+    'api',
+    '--paginate',
+    '--slurp',
+    `repos/${repo}/pulls?state=open&sort=created&direction=desc&per_page=100`,
+  ]);
+  if (listed.code !== 0)
+    throw new Error(
+      `cannot list the pull requests: ${firstLine(listed.stderr)}`,
+    );
+  let pages: unknown;
+  try {
+    pages = JSON.parse(listed.stdout);
+  } catch {
+    throw new Error('the pull request list is not JSON');
+  }
+  if (!Array.isArray(pages) || !pages.every(Array.isArray))
+    throw new Error('the pull request list is not a list of pages');
+  const text = (value: unknown) => (typeof value === 'string' ? value : '');
+  // Offset pages can repeat a pull request opened between two page reads.
+  const seen = new Set<number>();
+  const unique = (pages.flat() as RestPull[]).filter((one) => {
+    const number = Number(one?.number);
+    if (seen.has(number)) return false;
+    seen.add(number);
+    return true;
+  });
+  return unique.map((one) => {
+    const head = one.head?.repo?.full_name;
+    const bot = one.user?.type === 'Bot';
+    const login = text(one.user?.login);
+    return {
+      number: Number(one.number),
+      headRefOid: text(one.head?.sha),
+      headRefName: text(one.head?.ref),
+      isDraft: one.draft === true,
+      isCrossRepository:
+        typeof head !== 'string' || head.toLowerCase() !== repo.toLowerCase(),
+      body: text(one.body),
+      updatedAt: text(one.updated_at),
+      createdAt: text(one.created_at),
+      title: text(one.title),
+      // As `gh pr list` names an app's bot (QUEUE_AUTHOR): `app/mergify`
+      // for GitHub's `mergify[bot]`.
+      author: {
+        login: bot ? `app/${login.replace(/\[bot\]$/, '')}` : login,
+        is_bot: bot,
+      },
+    };
+  });
+}
+
+/**
+ * The status line for fork pull requests the contract runs hold, or null when
+ * none waits: those tracked and held for G6 and the lead's release, and those
+ * past FORK_TRACK_LIMIT, which no pass reads.
+ */
+export function contractForksLine(root: string): string | null {
+  const state = readContractState(root, 'pulls');
+  const held = Object.values(state.forks ?? {}).filter(
+    ({ hold }) => hold !== null,
+  ).length;
+  const untracked = state.untrackedForks ?? 0;
+  if (!held && !untracked) return null;
+  return `Contract runs: ${held} fork pull request${held === 1 ? '' : 's'} held for G6 and the lead's release${untracked ? `; ${untracked} more past the ${FORK_TRACK_LIMIT} newest wait untracked` : ''}`;
+}
+
+/** The fork pull requests a pass tracks: the FORK_TRACK_LIMIT newest by creation. */
+export function trackedForks(pulls: readonly OpenPull[]): Set<number> {
+  return new Set(
+    pulls
+      .filter(({ isCrossRepository }) => isCrossRepository !== false)
+      .sort(
+        (a, b) =>
+          (b.createdAt ?? '').localeCompare(a.createdAt ?? '') ||
+          b.number - a.number,
+      )
+      .slice(0, FORK_TRACK_LIMIT)
+      .map(({ number }) => number),
+  );
+}
+
+interface WorkItem {
+  subject: string;
+  head: string;
+  /** The ref the factory merge tree is fetched from. */
+  ref: string;
+  /** For a pull request, its number; the base branch has none. */
+  number?: number;
+  body: string;
+  /**
+   * `pull`: a pull request, tested at its merge ref. `queue`: a merge-queue
+   * draft, already on top of the base and its batch, tested at its head.
+   * `base`: the base branch.
+   */
+  kind: 'pull' | 'queue' | 'base';
+  /**
+   * For a queue draft, the pull requests it holds, whose pair lines it runs
+   * with: a member's body, `null` when it cannot be read or closed without
+   * merging, and `merged` once it is on the base branch.
+   */
+  members?: BatchMember[];
+  /**
+   * Why this head may not run yet: a fork's head G6 has not approved or the
+   * lead has not released (fork-release.ts), or a queue draft holding one.
+   * Its status stays pending; nothing of it runs.
+   */
+  held?: string;
+}
+
+export interface BatchMember {
+  number: number;
+  body: string | null;
+  merged?: boolean;
+  /** A fork's pull request, or one GitHub did not say is not (missing is a fork). */
+  isCrossRepository?: boolean;
+  /**
+   * A fork's member G6 approved and the lead released at its current head
+   * (fork-release.ts): its code may run here.
+   */
+  released?: boolean;
+  /** The head that was released: the draft's merge of it must be this commit. */
+  releasedHead?: string;
+}
+
+/**
+ * The fixed reason a queue draft holding a fork's pull request fails with: the
+ * draft holds that fork's code, and nothing of it runs on the installation.
+ */
+export const FORK_BATCH = "the batch holds a fork's pull request";
+
+/** The merge queue's own draft pull requests (Mergify's queue branches). */
+export const QUEUE_BRANCH = /^mergify\/merge-queue\//;
+/**
+ * The bot that opens them, as `gh pr list` names it (GitHub's `mergify[bot]`,
+ * which listOpenPulls names the same way);
+ * a look-alike branch from anyone else is a pull request like any other.
+ */
+export const QUEUE_AUTHOR = 'app/mergify';
+
+/**
+ * A merge-queue draft, by its branch, author and draft state, never by its
+ * name alone. Factory CI's twin is isQueueDraft in
+ * scripts/ci/contract-projects.ts, from the REST API; keep the two in step.
+ */
+export const isQueueDraft = (pull: OpenPull) =>
+  pull.isCrossRepository === false &&
+  QUEUE_BRANCH.test(pull.headRefName) &&
+  pull.isDraft &&
+  pull.author?.login === QUEUE_AUTHOR &&
+  pull.author.is_bot === true;
+
+/**
+ * The heads to run, most urgent first: the merge queue's drafts, ready pull
+ * requests, then draft pull requests, each most recently updated first, and
+ * the base branch last. contractRuns moves the base branch to the front of a
+ * pulls pass until it has a complete result. A fork's pull request, and a
+ * queue draft holding one, is held unless `forkHolds` clears its head (null):
+ * G6 approved it and the lead released it (fork-release.ts). Mergify's other
+ * branches are left out.
+ */
+export function workItems(
+  pulls: readonly OpenPull[],
+  base: string,
+  baseHead: string | null,
+  forkHolds: ReadonlyMap<number, string | null> = new Map(),
+): WorkItem[] {
+  const forkHold = (pull: OpenPull) =>
+    pull.isCrossRepository !== false
+      ? forkHolds.has(pull.number)
+        ? (forkHolds.get(pull.number) ?? undefined)
+        : `fork #${pull.number}: its release could not be read`
+      : undefined;
+  const own = pulls.filter(
+    (pull) =>
+      SHA.test(pull.headRefOid) &&
+      (!pull.headRefName.startsWith('mergify/') ||
+        QUEUE_BRANCH.test(pull.headRefName)),
+  );
+  const queued = isQueueDraft;
+  own.sort(
+    (a, b) =>
+      Number(queued(b)) - Number(queued(a)) ||
+      Number(a.isDraft) - Number(b.isDraft) ||
+      Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+      a.number - b.number,
+  );
+  const items: WorkItem[] = own.map((pull) =>
+    queued(pull)
+      ? {
+          subject: `queue:${pull.number}`,
+          head: pull.headRefOid,
+          ref: `refs/pull/${pull.number}/head`,
+          number: pull.number,
+          // Its own body lists the batch; its members' bodies pair it.
+          body: '',
+          kind: 'queue' as const,
+          members: queueDraftMembers(pull.title ?? '', pull.body ?? '').map(
+            (number) => {
+              const member = pulls.find((other) => other.number === number);
+              return member
+                ? {
+                    number,
+                    body: member.body ?? null,
+                    isCrossRepository: member.isCrossRepository,
+                  }
+                : { number, body: null };
+            },
+          ),
+          // A draft holds its members' commits: a fork's runs here only
+          // released.
+          held: queueDraftMembers(pull.title ?? '', pull.body ?? '')
+            .map((number) => {
+              const member = pulls.find((other) => other.number === number);
+              // One outside the list is read later (memberOutsideList).
+              return member ? forkHold(member) : undefined;
+            })
+            .find((reason) => reason !== undefined),
+        }
+      : {
+          subject: `pr:${pull.number}`,
+          head: pull.headRefOid,
+          ref: `refs/pull/${pull.number}/merge`,
+          number: pull.number,
+          body: pull.body ?? '',
+          kind: 'pull' as const,
+          held: forkHold(pull),
+        },
+  );
+  if (baseHead && SHA.test(baseHead))
+    items.push({
+      subject: base,
+      head: baseHead,
+      ref: `refs/heads/${base}`,
+      body: '',
+      kind: 'base',
+    });
+  return items;
+}
+
+/**
+ * Each target's project ref for a body: the paired pull request's merge ref,
+ * or '' for the default branch. A `Contract pair:` line may name a project by
+ * its repository or, so a public body need not, as `project-<n>`.
+ */
+export function pairRefs(
+  body: string,
+  targets: readonly ContractTarget[],
+): Record<string, string> {
+  const aliased = body.replace(
+    /^(Contract pair:[ \t]*)project-([1-9]\d*)#/gm,
+    (line, prefix: string, n: string) => {
+      const target = targets[Number(n) - 1];
+      if (!target)
+        throw new Error(
+          `"${line.trim()}" names no project of this installation.`,
+        );
+      return `${prefix}${target.repo}#`;
+    },
+  );
+  const pairs = contractPairs(
+    aliased,
+    targets.map(({ repo }) => ({ repo, key: '' })),
+  );
+  return Object.fromEntries(
+    targets.map(({ context, repo }) => {
+      const number = pairs.get(repo);
+      return [context, number ? `refs/pull/${number}/merge` : ''];
+    }),
+  );
+}
+
+export interface ContractRunDeps {
+  run: Runner;
+  /** The factory home: state, switch and logs. */
+  root: string;
+  /** The scratch root the clones go in. */
+  scratch: string;
+  /** The factory's `owner/name`, its base branch and where to fetch it. */
+  repo: string;
+  base: string;
+  url: string;
+  targets: readonly ContractTarget[];
+  /** Runs and posts only with this and `contract-runs.on`. */
+  write: boolean;
+  now: () => Date;
+  out: (line: string) => void;
+  /** The environment the build and test steps get; the clones use the job's own. */
+  buildEnv: (dir: string) => NodeJS.ProcessEnv;
+  /** Tells the lead of a red run on the base branch; true once sent. */
+  notifyLead?: (message: string) => boolean;
+  /** Which heads this pass runs; `pulls` by default. */
+  lane?: Lane;
+  /** The project whose G6 verdicts and releases clear a fork head; the factory's by default. */
+  factory?: Pick<Project, 'reviewerLogin' | 'reviewers'>;
+  /** G6's reviewer name in `factory.reviewers`. */
+  g6?: string;
+}
+
+/** One pass; false when something could not be read, a queue draft's member included. */
+export function contractRuns(deps: ContractRunDeps): boolean {
+  const { run, root, repo, out } = deps;
+  const started = deps.now().getTime();
+  const writes = deps.write && existsSync(join(root, CONTRACT_RUNS_SWITCH));
+  const lane = deps.lane ?? 'pulls';
+  // The queue lane runs every minute: with no merge-queue branch there is no
+  // draft to run, so it lists nothing. A failed look lists as usual.
+  if (lane === 'queue') {
+    const branches = run(
+      'git',
+      [
+        'ls-remote',
+        '--heads',
+        '--',
+        deps.url,
+        'refs/heads/mergify/merge-queue/*',
+      ],
+      { timeoutMs: FETCH_TIMEOUT_MS },
+    );
+    if (branches.code === 0 && !branches.stdout.trim()) return true;
+  }
+  let listedPulls: OpenPull[];
+  try {
+    listedPulls = listOpenPulls(run, repo);
+  } catch (error) {
+    out(`contract-runs: ${(error as Error).message}`);
+    return false;
+  }
+  // Past the cap a fork is not listed at all: no read, no run, no status. The
+  // queue lane keeps the forks a listed draft holds, which are already in
+  // the queue, and reads no other fork.
+  const tracked =
+    lane === 'queue'
+      ? new Set(
+          listedPulls
+            .filter(isQueueDraft)
+            .flatMap((draft) =>
+              queueDraftMembers(draft.title ?? '', draft.body ?? ''),
+            ),
+        )
+      : trackedForks(listedPulls);
+  const pulls = listedPulls.filter(
+    (pull) => pull.isCrossRepository === false || tracked.has(pull.number),
+  );
+  const untracked = lane === 'pulls' ? listedPulls.length - pulls.length : 0;
+  if (untracked)
+    out(
+      `contract-runs: ${untracked} more fork pull requests than the ${FORK_TRACK_LIMIT} newest wait untracked`,
+    );
+  let baseHead: string | null = null;
+  if (lane === 'pulls') {
+    const remote = run(
+      'git',
+      ['ls-remote', '--', deps.url, `refs/heads/${deps.base}`],
+      { timeoutMs: FETCH_TIMEOUT_MS },
+    );
+    baseHead =
+      remote.code === 0 ? (remote.stdout.split(/\s/)[0] ?? null) : null;
+  }
+  const state = readContractState(root, lane);
+  // A fork's head runs only once G6 approved it and the lead released it.
+  // The queue lane needs only the forks a listed draft holds.
+  const wanted = new Set(
+    lane === 'queue'
+      ? pulls
+          .filter(isQueueDraft)
+          .flatMap((draft) =>
+            queueDraftMembers(draft.title ?? '', draft.body ?? ''),
+          )
+      : pulls.map(({ number }) => number),
+  );
+  const forkHolds = new Map<number, string | null>();
+  const known = state.forks ?? {};
+  const forks: Record<string, ForkHoldRecord> = {};
+  let reads = 0;
+  let forksUnread = 0;
+  for (const pull of pulls) {
+    if (
+      pull.isCrossRepository === false ||
+      !SHA.test(pull.headRefOid) ||
+      !wanted.has(pull.number)
+    )
+      continue;
+    const cached = known[pull.number];
+    if (
+      cached &&
+      cached.head === pull.headRefOid &&
+      cached.updatedAt === pull.updatedAt
+    ) {
+      forkHolds.set(pull.number, cached.hold);
+      forks[pull.number] = cached;
+      continue;
+    }
+    if (reads >= FORK_READS_PER_PASS) {
+      forksUnread += 1;
+      continue;
+    }
+    reads += 1;
+    try {
+      const hold = forkHold(
+        deps.factory ?? FACTORY,
+        deps.g6 ?? G6_NAME,
+        pull.number,
+        pull.headRefOid,
+        readComments(run, repo, pull.number),
+      );
+      forkHolds.set(pull.number, hold);
+      forks[pull.number] = {
+        head: pull.headRefOid,
+        updatedAt: pull.updatedAt,
+        hold,
+      };
+    } catch {
+      out(
+        `contract-runs: fork #${pull.number}: cannot read its comments, so it stays held`,
+      );
+    }
+  }
+  if (forksUnread)
+    out(
+      `contract-runs: ${FORK_READS_PER_PASS} fork reads this pass; ${forksUnread} more stay held until a later one`,
+    );
+  state.forks = forks;
+  if (lane === 'pulls') state.untrackedForks = untracked;
+  const items = workItems(pulls, deps.base, baseHead, forkHolds).filter(
+    (item) => (item.kind === 'queue') === (lane === 'queue'),
+  );
+  // Drafts GitHub could not tell all members of this pass: no status, no run.
+  const unread = new Set<string>();
+  for (const item of items)
+    if (item.members) {
+      const members: BatchMember[] = [];
+      for (const member of item.members) {
+        const read =
+          member.body === null
+            ? memberOutsideList(deps, member.number)
+            : member;
+        if (read === 'unavailable') {
+          out(
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: cannot read #${member.number} of the batch now; a later pass tries again`,
+          );
+          unread.add(item.head);
+          break;
+        }
+        members.push(read);
+      }
+      item.members = members.map((member) =>
+        member.isCrossRepository !== false &&
+        forkHolds.get(member.number) === null
+          ? {
+              ...member,
+              released: true,
+              releasedHead: pulls.find((pull) => pull.number === member.number)
+                ?.headRefOid,
+            }
+          : member,
+      );
+      // Open, outside the list, and a fork's or maybe one: its release was
+      // not read, so the draft is held.
+      item.held ??= item.members
+        .filter(
+          (member) =>
+            !member.merged &&
+            member.body !== null &&
+            member.isCrossRepository !== false &&
+            !member.released,
+        )
+        .map(
+          (member) =>
+            `member #${member.number} is not in the open list and is a fork's or may be`,
+        )[0];
+    }
+  // The base branch goes first until it has a result for every target, so
+  // steady pushes to pull requests cannot hold off a red base's incident.
+  const baseAt = items.findIndex((item) => item.kind === 'base');
+  if (baseAt > 0) {
+    const record = state.heads[items[baseAt]!.head];
+    const complete =
+      record &&
+      samePlan(record, contractPlan('', deps.targets)) &&
+      recordComplete(record);
+    if (!complete) items.unshift(...items.splice(baseAt, 1));
+  }
+  const save = () => {
+    if (writes) writeContractState(root, state, lane);
+  };
+  // The heads this pass started runs for.
+  const startedHeads = new Set<string>();
+
+  const postStatus = (
+    item: WorkItem,
+    record: HeadRecord,
+    context: string,
+    status: string,
+    reason?: string,
+  ) => {
+    if (!writes || record.posted?.[context] === status) return;
+    const githubState =
+      status === 'passed' || status === 'skipped'
+        ? 'success'
+        : status === 'failed'
+          ? 'failure'
+          : 'pending';
+    const description =
+      status === 'skipped'
+        ? 'not affected'
+        : status === 'failed' && reason === FORK_BATCH
+          ? `failed: ${FORK_BATCH}`
+          : status === 'failed' && reason?.startsWith('pair:')
+            ? 'failed: Contract pair line'
+            : status === 'held'
+              ? "held: a fork head waits for G6 and the lead's release"
+              : status;
+    const posted = run('gh', [
+      'api',
+      '-X',
+      'POST',
+      `repos/${repo}/statuses/${item.head}`,
+      '-f',
+      `state=${githubState}`,
+      '-f',
+      `context=${context}`,
+      '-f',
+      `description=${description}`,
+    ]);
+    if (posted.code === 0) (record.posted ??= {})[context] = status;
+    else
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: cannot post ${context}: ${firstLine(posted.stderr)}`,
+      );
+  };
+  /** The status the merge queue requires, and an incident for a red base branch. */
+  const settle = (item: WorkItem, record: HeadRecord) => {
+    const failed = record.contexts.filter(
+      (context) => record.results[context]?.state === 'failed',
+    );
+    const status = failed.length
+      ? 'failed'
+      : recordComplete(record)
+        ? 'passed'
+        : 'running';
+    postStatus(
+      item,
+      record,
+      CONTRACT_RUNS_CONTEXT,
+      status,
+      failed.some((context) => record.results[context]?.reason === FORK_BATCH)
+        ? FORK_BATCH
+        : undefined,
+    );
+    if (item.kind !== 'base' || !failed.length || record.incident) return;
+    const detail = failed
+      .map((context) => {
+        const result = record.results[context];
+        return `${context}: ${result?.reason ?? 'failed'}${result?.log ? ` (${result.log})` : ''}`;
+      })
+      .join('; ');
+    const message = `INCIDENT contract-red: the contract suites fail on ${deps.base} at ${item.head.slice(0, 8)}; ${detail}; logs in ${CONTRACT_RUNS_LOGS}/ in the factory home`;
+    if (deps.notifyLead?.(message)) {
+      record.incident = deps.now().toISOString();
+      save();
+    } else
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: the lead could not be told of the red run`,
+      );
+  };
+  let stopped = false;
+  const handle = (item: WorkItem): HeadRecord => {
+    let plan =
+      item.kind === 'queue'
+        ? batchPlan(item.members ?? [], deps.targets)
+        : contractPlan(item.body, deps.targets);
+    // A member that merged after this head's runs were planned leaves its
+    // code on the draft and its project side still to land: the plan made
+    // while it was open stands, so a finished draft is not run again.
+    const planned = state.heads[item.head];
+    if (item.kind === 'queue' && planned && !samePlan(planned, plan)) {
+      const kept = batchPlan(item.members ?? [], deps.targets, {
+        keepMerged: true,
+      });
+      if (samePlan(planned, kept)) plan = kept;
+    }
+    const pairs: Record<string, string> | null = plan.pairs.startsWith('error:')
+      ? null
+      : (JSON.parse(plan.pairs) as Record<string, string>);
+    const pairError = plan.pairs.slice('error:'.length);
+    const signature = plan.pairs;
+    const contexts = plan.contexts;
+    let record = state.heads[item.head];
+    if (!record || !samePlan(record, plan)) {
+      record = {
+        subject: item.subject,
+        pairs: signature,
+        contexts,
+        results: {},
+        at: deps.now().toISOString(),
+      };
+      state.heads[item.head] = record;
+    }
+    delete record.held;
+    const at = () => deps.now().toISOString();
+    const finish = (context: string, result: ContractResult) => {
+      record.results[context] = result;
+      post(context, result.state, result.reason);
+      save();
+    };
+    const post = (context: string, status: string, reason?: string) =>
+      postStatus(item, record, context, status, reason);
+
+    if (recordComplete(record)) {
+      // A status GitHub refused earlier is posted again; nothing runs again.
+      let reposted = false;
+      for (const context of contexts) {
+        const result = record.results[context]!;
+        if (record.posted?.[context] === result.state) continue;
+        post(context, result.state, result.reason);
+        reposted = true;
+      }
+      if (reposted) save();
+      return record;
+    }
+    if (!pairs) {
+      for (const context of contexts)
+        if (!record.results[context])
+          finish(context, {
+            state: 'failed',
+            at: at(),
+            reason:
+              pairError === FORK_BATCH ? FORK_BATCH : `pair: ${pairError}`,
+          });
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: failed, ${pairError}`,
+      );
+      return record;
+    }
+    if (item.number !== undefined && !Object.keys(record.results).length) {
+      const files = run('gh', [
+        'api',
+        '--paginate',
+        `repos/${repo}/pulls/${item.number}/files?per_page=100`,
+        '--jq',
+        '.[].filename',
+      ]);
+      if (files.code === 0) {
+        const paths = files.stdout.split('\n').filter(Boolean);
+        // GitHub lists at most 3000 files: a longer list may hide code.
+        if (paths.length && paths.length < 3000 && paths.every(unaffecting)) {
+          if (!writes) {
+            out(
+              `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: would mark not affected`,
+            );
+            return record;
+          }
+          for (const context of contexts)
+            finish(context, {
+              state: 'skipped',
+              at: at(),
+              reason: 'changes only documentation or GitHub settings',
+            });
+          out(
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: not affected`,
+          );
+          return record;
+        }
+      }
+    }
+    for (const target of deps.targets) {
+      if (record.results[target.context]) continue;
+      if (!writes) {
+        out(
+          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: would run ${target.context}`,
+        );
+        continue;
+      }
+      if (
+        lane === 'pulls' &&
+        !startedHeads.has(item.head) &&
+        startedHeads.size >= PULL_HEADS_PER_PASS
+      ) {
+        out(
+          `contract-runs: ${PULL_HEADS_PER_PASS} heads this pass; the next one goes on`,
+        );
+        save();
+        stopped = true;
+        return record;
+      }
+      if (deps.now().getTime() - started > PASS_BUDGET_MS) {
+        out('contract-runs: the pass is out of time; the next one goes on');
+        save();
+        stopped = true;
+        return record;
+      }
+      startedHeads.add(item.head);
+      post(target.context, 'running');
+      save();
+      const outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+      if (outcome.state === 'waiting') {
+        out(
+          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, ${outcome.reason}`,
+        );
+        save();
+        break;
+      }
+      finish(target.context, { ...outcome, at: at() });
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${outcome.state}${outcome.reason ? `, ${outcome.reason}` : ''}`,
+      );
+    }
+    return record;
+  };
+  /** A held head: pending, nothing of it runs (fork-release.ts). */
+  const hold = (item: WorkItem) => {
+    const record = (state.heads[item.head] ??= {
+      subject: item.subject,
+      pairs: 'held',
+      contexts: [],
+      results: {},
+      at: deps.now().toISOString(),
+    });
+    // Also a head that ran once and is held again (a later CHANGES).
+    record.held = item.held;
+    if (!writes) {
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: would hold, ${item.held}`,
+      );
+      return;
+    }
+    if (record.posted?.[CONTRACT_RUNS_CONTEXT] !== 'held')
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: held, ${item.held}`,
+      );
+    postStatus(item, record, CONTRACT_RUNS_CONTEXT, 'held');
+    save();
+  };
+  for (const item of items) {
+    if (unread.has(item.head)) continue;
+    if (item.held) {
+      hold(item);
+      continue;
+    }
+    const record = handle(item);
+    if (writes) settle(item, record);
+    if (stopped) break;
+  }
+
+  // Keep the open heads and the most recent others.
+  const open = new Set(items.map((item) => item.head));
+  const others = Object.entries(state.heads)
+    .filter(([head]) => !open.has(head))
+    .sort(([, a], [, b]) => Date.parse(b.at) - Date.parse(a.at));
+  for (const [head] of others.slice(HEADS_KEPT)) delete state.heads[head];
+  save();
+  if (writes) pruneLogs(join(root, CONTRACT_RUNS_LOGS));
+  // Like a failed list, a draft left unread fails the job, so a lasting read
+  // failure shows; the other heads ran all the same.
+  return unread.size === 0;
+}
+
+/** GitHub's answer for a pull request number it does not have. */
+const NO_SUCH_PULL = /Could not resolve to a PullRequest/;
+
+/**
+ * A queue draft's member that is not in the open list: merged, closed or
+ * beyond the list's limit. One `gh pr view` tells which. A merged member keeps
+ * its body, for a plan made while it was open (batchPlan's `keepMerged`).
+ * `unavailable` when GitHub could not answer now (a rate limit, the network):
+ * the draft then waits for a later pass, as a failed list does.
+ */
+function memberOutsideList(
+  deps: ContractRunDeps,
+  number: number,
+): BatchMember | 'unavailable' {
+  const viewed = deps.run('gh', [
+    'pr',
+    'view',
+    String(number),
+    '-R',
+    deps.repo,
+    '--json',
+    'state,body,isCrossRepository',
+  ]);
+  if (viewed.code !== 0)
+    return NO_SUCH_PULL.test(viewed.stderr)
+      ? { number, body: null }
+      : 'unavailable';
+  let viewedPull: {
+    state?: string;
+    body?: string;
+    isCrossRepository?: boolean;
+  } | null;
+  try {
+    viewedPull = JSON.parse(viewed.stdout) as typeof viewedPull;
+  } catch {
+    return 'unavailable';
+  }
+  if (typeof viewedPull !== 'object' || !viewedPull) return 'unavailable';
+  if (viewedPull.state === 'MERGED')
+    return { number, body: viewedPull.body ?? '', merged: true };
+  if (viewedPull.state === 'OPEN')
+    return {
+      number,
+      body: viewedPull.body ?? '',
+      // Missing counts as a fork's.
+      isCrossRepository: viewedPull.isCrossRepository !== false,
+    };
+  return { number, body: null };
+}
+
+type Outcome =
+  | {
+      state: ResultState;
+      reason?: string;
+      factory?: string;
+      project?: string;
+      log?: string;
+    }
+  | { state: 'waiting'; reason: string };
+
+/**
+ * Why a queue draft's commits are not the fork heads the lead released, or
+ * null. Mergify builds a draft as a first-parent chain of `Merge of PR <N>`
+ * commits on the base; each fork member's must have the released head as its
+ * second parent. Ancestry is not enough: a commit built on the released head
+ * is not the released head. A commit that cannot be read, or a fork member
+ * the chain does not merge, fails closed.
+ */
+export function draftProvenance(
+  readCommit: (sha: string) => { code: number; stdout: string },
+  tip: string,
+  forks: readonly BatchMember[],
+  limit: number,
+): string | null {
+  const merged = new Map<number, string[]>();
+  let at: string | undefined = tip;
+  for (let step = 0; at && step < limit; step += 1) {
+    const read = readCommit(at);
+    if (read.code !== 0) break;
+    const [header = '', message = ''] = read.stdout.split(/\n\n/, 2);
+    const parents = [...header.matchAll(/^parent ([0-9a-f]{40})$/gm)].map(
+      (match) => match[1]!,
+    );
+    const pr = /^Merge of PR (\d+)$/.exec(message.split('\n', 1)[0] ?? '');
+    if (!pr || parents.length !== 2) break;
+    const list = merged.get(Number(pr[1])) ?? [];
+    list.push(parents[1]!);
+    merged.set(Number(pr[1]), list);
+    at = parents[0];
+  }
+  for (const fork of forks) {
+    const seconds = merged.get(fork.number);
+    if (!fork.released || !fork.releasedHead)
+      return `fork #${fork.number} is not released`;
+    if (!seconds?.length)
+      return `the draft's merge of fork #${fork.number} cannot be read`;
+    if (seconds.some((second) => second !== fork.releasedHead))
+      return `the draft merged fork #${fork.number} at another head than the one released`;
+  }
+  return null;
+}
+
+/** Runs one project's suite on one head in a scratch folder of its own. */
+function runOne(
+  deps: ContractRunDeps,
+  item: WorkItem,
+  target: ContractTarget,
+  pair: string,
+): Outcome {
+  const { run } = deps;
+  mkdirSync(deps.scratch, { recursive: true });
+  const dir = mkdtempSync(join(deps.scratch, 'contract-'));
+  const logs = join(deps.root, CONTRACT_RUNS_LOGS);
+  mkdirSync(logs, { recursive: true, mode: 0o700 });
+  const number = target.context.replace(/\D+/g, '');
+  const logName = `${item.head.slice(0, 12)}-p${number}-${createHash('sha256')
+    .update(dir)
+    .digest('hex')
+    .slice(0, 6)}.log`;
+  const lines: string[] = [];
+  const note = (line: string) => lines.push(line);
+  const step = (
+    name: string,
+    command: string,
+    args: string[],
+    options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
+  ) => {
+    note(`$ ${name}`);
+    // Each step in a process group of its own, killed whole when it ends.
+    const result = run(command, args, { ...options, group: true });
+    if (result.stdout) note(result.stdout.trimEnd());
+    if (result.stderr) note(result.stderr.trimEnd());
+    note(`(exit ${result.code}${result.signal ? `, ${result.signal}` : ''})`);
+    return result;
+  };
+  const git = (args: string[]) =>
+    step(`git ${args.join(' ')}`, 'git', args, { timeoutMs: FETCH_TIMEOUT_MS });
+  const forkMembers =
+    item.kind === 'queue'
+      ? (item.members ?? []).filter(
+          (member) => !member.merged && member.isCrossRepository !== false,
+        )
+      : [];
+  try {
+    const factory = join(dir, 'factory');
+    const product = join(dir, 'product');
+    // The factory merge tree: the pull request's head merged into the base.
+    if (
+      git(['init', '--quiet', '--initial-branch=unborn', factory]).code ||
+      git([
+        '-C',
+        factory,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        // A draft holding a released fork: deep enough to read each of its
+        // `Merge of PR <N>` commits (draftProvenance).
+        `--depth=${item.kind === 'pull' ? 2 : forkMembers.length ? (item.members ?? []).length + 1 : 1}`,
+        deps.url,
+        item.ref,
+      ]).code
+    )
+      return finishLog({
+        state: 'waiting',
+        reason: 'the factory tree cannot be fetched',
+      });
+    const merge = git(['-C', factory, 'rev-parse', 'FETCH_HEAD']).stdout.trim();
+    const tested =
+      item.kind !== 'pull'
+        ? merge
+        : git(['-C', factory, 'rev-parse', 'FETCH_HEAD^2']).stdout.trim();
+    if (tested !== item.head)
+      return finishLog({
+        state: 'waiting',
+        reason: 'GitHub has not merged this head with the base yet',
+      });
+    // What the draft merged of each fork is the head the lead released, not
+    // only what the list shows now: a fork can push between the two.
+    const provenance = forkMembers.length
+      ? draftProvenance(
+          (sha) => git(['-C', factory, 'cat-file', 'commit', sha]),
+          merge,
+          forkMembers,
+          (item.members ?? []).length,
+        )
+      : null;
+    if (provenance) return finishLog({ state: 'waiting', reason: provenance });
+    if (
+      git(['-C', factory, 'checkout', '--quiet', '--detach', 'FETCH_HEAD']).code
+    )
+      return finishLog({
+        state: 'failed',
+        reason: 'the factory tree cannot be checked out',
+      });
+
+    // The project at its default branch, or at the paired pull request's merge.
+    if (
+      git(['init', '--quiet', '--initial-branch=unborn', product]).code ||
+      git(['-C', product, 'remote', 'add', 'origin', target.url]).code
+    )
+      return finishLog({
+        state: 'failed',
+        reason: 'the project checkout cannot be made',
+      });
+    const symref = git([
+      '-C',
+      product,
+      'ls-remote',
+      '--symref',
+      'origin',
+      'HEAD',
+    ]);
+    const projectBase = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(
+      symref.stdout,
+    )?.[1];
+    if (symref.code || !projectBase)
+      return finishLog({
+        state: 'waiting',
+        reason: 'the project cannot be read',
+      });
+    const tracking = `refs/remotes/origin/${projectBase}`;
+    // A paired pull request's code runs here too: never a fork's, and only
+    // the head GitHub reports, as the factory side pins its own.
+    let pairedHead = '';
+    if (pair) {
+      const number = /^refs\/pull\/([1-9]\d*)\/merge$/.exec(pair)?.[1];
+      const viewed = step(
+        `gh pr view ${number}`,
+        'gh',
+        [
+          'pr',
+          'view',
+          String(number),
+          '-R',
+          target.repo,
+          '--json',
+          'isCrossRepository,headRefOid,state',
+        ],
+        { timeoutMs: FETCH_TIMEOUT_MS },
+      );
+      let paired: {
+        isCrossRepository?: unknown;
+        headRefOid?: unknown;
+        state?: unknown;
+      } = {};
+      try {
+        paired = JSON.parse(viewed.stdout) as typeof paired;
+      } catch {
+        // Unreadable: refused below.
+      }
+      if (viewed.code || !number)
+        return finishLog({
+          state: 'waiting',
+          reason: 'the paired pull request cannot be read',
+        });
+      if (paired.isCrossRepository !== false)
+        return finishLog({
+          state: 'failed',
+          reason:
+            "pair: the paired pull request is a fork's, whose code would run as the owner",
+        });
+      if (
+        paired.state !== 'OPEN' ||
+        typeof paired.headRefOid !== 'string' ||
+        !SHA.test(paired.headRefOid)
+      )
+        return finishLog({
+          state: 'failed',
+          reason: `pair: the paired pull request has no ${pair}; it must be open`,
+        });
+      pairedHead = paired.headRefOid;
+    }
+    if (
+      git([
+        '-C',
+        product,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        `--depth=${pair ? 2 : 1}`,
+        'origin',
+        `+${pair || `refs/heads/${projectBase}`}:${tracking}`,
+      ]).code
+    )
+      return finishLog(
+        pair
+          ? {
+              state: 'failed',
+              reason: `pair: the paired pull request has no ${pair}; it must be open`,
+            }
+          : { state: 'waiting', reason: 'the project cannot be fetched' },
+      );
+    if (
+      pairedHead &&
+      git(['-C', product, 'rev-parse', `${tracking}^2`]).stdout.trim() !==
+        pairedHead
+    )
+      return finishLog({
+        state: 'waiting',
+        reason: 'GitHub has not merged the paired head with its base yet',
+      });
+    if (
+      git(['-C', product, 'remote', 'set-head', 'origin', projectBase]).code ||
+      git(['-C', product, 'checkout', '--quiet', '--detach', tracking]).code
+    )
+      return finishLog({
+        state: 'failed',
+        reason: 'the project cannot be checked out',
+      });
+    const projectSha = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();
+    const ran = { factory: merge, project: projectSha };
+
+    // Build and test with nothing of the job's own environment.
+    const env = deps.buildEnv(dir);
+    for (const folder of ['home', 'tmp'])
+      mkdirSync(join(dir, folder), { recursive: true });
+    const failed = (reason: string): Outcome =>
+      finishLog({ state: 'failed', reason, ...ran });
+    if (
+      step(
+        'stage the contract suite',
+        'bash',
+        [
+          '-c',
+          'cd "$1" && ln -s ../product product && bash scripts/ci/stage-contract.sh product',
+          'stage',
+          factory,
+        ],
+        { timeoutMs: FETCH_TIMEOUT_MS, env },
+      ).code
+    )
+      return failed('the contract suite cannot be staged');
+    for (const folder of [factory, product])
+      if (
+        step(
+          `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
+          'pnpm',
+          ['--dir', folder, 'install', '--frozen-lockfile'],
+          { timeoutMs: INSTALL_TIMEOUT_MS, env },
+        ).code
+      )
+        return failed('the dependencies cannot be installed');
+    const tests = step(
+      'pnpm test:contract',
+      'pnpm',
+      ['--dir', factory, 'test:contract'],
+      { timeoutMs: TEST_TIMEOUT_MS, env },
+    );
+    const types = step(
+      'pnpm typecheck:contract',
+      'pnpm',
+      ['--dir', factory, 'typecheck:contract'],
+      { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
+    );
+    if (tests.code) return failed('the contract tests failed');
+    if (types.code) return failed('the contract suite does not typecheck');
+    return finishLog({ state: 'passed', ...ran });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  function finishLog<T extends Outcome>(outcome: T): T {
+    const file = join(logs, logName);
+    note(
+      `result: ${outcome.state}${outcome.reason ? `, ${outcome.reason}` : ''}`,
+    );
+    writeFileSync(
+      file,
+      `${target.context} (${target.repo}) on ${item.subject} at ${item.head}\n${lines.join('\n')}\n`,
+      { mode: 0o600 },
+    );
+    chmodSync(file, 0o600);
+    return outcome.state === 'waiting' ? outcome : { ...outcome, log: logName };
+  }
+}
+
+function pruneLogs(folder: string) {
+  let names: string[];
+  try {
+    names = readdirSync(folder).filter((name) => name.endsWith('.log'));
+  } catch {
+    return;
+  }
+  // Both lanes prune this folder, so a log may go between the list and here.
+  const dated = names
+    .flatMap((name) => {
+      try {
+        return [{ name, at: statSync(join(folder, name)).mtimeMs }];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => b.at - a.at);
+  for (const { name } of dated.slice(LOGS_KEPT))
+    rmSync(join(folder, name), { force: true });
+}
+
+const firstLine = (text: string) => text.trim().split('\n')[0] ?? '';
+
+/**
+ * What the build and test steps run with: PATH and the locale only, a home
+ * and temp folder of their own and the shared package store, so they do not
+ * use the owner's login, tokens or the live installation by accident. It is
+ * no sandbox: the steps run as the owner's user and can read whatever the
+ * owner can by absolute path (keys, `gh`'s login, every factory home). The
+ * trust boundary is who can push a branch to the factory repository, or to a
+ * project whose open pull request a pair line names.
+ */
+export function contractBuildEnv(
+  dir: string,
+  scratch: string,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return {
+    PATH: base.PATH ?? '/usr/bin:/bin',
+    LANG: base.LANG ?? 'en_US.UTF-8',
+    HOME: join(dir, 'home'),
+    TMPDIR: join(dir, 'tmp'),
+    CI: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    npm_config_store_dir: join(scratch, 'contract-pnpm-store'),
+  };
+}
+
+/**
+ * Runs a pass under its lane's lock. A pass that finds an earlier one of its
+ * lane still running its suites has nothing to do: one line, success.
+ */
+export function lockedPass(
+  root: string,
+  pass: () => boolean,
+  out: (line: string) => void,
+  options: LockOptions = {},
+  lane: Lane = 'pulls',
+): boolean {
+  try {
+    return withLock(join(root, laneLock(lane)), pass, options);
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    out(`contract-runs: an earlier ${lane} pass is still running`);
+    return true;
+  }
+}
+
+/** How often the tick starts a `pulls` pass when none is running. */
+export const PULLS_EVERY_MS = 5 * 60_000;
+export const PULLS_STARTED = 'contract-runs-pulls.started';
+
+/**
+ * Whether the tick should start a `pulls` pass now: none started within
+ * PULLS_EVERY_MS. A started pass that finds its lock held ends at once.
+ */
+export function pullsDue(root: string, now: Date): boolean {
+  try {
+    const at = Date.parse(readFileSync(join(root, PULLS_STARTED), 'utf8'));
+    return !(now.getTime() - at < PULLS_EVERY_MS);
+  } catch {
+    return true;
+  }
+}
+
+export function notePullsStarted(root: string, now: Date) {
+  writeFileSync(join(root, PULLS_STARTED), now.toISOString(), { mode: 0o600 });
+}
+
+/**
+ * One tick of the job: a `pulls` pass is started apart (its own process, so
+ * the tick never waits for it) when one is due, then the `queue` lane runs
+ * here. So a queue draft starts at the next tick, whatever pull requests run.
+ */
+export function contractTick(deps: {
+  root: string;
+  now: Date;
+  /** `--write` and `contract-runs.on`. */
+  writes: boolean;
+  startPulls: () => boolean;
+  queuePass: () => boolean;
+  out: (line: string) => void;
+}): boolean {
+  if (deps.writes && pullsDue(deps.root, deps.now)) {
+    if (deps.startPulls()) notePullsStarted(deps.root, deps.now);
+    else deps.out('contract-runs: the pulls pass could not be started');
+  }
+  return deps.queuePass();
+}

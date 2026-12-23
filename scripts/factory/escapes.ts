@@ -1,5 +1,5 @@
-// Escapes: merged pull requests that later turned out to carry a problem
-// (issue 4880, item D2 of #4878). Judging whether lighter review lets more
+// Escapes: merged pull requests that later turned out to carry a problem.
+// Judging whether lighter review lets more
 // bugs through needs them counted per pull request and per review tier, and
 // until now they were found by reading issues by hand.
 //
@@ -33,7 +33,7 @@ const PULL = /^(?:PR[ \t]*)?#([1-9]\d{0,6})$/i;
 
 /**
  * The pull requests an issue body names on `Caused by:` lines, in the order
- * written: `Caused by: #4610`, or several, `Caused by: #4610, PR #4611`. A line
+ * written: `Caused by: #101`, or several, `Caused by: #101, PR #102`. A line
  * with anything else on it names nothing, so prose that merely starts with
  * the words is not read as a cause.
  */

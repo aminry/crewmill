@@ -135,7 +135,11 @@ describe('the hard rules stay as they were before the router', () => {
   test('G6 never runs on Codex, even when Codex has the most headroom', () => {
     const routes: Routes = { security: [SOL, OPUS] };
     const usage = [weekly('codex', 1), weekly('claude', 44)];
-    const route = router({ routes, usage }).route('security');
+    const route = router({
+      routes,
+      usage,
+      policy: { ...routePolicy(), preferred: ['codex'] },
+    }).route('security');
     expect(route).toMatchObject({ entry: OPUS, room: true });
     expect(route!.candidates.map((one) => one.account)).toEqual(['claude']);
     // Claude limited too: its first allowed entry, as before, never Codex.
@@ -156,7 +160,7 @@ describe('the hard rules stay as they were before the router', () => {
     };
     const usage = [
       weekly('claude', 40),
-      fiveHour('claude', 85),
+      fiveHour('claude', 100),
       weekly('antigravity-gemini', 1),
     ];
     expect(router({ routes, usage }).route('backend-a')).toEqual({
@@ -197,7 +201,7 @@ describe('the hard rules stay as they were before the router', () => {
     ).toEqual(SOL);
   });
 
-  test('5-hour use at or above 85% rules its account out, and 84.9% does not', () => {
+  test('current usage at 100% rules its account out, and 99.9% (including 85% 5-hour and 90% weekly) does not', () => {
     const routes: Routes = { 'backend-a': [OPUS, SOL] };
     const usage = (five: number) => [
       weekly('claude', 1),
@@ -205,16 +209,25 @@ describe('the hard rules stay as they were before the router', () => {
       weekly('codex', 40),
     ];
     expect(
-      router({ routes, usage: usage(84.9) }).route('backend-a')?.entry,
+      router({ routes, usage: usage(85) }).route('backend-a')?.entry,
     ).toEqual(OPUS);
     expect(
-      router({ routes, usage: usage(85) }).route('backend-a')?.entry,
+      router({ routes, usage: usage(99.9) }).route('backend-a')?.entry,
+    ).toEqual(OPUS);
+    expect(
+      router({ routes, usage: usage(100) }).route('backend-a')?.entry,
     ).toEqual(SOL);
-    // Weekly use at the limit is a limit too.
+    // Current weekly usage below 100% (even 90% or 99.9%) is not refused; 100% is.
+    expect(
+      router({
+        routes: { 'backend-a': [OPUS] },
+        usage: [weekly('claude', 90)],
+      }).route('backend-a')?.entry,
+    ).toEqual(OPUS);
     expect(
       router({
         routes,
-        usage: [weekly('claude', 90), weekly('codex', 40)],
+        usage: [weekly('claude', 100), weekly('codex', 40)],
       }).route('backend-a')?.entry,
     ).toEqual(SOL);
   });
@@ -259,11 +272,24 @@ describe('the target, the preferred accounts and headroom', () => {
       reason:
         'antigravity-gemini projects 92% at reset (over target) vs codex 110% (over target) (every account with room projects over target)',
     });
-    // A second session keeps room to spare: over target is then no option.
+    // Second sessions also never wait for projected quota alone: when both
+    // project over target - margin, pick the one with most room and log it.
     expect(
       router({
         routes,
-        usage: [weekly('codex', 50), weekly('antigravity-gemini', 46)],
+        usage: [weekly('codex', 55), weekly('antigravity-gemini', 46)],
+      }).route('backend-a', 10),
+    ).toMatchObject({
+      entry: NEON,
+      room: true,
+      reason:
+        'antigravity-gemini projects 92% at reset (over target) vs codex 110% (over target) (every account with room projects over target)',
+    });
+    // Current usage at 100 - margin (90%) does refuse the account for a second session.
+    expect(
+      router({
+        routes: { 'backend-a': [NEON] },
+        usage: [weekly('antigravity-gemini', 90)],
       }).route('backend-a', 10),
     ).toMatchObject({ entry: null });
   });
@@ -361,7 +387,7 @@ describe('no flapping', () => {
     expect(
       router({
         routes,
-        usage: [...usage, fiveHour('codex', 90)],
+        usage: [...usage, fiveHour('codex', 100)],
         state,
       }).route('backend-a'),
     ).toMatchObject({ entry: OPUS, switchedFrom: 'codex' });
@@ -530,11 +556,14 @@ describe('the starts of one tick', () => {
     expect(Object.getOwnPropertyNames(Router.prototype).sort()).toEqual([
       'band',
       'best',
+      'builderRoute',
       'candidates',
       'choice',
       'constructor',
       'lines',
+      'measuredCost',
       'paced',
+      'pick',
       'replacement',
       'route',
       'started',
@@ -581,7 +610,7 @@ describe('a Claude 5-hour limit does not stall builders while another account ha
     const builders = SEATS.map(({ role }) => role);
     const usage = [
       weekly('claude', 10),
-      fiveHour('claude', 86),
+      fiveHour('claude', 100),
       weekly('codex', 20),
       weekly('antigravity-gemini', 1),
     ];
@@ -600,6 +629,232 @@ describe('a Claude 5-hour limit does not stall builders while another account ha
   });
 });
 
+describe('operating routing policy', () => {
+  const routes = { 'backend-a': [SONNET, SOL] };
+  const nearReset = (usedPct: number) => ({
+    ...weekly('codex', usedPct),
+    resetsAt: at(20 * 60).toISOString(),
+  });
+
+  test.each([
+    { boostHours: 48, usedPct: 70, stopped: false, account: 'codex' },
+    { boostHours: 24, usedPct: 70, stopped: false, account: 'codex' },
+    { boostHours: 12, usedPct: 70, stopped: false, account: 'claude' },
+    { boostHours: 0, usedPct: 70, stopped: false, account: 'claude' },
+    { boostHours: 48, usedPct: 83, stopped: false, account: 'claude' },
+    { boostHours: 48, usedPct: 70, stopped: true, account: 'claude' },
+  ])(
+    'boost $boostHours hours, $usedPct% used with limit $stopped picks $account',
+    ({ boostHours, usedPct, stopped, account }) => {
+      const usage = [weekly('claude', 10), nearReset(usedPct)];
+      if (stopped) usage.push(fiveHour('codex', 100));
+      const route = started(
+        router({
+          routes,
+          usage,
+          policy: { ...routePolicy(), boostHours },
+        }).builderRoute('backend-a'),
+      );
+      expect(route.account).toBe(account);
+      expect(route.reason.includes('unused quota before reset')).toBe(
+        account === 'codex',
+      );
+    },
+  );
+
+  test('an account whose subscription ended cannot take its expiring quota boost', () => {
+    vi.spyOn(USAGE_POLICY, 'accounts', 'get').mockReturnValue({
+      codex: { endsAt: NOW.toISOString() },
+    });
+    expect(
+      router({
+        routes,
+        usage: [weekly('claude', 10), nearReset(15)],
+      }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'claude' });
+  });
+
+  test('overrides to target, band and dwell change admission, ties and switches', () => {
+    const usage = [weekly('claude', 38), weekly('codex', 35)];
+    const policy = { ...routePolicy(), preferred: [] };
+    const state = held('backend-a', 'claude', at(-10));
+    const account = (overrides: Partial<typeof policy>) =>
+      started(
+        router({
+          routes,
+          usage,
+          state,
+          policy: { ...policy, ...overrides },
+        }).builderRoute('backend-a'),
+      ).account;
+    expect(account({ dwellMinutes: 0 })).toBe('claude');
+    expect(account({ bandPct: 0 })).toBe('claude');
+    expect(account({ bandPct: 0, dwellMinutes: 0 })).toBe('codex');
+    expect(account({ targetPct: 75 })).toBe('codex');
+  });
+
+  test('builder starts never wait for projected quota, pick the account with most room, and log over-target starts (issue 316)', () => {
+    // At half way through the week, 47% used projects 94% + 1% start cost = 95%;
+    // Codex at 60% projects 120% + 1% = 121%.
+    const usage = [weekly('claude', 47), weekly('codex', 60)];
+    // Even at default targetPct 90, builders start on the account with most room and log it.
+    const overDefault = router({ routes, usage }).builderRoute('backend-a');
+    expect(overDefault).toMatchObject({
+      account: 'claude',
+      entry: SONNET,
+      room: true,
+    });
+    expect(overDefault?.reason).toContain(
+      'claude projects 95% at reset (over target)',
+    );
+    expect(overDefault?.reason).toContain(
+      'every account with room projects over target',
+    );
+
+    // With operating targetPct 100 (overriding project weeklyPct 90), 95% is within target.
+    const raised = router({
+      routes,
+      usage,
+      policy: { ...routePolicy(), targetPct: 100 },
+    }).builderRoute('backend-a');
+    expect(raised).toMatchObject({
+      account: 'claude',
+      entry: SONNET,
+      room: true,
+    });
+    expect(raised?.reason).toContain('claude projects 95% at reset');
+    expect(raised?.reason).not.toContain(
+      'claude projects 95% at reset (over target)',
+    );
+    expect(raised?.reason).toContain('preferred and within target');
+  });
+
+  test('second sessions use operating targetPct and margin, prefer accounts with room, and never wait on projection alone', () => {
+    const threeAccounts = { 'backend-a': [SONNET, SOL, NEON] };
+    // Gemini at 33% weekly half way through the week projects 66% raw; 15 live
+    // working sessions reserve 15% plus 1% for the start -> 82% projected.
+    // Claude at 46% projects 92% + 1% = 93%; Codex at 57% projects 114% + 1% = 115%.
+    const usage = [
+      weekly('claude', 46),
+      weekly('codex', 57),
+      weekly('antigravity-gemini', 33),
+    ];
+    const sessions = {
+      'antigravity-gemini': {
+        'worker-a': Array.from(
+          { length: 15 },
+          (_, index) => `aaaa${String(index).padStart(4, '0')}`,
+        ),
+      },
+    };
+    const margin = 10;
+    // At default target 90 - 10 = 80, all three project over target, yet a second
+    // session still starts on Gemini (most room: 82% vs Claude 93%) and logs it.
+    const overSecond = router({
+      routes: threeAccounts,
+      usage,
+      sessions,
+    }).builderRoute('backend-a-2', margin);
+    expect(overSecond).toMatchObject({
+      account: 'antigravity-gemini',
+      entry: NEON,
+      room: true,
+    });
+    expect(overSecond?.reason).toContain(
+      'antigravity-gemini projects 82% at reset (over target)',
+    );
+    expect(overSecond?.reason).toContain(
+      'every account with room projects over target',
+    );
+
+    const raised = router({
+      routes: threeAccounts,
+      usage,
+      sessions,
+      policy: { ...routePolicy(), targetPct: 100 },
+    });
+    // First session (margin 0, target 100) prefers Claude at 93% (within target).
+    expect(raised.builderRoute('backend-a', 0)).toMatchObject({
+      account: 'claude',
+      room: true,
+    });
+    // Second session (margin 10, target 90) sees Gemini within target (82% <= 90)
+    // and Claude over target (93% > 90).
+    const second = raised.builderRoute('backend-a-2', margin);
+    expect(second).toMatchObject({
+      account: 'antigravity-gemini',
+      entry: NEON,
+      room: true,
+    });
+    expect(second?.reason).toContain(
+      'antigravity-gemini projects 82% at reset',
+    );
+    expect(second?.reason).toContain('claude 93% (over target)');
+  });
+
+  test('refuses an account only on real limit errors, exclusions, or current usage at 100% (less margin)', () => {
+    const policy = { ...routePolicy(), targetPct: 100 };
+    // 90% weekly and 85% 5-hour current usage do NOT refuse a builder start.
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [weekly('claude', 90), fiveHour('claude', 85)],
+        policy,
+      }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'claude', entry: SONNET, room: true });
+    // 100% current weekly usage DOES refuse.
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [weekly('claude', 100)],
+        policy,
+      }).builderRoute('backend-a'),
+    ).toMatchObject({
+      entry: null,
+      reason: expect.stringContaining(`limited until ${RESET}`),
+    });
+    // 100% current 5-hour usage DOES refuse.
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [weekly('claude', 40), fiveHour('claude', 100)],
+        policy,
+      }).builderRoute('backend-a'),
+    ).toMatchObject({
+      entry: null,
+      reason: expect.stringContaining('limited until'),
+    });
+    // A real limit error DOES refuse.
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [weekly('claude', 10)],
+        accounts: { claude: limited(at(60)) },
+        policy,
+      }).builderRoute('backend-a'),
+    ).toMatchObject({
+      entry: null,
+      reason: expect.stringContaining(`limited until ${at(60).toISOString()}`),
+    });
+    // Second-session margin applies to the 100% current-usage ceiling:
+    // 90% current usage is refused when margin=10, admitted when margin=0.
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [fiveHour('claude', 90)],
+        policy,
+      }).builderRoute('backend-a-2', 10),
+    ).toMatchObject({ entry: null });
+    expect(
+      router({
+        routes: { 'backend-a': [SONNET] },
+        usage: [fiveHour('claude', 90)],
+        policy,
+      }).builderRoute('backend-a-2', 0),
+    ).toMatchObject({ account: 'claude', entry: SONNET, room: true });
+  });
+});
+
 describe('crewmill capacity', () => {
   test('prints where each role would start and why, in plain words', () => {
     const routes: Routes = { 'backend-a': [SONNET, SOL] };
@@ -607,13 +862,13 @@ describe('crewmill capacity', () => {
     const lines = capacityLines(routes, {}, NOW, usage);
     expect(lines.slice(lines.indexOf('roles:'))).toEqual([
       'roles:',
-      '  backend-a would start on claude/claude-sonnet-5-5: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)',
+      '  backend-a would start on claude/claude-sonnet-5-5: claude projects 42% at reset vs codex 166% (over target) (preferred and within target)',
     ]);
     const state = held('backend-a', 'codex', at(-10));
     expect(
       capacityLines(routes, {}, NOW, usage, undefined, [], state),
     ).toContain(
-      `  backend-a would start on codex/gpt-6.2-sol: codex projects 165% at reset (over target) vs claude 41% (held since ${at(-10).toISOString().slice(11, 16)}Z until at least ${at(50).toISOString().slice(11, 16)}Z)`,
+      '  backend-a would start on claude/claude-sonnet-5-5: claude projects 42% at reset vs codex 166% (over target) (preferred and within target; switched from codex)',
     );
   });
 });
@@ -904,5 +1159,80 @@ describe('replaying 2026-12-16 14:00-19:00Z', () => {
       .filter((role) => !['platform-c', 'platform-d'].includes(role))
       .map((role) => ({ at: HELD_SINCE, role, account: 'codex' }));
     expect(switchesPerHour([...before, ...picks])).toBe(1);
+  });
+  test('fresh builders keep starting on Claude while Codex runs over pace without any cap edit', () => {
+    const picks = replay((role, _now, _usage, _history, tick) => {
+      const route = started(tick.router!.builderRoute(role));
+      return { account: route.account, route };
+    }, true);
+    expect(picks).toHaveLength(35);
+    expect(picks.every((one) => one.account === 'claude')).toBe(true);
+  });
+});
+
+describe('a builder last resort (owner, 2026-12-22: Claude last for builders)', () => {
+  const routes: Routes = {
+    'backend-a': [SOL, NEON, OPUS],
+    security: [NEON, OPUS],
+  };
+  const policy = { ...routePolicy(), builderLastResort: ['claude'] };
+  // Claude is fresh (0%, within target and preferred); Codex and Gemini both
+  // project over target, as on 2026-12-22.
+  const busy = [
+    weekly('claude', 0),
+    weekly('codex', 60),
+    weekly('antigravity-gemini', 70),
+  ];
+
+  test('is not chosen while any earlier account has room, even over target', () => {
+    const r = router({ routes, usage: busy, policy });
+    expect(r.builderRoute('backend-a')).toMatchObject({
+      account: 'codex',
+      room: true,
+    });
+    // A stuck builder's replacement keeps to the same rule.
+    expect(r.route('backend-a')).toMatchObject({ account: 'codex' });
+    expect(r.builderRoute('backend-a')?.reason).toContain(
+      'claude 1% (last resort)',
+    );
+    // Without the setting the fresh account goes first.
+    expect(
+      router({ routes, usage: busy }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'claude' });
+  });
+
+  test('is chosen once a hard rule rules out every earlier account', () => {
+    // Codex at its 5-hour limit, Gemini at 100% of its week.
+    const hard = [
+      weekly('claude', 95),
+      fiveHour('codex', 100),
+      weekly('codex', 60),
+      weekly('antigravity-gemini', 100),
+    ];
+    expect(
+      router({ routes, usage: hard, policy }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'claude', entry: OPUS, room: true });
+    // A real limit error and a 100% week rule them out the same way.
+    expect(
+      router({
+        routes,
+        usage: [weekly('claude', 0), weekly('antigravity-gemini', 100)],
+        accounts: { codex: limited(at(300)) },
+        policy,
+      }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'claude' });
+  });
+
+  test('a builder held on its last resort leaves it as soon as an earlier account has room', () => {
+    const state = held('backend-a', 'claude', at(-5));
+    expect(
+      router({ routes, usage: busy, policy, state }).builderRoute('backend-a'),
+    ).toMatchObject({ account: 'codex', switchedFrom: 'claude' });
+  });
+
+  test('does not change a gate or the desk: G6 still starts on the fresh account', () => {
+    expect(
+      router({ routes, usage: busy, policy }).route('security'),
+    ).toMatchObject({ account: 'claude' });
   });
 });

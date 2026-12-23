@@ -1,20 +1,30 @@
 import { execFileSync } from 'node:child_process';
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { checkoutGit, PRODUCT_DIR } from '../project-bootstrap.ts';
 
-export const defaultProjectYaml = () =>
-  checkoutGit(
-    PRODUCT_DIR,
-    'show',
-    'refs/remotes/origin/HEAD:.factory/project.yml',
-  );
+const cachedDefaultYaml = new Map<string, string>();
+
+export const defaultProjectYaml = () => {
+  let yaml = cachedDefaultYaml.get(PRODUCT_DIR);
+  if (yaml === undefined) {
+    yaml = checkoutGit(
+      PRODUCT_DIR,
+      'show',
+      'refs/remotes/origin/HEAD:.factory/project.yml',
+    );
+    cachedDefaultYaml.set(PRODUCT_DIR, yaml);
+  }
+  return yaml;
+};
 
 export function fixtureGit(directory: string, ...args: string[]) {
   return execFileSync(
@@ -44,10 +54,10 @@ export function writeProjectYaml(
   writeFileSync(join(directory, '.factory/project.yml'), contents);
 }
 
-export function projectFixture(
+function initProjectFixture(
   directory: string,
-  contents = defaultProjectYaml(),
-  branch = 'main',
+  contents: string,
+  branch: string,
 ) {
   mkdirSync(directory, { recursive: true });
   fixtureGit(directory, 'init', '--quiet', '--initial-branch=' + branch);
@@ -67,11 +77,49 @@ export function projectFixture(
   return directory;
 }
 
+let defaultTemplate:
+  { productDir: string; yaml: string; directory: string } | undefined;
+
+function ensureDefaultTemplate(yaml: string) {
+  if (
+    defaultTemplate &&
+    defaultTemplate.productDir === PRODUCT_DIR &&
+    defaultTemplate.yaml === yaml &&
+    existsSync(join(defaultTemplate.directory, '.git'))
+  )
+    return defaultTemplate.directory;
+  const directory = initProjectFixture(
+    testTempDir('project-fixture-template-'),
+    yaml,
+    'main',
+  );
+  defaultTemplate = { productDir: PRODUCT_DIR, yaml, directory };
+  return directory;
+}
+
+export function projectFixture(
+  directory: string,
+  contents = defaultProjectYaml(),
+  branch = 'main',
+) {
+  if (branch !== 'main') return initProjectFixture(directory, contents, branch);
+  const defaultYaml = defaultProjectYaml();
+  const template = ensureDefaultTemplate(defaultYaml);
+  mkdirSync(directory, { recursive: true });
+  cpSync(template, directory, { recursive: true });
+  if (contents !== defaultYaml) {
+    writeProjectYaml(directory, contents);
+    fixtureGit(directory, 'commit', '--quiet', '--amend', '--no-edit', '-a');
+    fixtureGit(directory, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  }
+  return directory;
+}
+
+let gitExecutable: string | undefined;
+
 /** Shell-entry tests keep network and messaging tools out of PATH. */
 export function exposeGit(bin: string) {
-  const executable = execFileSync('which', ['git'], {
-    encoding: 'utf8',
-  }).trim();
-  symlinkSync(executable, join(bin, 'git'));
+  gitExecutable ??= execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  symlinkSync(gitExecutable, join(bin, 'git'));
   return bin;
 }

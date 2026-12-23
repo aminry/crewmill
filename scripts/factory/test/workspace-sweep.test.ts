@@ -1482,7 +1482,7 @@ function addFinished(
   f.workspaces.push({
     workspaceId: id,
     project: PRODUCT.paseoProject,
-    name: `DR ${id}`,
+    name: `Shop ${id}`,
     isolation: 'worktree',
     cwd,
   });
@@ -1637,10 +1637,10 @@ describe('workspaces sharing one worktree (issue 4904)', () => {
     expect(workspaceSweep(f.deps())).toBe('dry');
     const log = f.logs.join('\n');
     expect(log).toContain(
-      'kept workspace wks_child ("DR wks_child"): used by a live workspace',
+      'kept workspace wks_child ("Shop wks_child"): used by a live workspace',
     );
     expect(log).toContain(
-      'kept workspace wks_parent ("DR wks_parent"): workspace worktree is not registered in git',
+      'kept workspace wks_parent ("Shop wks_parent"): workspace worktree is not registered in git',
     );
   });
 
@@ -1661,10 +1661,10 @@ describe('workspaces sharing one worktree (issue 4904)', () => {
     expect(workspaceSweep(f.deps())).toBe('dry');
     const log = f.logs.join('\n');
     expect(log).toContain(
-      'kept workspace wks_live ("DR wks_live"): has a running agent',
+      'kept workspace wks_live ("Shop wks_live"): has a running agent',
     );
     expect(log).toContain(
-      'kept workspace wks_done ("DR wks_done"): shares its worktree with wks_live: has a running agent',
+      'kept workspace wks_done ("Shop wks_done"): shares its worktree with wks_live: has a running agent',
     );
     f.advance(PASS_EVERY_MS + 1000);
     expect(workspaceSweep(f.deps())).toBe('swept');
@@ -1695,7 +1695,7 @@ describe('processes left running in a finished worktree (issue 4904)', () => {
     expect(workspaceSweep(f.deps())).toBe('dry');
     let log = f.logs.join('\n');
     expect(log).toContain(
-      'kept workspace wks_vite ("DR wks_vite"): a process left running in it has it open',
+      'kept workspace wks_vite ("Shop wks_vite"): a process left running in it has it open',
     );
     expect(log).toContain(
       `would stop process 7001 ("pnpm") in ${JSON.stringify(wt.path)}: left running in a finished worktree`,
@@ -1820,7 +1820,7 @@ describe('processes left running in a finished worktree (issue 4904)', () => {
     expect(f.killCalls).toEqual([]);
     expect(f.archivedCalls).toEqual([]);
     expect(f.logs.join('\n')).toContain(
-      'kept workspace wks_guard ("DR wks_guard"): a process has it open',
+      'kept workspace wks_guard ("Shop wks_guard"): a process has it open',
     );
   });
 
@@ -1936,10 +1936,10 @@ describe('locked worktree of a finished group (issue 4904)', () => {
     // Told on a dry pass, since it removes nothing.
     expect(workspaceSweep(f.deps({ mode: 'dry' }))).toBe('dry');
     expect(f.told).toEqual([
-      `workspace-sweep: ${JSON.stringify(wt.path)} is locked ("backend-b 4177") and every agent of "DR wks_locked_named", "DR wks_locked_seat" is finished; the sweep keeps a locked worktree, so unlock it (git worktree unlock) if nothing needs it any more`,
+      `workspace-sweep: ${JSON.stringify(wt.path)} is locked ("backend-b 4177") and every agent of "Shop wks_locked_named", "Shop wks_locked_seat" is finished; the sweep keeps a locked worktree, so unlock it (git worktree unlock) if nothing needs it any more`,
     ]);
     expect(f.logs.join('\n')).toContain(
-      'kept workspace wks_locked_seat ("DR wks_locked_seat"): worktree is locked',
+      'kept workspace wks_locked_seat ("Shop wks_locked_seat"): worktree is locked',
     );
 
     // Not again on armed passes.
@@ -1999,7 +1999,7 @@ describe('locked worktree of a finished group (issue 4904)', () => {
     expect(workspaceSweep(f.deps())).toBe('dry');
     expect(f.told).toEqual([]);
     expect(f.logs.join('\n')).toContain(
-      'kept workspace wks_locked_dirty ("DR wks_locked_dirty"): worktree is locked',
+      'kept workspace wks_locked_dirty ("Shop wks_locked_dirty"): worktree is locked',
     );
   });
 
@@ -2067,7 +2067,7 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
       f.advance(QUICK_EVERY_MS);
       expect(workspaceSweep(f.deps())).toBe('dry');
       expect(f.logs.join('\n')).toContain(
-        `would archive workspace wks_quick ("DR wks_quick") in the quick lane: no non-archived agent; clean, unchanged 1 h+, HEAD of ${state} PR #4321`,
+        `would archive workspace wks_quick ("Shop wks_quick") in the quick lane: no non-archived agent; clean, unchanged 1 h+, HEAD of ${state} PR #4321`,
       );
       expect(f.archivedCalls).toEqual([]);
       // Too soon for the next quick pass.
@@ -2130,7 +2130,7 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     expect(workspaceSweep(f.deps())).toBe('dry');
     expect(f.archivedCalls).toEqual([]);
     expect(f.logs.join('\n')).toContain(
-      'kept workspace wks_changed ("DR wks_changed") in the quick lane: changed in the last 1 h',
+      'kept workspace wks_changed ("Shop wks_changed") in the quick lane: changed in the last 1 h',
     );
 
     // Not armed: lists but never archives.

@@ -64,7 +64,10 @@ switch (process.argv[2]) {
       const candidate = commit
         ? { branch: defaultBranch(checkout).branch, commit }
         : undefined;
-      const { product } = loadProjectFile(checkout, candidate);
+      // A check of the file itself: a field this app does not know fails it.
+      const { product } = loadProjectFile(checkout, candidate, {
+        unknownFields: 'reject',
+      });
       process.stdout.write(
         `${product.repo} (${product.base}): valid factory configuration\n`,
       );
@@ -125,6 +128,8 @@ switch (process.argv[2]) {
       RETIRED_JOBS,
       TASK_PROJECT,
     } = await import('./project.ts');
+    const { FIELDS_WARNED_ENV, fieldsWarned } =
+      await import('./project-file.ts');
     process.stdout.write(
       [
         FACTORY_PATHS.home,
@@ -141,6 +146,9 @@ switch (process.argv[2]) {
         PRODUCT.teamDoc,
         TASK_PROJECT.prefix,
         PLAN_ID.report,
+        // Commits or '-', never empty: the shell's read joins empty fields
+        // between tabs, and an inherited value must not add a field.
+        fieldsWarned(process.env[FIELDS_WARNED_ENV]).join(',') || '-',
         RETIRED_JOBS.join(' '),
       ].join('\t') + '\n',
     );

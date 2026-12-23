@@ -5,10 +5,12 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import { tellLiveBuilder } from '../mergify-landed.ts';
 import { notifyDequeue } from '../mergify-notice.ts';
 import { parseRoster } from '../product.ts';
-import { FACTORY, PROJECT } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT, PROJECT } from '../project.ts';
+import type { ProjectFile } from '../project-types.ts';
+import { compiledReviewPolicy } from '../review-policy.ts';
 import { buildRoster, rewrite, BEGIN, END } from '../roster.ts';
 import type { Runner } from '../runner.ts';
-import { pullWait, type PullFacts } from '../second-session.ts';
+import { pullWait, sessionWait, type PullFacts } from '../second-session.ts';
 import { sendToRole } from '../send.ts';
 import { BOUND_OWNER, SECOND, setup } from './verdict-fixture.ts';
 
@@ -152,5 +154,93 @@ describe('notices reach the session that owns the waiting pull request (issue 48
     expect(
       calls.filter(([command, verb]) => command === 'paseo' && verb === 'send'),
     ).toEqual([expect.arrayContaining([owner])]);
+  });
+
+  test('sessionWait reports waiting for G6 on ready G6-only PRs under explicit review.policy without treating drafts as owed', () => {
+    const g6Only = compiledReviewPolicy({
+      g6Approval: G6_APPROVAL,
+      roles: {
+        g5: {
+          label: 'reviewer',
+          header: '### G5 review of #{number} at {head}',
+        },
+        g6: {
+          label: 'security',
+          header: 'g6-{verdict} {head}',
+          verdicts: {
+            APPROVE: 'approved',
+            CHANGES: 'changes',
+            WITHDRAWN: 'withdrawn',
+          },
+        },
+      },
+      exempt: [{ source: '^docs/', flags: '' }],
+      scriptReadMarkdown: ['AGENTS.md', 'CLAUDE.md'],
+      policy: {
+        maxRounds: 2,
+        default: ['g6'],
+        classes: [
+          { name: 'docs', paths: [{ source: '^docs/', flags: '' }], gates: [] },
+        ],
+      },
+    } satisfies ProjectFile['review']);
+    const head = 'a'.repeat(40);
+    const noopRun: Runner = () => {
+      throw new Error('no GitHub calls expected for product PRs');
+    };
+    const waitFor = (draft: boolean, fields: Record<string, unknown>) =>
+      sessionWait(
+        {
+          run: noopRun,
+          subjects: {
+            'pr:901': {
+              kind: 'pr',
+              id: '901',
+              state: draft ? 'draft' : 'review',
+              title: null,
+              role: null,
+              sha: head,
+              since: '2026-12-19T08:00:00Z',
+              updated: '2026-12-19T08:00:00Z',
+              eta: null,
+              eta_by: null,
+              links: [],
+              notes: 0,
+              fields: { ci: 'success', labels: [], ...fields },
+            },
+          },
+          reviews: [],
+          gateFailures: new Set(),
+          reviewPolicy: g6Only,
+        },
+        [
+          {
+            repo: PRODUCT.repo,
+            number: 901,
+            head,
+            draft,
+            owner: FIRST_ID,
+            role: 'platform',
+            branch: 'platform/issue-1',
+            ours: true,
+          },
+        ],
+        FIRST_ID,
+        'platform',
+      );
+
+    expect(waitFor(false, { reviewGates: ['g6'], reviewGuarded: true })).toBe(
+      '#901 is waiting for G6',
+    );
+    expect(waitFor(false, { reviewGates: [], reviewGuarded: false })).toBe(
+      '#901 is waiting to land',
+    );
+    expect(
+      waitFor(true, {
+        reviewGates: ['g6'],
+        reviewGuarded: true,
+        labels: [PRODUCT.labels.needsG6],
+      }),
+    ).toBeNull();
   });
 });

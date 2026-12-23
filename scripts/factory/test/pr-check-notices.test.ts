@@ -1,7 +1,8 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { expect, test, vi } from 'vitest';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
 import { FACTORY, FACTORY_CI, PRODUCT } from '../project.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import type { Runner } from '../runner.ts';
@@ -14,11 +15,22 @@ const currentBaseHead = '4'.repeat(40);
 const workflowBlob = '3'.repeat(40);
 
 interface Job {
+  id?: number;
   name: string;
   status: string;
   conclusion: string;
-  steps?: { name: string; conclusion: string }[];
+  started_at?: string;
+  completed_at?: string;
+  steps?: { name: string; status?: string; conclusion: string | null }[];
 }
+
+/** A job GitHub cancelled when its runner went away: a step never finished. */
+const lostRunnerJob = (name: string): Job => ({
+  name,
+  status: 'completed',
+  conclusion: 'cancelled',
+  steps: [{ name: 'Run tests', status: 'in_progress', conclusion: null }],
+});
 
 const completed = (name: string, conclusion = 'success'): Job => ({
   name,
@@ -93,9 +105,16 @@ function fixture() {
     olderRuns: [] as { id: number; conclusion: string; run_attempt: number }[],
     hasRun: true,
     baseTip: currentBaseHead,
+    /** The pull request's base branch. */
+    baseRef: PRODUCT.base as string,
     mergeable: true as boolean | null,
     /** The gate App's carry checks on the head (issue 4869). */
     carryRuns: [] as object[],
+    /** Check-run annotations by job id. */
+    annotations: {} as Record<
+      number,
+      { message: string; annotation_level?: string }[] | 'unreadable'
+    >,
   }));
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
@@ -126,7 +145,7 @@ function fixture() {
       body: body(event.owner),
       base: {
         sha: baseHead,
-        ref: PRODUCT.base,
+        ref: event.baseRef,
         repo: { full_name: event.repo },
       },
       head: {
@@ -201,6 +220,15 @@ function fixture() {
           conclusion: 'skipped',
         });
       return answer({ workflow_runs: runs, total_count: runs.length });
+    }
+    const notes = /^check-runs\/(\d+)\/annotations\?per_page=100$/.exec(
+      repoPath,
+    );
+    if (notes) {
+      const listed = event.annotations[Number(notes[1])] ?? [];
+      return listed === 'unreadable'
+        ? { stdout: '', stderr: 'api error', code: 1 }
+        : answer(listed);
     }
     if (
       repoPath ===
@@ -460,7 +488,7 @@ test('a head with only a cancelled Draft checks run gets one automatic rerun and
   const product = events[0]!;
   events[1]!.open = false;
   product.conclusion = 'cancelled';
-  product.jobs = [completed('Draft checks', 'cancelled')];
+  product.jobs = [lostRunnerJob('Draft checks')];
   product.attempt = 2;
 
   expect(tick()).toBe(true);
@@ -494,7 +522,7 @@ test.each(['product', 'factory'])(
     const product = events[repo === 'product' ? 0 : 1]!;
     events[repo === 'product' ? 1 : 0]!.open = false;
     product.conclusion = 'cancelled';
-    product.jobs = [];
+    product.jobs = [lostRunnerJob('Draft checks')];
     deps.notify.mockReturnValueOnce(false);
 
     expect(tick()).toBe(false);
@@ -524,7 +552,7 @@ test.each([
   const product = events[0]!;
   events[1]!.open = false;
   product.conclusion = 'cancelled';
-  product.jobs = [completed('Draft checks', 'cancelled')];
+  product.jobs = [lostRunnerJob('Draft checks')];
   if (reason === 'the workflow differs from base')
     product.workflowBlob = nextHead;
   if (reason === 'the PR head has moved') product.latestHead = nextHead;
@@ -544,6 +572,160 @@ test.each([
     expect(notices).toEqual([
       [product.owner, expect.stringContaining('Draft checks red')],
     ]);
+});
+
+describe('reruns a cancelled-only head only when GitHub ended it', () => {
+  const AT_LIMIT_NOTE = {
+    message: 'The job has exceeded the maximum execution time of 1h0m0s',
+    annotation_level: 'failure',
+  };
+  const CANCEL_NOTE = {
+    message: 'The run was canceled by @owner.',
+    annotation_level: 'failure',
+  };
+  /** A cancelled job whose steps all finished, as a person's cancel leaves it. */
+  const longJob = (id: number, minutes = 51): Job => ({
+    ...completed('Draft checks', 'cancelled'),
+    id,
+    started_at: '2026-12-22T02:41:00Z',
+    completed_at: new Date(
+      Date.parse('2026-12-22T02:41:00Z') + minutes * 60_000,
+    ).toISOString(),
+    steps: [
+      { name: 'Run tests', status: 'completed', conclusion: 'cancelled' },
+    ],
+  });
+  const setup = (
+    notes: Record<
+      number,
+      { message: string; annotation_level?: string }[] | 'unreadable'
+    >,
+    jobs: Job[] = [longJob(157308684529)],
+  ) => {
+    const t = fixture();
+    const product = t.events[0]!;
+    t.events[1]!.open = false;
+    product.conclusion = 'cancelled';
+    product.jobs = jobs;
+    product.annotations = notes;
+    return { ...t, product };
+  };
+  const posts = (t: ReturnType<typeof setup>) =>
+    t.run.mock.calls
+      .filter(([, args]) => args.includes('POST'))
+      .map(([, args]) => args[1]);
+  const annotationReads = (t: ReturnType<typeof setup>) =>
+    t.run.mock.calls.filter(([, args]) => args[1]?.includes('/annotations'))
+      .length;
+  const declinedRed = (t: ReturnType<typeof setup>, why: string) => {
+    expect(t.tick()).toBe(true);
+    expect(posts(t)).toEqual([]);
+    expect(t.notices).toEqual([
+      [t.product.owner, expect.stringContaining('Draft checks red')],
+    ]);
+    expect(t.output.join('\n')).toContain(
+      `not rerunning cancelled run ${t.product.runId}: ${why}`,
+    );
+  };
+
+  test("a person's or the API's cancel is not rerun, and the owner hears it is red", () => {
+    // A project's Draft run (2026-12-22): a builder
+    // cancelled a head waiting on a baseline refresh; GitHub notes only
+    // "The run was canceled by @owner." on its jobs.
+    declinedRed(
+      setup({ 157308684529: [CANCEL_NOTE] }),
+      'it was cancelled by a person or the API',
+    );
+  });
+
+  test('a job GitHub ended at its time limit gets the rerun', () => {
+    const t = setup({ 71: [AT_LIMIT_NOTE] }, [longJob(71)]);
+    expect(t.tick()).toBe(true);
+    expect(posts(t)).toEqual([
+      `repos/${t.product.repo}/actions/runs/${t.product.runId}/rerun`,
+    ]);
+    expect(t.notices[0]?.[1]).toContain('reran cancelled Draft checks');
+  });
+
+  test('a time-limit note beside a cancel note, or not at failure level, is not trusted', () => {
+    // A step can print an annotation; it cannot remove GitHub's cancel note.
+    declinedRed(
+      setup({ 71: [AT_LIMIT_NOTE, CANCEL_NOTE] }, [longJob(71)]),
+      'it was cancelled by a person or the API',
+    );
+    declinedRed(
+      setup(
+        {
+          71: [AT_LIMIT_NOTE],
+          72: [
+            {
+              message:
+                'Canceling since a higher priority waiting request exists',
+              annotation_level: 'failure',
+            },
+          ],
+        },
+        [longJob(71), longJob(72)],
+      ),
+      'it was cancelled by a person or the API',
+    );
+    declinedRed(
+      setup({ 71: [{ ...AT_LIMIT_NOTE, annotation_level: 'notice' }] }, [
+        longJob(71),
+      ]),
+      'it was cancelled by a person or the API',
+    );
+  });
+
+  test('unreadable or truncated annotations give no rerun', () => {
+    declinedRed(
+      setup({ 71: 'unreadable' }, [longJob(71)]),
+      'its job annotations could not be read whole',
+    );
+    declinedRed(
+      setup({ 71: Array.from({ length: 100 }, () => AT_LIMIT_NOTE) }, [
+        longJob(71),
+      ]),
+      'its job annotations could not be read whole',
+    );
+  });
+
+  test('a job under a minute cannot have hit its limit: no annotation read, no rerun', () => {
+    const t = setup({ 71: [AT_LIMIT_NOTE] }, [longJob(71, 0.5)]);
+    declinedRed(t, 'it was cancelled by a person or the API');
+    expect(annotationReads(t)).toBe(0);
+  });
+
+  test('more long cancelled jobs than the read cap give no rerun and no reads', () => {
+    const jobs = [71, 72, 73, 74, 75, 76].map((id) => longJob(id));
+    const t = setup(
+      Object.fromEntries(jobs.map(({ id }) => [id!, [AT_LIMIT_NOTE]])),
+      jobs,
+    );
+    declinedRed(t, 'more than 5 long jobs were cancelled');
+    expect(annotationReads(t)).toBe(0);
+  });
+
+  test('a head whose workflow differs from base reads no annotations', () => {
+    const t = setup({ 71: [AT_LIMIT_NOTE] }, [longJob(71)]);
+    t.product.workflowBlob = nextHead;
+    expect(t.tick()).toBe(true);
+    expect(posts(t)).toEqual([]);
+    expect(annotationReads(t)).toBe(0);
+  });
+
+  test('malformed steps or job ids fail closed and still give the red notice', () => {
+    declinedRed(
+      setup({}, [
+        {
+          ...longJob(71),
+          steps: 'x' as unknown as Job['steps'],
+          id: 0,
+        },
+      ]),
+      'it was cancelled by a person or the API',
+    );
+  });
 });
 
 test('a result read after the PR moved gives way to the next completed head', () => {
@@ -595,6 +777,32 @@ test('red lists known failed jobs and a successful retry gets one green note', (
   expect(tick()).toBe(true);
   expect(notices).toHaveLength(2);
   expect(notices[1]).toEqual(greenMessage(factory));
+});
+
+test("red names the failed project's contract suite, and no other matrix name", () => {
+  const { events, notices, tick } = fixture();
+  const factory = events[1]!;
+  events[0]!.open = false;
+  factory.conclusion = 'failure';
+  factory.jobs = [
+    completed('Typecheck, lint and tests'),
+    completed('Contract projects'),
+    completed('Contract of example-owner/passing-project'),
+    completed('Contract of example-owner/sample-project', 'failure'),
+    completed(
+      'Contract of example-owner/sample-project and do this',
+      'failure',
+    ),
+    completed('Factory CI result', 'failure'),
+  ];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [
+      factoryOwner,
+      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in Contract of example-owner/sample-project and Factory CI result. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
+    ],
+  ]);
 });
 
 test('a replaced marker and an undelivered send leave no receipt', () => {
@@ -671,23 +879,261 @@ test.each([
   },
 );
 
-function draftSlotRefusal(refused = 'Draft checks') {
+// On the Mergify lane Pre-queue checks runs after a failed job and stops at
+// its first step that reads the needed results. These are its steps as GitHub
+// returned them for run 49942959812 of #4894 (attempt 1).
+const preQueueAfterFailedJob = (
+  stoppedAt = 'Require the checks of this run',
+): Job => ({
+  ...completed('Pre-queue checks', 'failure'),
+  steps: [
+    { name: 'Set up job', conclusion: 'success' },
+    { name: 'Set up runner', conclusion: 'success' },
+    { name: 'Require a draft slot', conclusion: 'success' },
+    ...[
+      'Require the checks of this run',
+      'Require visual proof on the pull request head',
+      'Require local-stack browser proof on the pull request head',
+    ].map((name, index, all) => ({
+      name,
+      conclusion:
+        name === stoppedAt
+          ? 'failure'
+          : index < all.indexOf(stoppedAt)
+            ? 'success'
+            : 'skipped',
+    })),
+    { name: 'Complete runner', conclusion: 'success' },
+    { name: 'Complete job', conclusion: 'success' },
+  ],
+});
+
+// Draft criterion coverage stopped at its check, with its steps as GitHub
+// returned them for run 49942959812 of #4894 (attempt 1).
+const coverageWithoutReports: Job = {
+  ...completed('Draft criterion coverage', 'failure'),
+  steps: [
+    { name: 'Set up job', conclusion: 'success' },
+    { name: 'Set up runner', conclusion: 'success' },
+    { name: 'Require a draft slot', conclusion: 'success' },
+    { name: 'Check out the base coverage checker', conclusion: 'success' },
+    {
+      name: 'Read the plan on main for pre-sync references',
+      conclusion: 'skipped',
+    },
+    {
+      name: 'Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      conclusion: 'skipped',
+    },
+    { name: 'Download the reports', conclusion: 'success' },
+    { name: 'Check acceptance criteria', conclusion: 'failure' },
+    { name: 'Post Check out the base coverage checker', conclusion: 'success' },
+    { name: 'Complete runner', conclusion: 'success' },
+    { name: 'Complete job', conclusion: 'success' },
+  ],
+};
+
+// Draft checks, Draft bundles and Draft unit tests steps as GitHub returned
+// them for run 10098625052 of #4982 (attempt 1), where Draft inputs failed
+// without uploading the draft-inputs artifact (package scope in Draft bundles
+// replaced to keep project names out of this repository).
+const draftChecksWithoutInputs = (
+  extraFailed?: string,
+  downloadFailed = true,
+): Job => ({
+  ...completed('Draft checks', 'failure'),
+  steps: [
+    { name: 'Set up job', conclusion: 'success' },
+    { name: 'Set up runner', conclusion: 'success' },
+    { name: 'Require a draft slot', conclusion: 'success' },
+    {
+      name: 'Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    { name: 'Classify UI changes', conclusion: 'success' },
+    { name: 'Require the factory config lane', conclusion: 'skipped' },
+    { name: 'Classify factory hook changes', conclusion: 'success' },
+    {
+      name: 'Download the draft inputs',
+      conclusion: downloadFailed ? 'failure' : 'success',
+    },
+    { name: 'Replay CI lane selection changes', conclusion: 'skipped' },
+    { name: 'Refuse co-author trailers', conclusion: 'skipped' },
+    {
+      name: 'Run pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115',
+      conclusion: 'skipped',
+    },
+    {
+      name: 'Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      conclusion: 'skipped',
+    },
+    { name: 'Run the security scanners', conclusion: 'success' },
+    { name: 'Report security findings for PR 4982', conclusion: 'skipped' },
+    { name: 'Run bash scripts/ci/install-deps.sh', conclusion: 'success' },
+    {
+      name: 'Run ShellCheck and actionlint on changed workflows and scripts',
+      conclusion: 'success',
+    },
+    { name: 'Lint the changes', conclusion: 'success' },
+    { name: 'Check the format of the changes', conclusion: 'success' },
+    { name: 'Run pnpm typecheck', conclusion: 'success' },
+    { name: 'Post Run the security scanners', conclusion: 'success' },
+    {
+      name: 'Post Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    { name: 'Complete runner', conclusion: 'success' },
+    { name: 'Complete job', conclusion: 'success' },
+  ].map((step) =>
+    step.name === extraFailed ? { ...step, conclusion: 'failure' } : step,
+  ),
+});
+
+const draftBundlesWithoutInputs = (extraFailed?: string): Job => ({
+  ...completed('Draft bundles', 'failure'),
+  steps: [
+    { name: 'Set up job', conclusion: 'success' },
+    { name: 'Set up runner', conclusion: 'success' },
+    { name: 'Require a draft slot', conclusion: 'success' },
+    {
+      name: 'Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    { name: 'Classify the web lane', conclusion: 'success' },
+    { name: 'Download the draft inputs', conclusion: 'failure' },
+    {
+      name: 'Run pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115',
+      conclusion: 'skipped',
+    },
+    {
+      name: 'Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      conclusion: 'skipped',
+    },
+    { name: 'Run bash scripts/ci/install-deps.sh', conclusion: 'success' },
+    { name: 'Run pnpm --filter @example/web build', conclusion: 'success' },
+    { name: 'Check production bundle budgets', conclusion: 'success' },
+    {
+      name: 'Post Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    { name: 'Complete runner', conclusion: 'success' },
+    { name: 'Complete job', conclusion: 'success' },
+  ].map((step) =>
+    step.name === extraFailed ? { ...step, conclusion: 'failure' } : step,
+  ),
+});
+
+const draftUnitTestsWithoutInputs = ({
+  downloadFailed = true,
+  testsFailed = true,
+  extraFailed,
+}: {
+  downloadFailed?: boolean;
+  testsFailed?: boolean;
+  extraFailed?: string;
+} = {}): Job => ({
+  ...completed('Draft unit tests', 'failure'),
+  steps: [
+    { name: 'Set up job', conclusion: 'success' },
+    { name: 'Set up runner', conclusion: 'success' },
+    { name: 'Require a draft slot', conclusion: 'success' },
+    {
+      name: 'Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    {
+      name: 'Download the draft inputs',
+      conclusion: downloadFailed ? 'failure' : 'success',
+    },
+    {
+      name: 'Run pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115',
+      conclusion: 'skipped',
+    },
+    {
+      name: 'Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
+      conclusion: 'skipped',
+    },
+    { name: 'Run bash scripts/ci/install-deps.sh', conclusion: 'success' },
+    {
+      name: 'Test the changes and the linked criteria',
+      conclusion: testsFailed ? 'failure' : 'skipped',
+    },
+    {
+      name: 'List hosted Playwright tests for criterion coverage',
+      conclusion: 'success',
+    },
+    {
+      name: 'Check the config read against the real listing',
+      conclusion: 'success',
+    },
+    // In run 10098625052 this upload also failed due to the artifact storage
+    // quota outage; on a draft-slot refusal it succeeds with hosted-list.json.
+    { name: 'Keep the reports for criterion coverage', conclusion: 'success' },
+    {
+      name: 'Post Run actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803',
+      conclusion: 'success',
+    },
+    { name: 'Complete runner', conclusion: 'success' },
+    { name: 'Complete job', conclusion: 'success' },
+  ].map((step) =>
+    step.name === extraFailed ? { ...step, conclusion: 'failure' } : step,
+  ),
+});
+
+function draftSlotRefusal(
+  refused = 'Draft checks',
+  preQueue: Job | null = preQueueAfterFailedJob(),
+) {
   const fixture_ = fixture();
   const [product, factory] = fixture_.events;
   factory!.open = false;
   product!.conclusion = 'failure';
-  product!.jobs = [
-    completed('Draft inputs'),
-    {
-      ...completed(refused, 'failure'),
-      steps: [
-        { name: 'Set up runner', conclusion: 'success' },
-        { name: 'Require a draft slot', conclusion: 'failure' },
-        { name: 'Checkout', conclusion: 'skipped' },
-      ],
-    },
-    completed('Draft criterion coverage', 'skipped'),
-  ];
+  if (refused === 'Draft inputs') {
+    product!.jobs = [
+      {
+        ...completed('Draft inputs', 'failure'),
+        steps: [
+          { name: 'Set up job', conclusion: 'success' },
+          { name: 'Set up runner', conclusion: 'success' },
+          { name: 'Require a draft slot', conclusion: 'failure' },
+          {
+            name: 'Read the pull request and its linked issues',
+            conclusion: 'skipped',
+          },
+          { name: 'Select the factory config lane', conclusion: 'skipped' },
+          { name: 'Fetch the main bundle report', conclusion: 'skipped' },
+          { name: 'Pass the inputs to the checks', conclusion: 'skipped' },
+          { name: 'Complete runner', conclusion: 'success' },
+          { name: 'Complete job', conclusion: 'success' },
+        ],
+      },
+      completed('Factory config', 'skipped'),
+      draftChecksWithoutInputs(),
+      draftUnitTestsWithoutInputs(),
+      draftBundlesWithoutInputs(),
+      completed('Draft criterion coverage'),
+      completed('Factory contract', 'skipped'),
+      ...(preQueue ? [preQueue] : []),
+    ];
+  } else {
+    product!.jobs = [
+      completed('Draft inputs'),
+      {
+        ...completed(refused, 'failure'),
+        steps: [
+          { name: 'Set up runner', conclusion: 'success' },
+          { name: 'Require a draft slot', conclusion: 'failure' },
+          { name: 'Checkout', conclusion: 'skipped' },
+        ],
+      },
+      // Coverage runs after Draft unit tests on both lanes and fails at
+      // Check acceptance criteria when the PR links unit-test criteria.
+      refused === 'Draft unit tests'
+        ? coverageWithoutReports
+        : completed('Draft criterion coverage'),
+      ...(preQueue ? [preQueue] : []),
+    ];
+  }
   return {
     ...fixture_,
     product: product!,
@@ -698,24 +1144,34 @@ function draftSlotRefusal(refused = 'Draft checks') {
   };
 }
 
-test('retries the sole draft-slot refusal once and reports the retry result', () => {
-  const { product, retries, notices, tick } = draftSlotRefusal();
-  expect(tick()).toBe(true);
-  expect(retries()).toHaveLength(1);
-  expect(notices).toEqual([]);
+test.each([
+  ['is absent', null],
+  ['is skipped on the regular lane', completed('Pre-queue checks', 'skipped')],
+  ['failed after it on the Mergify lane', preQueueAfterFailedJob()],
+])(
+  'retries a draft-slot refusal once when Pre-queue checks %s, and reports the retry result',
+  (_, preQueue) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(
+      'Draft checks',
+      preQueue,
+    );
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toEqual([]);
 
-  // A later first attempt for the same head cannot spend another retry.
-  product.runId += 1;
-  expect(tick()).toBe(true);
-  expect(retries()).toHaveLength(1);
-  expect(notices).toHaveLength(1);
+    // A later first attempt for the same head cannot spend another retry.
+    product.runId += 1;
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toHaveLength(1);
 
-  product.attempt = 2;
-  product.conclusion = 'success';
-  product.jobs = incidents[0]!.jobs;
-  expect(tick()).toBe(true);
-  expect(notices[1]).toEqual(greenMessage(product));
-});
+    product.attempt = 2;
+    product.conclusion = 'success';
+    product.jobs = incidents[0]!.jobs;
+    expect(tick()).toBe(true);
+    expect(notices[1]).toEqual(greenMessage(product));
+  },
+);
 
 test.each(['Draft unit tests', 'Draft bundles'])(
   'retries the sole draft-slot refusal of %s once',
@@ -728,6 +1184,313 @@ test.each(['Draft unit tests', 'Draft bundles'])(
 );
 
 test.each([
+  ['is absent', null],
+  ['is skipped on the regular lane', completed('Pre-queue checks', 'skipped')],
+  ['failed after it on the Mergify lane', preQueueAfterFailedJob()],
+])(
+  'retries a refused Draft inputs once when downstream jobs fail on missing inputs and Pre-queue checks %s',
+  (_, preQueue) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(
+      'Draft inputs',
+      preQueue,
+    );
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toEqual([]);
+
+    // A later first attempt for the same head cannot spend another retry.
+    product.runId += 1;
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+
+    product.attempt = 2;
+    product.conclusion = 'success';
+    product.jobs = incidents[0]!.jobs;
+    expect(tick()).toBe(true);
+    expect(notices[1]).toEqual(greenMessage(product));
+  },
+);
+
+test('retries a refused Draft inputs once when Draft unit tests stopped only at Download the draft inputs', () => {
+  const { product, retries, notices, tick } = draftSlotRefusal('Draft inputs');
+  product.jobs = product.jobs.map((job) =>
+    job.name === 'Draft unit tests'
+      ? draftUnitTestsWithoutInputs({ testsFailed: false })
+      : job,
+  );
+  expect(tick()).toBe(true);
+  expect(retries()).toHaveLength(1);
+  expect(notices).toEqual([]);
+});
+
+test('retries a refused Draft inputs once when Draft criterion coverage also fails at Check acceptance criteria', () => {
+  const { product, retries, notices, tick } = draftSlotRefusal('Draft inputs');
+  product.jobs = product.jobs.map((job) =>
+    job.name === 'Draft criterion coverage' ? coverageWithoutReports : job,
+  );
+  expect(tick()).toBe(true);
+  expect(retries()).toHaveLength(1);
+  expect(notices).toEqual([]);
+});
+
+test('reports red without rerunning for the recorded Draft inputs upload failure of run 10098625052', () => {
+  const { product, retries, notices, tick } = draftSlotRefusal('Draft inputs');
+  product.jobs = product.jobs.map((job) => {
+    if (job.name === 'Draft inputs') {
+      return {
+        ...completed('Draft inputs', 'failure'),
+        steps: [
+          { name: 'Set up job', conclusion: 'success' },
+          { name: 'Set up runner', conclusion: 'success' },
+          { name: 'Require a draft slot', conclusion: 'success' },
+          {
+            name: 'Read the pull request and its linked issues',
+            conclusion: 'success',
+          },
+          { name: 'Select the factory config lane', conclusion: 'success' },
+          { name: 'Fetch the main bundle report', conclusion: 'success' },
+          { name: 'Pass the inputs to the checks', conclusion: 'failure' },
+          { name: 'Complete runner', conclusion: 'success' },
+          { name: 'Complete job', conclusion: 'success' },
+        ],
+      };
+    }
+    if (job.name === 'Draft unit tests')
+      return draftUnitTestsWithoutInputs({
+        extraFailed: 'Keep the reports for criterion coverage',
+      });
+    return job;
+  });
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain('Draft inputs');
+});
+
+test.each([
+  [
+    'Draft checks also failed at Lint the changes',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft checks'
+          ? draftChecksWithoutInputs('Lint the changes')
+          : job,
+      ),
+  ],
+  [
+    'Draft checks failed at Run the security scanners instead of Download the draft inputs',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft checks'
+          ? draftChecksWithoutInputs('Run the security scanners', false)
+          : job,
+      ),
+  ],
+  [
+    'Draft bundles also failed at Check production bundle budgets',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft bundles'
+          ? draftBundlesWithoutInputs('Check production bundle budgets')
+          : job,
+      ),
+  ],
+  [
+    'Draft unit tests also failed at Keep the reports for criterion coverage',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft unit tests'
+          ? draftUnitTestsWithoutInputs({
+              extraFailed: 'Keep the reports for criterion coverage',
+            })
+          : job,
+      ),
+  ],
+  [
+    'Draft unit tests also failed at Check the config read against the real listing',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft unit tests'
+          ? draftUnitTestsWithoutInputs({
+              extraFailed: 'Check the config read against the real listing',
+            })
+          : job,
+      ),
+  ],
+  [
+    'Draft unit tests failed only at Test the changes and the linked criteria',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft unit tests'
+          ? draftUnitTestsWithoutInputs({ downloadFailed: false })
+          : job,
+      ),
+  ],
+  [
+    'Draft criterion coverage failed at Check out the base coverage checker',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? {
+              ...completed('Draft criterion coverage', 'failure'),
+              steps: [
+                { name: 'Set up runner', conclusion: 'success' },
+                { name: 'Require a draft slot', conclusion: 'success' },
+                {
+                  name: 'Check out the base coverage checker',
+                  conclusion: 'failure',
+                },
+                { name: 'Check acceptance criteria', conclusion: 'skipped' },
+              ],
+            }
+          : job,
+      ),
+  ],
+  [
+    'Draft criterion coverage has no steps',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? completed('Draft criterion coverage', 'failure')
+          : job,
+      ),
+  ],
+  [
+    'Draft checks was cancelled',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft checks'
+          ? { ...draftChecksWithoutInputs(), conclusion: 'cancelled' }
+          : job,
+      ),
+  ],
+  [
+    'Draft bundles has no steps',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft bundles'
+          ? completed('Draft bundles', 'failure')
+          : job,
+      ),
+  ],
+  [
+    'Draft checks was refused a draft slot too',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft checks'
+          ? {
+              ...completed('Draft checks', 'failure'),
+              steps: [
+                { name: 'Set up runner', conclusion: 'success' },
+                { name: 'Require a draft slot', conclusion: 'failure' },
+              ],
+            }
+          : job,
+      ),
+  ],
+  [
+    'Pre-queue checks stopped at its visual proof',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Pre-queue checks'
+          ? preQueueAfterFailedJob(
+              'Require visual proof on the pull request head',
+            )
+          : job,
+      ),
+  ],
+] satisfies [string, (jobs: Job[]) => Job[]][])(
+  'reports red without rerunning after a refused Draft inputs when %s',
+  (_, mutate) => {
+    const { product, retries, notices, tick } =
+      draftSlotRefusal('Draft inputs');
+    product.jobs = mutate(product.jobs);
+    expect(tick()).toBe(true);
+    expect(retries()).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain('Draft inputs');
+  },
+);
+
+test('reports red without rerunning when Draft bundles failed at Download the draft inputs after a refused Draft checks', () => {
+  const { product, retries, notices, tick } = draftSlotRefusal('Draft checks');
+  product.jobs.splice(2, 0, draftBundlesWithoutInputs());
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain('Draft bundles');
+});
+
+test('reports red without rerunning when Draft criterion coverage failed outside Check acceptance criteria after a refused Draft unit tests', () => {
+  const { product, retries, notices, tick } =
+    draftSlotRefusal('Draft unit tests');
+  product.jobs = product.jobs.map((job) =>
+    job.name === 'Draft criterion coverage'
+      ? completed('Draft criterion coverage', 'failure')
+      : job,
+  );
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain('Draft criterion coverage');
+});
+
+test('does not take a called workflow step named like the slot guard for a refusal', () => {
+  const { retries, notices, tick } = draftSlotRefusal(
+    'Factory contract / Factory contract tests',
+  );
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain(
+    'Failed in Factory contract / Factory contract tests and Pre-queue checks.',
+  );
+});
+
+test.each(['Draft checks', 'Draft bundles'])(
+  'reports red without rerunning when Draft criterion coverage failed after a refused %s',
+  (job) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(job);
+    product.jobs = product.jobs.map((each) =>
+      each.name === 'Draft criterion coverage' ? coverageWithoutReports : each,
+    );
+    expect(tick()).toBe(true);
+    expect(retries()).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain('Draft criterion coverage');
+  },
+);
+
+test.each([
+  [
+    'stopped at its visual proof',
+    preQueueAfterFailedJob('Require visual proof on the pull request head'),
+  ],
+  [
+    'was refused a draft slot too',
+    {
+      ...completed('Pre-queue checks', 'failure'),
+      steps: [
+        { name: 'Set up runner', conclusion: 'success' },
+        { name: 'Require a draft slot', conclusion: 'failure' },
+        { name: 'Require the checks of this run', conclusion: 'skipped' },
+      ],
+    },
+  ],
+  ['was cancelled', { ...preQueueAfterFailedJob(), conclusion: 'cancelled' }],
+  ['has no steps', completed('Pre-queue checks', 'failure')],
+])('reports red without rerunning when Pre-queue checks %s', (_, preQueue) => {
+  const { retries, notices, tick } = draftSlotRefusal('Draft checks', preQueue);
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain(
+    'Failed in Draft checks and Pre-queue checks.',
+  );
+});
+
+test.each([
   ['a second failed job', (event) => (event.jobs[0]!.conclusion = 'failure')],
   [
     'a scanner failure',
@@ -735,6 +1498,19 @@ test.each([
       event.jobs[1]!.steps = [
         { name: 'Require a draft slot', conclusion: 'success' },
         { name: 'Run the security scanners', conclusion: 'failure' },
+      ];
+    },
+  ],
+  [
+    'an independent Pre-queue proof failure',
+    (event) => {
+      event.jobs.at(-1)!.steps = [
+        { name: 'Require a draft slot', conclusion: 'success' },
+        { name: 'Require the checks of this run', conclusion: 'success' },
+        {
+          name: 'Require visual proof on the pull request head',
+          conclusion: 'failure',
+        },
       ];
     },
   ],
@@ -751,6 +1527,18 @@ test.each([
   expect(retries()).toEqual([]);
   expect(notices).toHaveLength(1);
   expect(notices[0]?.[1]).toContain('Draft checks red');
+});
+
+test('does not retry a factory contract job with a step named like the draft-slot guard', () => {
+  const { retries, notices, tick } = draftSlotRefusal(
+    'Factory contract / Factory contract tests',
+  );
+  expect(tick()).toBe(true);
+  expect(retries()).toEqual([]);
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.[1]).toContain(
+    'Factory contract / Factory contract tests',
+  );
 });
 
 test('reports red once if GitHub refuses the retry request', () => {
@@ -976,6 +1764,50 @@ test('replays a red Draft checks result on the closed owner of product PR 4219',
     true,
   );
 });
+
+test("another project's PR on a branch of a sleeping builder's role and issue wakes nobody here (issue 342)", () => {
+  const { events, deps, sleepers, tick } = fixture();
+  const pull = events[0]!;
+  const head = 'b348dd8fdace7845e7394fe5e7e93f1db8b2c4c0';
+  Object.assign(pull, {
+    number: 4219,
+    marker: false,
+    body: '<!-- factory-owner-project: blog -->',
+    branch: 'realtime/issue-4194-20261213-0817',
+    head,
+    latestHead: head,
+    runHead: head,
+    runId: 49106439551,
+    conclusion: 'failure',
+    jobs: [completed('Draft checks', 'failure')],
+  });
+  events[1]!.open = false;
+  sleepers.set(pull.owner, { role: 'realtime', issue: '4194' });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(deps.notify).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['the main base', PRODUCT.base, true],
+  ['a release branch', 'release/25', true],
+  ['another branch', 'feature/x', false],
+])(
+  'a green product pull request into %s wakes its sleeping builder for missing reviews: %s',
+  (_case, base, wakes) => {
+    // Release flow (issue 505): a cherry-picked fix is reviewed like any other.
+    const t = fixture();
+    const pull = t.events[0]!;
+    Object.assign(pull, { draft: false, baseRef: base });
+    t.events[1]!.open = false;
+    t.sleepers.set(pull.owner, { role: 'platform', issue: '3812' });
+    expect(t.tick()).toBe(true);
+    const asked = t.deps.notify.mock.calls.some(([, text]) =>
+      String(text).includes('request G5 now'),
+    );
+    expect(asked).toBe(wakes);
+  },
+);
 
 test('a previously reported green check can still wake a builder for missing reviews', () => {
   const { pull, deps, tick, sleepers } = missingReviewIncident();
@@ -1265,4 +2097,32 @@ test('a check notice with every refusal approved since says nothing of carry', (
   ];
   expect(tick()).toBe(true);
   expect(notices[0]).toEqual(greenMessage(incidents[0]!));
+});
+
+test('defers reporting a cancelled Factory CI run while fleet-watchdog is waiting to re-run it', () => {
+  const { deps, events, notices, tick } = fixture();
+  const [, factory] = events;
+  factory!.conclusion = 'cancelled';
+  factory!.workflowBlob = 'different-sha';
+  factory!.jobs = [
+    completed('Typecheck, lint and tests', 'cancelled'),
+    completed('Factory CI result', 'cancelled'),
+  ];
+  const watchdogFile = join(dirname(deps.stateFile), FLEET_WATCHDOG_STATE);
+  writeFileSync(
+    watchdogFile,
+    JSON.stringify({
+      version: 1,
+      runs: {
+        [String(factory!.runId)]: {
+          state: 'cancelling',
+          attempt: 1,
+          cancelledAt: Date.now(),
+        },
+      },
+      nonFleetAttempts: {},
+    }),
+  );
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([greenMessage(incidents[0]!)]);
 });

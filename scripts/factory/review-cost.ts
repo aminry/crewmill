@@ -2,7 +2,7 @@ import type { FactoryState } from './fold.ts';
 import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO, REVIEW_ROLES } from './project.ts';
 import {
-  readReviews,
+  readAllReviews,
   SHA,
   type ReviewRequest,
   type Reviewer,
@@ -102,7 +102,7 @@ const median = (values: number[]) => {
 };
 
 /**
- * Review sessions and landed pull requests by review tier (issue 4879, shadow
+ * Review sessions and landed pull requests by review tier (shadow
  * mode). A session's tier is the one its request recorded; a landed pull
  * request's is the highest its head ever had, from the ledger.
  */
@@ -185,7 +185,7 @@ export function reviewCostSummary(
   state?: FactoryState,
 ) {
   const waits = observedReviewWait(readTail(paths, 0).lines);
-  const requests = readReviews(paths);
+  const requests = readAllReviews(paths);
   const between = (at: string, from: string, through: string) => {
     const day = at.slice(0, 10);
     return day >= from && day <= through;

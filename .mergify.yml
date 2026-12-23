@@ -1,0 +1,80 @@
+# Mergify merge queue (owner, 2026-12-18; issue 352).
+#
+# Admission is the factory merge job's (scripts/factory/factory-merge.ts).
+# While the repository variable FACTORY_MERGE_QUEUE is `mergify`, it posts a
+# bare `@mergifyio queue` on an open, ready pull request once G5 (and G6 where
+# needed) approved its exact head and Factory CI passed there, and it never
+# merges or updates a branch itself. Nobody else queues: the job takes out, and
+# reports, a queued pull request whose admission does not hold. Mergify tests
+# the pull request on top of main and the pull requests ahead of it in a draft,
+# then squash-merges it, so main moving needs no branch update or re-review.
+# The `hold` label keeps a pull request out and takes a queued one out, and
+# while FACTORY_MERGE_QUEUE is `mergify`, FACTORY_MERGE_QUEUE_FREEZE makes the
+# job hold every queued one.
+merge_queue:
+  # Three queue drafts at once, each a full Factory CI run on hosted runners.
+  max_parallel_checks: 3
+  # Main never moves under a running queue check: an outside merge restarts it.
+  reset_on_external_merge: always
+
+queue_rules:
+  # A fork's pull request (factory.forks). Mergify's own `from-fork` keeps the
+  # two rules apart, so neither names this repository. Its squash commit is
+  # `<title> (#<number>)` with no body and no trailer: a fork's own commit
+  # messages and body never reach main, where GitHub would close any issue
+  # they name with a closing keyword. The merge job admits a fork only when
+  # GitHub's closingIssuesReferences hold no issue the lead did not link, and
+  # refuses a title that names one.
+  - name: fork
+    batch_size: 1
+    queue_conditions:
+      - base = main
+      - -draft
+      - -label = hold
+      - from-fork
+      - check-success = @github-actions/Factory CI result
+      - check-success = @github-actions/Public text
+    # The default rule's, word for word (crewmill-project.test.ts), so a
+    # fork's draft waits on the contract suites as a branch's does.
+    merge_conditions:
+      - -label = hold
+      - check-success = @github-actions/Factory CI result
+      - or:
+          - check-success = Contract runs
+          - check-success = @github-actions/Contract projects
+    merge_method: squash
+    commit_message_format:
+      title: pr-title
+      body: empty
+    checks_timeout: 60 min
+  - name: default
+    # Two pull requests a draft to start (lead, 2026-12-18): a flaky failure in
+    # a batch costs a bisect, so raise it once batches land without one.
+    batch_size: 2
+    queue_conditions:
+      - base = main
+      - -draft
+      - -label = hold
+      # Only a branch of this repository (the fork rule takes the rest).
+      - -from-fork
+      # GitHub Actions' own check, never a same-named check of another app.
+      - check-success = @github-actions/Factory CI result
+      # Runs again on a title or body edit, which then takes the pull request
+      # out of the queue (.github/workflows/public-text.yml).
+      - check-success = @github-actions/Public text
+    merge_conditions:
+      # A hold added after the checks passed still stops the merge.
+      - -label = hold
+      - check-success = @github-actions/Factory CI result
+      # The projects' contract suites on the queue draft itself, the pull
+      # request on top of main and the rest of its batch: the installation's
+      # `Contract runs` status (README, "Contract runs on the installation"),
+      # or, while Factory CI still runs the suites, its `Contract projects`
+      # job, whose suites `Factory CI result` already requires. Switching the
+      # CI job off must skip `Contract projects`, never pass it empty, or this
+      # second line lets a draft land untested; drop it once the job is gone.
+      - or:
+          - check-success = Contract runs
+          - check-success = @github-actions/Contract projects
+    merge_method: squash
+    checks_timeout: 60 min

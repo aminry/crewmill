@@ -9,10 +9,16 @@ import {
 import { delimiter, join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
+import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { BUILDER_SEATS } from '../builders.ts';
 import { issueFacts } from '../collectors/backlog.ts';
-import { emptyState, type FactoryState, type SubjectState } from '../fold.ts';
+import {
+  emptyState,
+  foldLines,
+  type FactoryState,
+  type SubjectState,
+} from '../fold.ts';
 import {
   failedTests,
   healthGitHub,
@@ -28,6 +34,7 @@ import {
   mainHealthDisabled,
   mainHealthLine,
   mainHealthTick,
+  quarantineLines,
   readHealth,
   READS_PER_TICK,
   STANDING_MARKER,
@@ -39,11 +46,21 @@ import {
   type Quarantined,
   type RunRecord,
 } from '../main-health.ts';
+import { OPS_HOOKS, PRODUCT_CONFIG_COMMIT, PROJECT } from '../project.ts';
+import { PRODUCT_DIR } from '../project-bootstrap.ts';
+import {
+  areasForTestFile,
+  isIgnoredChangedPath,
+  parseTestAreas,
+  pauseScope,
+  scopeGap,
+  readTestAreas,
+} from '../main-health-areas.ts';
 import type { Runner, RunResult } from '../runner.ts';
+import { stamp } from '../schema.ts';
 import { current } from '../state.ts';
 import { slotIssues, startsPaused, startsWhileRed } from '../task-runner.ts';
 import { notifyRoutes } from '../watch-notify.ts';
-import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 
 const HOUR = 3_600_000;
 const start = Date.parse('2026-12-16T00:00:00Z');
@@ -64,6 +81,10 @@ const share: FailedTest = {
   title: 'share › copies the link',
 };
 const budget = { job: 'checks-web', step: 'Check production bundle budgets' };
+const six = Array.from({ length: 6 }, (_, i) => ({
+  ...boards,
+  title: `case ${i + 1}`,
+}));
 
 function harness() {
   const root = testTempDir('main-health-');
@@ -83,11 +104,13 @@ function harness() {
     body: string;
   } | null = null;
   const writes: string[] = [];
+  let areas: ReturnType<typeof parseTestAreas> | undefined;
   const github: HealthGitHub = {
     runs: () =>
       [...runs.values()].map(
-        ({ id, kind, sha, created, updated, conclusion }) => ({
+        ({ id, attempt, kind, sha, created, updated, conclusion }) => ({
           id,
+          attempt,
           kind,
           sha,
           created,
@@ -150,7 +173,14 @@ function harness() {
   ) => run(id, hours, { verdict: 'red', tests, ...more });
   const tickWith = (hours: number, out: (line: string) => void) => {
     now = start + hours * HOUR;
-    mainHealthTick({ paths, now: new Date(now), github, labels, out });
+    mainHealthTick({
+      paths,
+      now: new Date(now),
+      github,
+      labels,
+      out,
+      ...(areas === undefined ? {} : { readAreas: () => areas ?? null }),
+    });
     return readHealth(root)!;
   };
   const tick = (hours: number) => tickWith(hours, () => {});
@@ -175,6 +205,7 @@ function harness() {
     events,
     standing: () => standing,
     setQuarantine: (list: Quarantined[]) => (quarantine = list),
+    setAreas: (map: ReturnType<typeof parseTestAreas>) => (areas = map),
   };
 }
 
@@ -220,6 +251,167 @@ describe('what turns main health red', () => {
     expect(state.reasons).toEqual([
       'budget or coverage check failed: Check production bundle budgets',
     ]);
+    expect(state.recorded).toBe(true);
+    expect(state.pause?.scope).toBeNull();
+  });
+
+  test('five distinct non-quarantined tests can be contained, six pause starts without waiting for repetition', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.setQuarantine([{ file: share.file, expires: '2026-12-20' }]);
+    h.red(2, 3, [...six.slice(0, 5), share]);
+    h.red(3, 5, [...six.slice(0, 5), share]);
+    expect(h.tick(6)).toMatchObject({ status: 'red', recorded: false });
+    h.red(4, 7, six);
+    const state = h.tick(8);
+    expect(state.failing).toHaveLength(6);
+    expect(state.recorded).toBe(true);
+    expect(state.pause?.until).toBe(start + 10 * HOUR);
+    const fresh = harness();
+    fresh.run(1, 0);
+    fresh.red(2, 3, six);
+    expect(fresh.tick(4)).toMatchObject({ status: 'red', recorded: true });
+  });
+
+  test('four distinct active main-red quarantines plus two unquarantined failures pause only their mapped areas', () => {
+    const h = harness();
+    const map = readTestAreas(OPS_HOOKS.testAreas!, {
+      product: PRODUCT_DIR,
+      productCommit: PRODUCT_CONFIG_COMMIT,
+    });
+    h.setAreas(map);
+    const quarantined = Array.from({ length: 4 }, (_, i) => ({
+      ...share,
+      title: `quarantined ${i}`,
+    }));
+    const active = quarantined.map(({ file, project, title }) => ({
+      file,
+      project,
+      title,
+      expires: '2026-12-20',
+      reason: 'main-red',
+    }));
+    h.setQuarantine([
+      ...active,
+      { ...active[0]!, expires: '2026-12-21', issue: 99 }, // Same identity.
+      { ...active[0]!, title: 'expired', expires: '2026-12-15' },
+      { ...active[0]!, title: 'ordinary flake', reason: 'flaky' },
+      { ...active[0]!, title: 'legacy', reason: undefined },
+    ]);
+    h.run(1, 0);
+    h.red(2, 3, [boards, ...quarantined]);
+    expect(h.tick(4).recorded).toBe(false);
+    h.red(3, 5, [
+      boards,
+      { ...boards, title: 'second unquarantined failure' },
+      ...quarantined,
+    ]);
+    const state = h.tick(6);
+    expect(state).toMatchObject({
+      status: 'red',
+      recorded: true,
+      pause: {
+        count: 2,
+        mainRedQuarantines: 4,
+        scope: { affected: ['area:web', 'epic:sharing', 'epic:web'] },
+      },
+    });
+    expect(state.failing).toHaveLength(2);
+    expect(state.reasons).toContain(
+      '6 distinct failures (2 unquarantined tests and 4 active main-red quarantines)',
+    );
+    expect(state.pause?.files).toEqual([boards.file, share.file].sort());
+  });
+
+  test('six active main-red quarantines cannot hide a broad breakage or renew its pause on green runs', () => {
+    const h = harness();
+    const active = six.map(({ file, project, title }) => ({
+      file,
+      project,
+      title,
+      expires: '2026-12-20',
+      reason: 'main-red',
+    }));
+    h.run(1, 0);
+    h.setQuarantine(active);
+    h.red(2, 3, six, { whole: true, unreadJobs: [] });
+    const state = h.tick(4);
+    expect(state).toMatchObject({
+      status: 'red',
+      recorded: true,
+      failing: [],
+      pause: {
+        count: 0,
+        mainRedQuarantines: 6,
+        until: start + 6 * HOUR,
+        run: 2,
+      },
+    });
+    h.run(3, 4.5);
+    expect(h.tick(5)).toMatchObject({
+      status: 'red',
+      recorded: true,
+      pause: { until: start + 6 * HOUR, run: 3 },
+    });
+    expect(h.tick(6)).toMatchObject({ status: 'red', recorded: false });
+    expect(mainHealthAlerts(h.root, new Date(start + 6 * HOUR))[0]).toContain(
+      '6 active main-red quarantines',
+    );
+    expect(h.tick(7).recorded).toBe(false);
+    h.setQuarantine(active.slice(0, 5));
+    h.run(4, 8);
+    expect(h.tick(9)).toMatchObject({ status: 'green', recorded: false });
+  });
+
+  test('active main-red quarantines can pause before any full run is observed', () => {
+    const h = harness();
+    h.setQuarantine(
+      six.map(({ file, project, title }) => ({
+        file,
+        project,
+        title,
+        expires: '2026-12-20',
+        reason: 'main-red',
+      })),
+    );
+    expect(h.tick(4)).toMatchObject({
+      status: 'red',
+      recorded: true,
+      pause: { mainRedQuarantines: 6 },
+    });
+    expect(h.tick(6).recorded).toBe(false);
+    expect(mainHealthAlerts(h.root, new Date(start + 6 * HOUR))[0]).toContain(
+      'main-health-pause-lifted ref:main-health',
+    );
+    expect(mainHealthAlerts(h.root, new Date(start + 6 * HOUR))[0]).toContain(
+      'no full run observed',
+    );
+  });
+
+  test('a unit entry with and without the unit runner as its project counts once', () => {
+    const h = harness();
+    const unit = {
+      file: 'apps/web/test/a.test.ts',
+      title: 'a › adds',
+      expires: '2026-12-20',
+      reason: 'main-red',
+    };
+    h.setQuarantine([
+      ...six.slice(0, 5).map(({ file, project, title }) => ({
+        file,
+        project,
+        title,
+        expires: '2026-12-20',
+        reason: 'main-red',
+      })),
+      unit,
+      { ...unit, project: 'vitest' },
+      { ...unit, project: 'unit' },
+    ]);
+    expect(h.tick(4)).toMatchObject({
+      status: 'red',
+      pause: { mainRedQuarantines: 6 },
+    });
   });
 
   test('24 hours without a green full run, with no new run at all', () => {
@@ -261,7 +453,8 @@ describe('a history longer than one tick reads', () => {
     expect(h.events()).toEqual([]);
     // The next watch tick goes on without waiting out the interval.
     const second = h.tick(101.01);
-    expect(second.status).toBe('green');
+    expect(second.status).toBe('red');
+    expect(second.recorded).toBe(true);
     expect(second.lastGreen?.id).toBe(1);
   });
 });
@@ -337,6 +530,37 @@ describe('a run that cannot be read yet', () => {
     expect(reads).toBe(first);
   });
 
+  test('names the unread jobs of an old partial record on the next tick', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, [boards], { whole: false });
+    h.tick(4);
+    const stored = h.runs.get(2)!;
+    h.runs.set(2, { ...stored, unreadJobs: ['shard 2'] });
+    expect(h.tick(5).records.find(({ id }) => id === 2)?.unreadJobs).toEqual([
+      'shard 2',
+    ]);
+  });
+
+  test('a retrying run is read again and the final attempt replaces it', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.run(2, 3, {
+      attempt: 1,
+      verdict: 'skip',
+      unread: true,
+      infraJobs: ['shard 2'],
+    });
+    expect(h.tick(4).lastGreen?.id).toBe(1);
+    h.run(2, 5, {
+      attempt: 2,
+      created: h.runs.get(2)!.created,
+    });
+    const state = h.tick(6);
+    expect(state.lastGreen?.id).toBe(2);
+    expect(state.records.find(({ id }) => id === 2)?.infraJobs).toBeUndefined();
+  });
+
   test('a re-run whose jobs cannot be read holds the judgement', () => {
     const h = harness();
     h.run(1, 0);
@@ -396,6 +620,41 @@ describe('quarantined tests', () => {
     expect(h.tick(8).status).toBe('green');
   });
 
+  test('are listed for the daily summary with their issue, owner and expiry (issue 4922)', () => {
+    const h = harness();
+    h.setQuarantine([
+      { ...entry, issue: 4801, owner: 'frontend-a', expires: '2026-12-20' },
+      {
+        file: share.file,
+        project: share.project,
+        title: 'share › copies the link',
+        issue: 4802,
+        owner: 'frontend-b',
+        expires: '2026-12-16',
+      },
+      { ...entry, title: 'opens a list', expires: '2026-12-15' },
+    ]);
+    h.run(1, 0);
+    h.tick(8);
+    expect(quarantineLines(h.root, new Date(start + 8 * HOUR))).toEqual([
+      'Quarantine list: 3 tests, 2 expired or expiring within 24 h',
+      '`local-webkit › apps/web/e2e/local/boards.spec.ts › opens a list`: no issue, owner none, expires 2026-12-15 EXPIRED: its failures count against main again',
+      '`local-firefox › apps/web/e2e/local/share.spec.ts › share › copies the link`: issue #4802, owner frontend-b, expires 2026-12-16 EXPIRES WITHIN 24 H: land its fix or renew the entry',
+      '`local-webkit › apps/web/e2e/local/boards.spec.ts › opens a board`: issue #4801, owner frontend-a, expires 2026-12-20',
+    ]);
+    // An entry that ends in more than 24 h is not flagged.
+    expect(
+      quarantineLines(h.root, new Date(start - HOUR)).find((line) =>
+        line.includes('share.spec.ts'),
+      ),
+    ).toMatch(/expires 2026-12-16$/);
+    h.setQuarantine([]);
+    h.tick(9);
+    expect(quarantineLines(h.root, new Date(start + 9 * HOUR))).toEqual([
+      'Quarantine list: empty',
+    ]);
+  });
+
   test('count again after expiry, and on an engine that is not listed', () => {
     const h = harness();
     h.setQuarantine([{ ...entry, expires: '2026-12-15' }]);
@@ -418,8 +677,8 @@ describe('clearing', () => {
   function turnedRed() {
     const h = harness();
     h.run(1, 0);
-    h.red(2, 3, [boards]);
-    h.red(3, 7, [boards]);
+    h.red(2, 3, six);
+    h.red(3, 7, six);
     expect(h.tick(8).status).toBe('red');
     return h;
   }
@@ -471,6 +730,52 @@ describe('clearing', () => {
     expect(state.status).toBe('green');
     expect(state.lastGreen?.id).toBe(4);
     expect(h.events().map((e) => e.fields.paused)).toEqual([true, false]);
+  });
+
+  test('a unit failure quarantined under the unit runner as its project explains its run', () => {
+    // A unit failure from the marker line carries no project, while a list
+    // may name the unit engine or its runner as the entry's project.
+    const unit: FailedTest = {
+      suite: 'web',
+      file: 'apps/web/test/a.test.ts',
+      title: 'a › adds',
+    };
+    for (const project of [undefined, 'vitest', 'unit']) {
+      const h = turnedRed();
+      h.setQuarantine([
+        {
+          file: unit.file,
+          ...(project === undefined ? {} : { project }),
+          title: unit.title,
+          expires: '2026-12-20',
+          reason: 'main-red',
+        },
+      ]);
+      h.red(4, 12, [unit], { whole: true, unreadJobs: [] });
+      const state = h.tick(13);
+      expect([project, state.status, state.lastGreen?.id]).toEqual([
+        project,
+        'green',
+        4,
+      ]);
+      expect(state.failing).toEqual([]);
+    }
+  });
+
+  test('a unit-runner project matches only a test without a project', () => {
+    // A browser test of the same file keeps its exact project.
+    const browserCase: FailedTest = {
+      ...boards,
+      title: 'boards › opens a board',
+    };
+    for (const project of ['vitest', 'unit', 'local-firefox']) {
+      const h = turnedRed();
+      h.setQuarantine([
+        { file: browserCase.file, project, expires: '2026-12-20' },
+      ]);
+      h.red(4, 12, [browserCase], { whole: true });
+      expect([project, h.tick(13).status]).toEqual([project, 'red']);
+    }
   });
 
   test('a run with an unquarantined test, a failed check, no name or an unread failure is not green', () => {
@@ -841,7 +1146,7 @@ describe('telling the lead and crewmill status', () => {
       'ACTION main-green-overdue workflow:ci stale 30 hours without a green full run on main; issue #900',
     ]);
     expect(mainHealthLine(h.root, new Date(start + 30 * HOUR))).toBe(
-      'Main health: red; 30 h since the last green full run; new product task starts are paused (1 test failed in full runs on 2 or more commits; no green full run for 24 h or more); issue #900',
+      'Main health: red; 30 h since the last green full run; new product task starts are not paused; issue #900',
     );
   });
 
@@ -863,7 +1168,7 @@ describe('telling the lead and crewmill status', () => {
                   {
                     id: lead,
                     status: 'idle',
-                    labels: { team: 'acme', role: 'lead' },
+                    labels: { team: PROJECT.team, role: 'lead' },
                   },
                 ]),
                 stderr: '',
@@ -887,6 +1192,7 @@ describe('the kill switch', () => {
   test('main-health.off resumes starts and silences the alert', () => {
     const h = harness();
     h.run(1, 0);
+    h.red(2, 24, [], { checks: [budget] });
     h.tick(25);
     expect(current(h.paths).subjects[HEALTH_SUBJECT]?.fields.paused).toBe(true);
     writeFileSync(join(h.root, 'main-health.off'), '');
@@ -896,7 +1202,7 @@ describe('the kill switch', () => {
     );
     expect(mainHealthAlerts(h.root, new Date(start + 26 * HOUR))).toEqual([]);
     rmSync(join(h.root, 'main-health.off'));
-    h.tick(27);
+    h.tick(26.5);
     expect(current(h.paths).subjects[HEALTH_SUBJECT]?.fields.paused).toBe(true);
   });
 });
@@ -945,6 +1251,313 @@ describe('the pause on new product tasks', () => {
       .map(({ id }) => Number(id))
       .sort();
 
+  test('the area map gives exact files precedence over patterns and refuses partial or invalid maps', () => {
+    const map = readTestAreas(OPS_HOOKS.testAreas!, {
+      product: PRODUCT_DIR,
+      productCommit: PRODUCT_CONFIG_COMMIT,
+    });
+    expect(pauseScope(map, [share.file])?.affected).toEqual(['epic:sharing']);
+    expect(pauseScope(map, [share.file, boards.file])?.affected).toEqual([
+      'area:web',
+      'epic:sharing',
+      'epic:web',
+    ]);
+    expect(
+      pauseScope(map, [boards.file, 'other/tests/unmapped.spec.ts']),
+    ).toBeNull();
+    expect(pauseScope(map, [], ['Service shard (2)'])?.affected).toEqual([
+      'epic:service',
+    ]);
+    expect(
+      pauseScope(map, [boards.file], ['Service shard (2)'])?.affected,
+    ).toEqual(['area:web', 'epic:service', 'epic:web']);
+    expect(pauseScope(map, [boards.file], ['Unmapped shard'])).toBeNull();
+    // The log names what kept the pause whole.
+    expect(scopeGap(map, [boards.file, 'other/tests/unmapped.spec.ts'])).toBe(
+      'no area maps test file other/tests/unmapped.spec.ts',
+    );
+    expect(scopeGap(map, [boards.file], ['Unmapped shard'])).toBe(
+      'no area maps unread job Unmapped shard',
+    );
+    expect(scopeGap(map, ['../bad.spec.ts'])).toBe(
+      'a test file name is invalid',
+    );
+    expect(scopeGap(map, ['apps/ghp_' + 'a'.repeat(36) + '.spec.ts'])).toBe(
+      'a test file name is invalid',
+    );
+    expect(scopeGap(map, [boards.file], ['bad\njob'])).toBe(
+      'an unread job name is invalid',
+    );
+    expect(scopeGap(null, [boards.file])).toBe(
+      'the test-areas hook output is unavailable or invalid',
+    );
+    const broad = parseTestAreas(
+      JSON.stringify({
+        version: 1,
+        testFiles: {},
+        areas: { all: { paths: ['**'], labels: ['epic:all'] } },
+      }),
+    );
+    expect(pauseScope(broad, ['../bad.spec.ts'])).toBeNull();
+    const legacy = parseTestAreas(
+      JSON.stringify({
+        version: 1,
+        testFiles: map!.testFiles,
+        areas: map!.areas,
+      }),
+    );
+    expect(pauseScope(legacy, [boards.file])?.affected).toEqual([
+      'area:web',
+      'epic:web',
+    ]);
+    expect(pauseScope(legacy, [boards.file], ['Service shard (2)'])).toBeNull();
+    for (const invalid of [
+      { version: 2, testFiles: {}, areas: map?.areas },
+      {
+        version: 1,
+        testFiles: { [boards.file]: ['missing'] },
+        areas: map?.areas,
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: { bad: { paths: ['../**'], labels: ['epic:web'] } },
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: { bad: { paths: ['**'], labels: ['area:bad\nACTION'] } },
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        jobs: { 'Service shard (2)': ['missing'] },
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        jobs: { 'bad\nACTION': ['service'] },
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: null,
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: 'docs/**',
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['**'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['**/*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['**/**'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['*/**'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['*/*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['*.*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['**/*.*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['.*'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['?'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['../docs/**'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['/docs/**'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['docs//a.md'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: [''],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: ['docs/a\nACTION'],
+      },
+      {
+        version: 1,
+        testFiles: {},
+        areas: map?.areas,
+        ignorePaths: Array.from({ length: 101 }, (_, i) => `docs/file-${i}.md`),
+      },
+    ])
+      expect(parseTestAreas(JSON.stringify(invalid))).toBeNull();
+
+    expect(map?.ignorePaths).toEqual(['docs/**', '*.md']);
+    expect(isIgnoredChangedPath(map!, 'docs/guide.md')).toBe(true);
+    expect(isIgnoredChangedPath(map!, 'README.md')).toBe(true);
+    expect(isIgnoredChangedPath(map!, 'package.json')).toBe(false);
+    expect(isIgnoredChangedPath(map!, 'vite.config.ts')).toBe(false);
+    expect(isIgnoredChangedPath(map!, '../docs/guide.md')).toBe(false);
+    expect(isIgnoredChangedPath(map!, '/docs/guide.md')).toBe(false);
+    expect(isIgnoredChangedPath(legacy!, 'docs/guide.md')).toBe(false);
+    const emptyIgnore = parseTestAreas(
+      JSON.stringify({
+        version: 1,
+        testFiles: map!.testFiles,
+        ignorePaths: [],
+        areas: map!.areas,
+      }),
+    );
+    expect(emptyIgnore?.ignorePaths).toEqual([]);
+    expect(isIgnoredChangedPath(emptyIgnore!, 'docs/guide.md')).toBe(false);
+    // Defense in depth: catch-all patterns passed directly never match.
+    expect(
+      isIgnoredChangedPath(
+        { ...map!, ignorePaths: ['*', '**', '**/*', '*.*'] },
+        'package.json',
+      ),
+    ).toBe(false);
+    // Failing test files and main-health pause scopes never consult ignorePaths.
+    expect(areasForTestFile(map!, 'docs/check.spec.ts')).toBeNull();
+    expect(pauseScope(map, ['docs/check.spec.ts'])).toBeNull();
+
+    // Optional pauseOnly boolean on areas: main health reads it, while
+    // includePauseOnly: false ignores pauseOnly areas and fails closed on
+    // explicit testFiles entries naming a pauseOnly area.
+    const withPauseOnly = parseTestAreas(
+      JSON.stringify({
+        version: 1,
+        testFiles: {
+          'tests/core.spec.ts': ['core'],
+          'tests/smoke.spec.ts': ['billing', 'fallback'],
+        },
+        areas: {
+          billing: { paths: ['src/billing/**'], labels: ['epic:billing'] },
+          core: {
+            paths: ['tests/core.spec.ts'],
+            labels: ['epic:billing', 'epic:search'],
+            pauseOnly: true,
+          },
+          fallback: {
+            paths: ['src/**/*.test.ts'],
+            labels: ['epic:web'],
+            pauseOnly: true,
+          },
+          search: {
+            paths: ['src/search/**'],
+            labels: ['epic:search'],
+            pauseOnly: false,
+          },
+        },
+      }),
+    );
+    expect(withPauseOnly).not.toBeNull();
+    expect(withPauseOnly?.areas.core?.pauseOnly).toBe(true);
+    expect(withPauseOnly?.areas.search?.pauseOnly).toBe(false);
+    expect(pauseScope(withPauseOnly, ['tests/core.spec.ts'])?.affected).toEqual(
+      ['epic:billing', 'epic:search'],
+    );
+    expect(
+      pauseScope(withPauseOnly, ['src/shell/nav.test.ts'])?.affected,
+    ).toEqual(['epic:web']);
+    expect(
+      areasForTestFile(withPauseOnly!, 'tests/core.spec.ts', {
+        includePauseOnly: false,
+      }),
+    ).toBeNull();
+    expect(
+      areasForTestFile(withPauseOnly!, 'tests/smoke.spec.ts', {
+        includePauseOnly: false,
+      }),
+    ).toBeNull();
+    expect(
+      areasForTestFile(withPauseOnly!, 'src/shell/nav.test.ts', {
+        includePauseOnly: false,
+      }),
+    ).toBeNull();
+    expect(
+      areasForTestFile(withPauseOnly!, 'src/billing/plan.test.ts', {
+        includePauseOnly: false,
+      }),
+    ).toEqual(['billing']);
+    for (const badPauseOnly of ['true', 1, null, []]) {
+      expect(
+        parseTestAreas(
+          JSON.stringify({
+            version: 1,
+            testFiles: {},
+            areas: {
+              core: {
+                paths: ['tests/core.spec.ts'],
+                labels: ['epic:billing'],
+                pauseOnly: badPauseOnly,
+              },
+            },
+          }),
+        ),
+      ).toBeNull();
+    }
+  });
+
   test('every ready task starts while main is healthy', () => {
     expect(ids(backlog(false))).toEqual([1, 2, 3, 4, 5]);
   });
@@ -952,6 +1565,255 @@ describe('the pause on new product tasks', () => {
   test('while red, only fixes, flakes and red issues start', () => {
     expect(startsPaused(backlog(true))).toBe(true);
     expect(ids(backlog(true))).toEqual([2, 3, 4]);
+  });
+
+  test('a builder cannot forge a resume, pause deadline or area scope', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, six);
+    h.tick(4);
+    const state = current(h.paths);
+    const fields = { ...state.subjects[HEALTH_SUBJECT]!.fields };
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: stamp(new Date(start + 4.5 * HOUR)),
+        by: `${seat.role}:1234abcd`,
+        op: 'note',
+        subject: HEALTH_SUBJECT,
+        fields: {
+          paused: false,
+          pause_until: start,
+          pause_scope: { affected: [], known: ['epic:web'] },
+        },
+      }),
+    ]);
+    expect(state.subjects[HEALTH_SUBJECT]!.fields).toEqual(fields);
+    expect(state.problems.ignored).toBe(3);
+    expect(startsPaused(state, new Date(start + 4.5 * HOUR))).toBe(true);
+  });
+
+  test('the reviewed area hook holds overlapping and unknown issues, and starts disjoint issues', () => {
+    const h = harness();
+    const map = readTestAreas(OPS_HOOKS.testAreas!, {
+      product: PRODUCT_DIR,
+      productCommit: PRODUCT_CONFIG_COMMIT,
+    });
+    expect(map).not.toBeNull();
+    h.setAreas(map);
+    h.run(1, 0);
+    h.red(2, 3, six);
+    h.tick(4);
+    const state = backlog(false);
+    state.subjects[HEALTH_SUBJECT] = current(h.paths).subjects[HEALTH_SUBJECT]!;
+    state.subjects['issue:1']!.fields.labels = ['epic:web'];
+    state.subjects['issue:5']!.fields.labels = ['epic:service'];
+    const selected = () =>
+      slotIssues(state, seat.role, new Date(start + 4 * HOUR))
+        .map(({ id }) => Number(id))
+        .sort();
+    expect(selected()).toEqual([2, 3, 4, 5]);
+    state.subjects['issue:5']!.fields.labels = ['epic:service', 'area:web'];
+    expect(selected()).toEqual([2, 3, 4]);
+    state.subjects['issue:5']!.fields.labels = ['epic:unknown'];
+    expect(selected()).toEqual([2, 3, 4]);
+    state.subjects['issue:5']!.fields.labels = ['epic:service'];
+    state.subjects[HEALTH_SUBJECT]!.fields.pause_scope = {
+      affected: ['epic:missing'],
+      known: ['epic:service'],
+    };
+    expect(selected()).toEqual([2, 3, 4]);
+
+    // Without a declaration (or when a declared map cannot be read), a
+    // severe failure has no proven disjoint areas.
+    const whole = harness();
+    whole.run(1, 0);
+    whole.red(2, 3, six);
+    whole.tick(4);
+    state.subjects[HEALTH_SUBJECT] = current(whole.paths).subjects[
+      HEALTH_SUBJECT
+    ]!;
+    state.subjects['issue:5']!.fields.labels = ['epic:service'];
+    expect(selected()).toEqual([2, 3, 4]);
+    whole.setAreas(null);
+    whole.tick(4.5);
+    expect(readHealth(whole.root)?.pause?.scope).toBeNull();
+  });
+
+  test('an unread job is an area-scoped coverage gap even with all named tests quarantined', () => {
+    const h = harness();
+    const map = readTestAreas(OPS_HOOKS.testAreas!, {
+      product: PRODUCT_DIR,
+      productCommit: PRODUCT_CONFIG_COMMIT,
+    });
+    h.setAreas(map);
+    h.run(1, 0);
+    h.setQuarantine([{ file: boards.file, expires: '2026-12-20' }]);
+    h.red(2, 3, [boards], { whole: false, unreadJobs: ['Service shard (2)'] });
+    const health = h.tick(4);
+    expect(health).toMatchObject({
+      status: 'red',
+      recorded: true,
+      failing: [],
+      checks: [],
+      reasons: ['coverage gap: 1 unread job'],
+    });
+    expect(health.pause?.scope?.affected).toEqual(['epic:service']);
+    expect(h.standing()?.body).toContain('`Service shard (2)`');
+    const state = backlog(false);
+    state.subjects[HEALTH_SUBJECT] = current(h.paths).subjects[HEALTH_SUBJECT]!;
+    state.subjects['issue:1']!.fields.labels = ['epic:service'];
+    state.subjects['issue:5']!.fields.labels = ['epic:web'];
+    expect(
+      slotIssues(state, seat.role, new Date(start + 4 * HOUR))
+        .map(({ id }) => Number(id))
+        .sort(),
+    ).toEqual([2, 3, 4, 5]);
+
+    // A second, unmapped gap expands the existing pause without renewing it.
+    h.red(3, 4.5, [], { whole: false, unreadJobs: ['Unknown shard'] });
+    expect(h.tick(5).pause).toMatchObject({
+      scope: null,
+      until: start + 6 * HOUR,
+    });
+    expect(h.tick(6).recorded).toBe(false);
+    const alert = mainHealthAlerts(h.root, new Date(start + 6 * HOUR));
+    expect(alert[0]).toContain('2 unread jobs');
+    expect(alert[0]).not.toContain('Unknown shard');
+  });
+
+  test('a legacy partial run without its job list is an unmapped coverage gap', () => {
+    const h = harness();
+    h.setAreas(
+      readTestAreas(OPS_HOOKS.testAreas!, {
+        product: PRODUCT_DIR,
+        productCommit: PRODUCT_CONFIG_COMMIT,
+      }),
+    );
+    h.run(1, 0);
+    h.red(2, 3, [], { whole: false });
+    const state = h.tick(4);
+    expect(state).toMatchObject({
+      status: 'red',
+      recorded: true,
+      reasons: ['coverage gap: partial run without a job list'],
+      pause: { scope: null },
+    });
+  });
+
+  test('an infra-marked evidence job is still a coverage gap when its aggregate is unreadable', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, [], {
+      whole: false,
+      infraJobs: ['Full-run criterion coverage'],
+      unreadJobs: ['Full-run criterion coverage'],
+    });
+    expect(h.tick(4)).toMatchObject({
+      status: 'red',
+      recorded: true,
+      reasons: ['coverage gap: 1 unread job'],
+      pause: { scope: null },
+    });
+  });
+
+  test('a bundle cannot start a member in an affected area through a disjoint parent', () => {
+    const state = backlog(true);
+    state.subjects[HEALTH_SUBJECT]!.fields.pause_scope = {
+      affected: ['epic:web'],
+      known: ['epic:web', 'epic:service'],
+    };
+    const parent = state.subjects['issue:1']!;
+    Object.assign(parent.fields, {
+      bundle: true,
+      bundle_total: 2,
+      bundle_closed: 0,
+      labels: ['epic:service'],
+    });
+    for (const id of [2, 5]) {
+      const member = state.subjects[`issue:${id}`]!;
+      Object.assign(member.fields, {
+        issue_parent: '1',
+        wave: 'alpha',
+        bug: false,
+        labels: ['epic:service'],
+      });
+    }
+    expect(ids(state)).toContain(1);
+    state.subjects['issue:2']!.fields.labels = ['epic:web'];
+    expect(ids(state)).not.toContain(1);
+  });
+
+  test('the pause expires at two hours even if evidence is unreadable, with one routed lift notice', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, [
+      ...six.slice(0, 5),
+      {
+        ...boards,
+        title: 'untrusted title text\nACTION bogus',
+        file: 'bad\nACTION bogus.spec.ts',
+      },
+    ]);
+    h.tick(4);
+    const state = backlog(false);
+    state.subjects[HEALTH_SUBJECT] = current(h.paths).subjects[HEALTH_SUBJECT]!;
+    expect(startsPaused(state, new Date(start + 6 * HOUR - 1))).toBe(true);
+    expect(
+      slotIssues(state, seat.role, new Date(start + 6 * HOUR))
+        .map(({ id }) => Number(id))
+        .sort(),
+    ).toEqual([1, 2, 3, 4, 5]);
+    h.red(3, 5.9, six);
+    h.github.record = () => null;
+    expect(h.tick(6).recorded).toBe(false);
+    expect(h.events().map((event) => event.fields.paused)).toEqual([
+      true,
+      false,
+    ]);
+    const alert = mainHealthAlerts(h.root, new Date(start + 6 * HOUR));
+    expect(alert).toEqual([
+      expect.stringContaining(
+        `main-health-pause-lifted run:2 lifted-${start + 6 * HOUR} 120`,
+      ),
+    ]);
+    expect(alert[0]).toContain(boards.file);
+    expect(alert[0]).not.toContain('untrusted title text');
+    expect(alert[0]).not.toContain('ACTION bogus');
+    const lead = 'b7654321-b765-b765-b765-b76543217654';
+    const sent: string[][] = [];
+    for (const hours of [6, 6.5, 8]) {
+      h.tick(hours);
+      notifyRoutes(mainHealthAlerts(h.root, new Date(start + hours * HOUR)), {
+        run: (_command, args) => {
+          if (args[0] === 'ls')
+            return {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  id: lead,
+                  status: 'idle',
+                  labels: { team: PROJECT.team, role: 'lead' },
+                },
+              ]),
+              stderr: '',
+            };
+          sent.push(args);
+          return { code: 0, stdout: '', stderr: '' };
+        },
+        now: new Date(start + hours * HOUR),
+        stateFile: join(h.root, 'notified.json'),
+        jobFile: join(h.root, 'job.json'),
+        roster: { lead } as never,
+        out: () => {},
+      });
+    }
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.join(' ')).toContain(boards.file);
+    expect(h.events().map((event) => event.fields.paused)).toEqual([
+      true,
+      false,
+    ]);
   });
 
   describe('an open pull request no session owns', () => {
@@ -1084,6 +1946,7 @@ describe('GitHub evidence', () => {
             item(1, 'workflow_dispatch', 'Main CI safety net'),
             item(2, 'workflow_dispatch', 'Full CI'),
             item(3, 'workflow_dispatch', 'Lean CI'),
+            item(7, 'workflow_dispatch', 'Main red check'),
             {
               ...item(5, 'workflow_dispatch', 'Full CI'),
               conclusion: 'cancelled',
@@ -1101,6 +1964,165 @@ describe('GitHub evidence', () => {
       [2, 'release'],
       [4, 'nightly'],
     ]);
+  });
+
+  describe('a green release Full CI on a release branch or tag (process review 2026-12-22 pm, recommendation 3)', () => {
+    const run = (
+      id: number,
+      head_branch: string,
+      fields: Record<string, unknown> = {},
+    ) => ({
+      id,
+      event: 'workflow_dispatch',
+      display_title: 'Full CI',
+      path: '.github/workflows/ci.yml',
+      head_branch,
+      head_sha: sha(id),
+      status: 'completed',
+      conclusion: 'success',
+      created_at: iso(start),
+      updated_at: iso(start),
+      ...fields,
+    });
+    const lanes = ['checks', 'checks-real-stack (1)', 'checks-real-stack (2)'];
+    const jobList = (names: string[], skipped: string[] = []) =>
+      ok({
+        total_count: names.length + skipped.length,
+        jobs: [
+          ...names.map((name) => ({ name, conclusion: 'success' })),
+          ...skipped.map((name) => ({ name, conclusion: 'skipped' })),
+        ],
+      });
+    /**
+     * Main's safety net 1 on commit `net`, the release refs' runs, main's
+     * first-parent history (ids, newest first) and each run's jobs.
+     */
+    const listed = (
+      releases: object[] | null,
+      history: number[],
+      options: {
+        net?: number;
+        netConclusion?: string;
+        jobs?: Record<number, RunResult>;
+        /** More runs on main: [id, commit, conclusion]. */
+        more?: [number, number, string][];
+        calls?: string[][];
+      } = {},
+    ) =>
+      github((args) => {
+        if (args.includes('rev-list'))
+          return ok(history.map((id) => sha(id)).join('\n') + '\n');
+        const jobsOf = /actions\/runs\/(\d+)\/jobs/u.exec(args[1] ?? '');
+        if (jobsOf) return options.jobs?.[Number(jobsOf[1])] ?? jobList(lanes);
+        if (args[1]!.includes('event=schedule'))
+          return ok({ workflow_runs: [] });
+        if (args[1]!.includes('branch=main'))
+          return ok({
+            workflow_runs: [
+              {
+                ...run(1, 'main', {
+                  display_title: 'Main CI safety net',
+                  conclusion: options.netConclusion ?? 'success',
+                }),
+                head_sha: sha(options.net ?? 1),
+              },
+              ...(options.more ?? []).map(([id, commit, conclusion]) => ({
+                ...run(id, 'main', {
+                  display_title: 'Main CI safety net',
+                  conclusion,
+                }),
+                head_sha: sha(commit),
+              })),
+            ],
+          });
+        if (args[1]!.includes('event=workflow_dispatch'))
+          return releases === null
+            ? { code: 1, stdout: '', stderr: 'unavailable' }
+            : ok({ workflow_runs: releases });
+      }, options.calls);
+
+    test('counts as a green release run for its commit when that commit is on main, at or after the newest run, with every lane', () => {
+      const calls: string[][] = [];
+      const source = listed([run(51, 'release-25-rc3')], [51, 1], { calls });
+      expect(
+        source
+          .runs()!
+          .map(({ id, kind, conclusion }) => [id, kind, conclusion]),
+      ).toEqual([
+        [1, 'safety net', 'success'],
+        [51, 'release', 'success'],
+      ]);
+      expect(
+        calls.some(
+          (call) =>
+            call[0] === 'git' &&
+            call.includes('--first-parent') &&
+            call.includes('refs/remotes/origin/main'),
+        ),
+      ).toBe(true);
+    });
+
+    test('counts nothing for a commit that is not in main history', () => {
+      const source = listed([run(52, 'release/25')], [1]);
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1]);
+    });
+
+    test('counts nothing for a release run that skipped a lane the safety net passed', () => {
+      // A real release Full CI dispatch skipped checks-real-stack.
+      const source = listed([run(55, 'release-25-rc3')], [55, 1], {
+        jobs: { 55: jobList(['checks'], ['checks-real-stack']) },
+      });
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1]);
+    });
+
+    test.each([
+      ['the release run', 56],
+      ['the safety net', 1],
+    ])(
+      'counts nothing when the job list of %s cannot be read whole',
+      (_, id) => {
+        const source = listed([run(56, 'release-25-rc3')], [56, 1], {
+          jobs: {
+            [id]: ok({
+              total_count: 101,
+              jobs: lanes.map((name) => ({ name, conclusion: 'success' })),
+            }),
+          },
+        });
+        expect(source.runs()!.map(({ id: one }) => one)).toEqual([1]);
+      },
+    );
+
+    test('counts nothing on an older commit than a newer red safety net tested, though created later', () => {
+      // Safety net 1 passed at commit 1; safety net 2 failed at 60; a release
+      // run on 57, between them, passed after both.
+      const source = listed([run(57, 'release-25-rc3')], [60, 57, 1], {
+        more: [[2, 60, 'failure']],
+      });
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1, 2]);
+    });
+
+    test('counts nothing with no green safety net to compare lanes with', () => {
+      const source = listed([run(58, 'release-25-rc3')], [58, 1], {
+        netConclusion: 'failure',
+      });
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1]);
+    });
+
+    test.each([
+      ['red', { conclusion: 'failure' }],
+      ['cancelled', { conclusion: 'cancelled' }],
+      ['still running', { status: 'in_progress', conclusion: null }],
+      ['titled other than Full CI', { display_title: 'Release recheck' }],
+    ])('counts nothing for a release run that is %s', (_, fields) => {
+      const source = listed([run(53, 'release-25-rc3', fields)], [53, 1]);
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1]);
+    });
+
+    test('an unreadable release list still lists the runs on main', () => {
+      const source = listed(null, [54, 1]);
+      expect(source.runs()!.map(({ id }) => id)).toEqual([1]);
+    });
   });
 
   const noReport = ok({ artifacts: [] });
@@ -1205,6 +2227,7 @@ describe('GitHub evidence', () => {
       tests: [boards],
       checks: [budget],
       whole: false,
+      unreadJobs: ['checks-web', 'Full-run criterion coverage'],
     });
   });
 
@@ -1220,12 +2243,14 @@ describe('GitHub evidence', () => {
       id: 70,
       name: 'Full-run criterion coverage',
       conclusion: 'success',
+      run_attempt: 1,
     };
     function recorded(
       list: object[],
       text = wholeLog,
       settings: typeof config = config,
       artifact?: { size?: number; file?: string | null },
+      run: FullRun = full,
     ) {
       const calls: string[][] = [];
       const source = healthGitHub(
@@ -1259,7 +2284,7 @@ describe('GitHub evidence', () => {
         settings,
         new Date(start + 2 * HOUR),
       );
-      return source.record(full)!;
+      return source.record(run)!;
     }
     const whole = (...args: Parameters<typeof recorded>) =>
       recorded(...args).whole;
@@ -1282,6 +2307,71 @@ describe('GitHub evidence', () => {
         false,
       );
       expect(whole([evidence, { ...suiteJob, steps: [] }])).toBe(false);
+    });
+
+    test('a failed roll-up job beside a failed job it reports adds no unread job', () => {
+      const shard = {
+        id: 73,
+        name: 'Local stack browser tests (shard 11)',
+        conclusion: 'failure',
+        steps: [
+          { name: 'Run local stack browser tests', conclusion: 'failure' },
+        ],
+      };
+      const rollUp = {
+        id: 74,
+        name: 'Local browser tests',
+        conclusion: 'failure',
+        steps: [
+          { name: 'Report the required browser check', conclusion: 'failure' },
+        ],
+      };
+      expect(recorded([evidence, shard, rollUp])).toMatchObject({
+        whole: true,
+        unreadJobs: [],
+      });
+      // Failing alone it is unread; beside a cancelled shard, the shard is.
+      expect(recorded([evidence, rollUp])).toMatchObject({
+        whole: false,
+        unreadJobs: ['Local browser tests'],
+      });
+      expect(
+        recorded([evidence, { ...shard, conclusion: 'cancelled' }, rollUp]),
+      ).toMatchObject({ whole: false, unreadJobs: [shard.name] });
+      // Beside a failed job it does not report, or only another roll-up, or a
+      // no-verdict job, it is unread.
+      expect(recorded([evidence, suiteJob, rollUp])).toMatchObject({
+        whole: false,
+        unreadJobs: [rollUp.name],
+      });
+      const ciResult = { ...rollUp, id: 75, name: 'CI result' };
+      expect(recorded([evidence, rollUp, ciResult]).unreadJobs).toEqual([
+        rollUp.name,
+        ciResult.name,
+      ]);
+      const advisory = {
+        ...shard,
+        id: 76,
+        name: 'Local stack browser tests (advisory)',
+      };
+      expect(recorded([evidence, advisory, ciResult]).unreadJobs).toContain(
+        ciResult.name,
+      );
+      // A cancelled, step-less or check-step roll-up is unread beside a
+      // failed shard.
+      for (const odd of [
+        { ...rollUp, conclusion: 'cancelled' },
+        { ...rollUp, steps: [] },
+        {
+          ...rollUp,
+          steps: [
+            { name: 'Check production bundle budgets', conclusion: 'failure' },
+          ],
+        },
+      ])
+        expect(recorded([evidence, shard, odd]).unreadJobs).toEqual([
+          rollUp.name,
+        ]);
     });
 
     test('not when the evidence job failed, or the list is not whole', () => {
@@ -1353,15 +2443,1456 @@ describe('GitHub evidence', () => {
         whole([evidence, suiteJob], wholeLog, without as typeof config),
       ).toBe(false);
     });
+
+    test('a prior-attempt evidence log cannot certify a legacy rerun', () => {
+      const retried = [evidence, { ...suiteJob, run_attempt: 2 }];
+      const record = recorded(retried);
+      expect(record).toMatchObject({
+        tests: [],
+        whole: false,
+        unreadJobs: [suiteJob.name, evidence.name],
+      });
+      expect(
+        recorded(retried, wholeLog, config, {
+          file: JSON.stringify({
+            attempt: 2,
+            tests: [{ ...boards, outcome: 'failed' }],
+          }),
+        }),
+      ).toMatchObject({ tests: [boards], whole: false });
+    });
+
+    test('a prior-attempt legacy artifact cannot displace the current log failures', () => {
+      const retried = [
+        { ...evidence, run_attempt: 2 },
+        { ...suiteJob, run_attempt: 2 },
+      ];
+      const currentLog = `${TESTS_MARKER} ${JSON.stringify([reported(share)])}`;
+      const record = recorded(retried, currentLog, config, {
+        file: JSON.stringify({
+          attempt: 1,
+          tests: [{ ...boards, outcome: 'failed' }],
+        }),
+      });
+      expect(record).toMatchObject({
+        tests: [share],
+        whole: false,
+        unread: true,
+        unreadJobs: [suiteJob.name, evidence.name],
+      });
+    });
+
+    test('a successful run can use a complete legacy report', () => {
+      expect(
+        recorded(
+          [evidence],
+          `${TESTS_MARKER} []`,
+          config,
+          { file: JSON.stringify({ tests: [] }) },
+          { ...full, conclusion: 'success' },
+        ),
+      ).toMatchObject({ verdict: 'green' });
+    });
+
+    describe('a partial full-run report with infra markers', () => {
+      const lost = {
+        id: 72,
+        name: 'shard 2',
+        conclusion: 'failure',
+        run_attempt: 1,
+        steps: [{ name: 'Upload reports', conclusion: 'failure' }],
+      };
+      const unfinished = {
+        id: 73,
+        name: 'shard 3',
+        conclusion: 'cancelled',
+        run_attempt: 1,
+      };
+      const infra = { job: lost.name, step: 'Upload reports', attempt: 1 };
+      const report = (overrides: Record<string, unknown> = {}) => ({
+        file: JSON.stringify({
+          runId: full.id,
+          sha: full.sha,
+          attempt: 1,
+          tests: [{ ...boards, outcome: 'failed' }],
+          partial: true,
+          missingShards: [lost.name],
+          infraJobs: [infra],
+          retrying: false,
+          ...overrides,
+        }),
+      });
+      const list = [evidence, { ...suiteJob, run_attempt: 1 }, lost];
+      function healthAfterReading(record: RunRecord) {
+        const h = harness();
+        h.run(1, 0);
+        h.red(2, 3, [boards]);
+        h.red(3, 7, [boards]);
+        expect(h.tick(8).status).toBe('red');
+        h.setQuarantine([
+          { file: boards.file, project: boards.project, expires: '2026-12-20' },
+        ]);
+        h.runs.set(record.id, {
+          ...record,
+          created: iso(start + 10 * HOUR),
+          updated: iso(start + 12 * HOUR),
+        });
+        const lines: string[] = [];
+        const state = h.tickWith(13, (line) => lines.push(line));
+        return { h, state, lines };
+      }
+
+      test('quarantined failures and only infra omissions clear health with starts open', () => {
+        const record = recorded(list, wholeLog, config, report());
+        expect(record).toMatchObject({
+          verdict: 'red',
+          tests: [boards],
+          checks: [],
+          whole: true,
+          unreadJobs: [],
+          infraJobs: [lost.name],
+        });
+        const { h, state, lines } = healthAfterReading(record);
+        expect(state.status).toBe('green');
+        expect(state.lastGreen?.id).toBe(full.id);
+        expect(h.events().map((event) => event.fields.paused)).toEqual([false]);
+        expect(mainHealthLine(h.root, new Date(start + 13 * HOUR))).toContain(
+          'run 7: ignored as infra: `shard 2`',
+        );
+        expect(lines).toContain(
+          'Main health is green. run 7: ignored as infra: `shard 2`.',
+        );
+        h.run(8, 14);
+        h.tick(15);
+        expect(
+          mainHealthLine(h.root, new Date(start + 15 * HOUR)),
+        ).not.toContain('ignored as infra');
+      });
+
+      test('one unmarked unread job is a coverage gap and pauses starts', () => {
+        const record = recorded(
+          [...list, unfinished],
+          wholeLog,
+          config,
+          report({ missingShards: [lost.name, unfinished.name] }),
+        );
+        expect(record).toMatchObject({
+          tests: [boards],
+          whole: false,
+          unreadJobs: [unfinished.name],
+          infraJobs: [lost.name],
+        });
+        const { h, state } = healthAfterReading(record);
+        expect(state.status).toBe('red');
+        expect(h.events().map((event) => event.fields.paused)).toEqual([
+          false,
+          true,
+        ]);
+        expect(state.reasons).toContain('coverage gap: 1 unread job');
+        expect(state.pause?.scope).toBeNull();
+      });
+
+      test('one unquarantined failure beside an infra job keeps health red and starts open', () => {
+        const record = recorded(
+          list,
+          wholeLog,
+          config,
+          report({
+            tests: [
+              { ...boards, outcome: 'failed' },
+              { ...share, outcome: 'failed' },
+            ],
+          }),
+        );
+        expect(record).toMatchObject({
+          tests: [boards, share],
+          whole: true,
+          infraJobs: [lost.name],
+        });
+        const { h, state } = healthAfterReading(record);
+        expect(state.status).toBe('red');
+        expect(h.events().map((event) => event.fields.paused)).toEqual([false]);
+      });
+
+      test('a configured check is ignored only in a job marked infra', () => {
+        const checkJob = {
+          ...lost,
+          id: 74,
+          name: budget.job,
+          steps: [{ name: budget.step, conclusion: 'failure' }],
+        };
+        const jobs = [
+          evidence,
+          { ...suiteJob, name: 'unit suite' },
+          lost,
+          checkJob,
+        ];
+        const missingShards = [lost.name, checkJob.name];
+        expect(
+          recorded(jobs, wholeLog, config, report({ missingShards })),
+        ).toMatchObject({
+          checks: [budget],
+          whole: false,
+          unreadJobs: [checkJob.name],
+        });
+        expect(
+          recorded(
+            jobs,
+            wholeLog,
+            config,
+            report({
+              missingShards,
+              infraJobs: [
+                infra,
+                { job: checkJob.name, step: budget.step, attempt: 1 },
+              ],
+            }),
+          ),
+        ).toMatchObject({
+          checks: [],
+          whole: true,
+          unreadJobs: [],
+          infraJobs: [lost.name, checkJob.name],
+        });
+      });
+
+      test('an ambiguous job name cannot explain an unread job', () => {
+        const record = recorded(
+          [...list, { ...lost, id: 75 }],
+          wholeLog,
+          config,
+          report(),
+        );
+        expect(record).toMatchObject({
+          whole: false,
+          unreadJobs: [lost.name],
+        });
+        expect(record.infraJobs).toBeUndefined();
+      });
+
+      test('wrong-attempt and absent markers cannot explain a missing shard', () => {
+        const retried = list.map((job) => ({ ...job, run_attempt: 2 }));
+        for (const [jobs, artifact] of [
+          [retried, report({ attempt: 2 })],
+          [retried, report()],
+          [list, report({ infraJobs: [] })],
+          [list, report({ infraJobs: [{ ...infra, job: 'other job' }] })],
+        ] as const) {
+          const record = recorded([...jobs], wholeLog, config, artifact);
+          expect(record.whole).toBe(false);
+          expect(record.unreadJobs).toContain(lost.name);
+          expect(record.infraJobs).toBeUndefined();
+        }
+      });
+
+      test('an infra entry follows the latest attempt of its own job', () => {
+        const jobs = [
+          { ...evidence, run_attempt: 2 },
+          { ...suiteJob, run_attempt: 2 },
+          lost,
+        ];
+        expect(
+          recorded(jobs, wholeLog, config, report({ attempt: 2 })),
+        ).toMatchObject({
+          whole: true,
+          infraJobs: [lost.name],
+          unreadJobs: [],
+        });
+        const passed = recorded(
+          [
+            ...jobs.slice(0, 2),
+            { ...lost, run_attempt: 2, conclusion: 'success' },
+          ],
+          wholeLog,
+          config,
+          report({ attempt: 2, partial: false, missingShards: [] }),
+        );
+        expect(passed).toMatchObject({ whole: true, unreadJobs: [] });
+        expect(passed.infraJobs).toBeUndefined();
+      });
+
+      test('a prior-attempt evidence log cannot certify a newer failed test job', () => {
+        const record = recorded(
+          [evidence, { ...suiteJob, run_attempt: 2 }, lost],
+          wholeLog,
+          config,
+          report({ attempt: 2 }),
+        );
+        expect(record).toMatchObject({
+          tests: [boards],
+          whole: false,
+          unreadJobs: [suiteJob.name, evidence.name],
+          infraJobs: [lost.name],
+        });
+      });
+
+      test('malformed or incomplete metadata cannot promote or skip the run', () => {
+        for (const overrides of [
+          { missingShards: undefined },
+          { partial: false },
+          { infraJobs: [{ ...infra, attempt: '1' }] },
+          { infraJobs: [{ ...infra, job: 'shard 2\nother' }] },
+          { retrying: 'true' },
+          { retrying: true, missingShards: [] },
+        ]) {
+          const record = recorded(list, wholeLog, config, report(overrides));
+          expect(record).toMatchObject({
+            verdict: 'red',
+            tests: [boards],
+            whole: false,
+          });
+          expect(record.infraJobs).toBeUndefined();
+        }
+      });
+
+      test('retrying skips a current-attempt run while its retry is pending', () => {
+        const recent = {
+          ...full,
+          updated: iso(start + 2 * HOUR - 59 * 60_000),
+        };
+        expect(
+          recorded(list, wholeLog, config, report({ retrying: true }), recent),
+        ).toMatchObject({
+          verdict: 'skip',
+          unread: true,
+          infraJobs: [lost.name],
+        });
+        expect(
+          recorded(
+            list,
+            wholeLog,
+            config,
+            report({ retrying: true, attempt: 2 }),
+            recent,
+          ),
+        ).toMatchObject({
+          verdict: 'red',
+          whole: false,
+        });
+      });
+
+      test('a stuck retry marker expires after 60 minutes and its failures are read', () => {
+        const within = {
+          ...full,
+          updated: iso(start + 2 * HOUR - 59 * 60_000),
+        };
+        expect(
+          recorded(list, wholeLog, config, report({ retrying: true }), within),
+        ).toMatchObject({
+          verdict: 'skip',
+          unread: true,
+          infraJobs: [lost.name],
+        });
+        // `full.updated` is start + 1 h and `recorded()` runs at start + 2 h (exact 60 min).
+        const record = recorded(
+          list,
+          wholeLog,
+          config,
+          report({ retrying: true }),
+          full,
+        );
+        expect(record).toMatchObject({
+          verdict: 'red',
+          tests: [boards],
+          whole: true,
+          infraJobs: [lost.name],
+        });
+        expect(record.unread).toBeUndefined();
+      });
+
+      test('an attempt 2 in progress past 60 minutes keeps waiting in record()', () => {
+        const expired = { ...full, attempt: 1, updated: iso(start) };
+        const retryingJobs = [
+          evidence,
+          { ...suiteJob, run_attempt: 1 },
+          {
+            ...lost,
+            run_attempt: 2,
+            status: 'in_progress',
+            conclusion: null,
+          },
+        ];
+        expect(
+          recorded(
+            retryingJobs,
+            wholeLog,
+            config,
+            report({ retrying: true }),
+            expired,
+          ),
+        ).toMatchObject({
+          verdict: 'skip',
+          unread: true,
+        });
+        // A completed attempt 2 with a stale attempt-1 retrying report still fails closed.
+        const finishedStale = [
+          evidence,
+          { ...suiteJob, run_attempt: 2 },
+          {
+            ...lost,
+            run_attempt: 2,
+            status: 'completed',
+            conclusion: 'failure',
+          },
+        ];
+        expect(
+          recorded(
+            finishedStale,
+            wholeLog,
+            config,
+            report({ retrying: true }),
+            { ...expired, attempt: 2 },
+          ),
+        ).toMatchObject({
+          verdict: 'red',
+          whole: false,
+        });
+      });
+
+      describe('retrying runs across ticks with healthGitHub', () => {
+        interface FakeRunState {
+          id: number;
+          event?: 'workflow_dispatch' | 'schedule';
+          title?: string;
+          sha: string;
+          created: number;
+          updated: number;
+          status: string;
+          conclusion: string | null;
+          attempt: number;
+          jobs: object[];
+          jobsError?: boolean;
+          artifactError?: boolean;
+          budgetSkip?: boolean;
+          log: string;
+          artifact?: string;
+        }
+
+        function tickHarness() {
+          const root = testTempDir('main-health-retry-');
+          const paths = {
+            root,
+            log: join(root, 'events.jsonl'),
+            lock: join(root, 'events.lock'),
+            state: join(root, 'state.json'),
+          };
+          const runs = new Map<number, FakeRunState>();
+          const jobReads: number[] = [];
+          const runItem = (entry: FakeRunState) => ({
+            id: entry.id,
+            run_attempt: entry.attempt,
+            event: entry.event ?? 'workflow_dispatch',
+            display_title: entry.title ?? 'Main CI safety net',
+            path: '.github/workflows/ci.yml',
+            head_branch: 'main',
+            head_sha: entry.sha,
+            status: entry.status,
+            conclusion: entry.conclusion,
+            created_at: iso(entry.created),
+            updated_at: iso(entry.updated),
+          });
+          const makeRun = (
+            id: number,
+            createdMs: number,
+            updatedMs: number,
+            overrides: Partial<FakeRunState> = {},
+          ): FakeRunState => ({
+            id,
+            sha: sha(id),
+            created: createdMs,
+            updated: updatedMs,
+            status: 'completed',
+            conclusion: 'success',
+            attempt: 1,
+            jobs: [
+              {
+                id: id * 100,
+                name: 'Full-run criterion coverage',
+                conclusion: 'success',
+                run_attempt: 1,
+              },
+            ],
+            log: `${TESTS_MARKER} []`,
+            ...overrides,
+          });
+          const retryingRun = (
+            id: number,
+            createdMs: number,
+            updatedMs: number,
+          ) =>
+            makeRun(id, createdMs, updatedMs, {
+              conclusion: 'failure',
+              jobs: [
+                {
+                  id: id * 100,
+                  name: 'Full-run criterion coverage',
+                  conclusion: 'success',
+                  run_attempt: 1,
+                },
+                {
+                  id: id * 100 + 1,
+                  name: 'browser shard 1',
+                  conclusion: 'failure',
+                  run_attempt: 1,
+                  steps: [{ name: 'Run Web tests', conclusion: 'failure' }],
+                },
+                {
+                  id: id * 100 + 2,
+                  name: lost.name,
+                  conclusion: 'failure',
+                  run_attempt: 1,
+                  steps: [{ name: 'Upload reports', conclusion: 'failure' }],
+                },
+              ],
+              log: `${TESTS_MARKER} ${JSON.stringify([reported(boards)])}`,
+              artifact: JSON.stringify({
+                runId: id,
+                sha: sha(id),
+                attempt: 1,
+                tests: [{ ...boards, outcome: 'failed' }],
+                partial: true,
+                missingShards: [lost.name],
+                infraJobs: [infra],
+                retrying: true,
+              }),
+            });
+          const redRun = (id: number, createdMs: number, updatedMs: number) =>
+            makeRun(id, createdMs, updatedMs, {
+              conclusion: 'failure',
+              jobs: [
+                {
+                  id: id * 100,
+                  name: 'Full-run criterion coverage',
+                  conclusion: 'success',
+                  run_attempt: 1,
+                },
+                {
+                  id: id * 100 + 1,
+                  name: 'browser shard 1',
+                  conclusion: 'failure',
+                  run_attempt: 1,
+                  steps: [{ name: 'Run Web tests', conclusion: 'failure' }],
+                },
+              ],
+              log: `${TESTS_MARKER} ${JSON.stringify([reported(boards)])}`,
+              artifact: JSON.stringify({
+                runId: id,
+                sha: sha(id),
+                attempt: 1,
+                tests: [{ ...boards, outcome: 'failed' }],
+                partial: false,
+                missingShards: [],
+                infraJobs: [],
+                retrying: false,
+              }),
+            });
+          const sourceAt = (atMs: number) => {
+            const now = new Date(atMs);
+            const runner: Runner = (command, args) => {
+              if (command === 'git' && args.includes('ls-tree')) return ok('');
+              if (args[0] === 'issue') return ok([]);
+              if (args.includes('POST') || args.includes('PATCH'))
+                return ok({ number: 91 });
+              const path = args[1] ?? '';
+              if (path.includes('event=workflow_dispatch'))
+                return ok({
+                  workflow_runs: [...runs.values()]
+                    .filter(
+                      (one) =>
+                        (one.event ?? 'workflow_dispatch') ===
+                        'workflow_dispatch',
+                    )
+                    .map(runItem),
+                });
+              if (path.includes('event=schedule'))
+                return ok({
+                  workflow_runs: [...runs.values()]
+                    .filter((one) => one.event === 'schedule')
+                    .map(runItem),
+                });
+              const jobsMatch = path.match(/\/runs\/(\d+)\/jobs\?/);
+              if (jobsMatch) {
+                const id = Number(jobsMatch[1]);
+                jobReads.push(id);
+                const entry = runs.get(id);
+                if (!entry || entry.jobsError)
+                  return { code: 1, stdout: '', stderr: 'unavailable' };
+                return jobs(entry.jobs);
+              }
+              const artifactsMatch = path.match(/\/runs\/(\d+)\/artifacts\?/);
+              if (artifactsMatch) {
+                const entry = runs.get(Number(artifactsMatch[1]));
+                if (entry?.artifactError)
+                  return { code: 1, stdout: '', stderr: 'unavailable' };
+                return entry?.artifact
+                  ? ok({
+                      artifacts: [
+                        {
+                          name: 'full-run-test-report',
+                          expired: false,
+                          size_in_bytes: entry.artifact.length,
+                        },
+                      ],
+                    })
+                  : noReport;
+              }
+              if (args[0] === 'run' && args[1] === 'download') {
+                const entry = runs.get(Number(args[2]));
+                if (entry?.artifactError)
+                  return { code: 1, stdout: '', stderr: 'unavailable' };
+                writeFileSync(
+                  join(args[args.indexOf('-D') + 1]!, 'full-run-tests.json'),
+                  entry?.artifact ?? '',
+                );
+                return ok('');
+              }
+              const logMatch = path.match(/\/jobs\/(\d+)\/logs$/);
+              if (logMatch) {
+                const entry = runs.get(Math.floor(Number(logMatch[1]) / 100));
+                return ok(entry?.log ?? '');
+              }
+              return {
+                code: 1,
+                stdout: '',
+                stderr: `unexpected: ${args.join(' ')}`,
+              };
+            };
+            return healthGitHub(runner, project, config, now, (id) =>
+              runs.get(id)?.budgetSkip
+                ? { verdict: 'budget', blocked: { quota: iso(start) } }
+                : null,
+            );
+          };
+          const tick = (atMs: number) => {
+            const now = new Date(atMs);
+            mainHealthTick({
+              paths,
+              now,
+              github: sourceAt(atMs),
+              labels,
+              out: () => {},
+            });
+            return readHealth(root)!;
+          };
+          return {
+            root,
+            runs,
+            jobReads,
+            makeRun,
+            retryingRun,
+            redRun,
+            sourceAt,
+            tick,
+          };
+        }
+
+        test('a newer eligible full run supersedes and drops a retrying run', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Before 60 min with no newer run: stays skipped and unread.
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.status).toBe('green');
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Newer eligible red run supersedes run 7 and drops it (no unread).
+          h.runs.set(
+            8,
+            h.redRun(
+              8,
+              start + 3 * HOUR + 35 * 60_000,
+              start + 3 * HOUR + 40 * 60_000,
+            ),
+          );
+          const second = h.tick(start + 3 * HOUR + 45 * 60_000);
+          expect(second.status).toBe('green');
+          expect(second.failing).toHaveLength(1);
+          expect(second.failing[0]!.runs).toEqual([8]);
+          const dropped = second.records.find((r) => r.id === 7)!;
+          expect(dropped.verdict).toBe('skip');
+          expect(dropped.unread).toBeUndefined();
+          // Past 60 min: run 7 is neither re-read nor turned red on timeout.
+          h.jobReads.length = 0;
+          const third = h.tick(start + 4 * HOUR + 30 * 60_000);
+          expect(h.jobReads).not.toContain(7);
+          expect(third.status).toBe('green');
+          expect(third.failing[0]!.runs).toEqual([8]);
+          // A newer green run also supersedes a retrying run cleanly.
+          h.runs.set(
+            9,
+            h.retryingRun(9, start + 5 * HOUR, start + 5 * HOUR + 10 * 60_000),
+          );
+          h.tick(start + 5 * HOUR + 25 * 60_000);
+          h.runs.set(
+            10,
+            h.makeRun(
+              10,
+              start + 5 * HOUR + 30 * 60_000,
+              start + 5 * HOUR + 40 * 60_000,
+            ),
+          );
+          const fourth = h.tick(start + 5 * HOUR + 45 * 60_000);
+          expect(fourth.status).toBe('green');
+          expect(fourth.lastGreen?.id).toBe(10);
+          expect(fourth.streak).toEqual([]);
+        });
+
+        test('a newer skipped duplicate nightly or older late run does not drop a retrying run', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(2, h.redRun(2, start + HOUR, start + 2 * HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Newer duplicate nightly whose evidence job skipped (verdict: 'skip').
+          h.runs.set(
+            8,
+            h.makeRun(
+              8,
+              start + 3 * HOUR + 5 * 60_000,
+              start + 3 * HOUR + 10 * 60_000,
+              {
+                event: 'schedule',
+                title: 'Nightly full CI',
+                jobs: [
+                  {
+                    id: 800,
+                    name: 'Full-run criterion coverage',
+                    conclusion: 'skipped',
+                    run_attempt: 1,
+                  },
+                ],
+              },
+            ),
+          );
+          // Older run started before run 7 that finished late.
+          h.runs.set(
+            6,
+            h.redRun(
+              6,
+              start + HOUR + 30 * 60_000,
+              start + 3 * HOUR + 15 * 60_000,
+            ),
+          );
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.records.find((r) => r.id === 8)?.verdict).toBe('skip');
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // After 60 minutes (with run 8 cached as skip), run 7 falls back to attempt-1 red.
+          const second = h.tick(start + 4 * HOUR + 5 * 60_000);
+          expect(second.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'red',
+            tests: [boards],
+            whole: true,
+          });
+          expect(
+            second.records.find((r) => r.id === 7)?.unread,
+          ).toBeUndefined();
+          expect(second.status).toBe('red');
+        });
+
+        test('an attempt 2 started inside the 60-minute window keeps waiting and replaces attempt 1 when finished', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(2, h.redRun(2, start + HOUR, start + 2 * HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Tick 1 (30 min): retrying run stays skipped.
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.status).toBe('green');
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Attempt 2 starts inside the window and is still in progress past 60 min.
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            attempt: 2,
+            status: 'in_progress',
+            conclusion: null,
+            updated: start + 3 * HOUR + 40 * 60_000,
+          });
+          const waiting = h.tick(start + 4 * HOUR + 20 * 60_000);
+          expect(waiting.status).toBe('green');
+          expect(waiting.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Attempt 2 finishes green and replaces the attempt-1 record.
+          h.runs.set(
+            7,
+            h.makeRun(7, start + 2 * HOUR, start + 4 * HOUR + 40 * 60_000, {
+              attempt: 2,
+              jobs: [
+                {
+                  id: 700,
+                  name: 'Full-run criterion coverage',
+                  conclusion: 'success',
+                  run_attempt: 2,
+                },
+              ],
+              artifact: JSON.stringify({
+                runId: 7,
+                sha: sha(7),
+                attempt: 2,
+                tests: [],
+                partial: false,
+                missingShards: [],
+                infraJobs: [],
+                retrying: false,
+              }),
+            }),
+          );
+          const finished = h.tick(start + 4 * HOUR + 45 * 60_000);
+          expect(finished.status).toBe('green');
+          expect(finished.lastGreen?.id).toBe(7);
+          expect(finished.records.find((r) => r.id === 7)).toMatchObject({
+            attempt: 2,
+            verdict: 'green',
+          });
+          expect(
+            finished.records.find((r) => r.id === 7)?.infraJobs,
+          ).toBeUndefined();
+        });
+
+        test('a 60-minute timeout falls back to attempt 1, and a later attempt 2 replaces it', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(2, h.redRun(2, start + HOUR, start + 2 * HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // At 59 minutes: still skipped, fail-closed.
+          const before = h.tick(start + 3 * HOUR + 59 * 60_000);
+          expect(before.status).toBe('green');
+          expect(before.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // At 70 minutes (>= 60 min, no newer run, no attempt 2): falls back to attempt-1 red.
+          const timedOut = h.tick(start + 4 * HOUR + 10 * 60_000);
+          expect(timedOut.status).toBe('red');
+          expect(timedOut.records.find((r) => r.id === 7)).toMatchObject({
+            attempt: 1,
+            verdict: 'red',
+            tests: [boards],
+            whole: true,
+          });
+          expect(
+            timedOut.records.find((r) => r.id === 7)?.unread,
+          ).toBeUndefined();
+          // Later attempt 2 finishes green and replaces attempt-1 red.
+          h.runs.set(
+            7,
+            h.makeRun(7, start + 2 * HOUR, start + 4 * HOUR + 30 * 60_000, {
+              attempt: 2,
+              jobs: [
+                {
+                  id: 700,
+                  name: 'Full-run criterion coverage',
+                  conclusion: 'success',
+                  run_attempt: 2,
+                },
+              ],
+              artifact: JSON.stringify({
+                runId: 7,
+                sha: sha(7),
+                attempt: 2,
+                tests: [],
+                partial: false,
+                missingShards: [],
+                infraJobs: [],
+                retrying: false,
+              }),
+            }),
+          );
+          const replaced = h.tick(start + 4 * HOUR + 35 * 60_000);
+          expect(replaced.status).toBe('green');
+          expect(replaced.lastGreen?.id).toBe(7);
+          expect(replaced.records.find((r) => r.id === 7)).toMatchObject({
+            attempt: 2,
+            verdict: 'green',
+          });
+        });
+
+        test('an unread newer run holds a retrying run instead of timing it out early', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          h.runs.set(
+            8,
+            h.redRun(
+              8,
+              start + 3 * HOUR + 50 * 60_000,
+              start + 4 * HOUR + 5 * 60_000,
+            ),
+          );
+          h.runs.get(8)!.jobsError = true;
+          // At 75 min after run 7, run 8 is temporarily unreadable -> keep waiting.
+          const held = h.tick(start + 4 * HOUR + 15 * 60_000);
+          expect(held.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Once run 8 is readable, run 8 is judged and run 7 is dropped.
+          h.runs.get(8)!.jobsError = false;
+          const settled = h.tick(start + 4 * HOUR + 30 * 60_000);
+          expect(settled.status).toBe('green');
+          expect(settled.failing[0]!.runs).toEqual([8]);
+          expect(settled.records.find((r) => r.id === 7)?.verdict).toBe('skip');
+          expect(
+            settled.records.find((r) => r.id === 7)?.unread,
+          ).toBeUndefined();
+        });
+
+        test('an unsettled newer failed run with unread evidence does not drop an older retrying run', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(2, h.redRun(2, start + HOUR, start + 2 * HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Newer failed run hits a transient artifact read error -> { verdict: 'red', unread: true }.
+          h.runs.set(
+            8,
+            h.retryingRun(
+              8,
+              start + 3 * HOUR + 10 * 60_000,
+              start + 3 * HOUR + 20 * 60_000,
+            ),
+          );
+          h.runs.get(8)!.artifactError = true;
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.records.find((r) => r.id === 8)).toMatchObject({
+            verdict: 'red',
+            whole: false,
+            unread: true,
+          });
+          // Unsettled run 8 must not permanently drop run 7.
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Once run 8's artifact is readable, it resolves to retrying/skip (or budget skip).
+          h.runs.get(8)!.artifactError = false;
+          h.runs.get(8)!.budgetSkip = true;
+          const second = h.tick(start + 3 * HOUR + 45 * 60_000);
+          expect(second.records.find((r) => r.id === 8)).toMatchObject({
+            verdict: 'skip',
+          });
+          expect(second.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Past 60 minutes, run 7 still falls back to attempt-1 red because it was never dropped.
+          const third = h.tick(start + 4 * HOUR + 10 * 60_000);
+          expect(third.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'red',
+            tests: [boards],
+            whole: true,
+          });
+          expect(third.records.find((r) => r.id === 7)?.unread).toBeUndefined();
+          expect(third.status).toBe('red');
+        });
+
+        test('standalone healthGitHub.runs() + record() drops a retrying run only after a settled non-skip newer verdict', () => {
+          const h = tickHarness();
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          h.runs.set(
+            8,
+            h.redRun(
+              8,
+              start + 3 * HOUR + 10 * 60_000,
+              start + 3 * HOUR + 20 * 60_000,
+            ),
+          );
+          const source = h.sourceAt(start + 3 * HOUR + 30 * 60_000);
+          const listed = source.runs()!;
+          const run7 = listed.find((r) => r.id === 7)!;
+          const run8 = listed.find((r) => r.id === 8)!;
+          // Run 8 has not been recorded yet: must not drop run 7.
+          expect(source.record(run7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Run 8 returns an unsettled { verdict: 'red', unread: true }: still must not drop run 7.
+          h.runs.get(8)!.artifactError = true;
+          expect(source.record(run8)).toMatchObject({
+            verdict: 'red',
+            unread: true,
+          });
+          expect(source.record(run7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Run 8 resolves to a budget skip: still must not drop run 7.
+          h.runs.get(8)!.artifactError = false;
+          h.runs.get(8)!.budgetSkip = true;
+          expect(source.record(run8)).toMatchObject({ verdict: 'skip' });
+          expect(source.record(run7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Run 8 resolves to a settled non-skip red verdict: now run 7 is dropped.
+          h.runs.get(8)!.budgetSkip = false;
+          expect(source.record(run8)).toMatchObject({ verdict: 'red' });
+          const dropped = source.record(run7)!;
+          expect(dropped.verdict).toBe('skip');
+          expect(dropped.unread).toBeUndefined();
+          // Calling runs() again resets cached verdicts on the same instance.
+          source.runs();
+          expect(source.record(run7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+        });
+
+        test('a cancelled attempt 2 fails closed past 60 minutes while an active attempt 2 still waits', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Tick 1 (30 min): retrying attempt 1 stays skipped.
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Attempt 2 starts and is still running past 60 minutes -> re-checked via activeAttempts, keeps waiting.
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            attempt: 2,
+            status: 'in_progress',
+            conclusion: null,
+            updated: start + 3 * HOUR + 40 * 60_000,
+          });
+          h.jobReads.length = 0;
+          const waiting = h.tick(start + 4 * HOUR + 20 * 60_000);
+          expect(h.jobReads).toContain(7);
+          expect(waiting.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Attempt 2 is cancelled -> absent from listed and activeAttempts -> fails closed as red.
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'cancelled',
+            updated: start + 4 * HOUR + 25 * 60_000,
+            jobs: [
+              {
+                id: 700,
+                name: 'Full-run criterion coverage',
+                conclusion: 'success',
+                status: 'completed',
+                run_attempt: 1,
+              },
+              {
+                id: 701,
+                name: 'browser shard 1',
+                conclusion: 'failure',
+                status: 'completed',
+                run_attempt: 1,
+                steps: [{ name: 'Run Web tests', conclusion: 'failure' }],
+              },
+              {
+                id: 702,
+                name: lost.name,
+                conclusion: 'cancelled',
+                status: 'completed',
+                run_attempt: 2,
+              },
+            ],
+          });
+          const cancelled = h.tick(start + 4 * HOUR + 35 * 60_000);
+          const failed = cancelled.records.find((r) => r.id === 7)!;
+          expect(failed).toMatchObject({
+            verdict: 'red',
+            whole: false,
+          });
+          expect(failed.unreadJobs).toContain(lost.name);
+          expect(failed.infraJobs).toBeUndefined();
+          // Once settled as red, an absent cancelled run is not re-polled on subsequent ticks.
+          h.jobReads.length = 0;
+          h.tick(start + 4 * HOUR + 50 * 60_000);
+          expect(h.jobReads).not.toContain(7);
+        });
+
+        test('absent retrying run clears unread on settled fallback and budget skip, and record() strips stale RunRecord fields', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(6, h.retryingRun(6, start + HOUR, start + 2 * HOUR));
+          h.runs.set(7, h.retryingRun(7, start + 2 * HOUR, start + 3 * HOUR));
+          // Tick 1: both retrying runs recorded with unread: true and infraJobs.
+          h.tick(start + 3 * HOUR + 20 * 60_000);
+          // Direct record() call with a RunRecord carrying stale unread/infraJobs must strip them.
+          const directSource = h.sourceAt(start + 4 * HOUR + 10 * 60_000);
+          h.runs.get(7)!.budgetSkip = true;
+          const staleArg = {
+            ...readHealth(h.root)!.records.find((r) => r.id === 7)!,
+            unread: true,
+            infraJobs: ['stale-job'],
+          };
+          const budgetResult = directSource.record(staleArg)!;
+          expect(budgetResult.verdict).toBe('skip');
+          expect(budgetResult.unread).toBeUndefined();
+          expect(budgetResult.infraJobs).toEqual([lost.name]);
+          // Absent run 7 resolves to budget skip past 60 min -> unread cleared, no infinite re-polling.
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            status: 'completed',
+            conclusion: 'cancelled',
+          });
+          h.tick(start + 4 * HOUR + 10 * 60_000);
+          const budgetSettled = readHealth(h.root)!.records.find(
+            (r) => r.id === 7,
+          )!;
+          expect(budgetSettled.verdict).toBe('skip');
+          expect(budgetSettled.unread).toBeUndefined();
+          h.jobReads.length = 0;
+          h.tick(start + 4 * HOUR + 25 * 60_000);
+          expect(h.jobReads).not.toContain(7);
+          // Absent run 8 cancelled before attempt-2 jobs exist falls back to settled red (unread undefined),
+          // which then settles and supersedes older retrying run 6.
+          const h2 = tickHarness();
+          h2.runs.set(1, h2.makeRun(1, start, start + HOUR));
+          h2.runs.set(
+            6,
+            h2.retryingRun(6, start + 2 * HOUR, start + 3 * HOUR + 25 * 60_000),
+          );
+          h2.runs.set(
+            8,
+            h2.retryingRun(
+              8,
+              start + 2 * HOUR + 10 * 60_000,
+              start + 3 * HOUR + 5 * 60_000,
+            ),
+          );
+          h2.tick(start + 3 * HOUR + 30 * 60_000);
+          h2.runs.set(8, {
+            ...h2.runs.get(8)!,
+            status: 'completed',
+            conclusion: 'cancelled',
+          });
+          const fallback = h2.tick(start + 4 * HOUR + 15 * 60_000);
+          const settled8 = fallback.records.find((r) => r.id === 8)!;
+          expect(settled8).toMatchObject({
+            verdict: 'red',
+            tests: [boards],
+            whole: true,
+          });
+          expect(settled8.unread).toBeUndefined();
+          // Next tick: settled red run 8 supersedes run 6 cleanly.
+          const after = h2.tick(start + 4 * HOUR + 30 * 60_000);
+          expect(after.records.find((r) => r.id === 6)?.verdict).toBe('skip');
+          expect(after.records.find((r) => r.id === 6)?.unread).toBeUndefined();
+        });
+
+        test('a conclusion-success retrying run whose attempt 2 re-runs the evidence job waits while active and fails closed when cancelled', () => {
+          const h = tickHarness();
+          h.runs.set(1, h.makeRun(1, start, start + HOUR));
+          h.runs.set(
+            7,
+            h.makeRun(7, start + 2 * HOUR, start + 3 * HOUR, {
+              conclusion: 'success',
+              jobs: [
+                {
+                  id: 700,
+                  name: 'Full-run criterion coverage',
+                  conclusion: 'success',
+                  status: 'completed',
+                  run_attempt: 1,
+                },
+                {
+                  id: 702,
+                  name: lost.name,
+                  conclusion: 'failure',
+                  status: 'completed',
+                  run_attempt: 1,
+                  steps: [{ name: 'Upload reports', conclusion: 'failure' }],
+                },
+              ],
+              log: `${TESTS_MARKER} []`,
+              artifact: JSON.stringify({
+                runId: 7,
+                sha: sha(7),
+                attempt: 1,
+                tests: [],
+                partial: true,
+                missingShards: [lost.name],
+                infraJobs: [infra],
+                retrying: true,
+              }),
+            }),
+          );
+          // Tick 1 (30 min): retrying success run stays skipped and unread.
+          const first = h.tick(start + 3 * HOUR + 30 * 60_000);
+          expect(first.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+            infraJobs: [lost.name],
+          });
+          // Attempt 2 starts and re-runs the evidence job (conclusion: null, status: in_progress).
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            attempt: 2,
+            status: 'in_progress',
+            conclusion: null,
+            updated: start + 3 * HOUR + 40 * 60_000,
+            jobs: [
+              {
+                id: 700,
+                name: 'Full-run criterion coverage',
+                conclusion: null,
+                status: 'in_progress',
+                run_attempt: 2,
+              },
+              {
+                id: 702,
+                name: lost.name,
+                conclusion: null,
+                status: 'in_progress',
+                run_attempt: 2,
+              },
+            ],
+          });
+          // Past 60 min while attempt 2 is active: must keep waiting (not short-circuit to settled skip).
+          const waiting = h.tick(start + 4 * HOUR + 20 * 60_000);
+          expect(waiting.records.find((r) => r.id === 7)).toMatchObject({
+            verdict: 'skip',
+            unread: true,
+          });
+          // Direct record() call without attempt on FullRun also waits when evidence job is in progress.
+          const direct = h.sourceAt(start + 4 * HOUR + 20 * 60_000).record({
+            id: 7,
+            kind: 'safety net',
+            sha: sha(7),
+            created: iso(start + 2 * HOUR),
+            updated: iso(start + 3 * HOUR),
+            conclusion: 'success',
+          })!;
+          expect(direct).toMatchObject({ verdict: 'skip', unread: true });
+          // Attempt 2 is cancelled (evidence job cancelled on attempt 2): must fail closed as red.
+          h.runs.set(7, {
+            ...h.runs.get(7)!,
+            attempt: 2,
+            status: 'completed',
+            conclusion: 'cancelled',
+            updated: start + 4 * HOUR + 25 * 60_000,
+            jobs: [
+              {
+                id: 700,
+                name: 'Full-run criterion coverage',
+                conclusion: 'cancelled',
+                status: 'completed',
+                run_attempt: 2,
+              },
+              {
+                id: 702,
+                name: lost.name,
+                conclusion: 'cancelled',
+                status: 'completed',
+                run_attempt: 2,
+              },
+            ],
+          });
+          const cancelled = h.tick(start + 4 * HOUR + 35 * 60_000);
+          const failed = cancelled.records.find((r) => r.id === 7)!;
+          expect(failed).toMatchObject({
+            verdict: 'red',
+            whole: false,
+          });
+          expect(failed.unreadJobs).toContain('Full-run criterion coverage');
+          expect(failed.unreadJobs).toContain(lost.name);
+          expect(failed.infraJobs).toBeUndefined();
+        });
+      });
+
+      test('successful partial reports must account for each missing shard', () => {
+        const success = { ...full, conclusion: 'success' };
+        const noFailures = `${TESTS_MARKER} []`;
+        const jobs = [evidence, lost];
+        const unmarked = recorded(
+          jobs,
+          noFailures,
+          config,
+          report({ tests: [], infraJobs: [] }),
+          success,
+        );
+        expect(unmarked).toMatchObject({
+          verdict: 'red',
+          tests: [],
+          whole: false,
+          unreadJobs: [lost.name],
+        });
+        const marked = recorded(
+          jobs,
+          noFailures,
+          config,
+          report({ tests: [] }),
+          success,
+        );
+        expect(marked).toMatchObject({
+          verdict: 'green',
+          infraJobs: [lost.name],
+        });
+      });
+
+      test('a successful run with malformed evidence is not green', () => {
+        const record = recorded(
+          [evidence, lost],
+          `${TESTS_MARKER} []`,
+          config,
+          report({ tests: [], missingShards: undefined }),
+          { ...full, conclusion: 'success' },
+        );
+        expect(record).toMatchObject({ verdict: 'red', whole: false });
+      });
+
+      test('a successful run with a pending retry is skipped only within the wait', () => {
+        const jobs = [evidence, lost];
+        const artifact = report({ tests: [], retrying: true });
+        const noFailures = `${TESTS_MARKER} []`;
+        const success = { ...full, conclusion: 'success' };
+        expect(
+          recorded(jobs, noFailures, config, artifact, {
+            ...success,
+            updated: iso(start + 2 * HOUR - 59 * 60_000),
+          }),
+        ).toMatchObject({
+          verdict: 'skip',
+          unread: true,
+        });
+        const expired = recorded(jobs, noFailures, config, artifact, success);
+        expect(expired).toMatchObject({ verdict: 'red', whole: true });
+        expect(expired.unread).toBeUndefined();
+      });
+
+      test('a report for another run or SHA cannot exempt a missing shard', () => {
+        for (const overrides of [{ runId: full.id + 1 }, { sha: sha(9) }]) {
+          const record = recorded(list, wholeLog, config, report(overrides));
+          expect(record).toMatchObject({
+            verdict: 'red',
+            tests: [boards],
+            whole: false,
+            unread: true,
+          });
+          expect(record.unreadJobs).toContain(lost.name);
+          expect(record.infraJobs).toBeUndefined();
+        }
+      });
+
+      test('an infra-marked evidence job must still provide complete aggregate evidence', () => {
+        const jobs = [{ ...evidence, conclusion: 'failure' }, suiteJob, lost];
+        const artifact = report({
+          infraJobs: [
+            infra,
+            { job: evidence.name, step: 'Upload report', attempt: 1 },
+          ],
+        });
+        expect(recorded(jobs, wholeLog, config, artifact)).toMatchObject({
+          whole: true,
+          infraJobs: [lost.name, evidence.name],
+          unreadJobs: [],
+        });
+        const record = recorded(jobs, 'no marker here', config, artifact);
+        expect(record).toMatchObject({
+          tests: [boards],
+          whole: false,
+          infraJobs: [lost.name, evidence.name],
+        });
+        expect(record.unreadJobs).toContain(evidence.name);
+      });
+
+      test('a partial artifact still supplies tests when its evidence log is unavailable', () => {
+        const record = recorded(
+          [{ ...evidence, conclusion: 'skipped' }, ...list.slice(1)],
+          wholeLog,
+          config,
+          report(),
+        );
+        expect(record).toMatchObject({
+          tests: [boards],
+          whole: false,
+          infraJobs: [lost.name],
+        });
+        expect(record.unreadJobs).toContain(evidence.name);
+      });
+    });
   });
 
   test('a success is green only when the suites ran', () => {
     const verdict = (conclusion: string) =>
-      github(() =>
-        jobs([{ id: 70, name: 'Full-run criterion coverage', conclusion }]),
-      ).record({ ...full, conclusion: 'success' })!.verdict;
+      github((args) => {
+        if (args[1]!.includes('/jobs?'))
+          return jobs([
+            { id: 70, name: 'Full-run criterion coverage', conclusion },
+          ]);
+        if (args[1]!.includes('/artifacts')) return noReport;
+      }).record({ ...full, conclusion: 'success' })!.verdict;
     expect(verdict('success')).toBe('green');
     expect(verdict('skipped')).toBe('skip');
+  });
+
+  test('a successful run with an unreadable report list or download is tried again', () => {
+    for (const artifacts of [undefined, report]) {
+      const source = github((args) => {
+        if (args[1]!.includes('/jobs?'))
+          return jobs([
+            {
+              id: 70,
+              name: 'Full-run criterion coverage',
+              conclusion: 'success',
+            },
+          ]);
+        if (args[1]!.includes('/artifacts')) return artifacts;
+      });
+      expect(source.record({ ...full, conclusion: 'success' })).toBeNull();
+    }
+  });
+
+  test('a successful run with a corrupt, oversized or dropped report cannot clear the streak', () => {
+    for (const artifact of [
+      { size: 500, text: 'not json' },
+      { size: 3_000_000, text: '{}' },
+      {
+        size: 500,
+        text: JSON.stringify({
+          tests: [{ ...boards, file: '../bad.spec.ts', outcome: 'failed' }],
+        }),
+      },
+    ]) {
+      const source = github((args) => {
+        if (args[1]!.includes('/jobs?'))
+          return jobs([
+            {
+              id: 70,
+              name: 'Full-run criterion coverage',
+              conclusion: 'success',
+            },
+          ]);
+        if (args[1]!.includes('/artifacts'))
+          return ok({
+            artifacts: [
+              {
+                name: 'full-run-test-report',
+                expired: false,
+                size_in_bytes: artifact.size,
+              },
+            ],
+          });
+        if (args[0] === 'run' && args[1] === 'download') {
+          writeFileSync(
+            join(args[args.indexOf('-D') + 1]!, 'full-run-tests.json'),
+            artifact.text,
+          );
+          return ok('');
+        }
+        if (args[1]!.endsWith('/logs')) return ok(`${TESTS_MARKER} []`);
+      });
+      expect(source.record({ ...full, conclusion: 'success' })).toMatchObject({
+        verdict: 'red',
+        whole: false,
+        unreadJobs: ['Full-run criterion coverage'],
+      });
+    }
   });
 
   test('an unreadable log is read again, then given up on', () => {
@@ -1402,6 +3933,26 @@ describe('GitHub evidence', () => {
     expect(failedTests('nothing')).toBeNull();
   });
 
+  test('a failure of a suite the project declares is read and counts as a unit failure', () => {
+    // The example project declares `web-isolated` under apps/web/src/.
+    const own = {
+      suite: 'web-isolated',
+      file: 'apps/web/src/a.test.ts',
+      test: 'renders',
+    };
+    const read = failedTests(`${TESTS_MARKER} ${JSON.stringify([own])}`);
+    expect(read).toEqual([
+      { suite: 'web-isolated', file: own.file, title: 'renders' },
+    ]);
+    expect(engineOf(read![0]!)).toBe('unit');
+    // A file outside its root drops the entry.
+    expect(
+      failedTests(
+        `${TESTS_MARKER} ${JSON.stringify([{ ...own, file: 'apps/worker/a.test.ts' }])}`,
+      ),
+    ).toEqual([]);
+  });
+
   test('the quarantine list comes from main, and may be absent', () => {
     const entry = { file: boards.file, expires: '2026-12-20', issue: 3 };
     const listed = (files: string, text: string) =>
@@ -1414,6 +3965,53 @@ describe('GitHub evidence', () => {
     ).toEqual([entry]);
     expect(listed('.factory/quarantine.json', '{}')).toBeNull();
     expect(quarantineList('{"tests":[{"file":"a"}]}')).toBeNull();
+    // The issue and owner are shown, so only a number and a role are kept.
+    expect(
+      quarantineList(
+        JSON.stringify({
+          tests: [
+            {
+              file: 'a.spec.ts',
+              expires: '2026-12-20',
+              issue: 12,
+              owner: 'frontend-a',
+              added: '2026-12-14',
+              reason: 'main-red',
+            },
+            {
+              file: 'b.spec.ts',
+              expires: '2026-12-20',
+              issue: '12; rm',
+              owner: 'Lead\nnow',
+              reason: 'flaky',
+            },
+          ],
+        }),
+      ),
+    ).toEqual([
+      {
+        file: 'a.spec.ts',
+        expires: '2026-12-20',
+        issue: 12,
+        owner: 'frontend-a',
+        reason: 'main-red',
+      },
+      { file: 'b.spec.ts', expires: '2026-12-20' },
+    ]);
+  });
+
+  test('the quarantine list keeps main-red on a unit entry, with or without a project', () => {
+    const unit = {
+      file: 'apps/web/test/a.test.ts',
+      title: 'a › adds',
+      expires: '2026-12-20',
+      reason: 'main-red',
+    };
+    expect(
+      quarantineList(
+        JSON.stringify({ tests: [unit, { ...unit, project: 'vitest' }] }),
+      ),
+    ).toEqual([unit, { ...unit, project: 'vitest' }]);
   });
 
   test('the standing issue is found by its title and marker', () => {
@@ -1446,6 +4044,7 @@ describe('GitHub evidence', () => {
     }));
     const pages: string[] = [];
     const source = github((args) => {
+      if (args[1]!.includes('/runs/7/artifacts')) return noReport;
       if (!args[1]!.includes('/runs/7/jobs')) return undefined;
       const page = args[1]!.match(/&page=(\d+)/)![1]!;
       pages.push(page);
@@ -1485,6 +4084,44 @@ describe('GitHub evidence', () => {
     expect(call[call.indexOf('--label') + 1]).toBe('type: flaky');
   });
 
+  test('a run that failed only on the Actions budget or artifact quota says nothing of main (issue 4952)', () => {
+    const answers = (args: string[]) => {
+      if (args[1]!.includes('/runs/7/jobs'))
+        return jobs([
+          {
+            id: 70,
+            name: 'Full-run criterion coverage',
+            conclusion: 'failure',
+          },
+        ]);
+    };
+    const judged: number[] = [];
+    const source = (verdict: 'budget' | 'mixed' | null) =>
+      healthGitHub(
+        (_command, args) =>
+          answers(args) ?? { code: 1, stdout: '', stderr: 'unexpected' },
+        project,
+        config,
+        new Date(start + 2 * HOUR),
+        (id) => {
+          judged.push(id);
+          return verdict && { verdict, blocked: { quota: iso(start) } };
+        },
+      );
+    expect(source('budget').record(full)).toEqual({
+      ...full,
+      verdict: 'skip',
+      tests: [],
+      checks: [],
+    });
+    // A real failure beside it, or a verdict that cannot be read, is red.
+    expect(source('mixed').record(full)!.verdict).toBe('red');
+    expect(source(null).record(full)!.verdict).toBe('red');
+    // A green run is not judged.
+    source('budget').record({ ...full, conclusion: 'success' });
+    expect(judged).toEqual([7, 7, 7]);
+  });
+
   test('issue writes go to the project repository', () => {
     const calls: string[][] = [];
     const source = github(() => ok({ number: 12 }), calls);
@@ -1504,15 +4141,7 @@ describe('GitHub evidence', () => {
 
 describe('the factory command line', () => {
   const cli = resolve(import.meta.dirname, '../factory.ts');
-  const settings = `
-mainHealth:
-  evidenceJob: Full-run criterion coverage
-  checkSteps:
-    - Check production bundle budgets
-  exemptWaves: [factory]
-  standingLabels: ['role:lead']
-`;
-  // A GitHub with two red safety nets on two commits that fail the same test.
+  // A GitHub with two red safety nets on two commits that fail six tests.
   const fakeGh = `#!${process.execPath}
 const args = process.argv.slice(2);
 require('node:fs').appendFileSync(process.env.GH_LOG, JSON.stringify(args) + '\\n');
@@ -1535,7 +4164,7 @@ else if (path.includes('event=schedule')) out({ workflow_runs: [] });
 else if (path.includes('/jobs?')) out({ total_count: 1, jobs: [{ id: 70, name: 'Full-run criterion coverage', conclusion: 'success', steps: [] }] });
 else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []');
 else if (path.includes('/artifacts?')) out({ artifacts: [{ name: 'full-run-test-report', expired: false, size_in_bytes: 300 }] });
-else if (args[0] === 'run') require('node:fs').writeFileSync(args[args.indexOf('-D') + 1] + '/full-run-tests.json', JSON.stringify({ tests: [${JSON.stringify({ file: boards.file, project: boards.project, title: boards.title, outcome: 'failed' })}] }));
+else if (args[0] === 'run') require('node:fs').writeFileSync(args[args.indexOf('-D') + 1] + '/full-run-tests.json', JSON.stringify({ tests: ${JSON.stringify(six.map((test) => ({ ...test, outcome: 'failed' })))} }));
 else if (args[0] === 'issue') out([]);
 else if (args.includes('POST') && path === 'POST') out({ number: 31 });
 else if (args.includes('-X')) out({ number: 31 });
@@ -1546,7 +4175,14 @@ else process.exit(1);
     const home = testTempDir('main-health-cli-');
     const product = join(home, 'product');
     mkdirSync(product);
-    projectFixture(product, defaultProjectYaml() + settings);
+    exampleProjectCheckout(product, (settings) => {
+      settings.mainHealth = {
+        evidenceJob: 'Full-run criterion coverage',
+        checkSteps: ['Check production bundle budgets'],
+        exemptWaves: ['factory'],
+        standingLabels: ['role:lead'],
+      };
+    });
     const bin = join(home, 'bin');
     mkdirSync(bin);
     for (const [name, body] of [
@@ -1587,11 +4223,39 @@ else process.exit(1);
     });
     expect(
       current(healthPaths(f.home)).subjects[HEALTH_SUBJECT]?.fields,
-    ).toEqual(expect.objectContaining({ paused: true }));
+    ).toEqual(
+      expect.objectContaining({
+        paused: true,
+        pause_scope: {
+          affected: ['area:web', 'epic:web'],
+          known: ['area:web', 'epic:service', 'epic:sharing', 'epic:web'],
+        },
+      }),
+    );
 
     const status = f.run('status');
     expect(status.stdout).toContain(
-      'Main health: red; no green full run in the last 6 h; new product task starts are paused (1 test failed in full runs on 2 or more commits); issue #31',
+      'Main health: red; no green full run in the last 6 h; new product task starts are paused in affected areas (6 tests failed in full runs on 2 or more commits; 6 distinct tests failed outside quarantine); issue #31',
+    );
+  });
+
+  test('status names infrastructure jobs ignored in the latest run', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, [boards], {
+      whole: true,
+      unreadJobs: [],
+      infraJobs: ['shard 2', 'shard 5'],
+    });
+    h.setQuarantine([
+      { file: boards.file, project: boards.project, expires: '2026-12-20' },
+    ]);
+    const state = h.tick(4);
+    const f = factory();
+    writeFileSync(join(f.home, 'main-health.json'), JSON.stringify(state));
+    const status = f.run('status');
+    expect(status.stdout).toContain(
+      'run 2: ignored as infra: `shard 2`, `shard 5`',
     );
   });
 });

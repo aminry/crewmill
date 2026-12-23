@@ -61,10 +61,26 @@ export const EXAMPLE_HOOKS = {
     ['mergify-queue', 'scripts/ops/mergify/watch.ts'],
     ['mergify-bypass', 'scripts/ops/mergify/watch.ts'],
     ['release-freeze', 'scripts/ops/release/freeze-watch.ts'],
+    // A probe of the project's own, with the alert it declares (issue 380);
+    // its stand-in says nothing.
+    ['stock-alerts', 'scripts/ops/watch/stock.ts'],
   ],
+  alerts: {
+    'stock-alerts': [
+      { kind: 'stock-low', to: 'lead', everyMin: 24 * 60 },
+      { kind: 'stock-gone', to: 'platform', everyMin: 60 },
+    ],
+  },
 } as const;
 
-export function exampleProjectCheckout(directory: string) {
+/**
+ * A committed copy of the example project in `directory`. `edit` changes its
+ * settings before the commit, for a second project of one installation.
+ */
+export function exampleProjectCheckout(
+  directory: string,
+  edit?: (settings: Record<string, unknown>) => void,
+) {
   mkdirSync(directory, { recursive: true });
   cpSync(example, directory, { recursive: true });
   cpSync(
@@ -83,6 +99,11 @@ export function exampleProjectCheckout(directory: string) {
   );
   const file = join(directory, '.factory/project.yml');
   declareHooks(directory, file);
+  if (edit) {
+    const settings = parse(readFileSync(file, 'utf8'));
+    edit(settings);
+    writeFileSync(file, stringify(settings));
+  }
   initialise(directory);
   return directory;
 }
@@ -98,8 +119,14 @@ function declareHooks(directory: string, file: string) {
       ...(intervalSeconds ? { intervalSeconds } : {}),
     }),
   );
+  const alerts: Record<string, readonly object[]> = EXAMPLE_HOOKS.alerts;
   settings.ops.watchProbes = EXAMPLE_HOOKS.watchProbes.map(
-    ([id, entrypoint]) => ({ id, source: 'product', entrypoint }),
+    ([id, entrypoint]) => ({
+      id,
+      source: 'product',
+      entrypoint,
+      ...(alerts[id] ? { alerts: alerts[id] } : {}),
+    }),
   );
   writeFileSync(file, stringify(settings));
   for (const entrypoint of new Set([

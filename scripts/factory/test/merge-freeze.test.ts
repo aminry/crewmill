@@ -15,7 +15,7 @@ import { parse, stringify } from 'yaml';
 import { emptyState, type SubjectState } from '../fold.ts';
 import { mergeFreezeSeen, recordMergeFreeze } from '../merge-freeze.ts';
 import type { ProjectFile } from '../project-types.ts';
-import { watchLines } from '../resets/watch.ts';
+import { GREEN_UNMERGED_MIN, watchLines } from '../resets/watch.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
   defaultProjectYaml,
@@ -105,9 +105,9 @@ describe('a green train and a freeze', () => {
   });
 
   test('waits the usual time again after the freeze lifts', () => {
-    expect(lines(ago(4))).toEqual([]);
-    expect(lines(ago(5))).toEqual([
-      'ACTION train-green-unmerged train:q4683 green 5',
+    expect(lines(ago(GREEN_UNMERGED_MIN - 1))).toEqual([]);
+    expect(lines(ago(GREEN_UNMERGED_MIN))).toEqual([
+      `ACTION train-green-unmerged train:q4683 green ${GREEN_UNMERGED_MIN}`,
     ]);
   });
 
@@ -214,15 +214,19 @@ test('the watch job asks the project and holds the alert until the freeze is ove
   expect(watch()).toBe('');
   expect(existsSync(seen)).toBe(true);
 
-  // The freeze lifts: nothing for five minutes, then the alert as before.
+  // The freeze lifts: nothing for the grace, then the alert as before.
   rmSync(frozen);
   expect(watch()).toBe('');
   writeFileSync(
     seen,
-    JSON.stringify({ at: new Date(Date.now() - 6 * 60_000).toISOString() }),
+    JSON.stringify({
+      at: new Date(
+        Date.now() - (GREEN_UNMERGED_MIN + 1) * 60_000,
+      ).toISOString(),
+    }),
   );
-  expect(watch()).toMatch(
-    /^ACTION train-green-unmerged train:q4683 green 6\n$/,
+  expect(watch()).toBe(
+    `ACTION train-green-unmerged train:q4683 green ${GREEN_UNMERGED_MIN + 1}\n`,
   );
 
   // With no green train the watch does not ask.

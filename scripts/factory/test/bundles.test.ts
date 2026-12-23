@@ -88,6 +88,9 @@ function world() {
           graphql: { limit: 5000, remaining: 5000 },
         },
       });
+    // The claim reads the open pull requests (issue 4987): none.
+    if (/^repos\/[^/]+\/[^/]+\/pulls\?state=open&/.test(path ?? ''))
+      return ok([]);
     if (path?.startsWith(`${endpoint}?state=open&`))
       return ok(all.filter((one) => one.state === 'open'));
     if (path?.startsWith(`${endpoint}?state=closed&`))

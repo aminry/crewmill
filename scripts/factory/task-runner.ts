@@ -1,4 +1,4 @@
-// The task runner (product issue 3501): the builder roles of builders.ts are
+// The task runner: the builder roles of builders.ts are
 // slots, and each slot runs at most one session, which works one task. The
 // recycle job (recycle.ts) starts a fresh session for a slot that has none
 // beside a ready issue, and archives a slot's session once its task is
@@ -13,10 +13,13 @@ import { readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { isBuilderRole, seatOf, type BuilderRole } from './builders.ts';
 import { checkoutGit, PRODUCT_DIR } from './project-bootstrap.ts';
+import type { CheckRequestSettings } from './project-types.ts';
 import {
+  CHECK_REQUEST,
   MAIN_HEALTH,
   BUILDER_SEATS,
   FACTORY,
+  NOTICE_SETTINGS,
   PRODUCT,
   PRODUCT_CONFIG_COMMIT,
   TASK_PROJECT,
@@ -26,12 +29,22 @@ import {
   claimAlive,
   fixesIssue,
   namedBy,
+  priorityClaimProblem,
+  priorityIssue,
+  seatProblems,
   unownedPullsOf,
+  type StartProblem,
 } from './claims.ts';
-import { HEALTH_SUBJECT } from './main-health.ts';
+import { HEALTH_SUBJECT, PAUSE_MS } from './main-health.ts';
+import { checkedPauseScope, disjointFromPause } from './main-health-areas.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
 import { bundleMembers, openBundleMembers } from './bundles.ts';
+import {
+  issueRecovery,
+  recoveryMessage,
+  type PullRecovery,
+} from './pr-recovery-state.ts';
 
 /** The most sessions one tick starts, whatever the backlog. */
 export const STARTS_PER_TICK: number = TASK_PROJECT.startsPerTick;
@@ -40,7 +53,7 @@ export const REVERT_WINDOW_MS = 15 * 60_000;
 /** A session younger than this that holds no claim is still claiming its task. */
 export const CLAIM_GRACE_MS = 15 * 60_000;
 export const IDLE_WAKE_MS = 30 * 60_000;
-/** How long a closed session that holds no claim stays before recycle archives it (issue 4967). */
+/** How long a closed session that holds no claim stays before recycle archives it. */
 export const CLOSED_GRACE_MS = 15 * 60_000;
 
 /** The Paseo label that names the issue a slot's session was started for. */
@@ -121,7 +134,7 @@ export function taskOf(
 }
 
 /**
- * Whether a slot's session has left its task behind (issue 4967): Paseo lists
+ * Whether a slot's session has left its task behind: Paseo lists
  * it closed (unloaded), it holds no claim (it released it, or the claim passed
  * its TTL, which a closed session does not renew: claims.ts claimantHolds), and
  * it has been quiet for `CLOSED_GRACE_MS` since `updatedAt` (Paseo's last
@@ -225,11 +238,14 @@ export interface PullFacts {
  * Whether an open pull request of the slot (or naming the session's task) keeps
  * the session working. Two kinds do not:
  * - One the desk holds: every issue it names carries an accepted lead handoff,
- *   so the desk owns it, and the session's slot is free (issue 4131).
- * - One of an earlier task: the session's own task is closed, the pull request
- *   names none of that task (or its bundle's members), and another session, or
- *   none, owns it. The slot runs one session at a time, so a pull request its
- *   previous session left behind must not hold the next one.
+ *   so the desk owns it, and the session's slot is free.
+ * - One of an earlier task: the pull request names issues, none of them the
+ *   session's task (or its bundle's members), and another session, or none,
+ *   owns it. The slot runs one session at a time, so a pull request its
+ *   previous session left behind must not hold the next one, whether or not
+ *   the next one's own task is closed: a fresh session on an open issue was
+ *   held for two hours by the slot's earlier task's draft, woken about it, and
+ *   then archived as having left it open (product model trial, 2026-12-21).
  */
 export function pinsSession(
   state: FactoryState,
@@ -245,10 +261,10 @@ export function pinsSession(
     return false;
   if (issue === null || issues.includes(issue)) return true;
   const own = state.subjects[`issue:${issue}`];
-  if (own?.state !== 'closed' || issues.length === 0) return true;
+  if (issues.length === 0) return true;
   // Without the session's ID, its ownership cannot be told: the pull request pins.
   if (sessionId === undefined || owner === sessionId) return true;
-  if (own.fields.bundle !== true) return false;
+  if (own?.fields.bundle !== true) return false;
   const members = bundleMembers(state, issue).map(({ id }) => id);
   return issues.some((id) => members.includes(id));
 }
@@ -330,6 +346,8 @@ export type Finish = {
  * reviewed revert after 15 minutes (main-revert.ts), whoever is there.
  * A session `left` behind (`leftBehind`) is finished despite an open pull
  * request: it holds no claim and is closed, so nothing answers for it there.
+ * A current-head recovery checked by the caller also establishes left-behind
+ * work, even for a factory PR absent from the product fold.
  */
 export function finished(
   state: FactoryState,
@@ -339,6 +357,7 @@ export function finished(
   now: Date,
   factoryLanding?: FactoryLanding,
   left = false,
+  recoveredPull?: PullRecovery,
 ): Finish {
   const { issue, claimed } = taskOf(state, slot, session, now);
   // A pending Paseo heartbeat aimed at this session is work it still has.
@@ -365,10 +384,15 @@ export function finished(
       why: `factory PR #${factoryLanding.number} landed under 15 minutes ago: its revert window is open`,
     };
   const task = state.subjects[`issue:${issue}`];
+  if (left && recoveredPull)
+    return {
+      done: true,
+      why: `it left pull request ${recoveredPull.repo}#${recoveredPull.number} open for adoption`,
+    };
   if (open && left)
     return {
       done: true,
-      why: `it closed holding no claim on ${issue === null ? 'its task' : `issue ${issue}`} and left its pull request #${open.id} (${open.state ?? 'no state'}) open, its owner marker still naming it`,
+      why: `it closed holding no claim on ${issue === null ? 'its task' : `issue ${issue}`} and left its pull request #${open.id} (${open.state ?? 'no state'}) open`,
       leftPull: open.id,
     };
   if (open) {
@@ -443,16 +467,40 @@ export function finished(
 }
 
 /** Whether a wave can start a new task session. */
-export function waveAllowsTaskStart(wave: unknown): boolean {
-  const waves = TASK_PROJECT.startWaves;
+export function waveAllowsTaskStart(
+  wave: unknown,
+  waves: readonly string[] | undefined = TASK_PROJECT.startWaves,
+): boolean {
   return (
     waves === undefined || (typeof wave === 'string' && waves.includes(wave))
   );
 }
 
+/**
+ * Whether an issue's wave lets a fresh task session start on it. A main-red
+ * or train-priority issue starts whatever its wave, even with none (issue
+ * 505); an empty `startWaves` still pauses every fresh start.
+ */
+export function issueAllowsTaskStart(
+  fields: SubjectState['fields'],
+  waves: readonly string[] | undefined = TASK_PROJECT.startWaves,
+): boolean {
+  return (
+    waveAllowsTaskStart(fields.wave, waves) ||
+    (waves !== undefined && waves.length > 0 && priorityIssue(fields))
+  );
+}
+
 /** Whether main health has paused new product task starts (main-health.ts). */
-export const startsPaused = (state: FactoryState) =>
-  state.subjects[HEALTH_SUBJECT]?.fields.paused === true;
+export function startsPaused(state: FactoryState, now = new Date()): boolean {
+  const health = state.subjects[HEALTH_SUBJECT];
+  if (health?.fields.paused !== true) return false;
+  const until = health.fields.pause_until;
+  // The old boolean-only event also expires, even if the watch is down.
+  const deadline =
+    typeof until === 'number' ? until : Date.parse(health.updated) + PAUSE_MS;
+  return !Number.isFinite(deadline) || now.getTime() < deadline;
+}
 
 /**
  * What still starts while main is red: fixes, flakes, the issues behind the
@@ -461,15 +509,17 @@ export const startsPaused = (state: FactoryState) =>
  */
 export function startsWhileRed(
   state: FactoryState,
-  { id, fields }: SubjectState,
+  issue: SubjectState,
   exemptWaves: readonly string[] = MAIN_HEALTH?.exemptWaves ?? [],
 ) {
+  const { id, fields } = issue;
   return (
     fields.bug === true ||
     fields.flaky === true ||
     fields.main_red === true ||
     (typeof fields.wave === 'string' && exemptWaves.includes(fields.wave)) ||
-    unownedPullsOf(state, id).length > 0
+    unownedPullsOf(state, id).length > 0 ||
+    !!issueRecovery(state, issue)
   );
 }
 
@@ -478,13 +528,79 @@ export function startsWhileRed(
  * IDs, and while main is red to what still starts then.
  */
 export function slotIssues(state: FactoryState, slot: string, now: Date) {
-  const paused = startsPaused(state);
+  const paused = startsPaused(state, now);
+  const scope = paused
+    ? checkedPauseScope(state.subjects[HEALTH_SUBJECT]?.fields.pause_scope)
+    : null;
   return candidates(state, slot, now).filter(
     (subject) =>
       ISSUE.test(subject.id) &&
-      waveAllowsTaskStart(subject.fields.wave) &&
-      (!paused || startsWhileRed(state, subject)),
+      issueAllowsTaskStart(subject.fields) &&
+      (!paused ||
+        startsWhileRed(state, subject) ||
+        (disjointFromPause(scope, subject.fields.labels) &&
+          (subject.fields.bundle !== true ||
+            openBundleMembers(state, subject.id).every((member) =>
+              disjointFromPause(scope, member.fields.labels),
+            )))),
   );
+}
+
+/** What `priorityStartProblem` reads once per pass, so its cost does not grow with seats. */
+export interface PriorityContext {
+  /** The issue ids some builder slot can start now (a slot free or not). */
+  startable: ReadonlySet<string>;
+  /** The issue ids the `issue-no-seat` notice already reports (`seatProblems`). */
+  noSeat: ReadonlySet<string>;
+  paused: boolean;
+}
+
+export function priorityContext(
+  state: FactoryState,
+  now: Date,
+): PriorityContext {
+  return {
+    startable: new Set(
+      BUILDER_SEATS.flatMap(({ role }) =>
+        slotIssues(state, role, now).map(({ id }) => id),
+      ),
+    ),
+    noSeat: new Set(seatProblems(state, now).map(({ issue }) => issue.id)),
+    paused: startsPaused(state, now),
+  };
+}
+
+/**
+ * Why fresh dispatch skips an open priority issue nobody works on, or null
+ * when a builder slot can start it now (a slot free or not), its state is a
+ * known one (claimed, under way, held, blocked or deferred), or the
+ * `issue-no-seat` notice already tells the lead (a retired or unserved role,
+ * a capability no slot has).
+ */
+export function priorityStartProblem(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+  context: PriorityContext = priorityContext(state, now),
+): StartProblem | null {
+  const claim = priorityClaimProblem(state, issue, now);
+  if (claim === 'known' || context.noSeat.has(issue.id)) return null;
+  if (claim) return claim;
+  if (!issueAllowsTaskStart(issue.fields))
+    return {
+      cause: 'waves',
+      why: 'task.startWaves is empty, so no fresh task session starts',
+    };
+  if (context.startable.has(issue.id)) return null;
+  if (context.paused)
+    return {
+      cause: 'paused',
+      why: 'main health paused fresh starts and it is outside what still starts',
+    };
+  return {
+    cause: 'slot',
+    why: 'no builder slot can take it now (its role, area or a capability it needs)',
+  };
 }
 
 export interface SlotPrompt {
@@ -498,16 +614,23 @@ export interface SlotPrompt {
   savedHandover?: string;
   /** For `hard-stop`: the open pull request the session adopts, `pr:N` (the product's) or `factory-pr:N`. */
   adoptPull?: string;
-  /** For `hard-stop`: the stopped session closed holding no claim and was archived (issue 4977), not stopped at its eight-hour limit. */
+  /** For `hard-stop`: the stopped session closed holding no claim and was archived, not stopped at its eight-hour limit. */
   leftBehind?: boolean;
-  /** For a fresh session: the number of an open pull request no session owns that names the issue (digits only); the session adopts it. */
+  /** For a fresh session: an open pull request that names the issue and no live session owns, `pr:N` (the product's) or `factory-pr:N`; the session adopts it. */
   unownedPull?: string;
+  /** An open pull request that names the issue and a session of another builder role owns, `pr:N` (issue 505): the session adopts it, or asks the lead to hand it over, instead of opening a second. */
+  otherPull?: string;
+  recovery?: PullRecovery;
   /** Lines that come before the reading list (landings a predecessor left in the queue). */
   first?: string[];
   decisionContext?: string;
   bundleContext?: string;
   /** The verification tracker issue; null for none, absent for the project's setting. */
   verificationIssue?: number | null;
+  /** Whether builders self-post measurements to the tracker; NOTICE_SETTINGS.measurementSelfPost when absent. */
+  measurementSelfPost?: boolean;
+  /** The project's check request; CHECK_REQUEST when absent. */
+  checkRequest?: CheckRequestSettings | null;
 }
 
 /** Resolve the slot's notebook from the same reviewed tree as the project settings. */
@@ -539,7 +662,7 @@ function roleNotebook(slot: string): string | undefined {
 }
 
 /**
- * The pull request a resumed session adopts, from its reference: the
+ * The pull request a resumed or fresh session adopts, from its reference: the
  * `crewmill-task adopt` argument and the name the prompt gives it (`#N` for the
  * product's, `<factory repository>#N` for the factory's). Anything else, none.
  */
@@ -559,6 +682,14 @@ function adoptTarget(ref: string | undefined) {
  */
 export function slotPrompt(options: SlotPrompt): string {
   const { slot, program, issue, predecessor } = options;
+  const unowned = adoptTarget(options.unownedPull);
+  const other = adoptTarget(options.otherPull);
+  const secondPull =
+    issue && other
+      ? [
+          `Issue #${issue} already has an open pull request, ${other.name}, owned by a session of another builder role. Do not open a second pull request for it. Run \`crewmill-task adopt ${other.ref}\` first; if it refuses because that pull request has another live owner or role, ask the lead to hand it to you (\`crewmill-task adopt ${other.ref} --to ${slot}\`) and wait. Then continue that pull request: read its branch, its review comments and its checks, base your work on its branch and push to it.`,
+        ]
+      : [];
   const notebook = roleNotebook(slot);
   const reading = `Read ${TASK_PROJECT.rules} at the root of your checkout, then ${TASK_PROJECT.areas}.${
     notebook ? ` Read your role notebook at ${notebook}.` : ''
@@ -571,10 +702,19 @@ export function slotPrompt(options: SlotPrompt): string {
     : 'Your session ends when that work is done or handed back: then stop, and take no other task (never `crewmill-task next`). The task runner archives this session and starts a fresh one for the next issue.';
   const keep = `Keep ${handover} current for this task at each milestone (push, review verdict, queue change): if you stop at a usage limit, a fresh session continues your task from it.`;
   const work =
-    'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
-    'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ' +
+    (options.recovery
+      ? 'Continue the adopted pull request and answer the review verdicts, queue failures and landing notice that come to you as messages. '
+      : 'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
+        'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ') +
     'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>`. Both commands stamp the owner markers from your Paseo session.';
+  const checkRequest =
+    options.checkRequest === undefined ? CHECK_REQUEST : options.checkRequest;
+  // Under a check request the heavy checks run only when asked (check-request.ts).
+  const requestChecks = checkRequest
+    ? "This project's heavy checks run only when you ask for them, not on every push. Run the checks you can locally first, then, once your head is ready for review, run `crewmill-task request-checks pr:<N>` once per review round, not after every push: it asks for them on the exact pushed head. Ask for your review once they have passed: `crewmill review` refuses a head whose requested checks have not. "
+    : '';
   const reviews =
+    requestChecks +
     "Before you ask for a final review, run `crewmill review '<owner/repo>#<pr>' --checklist`, check your diff against every item and record the result in the pull request body. Then ask once with `crewmill review '<owner/repo>#<pr>' --head <sha>`, which asks every gate the change needs, and wait for each of them to answer before you push a fix.";
   const resources =
     "Work to the issue's completion criteria and take the time to finish properly. There is no token limit to plan around. The factory checks in after three hours with your elapsed time. At eight hours it asks for a final handover and stops the session after a short grace period.";
@@ -594,8 +734,14 @@ export function slotPrompt(options: SlotPrompt): string {
     options.verificationIssue === undefined
       ? TASK_PROJECT.verificationIssue
       : options.verificationIssue;
+  const selfPost =
+    options.measurementSelfPost === undefined
+      ? NOTICE_SETTINGS.measurementSelfPost
+      : options.measurementSelfPost;
   const lead = tracker
-    ? `If your pull request lands and the only work left is a measurement after landing (a number to read once a window has passed), do not ask the desk for a hold: post a \`### Measurement for the lead\` comment on issue #${issue} that says what to measure, the window, the target and when to reopen the issue, close the issue if the landing did not, and end your session. The factory tells the lead, who copies it into the verification tracker #${tracker}. If the remaining work is not a measurement (a deploy, a live check, an owner step) and belongs to the lead, post a \`### Handoff to the lead\` comment with a \`Blocked reason:\` line and ask the desk to accept it.`
+    ? selfPost
+      ? `If your pull request lands and the only work left is a measurement after landing (a number to read once a window has passed), do not ask the desk for a hold or message the lead: post the measurement comment directly on the verification tracker #${tracker} (referencing issue #${issue}, what to measure, the window, the target and when to reopen #${issue}), close issue #${issue} if the landing did not, and end your session. If the remaining work is not a measurement (a deploy, a live check, an owner step) and belongs to the lead, post a \`### Handoff to the lead\` comment with a \`Blocked reason:\` line and ask the desk to accept it.`
+      : `If your pull request lands and the only work left is a measurement after landing (a number to read once a window has passed), do not ask the desk for a hold: post a \`### Measurement for the lead\` comment on issue #${issue} that says what to measure, the window, the target and when to reopen the issue, close the issue if the landing did not, and end your session. The factory tells the lead, who copies it into the verification tracker #${tracker}. If the remaining work is not a measurement (a deploy, a live check, an owner step) and belongs to the lead, post a \`### Handoff to the lead\` comment with a \`Blocked reason:\` line and ask the desk to accept it.`
     : 'If your pull request lands and the remaining work belongs to the lead, post a `### Handoff to the lead` comment with a `Blocked reason:` line and ask the desk to accept it.';
   const handoff = issue
     ? `If the task ends waiting for an owner decision, post the question and options on issue #${issue} and ask the desk to record the decision with \`--link issue:${issue}\` so the factory holds it. ${lead} For other handoffs, post the reason and add the blocked label. After the hold is recorded, run \`crewmill-task release ${issue}\`, and end. For one dependency, use \`crewmill-task wait issue:123\`, \`pr:456\`, or \`factory-pr:456\`. For multiple dependencies, put a line like "Depends on: #123, PR #456" in the current section of your handover or your last reply.`
@@ -606,14 +752,16 @@ export function slotPrompt(options: SlotPrompt): string {
       ...second,
       ...(options.first ?? []),
       shell,
-      `Your task is issue #${issue}. Claim it first with \`crewmill-task claim ${issue}\`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.`,
-      ...(issue &&
-      options.unownedPull &&
-      /^[1-9]\d{0,6}$/.test(options.unownedPull)
+      options.recovery && unowned
+        ? `Your task is issue #${issue}, and its open pull request is ${unowned.name}: continue it. First run \`crewmill-task adopt ${unowned.ref}\`, which moves the pull request's owner marker and the issue's claim to you. It is refused until the roster names you: if that is the reason, wait a minute and run it again. If another session holds the claim, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue. Read the pull request's branch, reviews and checks, base your work on its branch and push to it.`
+        : `Your task is issue #${issue}. Claim it first with \`crewmill-task claim ${issue}\`. If it says another session has already claimed the issue, end your session. For any other refusal, report the reason to the lead and wait. Do not claim another issue.`,
+      ...(options.recovery ? [recoveryMessage(options.recovery)] : []),
+      ...(issue && unowned && !options.recovery
         ? [
-            `Issue #${issue} already has an open pull request, #${options.unownedPull}, that no session owns. After you claim the issue, run \`crewmill-task adopt pr:${options.unownedPull}\`, which moves the pull request's owner marker and the issue's claim to you, so review verdicts, queue failures and the landing notice reach you. It is refused until the roster names you: if that is the reason, wait a minute and run it again. Then continue that pull request instead of opening another: read its branch, its review comments and its checks, base your work on its branch and push to it. If adopt refuses, report the reason to the lead and wait.`,
+            `Issue #${issue} already has an open pull request, ${unowned.name}, that no live session owns. After you claim the issue, run \`crewmill-task adopt ${unowned.ref}\`, which moves the pull request's owner marker and the issue's claim to you, so review verdicts, queue failures and the landing notice reach you. It is refused until the roster names you: if that is the reason, wait a minute and run it again. Then continue that pull request instead of opening another: read its branch, its review comments and its checks, base your work on its branch and push to it. If adopt refuses, report the reason to the lead and wait.`,
           ]
         : []),
+      ...secondPull,
       `${reading} Read the issue next. ${factoryNotes}`,
       ...(options.decisionContext ? [options.decisionContext] : []),
       ...(options.bundleContext ? [options.bundleContext] : []),
@@ -645,11 +793,13 @@ export function slotPrompt(options: SlotPrompt): string {
     ...second,
     ...(options.first ?? []),
     shell,
+    ...(options.recovery ? [recoveryMessage(options.recovery)] : []),
     predecessor === 'hard-stop' && issue && adopt
       ? `Your task is issue #${issue}, and its open pull request is ${adopt.name}: continue it. First run \`crewmill-task adopt ${adopt.ref}\`, which moves the pull request's owner marker and the issue's claim to you, so review verdicts, queue failures and the landing notice reach you. It is refused until the roster names you: if that is the reason, wait a minute and run it again; for any other refusal, report the reason to the lead and wait. Do not run \`crewmill-task next\`.`
       : issue
         ? `Your task is issue #${issue}, and its claim is yours now: continue it. Do not run \`crewmill-task next\`.`
         : 'It named no task: if its handover names unfinished work, finish that; if it names none, end your session there. Do not run `crewmill-task next`.',
+    ...secondPull,
     readHandover,
     ...(predecessor === 'hard-stop'
       ? [
@@ -693,24 +843,44 @@ export interface TaskBackstop {
   startedAt: string;
   checkedAt: string;
   deskAt?: string;
+  /**
+   * The heads of the session's open pull requests (`<repo>#<number>`) when the
+   * desk notice last looked, so a push since then shows the work is moving.
+   */
+  heads?: Record<string, string>;
+  /** When the desk notice last saw one of those heads change. */
+  movedAt?: string;
 }
 
 export interface TaskHardStop extends TaskBackstop {
   /**
    * `left`: the session closed holding no claim and recycle archived it with
-   * its pull request open (issues 4967, 4977), recorded like a hard stop so the
+   * its pull request open, recorded like a hard stop so the
    * task goes on in a fresh session of its slot. Absent: the eight-hour stop.
    */
   kind?: 'left';
   /** For `left`: the pull request it left open, `pr:N` or `factory-pr:N`. */
   pull?: string;
+  /** For `left`: when recycle cleared the pull request's owner markers itself (issue 314). */
+  clearedAt?: string;
   archivedAt?: string;
   lastStatus?: string;
-  /** When a fresh session was started to continue the task (issue 4264), and its ID. */
+  /** When a fresh session was started to continue the task, and its ID. */
   resumedAt?: string;
   resumedBy?: string;
   /** Why the task is not resumed (the worktree is gone, say); the desk is told. */
   resumeSkipped?: string;
+}
+
+export interface TaskDigestItem {
+  key: string;
+  line: string;
+  at: string;
+}
+
+export interface TaskDigest {
+  lastSentAt?: string;
+  pending: TaskDigestItem[];
 }
 
 /** The task runner's cost record: finished sessions by ID, and when the desk was told of a live one. */
@@ -719,6 +889,19 @@ export interface CostBook {
   told: Record<string, string>;
   backstops?: Record<string, TaskBackstop>;
   hardStops?: Record<string, TaskHardStop>;
+  digest?: TaskDigest;
+  /**
+   * Each listed builder session's active turn time so far, which its task
+   * hard stop counts: recycle adds the time since its last pass whenever it
+   * finds the session running a turn (`TaskActive`).
+   */
+  active?: Record<string, TaskActive>;
+}
+
+/** A session's sampled active turn time (`ms`) and the pass that last saw it (`seenAt`). */
+export interface TaskActive {
+  ms: number;
+  seenAt: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -729,6 +912,9 @@ const time = (value: unknown) =>
   typeof value === 'string' && Number.isFinite(Date.parse(value));
 const count = (value: unknown) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+export const DIGEST_KEY =
+  /^(?:cost|backstop):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /**
  * A cost record as read from disk, or null when it is not one: anything but
@@ -780,12 +966,16 @@ export function parseCostBook(body: unknown): CostBook | null {
         !time(notice.startedAt) ||
         !time(notice.checkedAt) ||
         (notice.deskAt !== undefined && !time(notice.deskAt)) ||
+        (notice.heads !== undefined && !backstopHeads(notice.heads)) ||
+        (notice.movedAt !== undefined && !time(notice.movedAt)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&
           (typeof notice.pull !== 'string' ||
             !/^(?:pr|factory-pr):[1-9]\d{0,6}$/.test(notice.pull))) ||
         (notice.kind === 'left') !== (notice.pull !== undefined) ||
+        (notice.clearedAt !== undefined &&
+          (notice.kind !== 'left' || !time(notice.clearedAt))) ||
         (notice.resumedAt !== undefined && !time(notice.resumedAt)) ||
         (notice.resumedBy !== undefined &&
           (typeof notice.resumedBy !== 'string' ||
@@ -800,6 +990,36 @@ export function parseCostBook(body: unknown): CostBook | null {
             notice.lastStatus.length > 500))
       )
         return null;
+  }
+  if (body.active !== undefined) {
+    if (!isRecord(body.active)) return null;
+    for (const [id, one] of Object.entries(body.active))
+      if (
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
+        !isRecord(one) ||
+        !count(one.ms) ||
+        !time(one.seenAt)
+      )
+        return null;
+  }
+  if (body.digest !== undefined) {
+    if (
+      !isRecord(body.digest) ||
+      (body.digest.lastSentAt !== undefined && !time(body.digest.lastSentAt)) ||
+      !Array.isArray(body.digest.pending) ||
+      body.digest.pending.length > 200 ||
+      body.digest.pending.some(
+        (item) =>
+          !isRecord(item) ||
+          typeof item.key !== 'string' ||
+          !DIGEST_KEY.test(item.key) ||
+          typeof item.line !== 'string' ||
+          item.line.length === 0 ||
+          item.line.length > 600 ||
+          !time(item.at),
+      )
+    )
+      return null;
   }
   return body as unknown as CostBook;
 }
@@ -885,6 +1105,26 @@ export function medianOfSorted(values: number[]): number {
   return values.length % 2
     ? values[mid]!
     : (values[mid - 1]! + values[mid]!) / 2;
+}
+
+/** A backstop's recorded pull request heads: at most 20 `<repo>#<number>` keys, each a full commit sha. */
+/** A `<owner>/<repo>#<number>` key a backstop may record a head under. */
+export const backstopHeadKey = (key: string) =>
+  /^[A-Za-z0-9][\w.-]{0,99}\/[A-Za-z0-9][\w.-]{0,99}#[1-9]\d{0,6}$/.test(key) &&
+  !key.includes('..');
+
+function backstopHeads(heads: unknown): boolean {
+  if (!isRecord(heads)) return false;
+  const entries = Object.entries(heads);
+  return (
+    entries.length <= 20 &&
+    entries.every(
+      ([key, sha]) =>
+        backstopHeadKey(key) &&
+        typeof sha === 'string' &&
+        /^[0-9a-f]{40}$/.test(sha),
+    )
+  );
 }
 
 export function elapsedTime(ms: number): string {

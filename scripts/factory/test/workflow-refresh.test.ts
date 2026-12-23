@@ -1,14 +1,24 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { PRODUCT } from '../project.ts';
+import { G6_APPROVAL, PRODUCT } from '../project.ts';
+import { compiledReviewPolicy } from '../review-policy.ts';
 import { factoryPaths } from '../log.ts';
 import { submitQueueCommand } from '../queue-command.ts';
 import { checkoutGit } from '../project-bootstrap.ts';
 import { realRunner, type Runner } from '../runner.ts';
-import { refreshWorkflows } from '../workflow-refresh.ts';
-import { isRefreshClosure } from '../workflow-refresh-state.ts';
+import {
+  approvedAt,
+  pathPattern,
+  refreshWorkflows,
+  triggerRuns,
+} from '../workflow-refresh.ts';
+import {
+  isRefreshClosure,
+  readRefreshState,
+  writeRefreshState,
+} from '../workflow-refresh-state.ts';
 
 const workflow = '.github/workflows/draft-checks.yml';
 const elapsed = '2026-12-15T08:00:00Z';
@@ -65,7 +75,38 @@ function fixture() {
       repo: { full_name: PRODUCT.repo },
     },
     labels: [] as { name: string }[],
+    changed_files: 1,
+    draft: false as boolean,
   }));
+  /** The PRs the factory's state shows approved at their head. */
+  const approvals = new Set<number>();
+  /** The PRs revert-lane.ts finds in the fast lane, and its asks. */
+  const lane = new Set<number>();
+  const laneAsks: number[] = [];
+  /** The PRs whose revert-lane read fails. */
+  const laneUnknown = new Set<number>();
+  /** Each PR's changed files, as GitHub lists them. */
+  const files = new Map<
+    number,
+    (string | { filename: string; previous_filename: string })[]
+  >([
+    [1, ['clean.txt']],
+    [2, ['conflict.txt']],
+  ]);
+  /** Draft checks runs on each head. */
+  const draftRuns = new Map<
+    string,
+    { id: number; status: string; run_started_at?: string }[]
+  >();
+  /** Each run's jobs, and the rerun requests GitHub received. */
+  const runJobs = new Map<
+    number,
+    { id: number; name: string; status: string; conclusion: string | null }[]
+  >();
+  const reruns: string[] = [];
+  let clock = Date.parse(elapsed);
+  const lines: string[] = [];
+  const leads: string[] = [];
   const mergeBases = new Map(pulls.map((pull) => [pull.number, oldBase]));
   const writes: [number, string][] = [];
   const notices: string[] = [];
@@ -74,6 +115,10 @@ function fixture() {
   let closeActor = 42;
   let remoteBase: string | undefined;
   let afterMerge: () => void = () => undefined;
+  let onRuns: () => void = () => undefined;
+  let refuseRerun = false;
+  let leadLive = true;
+  const pullReads = new Map<number, number>();
   let apiCalls = 0;
   let onClose: (pull: (typeof pulls)[number]) => void = () => undefined;
   const answer = (body: unknown) => ({
@@ -110,6 +155,36 @@ function fixture() {
       });
     }
     if (path === 'rate_limit') return answer({ resources: {} });
+    if (
+      path.startsWith(
+        `repos/${PRODUCT.repo}/actions/workflows/draft-checks.yml/runs?`,
+      )
+    ) {
+      const head = new URLSearchParams(path.split('?')[1]).get('head_sha')!;
+      onRuns();
+      return answer({
+        workflow_runs: (draftRuns.get(head) ?? []).map((one) => ({
+          ...one,
+          head_sha: head,
+        })),
+      });
+    }
+    const jobsOf = /\/actions\/runs\/(\d+)\/jobs\?per_page=100$/.exec(path);
+    if (jobsOf) return answer({ jobs: runJobs.get(Number(jobsOf[1])) ?? [] });
+    if (/\/(?:jobs\/\d+\/rerun|runs\/\d+\/rerun-failed-jobs)$/.test(path)) {
+      reruns.push(path.replace(`repos/${PRODUCT.repo}/actions/`, ''));
+      if (refuseRerun) return { code: 1, stdout: '', stderr: 'forbidden' };
+      return answer({});
+    }
+    const listed = /\/pulls\/(\d+)\/files\?per_page=100&page=(\d+)$/.exec(path);
+    if (listed) {
+      const page = Number(listed[2]);
+      return answer(
+        (files.get(Number(listed[1])) ?? [])
+          .slice((page - 1) * 100, page * 100)
+          .map((row) => (typeof row === 'string' ? { filename: row } : row)),
+      );
+    }
     if (path.startsWith(`repos/${PRODUCT.repo}/pulls?`))
       return answer(pulls.filter((pull) => pull.state === 'open'));
     if (path === `repos/${PRODUCT.repo}/git/ref/heads/${PRODUCT.base}`)
@@ -129,6 +204,8 @@ function fixture() {
       ({ number }) => path === `repos/${PRODUCT.repo}/pulls/${number}`,
     );
     if (!pull) throw new Error(`unexpected API request: ${path}`);
+    if (!args.includes('PATCH'))
+      pullReads.set(pull.number, (pullReads.get(pull.number) ?? 0) + 1);
     if (args.includes('PATCH')) {
       const state = args.includes('state=closed') ? 'closed' : 'open';
       writes.push([pull.number, state]);
@@ -150,15 +227,40 @@ function fixture() {
       scratch,
       base: git('rev-parse', 'HEAD'),
       run,
-      now: () => new Date(elapsed),
+      now: () => new Date(clock),
       notify: (_pull, message) => {
         notices.push(message);
         return true;
       },
-      out: () => undefined,
+      lead: (message) => {
+        if (!leadLive) return false;
+        leads.push(message);
+        return true;
+      },
+      out: (line) => lines.push(line),
+      fastLane: (number) => {
+        laneAsks.push(number);
+        return laneUnknown.has(number) ? undefined : lane.has(number);
+      },
+      approved: (number, head) =>
+        approvals.has(number) &&
+        pulls.some((pull) => pull.number === number && pull.head.sha === head),
     });
   return {
     tick,
+    approvals,
+    lane,
+    laneAsks,
+    laneUnknown,
+    files,
+    draftRuns,
+    runJobs,
+    reruns,
+    lines,
+    leads,
+    at: (iso: string) => {
+      clock = Date.parse(iso);
+    },
     land,
     root,
     pulls,
@@ -173,6 +275,17 @@ function fixture() {
     mergeBases,
     afterMerge: (fn: typeof afterMerge) => {
       afterMerge = fn;
+    },
+    /** Called on every Draft checks runs read. */
+    onRuns: (fn: typeof onRuns) => {
+      onRuns = fn;
+    },
+    pullReads,
+    refuseRerun: () => {
+      refuseRerun = true;
+    },
+    leadLive: (live: boolean) => {
+      leadLive = live;
     },
     overrideRemoteBase: (base: string) => {
       remoteBase = base;
@@ -214,6 +327,228 @@ test('a landed PR workflow refreshes clean stale merges and tells conflicting ow
     expect.stringMatching(/reopened.*#1.*Draft checks/),
     expect.stringMatching(/#2.*conflicts/),
   ]);
+});
+
+describe('a draft is refreshed only once it is approved (owner, 2026-12-23)', () => {
+  test('an unapproved draft is left alone, logged once, and costs no pull read', () => {
+    const t = fixture();
+    t.pulls[0]!.draft = true;
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+    expect(t.pullReads.get(1) ?? 0).toBe(0);
+    expect(
+      t.lines.filter((line) =>
+        line.includes('#1 not refreshed while it is an unapproved draft'),
+      ),
+    ).toHaveLength(1);
+  });
+
+  test('an approved draft is refreshed', () => {
+    const t = fixture();
+    t.pulls[0]!.draft = true;
+    t.approvals.add(1);
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    expect(t.tick()).toBe(true);
+    expect(t.writes).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+  });
+
+  test('a draft marked ready later is refreshed then', () => {
+    const t = fixture();
+    t.pulls[0]!.draft = true;
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    expect(t.writes).toEqual([]);
+    t.pulls[0]!.draft = false;
+    expect(t.tick()).toBe(true);
+    expect(t.tick()).toBe(true);
+    expect(t.writes).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+  });
+
+  test('a push to the draft drops the work: the push picked up the workflow', () => {
+    const t = fixture();
+    t.pulls[0]!.draft = true;
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    t.pulls[0]!.head.sha = 'f'.repeat(40);
+    expect(t.tick()).toBe(true);
+    t.pulls[0]!.draft = false;
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+    expect(t.lines.join('\n')).toContain(
+      `#1 not refreshed: its push to ffffffff picked up`,
+    );
+  });
+
+  test('a draft found by the fresh read is not closed', () => {
+    const t = fixture();
+    expect(t.tick()).toBe(true);
+    t.land();
+    // Listed ready, but a draft again by the time the PR is read.
+    t.afterMerge(() => {
+      t.pulls[0]!.draft = true;
+    });
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+  });
+});
+
+describe('a fast-lane revert is never refreshed (owner, 2026-12-23)', () => {
+  test('it is left alone, logged once, and costs no pull read', () => {
+    const t = fixture();
+    t.lane.add(1);
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+    expect(t.pullReads.get(1) ?? 0).toBe(0);
+    expect(
+      t.lines.filter((line) =>
+        line.includes('#1 not refreshed: it is a fast-lane revert'),
+      ),
+    ).toHaveLength(1);
+  });
+
+  test('one that enters the lane while its merge is tested is not closed', () => {
+    const t = fixture();
+    expect(t.tick()).toBe(true);
+    t.land();
+    t.afterMerge(() => {
+      t.lane.add(1);
+    });
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+  });
+
+  test('a failed lane read leaves it for the next tick, then refreshes one that is not in the lane', () => {
+    const t = fixture();
+    t.laneUnknown.add(1);
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+    expect(t.pullReads.get(1) ?? 0).toBe(0);
+    t.laneUnknown.delete(1);
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+  });
+
+  test('a lane read that fails while its merge is tested does not close it', () => {
+    const t = fixture();
+    expect(t.tick()).toBe(true);
+    t.land();
+    t.afterMerge(() => {
+      t.laneUnknown.add(1);
+    });
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+  });
+
+  test('a later landing on a lane revert is logged again', () => {
+    const t = fixture();
+    t.lane.add(1);
+    expect(t.tick()).toBe(true);
+    t.land();
+    expect(t.tick()).toBe(true);
+    t.land('.github/workflows/other.yml');
+    expect(t.tick()).toBe(true);
+    expect(t.writes.filter(([number]) => number === 1)).toEqual([]);
+    expect(
+      t.lines.filter((line) =>
+        line.includes('#1 not refreshed: it is a fast-lane revert'),
+      ),
+    ).toHaveLength(2);
+  });
+});
+
+test('a landing after a push to a marked draft marks it again, so it is refreshed once ready', () => {
+  const t = fixture();
+  t.pulls[0]!.draft = true;
+  expect(t.tick()).toBe(true);
+  t.land();
+  expect(t.tick()).toBe(true);
+  // The push ran the first landing's workflow, not the next one's.
+  t.git('switch', '-q', 'clean');
+  t.put('clean.txt', 'pushed\n');
+  t.pulls[0]!.head.sha = t.commit('push to the draft');
+  t.git('switch', '-q', PRODUCT.base);
+  t.land('.github/workflows/other.yml');
+  expect(t.tick()).toBe(true);
+  t.pulls[0]!.draft = false;
+  expect(t.tick()).toBe(true);
+  expect(t.tick()).toBe(true);
+  expect(t.writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+describe('a draft counts as approved only when every required gate approved its head', () => {
+  const policy = compiledReviewPolicy({
+    g6Approval: G6_APPROVAL,
+    roles: {
+      g5: { label: 'reviewer', header: '### G5 review of #{number} at {head}' },
+      g6: {
+        label: 'security',
+        header: 'g6-{verdict} {head}',
+        verdicts: {
+          APPROVE: 'approved',
+          CHANGES: 'changes',
+          WITHDRAWN: 'withdrawn',
+        },
+      },
+    },
+    exempt: [],
+    scriptReadMarkdown: ['AGENTS.md', 'CLAUDE.md'],
+    policy: { maxRounds: 2, default: ['g6'], classes: [] },
+  });
+  const head = 'a'.repeat(40);
+  const approved = {
+    sha: head,
+    fields: {
+      reviewGates: ['g6'],
+      reviewGuarded: true,
+      g6Head: head,
+      labels: [G6_APPROVAL],
+    },
+  };
+  const state = (subject?: object) =>
+    ({ subjects: subject ? { 'pr:7': subject } : {} }) as Parameters<
+      typeof approvedAt
+    >[0];
+
+  test('approved at the head', () => {
+    expect(approvedAt(state(approved), 7, head, policy)).toBe(true);
+  });
+  test.each<[string, object | undefined, number, string]>([
+    ['at another head', approved, 7, 'b'.repeat(40)],
+    ['another pull request', approved, 8, head],
+    [
+      'missing its required gate',
+      { ...approved, fields: { ...approved.fields, labels: [] } },
+      7,
+      head,
+    ],
+    ['with no subject', undefined, 7, head],
+  ])('not approved %s', (_, subject, number, at) => {
+    expect(approvedAt(state(subject), number, at, policy)).toBe(false);
+  });
 });
 
 test('a failed reopen preserves the claim guard and retries only reopening', () => {
@@ -459,4 +794,555 @@ test('the refresh reserves the PR without holding the queue mutex during GitHub 
     [1, 'closed'],
     [1, 'open'],
   ]);
+});
+
+test('a refresh waits for the Draft checks run on the head to end, and logs the wait once and the cause', () => {
+  const { tick, land, pulls, writes, draftRuns, lines, git } = fixture();
+  expect(tick()).toBe(true);
+  const before = git('rev-parse', 'HEAD');
+  const after = land();
+  const range = `${before.slice(0, 7)}..${after.slice(0, 7)}`;
+  draftRuns.set(pulls[0]!.head.sha, [{ id: 77, status: 'in_progress' }]);
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([]);
+  expect(
+    lines.filter((line) => line.includes('#1 waits for Draft checks run 77')),
+  ).toEqual([
+    `workflow-refresh: #1 waits for Draft checks run 77 to end before refreshing for ${workflow} (${range})`,
+  ]);
+  draftRuns.set(pulls[0]!.head.sha, [{ id: 77, status: 'completed' }]);
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+  expect(lines).toContain(
+    `workflow-refresh: #1 reopened for ${workflow} (${range})`,
+  );
+});
+
+test.each([
+  ['paths', "paths: ['packages/**', '!packages/docs/**']"],
+  ['paths-ignore', "paths-ignore: ['*.txt', 'docs/**']"],
+])(
+  'a changed workflow refreshes only the pull requests its %s filter runs on',
+  (_kind, filter) => {
+    const { tick, pulls, writes, files, lines, put, commit } = fixture();
+    expect(tick()).toBe(true);
+    files.set(2, ['packages/pack/index.ts']);
+    put(
+      '.github/workflows/npm-pack.yml',
+      `name: Pack\non:\n  pull_request:\n    ${filter}\n`,
+    );
+    commit('add a filtered workflow');
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(writes).toEqual([
+      [2, 'closed'],
+      [2, 'open'],
+    ]);
+    expect(lines).toContainEqual(
+      expect.stringMatching(
+        /^workflow-refresh: #1 not refreshed: \.github\/workflows\/npm-pack\.yml \(\w{7}\.\.\w{7}\) does not run on its changed files$/,
+      ),
+    );
+    expect(pulls.map((pull) => pull.state)).toEqual(['open', 'open']);
+  },
+);
+
+test('path filter matching follows GitHub and runs whenever it cannot decide', () => {
+  const only = (paths: unknown, changed: string[] | null) =>
+    triggerRuns({ paths }, changed);
+  expect(only(['packages/**'], ['packages/a/b.ts'])).toBe(true);
+  expect(only(['packages/**'], ['apps/web/a.ts'])).toBe(false);
+  expect(only(['**/*.md'], ['README.md'])).toBe(true);
+  expect(only(['**/*.md'], ['docs/a/b.md'])).toBe(true);
+  expect(only(['*.md'], ['docs/a.md'])).toBe(false);
+  expect(only(['src/[ab].ts'], ['src/b.ts'])).toBe(true);
+  // The last matching pattern decides.
+  expect(only(['packages/**', '!packages/docs/**'], ['packages/docs/a'])).toBe(
+    false,
+  );
+  // Unknown files, unmodelled syntax or a bad filter: runs.
+  expect(only(['packages/**'], null)).toBe(true);
+  expect(only(['packages/{a,b}/**'], ['apps/x'])).toBe(true);
+  expect(only('packages/**', ['apps/x'])).toBe(true);
+  expect(
+    triggerRuns({ 'paths-ignore': ['docs/**'] }, ['docs/a.md', 'docs/b.md']),
+  ).toBe(false);
+  expect(triggerRuns({ 'paths-ignore': ['docs/**'] }, ['src/a.ts'])).toBe(true);
+  expect(triggerRuns(null, ['docs/a.md'])).toBe(true);
+  expect(pathPattern('a.b')!.test('axb')).toBe(false);
+});
+
+test('a queue command Mergify acknowledged but has not labelled keeps the refresh away until a dequeue', () => {
+  const { tick, land, root, pulls, writes } = fixture();
+  expect(tick()).toBe(true);
+  const paths = factoryPaths({ FACTORY_HOME: root });
+  const post: Runner = () => ({
+    code: 0,
+    stdout: JSON.stringify({ id: 900, created_at: elapsed }),
+    stderr: '',
+  });
+  submitQueueCommand({ paths, run: post }, 1, pulls[0]!.head.sha, 'queue');
+  // Mergify answered "waiting for checks": the acknowledgement watch drops the row.
+  writeFileSync(join(root, 'queue-commands.json'), '[]');
+  land();
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([]);
+  pulls[0]!.labels.push({ name: 'dequeued' });
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a filtered workflow a pull request does not run waits for no Draft run, and the 300-file and two-page listings are read', () => {
+  const filtered = () => {
+    const f = fixture();
+    expect(f.tick()).toBe(true);
+    f.put(
+      '.github/workflows/npm-pack.yml',
+      "name: Pack\non:\n  pull_request:\n    paths: ['packages/**']\n",
+    );
+    return f;
+  };
+  // Not run on #1: no wait line although its Draft run is unfinished.
+  const idle = filtered();
+  idle.draftRuns.set(idle.pulls[0]!.head.sha, [{ id: 5, status: 'queued' }]);
+  idle.commit('add a filtered workflow');
+  expect(idle.tick()).toBe(true);
+  expect(idle.lines.some((line) => line.includes('waits for'))).toBe(false);
+  expect(idle.writes).toEqual([]);
+  // 300 files: GitHub's filter limit, so it counts as running.
+  const many = filtered();
+  many.pulls[0]!.changed_files = 300;
+  many.files.set(
+    1,
+    Array.from({ length: 300 }, (_, i) => `docs/${i}.md`),
+  );
+  many.commit('add a filtered workflow');
+  expect(many.tick()).toBe(true);
+  expect(many.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+  // The matching file is on the second page.
+  const paged = filtered();
+  paged.pulls[0]!.changed_files = 150;
+  paged.files.set(1, [
+    ...Array.from({ length: 149 }, (_, i) => `docs/${i}.md`),
+    'packages/pack/index.ts',
+  ]);
+  paged.commit('add a filtered workflow');
+  expect(paged.tick()).toBe(true);
+  expect(paged.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a class no regular expression accepts counts as running', () => {
+  expect(pathPattern('src/[z-a].ts')).toBeNull();
+  expect(triggerRuns({ paths: ['src/[z-a].ts'] }, ['docs/a.md'])).toBe(true);
+});
+
+test('a Draft rerun asked while the merge is tested stops the close', () => {
+  const { tick, land, pulls, writes, draftRuns, afterMerge } = fixture();
+  expect(tick()).toBe(true);
+  land();
+  afterMerge(() =>
+    draftRuns.set(pulls[0]!.head.sha, [{ id: 9, status: 'queued' }]),
+  );
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([]);
+});
+
+describe('after a refresh the head must end with a successful Pre-queue checks', () => {
+  const later = (minutes: number) =>
+    new Date(Date.parse(elapsed) + minutes * 60_000).toISOString();
+  const job = (id: number, name: string, conclusion: string | null) => ({
+    id,
+    name,
+    status: 'completed',
+    conclusion,
+  });
+  const refreshed = () => {
+    const f = fixture();
+    expect(f.tick()).toBe(true);
+    f.land();
+    expect(f.tick()).toBe(true);
+    expect(f.writes).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+    return { ...f, head: f.pulls[0]!.head.sha };
+  };
+
+  test('a cancelled Pre-queue checks job is rerun alone, once, and a pass ends the check', () => {
+    const f = refreshed();
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(0.5) },
+    ]);
+    f.runJobs.set(50, [
+      job(501, 'Draft checks', 'success'),
+      job(502, 'Draft browser', 'skipped'),
+      job(503, 'Pre-queue checks', 'cancelled'),
+    ]);
+    f.at(later(5));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual(['jobs/503/rerun']);
+    expect(f.notices.at(-1)).toMatch(
+      /^The factory reran the Pre-queue checks job of Draft checks run 50 for .*#1 at .*: after the workflow refresh its Pre-queue checks ended cancelled, and Mergify requires it\./,
+    );
+    // The rerun is running, then passes.
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'in_progress', run_started_at: later(5) },
+    ]);
+    f.at(later(7));
+    expect(f.tick()).toBe(true);
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(5) },
+    ]);
+    f.runJobs.set(50, [
+      job(501, 'Draft checks', 'success'),
+      job(504, 'Pre-queue checks', 'success'),
+    ]);
+    f.at(later(9));
+    expect(f.tick()).toBe(true);
+    f.at(later(60));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual(['jobs/503/rerun']);
+    expect(f.leads).toEqual([]);
+    expect(f.lines).toContainEqual(
+      expect.stringMatching(
+        /#1 Pre-queue checks passed at \w{7} after the refresh/,
+      ),
+    );
+  });
+
+  test('a run whose other jobs were cancelled reruns its failed and cancelled jobs, and a second miss goes to the lead once', () => {
+    const f = refreshed();
+    f.draftRuns.set(f.head, [
+      { id: 60, status: 'completed', run_started_at: later(0.5) },
+    ]);
+    f.runJobs.set(60, [
+      job(601, 'Draft checks', 'cancelled'),
+      job(602, 'Pre-queue checks', 'skipped'),
+    ]);
+    f.at(later(5));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual(['runs/60/rerun-failed-jobs']);
+    f.draftRuns.set(f.head, [
+      { id: 60, status: 'completed', run_started_at: later(6) },
+    ]);
+    f.runJobs.set(60, [
+      job(603, 'Draft checks', 'failure'),
+      job(604, 'Pre-queue checks', 'failure'),
+    ]);
+    f.at(later(20));
+    expect(f.tick()).toBe(true);
+    f.at(later(40));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toHaveLength(1);
+    expect(f.leads).toHaveLength(1);
+    expect(f.leads[0]).toMatch(
+      /^ESCALATE: .*#1 at \w{40} has no successful Pre-queue checks after the workflow refresh, so Mergify keeps it waiting, the factory reran it once in Draft checks run 60 and it ended failure, decide whether to rerun Draft checks \(toggle the no-task label\) or push\.$/,
+    );
+  });
+
+  test("the refresh's own close run, every job skipped, is no run with the job: it waits out the grace", () => {
+    const f = refreshed();
+    f.draftRuns.set(f.head, [
+      { id: 49, status: 'completed', run_started_at: later(0) },
+    ]);
+    f.runJobs.set(49, [
+      job(491, 'Draft inputs', 'skipped'),
+      job(492, 'Draft checks', 'skipped'),
+      job(493, 'Pre-queue checks', 'skipped'),
+    ]);
+    f.at(later(1));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual([]);
+    expect(f.notices.some((one) => one.includes('reran'))).toBe(false);
+    // The reopen run arrives with its job cancelled: that one is rerun.
+    f.draftRuns.set(f.head, [
+      { id: 49, status: 'completed', run_started_at: later(0) },
+      { id: 50, status: 'completed', run_started_at: later(0.5) },
+    ]);
+    f.runJobs.set(50, [
+      job(501, 'Draft checks', 'success'),
+      job(503, 'Pre-queue checks', 'cancelled'),
+    ]);
+    f.at(later(3));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual(['jobs/503/rerun']);
+  });
+
+  test('a rerun GitHub refused is recorded, so the lead line says so', () => {
+    const f = refreshed();
+    f.refuseRerun();
+    f.draftRuns.set(f.head, [
+      { id: 50, status: 'completed', run_started_at: later(0.5) },
+    ]);
+    f.runJobs.set(50, [
+      job(501, 'Draft checks', 'success'),
+      job(503, 'Pre-queue checks', 'cancelled'),
+    ]);
+    f.at(later(5));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual(['jobs/503/rerun']);
+    expect(f.lines).toContainEqual(
+      expect.stringContaining('#1 could not rerun the Pre-queue checks job'),
+    );
+    f.at(later(20));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toHaveLength(1);
+    expect(f.leads).toEqual([
+      expect.stringContaining(
+        "GitHub refused the factory's one rerun of Draft checks run 50",
+      ),
+    ]);
+  });
+
+  test('an undelivered lead line keeps the check, and the line goes once the lead is live', () => {
+    const f = refreshed();
+    f.leadLive(false);
+    f.draftRuns.set(f.head, [
+      { id: 70, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(70, [
+      job(701, 'Pre-queue checks (ignored label)', 'skipped'),
+    ]);
+    f.at(later(11));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toEqual([]);
+    expect(readRefreshState(f.root).verify?.['1']).toBeDefined();
+    f.leadLive(true);
+    f.at(later(15));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toHaveLength(1);
+    expect(readRefreshState(f.root).verify?.['1']).toBeUndefined();
+  });
+
+  test('checks rotate through more than five pull requests, and one is dropped after 24 hours', () => {
+    const f = fixture();
+    expect(f.tick()).toBe(true);
+    const state = readRefreshState(f.root);
+    // Pull requests the fixture does not know: each read fails and retries.
+    state.verify = Object.fromEntries(
+      [3, 4, 5, 6, 7, 8].map((number) => [
+        String(number),
+        { head: 'e'.repeat(40), at: Date.parse(elapsed) },
+      ]),
+    );
+    state.verify['9'] = {
+      head: 'e'.repeat(40),
+      at: Date.parse(elapsed) - 25 * 60 * 60_000,
+    };
+    writeRefreshState(f.root, state);
+    const tried = () =>
+      [3, 4, 5, 6, 7, 8].filter((number) =>
+        f.lines.some((line) =>
+          line.includes(`#${number} could not check Pre-queue checks`),
+        ),
+      );
+    f.tick();
+    expect(f.lines).toContainEqual(
+      expect.stringContaining('#9 Pre-queue checks check dropped'),
+    );
+    expect(tried()).toHaveLength(4);
+    f.at('2026-12-15T08:10:00Z');
+    f.tick();
+    expect(tried()).toEqual([3, 4, 5, 6, 7, 8]);
+    expect(readRefreshState(f.root).verify?.['9']).toBeUndefined();
+  });
+
+  test('only ignored-label runs since the reopen go to the lead after the grace, and a running run or a new head ends the wait', () => {
+    const f = refreshed();
+    f.draftRuns.set(f.head, [
+      { id: 70, status: 'completed', run_started_at: later(1) },
+    ]);
+    f.runJobs.set(70, [
+      job(701, 'Pre-queue checks (ignored label)', 'skipped'),
+    ]);
+    f.at(later(5));
+    expect(f.tick()).toBe(true);
+    expect(f.leads).toEqual([]);
+    f.at(later(11));
+    expect(f.tick()).toBe(true);
+    expect(f.reruns).toEqual([]);
+    expect(f.leads).toEqual([
+      expect.stringMatching(
+        /no Draft checks run since the reopen has the job to rerun/,
+      ),
+    ]);
+
+    const moved = refreshed();
+    moved.draftRuns.set(moved.head, [{ id: 80, status: 'in_progress' }]);
+    moved.at(later(30));
+    expect(moved.tick()).toBe(true);
+    moved.pulls[0]!.head.sha = 'f'.repeat(40);
+    moved.at(later(60));
+    expect(moved.tick()).toBe(true);
+    moved.at(later(90));
+    expect(moved.tick()).toBe(true);
+    expect(moved.reruns).toEqual([]);
+    expect(moved.leads).toEqual([]);
+  });
+});
+
+const acknowledge = (
+  root: string,
+  number: number,
+  head: string,
+  at = elapsed,
+) => {
+  const paths = factoryPaths({ FACTORY_HOME: root });
+  const post: Runner = () => ({
+    code: 0,
+    stdout: JSON.stringify({ id: 900 + number, created_at: at }),
+    stderr: '',
+  });
+  submitQueueCommand({ paths, run: post }, number, head, 'queue');
+  // Mergify answered "waiting for checks": the acknowledgement watch drops the row.
+  writeFileSync(join(root, 'queue-commands.json'), '[]');
+};
+
+test('a queue request recorded and acknowledged just before the close holds it, checked under the queue lock', () => {
+  const { tick, land, root, pulls, writes, onRuns } = fixture();
+  expect(tick()).toBe(true);
+  land();
+  let reads = 0;
+  // The second Draft runs read is the last look before the close.
+  onRuns(() => {
+    if (++reads === 2) acknowledge(root, 1, pulls[0]!.head.sha);
+  });
+  tick();
+  expect(writes).toEqual([]);
+});
+
+test.each([0, -3, 1.5])(
+  'a Draft run with the odd id %s retries instead of closing',
+  (id) => {
+    const { tick, land, pulls, writes, draftRuns, lines } = fixture();
+    expect(tick()).toBe(true);
+    land();
+    draftRuns.set(pulls[0]!.head.sha, [{ id, status: 'in_progress' }]);
+    tick();
+    expect(writes).toEqual([]);
+    expect(lines).toContainEqual(
+      expect.stringContaining('#1 could not finish; will retry'),
+    );
+  },
+);
+
+test('a queue request holds the refresh for 48 hours and only for its head', () => {
+  // Past 48 hours the hold ends.
+  const late = fixture();
+  expect(late.tick()).toBe(true);
+  acknowledge(late.root, 1, late.pulls[0]!.head.sha);
+  late.land();
+  expect(late.tick()).toBe(true);
+  expect(late.writes).toEqual([]);
+  late.at('2026-12-17T08:00:01Z');
+  expect(late.tick()).toBe(true);
+  expect(late.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+
+  // A new head with no request of its own is not held.
+  const pushed = fixture();
+  expect(pushed.tick()).toBe(true);
+  acknowledge(pushed.root, 1, pushed.pulls[0]!.head.sha);
+  pushed.git('switch', '-q', 'clean');
+  pushed.put('clean.txt', 'clean again\n');
+  const head = pushed.commit('push a new head');
+  pushed.git('switch', '-q', PRODUCT.base);
+  pushed.pulls[0]!.head.sha = head;
+  pushed.land();
+  expect(pushed.tick()).toBe(true);
+  expect(pushed.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+
+  // A damaged request file reads as empty.
+  const damaged = fixture();
+  expect(damaged.tick()).toBe(true);
+  writeFileSync(join(damaged.root, 'queue-requested.json'), '{not json');
+  damaged.land();
+  expect(damaged.tick()).toBe(true);
+  expect(damaged.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('recording a queue request drops requests older than 48 hours', () => {
+  const { root, pulls } = fixture();
+  acknowledge(root, 1, pulls[0]!.head.sha, '2026-12-12T08:00:00Z');
+  acknowledge(root, 2, pulls[1]!.head.sha);
+  expect(
+    Object.keys(
+      JSON.parse(readFileSync(join(root, 'queue-requested.json'), 'utf8')),
+    ),
+  ).toEqual(['2']);
+});
+
+test('renames count as one changed file, so a short second page reads as unknown and refreshes', () => {
+  const f = fixture();
+  expect(f.tick()).toBe(true);
+  f.put(
+    '.github/workflows/npm-pack.yml',
+    "name: Pack\non:\n  pull_request:\n    paths: ['packages/**']\n",
+  );
+  // 150 files: page one has 100 rows with 50 renames, page two is missing.
+  f.pulls[0]!.changed_files = 150;
+  f.files.set(
+    1,
+    Array.from({ length: 100 }, (_, i) =>
+      i < 50
+        ? { filename: `docs/new-${i}.md`, previous_filename: `docs/${i}.md` }
+        : `docs/${i}.md`,
+    ),
+  );
+  f.commit('add a filtered workflow');
+  expect(f.tick()).toBe(true);
+  expect(f.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a landing that adds a path filter refreshes a pull request the old unfiltered trigger ran on', () => {
+  const f = fixture();
+  f.put('.github/workflows/npm-pack.yml', 'name: Pack\non: [pull_request]\n');
+  f.commit('an unfiltered workflow');
+  expect(f.tick()).toBe(true);
+  f.put(
+    '.github/workflows/npm-pack.yml',
+    "name: Pack\non:\n  pull_request:\n    paths: ['packages/**']\n",
+  );
+  f.commit('filter the workflow');
+  expect(f.tick()).toBe(true);
+  expect(f.writes.slice(0, 2)).toEqual([
+    [1, 'closed'],
+    [1, 'open'],
+  ]);
+});
+
+test('a pull request held by a queue request takes no batch slot and costs no pull read', () => {
+  const { tick, land, root, pulls, writes, pullReads } = fixture();
+  expect(tick()).toBe(true);
+  acknowledge(root, 1, pulls[0]!.head.sha);
+  land();
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(writes).toEqual([]);
+  expect(pullReads.get(1) ?? 0).toBe(0);
 });

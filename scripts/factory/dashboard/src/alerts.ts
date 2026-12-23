@@ -25,6 +25,11 @@ import {
   type DeskLimit,
 } from '../../desk-limit.ts';
 
+type AlertAsk = AskView & { project?: string };
+
+const briefUrl = (project?: string) =>
+  project ? `/?project=${encodeURIComponent(project)}#brief` : '/#brief';
+
 export interface AlertsOptions {
   /** The VAPID key pair's file, outside git. */
   keysPath: string;
@@ -87,7 +92,7 @@ export class Alerts {
   }
 
   /** Announces the asks not announced yet; forgets the ones now closed. */
-  announce(asks: readonly AskView[], now = Date.now()) {
+  announce(asks: readonly AlertAsk[], now = Date.now()) {
     const open = asks.map((ask) => ask.key);
     const primed = this.state?.primed === true;
     if (!this.state?.primed) {
@@ -123,31 +128,42 @@ export class Alerts {
     // Record the send attempt before making requests. Restarts cannot repeat
     // a reminder even if they happen while a push service is responding.
     this.save();
-    const notify = ({ key, title }: AskView, suffix = '') =>
+    const notify = ({ key, title, project }: AlertAsk, suffix = '') =>
       this.send(this.state!.subscriptions, {
         title: 'Needs you',
         body: title + suffix,
         tag: key,
-        url: '/#brief',
+        url: briefUrl(project),
       });
     if (primed) for (const ask of fresh) notify(ask);
     for (const ask of reminders) notify(ask, ' (waiting 4h)');
   }
 
-  announceDeskLimit(incident: DeskLimit, now: Date) {
-    const key = deskLimitKey(incident);
-    if (!this.state?.subscriptions.length || this.state.deskLimitNotice === key)
+  announceDeskLimit(incident: DeskLimit, now: Date, project?: string) {
+    if (!this.state?.subscriptions.length || !deskLimitStatus(incident, now))
       return;
-    if (!deskLimitStatus(incident, now)) return;
-    this.state.deskLimitNotice = key;
+    const key = deskLimitKey(incident);
+    const previous = project
+      ? (this.state.projectDeskLimitNotices?.[project] ??
+        this.state.deskLimitNotice)
+      : this.state.deskLimitNotice;
+    if (previous === key) return;
+    if (project)
+      this.state.projectDeskLimitNotices = {
+        ...this.state.projectDeskLimitNotices,
+        [project]: key,
+      };
+    else this.state.deskLimitNotice = key;
     this.save();
     this.send(this.state.subscriptions, {
-      title: 'Factory desk usage limit',
+      title: project
+        ? `[${project}] Desk usage limit`
+        : 'Factory desk usage limit',
       body: incident.movedTo
         ? 'The desk switched to another account.'
         : 'The desk is waiting at an account usage limit.',
-      tag: key,
-      url: '/#brief',
+      tag: project ? `${project}:${key}` : key,
+      url: briefUrl(project),
     });
   }
 

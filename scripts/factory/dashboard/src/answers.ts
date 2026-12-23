@@ -1,6 +1,6 @@
 /**
  * Passkey-authenticated owner answers for the factory dashboard
- * (product #2603, G6 rulings A/B/C and build conditions V1-V5).
+ * (G6 rulings A/B/C and build conditions V1-V5).
  *
  * Only mounted on the tailnet listener (`http.ts`), never on 127.0.0.1:8796.
  * Challenges are built strictly from the current fold state, capped at 20
@@ -154,6 +154,18 @@ export class Answers implements AnswerRoutes {
     if (noteErr) return fail(400, 'Note is too long or disallowed.');
     const answerErr = textProblem('answer', body.answer);
     if (answerErr) return fail(400, 'Answer is too long or disallowed.');
+    if (body.answer_text !== undefined && typeof body.answer_text !== 'string')
+      return fail(400, 'Answer text must be text.');
+    const rawAnswerText =
+      typeof body.answer_text === 'string' ? body.answer_text : undefined;
+    if (rawAnswerText !== undefined) {
+      const textErr = textProblem('answer_text', rawAnswerText);
+      if (textErr) return fail(400, 'Answer text is too long or disallowed.');
+    }
+    const answerText =
+      rawAnswerText !== undefined && rawAnswerText.trim()
+        ? rawAnswerText.trim()
+        : undefined;
 
     const loaded = this.loadKeys();
     if (!loaded.fetched || loaded.error)
@@ -180,8 +192,17 @@ export class Answers implements AnswerRoutes {
     const optionsList = ((subject.fields.options ?? []) as AskOption[]).map(
       (o) => ({ id: o.id, label: o.label }),
     );
-    if (kindOf === 'choice' && !optionsList.some((o) => o.id === answer))
+    const matchedOption = optionsList.find((o) => o.id === answer);
+    const isOther = kindOf === 'choice' && !matchedOption && answer === 'other';
+    if (kindOf === 'choice' && !matchedOption && !isOther)
       return fail(400, 'Selected option does not exist on this ask.');
+    if (isOther && !answerText)
+      return fail(400, 'Free-text answer is required when answering "other".');
+    if (!isOther && answerText !== undefined)
+      return fail(
+        400,
+        'Free-text answer is only allowed when answering "other" on a choice ask.',
+      );
     if (kindOf === 'ack' && answer !== 'ack')
       return fail(400, 'Ack asks accept only "ack".');
 
@@ -206,6 +227,7 @@ export class Answers implements AnswerRoutes {
       options: optionsList,
       answer_kind: kindOf,
       answer,
+      ...(answerText !== undefined ? { answer_text: answerText } : {}),
       note,
       origin: this.origin,
       nonce,
@@ -253,6 +275,12 @@ export class Answers implements AnswerRoutes {
     if (!SLUG.test(ask)) return fail(400, 'Invalid ask slug.');
     if (!nonce) return fail(400, 'Challenge nonce is required.');
     if (typeof note !== 'string') return fail(400, 'Note must be text.');
+    if (body.answer_text !== undefined && typeof body.answer_text !== 'string')
+      return fail(400, 'Answer text must be text.');
+    const answerText =
+      typeof body.answer_text === 'string' && body.answer_text.trim()
+        ? body.answer_text.trim()
+        : undefined;
     const assertionRaw = body.assertion;
     if (
       !assertionRaw ||
@@ -274,6 +302,7 @@ export class Answers implements AnswerRoutes {
     if (
       ask !== pending.payload.ask ||
       answer !== pending.payload.answer ||
+      answerText !== pending.payload.answer_text ||
       note !== pending.payload.note
     )
       return fail(400, 'Submitted answer does not match the signed challenge.');
@@ -355,6 +384,7 @@ export class Answers implements AnswerRoutes {
           options: optionsList,
           answer_kind: kindOf,
           answer,
+          ...(answerText !== undefined ? { answer_text: answerText } : {}),
           note,
           origin: this.origin,
           nonce,
@@ -388,6 +418,7 @@ export class Answers implements AnswerRoutes {
           ...(note ? { note } : {}),
           fields: {
             answer,
+            ...(answerText !== undefined ? { answer_text: answerText } : {}),
             passkey,
           },
         };
@@ -426,6 +457,9 @@ export class Answers implements AnswerRoutes {
         ok: true,
         ask,
         answer: pending.payload.answer,
+        ...(pending.payload.answer_text
+          ? { answer_text: pending.payload.answer_text }
+          : {}),
         answeredAt: outcome.event.ts,
         device: verifiedDevice,
       },

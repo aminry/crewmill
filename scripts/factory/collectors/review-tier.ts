@@ -1,5 +1,5 @@
-// The review tier of every open product pull request head (issue 4879, item D1
-// of #4878), in shadow mode: it records `reviewTier` on the `pr:` subject and
+// The review tier of every open product pull request head, in shadow
+// mode: it records `reviewTier` on the `pr:` subject and
 // nothing acts on it. A separate collector, so the GitHub collector's own
 // reads of changed paths (and its call counts) stay as they were.
 //
@@ -13,7 +13,8 @@ import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { labelsNeedG6 } from '../review-facts.ts';
-import { PRODUCT } from '../project.ts';
+import { PRODUCT, REVIEW_POLICY } from '../project.ts';
+import type { CompiledReviewPolicy } from '../review-policy.ts';
 import { HeadMoved, readFilesTier } from '../review-tier-read.ts';
 import {
   raiseTier,
@@ -45,21 +46,27 @@ interface CachedTier {
 interface TierCache {
   v: 1;
   rule: number;
+  policy?: string;
   prs: Record<string, CachedTier>;
 }
 
 const cachePath = (root: string) => join(root, 'review-tier-cache.json');
 
-function readCache(root: string): TierCache {
+function readCache(root: string, policyKey: string): TierCache {
   try {
     const cache = JSON.parse(
       readFileSync(cachePath(root), 'utf8'),
     ) as TierCache;
-    if (cache.v === 1 && cache.rule === REVIEW_TIER_RULE) return cache;
+    if (
+      cache.v === 1 &&
+      cache.rule === REVIEW_TIER_RULE &&
+      cache.policy === policyKey
+    )
+      return cache;
   } catch {
     // A missing or damaged cache only costs a read of each open head.
   }
-  return { v: 1, rule: REVIEW_TIER_RULE, prs: {} };
+  return { v: 1, rule: REVIEW_TIER_RULE, policy: policyKey, prs: {} };
 }
 
 function writeCache(root: string, cache: TierCache) {
@@ -80,8 +87,14 @@ export type ReadFilesTier = (
 ) => TierResult;
 
 export function reviewTierCollector(
-  read: ReadFilesTier = readFilesTier,
+  read?: ReadFilesTier,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): Collector {
+  const reader: ReadFilesTier =
+    read ??
+    ((run, repo, number, head) =>
+      readFilesTier(run, repo, number, head, policy));
+  const policyKey = policy.fingerprint;
   return {
     name: 'review-tier',
     collect(context) {
@@ -102,7 +115,7 @@ export function reviewTierCollector(
       const open = tracked.filter(
         ({ subject }) => subject.state !== 'in-train',
       );
-      const cache = readCache(context.paths.root);
+      const cache = readCache(context.paths.root, policyKey);
       const trackedNumbers = new Set(
         tracked.map(({ number }) => String(number)),
       );
@@ -135,7 +148,7 @@ export function reviewTierCollector(
             const head = subject.sha!;
             const entry: CachedTier = { head, at: now };
             try {
-              entry.result = read(context.run, PRODUCT.repo, number, head);
+              entry.result = reader(context.run, PRODUCT.repo, number, head);
             } catch (error) {
               // The head moved under the read: what was read may be the new
               // head's files, so no tier is kept, and the next pass reads the

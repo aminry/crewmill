@@ -217,6 +217,29 @@ export function usageLimit(
   return until;
 }
 
+/**
+ * Whether any active quota window (5-hour or weekly) of the account has
+ * reached 100% current usage (less `margin` percentage points for second
+ * sessions). Ignores softer `sessionPct`, `weeklyPct` and pace thresholds so
+ * the router refuses an account on readings only when current usage is
+ * actually exhausted.
+ */
+export function usageExhausted(
+  readings: UsageReadings,
+  account: string,
+  now: Date,
+  margin = 0,
+): string | null {
+  const limit = 100 - margin;
+  let until: string | null = null;
+  for (const one of active(readings, now)) {
+    if (one.account !== account) continue;
+    if (one.usedPct >= limit && (!until || one.resetsAt > until))
+      until = one.resetsAt;
+  }
+  return until;
+}
+
 const percentText = (percent: number) => String(Number(percent.toFixed(2)));
 
 export function usageText(
@@ -242,8 +265,12 @@ function writeState(root: string, state: UsageState): void {
 }
 
 /**
- * The factory's live sessions on each quota account, by Paseo role label, each
- * named by the first 8 characters of its id: what was running at a poll.
+ * The factory's live working sessions on each quota account, by Paseo role
+ * label, each named by the first 8 characters of its id: what was open at a
+ * poll, running or idle. Only the installation's own
+ * teams are listed, and standing seats (the desk, standing gates) are left out
+ * (capacity.ts, factorySessions); polls recorded before then list every
+ * labelled session.
  */
 export type FactorySessions = Record<string, Record<string, string[]>>;
 
@@ -340,9 +367,9 @@ export function readUsageHistory(root: string, now: Date): HistoryEntry[] {
 }
 
 /**
- * Add a poll to the history. The file is rewritten instead when a poll falls
- * out of the kept window or a line is not a poll, so a torn last line cannot
- * swallow the next one.
+ * Add a poll to the history. The file is rewritten instead once a poll is
+ * `TRIM_MS` past the kept window, or when a line is not a poll, so a torn last
+ * line cannot swallow the next one.
  */
 function appendHistory(root: string, entry: HistoryEntry, now: Date): void {
   const path = historyPath(root);

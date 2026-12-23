@@ -4,6 +4,7 @@ import {
   PRODUCT,
   USAGE_POLICY,
   PROJECT as PROJECT_CONFIG,
+  projectMarkerValue,
 } from '../project.ts';
 import { notifyRoutes, readJob } from '../watch-notify.ts';
 import { ok } from 'node:assert/strict';
@@ -36,6 +37,7 @@ import {
   promptFor,
   ROUTES,
   recycle,
+  PLACEHOLDER_PASEO_PROJECT_ID,
   PROJECT,
   runArgs,
   spawnRefusal,
@@ -52,7 +54,7 @@ import { MARKER } from '../scratch.ts';
 import type { RunResult } from '../runner.ts';
 import { watchLines } from '../resets/watch.ts';
 import { COLLECTOR_FIELDS } from '../schema.ts';
-import { current } from '../state.ts';
+import { current, record } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 // The replacement tests exercise the route table without a project's timed
@@ -174,6 +176,14 @@ interface Options {
   oldWorkspaceFolder?: string;
   /** The main checkout is not the old session's worktree (the default: it is). */
   checkoutElsewhere?: boolean;
+  /** `paseo project ls --json` fails. */
+  projectListFails?: boolean;
+  /** Projects `paseo project ls --json` returns (default: this project). */
+  paseoProjects?: { projectId: string; name?: string }[];
+  /** Override `deps.paseoProjectId`. */
+  paseoProjectId?: string;
+  /** True when `mode` came from the default (`FACTORY_RECYCLE` unset). */
+  modeFromDefault?: boolean;
 }
 
 function setup(options: Options = {}) {
@@ -324,6 +334,16 @@ function setup(options: Options = {}) {
           .join('\n'),
       );
     }
+    if (args[0] === 'project' && args[1] === 'ls')
+      return options.projectListFails
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : ok(
+            JSON.stringify(
+              options.paseoProjects ?? [
+                { projectId: PROJECT, name: PRODUCT.paseoProject },
+              ],
+            ),
+          );
     if (args[0] === 'ls') {
       lists += 1;
       if (lists > 1 && options.emptyList) return ok('');
@@ -405,6 +425,8 @@ function setup(options: Options = {}) {
       if (role === 'lead') deskProvider = args[args.indexOf('--provider') + 1];
       return ok(JSON.stringify({ id: NEW }));
     }
+    if (args[0] === 'logs')
+      return ok(JSON.stringify({ agentId: args[1], items: [] }));
     if (args[0] === 'send') return ok('');
     if (args[0] === 'archive') {
       if (options.archiveFails) return { code: 1, stdout: '', stderr: 'no' };
@@ -436,6 +458,10 @@ function setup(options: Options = {}) {
     run,
     now: () => new Date(NOW),
     mode: options.mode_ ?? 'on',
+    ...(options.modeFromDefault ? { modeFromDefault: true } : {}),
+    ...(options.paseoProjectId !== undefined
+      ? { paseoProjectId: options.paseoProjectId }
+      : {}),
     program,
     roots: [program],
     scratch: join(program, 'scratch-root'),
@@ -983,10 +1009,103 @@ describe('modes and the token notice', () => {
     const off = setup({ mode_: 'off' });
     expect(recycle(off.deps, off.state)).toBe('off');
     expect(off.calls).toEqual([]);
+    expect(off.out).toEqual(['recycling is off (FACTORY_RECYCLE=off)']);
+    const defaulted = setup({ mode_: 'off', modeFromDefault: true });
+    expect(recycle(defaulted.deps, defaulted.state)).toBe('off');
+    expect(defaulted.calls).toEqual([]);
+    expect(defaulted.out.join('\n')).toContain('defaulting to off');
+    expect(defaulted.out.join('\n')).toContain('not from the installation');
     const dry = setup({ mode_: 'dry' });
     expect(recycle(dry.deps, dry.state)).toBe('dry');
     expect(mutating(dry.calls)).toEqual([]);
     expect(dry.out.join('\n')).toContain('DRY: would archive 3c7d9fd3');
+  });
+
+  test('refuses a placeholder or unknown Paseo project with DOUBT and starts nothing', () => {
+    const placeholder = setup({
+      paseoProjectId: PLACEHOLDER_PASEO_PROJECT_ID,
+    });
+    expect(recycle(placeholder.deps, placeholder.state)).toBe('refused');
+    expect(placeholder.calls).toEqual([]);
+    expect(placeholder.out.join('\n')).toContain(
+      `DOUBT: product.paseoProjectId (${PLACEHOLDER_PASEO_PROJECT_ID}) is a placeholder`,
+    );
+
+    const unknown = setup({
+      paseoProjects: [{ projectId: 'prj_other11111111111' }],
+    });
+    expect(recycle(unknown.deps, unknown.state)).toBe('refused');
+    expect(mutating(unknown.calls)).toEqual([]);
+    expect(unknown.out.join('\n')).toContain(
+      `DOUBT: product.paseoProjectId (${PROJECT}) is unknown to Paseo`,
+    );
+
+    const unreadable = setup({ projectListFails: true });
+    expect(recycle(unreadable.deps, unreadable.state)).toBe('refused');
+    expect(mutating(unreadable.calls)).toEqual([]);
+    expect(unreadable.out.join('\n')).toContain(
+      'DOUBT: the Paseo project list could not be read',
+    );
+
+    // A project file and installation that leave the ID out take the one
+    // Paseo project whose folder is the checkout (local-settings.ts). The fake
+    // Paseo reads the list on each call, so it can name the setup's own paths.
+    const derivedId = 'prj_d0d0d0d0d0d0d0d0';
+    const listing = (
+      projects: (deps: { checkout: string; program: string }) => unknown[],
+    ) => {
+      const listed: { projectId: string }[] = [];
+      const t = setup({ paseoProjectId: '', paseoProjects: listed });
+      listed.push(...(projects(t.deps) as { projectId: string }[]));
+      return t;
+    };
+    const atCheckout = listing(({ checkout, program }) => [
+      { projectId: 'prj_other11111111111', path: program },
+      { projectId: derivedId, path: checkout },
+    ]);
+    expect(recycle(atCheckout.deps, atCheckout.state)).toBe('done');
+    expect(
+      atCheckout.calls.find(
+        (call) => call[1] === 'workspace' && call[2] === 'create',
+      ),
+    ).toContain(derivedId);
+    expect(
+      atCheckout.calls.filter(
+        (call) => call[1] === 'project' && call[2] === 'ls',
+      ),
+    ).toHaveLength(1);
+    for (const projects of [
+      ({ program }: { program: string }) => [
+        { projectId: derivedId, path: program },
+      ],
+      ({ checkout }: { checkout: string }) => [
+        { projectId: derivedId, path: checkout },
+        { projectId: 'prj_e1e1e1e1e1e1e1e1', path: checkout },
+      ],
+    ]) {
+      const refused = listing(projects as never);
+      expect(recycle(refused.deps, refused.state)).toBe('refused');
+      expect(mutating(refused.calls)).toEqual([]);
+      expect(refused.out.join('\n')).toContain(
+        'DOUBT: no one Paseo project has the checkout',
+      );
+    }
+    const unlisted = setup({ paseoProjectId: '', projectListFails: true });
+    expect(recycle(unlisted.deps, unlisted.state)).toBe('refused');
+    expect(unlisted.out.join('\n')).toContain(
+      'DOUBT: the Paseo project list could not be read',
+    );
+
+    const custom = 'prj_c0ffee1234567890';
+    const verified = setup({
+      paseoProjectId: custom,
+      paseoProjects: [{ projectId: custom }],
+    });
+    expect(recycle(verified.deps, verified.state)).toBe('done');
+    const create = verified.calls.find(
+      (call) => call[1] === 'workspace' && call[2] === 'create',
+    );
+    expect(create).toContain(custom);
   });
 
   test('over 300k a standing session only gets a notice', () => {
@@ -1541,7 +1660,7 @@ describe('a standing role that has handed over', () => {
       'g6.md',
       'RECYCLE-OK G6 065d844f-a4e4-49be-a6dd-f6ce242734a5 2026-12-01T20:10Z: recycled on request.',
     ],
-    // AGENTS.md (Factory sessions and handovers): `RECYCLE-OK <item> <utc>`.
+    // The rules file in a project checkout: `RECYCLE-OK <item> <utc>`.
     ['security', 'g6.md', 'RECYCLE-OK pr:1922 2026-12-01T20:10Z'],
     [
       'reviewer',
@@ -3597,6 +3716,43 @@ describe('the capacity router (issue 3403)', () => {
       });
     });
 
+    test("its successor is told to adopt another role's open pull request for the issue, not open a second (issue 505)", () => {
+      const claim = [
+        { subject: 'issue:790', state: 'open', by: 'collector:backlog' },
+        {
+          subject: 'issue:790',
+          by: 'backend-a:3c7d9fd3',
+          fields: {
+            claimed_by: 'backend-a:3c7d9fd3',
+            claim_until: '2026-12-01T21:00:00Z',
+          },
+        },
+      ];
+      const pull = (owner_role: string) => ({
+        subject: 'pr:872',
+        state: 'draft',
+        by: 'collector:github',
+        fields: {
+          owner: 'c67ae972-1111-2222-3333-444444444444',
+          owner_role,
+          refs: ['issue:790'],
+          branch: `${owner_role}/issue-790-20261201-1200`,
+        },
+      });
+      const prompt = (events: Options['events']) => {
+        const t = stuck({ events });
+        expect(recycle(t.deps, t.state)).toBe('done');
+        return mutating(t.calls)[0]!.at(-2)!;
+      };
+      expect(prompt([...claim, pull('realtime')])).toContain(
+        'Issue #790 already has an open pull request, #872, owned by a session of another builder role. Do not open a second pull request for it. Run `crewmill-task adopt pr:872` first',
+      );
+      // Its own slot's pull request is its own work, not a second one.
+      expect(prompt([...claim, pull('backend-a')])).not.toContain(
+        'Do not open a second pull request',
+      );
+    });
+
     test.each([
       ['an hour away', 60],
       ['50 minutes away', 50],
@@ -3622,6 +3778,133 @@ describe('the capacity router (issue 3403)', () => {
         expect(t.out.join('\n')).not.toMatch(/usage limit|in error/);
       },
     );
+
+    describe('on an Antigravity account at a known limit, whose own error text cannot be read', () => {
+      const claimed = [
+        { subject: 'issue:790', state: 'open', by: 'collector:backlog' },
+        {
+          subject: 'issue:790',
+          by: 'backend-a:3c7d9fd3',
+          fields: {
+            claimed_by: 'backend-a:3c7d9fd3',
+            claim_until: '2026-12-01T21:00:00Z',
+          },
+        },
+      ];
+      const gemini = (status: string) => {
+        const t = setup({
+          role: 'backend-a',
+          status,
+          provider: 'antigravity/gemini-4-neon',
+          mode: 'full-access',
+          handover: plain,
+          events: claimed,
+        });
+        t.deps.routes = { ...ONE_ENTRY, 'backend-a': [GEMINI, CODEX] };
+        t.deps.limit = () => null;
+        t.deps.seenLimits = () => [
+          { ...claudeOut()[0]!, account: 'antigravity-gemini' },
+        ];
+        return t;
+      };
+      const replaced = (t: ReturnType<typeof gemini>) => {
+        const [run, archive] = mutating(t.calls);
+        expect(run).toContain('codex/gpt-6.2-sol');
+        expect(archive).toEqual(['paseo', 'archive', OLD]);
+        expect(t.out.join('\n')).toContain(
+          `due: backend-a (3c7d9fd3): stuck at its usage limit until ${hours(3).toISOString()}: replaced from its handover on codex/gpt-6.2-sol`,
+        );
+        expect(current(t.paths).subjects['issue:790'].fields).toMatchObject({
+          claimed_by: 'backend-a:aaaaaaaa',
+        });
+      };
+
+      test('an idle session is replaced from its handover', () => {
+        const t = gemini('idle');
+        expect(recycle(t.deps, t.state)).toBe('done');
+        replaced(t);
+      });
+
+      test('a closed builder holding its claim is replaced, not left asleep there', () => {
+        const t = gemini('closed');
+        expect(recycle(t.deps, t.state)).toBe('done');
+        replaced(t);
+        expect(t.out.join('\n')).not.toContain('asleep');
+      });
+
+      const reading = (window: string, usedPct: number) =>
+        JSON.stringify({
+          readings: [
+            {
+              account: 'antigravity-gemini',
+              window,
+              usedPct,
+              observedAt: new Date(NOW).toISOString(),
+              resetsAt: hours(3).toISOString(),
+            },
+          ],
+        });
+
+      test("a reading at 100% current use, the router's rule, is a known limit with no error seen", () => {
+        const t = gemini('idle');
+        t.deps.seenLimits = () => [];
+        writeFileSync(
+          join(t.paths.root, 'subscription-usage.json'),
+          reading('weekly', 100),
+        );
+        expect(recycle(t.deps, t.state)).toBe('done');
+        replaced(t);
+      });
+
+      test.each([
+        ['5-hour', 86],
+        ['weekly', 99],
+      ])(
+        'a %s reading of %i%%, which the router still starts on, leaves the session alone',
+        (window, pct) => {
+          const t = gemini('idle');
+          t.deps.seenLimits = () => [];
+          writeFileSync(
+            join(t.paths.root, 'subscription-usage.json'),
+            reading(window, pct),
+          );
+          recycle(t.deps, t.state);
+          expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+        },
+      );
+
+      test('with its account below the limit, an idle session stays', () => {
+        const t = gemini('idle');
+        t.deps.seenLimits = () => [];
+        recycle(t.deps, t.state);
+        expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+      });
+
+      test.each(['running', 'closed'])(
+        'one whose state changes to %s before the start is left alone',
+        (later) => {
+          const t = setup({
+            role: 'backend-a',
+            status: 'idle',
+            laterStatus: later,
+            provider: 'antigravity/gemini-4-neon',
+            mode: 'full-access',
+            handover: plain,
+            events: claimed,
+          });
+          t.deps.routes = { ...ONE_ENTRY, 'backend-a': [GEMINI, CODEX] };
+          t.deps.limit = () => null;
+          t.deps.seenLimits = () => [
+            { ...claudeOut()[0]!, account: 'antigravity-gemini' },
+          ];
+          recycle(t.deps, t.state);
+          expect(t.calls.filter((call) => call[1] === 'run')).toEqual([]);
+          expect(mutating(t.calls)).toEqual([]);
+          if (later === 'closed')
+            expect(t.out.join('\n')).toContain('it is no longer idle');
+        },
+      );
+    });
 
     test('one that is woken before the start is left alone', () => {
       const t = stuck({ laterStatus: 'idle' });
@@ -4143,8 +4426,11 @@ describe('the capacity router (issue 3403)', () => {
       expect(recycle(t.deps, t.state)).toBe('done');
       expect(mutating(t.calls)).toEqual([['paseo', 'archive', OLD]]);
       expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
-      expect(t.out.join('\n')).toContain(
-        'archived platform (3c7d9fd3): its task is finished: it closed holding no claim on its task and left its pull request #3482 (draft) open, its owner marker still naming it',
+      expect(t.out).toContain(
+        'archived platform (3c7d9fd3): its task is finished: it closed holding no claim on its task and left its pull request #3482 (draft) open',
+      );
+      expect(t.out.join('\n')).not.toContain(
+        'its owner marker still naming it',
       );
     });
 
@@ -4159,13 +4445,20 @@ describe('the capacity router (issue 3403)', () => {
           status: 'closed',
           handover: midTask,
           updated: '2026-12-01T20:00:00Z',
-          // Recycled under 30 minutes ago: the revival does not start.
+          // Recycled under 30 minutes ago: the fallback revival does not start.
           last: { 'backend-a': '2026-12-01T20:10:00Z' },
           events: [
             seenClosed('backend-a', '2026-12-01T20:00:00Z'),
             active ? newVerdict : { ...newVerdict, ts: '2026-12-01T19:50:00Z' },
           ],
         });
+        if (active) {
+          const run = t.deps.run;
+          t.deps.run = (command, args) =>
+            command === 'paseo' && args[0] === 'send'
+              ? { code: 1, stdout: '', stderr: 'session runtime unavailable' }
+              : run(command, args);
+        }
         recycle(t.deps, t.state);
         if (active) {
           expect(t.out).toContain(
@@ -4180,6 +4473,7 @@ describe('the capacity router (issue 3403)', () => {
       status: 'closed' | 'idle',
       comments: unknown[] = [],
       repo = PRODUCT.repo,
+      body?: string,
     ) {
       const t = setup({
         role: 'platform',
@@ -4214,9 +4508,10 @@ describe('the capacity router (issue 3403)', () => {
                 draft: true,
                 updated_at: '2026-12-01T19:59:00Z',
                 body:
-                  repo === PRODUCT.repo
+                  body ??
+                  (repo === PRODUCT.repo
                     ? 'Refs: issue 2656'
-                    : `Fixes: ${PRODUCT.repo}#2656`,
+                    : `<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\nFixes: ${PRODUCT.repo}#2656`),
                 head: {
                   ref: 'platform/issue-2656',
                   repo: { full_name: repo },
@@ -4305,6 +4600,23 @@ describe('the capacity router (issue 3403)', () => {
       expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
     });
 
+    test.each([
+      ['names another project', '<!-- factory-owner-project: blog -->\n\n'],
+      ['is from before the project line', ''],
+    ])(
+      'wakes no seat here for a factory draft on its role branch whose body %s (issue 342)',
+      (_name, line) => {
+        const t = claimlessDraft(
+          'closed',
+          [],
+          FACTORY.repo,
+          `${line}Fixes: blog#2656`,
+        );
+        recycle(t.deps, t.state);
+        expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+      },
+    );
+
     test('does not count an old comment edit or a future timestamp as new activity', () => {
       const t = claimlessDraft('closed', [
         {
@@ -4389,14 +4701,25 @@ describe('the capacity router (issue 3403)', () => {
       };
       expect(recycle(t.deps, t.state)).toBe('idle');
       t.deps.run = readCurrent;
-      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      const sends = t.calls.filter((call) => call[1] === 'send');
+      expect(sends).toHaveLength(1);
+      expect(sends[0]?.[2]).toBe(OLD);
+      expect(sends[0]?.[3]).toContain('/pull/94');
+      expect(sends[0]?.[3]).not.toContain('/pull/95');
+      expect(sends[0]?.[3]).toContain('conflict');
+      expect(mutating(t.calls)).toEqual([]);
+      // If the session stays closed on the next tick, replace it once.
+      t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+      expect(recycle(t.deps, current(t.paths))).toBe('done');
       const [run, archive] = mutating(t.calls);
       expect(run?.at(-2)).toContain('/pull/94');
       expect(run?.at(-2)).not.toContain('/pull/95');
       expect(run?.at(-2)).toContain('conflict');
       expect(run).toContain('task=2656');
       expect(archive).toEqual(['paseo', 'archive', OLD]);
-      t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+      expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+      t.deps.now = () => new Date('2026-12-01T21:50:00Z');
       recycle(t.deps, current(t.paths));
       expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
     });
@@ -4465,13 +4788,30 @@ describe('the capacity router (issue 3403)', () => {
             { ...newVerdict, role: undefined, state, fields },
           ],
         });
-        expect(recycle(t.deps, t.state)).toBe('done');
-        expect(mutating(t.calls)[0]?.at(-2)).toContain(
-          `Pull request #2660 has new activity (${kind}).`,
-        );
-        t.deps.now = () => new Date('2026-12-01T21:10:00Z');
-        recycle(t.deps, current(t.paths));
-        expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+        if (state === 'landed') {
+          expect(recycle(t.deps, t.state)).toBe('done');
+          expect(mutating(t.calls)[0]?.at(-2)).toContain(
+            `Pull request #2660 has new activity (${kind}).`,
+          );
+          t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+          recycle(t.deps, current(t.paths));
+          expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+        } else {
+          expect(recycle(t.deps, t.state)).toBe('idle');
+          expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+          expect(
+            t.calls.filter((call) => call[1] === 'send')[0]?.[3],
+          ).toContain(`Pull request #2660 has new activity (${kind}).`);
+          expect(mutating(t.calls)).toEqual([]);
+          // Still closed on the next tick: replace once without sending again.
+          t.deps.now = () => new Date('2026-12-01T21:10:00Z');
+          expect(recycle(t.deps, current(t.paths))).toBe('done');
+          expect(mutating(t.calls)[0]?.at(-2)).toContain(
+            `Pull request #2660 has new activity (${kind}).`,
+          );
+          expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+          expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+        }
       },
     );
 
@@ -4585,6 +4925,106 @@ describe('the capacity router (issue 3403)', () => {
       );
     });
 
+    test('a closed builder with a stale usage limit is still revived, not left for the watch', () => {
+      // The watch job resumes only a session in error, so a closed one whose
+      // recorded reset is past gets the ordinary closed handling.
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        task: '2656',
+        handover: midTask,
+        events: [...openIssueClaim, pendingHeartbeat],
+      });
+      t.deps.limit = () => new Date('2026-12-01T10:00:00Z');
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const [run, archive] = mutating(t.calls);
+      expect(run?.[1]).toBe('run');
+      expect(archive).toEqual(['paseo', 'archive', OLD]);
+      expect(t.out.join('\n')).toContain(
+        'closed while holding claim,heartbeat: revived from its handover',
+      );
+      expect(t.out.join('\n')).not.toContain('the watch job resumes it');
+    });
+
+    describe('on an account at its limit, the closed gates still hold', () => {
+      const limited = (t: ReturnType<typeof setup>) => {
+        t.deps.routes = { ...ONE_ENTRY, 'backend-a': [SONNET, CODEX] };
+        t.deps.limit = () => null;
+        t.deps.seenLimits = claudeOut;
+      };
+      const runs = (t: ReturnType<typeof setup>) =>
+        t.calls.filter((call) => call[1] === 'run');
+
+      test('a builder that blocked, handed back its issue and left a draft is not revived', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          task: '2656',
+          handover: midTask,
+          events: [
+            {
+              subject: 'issue:2656',
+              state: 'open',
+              by: 'collector:backlog',
+              fields: { blocked_label: true },
+            },
+            {
+              subject: 'pr:2660',
+              state: 'draft',
+              role: 'backend-a',
+              by: 'collector:github',
+              fields: { refs: ['issue:2656'] },
+            },
+          ],
+        });
+        limited(t);
+        recycle(t.deps, t.state);
+        expect(runs(t)).toEqual([]);
+      });
+
+      test('a builder whose PR landed and waits for the handoff is not revived', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          task: '2656',
+          handover: midTask,
+          events: [
+            ...openIssueClaim,
+            {
+              ...newVerdict,
+              state: 'landed',
+              fields: {
+                refs: ['issue:2656'],
+                fixedIssues: [2656],
+                owner: OLD,
+                landed_at: '2026-12-01T20:20:00Z',
+              },
+            },
+          ],
+        });
+        limited(t);
+        recycle(t.deps, t.state);
+        expect(runs(t)).toEqual([]);
+      });
+
+      test('a wake still in its grace is not followed by a replacement', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        limited(t);
+        t.deps.now = () => new Date('2026-12-01T20:32:00Z');
+        recycle(t.deps, t.state);
+        expect(runs(t)).toEqual([]);
+        expect(t.out.join('\n')).toContain('wake message still pending');
+      });
+    });
+
     test('a revived bundle keeps its claim on the parent when a member precedes it', () => {
       const t = setup({
         role: 'backend-a',
@@ -4615,6 +5055,233 @@ describe('the capacity router (issue 3403)', () => {
       );
       expect(live.subjects['issue:2000'].fields.claimed_by).toBeUndefined();
     });
+
+    test.each([
+      'success',
+      'patch failure',
+      'list failure',
+      'bounded list',
+      'roster failure',
+      'adoption exception',
+      'claim released',
+      'authorization replay',
+      'authorization without event',
+    ] as const)(
+      'revival transfers the old builder’s PR marker with its claim (%s)',
+      (scenario) => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          task: '2656',
+          handover: midTask,
+          events: [
+            ...openIssueClaim,
+            pendingHeartbeat,
+            {
+              subject: 'pr:2660',
+              state: 'draft',
+              role: 'backend-a',
+              by: 'collector:github',
+              fields: { owner: OLD, branch: 'backend-a/issue-2656-task' },
+            },
+          ],
+        });
+        // The retry cases deliberately lack the branch-issue plus body-reference
+        // shape of the merge recovery path. Recycle must remember the transfer.
+        const description = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\n${scenario === 'success' ? 'Refs: issue 2656\n\n' : ''}Existing verification.`;
+        const pull = {
+          number: 2660,
+          state: 'open',
+          draft: true,
+          body: description,
+          head: {
+            sha: 'a'.repeat(40),
+            ref:
+              scenario === 'success'
+                ? 'backend-a/issue-2656-task'
+                : 'backend-a/work',
+            repo: { full_name: PRODUCT.repo },
+          },
+          base: { ref: PRODUCT.base },
+          labels: [],
+          updated_at: '2026-12-01T20:20:00Z',
+        };
+        const runner = t.deps.run;
+        let replaced = false;
+        let failTransfer = scenario !== 'success';
+        let listedRecipient = NEW;
+        let rosterAttempts = 0;
+        let edits = 0;
+        const reply = (value: unknown) => ({
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify(value),
+        });
+        t.deps.run = (command, args, options) => {
+          if (command === process.execPath && args[0] === 'roster') {
+            rosterAttempts++;
+            replaced = true;
+            if (scenario === 'roster failure' && failTransfer)
+              return { code: 1, stdout: '', stderr: 'roster unavailable' };
+            const file = join(t.paths.root, 'roster.md');
+            writeFileSync(file, readFileSync(file, 'utf8').replace(OLD, NEW));
+          }
+          if (replaced && command === 'paseo' && args[0] === 'ls')
+            return reply([
+              {
+                id: listedRecipient,
+                status: 'running',
+                labels: {
+                  team: PROJECT_CONFIG.team,
+                  role: 'backend-a',
+                  task: '2656',
+                },
+              },
+              {
+                id: LEAD,
+                status: 'running',
+                labels: { team: PROJECT_CONFIG.team, role: 'lead' },
+              },
+            ]);
+          if (command === 'gh') {
+            const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
+            if (
+              args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`
+            ) {
+              if (scenario === 'list failure' && replaced && failTransfer)
+                return { code: 1, stdout: '', stderr: 'list unreadable' };
+              if (scenario === 'bounded list' && replaced && failTransfer)
+                return reply(
+                  Array.from({ length: 100 }, (_, i) => ({
+                    ...pull,
+                    number: pull.number + i,
+                  })),
+                );
+              return reply([pull]);
+            }
+            if (args[1] === path) return reply(pull);
+            if (
+              args[1] === '--method' &&
+              args[2] === 'PATCH' &&
+              args[3] === path
+            ) {
+              expect(replaced).toBe(true);
+              if (
+                [
+                  'patch failure',
+                  'claim released',
+                  'authorization replay',
+                  'authorization without event',
+                ].includes(scenario) &&
+                failTransfer
+              )
+                return { code: 1, stdout: '', stderr: 'PATCH refused' };
+              if (scenario === 'adoption exception' && failTransfer)
+                throw new Error('adoption interrupted');
+              pull.body = JSON.parse(options?.input ?? '').body;
+              edits++;
+              return reply(pull);
+            }
+            if (args[1]?.includes('/comments?')) return reply([]);
+          }
+          return runner(command, args, options);
+        };
+        expect(recycle(t.deps, t.state)).toBe(
+          scenario === 'success' ? 'done' : 'failed',
+        );
+        if (scenario !== 'success') {
+          expect(edits).toBe(0);
+          expect(pull.body).toBe(description);
+          expect(
+            JSON.parse(
+              readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+            )[0]?.transfer,
+          ).toMatchObject({
+            role: 'backend-a',
+            claim: 'issue:2656',
+            authorized: true,
+          });
+          expect(t.out.join('\n')).toContain('owner transfer incomplete');
+          failTransfer = false;
+          if (scenario === 'roster failure') {
+            const file = join(t.paths.root, 'roster.md');
+            writeFileSync(file, readFileSync(file, 'utf8').replace(OLD, NEW));
+          }
+          if (scenario === 'claim released') {
+            const rosterFile = join(t.paths.root, 'roster.md');
+            listedRecipient = 'bbbbbbbb-1111-4222-8333-444444444444';
+            writeFileSync(
+              rosterFile,
+              readFileSync(rosterFile, 'utf8').replace(NEW, listedRecipient),
+            );
+            expect(
+              record(
+                t.paths,
+                () => ({
+                  by: 'backend-a:aaaaaaaa',
+                  op: 'set',
+                  subject: 'issue:2656',
+                  fields: {
+                    claimed_by: null,
+                    claimed_at: null,
+                    claim_until: null,
+                  },
+                }),
+                { now: t.deps.now },
+              ).written,
+            ).toBe(true);
+          }
+          if (
+            scenario === 'authorization replay' ||
+            scenario === 'authorization without event'
+          ) {
+            const file = join(t.paths.root, 'recycle-replaced.json');
+            const entries = JSON.parse(readFileSync(file, 'utf8'));
+            entries[0].transfer.authorized = false;
+            if (scenario === 'authorization without event')
+              entries[0].at = '2026-12-01T20:29:00Z';
+            writeFileSync(file, JSON.stringify(entries));
+          }
+          t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+          const beforeRoster = rosterAttempts;
+          recycle(t.deps, current(t.paths));
+          if (
+            scenario === 'claim released' ||
+            scenario === 'authorization without event'
+          ) {
+            expect(rosterAttempts).toBe(beforeRoster);
+            expect(edits).toBe(0);
+            expect(pull.body).toBe(description);
+            expect(
+              JSON.parse(
+                readFileSync(
+                  join(t.paths.root, 'recycle-replaced.json'),
+                  'utf8',
+                ),
+              )[0]?.transfer,
+            ).toBeUndefined();
+            return;
+          }
+        }
+        expect(edits, t.out.join('\n')).toBe(1);
+        expect(pull.body).toBe(
+          description
+            .replace(OLD, NEW)
+            .replace(
+              `project: ${PROJECT_CONFIG.team} -->`,
+              `project: ${projectMarkerValue(PROJECT_CONFIG.team)} -->`,
+            ),
+        );
+        expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+          'backend-a:aaaaaaaa',
+        );
+        expect(
+          JSON.parse(
+            readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+          )[0]?.transfer,
+        ).toBeUndefined();
+      },
+    );
 
     test('revives a closed builder when an open PR has a new verdict or a heartbeat is pending', () => {
       const withPr = setup({
@@ -4663,11 +5330,27 @@ describe('the capacity router (issue 3403)', () => {
           ? runPr(command, args)
           : { code: 0, stderr: '', stdout: JSON.stringify(value) };
       };
+      expect(recycle(withPr.deps, withPr.state)).toBe('idle');
+      expect(mutating(withPr.calls)).toEqual([]);
+      const prSends = withPr.calls.filter((call) => call[1] === 'send');
+      expect(prSends).toHaveLength(1);
+      expect(prSends[0]?.[2]).toBe(OLD);
+      expect(prSends[0]?.[3]).toContain(
+        'Pull request #2660 has new activity (review).',
+      );
+      expect(prSends[0]?.[3]).toContain(
+        `G5 CHANGES 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630293)`,
+      );
+      expect(prSends[0]?.[3]).toContain(
+        `G6 APPROVE 2026-12-01T20:20:00.000Z (https://github.com/${PRODUCT.repo}/pull/2660#issuecomment-7650630294)`,
+      );
+      // If it stays closed for the next tick, replace from its handover once.
+      withPr.deps.now = () => new Date('2026-12-01T20:40:00Z');
       expect(recycle(withPr.deps, withPr.state)).toBe('done');
       expect(withPr.out.join('\n')).toContain(
-        'closed while holding pr: revived from its handover',
+        'closed while holding pr: wake did not reload it, revived from its handover',
       );
-
+      expect(withPr.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
       expect(mutating(withPr.calls)[0]?.at(-2)).toContain(
         'Pull request #2660 has new activity (review).',
       );
@@ -4869,6 +5552,12 @@ describe('the capacity router (issue 3403)', () => {
           newVerdict,
         ],
       });
+      expect(recycle(t.deps, t.state)).toBe('idle');
+      expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+      expect(mutating(t.calls)).toEqual([]);
+      // When the wake fails on the next tick and triggers replacement, the
+      // closed issue's claim is still not transferred.
+      t.deps.now = () => new Date('2026-12-01T20:40:00Z');
       expect(recycle(t.deps, t.state)).toBe('done');
       expect(current(t.paths).subjects['issue:2655'].fields.claimed_by).toBe(
         'backend-a:3c7d9fd3',
@@ -4914,6 +5603,365 @@ describe('the capacity router (issue 3403)', () => {
       );
       expect(run?.at(-2)).not.toContain('Remove the RECYCLE-OK first line');
       expect(archive).toEqual(['paseo', 'archive', G]);
+    });
+
+    describe('waking a Paseo-collected builder holding an open PR (issue 395)', () => {
+      test('leaves a collected session holding an open ready PR untouched when there is no new activity', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [
+            ...openIssueClaim,
+            { ...newVerdict, state: 'review', ts: '2026-12-01T19:50:00Z' },
+          ],
+        });
+        const run = t.deps.run;
+        t.deps.run = (command, args) =>
+          command === 'gh' &&
+          args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`
+            ? {
+                code: 0,
+                stderr: '',
+                stdout: JSON.stringify([
+                  {
+                    number: 2660,
+                    draft: false,
+                    updated_at: '2026-12-01T19:50:00Z',
+                    body: `<!-- factory-owner: ${OLD} -->\nRefs: issue 2656`,
+                    head: {
+                      sha: 'a'.repeat(40),
+                      ref: 'backend-a/issue-2656',
+                      repo: { full_name: PRODUCT.repo },
+                    },
+                  },
+                ]),
+              }
+            : run(command, args);
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(
+          t.out.filter((line) =>
+            line.includes('asleep: holding claim,pr, nothing new'),
+          ),
+        ).toHaveLength(2);
+      });
+
+      test('wakes a collected session holding an open PR with one message on new activity and does not replace it once awake', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        let awake = false;
+        const run = t.deps.run;
+        t.deps.run = (command, args) => {
+          const result = run(command, args);
+          if (command === 'paseo' && args[0] === 'send' && result.code === 0)
+            awake = true;
+          if (command === 'paseo' && args[0] === 'ls' && awake) {
+            const rows = (JSON.parse(result.stdout) as PaseoAgent[]).map(
+              (row) => (row.id === OLD ? { ...row, status: 'idle' } : row),
+            );
+            return { ...result, stdout: JSON.stringify(rows) };
+          }
+          if (command === 'paseo' && args[0] === 'inspect' && awake) {
+            const inspected = JSON.parse(result.stdout) as Inspected;
+            if (inspected.Id === OLD)
+              inspected.UpdatedAt = '2026-12-01T20:30:05Z';
+            return { ...result, stdout: JSON.stringify(inspected) };
+          }
+          return result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).toContain(
+          'woke backend-a (3c7d9fd3): sent message for pull request activity',
+        );
+        expect(existsSync(join(t.paths.root, 'recycle-wakes.json'))).toBe(true);
+        // Next tick sees the session awake: clears pending wake, no replacement.
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(
+          JSON.parse(
+            readFileSync(join(t.paths.root, 'recycle-wakes.json'), 'utf8'),
+          ),
+        ).toEqual({});
+      });
+
+      test('clears a pending wake without replacing when the session ran a turn and was later collected again', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        let currentUpdatedAt = '2026-12-01T20:00:00Z';
+        let items = [
+          {
+            messageId: 'msg-1',
+            type: 'assistant_message',
+            text: 'Waiting for review.',
+          },
+        ];
+        const run = t.deps.run;
+        t.deps.run = (command, args) => {
+          const result = run(command, args);
+          if (command === 'paseo' && args[0] === 'inspect') {
+            const inspected = JSON.parse(result.stdout) as Inspected;
+            if (inspected.Id === OLD) inspected.UpdatedAt = currentUpdatedAt;
+            return { ...result, stdout: JSON.stringify(inspected) };
+          }
+          if (command === 'paseo' && args[0] === 'logs' && args[1] === OLD)
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify({ agentId: OLD, items }),
+            };
+          return result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        // Session woke, completed a new assistant turn at 20:32Z, then was
+        // collected again before the next recycle pass saw it.
+        currentUpdatedAt = '2026-12-01T20:32:00Z';
+        items = [
+          ...items,
+          {
+            messageId: 'msg-2',
+            type: 'assistant_message',
+            text: 'Checked review and updated PR.',
+          },
+        ];
+        t.deps.now = () => new Date('2026-12-01T21:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(
+          JSON.parse(
+            readFileSync(join(t.paths.root, 'recycle-wakes.json'), 'utf8'),
+          ),
+        ).toEqual({});
+      });
+
+      test('replaces from handover when UpdatedAt changes after a wake message with no assistant turn', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        let currentUpdatedAt = '2026-12-01T20:00:00Z';
+        const items = [
+          {
+            messageId: 'msg-1',
+            type: 'assistant_message',
+            text: 'Waiting for review.',
+          },
+        ];
+        const run = t.deps.run;
+        t.deps.run = (command, args) => {
+          const result = run(command, args);
+          if (command === 'paseo' && args[0] === 'inspect') {
+            const inspected = JSON.parse(result.stdout) as Inspected;
+            if (inspected.Id === OLD) inspected.UpdatedAt = currentUpdatedAt;
+            return { ...result, stdout: JSON.stringify(inspected) };
+          }
+          if (command === 'paseo' && args[0] === 'logs' && args[1] === OLD)
+            return {
+              code: 0,
+              stderr: '',
+              stdout: JSON.stringify({ agentId: OLD, items }),
+            };
+          return result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        // Paseo bumped UpdatedAt on the send/reload attempt, but no assistant
+        // turn ever ran and the session stayed closed.
+        currentUpdatedAt = '2026-12-01T20:30:02Z';
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls).map((call) => call[1])).toEqual([
+          'run',
+          'archive',
+        ]);
+        expect(mutating(t.calls)[0]?.at(-2)).toContain(
+          'Pull request #2660 has new activity (review).',
+        );
+        expect(t.out.join('\n')).toContain(
+          'closed while holding pr: wake did not reload it, revived from its handover',
+        );
+      });
+
+      test('waits for the five-minute wake grace before replacing a session that is still closed', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        // Two minutes later (inside the 5-minute wake grace): do not send again
+        // or replace while Paseo may still be reloading the runtime.
+        t.deps.now = () => new Date('2026-12-01T20:32:00Z');
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).toContain('wake message still pending');
+        // Past the 5-minute grace: replace once from handover.
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls).map((call) => call[1])).toEqual([
+          'run',
+          'archive',
+        ]);
+      });
+
+      test.each([
+        ['unreviewed mode', { mode: 'bypass' }],
+        ['missing provider', { provider: null }],
+        ['worktree outside reviewed roots', { cwd: '/' }],
+      ] as const)(
+        'refuses to wake a closed builder with %s on new PR activity',
+        (_why, overrides) => {
+          const t = setup({
+            role: 'backend-a',
+            status: 'closed',
+            handover: midTask,
+            updated: '2026-12-01T20:00:00Z',
+            events: [newVerdict],
+            ...overrides,
+          });
+          expect(recycle(t.deps, t.state)).toBe('refused');
+          expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+          expect(mutating(t.calls)).toEqual([]);
+          expect(t.out.join('\n')).toContain('REFUSED: backend-a:');
+        },
+      );
+
+      test('replaces from handover immediately when Paseo reports an error on the wake message', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        const run = t.deps.run;
+        t.deps.run = (command, args) => {
+          const result = run(command, args);
+          return command === 'paseo' && args[0] === 'send'
+            ? { code: 1, stdout: '', stderr: 'failed to reload session' }
+            : result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls).map((call) => call[1])).toEqual([
+          'run',
+          'archive',
+        ]);
+        expect(t.out.join('\n')).toContain(
+          'wake failed: backend-a (3c7d9fd3): paseo send returned 1; replacing from handover',
+        );
+        expect(t.out.join('\n')).toContain(
+          'closed while holding pr: wake message failed, revived from its handover',
+        );
+      });
+
+      test('replaces from handover on the next tick when the session stays closed after the wake message', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls)).toEqual([]);
+        // Still closed with the same UpdatedAt on the next tick: replace once.
+        t.deps.now = () => new Date('2026-12-01T20:40:00Z');
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.calls.filter((call) => call[1] === 'send')).toHaveLength(1);
+        expect(mutating(t.calls).map((call) => call[1])).toEqual([
+          'run',
+          'archive',
+        ]);
+        expect(t.out.join('\n')).toContain(
+          'closed while holding pr: wake did not reload it, revived from its handover',
+        );
+        expect(
+          JSON.parse(
+            readFileSync(join(t.paths.root, 'recycle-wakes.json'), 'utf8'),
+          ),
+        ).toEqual({});
+      });
+
+      test('dry mode reports a planned wake without sending, replacing or writing wake state', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          mode_: 'dry',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).toContain(
+          'DRY: would wake backend-a (3c7d9fd3) with a message',
+        );
+        expect(existsSync(join(t.paths.root, 'recycle-wakes.json'))).toBe(
+          false,
+        );
+      });
+
+      test('refuses to wake a closed session if fresh inspect shows it archived', () => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: midTask,
+          updated: '2026-12-01T20:00:00Z',
+          events: [newVerdict],
+        });
+        let inspects = 0;
+        const run = t.deps.run;
+        t.deps.run = (command, args) => {
+          const result = run(command, args);
+          if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
+            inspects++;
+            if (inspects >= 2) {
+              const inspected = JSON.parse(result.stdout) as Inspected;
+              inspected.Archived = true;
+              return { ...result, stdout: JSON.stringify(inspected) };
+            }
+          }
+          return result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).toContain(
+          'could not be confirmed as unarchived',
+        );
+      });
     });
   });
 });
@@ -4996,6 +6044,27 @@ describe('daily desk replacement', () => {
     expect(mutating(t.calls)).toHaveLength(2);
   });
 
+  test('pins the successor to its project and leaves the sibling desk alone', () => {
+    vi.stubEnv('FACTORY_PROJECT_ID', 'shop');
+    try {
+      const t = desk({ others: [{ id: LEAD, role: 'lead', team: 'sibling' }] });
+      expect(recycle(t.deps, t.state)).toBe('done');
+      const calls = mutating(t.calls);
+      expect(calls.map((call) => call[1])).toEqual(['run', 'archive']);
+      const launched = calls[0]!;
+      expect(launched).toContain('FACTORY_PROJECT_ID=shop');
+      expect(launched[launched.indexOf('FACTORY_PROJECT_ID=shop') - 1]).toBe(
+        '--env',
+      );
+      expect(calls[1]).toEqual(['paseo', 'archive', OLD]);
+      expect(readFileSync(join(t.paths.root, 'roster.md'), 'utf8')).toContain(
+        `| Lead | ${NEW} |`,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   function stoppedDesk(minutes: number, options: Options = {}) {
     const t = desk({
       status: 'error',
@@ -5064,7 +6133,7 @@ describe('daily desk replacement', () => {
         (account) => ({
           account,
           window: '5-hour',
-          usedPct: 95,
+          usedPct: 100,
           observedAt: new Date(NOW).toISOString(),
           resetsAt: t.reset.toISOString(),
         }),
@@ -5261,5 +6330,26 @@ describe('daily desk replacement', () => {
       ['archive', OLD],
     ]);
     expect(readFileSync(rosterFile, 'utf8')).toContain(`| Lead | ${NEW} |`);
+  });
+
+  test('dry mode stops after the desk swap without logging free-seat starts', () => {
+    const t = desk({
+      mode_: 'dry',
+      events: [
+        {
+          subject: 'issue:4100',
+          state: 'open',
+          by: 'collector:backlog',
+          fields: {
+            task_role: 'backend',
+            backlog: true,
+            train_priority: true,
+          },
+        },
+      ],
+    });
+    expect(recycle(t.deps, t.state)).toBe('dry');
+    expect(t.out.join('\n')).toContain('due: lead (3c7d9fd3): daily desk');
+    expect(t.out.join('\n')).not.toContain('would start a fresh');
   });
 });

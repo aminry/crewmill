@@ -138,7 +138,7 @@ export function vapidAuthorization(
   return `vapid t=${header}.${claims}.${b64u(signature)}, k=${keys.publicKey}`;
 }
 
-// --------------------------------------------- encryption (RFC 8291, 8188)
+// --------------------------------------------- encryption (RFC 8291)
 
 const hmac = (key: Buffer, data: Buffer) =>
   createHmac('sha256', key).update(data).digest();
@@ -255,8 +255,9 @@ export interface PushState {
   subscriptions: Subscription[];
   announced: string[];
   reminded?: string[];
-  /** The last desk usage-limit incident announced to the owner's devices. */
+  /** Last announced incident for the standalone desk or for each registered project. */
   deskLimitNotice?: string;
+  projectDeskLimitNotices?: Record<string, string>;
   /**
    * Whether the asks open at the first start were taken as announced. Only
    * `announce` sets it: a device that subscribes before then must not make
@@ -281,6 +282,16 @@ export function loadPushState(path: string): PushState | null {
         : {}),
       ...(typeof value.deskLimitNotice === 'string'
         ? { deskLimitNotice: value.deskLimitNotice }
+        : {}),
+      ...(value.projectDeskLimitNotices &&
+      typeof value.projectDeskLimitNotices === 'object'
+        ? {
+            projectDeskLimitNotices: Object.fromEntries(
+              Object.entries(value.projectDeskLimitNotices).filter(
+                ([, key]) => typeof key === 'string',
+              ),
+            ),
+          }
         : {}),
       primed: value.primed === true,
     };

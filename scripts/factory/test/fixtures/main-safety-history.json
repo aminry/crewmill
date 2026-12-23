@@ -480,7 +480,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-fit.spec.ts",
         "project": "local-firefox",
-        "test": "[2a-E7-33.AC1] a drawing left zoomed and panned away is fitted again from its list, by reload, and by browser back and forward"
+        "test": "[2a-E7-33.AC1] a page left zoomed and panned away is fitted again from its list, by reload, and by browser back and forward"
       },
       {
         "suite": "e2e",
@@ -516,7 +516,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-fit.spec.ts",
         "project": "local-webkit",
-        "test": "[2a-E7-33.AC4] a element link shows its target instead of the fitted drawing, with a local copy"
+        "test": "[2a-E7-33.AC4] a element link shows its target instead of the fitted page, with a local copy"
       },
       {
         "suite": "e2e",
@@ -572,7 +572,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/offline-installed.spec.ts",
         "project": "local-webkit",
-        "test": "[2b-E7-10.AC1] with data saver on a keep waits, and turning it off stores the drawing and its code with no new visit"
+        "test": "[2b-E7-10.AC1] with data saver on a keep waits, and turning it off stores the page and its code with no new visit"
       }
     ],
     "48822955856": [
@@ -596,7 +596,7 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/slide-share.spec.ts",
+        "file": "apps/web/e2e/local/page-share.spec.ts",
         "project": "local-webkit",
         "test": "[2b-E3-09.AC1] after the paid plan ends nothing blocked is offered, and an earlier link can still be revoked"
       },
@@ -642,7 +642,7 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/live-presentations-storyboard.spec.ts",
+        "file": "apps/web/e2e/local/live-review-storyboard.spec.ts",
         "project": "local-firefox",
         "test": "[2b-X1-02.AC1] the presenter advances and the live audience follows at 390px"
       },
@@ -654,9 +654,9 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/slide-share.spec.ts",
+        "file": "apps/web/e2e/local/page-share.spec.ts",
         "project": "local-webkit",
-        "test": "[2b-E3-09.AC1] a paid owner exports, publishes chosen slides after seeing what becomes public, copies the link and embed code, and revokes it, with the keyboard back where it was"
+        "test": "[2b-E3-09.AC1] a paid owner exports, publishes chosen pages after seeing what becomes public, copies the link and embed code, and revokes it, with the keyboard back where it was"
       }
     ],
     "48961779222": [
@@ -664,7 +664,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/comment-tool.spec.ts",
         "project": "local-firefox",
-        "test": "[2a-E2-32.AC4] the creator drags a pin onto an element and onto empty canvas by mouse; it persists, moves live and changes nothing else"
+        "test": "[2a-E2-32.AC4] the creator drags a pin onto an element and onto empty editor by mouse; it persists, moves live and changes nothing else"
       },
       {
         "suite": "e2e",
@@ -676,13 +676,13 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/offline-kept-refresh.spec.ts",
         "project": "local-firefox",
-        "test": "[2b-E7-06.AC2] a taken down drawing with changes on the device opens with the discard-only notice"
+        "test": "[2b-E7-06.AC2] a taken down page with changes on the device opens with the discard-only notice"
       },
       {
         "suite": "e2e",
         "file": "apps/web/e2e/local/present-mode.spec.ts",
         "project": "local-webkit",
-        "test": "[2b-E3-03.AC1] the laser follows the pointer on the slide and goes away with the key"
+        "test": "[2b-E3-03.AC1] the laser follows the pointer on the page and goes away with the key"
       }
     ],
     "48995915885": [
@@ -724,7 +724,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-import-images.spec.ts",
         "project": "local-firefox",
-        "test": "replacing a drawing imports the rest and warns about the image left out"
+        "test": "replacing a page imports the rest and warns about the image left out"
       },
       {
         "suite": "e2e",
@@ -750,7 +750,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-import-images.spec.ts",
         "project": "local-firefox",
-        "test": "replacing a drawing imports the rest and warns about the image left out"
+        "test": "replacing a page imports the rest and warns about the image left out"
       },
       {
         "suite": "e2e",
@@ -768,7 +768,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/paged-lists.spec.ts",
         "project": "local-webkit",
-        "test": "[2a-E7-28.AC2][2a-E7-28.AC3] the Load more button alone reaches every drawing once, in order, and the page never holds more than 150 items or images"
+        "test": "[2a-E7-28.AC2][2a-E7-28.AC3] the Load more button alone reaches every page once, in order, and the page never holds more than 150 items or images"
       },
       {
         "suite": "e2e",
@@ -780,7 +780,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/visual/screens.spec.ts",
         "project": "visual",
-        "test": "[visual] drawing-menu 390 light [2a-E7-36.AC4]"
+        "test": "[visual] page-menu 390 light [2a-E7-36.AC4]"
       }
     ],
     "49142781782": [
@@ -800,7 +800,7 @@
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-import-images.spec.ts",
         "project": "local-firefox",
-        "test": "replacing a drawing imports the rest and warns about the image left out"
+        "test": "replacing a page imports the rest and warns about the image left out"
       },
       {
         "suite": "e2e",
@@ -898,21 +898,21 @@
     "49422459983": [
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-firefox",
-        "test": "on a phone the lock is in \"+\" beside Hand, says Locked as an icon, and a touch cannot change the drawing"
+        "test": "on a phone the lock is in \"+\" beside Select, says Locked as an icon, and a touch cannot change the page"
       },
       {
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-clipboard-paste.spec.ts",
         "project": "local-firefox",
-        "test": "pasted Mermaid text can go on the canvas as text"
+        "test": "pasted Markdown text can go on the page as text"
       },
       {
         "suite": "e2e",
         "file": "apps/web/e2e/local/editor-clipboard-paste.spec.ts",
         "project": "local-firefox",
-        "test": "at 390 px pasted Mermaid text offers Paste as text, inside the panel"
+        "test": "at 390 px pasted Markdown text offers Paste as text, inside the panel"
       },
       {
         "suite": "e2e",
@@ -946,15 +946,15 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-webkit",
         "test": "a lock another editor changes does not take the keyboard focus from where it is"
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-webkit",
-        "test": "on a phone the lock is in \"+\" beside Hand, says Locked as an icon, and a touch cannot change the drawing"
+        "test": "on a phone the lock is in \"+\" beside Select, says Locked as an icon, and a touch cannot change the page"
       },
       {
         "suite": "e2e",
@@ -966,9 +966,9 @@
     "49473231432": [
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-firefox",
-        "test": "on a phone the lock is in \"+\" beside Hand, says Locked as an icon, and a touch cannot change the drawing"
+        "test": "on a phone the lock is in \"+\" beside Select, says Locked as an icon, and a touch cannot change the page"
       },
       {
         "suite": "e2e",
@@ -978,15 +978,15 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-webkit",
-        "test": "on a phone the lock is in \"+\" beside Hand, says Locked as an icon, and a touch cannot change the drawing"
+        "test": "on a phone the lock is in \"+\" beside Select, says Locked as an icon, and a touch cannot change the page"
       }
     ],
     "49534164115": [
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-webkit",
         "test": "a lock another editor changes does not take the keyboard focus from where it is"
       }
@@ -1018,7 +1018,7 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/editor-drawing-lock.spec.ts",
+        "file": "apps/web/e2e/local/editor-page-lock.spec.ts",
         "project": "local-webkit",
         "test": "keyboard locking from the phone Insert menu hands off focus through unlock and a later resize"
       }
@@ -1032,25 +1032,25 @@
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/canvas-foundation.spec.ts",
+        "file": "apps/web/e2e/local/editor-foundation.spec.ts",
         "project": "local-firefox",
         "test": "[4199.AC1] the header signed in keeps every control inside the island at 620 px"
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/canvas-foundation.spec.ts",
+        "file": "apps/web/e2e/local/editor-foundation.spec.ts",
         "project": "local-firefox",
         "test": "[4199.AC1] the header signed in keeps every control inside the island at 500 px"
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/canvas-foundation.spec.ts",
+        "file": "apps/web/e2e/local/editor-foundation.spec.ts",
         "project": "local-firefox",
         "test": "[4199.AC1] the header signed in keeps every control inside the island at 390 px"
       },
       {
         "suite": "e2e",
-        "file": "apps/web/e2e/local/canvas-foundation.spec.ts",
+        "file": "apps/web/e2e/local/editor-foundation.spec.ts",
         "project": "local-firefox",
         "test": "[4199.AC1] the header signed in keeps every control inside the island at 360 px"
       },

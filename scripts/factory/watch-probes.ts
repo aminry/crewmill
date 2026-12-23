@@ -67,7 +67,7 @@ export function readFactoryReleaseBlock(root: string) {
 
 /**
  * A `product` inside the factory's app (a folder, or a link even to nothing):
- * the collect tick refuses to run until a person moves it away (issue 2616).
+ * the collect tick refuses to run until a person moves it away.
  */
 export function appProductLines(root: string): string[] {
   try {

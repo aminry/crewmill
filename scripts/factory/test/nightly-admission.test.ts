@@ -6,6 +6,7 @@ import {
   nightlyAdmission,
   nightlyPriorityLines,
 } from '../nightly-admission.ts';
+import { withHeavyRuns } from '../heavy-runs.ts';
 import type { CIRun } from '../release-ci.ts';
 import type { Runner } from '../runner.ts';
 
@@ -58,6 +59,43 @@ function harness() {
     run.mock.calls.filter(([, args]) => args[0] === kind);
   return { root, dispatches, schedules, now, run, freeze, out, tick, commands };
 }
+
+test('an open release window defers the nightly, and it dispatches once the tool removes the window', async () => {
+  const { rmSync, utimesSync } = await import('node:fs');
+  const h = harness();
+  const file = join(h.root, 'release-window.json');
+  writeFileSync(
+    file,
+    JSON.stringify({
+      name: 'release-25',
+      branch: 'release/25',
+      opened: first.toISOString(),
+      expires: new Date(first.getTime() + 12 * 3_600_000).toISOString(),
+    }),
+  );
+  utimesSync(file, first, first);
+  h.tick();
+  expect(h.out).toHaveBeenCalledWith(
+    'Deferred the nightly: release window release-25 open until 2026-12-16T15:05:00.000Z.',
+  );
+  expect(h.commands('workflow')).toEqual([]);
+  // The release tool refreshes the window: the same deferral, no new line.
+  h.now.setUTCMinutes(20);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      name: 'release-25',
+      expires: new Date(h.now.getTime() + 12 * 3_600_000).toISOString(),
+    }),
+  );
+  utimesSync(file, h.now, h.now);
+  h.tick();
+  expect(h.out).toHaveBeenCalledTimes(1);
+  rmSync(file);
+  h.now.setUTCHours(12);
+  h.tick();
+  expect(h.commands('workflow')).toHaveLength(1);
+});
 
 test('a release freeze defers the nightly and it dispatches on the same day after the freeze lifts', () => {
   const h = harness();
@@ -149,6 +187,12 @@ test('credits a deferred nightly only when a successful release still tests curr
       stderr: '',
       stdout: '{"workflow_runs":[]}',
     }))
+    // The release branches' Full CI runs: none.
+    .mockImplementationOnce(() => ({
+      code: 0,
+      stderr: '',
+      stdout: '{"workflow_runs":[]}',
+    }))
     .mockImplementationOnce(() => ({
       code: 0,
       stderr: '',
@@ -213,4 +257,100 @@ test.each([
     'ACTION nightly-red run:101 failed 0',
   ];
   expect(nightlyPriorityLines(root, first, alerts)).toEqual(alerts);
+});
+
+test('an active main CI safety net defers the nightly, which dispatches once the safety net finishes', () => {
+  const h = harness();
+  const safety: CIRun = {
+    ...release,
+    id: 49807386460,
+    display_title: 'Main CI safety net',
+    status: 'in_progress',
+  };
+  h.dispatches.push(safety);
+  h.tick();
+  expect(h.out).toHaveBeenCalledWith(
+    `Deferred the nightly: main CI safety net run ${safety.id} is active.`,
+  );
+  expect(h.commands('workflow')).toEqual([]);
+  h.dispatches[0] = { ...safety, status: 'completed', conclusion: 'success' };
+  h.now.setUTCHours(6);
+  h.tick();
+  expect(h.commands('workflow')).toHaveLength(1);
+});
+
+test('an active release run on a release branch defers the nightly', () => {
+  const h = harness();
+  const branch: CIRun = {
+    ...release,
+    id: 10738729309,
+    head_branch: 'release-24-rc1',
+    status: 'in_progress',
+  };
+  h.dispatches.push(branch);
+  h.tick();
+  expect(h.out).toHaveBeenCalledWith(
+    `Deferred the nightly: release full CI run ${branch.id}.`,
+  );
+  expect(h.commands('workflow')).toEqual([]);
+  h.dispatches[0] = { ...branch, status: 'completed', conclusion: 'success' };
+  h.now.setUTCHours(6);
+  h.tick();
+  expect(h.commands('workflow')).toHaveLength(1);
+});
+
+test('a safety net the other job dispatched or is waiting to dispatch keeps the nightly back', () => {
+  const h = harness();
+  // GitHub lists nothing yet: only the shared record has the safety net.
+  withHeavyRuns(h.root, (heavy) =>
+    heavy.dispatched('safety-net', h.now.getTime() - 60_000),
+  );
+  h.tick();
+  expect(h.out).toHaveBeenCalledWith(
+    `Deferred the nightly: main CI safety net was dispatched at ${new Date(h.now.getTime() - 60_000).toISOString()}.`,
+  );
+  expect(h.commands('workflow')).toEqual([]);
+
+  // Once that has passed, a due safety net waiting on a hold goes first.
+  h.now.setUTCHours(5);
+  withHeavyRuns(h.root, (heavy) =>
+    heavy.waiting('safety-net', h.now.getTime()),
+  );
+  h.tick();
+  expect(h.out).toHaveBeenCalledWith(
+    'Deferred the nightly: a due main CI safety net waits to go first.',
+  );
+  expect(h.commands('workflow')).toEqual([]);
+
+  // With neither, it dispatches, and records that it did.
+  h.now.setUTCHours(6);
+  h.tick();
+  expect(h.commands('workflow')).toHaveLength(1);
+  withHeavyRuns(h.root, (heavy) =>
+    expect(heavy.hold('safety-net', h.now.getTime() + 60_000)).toContain(
+      'nightly full CI was dispatched at',
+    ),
+  );
+});
+
+test("once today's nightly runs, a later safety net neither defers it again nor reads the release branches", () => {
+  const h = harness();
+  h.schedules.push({ ...nightly, status: 'in_progress' });
+  h.dispatches.push({
+    ...release,
+    id: 49807386461,
+    display_title: 'Main CI safety net',
+    status: 'in_progress',
+  });
+  h.tick();
+  expect(h.out).not.toHaveBeenCalledWith(
+    expect.stringContaining('Deferred the nightly'),
+  );
+  const reads = h.run.mock.calls.filter(([, args]) =>
+    String(args[1]).includes('/runs?'),
+  );
+  expect(reads.every(([, args]) => String(args[1]).includes('branch='))).toBe(
+    true,
+  );
+  expect(h.commands('workflow')).toEqual([]);
 });

@@ -30,6 +30,38 @@
     }
   },
   {
+    "name": "a carried G5 from a patch-identical rebase",
+    "decision": {
+      "reviewer": "G5",
+      "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "via": "patch-identical-rebase"
+    },
+    "line": "- G5 carried from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n- G5 carried (patch-identical rebase from aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)",
+    "parsed": {
+      "reviewer": "g5",
+      "outcome": {
+        "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "carried": true
+      }
+    }
+  },
+  {
+    "name": "a carried G6 from a patch-identical rebase",
+    "decision": {
+      "reviewer": "G6",
+      "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "via": "patch-identical-rebase"
+    },
+    "line": "- G6 carried from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n- G6 carried (patch-identical rebase from bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)",
+    "parsed": {
+      "reviewer": "g6",
+      "outcome": {
+        "from": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "carried": true
+      }
+    }
+  },
+  {
     "name": "a refused text change names its file",
     "decision": {
       "reviewer": "G5",

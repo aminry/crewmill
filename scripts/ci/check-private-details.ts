@@ -18,6 +18,8 @@ const ipv6 = /(?<![\da-f:])(?:f[cd][\da-f]{2}|fe[89ab][\da-f]):[\da-f:]+/gi;
 
 function privateIPv4(address: string) {
   if (isIP(address) !== 4) return false;
+  // Universal cloud instance metadata endpoint (AWS IMDSv2), not a host IP.
+  if (address === '169.254.169.254') return false;
   const [first = -1, second = -1] = address.split('.').map(Number);
   return (
     first === 10 ||
@@ -43,8 +45,13 @@ export function privateDetails(line: string, privateRepository?: string) {
     Array.from(line.matchAll(email)).some(
       ([address, domain]) =>
         !syntheticDomain.test(domain) &&
-        !/^(?:git|x-access-token)@github\.com$/i.test(address) &&
-        !/^factory@users\.noreply\.github\.com$/i.test(address) &&
+        !/^(?:git|x-access-token)@(?:ssh\.)?github\.com$/i.test(address) &&
+        // GitHub noreply addresses exist to be published: they name only a
+        // public login (docs/notes/going-public.md).
+        !/^(?:\d+\+)?[a-z\d-]+(?:\[bot\])?@users\.noreply\.github\.com$/i.test(
+          address,
+        ) &&
+        !/^noreply@github\.com$/i.test(address) &&
         !/^pw@web\.push\.apple\.com$/i.test(address),
     )
   ) {
@@ -102,6 +109,8 @@ export function scanTree(
   ref: string,
   cwd = process.cwd(),
   privateRepository?: string,
+  // A release scan keeps the root project settings, which a release now ships.
+  { release = false }: { release?: boolean } = {},
 ) {
   const tree = git(cwd, [
     'rev-parse',
@@ -120,9 +129,12 @@ export function scanTree(
       const [, type, oid] = entry.slice(0, tab).split(' ');
       return { type, oid, path: entry.slice(tab + 1) };
     })
-    // The release export excludes this repository’s own project settings.
+    // The private repository's own CI skips its project settings, which name
+    // the private repository until the cutover flips them; a release scan,
+    // like the export, keeps them.
     .filter(
       ({ path }) =>
+        release ||
         !privateRepository ||
         (path !== '.factory' && !path.startsWith('.factory/')),
     );
@@ -175,11 +187,25 @@ export function scanTree(
   return findings;
 }
 
+// node check-private-details.ts [ref]: CI's scan (PRIVATE_SOURCE_REPOSITORY)
+// node check-private-details.ts --release <private-repository> [ref]: the scan
+// of a public release (docs/notes/going-public.md)
 if (process.argv[1] && realpathSync(process.argv[1]) === import.meta.filename) {
+  const release = process.argv[2] === '--release';
+  const privateRepository = release
+    ? process.argv[3]
+    : process.env.PRIVATE_SOURCE_REPOSITORY;
+  if (release && !privateRepository?.includes('/')) {
+    console.error(
+      'usage: node scripts/ci/check-private-details.ts --release <owner>/<private-repository> [ref]',
+    );
+    process.exit(2);
+  }
   const findings = scanTree(
-    process.argv[2] ?? 'HEAD',
+    process.argv[release ? 4 : 2] ?? 'HEAD',
     process.cwd(),
-    process.env.PRIVATE_SOURCE_REPOSITORY,
+    privateRepository,
+    { release },
   );
   if (findings.length) {
     console.error(findings.join('\n'));

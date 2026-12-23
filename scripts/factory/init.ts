@@ -9,7 +9,7 @@ import {
   gitEnvironment,
 } from './project-bootstrap.ts';
 import { loadProjectFile } from './project-file.ts';
-import type { Runner } from './runner.ts';
+import type { Runner, RunResult } from './runner.ts';
 
 const onboardBranch = 'factory/onboard';
 const repoName = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
@@ -117,19 +117,76 @@ function findPull(run: Runner, target: Target): Pull | undefined {
   return pull;
 }
 
+/**
+ * Why a Git command failed, in one line: its last line of error output, or
+ * the signal that ended it. Without it a failed fetch read only "Could not
+ * fetch", and a failure that happened once could not be told apart from a
+ * wrong head (issue 376).
+ */
+function gitReason({ stderr, signal }: RunResult) {
+  const line = stderr
+    .split('\n')
+    .map((each) => each.replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim())
+    .filter(Boolean)
+    .at(-1);
+  const reason = line ?? (signal ? `ended by ${signal}` : 'no error output');
+  return reason.length > 300 ? `${reason.slice(0, 299)}…` : reason;
+}
+
 function git(run: Runner, args: string[], failure: string) {
   const result = run('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: '0' },
   });
-  if (result.code !== 0) throw new Error(failure);
+  if (result.code !== 0)
+    throw new Error(`${failure} Git said: ${gitReason(result)}`);
   return result.stdout.trim();
+}
+
+function removeScratch(dir: string) {
+  try {
+    // Retries cover a child process that is still writing as it exits.
+    rmSync(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    throw new Error(
+      `Could not remove the scratch folder ${dir}: ${code ?? message}`,
+      { cause: error },
+    );
+  }
+}
+
+/**
+ * Runs `body`, then removes `dir` unless `keep` says otherwise. When `body`
+ * fails, its error is the one reported: a removal that fails as well must not
+ * replace the reason with an unrelated file-system error (issue 376), and only
+ * adds that the folder was left behind.
+ */
+function thenRemove<T>(dir: string, body: () => T, keep = () => false): T {
+  let result: T;
+  try {
+    result = body();
+  } catch (error) {
+    try {
+      if (!keep()) removeScratch(dir);
+    } catch {
+      if (error instanceof Error) error.message += ` (left ${dir} behind)`;
+    }
+    throw error;
+  }
+  if (!keep()) removeScratch(dir);
+  return result;
 }
 
 function validatePull(run: Runner, root: string, target: Target, pull: Pull) {
   // The agent can write its checkout and its Git config. Validate using only
   // the immutable objects fetched from GitHub into a separate bare repository.
   const dir = mkdtempSync(join(root, 'validate-'));
-  try {
+  thenRemove(dir, () => {
     git(
       run,
       ['init', '--bare', '--quiet', '--', dir],
@@ -154,15 +211,14 @@ function validatePull(run: Runner, root: string, target: Target, pull: Pull) {
       throw new Error(
         'The onboarding PR head moved during validation. Run init again.',
       );
-    const config = loadProjectFile(dir, {
-      branch: target.branch,
-      commit: pull.head,
-    });
+    const config = loadProjectFile(
+      dir,
+      { branch: target.branch, commit: pull.head },
+      { unknownFields: 'reject' },
+    );
     if (config.product.repo !== target.repo)
       throw new Error('project.product.repo must match the target repository.');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  });
 }
 
 function brief(target: Target) {
@@ -219,76 +275,78 @@ function runSession(deps: Deps, root: string, target: Target) {
 
   const checkout = mkdtempSync(join(root, 'checkout-'));
   let handedOff = false;
-  try {
-    git(
-      deps.run,
-      [
-        'clone',
-        '--quiet',
-        '--no-tags',
-        '--depth=1',
-        '--branch',
-        target.branch,
-        '--',
-        target.url,
-        checkout,
-      ],
-      'Could not clone the target default branch. The repository must have an initial commit.',
-    );
-    git(
-      deps.run,
-      ['-C', checkout, 'remote', 'set-head', 'origin', target.branch],
-      'Could not record the target default branch in the scratch checkout.',
-    );
-    if (
-      checkoutGit(checkout, 'ls-tree', 'HEAD', '--', '.factory/project.yml')
-    ) {
-      if (loadProjectFile(checkout).product.repo !== target.repo)
-        throw new Error(
-          'project.product.repo must match the target repository.',
-        );
-      deps.out(
-        `${target.repo} already has a factory configuration on ${target.branch}.`,
+  return thenRemove(
+    checkout,
+    () => {
+      git(
+        deps.run,
+        [
+          'clone',
+          '--quiet',
+          '--no-tags',
+          '--depth=1',
+          '--branch',
+          target.branch,
+          '--',
+          target.url,
+          checkout,
+        ],
+        'Could not clone the target default branch. The repository must have an initial commit.',
       );
-      return undefined;
-    }
-    git(
-      deps.run,
-      ['-C', checkout, 'switch', '--quiet', '-c', onboardBranch],
-      'Could not create the onboarding branch.',
-    );
-    deps.out(
-      `Starting one Paseo onboarding session for ${target.repo} in ${checkout}.`,
-    );
-    // Paseo can retain the workspace even if the CLI times out waiting for it.
-    handedOff = true;
-    return deps.run(
-      'paseo',
-      [
-        'run',
-        '--new-workspace',
-        'local',
-        '--cwd',
-        checkout,
-        '--title',
-        `Factory onboarding: ${target.repo}`,
-        '--provider',
-        'codex',
-        '--mode',
-        'auto-review',
-        '--label',
-        label,
-        '--wait-timeout',
-        `${waitSeconds}s`,
-        '--json',
-        '--',
-        brief(target),
-      ],
-      options,
-    ).code;
-  } finally {
-    if (!handedOff) rmSync(checkout, { recursive: true, force: true });
-  }
+      git(
+        deps.run,
+        ['-C', checkout, 'remote', 'set-head', 'origin', target.branch],
+        'Could not record the target default branch in the scratch checkout.',
+      );
+      if (
+        checkoutGit(checkout, 'ls-tree', 'HEAD', '--', '.factory/project.yml')
+      ) {
+        if (loadProjectFile(checkout).product.repo !== target.repo)
+          throw new Error(
+            'project.product.repo must match the target repository.',
+          );
+        deps.out(
+          `${target.repo} already has a factory configuration on ${target.branch}.`,
+        );
+        return undefined;
+      }
+      git(
+        deps.run,
+        ['-C', checkout, 'switch', '--quiet', '-c', onboardBranch],
+        'Could not create the onboarding branch.',
+      );
+      deps.out(
+        `Starting one Paseo onboarding session for ${target.repo} in ${checkout}.`,
+      );
+      // Paseo can retain the workspace even if the CLI times out waiting for it.
+      handedOff = true;
+      return deps.run(
+        'paseo',
+        [
+          'run',
+          '--new-workspace',
+          'local',
+          '--cwd',
+          checkout,
+          '--title',
+          `Factory onboarding: ${target.repo}`,
+          '--provider',
+          'codex',
+          '--mode',
+          'auto-review',
+          '--label',
+          label,
+          '--wait-timeout',
+          `${waitSeconds}s`,
+          '--json',
+          '--',
+          brief(target),
+        ],
+        options,
+      ).code;
+    },
+    () => handedOff,
+  );
 }
 
 export function factoryInit(args: string[], deps: Deps): number {

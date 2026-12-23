@@ -1,7 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   cpSync,
+  existsSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -10,29 +13,135 @@ import {
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect } from 'vitest';
+import { expect, onTestFinished } from 'vitest';
 import { defaultProjectYaml, writeProjectYaml } from './project-fixture.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { testTempDir } from '../../testing/temp-dir.ts';
+import { removeTree, testTempDir } from '../../testing/temp-dir.ts';
 
 export const scripts = fileURLToPath(new URL('../..', import.meta.url));
-const scratch: string[] = [];
-afterEach(() => {
-  for (const directory of scratch.splice(0))
-    rmSync(directory, { recursive: true, force: true });
-});
 export const folder = () => {
   const made = realpathSync(testTempDir('shop-pin-'));
-  scratch.push(made);
+  onTestFinished(() => removeTree(made));
   return made;
 };
+/** The tools the installers run, which a host must have. */
+export const HOST_TOOLS: ReadonlySet<string> = new Set([
+  'node',
+  'git',
+  'python3',
+  'curl',
+]);
 export const stub = (bin: string, name: string, body: string) => {
   mkdirSync(bin, { recursive: true });
   standIn(join(bin, name), `#!/bin/sh\n${body}\n`);
 };
 
+const BASE_GIT_ENV = {
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  // No background repacking while a clone copies the objects.
+  GIT_CONFIG_COUNT: '1',
+  GIT_CONFIG_KEY_0: 'maintenance.auto',
+  GIT_CONFIG_VALUE_0: 'false',
+  GIT_AUTHOR_NAME: 'Test',
+  GIT_AUTHOR_EMAIL: 'test@example.test',
+  GIT_COMMITTER_NAME: 'Test',
+  GIT_COMMITTER_EMAIL: 'test@example.test',
+};
+
+function scanTools(paths: string[]): string[] {
+  const found = new Set<string>();
+  for (const path of paths)
+    for (const [, tools] of readFileSync(path, 'utf8').matchAll(
+      /^\s*for tool in ([^;]+); do$/gm,
+    ))
+      for (const tool of tools!.trim().split(/\s+/))
+        if (/^[a-z0-9][a-z0-9._-]*$/i.test(tool) && !HOST_TOOLS.has(tool))
+          found.add(tool);
+  return [...found];
+}
+
+let cachedTemplate:
+  | {
+      root: string;
+      factoryBare: string;
+      productBare: string;
+      factoryTools: string[];
+    }
+  | undefined;
+
+/**
+ * Build the read-only bare templates for `factory-source` and the default
+ * `product-source` once per test file (cleaned up by `testTempDir` at file end).
+ * Each `install()` call clones its own isolated bare repo and working tree from
+ * these templates instead of copying `scripts/` and committing 200+ files per test.
+ */
+function pinTemplate() {
+  if (
+    cachedTemplate &&
+    existsSync(cachedTemplate.factoryBare) &&
+    existsSync(cachedTemplate.productBare)
+  )
+    return cachedTemplate;
+  const root = realpathSync(testTempDir('shop-pin-template-'));
+  const env = { ...process.env, ...BASE_GIT_ENV };
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, { cwd, env, encoding: 'utf8' });
+  const buildBare = (name: string, fill: (work: string) => void) => {
+    const work = join(root, `${name}-work`);
+    mkdirSync(work);
+    fill(work);
+    git(work, 'init', '-q', '--initial-branch=main');
+    git(work, 'add', '-A');
+    git(work, 'commit', '-qm', name);
+    const bare = join(root, `${name}.git`);
+    git(root, 'clone', '-q', '--bare', work, bare);
+    return { work, bare };
+  };
+  const { work: factoryWork, bare: factoryBare } = buildBare(
+    'factory-source',
+    (work) => {
+      cpSync(join(scripts, '../package.json'), join(work, 'package.json'));
+      writeFileSync(join(work, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+      cpSync(scripts, join(work, 'scripts'), {
+        recursive: true,
+        filter: (path) => !path.includes('/test'),
+      });
+    },
+  );
+  const { bare: productBare } = buildBare('product-source', (work) => {
+    writeProjectYaml(work, defaultProjectYaml());
+    // A stand-in for the declared fleet hook: like the real one, it does
+    // nothing while the stop file exists.
+    const hook = join(work, 'scripts/ops/fleet/tick.sh');
+    mkdirSync(dirname(hook), { recursive: true });
+    writeFileSync(
+      hook,
+      '#!/bin/sh\n[ ! -e "$FACTORY_HOME/fleet.off" ] || echo "fleet.off exists: nothing is done"\n',
+      { mode: 0o755 },
+    );
+    writeFileSync(join(work, 'package.json'), '{"type":"module"}\n');
+  });
+  const factoryInstallers = [
+    join(factoryWork, 'scripts/factory/install.sh'),
+    ...readdirSync(join(factoryWork, 'scripts/factory'), {
+      withFileTypes: true,
+    })
+      .filter((entry) => entry.isDirectory())
+      .map(({ name }) =>
+        join(factoryWork, 'scripts/factory', name, 'install.sh'),
+      ),
+  ].filter((path) => existsSync(path));
+  const factoryTools = scanTools(factoryInstallers);
+  rmSync(factoryWork, { recursive: true, force: true });
+  rmSync(join(root, 'product-source-work'), { recursive: true, force: true });
+  cachedTemplate = { root, factoryBare, productBare, factoryTools };
+  return cachedTemplate;
+}
+
 /** A factory home installed by the real installers; the system tools are stand-ins. */
 export function install(productSource?: string) {
+  const template = pinTemplate();
   const root = folder();
   const bin = join(root, 'bin');
   for (const tool of ['plutil', 'paseo']) stub(bin, tool, 'exit 0');
@@ -50,72 +159,63 @@ export function install(productSource?: string) {
     FACTORY_HOME: join(root, 'factory'),
     FACTORY_TEST_INSTALL_TRACE: join(root, 'install.trace'),
     FACTORY_TEST_FACTORY_MODULES: join(scripts, '../node_modules'),
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null',
-    // No background repacking while a clone copies the objects.
-    GIT_CONFIG_COUNT: '1',
-    GIT_CONFIG_KEY_0: 'maintenance.auto',
-    GIT_CONFIG_VALUE_0: 'false',
-    GIT_AUTHOR_NAME: 'Test',
-    GIT_AUTHOR_EMAIL: 'test@example.test',
-    GIT_COMMITTER_NAME: 'Test',
-    GIT_COMMITTER_EMAIL: 'test@example.test',
+    ...BASE_GIT_ENV,
   };
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, env, encoding: 'utf8' });
   mkdirSync(env.HOME);
-  const origin = (name: string, fill: (work: string) => void) => {
-    const work = join(root, `${name}-work`);
-    mkdirSync(work);
-    fill(work);
-    git(work, 'init', '-q', '--initial-branch=main');
-    git(work, 'add', '-A');
-    git(work, 'commit', '-qm', name);
-    git(root, 'clone', '-q', '--bare', work, `${name}.git`);
+  const cloneFrom = (name: string, bareTemplate: string) => {
+    git(root, 'clone', '-q', '--bare', bareTemplate, `${name}.git`);
     git(root, 'clone', '-q', `${name}.git`, name);
     return join(root, name);
   };
-  const factory = origin('factory-source', (work) => {
-    cpSync(join(scripts, '../package.json'), join(work, 'package.json'));
-    writeFileSync(join(work, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
-    cpSync(scripts, join(work, 'scripts'), {
-      recursive: true,
-      filter: (path) => !path.includes('/test'),
-    });
-  });
+  const factory = cloneFrom('factory-source', template.factoryBare);
   symlinkSync(env.FACTORY_TEST_FACTORY_MODULES, join(factory, 'node_modules'));
-  const product = origin('product-source', (work) => {
-    writeProjectYaml(work, defaultProjectYaml());
-    if (productSource) {
-      // The project's own fleet hook, and what it imports.
-      cpSync(
-        join(productSource, 'scripts/ops/fleet'),
-        join(work, 'scripts/ops/fleet'),
-        { recursive: true },
-      );
-      mkdirSync(join(work, 'scripts/ci'), { recursive: true });
-      cpSync(
-        join(productSource, 'scripts/ci/entry-point.mjs'),
-        join(work, 'scripts/ci/entry-point.mjs'),
-      );
-      // Fleet recovery imports this module before the controller checks fleet.off.
-      cpSync(
-        join(productSource, 'scripts/ci/queue-cancellation.ts'),
-        join(work, 'scripts/ci/queue-cancellation.ts'),
-      );
-    } else {
-      // A stand-in for the declared fleet hook: like the real one, it does
-      // nothing while the stop file exists.
-      const hook = join(work, 'scripts/ops/fleet/tick.sh');
-      mkdirSync(dirname(hook), { recursive: true });
-      writeFileSync(
-        hook,
-        '#!/bin/sh\n[ ! -e "$FACTORY_HOME/fleet.off" ] || echo "fleet.off exists: nothing is done"\n',
-        { mode: 0o755 },
-      );
-    }
-    writeFileSync(join(work, 'package.json'), '{"type":"module"}\n');
-  });
+  const product = productSource
+    ? (() => {
+        const work = join(root, 'product-source-work');
+        mkdirSync(work);
+        writeProjectYaml(work, defaultProjectYaml());
+        // The project's own fleet hook, and what it imports.
+        cpSync(
+          join(productSource, 'scripts/ops/fleet'),
+          join(work, 'scripts/ops/fleet'),
+          { recursive: true },
+        );
+        mkdirSync(join(work, 'scripts/ci'), { recursive: true });
+        cpSync(
+          join(productSource, 'scripts/ci/entry-point.mjs'),
+          join(work, 'scripts/ci/entry-point.mjs'),
+        );
+        // Fleet recovery imports this module before the controller checks fleet.off.
+        cpSync(
+          join(productSource, 'scripts/ci/queue-cancellation.ts'),
+          join(work, 'scripts/ci/queue-cancellation.ts'),
+        );
+        writeFileSync(join(work, 'package.json'), '{"type":"module"}\n');
+        git(work, 'init', '-q', '--initial-branch=main');
+        git(work, 'add', '-A');
+        git(work, 'commit', '-qm', 'product-source');
+        git(root, 'clone', '-q', '--bare', work, 'product-source.git');
+        git(root, 'clone', '-q', 'product-source.git', 'product-source');
+        return join(root, 'product-source');
+      })()
+    : cloneFrom('product-source', template.productBare);
+  // The installers, the factory's and the project's fleet hook, look up the
+  // tools a launchd job will run (`for tool in ...; do`) without running them,
+  // and CI images lack some (lsof, aws). Only the tools they run come from
+  // the host.
+  const productTools =
+    productSource && existsSync(join(product, 'scripts/ops/fleet'))
+      ? scanTools(
+          readdirSync(join(product, 'scripts/ops/fleet'), { recursive: true })
+            .map(String)
+            .filter((name) => name.endsWith('.sh'))
+            .map((name) => join(product, 'scripts/ops/fleet', name)),
+        )
+      : [];
+  for (const tool of [...template.factoryTools, ...productTools])
+    if (!existsSync(join(bin, tool))) stub(bin, tool, 'exit 0');
   const execute = (script: string, ...args: string[]) =>
     spawnSync('bash', [join(factory, script), ...args], {
       env: { ...env, FACTORY_PRODUCT_REPO: product },

@@ -1,8 +1,125 @@
 # Contract tests
 
-A project's contract suite runs its own hooks against the released factory.
-The project owns the suite and stages its TypeScript sources into this directory in a disposable factory checkout.
+A project's contract suite runs its own hooks against the factory.
+The project owns the suite in its `.factory/contract/`, and `scripts/ci/stage-contract.sh` stages its TypeScript sources into this directory in a disposable factory checkout.
 Prepare the product checkout at `product/` with its dependencies installed and its `origin/HEAD` set to the project revision under test.
 Run `pnpm test:contract` and `pnpm typecheck:contract` from the factory checkout with the staged files.
 
+Two CI runs and an installation job use it.
+The project's CI runs its candidate tree against the factory's main branch.
+The suite reads the project file as a job does, leaving out a field the factory does not know, so the project's CI also runs `node --experimental-strip-types scripts/factory/project-cli.ts validate <checkout> <commit>` from the factory checkout, which rejects one: without it a misspelt field is ignored rather than failing the pull request.
+Factory CI runs each project that `FACTORY_CONTRACT_PROJECTS` lists against a factory pull request's merge tree, at the project's default branch or the merge ref of the open pull request a `Contract pair:` line names (README, "Working on the factory").
+An installation's `crewmill contract-runs` runs every other project of the installation the same way, for a factory repository whose CI cannot hold a project's key (README, "Contract runs on the installation").
+
 The factory's own `pnpm test` suite uses the neutral example project in `scripts/factory/example-project/` and covers how the factory runs, validates and routes hooks.
+
+## Published fleet spend v1
+
+The optional `ops.fleetSpendReport: fleet/spend.json` declaration identifies a regular JSON file under the project's own `FACTORY_HOME`.
+The version 1 report is UTF-8 and at most 1 MiB, with one row per published UTC day.
+For example:
+
+```json
+{
+  "version": 1,
+  "days": [
+    {
+      "day": "2026-12-11",
+      "asOf": "2026-12-12T00:01:00Z",
+      "spent": 5.48,
+      "reserved": 0,
+      "otherSpend": 4,
+      "cap": 45,
+      "launches": 184
+    }
+  ]
+}
+```
+
+- `day` is a unique, real UTC calendar date in `YYYY-MM-DD` format.
+- `asOf` is the UTC time the publisher calculated the row, in ISO 8601 format with seconds and a trailing `Z`, optionally with three fractional digits.
+  It must be on or after `day`.
+- `spent` is the fleet-machine spend attributed to the day, and `reserved` is additional outstanding fleet-machine spend reserved against its budget.
+- `otherSpend` records the other spend counted against the same daily cap, and `cap` is the applicable daily cap.
+  Each monetary value is a finite, nonnegative USD number, and the sum of spend, reserve and other spend is finite.
+- `launches` is a nonnegative safe integer counting launches on that day.
+
+Publish by atomically replacing `fleet/spend.json` in a real `fleet` directory.
+The factory refuses symlinked directories or reports and non-regular files.
+Keep the current day and available historical days, including the previous seven complete UTC days for the weekly report.
+Calculate a completed day's row at or after that day's end, including the bounded spend of any machines that ran across midnight.
+The factory displays publisher figures without calculating machine prices or reserves, and its weekly total covers only the published rows.
+A later publication of yesterday's row refreshes the fleet section of the written daily report while preserving the session cost report.
+The on-demand reports always use the latest publication.
+
+An absent declaration, file or day yields `not published`, and invalid data or an unsupported version yields `report unreadable` without stopping the commands or sending an alert.
+The example project declares the file, and the factory's `fleet-spend.test.ts`, `cost.test.ts` and `project-file.test.ts` exercise its validation, optionality and command wiring.
+The publishing project can test its own computation and the report against the factory's `parseFleetSpend` reader using its contract suite.
+
+## Test areas v1
+
+A project that enables `mainHealth` can optionally declare a read-only operation in `.factory/project.yml`:
+
+```yaml
+ops:
+  testAreas:
+    id: test-areas
+    source: product
+    entrypoint: scripts/ops/test-areas.mjs
+```
+
+The factory runs the operation from the reviewed product checkout using the same entrypoint checks as its other hooks, with no arguments or stdin and a 30-second command timeout.
+Exit zero and print exactly one UTF-8 JSON object to standard output, as follows:
+
+```json
+{
+  "version": 1,
+  "testFiles": {
+    "tests/checkout.spec.ts": ["checkout", "payments"]
+  },
+  "jobs": {
+    "Checkout shard (2)": ["checkout", "payments"]
+  },
+  "ignorePaths": ["docs/**", "*.md"],
+  "areas": {
+    "checkout": {
+      "paths": ["src/checkout/**", "tests/checkout/**"],
+      "labels": ["epic:checkout", "area:checkout"]
+    },
+    "payments": {
+      "paths": ["src/payments/**", "tests/payments/**"],
+      "labels": ["epic:payments"]
+    }
+  }
+}
+```
+
+- `testFiles` maps a repository-relative test file to one or more declared area IDs, and can be empty when path patterns suffice.
+- Optional `jobs` maps an exact Actions job name to one or more declared area IDs for coverage gaps reported in `unreadJobs`.
+  Include every area whose tests could run in that job, or omit the job when its coverage is unknown.
+  Job names are 1 to 300 characters without control, format or line-separator characters.
+- Optional `ignorePaths` lists up to 100 repository-relative POSIX glob patterns for safe-to-ignore non-code paths (such as docs) when judging stacked queue draft requeues.
+  Patterns use the same character, segment and wildcard rules as `areas` paths, except catch-all patterns whose every segment consists only of wildcards and dots (`*`, `**`, `**/*`, `*.*`, and similar) are refused.
+  Declared `testFiles` and `areas` paths always take precedence over `ignorePaths`.
+  Without `ignorePaths`, any unmapped changed path on a candidate pull request fails closed, so a candidate that also edits docs is not requeued until the project declares `ignorePaths`.
+  Failing test mapping, main-health pause scoping and other-member blame never read `ignorePaths`.
+- `areas` maps each area ID to its repository-relative path patterns and exact GitHub issue labels, plus an optional boolean `pauseOnly` (defaults to `false`).
+  Patterns allow `*`, `**` and `?` with POSIX glob semantics.
+  Paths and patterns use letters, digits, `_`, `.`, `@`, `-` and `/` (plus the pattern wildcards); absolute paths, empty segments, `.` and `..` are invalid.
+  Explicit test file mappings take precedence over glob matches, and all matching areas otherwise count, including files of active `main-red` quarantine entries.
+  When `pauseOnly` is `true`, main-health pause scoping still uses the area while stacked queue draft requeue ignores it: a failing test placed only in `pauseOnly` areas (or explicitly listing a `pauseOnly` area in `testFiles`) fails closed as unmapped, and a candidate path matching only `pauseOnly` areas (or explicitly listing a `pauseOnly` area in `testFiles`) fails closed without falling through to `ignorePaths`.
+- An issue belongs to every area whose label list contains one of the issue's labels.
+  Use the labels already attached to the project's tasks and include every area to which an issue's work belongs.
+  A task whose known areas are disjoint from all failing areas can start during a pause.
+  Unknown task areas are held until the pause lifts.
+- Area IDs are 1 to 64 lowercase letters, digits, dots or hyphens, starting with a letter or digit.
+  Exact labels are 1 to 100 characters, starting with a letter or digit, and may contain letters, digits, `_`, `.`, `:`, `-` and spaces.
+  Paths are at most 240 characters.
+  The report has at most 200 areas, 5,000 file mappings, 5,000 job mappings, 100 items in each list and 1 MiB of output.
+
+Exit nonzero when the map cannot be supplied.
+An absent declaration, refused hook, nonzero exit, timeout, malformed map, unmapped failing file, unmapped unread job or failed explicit budget or coverage check gives a whole-project pause when the containment threshold is exceeded.
+The factory limits every pause to two hours, regardless of the hook's result.
+
+The example project declares the hook and `main-health.test.ts` exercises the reviewed operation, file and label mapping and fallback.
+A publishing project can test its hook's output against `parseTestAreas` in its contract suite.

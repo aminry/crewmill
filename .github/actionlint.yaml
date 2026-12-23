@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # The run-once factory slots, the only self-hosted runners the workflows name.
+  labels:
+    - crewmill

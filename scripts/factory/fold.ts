@@ -3,13 +3,16 @@
 // holds the fold up to a byte offset, and a reader folds only the lines after
 // it. Bad lines are skipped and counted, never fatal: the log is never
 // rewritten, and `crewmill doctor` reports them.
+import type { AskBodyEntry } from './ask-links.ts';
 import {
   type AskOption,
   type FactoryEvent,
   AGENT_FIELDS,
   COLLECTOR_FIELDS,
   eventProblem,
+  isQueueOutageIncident,
   isResetJob,
+  mayWriteQueueOutageIncident,
   parseSubject,
   parseWriter,
   SCHEMA_VERSION,
@@ -18,6 +21,7 @@ import {
   type Writer,
 } from './schema.ts';
 import { isBuilderRole, PRODUCT_REPO, TASK_PROJECT } from './project.ts';
+import { narrowsWait } from './dependency-ref.ts';
 import {
   decisionIssue,
   linkedIssue,
@@ -70,7 +74,19 @@ export interface Problem {
   reason: string;
 }
 
+export interface DeploymentSettings {
+  stagingHealth: boolean;
+  productionHealth: boolean;
+  stagingWorkflow: boolean;
+  productionSmoke: boolean;
+}
+
 export interface FactoryState {
+  deploymentSettings?: DeploymentSettings;
+  /** Product repository slug (`owner/repo`) written into state.json by writeSnapshot. */
+  repository?: string;
+  /** Collector-fetched Markdown comment bodies for open asks (never written to events.jsonl). */
+  ask_bodies?: Record<string, AskBodyEntry>;
   v: number;
   generated_at: string | null;
   /** The byte offset of events.jsonl folded up to (G5 change 3). */
@@ -367,12 +383,26 @@ export function applyEvent(
     const kindOf = existing.fields.answer_kind;
     const rawAnswer = event.fields?.answer as string;
     const answer = kindOf === 'text' ? rawAnswer : rawAnswer.trim();
+    const rawAnswerText = event.fields?.answer_text;
+    const answerText =
+      typeof rawAnswerText === 'string' && rawAnswerText.trim()
+        ? rawAnswerText.trim()
+        : undefined;
+    if (rawAnswerText !== undefined && !answerText)
+      return [`${event.subject} fields.answer_text must be non-empty text`];
     const optionsList = (existing.fields.options ?? []) as AskOption[];
-    if (
-      kindOf === 'choice' &&
-      !optionsList.some((option) => option.id === answer)
-    )
-      return [`"${answer}" is not one of ${event.subject}'s options`];
+    const matchedOption = optionsList.find((option) => option.id === answer);
+    const isOther = kindOf === 'choice' && !matchedOption && answer === 'other';
+    if (kindOf === 'choice' && !matchedOption && !isOther)
+      return [
+        `"${answer}" is not one of ${event.subject}'s options or "other"`,
+      ];
+    if (isOther && !answerText)
+      return [`${event.subject} with answer "other" needs fields.answer_text`];
+    if (!isOther && rawAnswerText !== undefined)
+      return [
+        `${event.subject} only accepts fields.answer_text when answer is "other"`,
+      ];
     if (kindOf === 'ack' && answer !== 'ack')
       return [`${event.subject} takes only the answer "ack"`];
     if (kindOf === 'text' && !answer.trim())
@@ -429,6 +459,7 @@ export function applyEvent(
         options: optionsList,
         answer_kind: kindOf,
         answer,
+        ...(answerText !== undefined ? { answer_text: answerText } : {}),
         note: event.note ?? '',
         origin: passkey.origin,
         nonce: passkey.nonce,
@@ -472,6 +503,7 @@ export function applyEvent(
     existing.since = event.ts;
     existing.updated = event.ts;
     existing.fields.answer = answer;
+    if (answerText !== undefined) existing.fields.answer_text = answerText;
     existing.fields.answered_by = event.by;
     existing.fields.answered_at = event.ts;
     existing.askIssue = issue;
@@ -479,7 +511,8 @@ export function applyEvent(
       existing.issueAnswer = {
         line: options.line ?? state.log_lines,
         answer,
-        label: optionsList.find((option) => option.id === answer)?.label,
+        label: matchedOption?.label,
+        ...(answerText !== undefined ? { text: answerText } : {}),
         ...(event.note ? { note: event.note } : {}),
         via: writer.type === 'owner' ? 'passkey' : 'desk',
       };
@@ -497,6 +530,21 @@ export function applyEvent(
     // The reset job raises its own Needs-you items (step4-design.md).
     if (writer.type !== 'agent' && !isResetJob(writer))
       return [`${writerLabel(writer)} may not ask`];
+  }
+
+  const queueOutage = isQueueOutageIncident({ kind, id });
+  if (queueOutage) {
+    if (!mayWriteQueueOutageIncident(writer, id))
+      return [
+        `${writerLabel(writer)} may not change queue-gate outage incident ${event.subject}`,
+      ];
+    if (
+      event.state !== undefined &&
+      !stateAllowed(writer, kind, event.state, existing?.state ?? null, id)
+    )
+      return [
+        `${writerLabel(writer)} may not move a ${kind} to "${event.state}"`,
+      ];
   }
 
   const subject: SubjectState = existing ?? {
@@ -546,6 +594,10 @@ export function applyEvent(
         handsOver(writer, subject, event.fields) ||
         releasesClaim(writer, subject, event.fields);
       for (const [key, value] of Object.entries(event.fields)) {
+        if (key === 'outage_by') {
+          ignored.push('fields.outage_by is managed by the fold');
+          continue;
+        }
         const deskCollector =
           writer.type === 'collector' && writer.name === 'desk-issues';
         if (
@@ -554,6 +606,7 @@ export function applyEvent(
             'desk_handoff_comment',
             'desk_handoff_cleared',
             'desk_label_owned',
+            'desk_label_seen',
             'desk_answers',
           ].includes(key) &&
           (kind !== 'issue' ||
@@ -562,6 +615,14 @@ export function applyEvent(
                 key === 'desk_handoff' &&
                 writer.type === 'agent' &&
                 writer.role === TASK_PROJECT.desk
+              ) &&
+              // The seat hand-off releases a lead handoff held only for an
+              // approved pull request's base merge (issue 505); it never sets one.
+              !(
+                key === 'desk_handoff' &&
+                value === null &&
+                writer.type === 'collector' &&
+                writer.name === 'recycle'
               )))
         ) {
           ignored.push(`only the desk writes fields.${key} on an issue`);
@@ -572,7 +633,15 @@ export function applyEvent(
             kind === 'issue' &&
             ((writer.type === 'collector' &&
               writer.name === 'dependency-notices' &&
-              value === null) ||
+              (value === null ||
+                // Dropping the refs that landed: a strict, non-empty subset
+                // of the wait the issue holds.
+                (key === 'waiting_on' &&
+                  narrowsWait(
+                    subject.fields.waiting_on,
+                    value,
+                    subject.id,
+                  )))) ||
               (writer.type === 'agent' &&
                 isBuilderRole(writer.role) &&
                 claimant === event.by &&
@@ -585,6 +654,36 @@ export function applyEvent(
             );
             continue;
           }
+        }
+        // The head its owner asked checks for (check-request.ts): only the
+        // pull request's collected owner, whatever its role, or the lead
+        // records one (a builder when no owner is collected yet), and only on
+        // a pull request.
+        const owner = subject.fields.owner;
+        if (
+          (key === 'checks_requested_head' || key === 'checks_requested_at') &&
+          (kind !== 'pr' ||
+            writer.type !== 'agent' ||
+            !(
+              writer.role === 'lead' ||
+              (typeof owner === 'string'
+                ? owner.replace(/-/g, '').slice(0, 8).toLowerCase() ===
+                  event.by.split(':')[1]
+                : isBuilderRole(writer.role))
+            ))
+        ) {
+          ignored.push(
+            `only the pull request's owner or the lead writes fields.${key} on a pull request`,
+          );
+          continue;
+        }
+        // Only the lead asks a free slot to adopt a pull request (task-adopt.ts).
+        if (
+          key === 'adopt_request' &&
+          !(writer.type === 'agent' && writer.role === 'lead')
+        ) {
+          ignored.push('only the lead writes fields.adopt_request');
+          continue;
         }
         if (writer.type === 'agent' && COLLECTOR_FIELDS.has(key)) {
           ignored.push(`only a collector writes fields.${key}`);
@@ -609,13 +708,15 @@ export function applyEvent(
           );
           continue;
         }
-        // A wait follows a same-role recycle and ends when the role gives up the claim.
+        // A wait follows a same-role recycle and survives a release, so the
+        // task runner does not start the issue again before its dependency
+        // ends (dependency-notices clears it then). Another role's claim ends it.
         if (
           kind === 'issue' &&
           key === 'claimed_by' &&
           typeof subject.fields.waiting_role === 'string' &&
-          (typeof value !== 'string' ||
-            !value.startsWith(`${subject.fields.waiting_role}:`))
+          typeof value === 'string' &&
+          !value.startsWith(`${subject.fields.waiting_role}:`)
         ) {
           delete subject.fields.waiting_on;
           delete subject.fields.waiting_role;
@@ -623,6 +724,14 @@ export function applyEvent(
         }
         if (key === 'desk_handoff' && value === null)
           subject.fields.desk_handoff_cleared = event.ts;
+        // The label the desk saw belongs to the hold it saw it under: a new
+        // or released hold starts unseen (desk-issues.ts).
+        if (
+          key === 'desk_handoff' &&
+          value !== subject.fields.desk_handoff &&
+          !(event.fields && 'desk_label_seen' in event.fields)
+        )
+          delete subject.fields.desk_label_seen;
         if (value === null) delete subject.fields[key];
         else subject.fields[key] = value;
       }
@@ -653,7 +762,10 @@ export function applyEvent(
       (writer.type === 'collector' &&
         subject.state === 'in-train' &&
         event.state === subject.fields.in_train_from);
-    if (stateAllowed(writer, kind, event.state, subject.state) || restoring) {
+    if (
+      stateAllowed(writer, kind, event.state, subject.state, id) ||
+      restoring
+    ) {
       if (event.state === 'blocked')
         subject.fields.blocked_from = subject.state;
       else delete subject.fields.blocked_from;
@@ -719,6 +831,7 @@ export function applyEvent(
       ignored.push('a note on an ask may not change role');
     else subject.role = event.role;
   }
+  if (queueOutage) subject.fields.outage_by = event.by;
   if (event.note !== undefined) subject.notes += 1;
   mergeLinks(subject, event.links);
   if (previousPull) {

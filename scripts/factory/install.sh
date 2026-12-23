@@ -2,7 +2,7 @@
 # Install the factory on this Mac (step1-design.md section 1, step2-design.md),
 # once the factory code is on main. Under the factory home:
 # - app, a link to the prepared checkout of origin/main: the code the jobs run;
-# - product, a worktree of the product repository at origin/main: what they read and
+# - product, a separate clone of the product repository at origin/main: what they read and
 #   where they run, so gh, the roster and the ledger resolve to the product;
 # and:
 # - ~/.local/bin/crewmill-task and crewmill, which run the app's code;
@@ -67,7 +67,9 @@ fi
 
 # The checkout's main repository.
 repository_of() {
-  dirname "$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)"
+  local common
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir)
+  dirname "$common"
 }
 
 # Select and validate the intended product before creating any installation paths.
@@ -89,7 +91,7 @@ if [[ ! -d $product ]]; then
   }
 fi
 
-# Fetch first: the guard below and the product worktree must read the same commit,
+# Fetch first: the guard below and the product clone must read the same commit,
 # or a checkout from before the declaration hides the old installation.
 selected=${repository:-$product}
 project_product_base=$(project_default_branch "$factory_scripts" "$selected")
@@ -133,7 +135,21 @@ if [[ -f $app/.git ]]; then
   git -C "$(repository_of "$app")" worktree move "$app" "$before"
 fi
 if [[ ! -d $product ]]; then
-  git -C "$repository" worktree add --quiet --detach "$product" "origin/$project_product_base"
+  (
+    origin=$(git -C "$repository" config --local --get remote.origin.url)
+    program_root=$(repository_of "$repository")
+    product_candidate=$(mktemp -d "$home/product-candidate.XXXXXXXX")
+    trap 'rm -rf -- "$product_candidate"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    git clone --quiet --no-local --no-checkout --single-branch \
+      --branch "$project_product_base" -- "$origin" "$product_candidate"
+    git -C "$product_candidate" remote set-head origin "$project_product_base"
+    git -C "$product_candidate" config --local crewmill.programRoot "$program_root"
+    git -C "$product_candidate" checkout --quiet --detach "origin/$project_product_base"
+    # Rename to the exact path, even if another install created it meanwhile.
+    python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$product_candidate" "$product"
+  )
 fi
 project_product_base=$(project_default_branch "$factory_scripts" "$product")
 if [[ -d $app ]]; then

@@ -225,7 +225,7 @@ try {
           for (const spill of spills) report(`SPILL ${where(id)}: ${spill}`);
           // Playwright paints position:fixed elements at the viewport fold in
           // full-page screenshots, stamping the phone tab bar across mid-page
-          // content (product #1927). Anchor it to the page bottom during
+          // content. Anchor it to the page bottom during
           // capture, then restore fixed positioning for live checks.
           await page.evaluate(() => {
             const tabs = document.querySelector<HTMLElement>('.tabs');

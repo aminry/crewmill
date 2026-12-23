@@ -13,6 +13,11 @@ function bodyProse(body: string, omit: (match: string) => string = () => '') {
   );
 }
 
+/** A body with HTML comments, code and quotes blanked in place (line numbers kept). */
+export function maskedProse(body: string): string {
+  return bodyProse(body, (part) => part.replace(/[^\r\n]/g, ' '));
+}
+
 /** Exact directives in prose, with quoted text and code masked in place. */
 export function fixedIssueLines(body: string, line: RegExp): number[] {
   const prose = bodyProse(body, (part) => part.replace(/[^\r\n]/g, ' '));

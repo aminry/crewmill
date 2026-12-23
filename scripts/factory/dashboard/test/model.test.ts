@@ -109,6 +109,123 @@ describe('Needs you', () => {
     )!;
     expect(ask.options).toEqual([{ id: 'ok', label: 'Looks right' }]);
   });
+
+  test('carries summary without title fallback, collector body, recommendWhy and GitHub-only links', () => {
+    const { state } = tonight();
+    state.repository = 'acme/shop';
+    const legacy = ownerAsks(state, NOW).find(
+      (item) => item.key === 'ask:dashboard-push',
+    )!;
+    // Never falls back to title when fields.summary is absent.
+    expect(legacy.summary).toBeUndefined();
+
+    state.subjects!['ask:packages-cut'] = {
+      kind: 'ask',
+      id: 'packages-cut',
+      title: 'Cut shared packages before release?',
+      state: 'open',
+      since: '2026-12-01T10:52:00Z',
+      role: 'lead',
+      links: [
+        'issue:3621',
+        'pr:3640',
+        'url:https://evil.example/phish',
+        'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+      ],
+      fields: {
+        for: 'owner',
+        question: 'Cut shared packages before release?',
+        summary:
+          'We need to decide whether to split the shared packages before the release cut. Waiting keeps the cut smaller, while splitting now unblocks two follow-up PRs.',
+        options: [
+          { id: '1', label: 'Split now' },
+          { id: '2', label: 'Wait until after release' },
+        ],
+        recommend: '1',
+        recommend_why: 'Unblocks both pending PRs with low migration risk.',
+        answer_kind: 'choice',
+        context:
+          'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+      },
+    };
+    state.asks_open!.push('ask:packages-cut');
+    state.ask_bodies = {
+      'ask:packages-cut': {
+        comment_id: '7869187002',
+        body: '## Context\n\nFull explanation in the comment.',
+        url: 'https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+        issue: '3621',
+        repo: 'acme/shop',
+        fetched_at: '2026-12-01T10:54:00Z',
+      },
+    };
+    const rich = ownerAsks(state, NOW).find(
+      (item) => item.key === 'ask:packages-cut',
+    )!;
+    expect(rich.summary).toContain('split the shared packages');
+    expect(rich.body).toBe('## Context\n\nFull explanation in the comment.');
+    expect(rich.recommendWhy).toBe(
+      'Unblocks both pending PRs with low migration risk.',
+    );
+    expect(rich.links).toEqual([
+      {
+        kind: 'issue',
+        label: 'Issue #3621',
+        url: 'https://github.com/acme/shop/issues/3621',
+      },
+      {
+        kind: 'comment',
+        label: 'Comment',
+        url: 'https://github.com/acme/shop/issues/3621#issuecomment-7869187002',
+      },
+      {
+        kind: 'pr',
+        label: 'PR #3640',
+        url: 'https://github.com/acme/shop/pull/3640',
+      },
+    ]);
+
+    // Bare comment:<id> pointing to a PR comment derives pull kind from bodyMeta.url without duplicating links.
+    state.subjects!['ask:pr-comment-bare'] = {
+      kind: 'ask',
+      id: 'pr-comment-bare',
+      title: 'Accept PR comment change?',
+      state: 'open',
+      since: '2026-12-01T10:53:00Z',
+      role: 'lead',
+      links: ['comment:9001'],
+      fields: {
+        for: 'owner',
+        question: 'Accept PR comment change?',
+        summary: 'Summary for a bare PR comment ask.',
+        answer_kind: 'ack',
+      },
+    };
+    state.asks_open!.push('ask:pr-comment-bare');
+    state.ask_bodies['ask:pr-comment-bare'] = {
+      comment_id: '9001',
+      body: 'Details on the PR.',
+      url: 'https://github.com/acme/shop/pull/42#issuecomment-9001',
+      issue: '42',
+      repo: 'acme/shop',
+      fetched_at: '2026-12-01T10:54:00Z',
+    };
+    const prAsk = ownerAsks(state, NOW).find(
+      (item) => item.key === 'ask:pr-comment-bare',
+    )!;
+    expect(prAsk.links).toEqual([
+      {
+        kind: 'comment',
+        label: 'Comment',
+        url: 'https://github.com/acme/shop/pull/42#issuecomment-9001',
+      },
+      {
+        kind: 'pr',
+        label: 'PR #42',
+        url: 'https://github.com/acme/shop/pull/42',
+      },
+    ]);
+  });
 });
 
 describe('Landing', () => {
@@ -769,5 +886,43 @@ describe('the Log', () => {
     expect(showsInLog(event('collector:github', 'collect'))).toBe(false);
     expect(showsInLog(event('agent:design', 'set', 'idle'))).toBe(false);
     expect(showsInLog(event('slot:1', 'set', 'held'))).toBe(false);
+  });
+});
+
+test('answeredOwnerAsks formats other-answer free text for choice asks', () => {
+  const state: FactoryState = {
+    v: 1,
+    subjects: {
+      'ask:other-choice': {
+        kind: 'ask',
+        id: 'other-choice',
+        title: 'Choose package split',
+        state: 'resolved',
+        since: '2026-12-01T11:00:00Z',
+        fields: {
+          for: 'owner',
+          question: 'Choose package split',
+          answer_kind: 'choice',
+          options: [
+            { id: '1', label: 'Keep separate' },
+            { id: '2', label: 'Merge' },
+          ],
+          answer: 'other',
+          answer_text: 'Keep separate until after freeze',
+          answered_by: 'owner:phone',
+          answered_at: '2026-12-01T11:00:00Z',
+          answered_via: 'passkey',
+        },
+      },
+    },
+  };
+  const model = buildModel(state, NOW);
+  expect(model.answeredAsks).toHaveLength(1);
+  expect(model.answeredAsks[0]).toMatchObject({
+    slug: 'other-choice',
+    answer: 'other',
+    answerText: 'Keep separate until after freeze',
+    answerLabel: 'Other: Keep separate until after freeze',
+    relayed: false,
   });
 });

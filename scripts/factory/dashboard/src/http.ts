@@ -66,6 +66,8 @@ export interface DashboardOptions {
   alerts?: Alerts;
   /** Passkey-authenticated owner answers (tailnet listener only); off when absent. */
   answers?: AnswerRoutes;
+  /** Configured tailnet HTTPS origin for local-page deep links (never request Host). */
+  tailnetOrigin?: string;
   ownerDevices?: OwnerDevices;
 }
 
@@ -226,7 +228,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   const watchers: FSWatcher[] = [];
   const timers: NodeJS.Timeout[] = [];
 
-  for (const { store } of projects) store.refresh();
+  for (const project of projects) {
+    const configuredOrigin =
+      project.store.options.tailnetOrigin ??
+      project.answers?.origin ??
+      options.tailnetOrigin;
+    if (configuredOrigin && !project.store.options.tailnetOrigin)
+      project.store.options.tailnetOrigin = configuredOrigin;
+    if (several && project.store.options.project === undefined)
+      project.store.options.project = project.id;
+    project.store.refresh();
+  }
   announce();
 
   const interactiveFor = (listener: Listener, project: DashboardProject) =>
@@ -286,19 +298,22 @@ export function createDashboard(options: DashboardOptions): Dashboard {
                   ...ask,
                   key: `${id}:${ask.key}`,
                   title: `[${id}] ${ask.title}`,
+                  project: id,
                 }
               : ask,
           ),
         ),
         now,
       );
-    // The desk is shared, so one incident is announced, the first project's.
-    for (const { store } of projects) {
+    for (const { id, store } of projects) {
       if (store.snapshot.status !== 'ok') continue;
       const incident = deskLimit(store.snapshot.state);
-      if (!incident) continue;
-      options.alerts.announceDeskLimit(incident, new Date(now));
-      break;
+      if (incident)
+        options.alerts.announceDeskLimit(
+          incident,
+          new Date(now),
+          several ? id : undefined,
+        );
     }
   }
 

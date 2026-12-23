@@ -10,6 +10,7 @@ import type { Runner } from '../runner.ts';
 import { COLLECTOR_FIELDS } from '../schema.ts';
 import { current } from '../state.ts';
 import { ownerRolesOf } from '../watch-notify.ts';
+import { PRODUCT_REPO } from '../project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 // Mergify M6: a queue draft is shown as a train, its members read from its
@@ -42,6 +43,8 @@ interface Fake {
   closed?: boolean;
   /** #2037 with another body and branch than the record's. */
   member?: { body: string; branch: string };
+  /** The draft and its members are on `release/25`, not the main base. */
+  release?: boolean;
 }
 
 const OWNERS = {
@@ -83,6 +86,8 @@ function fakeGitHub(fake: Fake = {}): Runner {
       head: {
         sha: pull.head.sha,
         ref: (pull.number === 2037 && fake.member?.branch) || pull.head.ref,
+        // GitHub always gives a head's repository; a branch of this one.
+        repo: { full_name: PRODUCT_REPO },
       },
       draft: false,
       updated_at: '2026-12-05T20:00:00Z',
@@ -153,6 +158,12 @@ function fakeGitHub(fake: Fake = {}): Runner {
         return ok([record.commits[commits]]);
       }
       if (/issues\/\d+\/comments\?/.test(path)) return ok([]);
+      const onRelease = <T extends QueuePull>(pull: T): T =>
+        fake.release
+          ? { ...pull, base: { ...pull.base, ref: 'release/25' } }
+          : pull;
+      if (/pulls\/2073$/.test(path) && fake.release && !fake.closed)
+        return ok(onRelease(record.draft));
       if (/pulls\/2073$/.test(path))
         return ok(
           fake.closed
@@ -166,7 +177,11 @@ function fakeGitHub(fake: Fake = {}): Runner {
               }
             : record.draft,
         );
-      if (path.includes('state=open&base=main')) return ok([record.open]);
+      if (path.includes('state=open&base=release%2F25'))
+        return ok(fake.release ? [record.open.map(onRelease)] : [[]]);
+      if (path.includes('state=closed&base=release%2F25')) return ok([]);
+      if (path.includes('state=open&base=main'))
+        return ok(fake.release ? [[]] : [record.open]);
       if (path.includes('state=open'))
         return ok(fake.closed ? listed.slice(1) : listed);
       if (path.includes('state=closed')) return ok([]);
@@ -228,6 +243,18 @@ describe('a Mergify queue draft in the live collector', () => {
       });
     // The draft itself is no pull request on the rail.
     expect(subject('pr:2073')).toBeUndefined();
+  });
+
+  test("a release queue draft's members are read from the open pull requests on its own base", () => {
+    // Release flow (issue 505): release/N has its own Mergify queue.
+    pass({ release: true });
+    expect(subject('train:q2073')).toMatchObject({
+      state: 'open',
+      fields: { members: [2037, 2053, 2072] },
+    });
+    expect(
+      calls.some((call) => call.includes('state=open&base=release%2F25')),
+    ).toBe(true);
   });
 
   test("the draft's text is never read for its members", () => {
@@ -319,6 +346,17 @@ describe('a Mergify queue draft in the live collector', () => {
     ['checking #2037 on main (1fbac30), stacked on #2053 and #2072', [2037]],
     ['checking #2037 and #2053', [2037, 2053]],
     ['checking #2037, #2053 and #2072', [2037, 2053, 2072]],
+    // Mergify's batch titles (the product issue 5104), as on the real batch
+    // draft #2583: "checking #2501 + #2505 + #2506 together on probe/civ2-queue".
+    [
+      'checking #2037 + #2053 + #2072 together on probe/civ2-queue (34d946b)',
+      [2037, 2053, 2072],
+    ],
+    ['checking #2037 + #2053 together on main (1fbac30)', [2037, 2053]],
+    [
+      'checking #2037 + #2053 + #2072 together on main (1fbac30), stacked on #2000',
+      [2037, 2053, 2072],
+    ],
     // The title only narrows what the commits hold.
     ['checking #9999 and #2072', [2072]],
     ['checking something else', undefined],

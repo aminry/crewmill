@@ -1,17 +1,22 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
+  statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { install, stub } from './product-pin-fixture.ts';
 import { FACTORY } from '../project.ts';
+import { factoryPaths } from '../log.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { REVIEW_JOB_SECONDS } from '../review-dispatch.ts';
+import { withReviews } from '../review-request.ts';
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -34,10 +39,15 @@ function installation() {
   const product = join(root, 'product-source');
   mkdirSync(join(home, 'app/.git'), { recursive: true });
   symlinkSync(product, join(home, 'product'));
-  const bash = (script: string, ...args: string[]) =>
+  const shell = (
+    script: string,
+    args: string[],
+    more: Record<string, string>,
+  ) =>
     spawnSync('bash', [join(factory, 'scripts/factory', script), ...args], {
       env: {
         ...env,
+        ...more,
         FACTORY_PRODUCT_DIR: product,
         ...(script === 'recycle/reviews-tick.sh'
           ? { FACTORY_RECYCLE: 'on' }
@@ -46,6 +56,41 @@ function installation() {
       encoding: 'utf8',
       timeout: 60_000,
     });
+  const bash = (script: string, ...args: string[]) => shell(script, args, {});
+  /** One review tick with more environment, non-blocking so idle waits can overlap. */
+  const tickAsync = (more: Record<string, string> = {}) =>
+    new Promise<{ status: number | null; stdout: string; stderr: string }>(
+      (resolve, reject) => {
+        const child = spawn(
+          'bash',
+          [join(factory, 'scripts/factory/recycle/reviews-tick.sh')],
+          {
+            env: {
+              ...env,
+              ...more,
+              FACTORY_PRODUCT_DIR: product,
+              FACTORY_RECYCLE: 'on',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => (stdout += chunk));
+        child.stderr.on('data', (chunk: string) => (stderr += chunk));
+        const timer = setTimeout(() => child.kill('SIGKILL'), 60_000);
+        child.on('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.on('close', (status) => {
+          clearTimeout(timer);
+          resolve({ status, stdout, stderr });
+        });
+      },
+    );
   const agents = join(env.HOME, 'Library/LaunchAgents');
   const plist = (name: string) =>
     join(agents, `io.github.crewmill.${name}.plist`);
@@ -71,7 +116,7 @@ function installation() {
       'reviews',
       ...args,
     );
-  return { root, bin, home, bash, plist, cli, reviews, launchctl };
+  return { root, bin, home, bash, tickAsync, plist, cli, reviews, launchctl };
 }
 
 const HEAD = 'a'.repeat(40);
@@ -81,7 +126,7 @@ const AGENT = 'f0000000-0000-4000-8000-000000000001';
  * Stand-ins for `gh` and `paseo` with one open pull request, which keep the
  * review session they are asked to start.
  */
-function reviewSystem(bin: string, root: string) {
+function reviewSystem(bin: string, root: string, home?: string) {
   const state = join(root, 'review-system.json');
   const script = join(root, 'review-system.cjs');
   const write = (value: object) => writeFileSync(state, JSON.stringify(value));
@@ -95,11 +140,14 @@ function reviewSystem(bin: string, root: string) {
       workspaces: { workspaceId: string; cwd: string }[];
       launches: string[][];
       inspectDown?: boolean;
+      hangList?: boolean;
+      /** The \`gh\` calls made while the review queue lock was held. */
+      ghUnderLock?: string[];
     };
   write({ agents: [], workspaces: [], launches: [] });
   writeFileSync(
     script,
-    `const { readFileSync, writeFileSync } = require('node:fs');
+    `const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const [tool, ...args] = process.argv.slice(2);
 const state = JSON.parse(readFileSync(${JSON.stringify(state)}, 'utf8'));
 const value = (name) => args[args.indexOf(name) + 1];
@@ -111,6 +159,10 @@ const refuse = () => {
   process.stderr.write('unexpected ' + tool + ' ' + args.join(' '));
   process.exit(1);
 };
+if (tool === 'gh' && ${JSON.stringify(home ?? '')}) {
+  if (existsSync(${JSON.stringify(join(home ?? '', 'review-sessions.lock'))}))
+    state.ghUnderLock = [...(state.ghUnderLock ?? []), args.join(' ')];
+}
 if (tool === 'gh') {
   const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
   if (/\\/pulls\\/42$/.test(path))
@@ -125,6 +177,14 @@ if (tool === 'gh') {
   else if (path.includes('/compare/')) reply('diff --git a/a b/a\\n+ a\\n');
   else if (path.includes('/check-runs')) reply({ check_runs: [] });
   else refuse();
+} else if (args[0] === 'ls' && state.hangList) {
+  // A listing that never answers and ignores its timeout's SIGTERM.
+  writeFileSync(
+    ${JSON.stringify(join(root, 'hung-paseo.json'))},
+    JSON.stringify({ pid: process.pid, stepFd: process.env.FACTORY_PASS_STEP_FD ?? null }),
+  );
+  process.on('SIGTERM', () => undefined);
+  setInterval(() => undefined, 1000);
 } else if (args[0] === 'ls') reply(state.agents);
 else if (args[0] === 'workspace' && args[1] === 'ls') reply(state.workspaces);
 else if (args[0] === 'workspace' && args[1] === 'create') {
@@ -203,6 +263,17 @@ test('the review tick runs a dispatch pass only once reviews get their own sessi
   expect(after.stdout).toContain(
     'DOUBT: private factory seat state must be initialized',
   );
+});
+
+test('an idle review tick refreshes its log heartbeat', () => {
+  const { home, bash } = installation();
+  const log = join(home, 'reviews.log');
+  writeFileSync(log, '');
+  utimesSync(log, 1, 1);
+  const before = statSync(log).mtimeMs;
+  const pass = bash('recycle/reviews-tick.sh');
+  expect([pass.status, pass.stdout, pass.stderr]).toEqual([0, '', '']);
+  expect(statSync(log).mtimeMs).toBeGreaterThan(before);
 });
 
 test('the review tick starts a queued review, waits out a brief idle and logs a failing inspect once', () => {
@@ -286,3 +357,127 @@ test('crewmill reviews dispatches only with FACTORY_RECYCLE=on and no argument',
   expect([run.status, run.stderr]).toEqual([0, '']);
   expect(dispatched()).toBe(true);
 });
+
+test('the review tick exits 0 with one log line when the review queue lock is busy', () => {
+  const { root, bin, home, bash, cli } = installation();
+  const system = reviewSystem(bin, root, home);
+  writeFileSync(join(home, 'review-sessions.on'), '');
+  writeFileSync(
+    join(home, 'seat-state.json'),
+    JSON.stringify({ version: 1, decisions: [] }),
+  );
+  const asked = cli({}, 'review', `${FACTORY.repo}#42`, '--as', 'g5');
+  expect([asked.status, asked.stderr]).toEqual([0, '']);
+  // A request reads GitHub with the queue lock free (criterion 5); the probe
+  // sees a call made under it.
+  expect(system.read().ghUnderLock).toBeUndefined();
+  const probe = join(bin, 'gh');
+  withReviews(factoryPaths({ FACTORY_HOME: home }), () =>
+    spawnSync(probe, ['api', `repos/${FACTORY.repo}/pulls/42`]),
+  );
+  expect(system.read().ghUnderLock).toEqual([
+    `api repos/${FACTORY.repo}/pulls/42`,
+  ]);
+
+  const started = Date.now();
+  const skipped = withReviews(factoryPaths({ FACTORY_HOME: home }), () =>
+    bash('recycle/reviews-tick.sh'),
+  );
+  // Skipped at once, not after the lock's 60 s wait: with several projects,
+  // the next project's pass follows straight on (criterion 6).
+  expect(Date.now() - started).toBeLessThan(20_000);
+  expect([skipped.status, skipped.stderr]).toEqual([0, '']);
+  const lines = skipped.stdout.split('\n').filter(Boolean);
+  expect(lines).toEqual([
+    expect.stringContaining(
+      'busy: review queue lock is held; skipped dispatch pass',
+    ),
+  ]);
+  expect(system.read().launches).toEqual([]);
+
+  const resumed = bash('recycle/reviews-tick.sh');
+  expect([resumed.status, resumed.stderr]).toEqual([0, '']);
+  expect(system.read().launches).toHaveLength(1);
+});
+
+const gone = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+};
+
+test.concurrent(
+  'a review pass blocked in its own code is ended at its bound, names the step and exits 0',
+  async () => {
+    const { home, tickAsync } = installation();
+    writeFileSync(join(home, 'review-sessions.on'), '');
+    // A read that never returns, with no child and no socket (issue 334, criterion 7).
+    const seat = join(home, 'seat-state.json');
+    const made = spawnSync('mkfifo', [seat]);
+    expect(made.status).toBe(0);
+    // The total bound also covers the pass's start (node and the factory's
+    // imports, seconds on a loaded runner): 20 s is well past it.
+    const hung = await tickAsync({ FACTORY_REVIEWS_PASS_SECONDS: '20' });
+    expect([hung.status, hung.stderr]).toEqual([0, '']);
+    expect(hung.stdout.split('\n').filter(Boolean)).toEqual([
+      expect.stringMatching(
+        /Z REVIEW ACTION: reviews pass hung: pass ran \d+ s \(bound 20 s\) in step "reviews pass > read seat state"; killed pid \d+, released no locks$/,
+      ),
+    ]);
+
+    rmSync(seat);
+    writeFileSync(seat, JSON.stringify({ version: 1, decisions: [] }));
+    const next = await tickAsync();
+    expect([next.status, next.stdout, next.stderr]).toEqual([0, '', '']);
+  },
+);
+
+test.concurrent(
+  'a review pass hung on a command is killed with it, releases its lock, and the next pass starts the review',
+  async () => {
+    const { root, bin, home, tickAsync, cli } = installation();
+    const system = reviewSystem(bin, root);
+    writeFileSync(join(home, 'review-sessions.on'), '');
+    writeFileSync(
+      join(home, 'seat-state.json'),
+      JSON.stringify({ version: 1, decisions: [] }),
+    );
+    const asked = cli({}, 'review', `${FACTORY.repo}#42`, '--as', 'g5');
+    expect([asked.status, asked.stderr]).toEqual([0, '']);
+    system.change((value) => {
+      value.hangList = true;
+    });
+
+    // The total bound also covers the pass's start (node and the factory's
+    // imports, seconds on a loaded runner): 20 s is well past it.
+    const hung = await tickAsync({ FACTORY_REVIEWS_PASS_SECONDS: '20' });
+    expect([hung.status, hung.stderr]).toEqual([0, '']);
+    expect(hung.stdout.split('\n').filter(Boolean)).toEqual([
+      expect.stringMatching(
+        /Z REVIEW ACTION: reviews pass hung: pass ran \d+ s \(bound 20 s\) in step "reviews pass > paseo ls --json"; killed pid \d+, released review-dispatch\.lock$/,
+      ),
+    ]);
+    expect(existsSync(join(home, 'review-dispatch.lock'))).toBe(false);
+    const { pid: command, stepFd } = JSON.parse(
+      readFileSync(join(root, 'hung-paseo.json'), 'utf8'),
+    ) as { pid: number; stepFd: string | null };
+    // The pass's commands do not report steps of their own.
+    expect(stepFd).toBeNull();
+    await vi.waitFor(() => expect(gone(command)).toBe(true), {
+      timeout: 10_000,
+    });
+
+    system.change((value) => {
+      value.hangList = false;
+    });
+    const next = await tickAsync();
+    expect([next.status, next.stderr]).toEqual([0, '']);
+    expect(next.stdout).toContain(
+      `review started: g5 ${FACTORY.repo}#42 at ${HEAD}`,
+    );
+    expect(system.read().launches).toHaveLength(1);
+  },
+);

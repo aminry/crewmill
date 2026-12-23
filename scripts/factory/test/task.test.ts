@@ -144,11 +144,109 @@ describe('crewmill-task', () => {
         'owner',
         '--question',
         'Accept the third-host evidence?',
+        '--summary',
+        'Decide whether the third-host soak evidence is sufficient to close #2486. Accepting lets the platform queue move on.',
         '--link',
         'issue:2486',
       ),
     ).toBe(0);
     expect(available()).toEqual([]);
+  });
+
+  test('owner decisions require --summary and support --why and comment links', () => {
+    const { task, paths } = setup();
+    // Refuses an owner decision without --summary, or with a blank --summary.
+    expect(
+      task(
+        'decision',
+        'no-summary-owner',
+        '--for',
+        'owner',
+        '--question',
+        'Split the packages now?',
+        '--option',
+        '1: Split now',
+        '--option',
+        '2: Wait',
+      ),
+    ).toBe(2);
+    expect(task.err[0]).toMatch(/--summary/);
+    expect(
+      task(
+        'decision',
+        'blank-summary-owner',
+        '--for',
+        'owner',
+        '--question',
+        'Split the packages now?',
+        '--summary',
+        '   ',
+      ),
+    ).toBe(2);
+    expect(task.err[0]).toMatch(/--summary/);
+    // Refuses --why without --recommend.
+    expect(
+      task(
+        'decision',
+        'why-without-rec',
+        '--for',
+        'owner',
+        '--question',
+        'Split the packages now?',
+        '--summary',
+        'Decide whether to split packages this week. Splitting unblocks independent releases.',
+        '--option',
+        '1: Split now',
+        '--option',
+        '2: Wait',
+        '--why',
+        'Keeps the release cut clean.',
+      ),
+    ).toBe(2);
+    expect(task.err[0]).toMatch(/--why needs --recommend/);
+    expect(current(paths).asks_open).toEqual([]);
+
+    // Accepts a complete owner decision with --summary, --recommend, --why, and comment link.
+    const commentUrl =
+      'url:https://github.com/acme/shop/issues/3621#issuecomment-7869187002';
+    expect(
+      task(
+        'decision',
+        'packages-cut-3621',
+        '--for',
+        'owner',
+        '--question',
+        'Cut shared packages before the next release?',
+        '--summary',
+        'We need to decide whether to split the shared packages before the release cut. Waiting keeps the cut smaller, while splitting now unblocks two pending PRs.',
+        '--option',
+        '1: Split now',
+        '--option',
+        '2: Wait until after release',
+        '--recommend',
+        '1',
+        '--why',
+        'Unblocks both pending PRs with low migration risk.',
+        '--context',
+        commentUrl,
+        '--link',
+        'issue:3621',
+        '--link',
+        'pr:3640',
+      ),
+    ).toBe(0);
+    expect(current(paths).subjects['ask:packages-cut-3621']).toMatchObject({
+      state: 'open',
+      links: ['issue:3621', 'pr:3640'],
+      fields: {
+        for: 'owner',
+        summary:
+          'We need to decide whether to split the shared packages before the release cut. Waiting keeps the cut smaller, while splitting now unblocks two pending PRs.',
+        recommend: '1',
+        recommend_why: 'Unblocks both pending PRs with low migration risk.',
+        context: commentUrl,
+      },
+    });
   });
 
   test('a decision is answered once, by whoever rules it', () => {
@@ -201,6 +299,8 @@ describe('crewmill-task', () => {
         'acl',
         '--question',
         'Close the port?',
+        '--summary',
+        'Decide whether to close the exposed debug port now. Leaving it open widens tailnet exposure.',
         '--option',
         'done: Done',
         '--option',
@@ -262,6 +362,8 @@ describe('crewmill-task', () => {
         'prod-flag',
         '--question',
         'Enable calibrated admission in production?',
+        '--summary',
+        'Decide whether to enable calibrated admission in production today. It changes live merge-queue gating.',
         '--option',
         '1: Enable',
         '--option',
@@ -427,6 +529,8 @@ test('desk records and relays an owner answer to the original asking session onc
       'rollout',
       '--question',
       'Roll out to the pilot?',
+      '--summary',
+      'Decide whether to start the pilot rollout on Monday. Pilot users will receive the new build.',
       '--for',
       'owner',
     ),
@@ -456,4 +560,208 @@ test('desk records and relays an owner answer to the original asking session onc
     ],
     [desk, 'OWNER ANSWER (relayed, unverified): ask:rollout recorded'],
   ]);
+});
+
+test('only the current lead session on the roster may open, update or resolve queue-gate outage incidents', () => {
+  const { task, as, paths } = setup();
+  const leadId = '69d7e7e6-2a15-4e02-bd88-5ed31d6b6563';
+  const spoofId = '99999999-2a15-4e02-bd88-5ed31d6b6563';
+  const lead = as('lead', leadId);
+  const spoofedLead = as('lead', spoofId);
+  const rm = as('rm', 'ce9fc68e-2a15-4e02-bd88-5ed31d6b6563');
+
+  // Non-lead roles cannot open queue-gate outage incidents.
+  for (const caller of [task, rm]) {
+    expect(
+      caller(
+        'incident',
+        'actions-budget-quota-20261217',
+        '--severity',
+        'ci',
+        '--summary',
+        'Actions budget hit',
+        '--detected',
+        '2026-12-17T04:40:00Z',
+      ),
+    ).toBe(1);
+    expect(caller.err[0]).toMatch(/queue-gate outage incident/);
+  }
+
+  // Without a roster entry matching the lead session, lead fails closed.
+  expect(
+    lead(
+      'incident',
+      'actions-budget-quota-20261217',
+      '--severity',
+      'ci',
+      '--summary',
+      'Actions budget hit',
+      '--detected',
+      '2026-12-17T04:40:00Z',
+    ),
+  ).toBe(1);
+  expect(lead.err[0]).toMatch(/current lead session on the roster/);
+
+  writeFileSync(
+    join(paths.root, 'roster.md'),
+    [
+      '## Roster',
+      '| Role | Agent ID | Model |',
+      '| --- | --- | --- |',
+      `| Lead | ${leadId} | Claude |`,
+      '',
+    ].join('\n'),
+  );
+
+  // Another session claiming role=lead is refused.
+  expect(
+    spoofedLead(
+      'incident',
+      'remote-test-line-20261217',
+      '--severity',
+      'ci',
+      '--summary',
+      'Remote test line outage',
+      '--detected',
+      '2026-12-17T10:53:00Z',
+    ),
+  ).toBe(1);
+  expect(spoofedLead.err[0]).toMatch(/current lead session on the roster/);
+
+  // The current lead session on the roster can open and resolve outage incidents.
+  expect(
+    lead(
+      'incident',
+      'actions-budget-quota-20261217',
+      '--severity',
+      'ci',
+      '--summary',
+      'Actions budget hit',
+      '--detected',
+      '2026-12-17T04:40:00Z',
+    ),
+  ).toBe(0);
+
+  // Builders cannot resolve, set, or add notes to the lead's outage incident.
+  expect(
+    task(
+      'incident',
+      'actions-budget-quota-20261217',
+      '--state',
+      'resolved',
+      '--resolved',
+      '2026-12-17T04:41:00Z',
+    ),
+  ).toBe(1);
+  expect(
+    task('set', 'incident:actions-budget-quota-20261217', 'resolved'),
+  ).toBe(1);
+  expect(
+    task('note', 'incident:actions-budget-quota-20261217', 'builder note'),
+  ).toBe(1);
+
+  expect(
+    lead(
+      'incident',
+      'actions-budget-quota-20261217',
+      '--state',
+      'resolved',
+      '--resolved',
+      '2026-12-17T07:16:00Z',
+    ),
+  ).toBe(0);
+  expect(
+    current(paths).subjects['incident:actions-budget-quota-20261217'],
+  ).toMatchObject({
+    state: 'resolved',
+    fields: {
+      detected: '2026-12-17T04:40:00Z',
+      resolved_at: '2026-12-17T07:16:00Z',
+      outage_by: 'lead:69d7e7e6',
+    },
+  });
+});
+
+test('resolve accepts --answer other --text on choice asks and refuses invalid options or missing/extra --text', () => {
+  const { paths, task, as } = setup();
+  const lead = as('lead', '69d7e7e6');
+  // Option ID "other" is reserved on new choice asks.
+  expect(
+    task(
+      'decision',
+      'reserved-other',
+      '--for',
+      'owner',
+      '--question',
+      'Which approach?',
+      '--summary',
+      'Choose an approach for the package split.',
+      '--option',
+      '1: Keep separate',
+      '--option',
+      'other: Custom',
+    ),
+  ).toBe(1);
+
+  expect(
+    task(
+      'decision',
+      'pkg-split',
+      '--for',
+      'owner',
+      '--question',
+      'Keep packages separate?',
+      '--summary',
+      'Decide whether to keep separate packages or merge them before the freeze lifts.',
+      '--option',
+      '1: Keep separate',
+      '--option',
+      '2: Merge now',
+      '--recommend',
+      '1',
+      '--why',
+      'Avoids churn during the freeze.',
+    ),
+  ).toBe(0);
+
+  // Refuses an answer that is neither a listed option nor "other".
+  expect(lead('resolve', 'pkg-split', '--answer', '3')).toBe(1);
+  // Refuses --answer other without --text.
+  expect(lead('resolve', 'pkg-split', '--answer', 'other')).toBe(1);
+  // Refuses empty --text (Usage -> exit 2).
+  expect(
+    lead('resolve', 'pkg-split', '--answer', 'other', '--text', '   '),
+  ).toBe(2);
+  // Refuses --text with a regular option.
+  expect(lead('resolve', 'pkg-split', '--answer', '1', '--text', 'extra')).toBe(
+    1,
+  );
+  // Refuses --text on another verb (Usage -> exit 2).
+  expect(lead('note', 'ask:pkg-split', 'hi', '--text', 'nope')).toBe(2);
+  expect(current(paths).subjects['ask:pkg-split']?.state).toBe('open');
+
+  // Accepts --answer other --text "..." and records answer_text cleanly.
+  expect(
+    lead(
+      'resolve',
+      'pkg-split',
+      '--answer',
+      'other',
+      '--text',
+      'Keep separate until Wave 3 lands',
+      '--note',
+      'Revisit after Wave 3',
+    ),
+  ).toBe(0);
+  expect(current(paths).subjects['ask:pkg-split']).toMatchObject({
+    state: 'resolved',
+    fields: {
+      answer: 'other',
+      answer_text: 'Keep separate until Wave 3 lands',
+      answered_by: 'lead:69d7e7e6',
+    },
+  });
+  task.out.length = 0;
+  expect(task('show', 'ask:pkg-split')).toBe(0);
+  expect(task.out.join('\n')).toContain('Keep separate until Wave 3 lands');
 });

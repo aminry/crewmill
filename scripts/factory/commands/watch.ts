@@ -1,0 +1,695 @@
+import { join, resolve } from 'node:path';
+import process from 'node:process';
+import type { BudgetDeps } from '../actions-budget.ts';
+import { homedir } from 'node:os';
+import { commandPaths, type Command } from '../command-registry.ts';
+
+export default {
+  names: ['watch'],
+  usage: [
+    'crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)',
+    'crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)',
+    "crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)",
+  ],
+  async run(rest) {
+    const {
+      MAIN_HEALTH,
+      MAIN_SAFETY,
+      NOTICE_SETTINGS,
+      OPS_HOOKS,
+      PRODUCT,
+      installationJobPrefix,
+    } = await import('../project.ts');
+    const { readRoster, PRODUCT_DIR } = await import('../product.ts');
+    const { opsHookFailure, runOpsHook } = await import('../ops-hook.ts');
+    const { readReleaseFreezeAlerts } =
+      await import('../release-freeze-hook.ts');
+    const { readMergeFreeze, recordMergeFreeze } =
+      await import('../merge-freeze.ts');
+    const {
+      hardwareCommand,
+      hardwareHook,
+      hardwareOutput,
+      remindedBatteryHosts,
+    } = await import('../hardware-hook.ts');
+    const { jobLines, jobRestartHeld } = await import('../watch-jobs.ts');
+    const { FLEET_READINESS_ALERT, fleetReadinessLines } =
+      await import('../fleet-readiness-watch.ts');
+    const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
+      await import('../queued-runner-watch.ts');
+    const { sessionOwner, tellLiveBuilder, tellLiveSession } =
+      await import('../mergify-landed.ts');
+    const { queueDraftAlerts } = await import('../mergify-hook.ts');
+    const { watchQueueCommands } = await import('../queue-command.ts');
+    const { mainRevert, mainSafetyRevert } = await import('../main-revert.ts');
+    const {
+      headRunHold,
+      heavyRunHold,
+      mainCIRuns,
+      releaseHoldRuns,
+      releaseQueueLines,
+      safetyNetReleaseHold,
+    } = await import('../release-ci.ts');
+    const { nightlyPriorityLines } = await import('../nightly-admission.ts');
+    const { safetyGitHub } = await import('../main-safety-github.ts');
+    const { mainSafetyTick, mainSafetyAlerts } =
+      await import('../main-safety.ts');
+    const { readTestAreas } = await import('../main-health-areas.ts');
+    const { healthGitHub } = await import('../main-health-github.ts');
+    const { budgetIncidentLines, consequenceOf, holdRun, judgeRun } =
+      await import('../actions-budget.ts');
+    const { acknowledged } = await import('../watch-acks.ts');
+    const {
+      MAIN_RED_LABEL,
+      mainHealthAlerts,
+      mainHealthDisabled,
+      mainHealthTick,
+    } = await import('../main-health.ts');
+    const { resumeLimited } = await import('../limit-resume.ts');
+    const { sharedRoot } = await import('../log.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { readStoppedRoles } = await import('../seat-state.ts');
+    const { watchOperations } = await import('../watch-operations.ts');
+    const { readFactoryReleaseBlock } = await import('../watch-probes.ts');
+    const {
+      DECLARED_ROUTES,
+      isJobFresh,
+      notifyRoutes,
+      ownerRolesOf,
+      kindLines,
+      onlyKinds,
+      readJob,
+      withoutRouted,
+    } = await import('../watch-notify.ts');
+    const { declaredAlertLines } = await import('../declared-alerts.ts');
+    const { backupCheckoutLines } = await import('../backup.ts');
+    const { defaultScratchRoot, scratchRootLines } =
+      await import('../scratch.ts');
+    const { sendBehavior } = await import('../send.ts');
+    const { escalationLines } = await import('../escalate.ts');
+    const { queueOverdueReviews, reviewsEnabled } =
+      await import('../review-request.ts');
+    const { readyPulls } = await import('../ready-pulls.ts');
+    const { current } = await import('../state.ts');
+    const { decisionsSinceTurn } = await import('../decision-context.ts');
+    const { opsCheckout } = await import('../command-operations.ts');
+    const { stateWatchLines } = await import('../status-report.ts');
+    const paths = await commandPaths();
+    const ciProject = {
+      repo: PRODUCT.repo,
+      base: PRODUCT.base,
+      workflow: PRODUCT.workflows.ci,
+    };
+    const nightlyConfigured = OPS_HOOKS.scheduled.some(
+      ({ id, trigger }) =>
+        id === 'nightly-dispatch' && trigger === 'watch-tick',
+    );
+    const releasePriority = OPS_HOOKS.watchProbes.some(
+      ({ id }) => id === 'merge-freeze',
+    );
+    const freeze = (now: Date) => readMergeFreeze(paths.root, now);
+    // The Actions budget or artifact quota as one incident (actions-budget.ts).
+    const budgetDeps = (now: Date): BudgetDeps => ({
+      paths,
+      run: realRunner,
+      repo: PRODUCT.repo,
+      now,
+      consequence: consequenceOf(MAIN_HEALTH?.evidenceJob),
+      out: (line) =>
+        process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+    });
+    const budgetWatch = (now: Date) => {
+      const deps = budgetDeps(now);
+      return {
+        hold: (kind: string, id: number) => holdRun(deps, kind, id),
+        lines: () => budgetIncidentLines(deps),
+      };
+    };
+    const all = rest.includes('--all');
+    const only = rest[rest.indexOf('--only') + 1];
+    const now = new Date();
+    const state = current(paths);
+    const watchJobOnly = rest.includes('--watch-job');
+    const notify = rest.includes('--notify');
+    const onlySet =
+      rest.includes('--only') && only ? onlyKinds(only) : undefined;
+    let mergeWatchFailed = false;
+    // Asked before the state lines are built, and only while a train is green.
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has('train-green-unmerged')) &&
+      OPS_HOOKS.watchProbes.some(({ id }) => id === 'merge-freeze') &&
+      Object.values(state.subjects).some(
+        (subject) => subject.kind === 'train' && subject.state === 'green',
+      ) &&
+      !recordMergeFreeze(paths.root, now)
+    ) {
+      mergeWatchFailed = true;
+      process.stderr.write('Merge freeze watch hook failed\n');
+    }
+    let lines = watchJobOnly ? [] : stateWatchLines(paths, state, now, true);
+    const factoryReleaseBlock = watchJobOnly
+      ? null
+      : readFactoryReleaseBlock(sharedRoot(paths));
+    if (factoryReleaseBlock) {
+      const { installed, target, conclusion } = factoryReleaseBlock;
+      lines.push(
+        `INCIDENT factory-release-ci factory:${target} ${conclusion}-from-${installed.slice(0, 9)} 0`,
+      );
+    }
+    const nightly = {
+      now,
+      stateFile: join(paths.root, 'watch-nightly'),
+    };
+    // The root recycle gives its sessions, named as the recycle verb names it.
+    const scratch = () =>
+      scratchRootLines(process.env.FACTORY_SCRATCH ?? defaultScratchRoot(), {
+        uid: process.getuid!(),
+        home: homedir(),
+      });
+    let productWatchError: string | undefined;
+    const queueAlerts = () => {
+      const alerts = queueDraftAlerts(paths.root, now, state);
+      if (alerts === null) mergeWatchFailed = true;
+      return alerts ?? [];
+    };
+    let hardwareFailed = false;
+    const hardware = (recordReminder: boolean) =>
+      hardwareHook &&
+      ((externalAnswered: boolean, healthUrls: readonly string[] = []) => {
+        const result = hardwareCommand(paths.root, now, [
+          'watch',
+          String(recordReminder),
+          String(externalAnswered),
+          ...healthUrls,
+        ]);
+        const alerts = hardwareOutput(result);
+        if (alerts) return alerts;
+        hardwareFailed = true;
+        process.stderr.write(
+          `${opsHookFailure('Hardware watch hook failed', result.refusal)}\n`,
+        );
+        return [];
+      });
+    const backupCheckouts = () =>
+      backupCheckoutLines(join(paths.root, 'backup'));
+    const fleetReadinessHook = OPS_HOOKS.watchProbes.find(
+      (probe) => probe.id === 'fleet-readiness',
+    );
+    if (
+      fleetReadinessHook &&
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has(FLEET_READINESS_ALERT))
+    ) {
+      lines.push(
+        ...fleetReadinessLines({
+          hook: fleetReadinessHook,
+          repo: PRODUCT.repo,
+          now,
+          run: realRunner,
+          invoke: (hook, args) =>
+            runOpsHook(hook, opsCheckout, args, {
+              env: {},
+              timeoutMs: 5_000,
+              factoryHome: paths.root,
+            }),
+          note: (line) => process.stderr.write(`${line}\n`),
+        }),
+      );
+    }
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has('release-freeze-stale')) &&
+      OPS_HOOKS.watchProbes.some(({ id }) => id === 'release-freeze')
+    ) {
+      const alerts = readReleaseFreezeAlerts(paths.root, now);
+      if (alerts) lines.push(...alerts);
+      else {
+        mergeWatchFailed = true;
+        process.stderr.write('Release freeze watch hook failed\n');
+      }
+    }
+    const launchJobs = (scope: 'watch' | 'other' | 'all') =>
+      jobLines({
+        run: realRunner,
+        now,
+        uid: process.getuid!(),
+        agents: join(homedir(), 'Library/LaunchAgents'),
+        root: paths.root,
+        scope,
+      });
+    // --all is the manual diagnostic. The collector checks the watch job
+    // separately so a dead watch job cannot silence its own alert.
+    if (watchJobOnly) {
+      lines.push(...launchJobs('watch'));
+    } else if (all) {
+      const watchJob = readJob(join(paths.root, 'watch-job.json'));
+      const hwJobActive =
+        !onlySet &&
+        isJobFresh(watchJob, now) &&
+        !watchJob!.refused.some((key) => key.startsWith('hw-battery-acked '));
+      const productWatch = watchOperations(realRunner, nightly, {
+        all: true,
+        kinds: onlySet,
+        budget: budgetWatch(now),
+        hardware: hardware(
+          !notify &&
+            !hwJobActive &&
+            (!onlySet || onlySet.has('hw-battery-acked')),
+        ),
+      });
+      productWatchError = productWatch.error;
+      mergeWatchFailed ||= productWatch.bypassFailed;
+      lines.push(
+        ...productWatch.lines,
+        ...queueAlerts(),
+        ...scratch(),
+        ...backupCheckouts(),
+        ...launchJobs('all'),
+      );
+    }
+    // --push adds only the run probes, hardware probes and the scratch root
+    // (a job's, every 2 minutes).
+    else if (rest.includes('--push')) {
+      const productWatch = watchOperations(
+        realRunner,
+        { ...nightly, cacheMergeProofs: notify },
+        {
+          kinds: onlySet,
+          budget:
+            !onlySet ||
+            [
+              'actions-budget',
+              'review-gates-red',
+              'nightly-red',
+              'nightly-new-failure',
+              'main-push-red',
+              'main-revert',
+            ].some((kind) => onlySet.has(kind))
+              ? budgetWatch(now)
+              : undefined,
+          hardware: hardware(
+            !notify && (!onlySet || onlySet.has('hw-battery-acked')),
+          ),
+          fallback:
+            notify && (!onlySet || onlySet.has('main-revert'))
+              ? (failure) => {
+                  const roster = readRoster();
+                  const behavior = sendBehavior(process.env);
+                  return mainRevert({
+                    paths,
+                    scratch:
+                      process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+                    now,
+                    failure,
+                    run: realRunner,
+                    owner: (number, pull) =>
+                      sessionOwner(
+                        state.subjects[`pr:${number}`],
+                        roster,
+                        pull,
+                      ),
+                    notify: (role, message, session) =>
+                      tellLiveSession(
+                        realRunner,
+                        roster,
+                        role,
+                        message,
+                        behavior,
+                        { session, reloadUnarchived: true },
+                      ),
+                  });
+                }
+              : undefined,
+        },
+      );
+      productWatchError = productWatch.error;
+      mergeWatchFailed ||= productWatch.bypassFailed;
+      lines.push(
+        ...productWatch.lines,
+        ...(!onlySet || onlySet.has('queue-draft-no-ci') ? queueAlerts() : []),
+        ...scratch(),
+        ...(!onlySet || onlySet.has('job-failing') ? launchJobs('other') : []),
+        ...(!onlySet || onlySet.has('backup-checkout-skipped')
+          ? backupCheckouts()
+          : []),
+      );
+    }
+    if (releasePriority && !watchJobOnly && (all || rest.includes('--push'))) {
+      if (!onlySet || onlySet.has('release-runner-wait'))
+        lines.push(
+          ...releaseQueueLines(
+            realRunner,
+            ciProject,
+            mainCIRuns(realRunner, ciProject, 'workflow_dispatch'),
+            now,
+            {
+              perRun: NOTICE_SETTINGS.releaseRunnerWaitPerRun,
+              waitMin: NOTICE_SETTINGS.releaseRunnerWaitMin,
+              skipOwnHolders: NOTICE_SETTINGS.releaseRunnerWaitSkipOwnHolders,
+            },
+          ),
+        );
+      if (nightlyConfigured)
+        lines = nightlyPriorityLines(paths.root, now, lines);
+    }
+    const preserveKinds = new Set<string>();
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has(QUEUED_NO_RUNNER_KIND))
+    ) {
+      const queued = queuedRunnerWatch({
+        run: realRunner,
+        repo: PRODUCT.repo,
+        now,
+        checkoutDir: PRODUCT_DIR,
+        stateDir: notify ? paths.root : undefined,
+      });
+      lines.push(...queued.lines);
+      if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
+    }
+    if (
+      MAIN_HEALTH &&
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet ||
+        onlySet.has('main-green-overdue') ||
+        onlySet.has('main-health-pause-lifted'))
+    )
+      lines.push(...mainHealthAlerts(paths.root, now));
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has('main-safety-replay-failed'))
+    )
+      lines.push(...mainSafetyAlerts(paths.root, now));
+    // The project's own probes and the alerts it declares for them.
+    let declaredFailed = false;
+    if (!watchJobOnly && (all || rest.includes('--push'))) {
+      const declared = declaredAlertLines({
+        probes: OPS_HOOKS.watchProbes,
+        routes: DECLARED_ROUTES,
+        only: onlySet,
+        run: (probe, args, timeoutMs) =>
+          runOpsHook(probe, opsCheckout, args, {
+            // Like the scheduled hooks: a probe reads the project's own systems.
+            env: process.env,
+            factoryHome: paths.root,
+            // Its share of the pass's budget, well inside the 2-minute tick.
+            timeoutMs,
+          }),
+        describe: (error) => opsHookFailure('could not start', error),
+        root: resolve(paths.root),
+        now,
+      });
+      lines.push(...declared.lines);
+      for (const { id, kinds, reason } of declared.failed) {
+        declaredFailed = true;
+        // A failed read keeps the alerts' send times (no clear and resend).
+        for (const kind of kinds) preserveKinds.add(kind);
+        process.stderr.write(`Declared watch probe ${id} failed: ${reason}\n`);
+      }
+    }
+    // Causes a pass raised for the lead (escalate.ts). Only the routed job
+    // sends them, so each reaches the lead through one dedupe file; the
+    // lead's diagnostic shows them, and the stale-job fallback hands them back.
+    let escalationTexts = new Map<string, string>();
+    if (!watchJobOnly && (!onlySet || onlySet.has('escalate'))) {
+      const raised = escalationLines(paths, now);
+      lines.push(...raised.lines);
+      escalationTexts = raised.texts;
+    }
+    // The lead's diagnostic skips lines the regular watch has already routed.
+    if (!watchJobOnly && all && !onlySet) {
+      const watchJob = readJob(join(paths.root, 'watch-job.json'));
+      const watchPrefix = installationJobPrefix(sharedRoot(paths));
+      const holdWatchJobStale =
+        !isJobFresh(watchJob, now) &&
+        Boolean(watchPrefix) &&
+        jobRestartHeld(
+          {
+            run: realRunner,
+            uid: process.getuid!(),
+            root: paths.root,
+            now,
+          },
+          `${watchPrefix}watch`,
+          NOTICE_SETTINGS.collectorStaleRestartHoldMin,
+          {
+            kind: 'watch',
+            lastActivityMs: watchJob ? Date.parse(watchJob.at) : undefined,
+          },
+        );
+      lines = withoutRouted(lines, watchJob, now, holdWatchJobStale);
+    }
+    let queueWatchFailed = false;
+    if (
+      !watchJobOnly &&
+      notify &&
+      (only === 'routed' || !onlySet || onlySet.has('queue-command'))
+    ) {
+      // The regular watch tick owns acknowledgement retries. Manual reads never post.
+      let roster: ReturnType<typeof readRoster> | undefined;
+      queueWatchFailed = !watchQueueCommands({
+        paths,
+        run: realRunner,
+        now,
+        write: true,
+        owner: (number, pull) =>
+          sessionOwner(
+            state.subjects[`pr:${number}`],
+            (roster ??= readRoster()),
+            pull,
+          ),
+        notify: (role, message) =>
+          tellLiveSession(
+            realRunner,
+            (roster ??= readRoster()),
+            role,
+            message,
+            sendBehavior(process.env),
+          ),
+        notifyBuilder: (owner, message) =>
+          tellLiveBuilder(
+            realRunner,
+            (roster ??= readRoster()),
+            owner,
+            message,
+            sendBehavior(process.env),
+            { reloadUnarchived: true },
+          ),
+        out: (line) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      });
+    }
+    if (productWatchError) process.stderr.write(`${productWatchError}\n`);
+    // --only <kind,...> is a job's: just those kinds (--notify sends the routed ones).
+    const queuesReviews = notify && reviewsEnabled(paths);
+    lines = kindLines(lines, onlySet, queuesReviews);
+    if (notify) {
+      const state = current(paths);
+      if (queuesReviews)
+        lines = queueOverdueReviews(
+          paths,
+          state,
+          lines,
+          now,
+          (text) => process.stderr.write(text),
+          readyPulls(realRunner, paths.root),
+        );
+      const sent = notifyRoutes(lines, {
+        escalations: escalationTexts,
+        labels: (subject) => {
+          const labels = state.subjects[subject]?.fields.labels;
+          return Array.isArray(labels)
+            ? labels.filter((one): one is string => typeof one === 'string')
+            : [];
+        },
+        ownerRoles: (subject) => ownerRolesOf(state, subject),
+        acknowledged: acknowledged(paths.root, now),
+        deskContext: (id) =>
+          decisionsSinceTurn(realRunner, id, () => current(paths)),
+        run: realRunner,
+        now: new Date(),
+        stateFile: join(
+          paths.root,
+          watchJobOnly ? 'watch-self-notified.json' : 'watch-notified.json',
+        ),
+        jobFile: join(
+          paths.root,
+          watchJobOnly ? 'watch-self-job.json' : 'watch-job.json',
+        ),
+        roster: readRoster(),
+        stopped: readStoppedRoles(paths.root),
+        preserveKinds,
+        out: (line) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+      });
+      const remindedHosts = remindedBatteryHosts(sent);
+      if (remindedHosts.length) {
+        const result = hardwareCommand(paths.root, now, [
+          'remind',
+          ...remindedHosts,
+        ]);
+        if (result.code !== 0) {
+          hardwareFailed = true;
+          process.stderr.write(
+            `${opsHookFailure('Hardware reminder hook failed', result.refusal)}\n`,
+          );
+        }
+      }
+      if (!watchJobOnly)
+        resumeLimited({
+          run: realRunner,
+          now: new Date(),
+          root: paths.root,
+          env: process.env,
+          out: (line) =>
+            process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+        });
+      if (!watchJobOnly && rest.includes('--push') && only === 'routed') {
+        const roster = readRoster();
+        const behavior = sendBehavior(process.env);
+        try {
+          // One read of the base's dispatches serves both holds in this pass.
+          let dispatched: ReturnType<typeof mainCIRuns> | undefined;
+          const baseDispatches = () =>
+            (dispatched ??= mainCIRuns(
+              realRunner,
+              ciProject,
+              'workflow_dispatch',
+            ));
+          mainSafetyTick({
+            paths,
+            now: new Date(),
+            github: safetyGitHub(realRunner, PRODUCT_DIR),
+            settings: MAIN_SAFETY,
+            releaseHold: () =>
+              safetyNetReleaseHold({
+                root: paths.root,
+                now: new Date(),
+                releasePriority,
+                freeze: () => freeze(new Date()),
+                runs: () =>
+                  releaseHoldRuns(realRunner, ciProject, baseDispatches()),
+              }),
+            fullRunHold: (head) => {
+              const runs = [
+                ...(baseDispatches() ?? []),
+                ...(mainCIRuns(realRunner, ciProject, 'schedule') ?? []),
+              ];
+              return (
+                heavyRunHold(runs, 'safety-net') ??
+                headRunHold(
+                  [
+                    ...runs,
+                    ...(mainCIRuns(realRunner, ciProject, 'push') ?? []),
+                  ],
+                  head,
+                )
+              );
+            },
+            owner: (number, pull) =>
+              sessionOwner(state.subjects[`pr:${number}`], roster, pull),
+            held: (id) => holdRun(budgetDeps(new Date()), 'safety-net', id),
+            revert: (landing, passedLater) =>
+              mainSafetyRevert({
+                paths,
+                scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
+                now: new Date(),
+                landing,
+                run: realRunner,
+                passedLater,
+                owner: (number, pull) =>
+                  sessionOwner(state.subjects[`pr:${number}`], roster, pull),
+                notify: (role, message, session) =>
+                  tellLiveSession(realRunner, roster, role, message, behavior, {
+                    session,
+                    reloadUnarchived: true,
+                  }),
+              }),
+            notify: (role, message, session) =>
+              tellLiveSession(realRunner, roster, role, message, behavior, {
+                session,
+                reloadUnarchived: true,
+              }),
+            out: (line) =>
+              process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+          });
+        } catch (error) {
+          process.stderr.write(
+            `Main CI safety-net tick failed: ${String(error).split('\n')[0]}\n`,
+          );
+        }
+        if (MAIN_HEALTH) {
+          try {
+            mainHealthTick({
+              paths,
+              now: new Date(),
+              github: healthGitHub(
+                realRunner,
+                {
+                  ...ciProject,
+                  checkout: PRODUCT_DIR,
+                  flakyLabels: [PRODUCT.labels.flaky],
+                  bugLabel: PRODUCT.labels.bug,
+                  mainRedLabel: MAIN_RED_LABEL,
+                  standingLabels: MAIN_HEALTH.standingLabels ?? [],
+                },
+                MAIN_HEALTH,
+                new Date(),
+                (id) => judgeRun(budgetDeps(new Date()), id),
+              ),
+              labels: {
+                mainRed: MAIN_RED_LABEL,
+                trainPriority: PRODUCT.labels.trainPriority,
+              },
+              readAreas: OPS_HOOKS.testAreas
+                ? () => readTestAreas(OPS_HOOKS.testAreas!, opsCheckout)
+                : undefined,
+              out: (line) =>
+                process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+            });
+          } catch (error) {
+            process.stderr.write(
+              `Main health tick failed: ${String(error).split('\n')[0]}\n`,
+            );
+          }
+        } else {
+          try {
+            mainHealthDisabled(paths, new Date());
+          } catch (error) {
+            process.stderr.write(
+              `Main health resume failed: ${String(error).split('\n')[0]}\n`,
+            );
+          }
+        }
+      }
+    } else {
+      // A NOTE says why a line is absent: it must not wake the schedule.
+      if (all) lines = lines.filter((line) => !line.startsWith('NOTE '));
+      if (
+        all &&
+        !lines.length &&
+        !hardwareFailed &&
+        !productWatchError &&
+        !mergeWatchFailed &&
+        !queueWatchFailed &&
+        !declaredFailed
+      )
+        lines.push('OK');
+      for (const line of lines) process.stdout.write(`${line}\n`);
+    }
+    return hardwareFailed ||
+      productWatchError ||
+      mergeWatchFailed ||
+      queueWatchFailed ||
+      declaredFailed
+      ? 1
+      : 0;
+  },
+} satisfies Command;

@@ -36,6 +36,10 @@ import {
 import { writeFixture } from '../fixture.ts';
 import { OwnerDevices } from '../src/owner-devices.ts';
 import { makeAssertion, makeKey, ORIGIN, RP_ID } from './passkey-fixture.ts';
+import type {
+  ProjectLogOperation,
+  ProjectLogResult,
+} from './project-log-process.ts';
 
 const entry = join(import.meta.dirname, '../server.ts');
 const children: ChildProcess[] = [];
@@ -106,6 +110,43 @@ async function start(
   await expect.poll(output, { timeout: 10_000 }).toMatch(addresses);
   const [, url, tailnet] = addresses.exec(output())!;
   return { output, url: url!, tailnet: `http://${tailnet}/` };
+}
+
+/** Reuse the project's configured process for sequential log inspections. */
+function startProjectLogInspector(env: NodeJS.ProcessEnv) {
+  const child = fork(join(import.meta.dirname, 'project-log-process.ts'), {
+    cwd: env.FACTORY_PRODUCT_DIR,
+    env,
+    execArgv: [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+    ],
+    stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+  });
+  children.push(child);
+  return async <T extends ProjectLogOperation>(operation: T) => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const reply = once(child, 'message', options);
+    const disconnected = once(child, 'disconnect', options).then(() => {
+      throw new Error('Project log inspector disconnected');
+    });
+    const sent = new Promise<void>((resolve, reject) => {
+      child.send(operation, (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    try {
+      const [[result]] = await Promise.all([
+        Promise.race([reply, disconnected]),
+        sent,
+      ]);
+      return result as ProjectLogResult<T>;
+    } finally {
+      controller.abort();
+    }
+  };
 }
 
 test('serves each enabled project of a registry from its own home, the first by default', async () => {
@@ -189,8 +230,8 @@ test('a request after a long blocking command does not reuse a connection the se
     const [chunk] = (await once(child.stdout!, 'data')) as [Buffer];
     const target = `http://127.0.0.1:${Number(chunk.toString())}/`;
     expect((await post(target, 'first', {})).status).toBe(200);
-    // Stop this process reading the server's close, as `doctor()` and
-    // `state()` do, for longer than the idle timeout.
+    // Stop this process reading the server's close, as the synchronous Git
+    // fixture commands do, for longer than the idle timeout.
     execFileSync('sleep', ['3.5']);
     expect((await post(target, 'second', {})).status).toBe(200);
   } finally {
@@ -421,9 +462,8 @@ if (verb === 'ls') {
     TEST_KEY_REPO: keyRepo,
     TEST_NOTICES: notices,
   };
-  const moduleUrl = (file: string) =>
-    JSON.stringify(new URL(`../../${file}`, import.meta.url).href);
-  const projects = registry.projects.map((entry, index) => {
+  const projects = [];
+  for (const [index, entry] of registry.projects.entries()) {
     const scoped = projectEnv(registry, home, entry, env);
     const paths = factoryPaths(scoped);
     const { asker, desk, role, row } = sessions[index]!;
@@ -454,36 +494,18 @@ if (verb === 'ls') {
 | ${row} | ${asker} |
 `,
     );
-    const run = (expression: string) =>
-      JSON.parse(
-        execFileSync(
-          process.execPath,
-          [
-            '--disable-warning=ExperimentalWarning',
-            '--experimental-strip-types',
-            '--input-type=module',
-            '--eval',
-            `import { factoryPaths } from ${moduleUrl('log.ts')};
-       import { current, writeSnapshot } from ${moduleUrl('state.ts')};
-       import { runDoctor } from ${moduleUrl('doctor.ts')};
-       const paths = factoryPaths();
-       console.log(JSON.stringify(${expression}));`,
-          ],
-          { cwd: scoped.FACTORY_PRODUCT_DIR, env: scoped, encoding: 'utf8' },
-        ).trim(),
-      );
-    run('writeSnapshot(paths)');
-    return {
+    const run = startProjectLogInspector(scoped);
+    await run('snapshot');
+    projects.push({
       ...entry,
       paths,
       original,
       asker,
       desk,
-      state: () => run('current(paths)') as FactoryState,
-      doctor: () =>
-        run('runDoctor({ paths })') as { ok: boolean; lines: string[] },
-    };
-  });
+      state: () => run('state'),
+      doctor: () => run('doctor'),
+    });
+  }
   const server = await start(home, shopProduct, tailnetSettings, env);
   const challenge = async (project: string, fields = answerAsk) => {
     const result = await post(
@@ -537,8 +559,10 @@ test('binds owner proofs to the repository even for the same ask and log instanc
 
   // Independently fold in Shop, whose matching ask has the same log line.
   appendFileSync(t.shop.paths.log, resolved + '\n');
-  expect(t.shop.state().subjects['ask:shipping-policy']?.state).toBe('open');
-  expect(t.shop.doctor().lines.join('\n')).toContain(
+  expect((await t.shop.state()).subjects['ask:shipping-policy']?.state).toBe(
+    'open',
+  );
+  expect((await t.shop.doctor()).lines.join('\n')).toContain(
     'passkey proof does not belong to this repository',
   );
   proof.fields.passkey.repository = 'acme/shop';
@@ -546,11 +570,13 @@ test('binds owner proofs to the repository even for the same ask and log instanc
     t.shop.paths.log,
     t.shop.original + JSON.stringify(proof) + '\n',
   );
-  expect(t.shop.state().subjects['ask:shipping-policy']?.state).toBe('open');
-  expect(t.shop.doctor().lines.join('\n')).toContain(
+  expect((await t.shop.state()).subjects['ask:shipping-policy']?.state).toBe(
+    'open',
+  );
+  expect((await t.shop.doctor()).lines.join('\n')).toContain(
     'clientDataJSON challenge mismatch',
   );
-  expect(t.blog.doctor().ok).toBe(true);
+  expect((await t.blog.doctor()).ok).toBe(true);
 });
 
 test('writes and notifies under each project’s own roles, team and snapshot', async () => {
@@ -671,8 +697,8 @@ test('signs and verifies an independent removal checkpoint for both project logs
     },
   ]);
   for (const project of [t.shop, t.blog]) {
-    expect(project.doctor().ok).toBe(true);
-    expect(project.state().subjects['ask:shipping-policy']?.state).toBe(
+    expect((await project.doctor()).ok).toBe(true);
+    expect((await project.state()).subjects['ask:shipping-policy']?.state).toBe(
       'resolved',
     );
   }
@@ -686,7 +712,9 @@ test('signs and verifies an independent removal checkpoint for both project logs
       })
     ).status,
   ).toBe(403);
-  expect(t.shop.state().subjects['ask:shop-follow-up']?.state).toBe('open');
+  expect((await t.shop.state()).subjects['ask:shop-follow-up']?.state).toBe(
+    'open',
+  );
 
   const cleanBlog = readFileSync(t.blog.paths.log, 'utf8');
   appendFileSync(
@@ -701,16 +729,16 @@ test('signs and verifies an independent removal checkpoint for both project logs
       fields: { question: 'Later question', for: 'owner', answer_kind: 'ack' },
     }) + '\n',
   );
-  expect(t.blog.doctor().ok).toBe(true);
-  expect(t.blog.state().subjects['ask:later']?.state).toBe('open');
+  expect((await t.blog.doctor()).ok).toBe(true);
+  expect((await t.blog.state()).subjects['ask:later']?.state).toBe('open');
   writeFileSync(
     t.blog.paths.log,
     cleanBlog.replace('shipping policy', 'shipping method'),
   );
-  expect(t.blog.doctor().lines.join('\n')).toContain(
+  expect((await t.blog.doctor()).lines.join('\n')).toContain(
     'revocation log checkpoint does not match',
   );
-  expect(t.shop.doctor().ok).toBe(true);
+  expect((await t.shop.doctor()).ok).toBe(true);
 });
 
 const bundledFont = readFileSync(

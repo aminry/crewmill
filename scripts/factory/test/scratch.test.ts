@@ -1,4 +1,9 @@
-import { exposeGit } from './project-fixture.ts';
+import {
+  defaultProjectYaml,
+  exposeGit,
+  fixtureGit,
+  writeProjectYaml,
+} from './project-fixture.ts';
 // Real folders in a temporary tree: the scratch root is made with its marker
 // and trusted only while it is exactly that.
 import { execFileSync } from 'node:child_process';
@@ -29,10 +34,14 @@ import {
 } from '../scratch.ts';
 import { FACTORY_PATHS } from '../project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { exampleProjectCheckout } from '../../testing/example-project.ts';
 
 const oldRoot = '.cache/shop-scratch';
 const oldMarker = '.shop-factory-scratch-root';
 const uid = process.getuid!();
+const legacyMarkerText =
+  'Acme Shop factory scratch root.\n' +
+  'The scratch sweep deletes unused folders directly inside this one, and nothing outside it. Remove this file and the sweep refuses to look here.\n';
 
 function setup() {
   const base = realpathSync(testTempDir('scratch-'));
@@ -69,7 +78,7 @@ describe('the factory scratch root', () => {
     const t = setup();
     const legacyRoot = join(t.home, oldRoot);
     mkdirSync(legacyRoot, { recursive: true, mode: 0o700 });
-    writeFileSync(join(legacyRoot, oldMarker), MARKER_TEXT);
+    writeFileSync(join(legacyRoot, oldMarker), legacyMarkerText);
     writeFileSync(join(legacyRoot, 'existing-work'), 'keep');
     expect(rootFault(legacyRoot, t.check)).toBeNull();
     expect(ensureScratchRoot(legacyRoot, t.check)).toEqual({
@@ -91,6 +100,20 @@ describe('the factory scratch root', () => {
     writeFileSync(join(older, oldMarker), MARKER_TEXT);
     expect(rootFault(older, t.check)).toBe(
       'the scratch root has no marker file',
+    );
+  });
+
+  test.each([
+    legacyMarkerText.replace('Acme Shop', ''),
+    legacyMarkerText.replace('Acme Shop', 'Acme\nShop'),
+    legacyMarkerText.replace('unused folders', 'all folders'),
+    `${legacyMarkerText}\n`,
+  ])('rejects an altered legacy marker (%j)', (text) => {
+    const t = setup();
+    mkdirSync(t.root, { recursive: true, mode: 0o700 });
+    writeFileSync(join(t.root, MARKER), text);
+    expect(rootFault(t.root, t.check)).toBe(
+      'the scratch root’s marker is not the factory’s',
     );
   });
 
@@ -378,6 +401,39 @@ describe('the watcher’s line for a root recycle would refuse', () => {
         },
       ),
     );
+
+  test.each(['new', 'legacy'] as const)(
+    'two projects share a %s marker',
+    (kind) => {
+      const t = setup();
+      const secondProject = exampleProjectCheckout(join(t.base, 'blog'));
+      writeProjectYaml(
+        secondProject,
+        defaultProjectYaml().replace('name: Acme Shop', 'name: Acme Blog'),
+      );
+      fixtureGit(secondProject, 'commit', '-am', 'Name the second project');
+      fixtureGit(
+        secondProject,
+        'update-ref',
+        'refs/remotes/origin/main',
+        'HEAD',
+      );
+      const marker = join(t.root, MARKER);
+      if (kind === 'legacy') {
+        mkdirSync(t.root, { recursive: true, mode: 0o700 });
+        writeFileSync(marker, legacyMarkerText);
+      }
+      expect(ensureScratchRoot(t.root, t.check)).toEqual({ root: t.root });
+      const before = readFileSync(marker, 'utf8');
+      expect(before).toBe(kind === 'legacy' ? legacyMarkerText : MARKER_TEXT);
+      if (kind === 'new')
+        expect(before.split('\n')[0]).toBe('Crewmill scratch root.');
+      expect(
+        runWatch(t, ['--all'], { FACTORY_PRODUCT_DIR: secondProject }),
+      ).toBe('OK\n');
+      expect(readFileSync(marker, 'utf8')).toBe(before);
+    },
+  );
 
   test('the watch job’s command prints it, for the root recycle takes', () => {
     const t = setup();

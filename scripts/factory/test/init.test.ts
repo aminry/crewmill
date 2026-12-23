@@ -1,4 +1,11 @@
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -44,6 +51,8 @@ function setup(edit: (config: ProjectFile) => void = () => {}) {
     existingSession: false,
     multipleDrafts: false,
     malformedSessions: false,
+    /** Runs after each real Git command, with its arguments. */
+    afterGit: (() => {}) as (args: string[]) => void,
   };
   const calls: { command: string; args: string[] }[] = [];
   const out: string[] = [];
@@ -55,12 +64,15 @@ function setup(edit: (config: ProjectFile) => void = () => {}) {
   });
   const run: Runner = (command, args, options) => {
     calls.push({ command, args });
-    if (command === 'git')
-      return realRunner(
+    if (command === 'git') {
+      const result = realRunner(
         command,
         args.map((arg) => (arg === url ? `file://${remote}` : arg)),
         options,
       );
+      state.afterGit(args);
+      return result;
+    }
     if (command === 'gh')
       return success(
         args.some((arg) => arg.startsWith(`repos/${repo}/pulls?`))
@@ -225,6 +237,13 @@ test.each([
     'valid regular expression',
   ],
   [
+    'a field this factory version does not know',
+    (config: ProjectFile) => {
+      Object.assign(config.task, { misspeltField: true });
+    },
+    'project.task contains an unknown field',
+  ],
+  [
     'a different product repo',
     (config: ProjectFile) => {
       config.product.repo = 'example/other';
@@ -253,8 +272,54 @@ test('refuses if the fetched head differs from the reported draft head', () => {
   const t = setup();
   t.state.draft = true;
   t.pr.head = 'a'.repeat(40);
-  expect(factoryInit([repo], t.deps)).toBe(1);
+  expect(factoryInit([repo], t.deps), t.err.join('\n')).toBe(1);
   expect(t.err.join('\n')).toContain('head moved during validation');
+});
+
+test('says why Git could not fetch the onboarding PR head', () => {
+  const t = setup();
+  t.state.draft = true;
+  fixtureGit(t.remote, 'update-ref', '-d', 'refs/pull/3/head');
+  expect(factoryInit([repo], t.deps)).toBe(1);
+  expect(t.err).toEqual([
+    "crewmill init: Could not fetch the onboarding PR head. Git said: fatal: couldn't find remote ref refs/pull/3/head",
+  ]);
+});
+
+// A folder whose entries cannot be removed: what a child process still
+// writing in the validation repository can leave rmSync with.
+function stickAfterFetch(t: ReturnType<typeof setup>) {
+  t.state.afterGit = (args) => {
+    if (!args.includes('fetch')) return;
+    const stuck = join(args[args.indexOf('-C') + 1], 'stuck');
+    mkdirSync(stuck);
+    writeFileSync(join(stuck, 'entry'), '');
+    chmodSync(stuck, 0o500);
+  };
+}
+
+test('reports the validation error, not a failed removal of the validation repository', () => {
+  const t = setup();
+  t.state.draft = true;
+  t.pr.head = 'a'.repeat(40);
+  stickAfterFetch(t);
+  expect(factoryInit([repo], t.deps)).toBe(1);
+  expect(t.err).toHaveLength(1);
+  expect(t.err[0]).toMatch(
+    /^crewmill init: The onboarding PR head moved during validation\. Run init again\. \(left \/\S+\/validate-\w+ behind\)$/,
+  );
+});
+
+test('fails a valid draft whose validation repository cannot be removed', () => {
+  const t = setup();
+  t.state.draft = true;
+  stickAfterFetch(t);
+  expect(factoryInit([repo], t.deps)).toBe(1);
+  expect(t.out.at(-1)).toMatch(/^Onboarding draft /);
+  expect(t.err).toHaveLength(1);
+  expect(t.err[0]).toMatch(
+    /^crewmill init: Could not remove the scratch folder \/\S+\/validate-\w+: E[A-Z]+$/,
+  );
 });
 
 test('validates the argument before loading installed project settings or running child commands', () => {

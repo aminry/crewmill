@@ -6,6 +6,7 @@ import { assignRoster, type PaseoAgent } from './roster.ts';
 import { json, type Runner } from './runner.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
 import {
+  initSeatState,
   rosterLockPath,
   seatStateLockPath,
   rosterPath,
@@ -14,7 +15,6 @@ import {
 } from './seat-state.ts';
 import { commandRole, ROLE_LABEL } from './send.ts';
 import { current } from './state.ts';
-import { installationTeams } from './project-command.ts';
 
 export function seatCommand(
   paths: Paths,
@@ -29,7 +29,7 @@ export function seatCommand(
   const rosterFile = rosterPath(paths.root);
   const lead =
     readRoster(rosterFile)?.lead ??
-    (action === 'import'
+    (action === 'import' || action === 'init'
       ? current(paths).subjects['agent:lead']?.fields.agent
       : undefined);
   const fromOwnerShell = !caller && !env.FACTORY_AGENT_ROLE;
@@ -39,6 +39,17 @@ export function seatCommand(
   ) {
     out('crewmill seat: use the owner shell or current lead session');
     return 2;
+  }
+  if (action === 'init' && args.length === 1) {
+    ensureRoot(paths);
+    return withLock(seatStateLockPath(paths.root), () => {
+      out(
+        initSeatState(paths.root)
+          ? 'initialized private factory seat state'
+          : 'private factory seat state is already initialized',
+      );
+      return 0;
+    });
   }
   if (
     (action === 'import' || action === 'pointers') &&
@@ -68,13 +79,7 @@ export function seatCommand(
         '--json',
         '--background',
       ]);
-      assignRoster(
-        paths.root,
-        role,
-        third,
-        agents,
-        role === 'lead' ? installationTeams(env) : undefined,
-      );
+      assignRoster(paths.root, role, third, agents);
       out(`assigned ${role} in the private factory roster`);
       return 0;
     });
@@ -102,7 +107,7 @@ export function seatCommand(
     return 0;
   }
   out(
-    'usage: crewmill seat stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | import|pointers <legacy-program>',
+    'usage: crewmill seat init | stop|start <role> --reason <reason> | assign <lead|g5|g6> <session> | import|pointers <legacy-program>',
   );
   return 2;
 }

@@ -58,6 +58,7 @@ const homes = registry
   ? registered.map((entry) => ({
       id: entry.id,
       home: projectHome(installation, entry),
+      repo: entry.repo,
       repository: entry.repo.toLowerCase(),
       env: projectEnv(registry, installation, entry, process.env),
     }))
@@ -65,6 +66,7 @@ const homes = registry
       {
         id: '',
         home: installation,
+        repo: PRODUCT_REPO,
         repository: PRODUCT_REPO.toLowerCase(),
         env: {
           ...process.env,
@@ -107,7 +109,7 @@ const alerts = config.tailnetHost
 
 const answerProcesses: ProjectAnswers[] = [];
 const projects: DashboardProject[] = homes.map(
-  ({ id, home, repository, env }) => {
+  ({ id, home, repo, repository, env }) => {
     const paths = factoryPaths({ FACTORY_HOME: home });
     const answers = config.tailnetOrigin
       ? new ProjectAnswers(config.tailnetOrigin, repository, env)
@@ -119,6 +121,9 @@ const projects: DashboardProject[] = homes.map(
         statePath: paths.state,
         logPath: paths.log,
         timeZone: config.timeZone,
+        repository: repo,
+        tailnetOrigin: config.tailnetOrigin,
+        ...(registry ? { project: id } : {}),
         now: fixed === undefined ? undefined : () => fixed,
         truthPath: join(home, 'truth-latest.json'),
       }),
@@ -141,6 +146,7 @@ try {
 const dashboard = createDashboard({
   alerts,
   projects,
+  tailnetOrigin: config.tailnetOrigin,
   // Owner devices are shared by every project in the installation.
   ownerDevices: config.tailnetOrigin
     ? new OwnerDevices({

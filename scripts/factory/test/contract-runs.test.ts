@@ -1,0 +1,1989 @@
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { beforeEach, describe, expect, test } from 'vitest';
+import {
+  CONTRACT_RUNS_LOGS,
+  CONTRACT_RUNS_SWITCH,
+  contractBuildEnv,
+  contractPlan,
+  contractProblem,
+  contractRuns,
+  emptyContractState,
+  FORK_READS_PER_PASS,
+  FORK_TRACK_LIMIT,
+  contractForksLine,
+  stateFile,
+  isQueueDraft,
+  listOpenPulls,
+  trackedForks,
+  lockedPass,
+  batchPlan,
+  FORK_BATCH,
+  contractTick,
+  PULL_HEADS_PER_PASS,
+  pairRefs,
+  readContractState,
+  unaffecting,
+  workItems,
+  type ContractTarget,
+  type Lane,
+  type OpenPull,
+} from '../contract-runs.ts';
+import { targetsOf } from '../contract-targets.ts';
+import { forkReleaseBody } from '../fork-release.ts';
+import { FACTORY } from '../project.ts';
+import type { Runner } from '../runner.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+
+const sha = (digit: string) => digit.repeat(40);
+const HEAD = sha('a');
+const MERGE = sha('b');
+const MAIN = sha('c');
+const PROJECT = sha('d');
+const PAIRED = sha('f');
+const OLD_HEAD = sha('8');
+const BOT = { login: 'app/mergify', is_bot: true };
+const DRAFT_TITLE = (member: number) =>
+  `merge queue: batch chipper-chocolat checking #${member} on main (d7f0496)`;
+const REPO = 'owner/factory';
+const SECRET_NAME = 'secret-project';
+
+const targets: ContractTarget[] = [
+  {
+    context: 'Contract: project 1',
+    repo: `owner/${SECRET_NAME}`,
+    url: `https://github.com/owner/${SECRET_NAME}.git`,
+  },
+];
+
+const pull = (overrides: Partial<OpenPull> = {}): OpenPull => ({
+  number: 7,
+  headRefOid: HEAD,
+  headRefName: 'feature',
+  isDraft: false,
+  isCrossRepository: false,
+  body: '',
+  updatedAt: '2026-12-23T10:00:00Z',
+  ...overrides,
+});
+
+/** The pull requests as GitHub's REST list gives them, a hundred a page. */
+function restPages(pulls: readonly OpenPull[]) {
+  const rest = pulls.map((one) => ({
+    number: one.number,
+    draft: one.isDraft,
+    title: one.title ?? '',
+    body: one.body,
+    updated_at: one.updatedAt,
+    created_at: one.createdAt ?? one.updatedAt,
+    user: one.author?.is_bot
+      ? {
+          login: `${one.author.login!.replace(/^app\//, '')}[bot]`,
+          type: 'Bot',
+        }
+      : { login: one.author?.login ?? 'owner', type: 'User' },
+    head: {
+      sha: one.headRefOid,
+      ref: one.headRefName,
+      repo: one.isCrossRepository
+        ? { full_name: 'someone/fork' }
+        : { full_name: REPO },
+    },
+  }));
+  const pages = [];
+  for (let at = 0; at < rest.length; at += 100)
+    pages.push(rest.slice(at, at + 100));
+  return pages.length ? pages : [[]];
+}
+
+interface World {
+  /** GitHub cannot list the open pull requests. */
+  listDown?: boolean;
+  /** `git ls-remote` finds no merge-queue branch. */
+  noQueueBranches?: boolean;
+  /** `git ls-remote` cannot look for the merge-queue branches. */
+  queueBranchesFail?: boolean;
+  pulls: OpenPull[];
+  files: Record<number, string[]>;
+  calls: { command: string; args: string[]; env?: NodeJS.ProcessEnv }[];
+  testCode: number;
+  /** What GitHub's merge ref of a pull request has as its second parent. */
+  mergedHead?: string;
+  refuseStatus?: boolean;
+  pairFork?: boolean;
+  pairedMerged?: string;
+  /** `git cat-file commit` of a queue draft's commits, by SHA. */
+  draftCommits?: Record<string, string>;
+  projectUnreadable?: boolean;
+  baseUnlisted?: boolean;
+  mergedHeadOf?: (ref: string) => string;
+  /** A pull request's comments: G6's verdicts and the lead's fork releases. */
+  comments?: Record<number, { user: { login: string }; body: string }[]>;
+  commentsDown?: boolean;
+  /** What `gh pr view` says of a queue draft's member outside the list. */
+  members?: Record<
+    number,
+    { state: string; body?: string; isCrossRepository?: boolean }
+  >;
+  /** `gh pr view` of a member fails as a rate limit or the network does. */
+  memberViewDown?: boolean;
+  /** `gh pr view`'s raw answer for a member, in place of `members`. */
+  memberAnswer?: string;
+}
+let world: World;
+let factoryRef = '';
+let root: string;
+let scratch: string;
+
+const run: Runner = (command, args, options) => {
+  world.calls.push({
+    command,
+    args,
+    ...(options?.env ? { env: options.env } : {}),
+  });
+  const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+  if (
+    command === 'gh' &&
+    args[0] === 'api' &&
+    args.some((arg) => arg.startsWith(`repos/${REPO}/pulls?state=open`))
+  ) {
+    if (world.listDown) return { code: 1, stdout: '', stderr: 'HTTP 502' };
+    // As gh does: one page without --paginate, and each page's own array,
+    // one after another, without --slurp.
+    const pages = restPages(world.pulls);
+    if (!args.includes('--paginate')) return ok(JSON.stringify(pages[0]));
+    if (!args.includes('--slurp'))
+      return ok(pages.map((page) => JSON.stringify(page)).join(''));
+    return ok(JSON.stringify(pages));
+  }
+  if (
+    command === 'gh' &&
+    args[0] === 'pr' &&
+    args[1] === 'view' &&
+    args.at(-1) === 'state,body,isCrossRepository'
+  ) {
+    if (world.memberViewDown)
+      return { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' };
+    if (world.memberAnswer !== undefined) return ok(world.memberAnswer);
+    const member = world.members?.[Number(args[2])];
+    return member
+      ? ok(JSON.stringify(member))
+      : {
+          code: 1,
+          stdout: '',
+          stderr: `GraphQL: Could not resolve to a PullRequest with the number of ${args[2]}. (repository.pullRequest)`,
+        };
+  }
+  if (command === 'gh' && args[0] === 'pr' && args[1] === 'view')
+    return ok(
+      JSON.stringify({
+        isCrossRepository: world.pairFork ?? false,
+        headRefOid: PAIRED,
+        state: 'OPEN',
+      }),
+    );
+  const comments = /issues\/(\d+)\/comments/.exec(args.join(' '));
+  if (command === 'gh' && args[0] === 'api' && comments && world.commentsDown)
+    return { code: 1, stdout: '', stderr: 'HTTP 502' };
+  if (command === 'gh' && args[0] === 'api' && comments)
+    return ok(JSON.stringify([world.comments?.[Number(comments[1])] ?? []]));
+  if (command === 'gh' && args[0] === 'api' && args.includes('--paginate')) {
+    const number = Number(/pulls\/(\d+)\/files/.exec(args.join(' '))?.[1]);
+    return ok((world.files[number] ?? ['scripts/factory/x.ts']).join('\n'));
+  }
+  if (command === 'gh' && args[0] === 'api')
+    return world.refuseStatus
+      ? { code: 1, stdout: '', stderr: 'HTTP 502' }
+      : ok('{}');
+  if (command === 'git') {
+    if (args[0] === 'ls-remote' && args[1] === '--')
+      return world.baseUnlisted
+        ? { code: 2, stdout: '', stderr: '' }
+        : ok(`${MAIN}\trefs/heads/main\n`);
+    if (args.includes('refs/heads/mergify/merge-queue/*'))
+      return world.queueBranchesFail
+        ? { code: 128, stdout: '', stderr: 'unreachable' }
+        : ok(
+            world.noQueueBranches
+              ? ''
+              : `${HEAD}\trefs/heads/mergify/merge-queue/a\n`,
+          );
+    if (args.includes('ls-remote') && world.projectUnreadable)
+      return { code: 128, stdout: '', stderr: 'unreachable' };
+    if (args.includes('ls-remote'))
+      return ok(`ref: refs/heads/trunk\tHEAD\n${PROJECT}\tHEAD\n`);
+    if (
+      args.includes('fetch') &&
+      args.includes(`https://github.com/${REPO}.git`)
+    )
+      factoryRef = args.at(-1)!;
+    if (args.at(-1) === 'FETCH_HEAD' && args.includes('rev-parse'))
+      return ok(
+        `${factoryRef === 'refs/heads/main' ? MAIN : factoryRef.endsWith('/head') ? HEAD : MERGE}\n`,
+      );
+    if (args.at(-1) === 'refs/remotes/origin/trunk^2')
+      return ok(`${world.pairedMerged ?? PAIRED}\n`);
+    if (args.at(-1) === 'FETCH_HEAD^2')
+      return ok(
+        `${world.mergedHeadOf?.(factoryRef) ?? world.mergedHead ?? HEAD}\n`,
+      );
+    if (args.includes('cat-file')) {
+      const raw = world.draftCommits?.[args.at(-1)!];
+      return raw === undefined
+        ? { code: 128, stdout: '', stderr: 'not a valid object' }
+        : ok(raw);
+    }
+    if (args.at(-1) === 'HEAD' && args.includes('rev-parse'))
+      return ok(`${PROJECT}\n`);
+    return ok();
+  }
+  if (command === 'bash') return ok('Staged 2 contract files.');
+  if (command === 'pnpm' && args.includes('test:contract'))
+    return {
+      code: world.testCode,
+      stdout: `${SECRET_NAME} test output`,
+      stderr: '',
+    };
+  if (command === 'pnpm') return ok();
+  return { code: 1, stdout: '', stderr: `unexpected ${command}` };
+};
+
+const pass = (
+  write = true,
+  against = targets,
+  notifyLead?: (message: string) => boolean,
+  lane: Lane = 'pulls',
+) => {
+  const lines: string[] = [];
+  const ok = contractRuns({
+    run,
+    root,
+    scratch,
+    repo: REPO,
+    base: 'main',
+    url: `https://github.com/${REPO}.git`,
+    targets: against,
+    write,
+    now: () => new Date('2026-12-23T11:00:00Z'),
+    out: (line) => lines.push(line),
+    buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+    ...(notifyLead ? { notifyLead } : {}),
+    lane,
+  });
+  return { ok, lines };
+};
+const statuses = () =>
+  world.calls.filter(
+    (call) =>
+      call.command === 'gh' && call.args.some((a) => a.includes('/statuses/')),
+  );
+const testRuns = () =>
+  world.calls.filter(
+    (call) => call.command === 'pnpm' && call.args.includes('test:contract'),
+  );
+const switchOn = () => writeFileSync(join(root, CONTRACT_RUNS_SWITCH), '');
+
+beforeEach(() => {
+  root = testTempDir('contract-runs-');
+  scratch = join(root, 'scratch');
+  mkdirSync(scratch);
+  world = { pulls: [], files: {}, calls: [], testCode: 0 };
+});
+
+describe('which heads run', () => {
+  test('merge-queue drafts come first, then ready pull requests, drafts and the base branch; a fork is held until it is released, and other bot branches never run', () => {
+    const items = workItems(
+      [
+        pull({ number: 1, headRefOid: sha('1'), isDraft: true }),
+        pull({
+          number: 2,
+          headRefOid: sha('2'),
+          updatedAt: '2026-12-23T09:00:00Z',
+        }),
+        pull({ number: 3, headRefOid: sha('3') }),
+        pull({ number: 4, headRefOid: sha('4'), isCrossRepository: true }),
+        pull({
+          number: 5,
+          headRefOid: sha('5'),
+          headRefName: 'mergify/merge-queue/x',
+          isDraft: true,
+          author: BOT,
+        }),
+        // A look-alike: not a draft, or not the bot's, is a pull request.
+        pull({
+          number: 7,
+          headRefOid: sha('7'),
+          headRefName: 'mergify/merge-queue/y',
+          author: BOT,
+        }),
+        pull({
+          number: 8,
+          headRefOid: sha('8'),
+          headRefName: 'mergify/merge-queue/z',
+          isDraft: true,
+          author: { login: 'someone', is_bot: false },
+        }),
+        pull({
+          number: 6,
+          headRefOid: sha('6'),
+          headRefName: 'mergify/bp/main/pr-1',
+        }),
+      ],
+      'main',
+      MAIN,
+    );
+    expect(items.map((item) => item.subject)).toEqual([
+      'queue:5',
+      'pr:3',
+      'pr:4',
+      'pr:7',
+      'pr:2',
+      'pr:1',
+      'pr:8',
+      'main',
+    ]);
+    expect(items.find((item) => item.subject === 'pr:7')).toMatchObject({
+      ref: 'refs/pull/7/merge',
+      kind: 'pull',
+    });
+    // A fork nobody cleared: held, nothing of it runs.
+    expect(items.find((item) => item.subject === 'pr:4')?.held).toBe(
+      'fork #4: its release could not be read',
+    );
+    expect(
+      items.filter((item) => item.subject !== 'pr:4').map(({ held }) => held),
+    ).toEqual(Array(7).fill(undefined));
+    // A queue draft is already on top of the base: its head, with no pair.
+    expect(items[0]).toMatchObject({
+      ref: 'refs/pull/5/head',
+      kind: 'queue',
+      body: '',
+    });
+    expect(items[1]!.ref).toBe('refs/pull/3/merge');
+    expect(items.at(-1)!.ref).toBe('refs/heads/main');
+  });
+
+  test('only documentation and GitHub settings are not affected', () => {
+    for (const path of [
+      'CONTRIBUTING.md',
+      'docs/notes/x.txt',
+      '.github/workflows/ci.yml',
+      'LICENSE',
+    ])
+      expect(unaffecting(path)).toBe(true);
+    for (const path of [
+      'scripts/factory/x.ts',
+      'package.json',
+      'pnpm-lock.yaml',
+      '.nvmrc',
+      // Markdown the factory's own scripts read.
+      'AGENTS.md',
+      'CLAUDE.md',
+      'README.md',
+      'scripts/factory/README.md',
+    ])
+      expect(unaffecting(path)).toBe(false);
+  });
+
+  test('a pair line names a project by repository or by its public number', () => {
+    expect(pairRefs('Contract pair: project-1#12', targets)).toEqual({
+      'Contract: project 1': 'refs/pull/12/merge',
+    });
+    expect(pairRefs(`Contract pair: owner/${SECRET_NAME}#13`, targets)).toEqual(
+      {
+        'Contract: project 1': 'refs/pull/13/merge',
+      },
+    );
+    expect(pairRefs('', targets)).toEqual({ 'Contract: project 1': '' });
+    expect(() => pairRefs('Contract pair: project-2#12', targets)).toThrow(
+      /names no project/,
+    );
+  });
+
+  test('the targets are the other enabled projects in order, numbered, never the factory', () => {
+    const registry = {
+      version: 1 as const,
+      projects: [
+        { id: 'a', repo: 'owner/a', home: '.', enabled: true },
+        { id: 'f', repo: 'Owner/Factory', home: 'f', enabled: true },
+        { id: 'b', repo: 'owner/b', home: 'b', enabled: false },
+        { id: 'c', repo: 'owner/c', home: 'c', enabled: true },
+      ],
+    };
+    expect(
+      targetsOf(registry, root, 'owner/factory', () => null).map(
+        ({ context, repo }) => [context, repo],
+      ),
+    ).toEqual([
+      ['Contract: project 1', 'owner/a'],
+      ['Contract: project 2', 'owner/c'],
+    ]);
+    expect(targetsOf(null, root, 'owner/factory', () => null)).toEqual([]);
+  });
+});
+
+describe('a pass', () => {
+  test('without contract-runs.on it only says what it would run', () => {
+    world.pulls = [pull()];
+    const { lines } = pass();
+    expect(lines).toContain(
+      'contract-runs: pr:7 at aaaaaaaa: would run Contract: project 1',
+    );
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    expect(existsSync(join(root, 'contract-runs.json'))).toBe(false);
+  });
+
+  test('runs each head once, posts only the context and a word, and keeps the log private', () => {
+    switchOn();
+    world.pulls = [pull()];
+    expect(pass().ok).toBe(true);
+    // The base branch, first while it has no result, and the pull request.
+    expect(testRuns()).toHaveLength(2);
+    const posted = statuses().map((call) => call.args.join(' '));
+    expect(posted).toEqual([
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=pending -f context=Contract: project 1 -f description=running`,
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract runs -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=pending -f context=Contract: project 1 -f description=running`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
+    ]);
+    expect(posted.join('\n')).not.toContain(SECRET_NAME);
+    const logs = readdirSync(join(root, CONTRACT_RUNS_LOGS));
+    expect(logs).toHaveLength(2);
+    const log = join(root, CONTRACT_RUNS_LOGS, logs[0]!);
+    expect(readFileSync(log, 'utf8')).toContain(`${SECRET_NAME} test output`);
+    expect(statSync(log).mode & 0o777).toBe(0o600);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    // The scratch clones are gone.
+    expect(readdirSync(scratch)).toEqual([]);
+
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+  });
+
+  test('a final status GitHub refused is posted again on a later pass, without running again', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.refuseStatus = true;
+    pass();
+    expect(testRuns()).toHaveLength(2);
+    delete world.refuseStatus;
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+    expect(statuses().map((call) => call.args.join(' '))).toEqual([
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract runs -f description=passed`,
+    ]);
+    world.calls = [];
+    pass();
+    expect(statuses()).toEqual([]);
+  });
+
+  test('the build and test steps get none of the job environment', () => {
+    switchOn();
+    world.pulls = [pull()];
+    pass();
+    for (const call of world.calls.filter((c) => c.command === 'pnpm')) {
+      expect(Object.keys(call.env!).sort()).toEqual(
+        [
+          'CI',
+          'GIT_CONFIG_NOSYSTEM',
+          'GIT_TERMINAL_PROMPT',
+          'HOME',
+          'LANG',
+          'PATH',
+          'TMPDIR',
+          'npm_config_store_dir',
+        ].sort(),
+      );
+      expect(call.env!.HOME!.startsWith(scratch)).toBe(true);
+    }
+  });
+
+  test('a failed suite fails its status and the merge job condition, and does not run again', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.testCode = 1;
+    pass();
+    const posted = statuses().map((call) => call.args.join(' '));
+    expect(posted).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=failure -f context=Contract: project 1 -f description=failed`,
+    );
+    expect(contractProblem(readContractState(root), HEAD)).toEqual({
+      problem: 'Contract: project 1 failed on aaaaaaaa',
+      awaiting: false,
+    });
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+  });
+
+  test('a head that changes only documentation runs nothing and passes', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.files[7] = ['CONTRIBUTING.md', 'docs/notes/x.md'];
+    pass();
+    // The base branch only.
+    expect(testRuns()).toHaveLength(1);
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=not affected`,
+    );
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+  });
+
+  test("a fork's head runs nothing until G6 approved that exact head and the lead released it; until then its status is pending", () => {
+    switchOn();
+    world.pulls = [pull({ isCrossRepository: true })];
+    const approve = {
+      user: { login: FACTORY.reviewerLogin },
+      body: `g6-approved ${HEAD}`,
+    };
+    const release = (head: string) => ({
+      user: { login: FACTORY.reviewerLogin },
+      body: forkReleaseBody(head),
+    });
+    const ran = () =>
+      world.calls.some((call) => call.args.includes('refs/pull/7/merge'));
+    /** The Contract runs states posted on the fork's head, in order. */
+    const contractStates = () =>
+      statuses()
+        .filter(
+          (call) =>
+            call.args.includes(`repos/${REPO}/statuses/${HEAD}`) &&
+            call.args.includes('context=Contract runs'),
+        )
+        .map((call) => call.args.find((arg) => arg.startsWith('state=')));
+    // A verdict or a release is a comment, which moves the update time.
+    let minute = 10;
+    const comment = (comments: { user: { login: string }; body: string }[]) => {
+      world.comments = { 7: comments };
+      world.pulls[0]!.updatedAt = `2026-12-23T10:${String(minute++).padStart(2, '0')}:00Z`;
+    };
+    for (const comments of [
+      [],
+      // Approved, not released.
+      [approve],
+      // Released, never approved.
+      [release(HEAD)],
+      // Approved and released, but another head.
+      [{ ...approve, body: `g6-approved ${OLD_HEAD}` }, release(OLD_HEAD)],
+      // A release by anybody but the factory's reviewer login.
+      [approve, { ...release(HEAD), user: { login: 'someone' } }],
+      // Released, then G6 asked for changes on the same head.
+      [approve, release(HEAD), { ...approve, body: `g6-changes ${HEAD}` }],
+    ]) {
+      comment(comments);
+      world.calls = [];
+      const { lines } = pass();
+      expect(ran()).toBe(false);
+      expect(testRuns()).toHaveLength(1); // the base branch only
+      expect(lines.join('\n')).toContain('pr:7 at aaaaaaaa: held');
+      // Pending, the one state Mergify and the merge job both wait on.
+      expect(contractStates()).toEqual(['state=pending']);
+      expect(contractProblem(readContractState(root), HEAD)).toMatchObject({
+        awaiting: true,
+      });
+      rmSync(join(root, 'contract-runs.json'), { force: true });
+    }
+    comment([approve, release(HEAD)]);
+    world.calls = [];
+    pass();
+    expect(ran()).toBe(true);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    expect(contractStates().at(-1)).toBe('state=success');
+    // A new head with the same update time is read again, by its head key:
+    // its release was of the old head, so it is held.
+    const moved = sha('d');
+    world.pulls[0]!.headRefOid = moved;
+    world.calls = [];
+    pass();
+    expect(
+      world.calls.some((call) =>
+        call.args.some((arg) => arg.includes('issues/7/comments')),
+      ),
+    ).toBe(true);
+    expect(ran()).toBe(false);
+    expect(
+      statuses().some(
+        (call) =>
+          call.args.includes(`repos/${REPO}/statuses/${moved}`) &&
+          call.args.includes('context=Contract runs') &&
+          call.args.includes('state=pending'),
+      ),
+    ).toBe(true);
+    world.pulls[0]!.headRefOid = HEAD;
+    // A later CHANGES on the same head holds it again, on GitHub too.
+    comment([
+      approve,
+      release(HEAD),
+      { ...approve, body: `g6-changes ${HEAD}` },
+    ]);
+    world.calls = [];
+    pass();
+    expect(ran()).toBe(false);
+    expect(contractProblem(readContractState(root), HEAD)).toMatchObject({
+      awaiting: true,
+    });
+    expect(contractStates()).toEqual(['state=pending']);
+  });
+
+  test("a fork's comments are read again only when its head or its update time moves, at most a capped number a pass, and the queue lane reads only the forks a draft holds", () => {
+    switchOn();
+    const forks = Array.from({ length: FORK_READS_PER_PASS + 2 }, (_, i) =>
+      pull({
+        number: 100 + i,
+        headRefOid: sha(String(i % 10)),
+        isCrossRepository: true,
+      }),
+    );
+    world.pulls = forks;
+    const reads = () =>
+      world.calls.filter((call) =>
+        call.args.some((arg) => /issues\/\d+\/comments/.test(arg)),
+      ).length;
+    const first = pass();
+    expect(reads()).toBe(FORK_READS_PER_PASS);
+    expect(first.lines.join('\n')).toContain(
+      `${FORK_READS_PER_PASS} fork reads this pass; 2 more stay held`,
+    );
+    // The two left over are read next; nothing else is read again.
+    world.calls = [];
+    pass();
+    expect(reads()).toBe(2);
+    world.calls = [];
+    pass();
+    expect(reads()).toBe(0);
+    // A comment moves the update time: that fork alone is read again.
+    world.pulls[3]!.updatedAt = '2026-12-23T10:30:00Z';
+    world.calls = [];
+    pass();
+    expect(reads()).toBe(1);
+    // The queue lane, with no draft holding any of them, reads none.
+    world.calls = [];
+    pass(true, targets, undefined, 'queue');
+    expect(reads()).toBe(0);
+  });
+
+  test(`the factory's own pull requests are listed and run whatever number of forks is open; only the ${FORK_TRACK_LIMIT} newest forks are tracked, and the rest are not read, run or given a status`, () => {
+    switchOn();
+    // Two of the factory's own, older than 130 forks: three pages of GitHub's list.
+    const own = [1, 2].map((number) =>
+      pull({
+        number,
+        headRefOid: sha(String(number)),
+        createdAt: '2026-12-01T00:00:00Z',
+      }),
+    );
+    world.mergedHeadOf = (ref) =>
+      ref === 'refs/pull/1/merge'
+        ? sha('1')
+        : ref === 'refs/pull/2/merge'
+          ? sha('2')
+          : HEAD;
+    const forkHead = (i: number) => (1000 + i).toString(16).padStart(40, '0');
+    const forks = Array.from({ length: 130 }, (_, i) =>
+      pull({
+        number: 1000 + i,
+        headRefOid: forkHead(i),
+        isCrossRepository: true,
+        createdAt: `2026-12-23T${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}:00Z`,
+      }),
+    );
+    // The oldest fork is approved and released: untracked, it still runs nothing.
+    world.comments = {
+      1000: [
+        {
+          user: { login: FACTORY.reviewerLogin },
+          body: `g6-approved ${forkHead(0)}`,
+        },
+        {
+          user: { login: FACTORY.reviewerLogin },
+          body: forkReleaseBody(forkHead(0)),
+        },
+      ],
+    };
+    world.pulls = [...forks].reverse().concat(own);
+    const { ok, lines } = pass();
+    expect(ok).toBe(true);
+    expect(lines.join('\n')).toContain(
+      `contract-runs: 110 more fork pull requests than the ${FORK_TRACK_LIMIT} newest wait untracked`,
+    );
+    // Both own heads ran and passed.
+    const posted = statuses().map((call) => call.args.join(' '));
+    for (const head of [sha('1'), sha('2')]) {
+      expect(posted).toContain(
+        `api -X POST repos/${REPO}/statuses/${head} -f state=success -f context=Contract runs -f description=passed`,
+      );
+      expect(contractProblem(readContractState(root), head)).toBeNull();
+    }
+    // Only the 20 newest forks are read, never an older one.
+    const read = world.calls
+      .flatMap((call) => call.args)
+      .map((arg) => /issues\/(\d+)\/comments/.exec(arg)?.[1])
+      .filter(Boolean)
+      .map(Number);
+    expect(read.length).toBeGreaterThan(0);
+    expect(read.every((number) => number >= 1110)).toBe(true);
+    // An untracked fork gets no status, no record and no fetch.
+    const state = readContractState(root);
+    for (let i = 0; i < 110; i += 1) {
+      expect(posted.some((line) => line.includes(forkHead(i)))).toBe(false);
+      expect(state.heads[forkHead(i)]).toBeUndefined();
+      expect(
+        world.calls.some((call) =>
+          call.args.includes(`refs/pull/${1000 + i}/merge`),
+        ),
+      ).toBe(false);
+    }
+    // A tracked one read this pass is held, with a pending status.
+    expect(
+      posted.some((line) => line.includes(`statuses/${forkHead(129)}`)),
+    ).toBe(true);
+    expect(state.untrackedForks).toBe(110);
+    // crewmill status: the tracked ones read so far are held (no G6
+    // verdict, no release), and the rest are counted.
+    expect(contractForksLine(root)).toBe(
+      `Contract runs: ${FORK_READS_PER_PASS} fork pull requests held for G6 and the lead's release; 110 more past the ${FORK_TRACK_LIMIT} newest wait untracked`,
+    );
+    expect(Object.keys(state.forks ?? {}).every((n) => Number(n) >= 1110)).toBe(
+      true,
+    );
+    // The queue lane neither counts nor logs the untracked forks.
+    world.calls = [];
+    const queue = pass(true, targets, undefined, 'queue');
+    expect(queue.lines.join('\n')).not.toContain('wait untracked');
+    expect(readContractState(root, 'queue').untrackedForks).toBeUndefined();
+  });
+
+  test('a list GitHub will not give fails the pass and runs nothing', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.listDown = true;
+    const { ok, lines } = pass();
+    expect(ok).toBe(false);
+    expect(lines).toEqual([
+      'contract-runs: cannot list the pull requests: HTTP 502',
+    ]);
+    expect(testRuns()).toEqual([]);
+  });
+
+  test('a fork whose comments cannot be read stays held, and is read again on the next pass', () => {
+    switchOn();
+    world.pulls = [pull({ isCrossRepository: true })];
+    world.commentsDown = true;
+    const { lines } = pass();
+    expect(lines.join('\n')).toContain(
+      'fork #7: cannot read its comments, so it stays held',
+    );
+    expect(
+      world.calls.some((call) => call.args.includes('refs/pull/7/merge')),
+    ).toBe(false);
+    delete world.commentsDown;
+    world.calls = [];
+    pass();
+    expect(
+      world.calls.some((call) =>
+        call.args.some((arg) => arg.includes('issues/7/comments')),
+      ),
+    ).toBe(true);
+  });
+
+  test("a queue draft holding a fork runs only once that fork's head is released, and one holding a member the list does not show waits", () => {
+    switchOn();
+    const fork = pull({
+      number: 9,
+      headRefOid: sha('9'),
+      isCrossRepository: true,
+    });
+    const draft = pull({
+      number: 12,
+      headRefOid: sha('2'),
+      headRefName: 'mergify/merge-queue/a',
+      isDraft: true,
+      author: BOT,
+      title: DRAFT_TITLE(9),
+    });
+    world.pulls = [fork, draft];
+    const draftRan = () =>
+      world.calls.some((call) => call.args.includes('refs/pull/12/head'));
+    pass(true, targets, undefined, 'queue');
+    expect(draftRan()).toBe(false);
+    expect(
+      contractProblem(readContractState(root, 'queue'), sha('2')),
+    ).toMatchObject({
+      awaiting: true,
+    });
+    // The comments move the fork's update time.
+    fork.updatedAt = '2026-12-23T10:20:00Z';
+    world.comments = {
+      9: [
+        {
+          user: { login: FACTORY.reviewerLogin },
+          body: `g6-approved ${sha('9')}`,
+        },
+        {
+          user: { login: FACTORY.reviewerLogin },
+          body: forkReleaseBody(sha('9')),
+        },
+      ],
+    };
+    world.calls = [];
+    pass(true, targets, undefined, 'queue');
+    expect(draftRan()).toBe(true);
+    // An open member that is not in the open list is read by itself, and
+    // holds the draft while it is, or may be, a fork's.
+    for (const [head, isCrossRepository] of [
+      ['3', true],
+      ['4', undefined],
+    ] as const) {
+      world.pulls = [
+        { ...draft, headRefOid: sha(head), title: DRAFT_TITLE(44) },
+      ];
+      world.members = {
+        44: {
+          state: 'OPEN',
+          body: '',
+          ...(isCrossRepository === undefined ? {} : { isCrossRepository }),
+        },
+      };
+      world.calls = [];
+      const { lines } = pass(true, targets, undefined, 'queue');
+      expect(lines.join('\n')).toContain(
+        "member #44 is not in the open list and is a fork's or may be",
+      );
+      expect(
+        world.calls.some((call) => call.args.includes('refs/pull/12/head')),
+      ).toBe(false);
+    }
+  });
+
+  test('a queue draft runs a released fork only when its merge of that fork is the released head, not one built on it', () => {
+    const fork = pull({
+      number: 9,
+      headRefOid: sha('9'),
+      isCrossRepository: true,
+      updatedAt: '2026-12-23T10:20:00Z',
+    });
+    const draft = pull({
+      number: 12,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/a',
+      isDraft: true,
+      author: BOT,
+      title: DRAFT_TITLE(9),
+    });
+    const mergeOf = (number: number, first: string, second: string) =>
+      `tree ${sha('f')}\nparent ${first}\nparent ${second}\nauthor Mergify <bot> 0 +0000\ncommitter Mergify <bot> 0 +0000\n\nMerge of PR ${number}\n`;
+    const cases: [string, Record<string, string> | undefined, boolean][] = [
+      ['the released head', { [HEAD]: mergeOf(9, MAIN, sha('9')) }, true],
+      // Pushed on top of the released head before Mergify took it, and the
+      // pull request pushed back: the list shows the released head.
+      ['a commit built on it', { [HEAD]: mergeOf(9, MAIN, sha('b')) }, false],
+      ['a draft commit that cannot be read', undefined, false],
+      ['another pull request', { [HEAD]: mergeOf(8, MAIN, sha('9')) }, false],
+    ];
+    for (const [, commits, runs] of cases) {
+      root = testTempDir('contract-runs-');
+      scratch = join(root, 'scratch');
+      mkdirSync(scratch);
+      switchOn();
+      world.pulls = [fork, draft];
+      world.comments = {
+        9: [
+          {
+            user: { login: FACTORY.reviewerLogin },
+            body: `g6-approved ${sha('9')}`,
+          },
+          {
+            user: { login: FACTORY.reviewerLogin },
+            body: forkReleaseBody(sha('9')),
+          },
+        ],
+      };
+      world.draftCommits = commits;
+      world.calls = [];
+      const { lines } = pass(true, targets, undefined, 'queue');
+      const checkedOut = world.calls.some(
+        (call) => call.command === 'git' && call.args.includes('checkout'),
+      );
+      const installed = world.calls.some((call) => call.command === 'pnpm');
+      expect([checkedOut, installed]).toEqual([runs, runs]);
+      if (!runs) {
+        expect(lines.join('\n')).toMatch(/Contract: project 1 waits, /);
+        expect(
+          contractProblem(readContractState(root, 'queue'), HEAD)?.awaiting,
+        ).toBe(true);
+      } else expect(testRuns()).toHaveLength(1);
+    }
+    delete world.draftCommits;
+  });
+
+  test('a merge ref GitHub has not refreshed waits for a later pass', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.mergedHead = sha('e');
+    pass();
+    // The base branch still ran.
+    expect(testRuns()).toHaveLength(1);
+    expect(contractProblem(readContractState(root), HEAD)).toEqual({
+      problem: 'the contract runs are still running on aaaaaaaa',
+      awaiting: true,
+    });
+    delete world.mergedHead;
+    world.calls = [];
+    pass();
+    expect(testRuns()).toHaveLength(1);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+  });
+
+  test('a paired pull request runs the project at its merge ref, and a body change runs it again', () => {
+    switchOn();
+    world.pulls = [pull({ body: 'Contract pair: project-1#42' })];
+    pass();
+    expect(
+      world.calls.some((call) =>
+        call.args.includes('+refs/pull/42/merge:refs/remotes/origin/trunk'),
+      ),
+    ).toBe(true);
+    world.pulls = [pull({ body: '' })];
+    world.calls = [];
+    pass();
+    expect(testRuns()).toHaveLength(1);
+  });
+
+  test("a fork's paired pull request never fetches, and fails the head", () => {
+    switchOn();
+    world.pulls = [pull({ body: 'Contract pair: project-1#9' })];
+    world.pairFork = true;
+    pass();
+    expect(
+      world.calls.some((call) =>
+        call.args.some((arg) => arg.includes('refs/pull/9/merge')),
+      ),
+    ).toBe(false);
+    expect(
+      world.calls.some(
+        (call) =>
+          call.command === 'gh' &&
+          call.args.join(' ') ===
+            `pr view 9 -R owner/${SECRET_NAME} --json isCrossRepository,headRefOid,state`,
+      ),
+    ).toBe(true);
+    expect(contractProblem(readContractState(root), HEAD)?.problem).toBe(
+      'Contract: project 1 failed on aaaaaaaa',
+    );
+  });
+
+  test('a paired merge ref GitHub has not refreshed waits, and runs nothing', () => {
+    switchOn();
+    world.pulls = [pull({ body: 'Contract pair: project-1#9' })];
+    world.pairedMerged = sha('9');
+    pass();
+    // The base branch only.
+    expect(testRuns()).toHaveLength(1);
+    expect(contractProblem(readContractState(root), HEAD)?.awaiting).toBe(true);
+  });
+
+  test('an unreadable project waits, and a later pass runs it', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.projectUnreadable = true;
+    pass();
+    expect(testRuns()).toEqual([]);
+    expect(contractProblem(readContractState(root), HEAD)?.awaiting).toBe(true);
+    delete world.projectUnreadable;
+    pass();
+    expect(testRuns()).toHaveLength(2);
+  });
+
+  test('a changed set of projects plans every head again', () => {
+    switchOn();
+    world.pulls = [pull()];
+    pass();
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    const more = [
+      ...targets,
+      { context: 'Contract: project 2', repo: 'owner/other', url: 'u' },
+    ];
+    expect(
+      contractProblem(readContractState(root), HEAD, contractPlan('', more)),
+    ).toEqual({
+      problem:
+        'the contract runs have not run on aaaaaaaa with the current projects and pair lines',
+      awaiting: true,
+    });
+    world.calls = [];
+    pass(true, more);
+    expect(testRuns()).toHaveLength(4);
+    expect(
+      contractProblem(readContractState(root), HEAD, contractPlan('', more)),
+    ).toBeNull();
+  });
+
+  test('a pass stops starting runs once it is out of time', () => {
+    switchOn();
+    world.pulls = [pull()];
+    let clock = Date.parse('2026-12-23T11:00:00Z');
+    const lines: string[] = [];
+    contractRuns({
+      run: (command, args, options) => {
+        // Each suite takes 30 minutes.
+        if (command === 'pnpm' && args.includes('test:contract'))
+          clock += 30 * 60_000;
+        return run(command, args, options);
+      },
+      root,
+      scratch,
+      repo: REPO,
+      base: 'main',
+      url: `https://github.com/${REPO}.git`,
+      targets,
+      write: true,
+      now: () => new Date(clock),
+      out: (line) => lines.push(line),
+      buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+    });
+    // 30 minutes is past the budget: the base branch waits.
+    expect(testRuns()).toHaveLength(1);
+    world.calls = [];
+    clock = Date.parse('2026-12-23T11:00:00Z');
+    world.pulls = [pull(), pull({ number: 8, headRefOid: sha('8') })];
+    world.mergedHead = sha('8');
+    world.pulls.push(pull({ number: 9, headRefOid: sha('9') }));
+    contractRuns({
+      run: (command, args, options) => {
+        if (command === 'pnpm' && args.includes('test:contract'))
+          clock += 50 * 60_000;
+        return run(command, args, options);
+      },
+      root,
+      scratch,
+      repo: REPO,
+      base: 'main',
+      url: `https://github.com/${REPO}.git`,
+      targets,
+      write: true,
+      now: () => new Date(clock),
+      out: (line) => lines.push(line),
+      buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+    });
+    // #8 ran; the pass was then out of time for #9.
+    expect(testRuns()).toHaveLength(1);
+    expect(lines).toContain(
+      'contract-runs: the pass is out of time; the next one goes on',
+    );
+  });
+
+  test('a pass that finds an earlier one holding the lock says so and succeeds', () => {
+    const lines: string[] = [];
+    const inner = lockedPass(
+      root,
+      () =>
+        lockedPass(
+          root,
+          () => false,
+          (line) => lines.push(line),
+          {
+            timeoutMs: 1,
+          },
+        ),
+      () => undefined,
+    );
+    expect(inner).toBe(true);
+    expect(lines).toEqual([
+      'contract-runs: an earlier pulls pass is still running',
+    ]);
+  });
+
+  test('a queue pass runs while a pulls pass holds its own lock', () => {
+    const lines: string[] = [];
+    let innerRan = false;
+    const outer = lockedPass(
+      root,
+      () =>
+        lockedPass(
+          root,
+          () => {
+            innerRan = true;
+            return true;
+          },
+          (line) => lines.push(line),
+          { timeoutMs: 1 },
+          'queue',
+        ),
+      () => undefined,
+      {},
+      'pulls',
+    );
+    expect(outer).toBe(true);
+    expect(innerRan).toBe(true);
+    expect(lines).toEqual([]);
+  });
+
+  test("the tick's log rotation keeps what a running pass appends after it", () => {
+    const tick = readFileSync(
+      join(import.meta.dirname, '../contract-runs/tick.sh'),
+      'utf8',
+    );
+    const rotate = /^ {2}tail -n 2000 .*$/m.exec(tick)?.[0];
+    expect(rotate).toBeDefined();
+    const log = join(root, 'contract-runs.log');
+    writeFileSync(log, 'a line\n'.repeat(3000));
+    // A detached pass holds the log open for appending, as launchd's
+    // redirection does, across the rotation.
+    const result = spawnSync(
+      'bash',
+      [
+        '--noprofile',
+        '--norc',
+        '-euo',
+        'pipefail',
+        '-c',
+        `exec 3>>"$log"; ${rotate}; echo 'after the rotation' >&3`,
+      ],
+      { env: { PATH: process.env.PATH, log }, encoding: 'utf8' },
+    );
+    expect(result.status).toBe(0);
+    const kept = readFileSync(log, 'utf8');
+    expect(kept.endsWith('after the rotation\n')).toBe(true);
+    expect(kept.split('\n')).toHaveLength(2002);
+    expect(existsSync(`${log}.tmp`)).toBe(false);
+  });
+
+  test('the command refuses an unknown argument rather than running a pass', async () => {
+    const command = (await import('../commands/contract-runs.ts')).default;
+    for (const rest of [
+      ['foo'],
+      ['--wrte'],
+      ['queue', '--write'],
+      ['--lane'],
+      ['--lane', 'other'],
+      ['--write', '--lane', 'queue', 'extra'],
+    ])
+      expect(await command.run(rest)).toBe(2);
+  });
+
+  test('a merge-queue draft runs at its own head and gets the status the queue requires', () => {
+    switchOn();
+    world.pulls = [
+      pull({
+        number: 30,
+        headRefOid: HEAD,
+        headRefName: 'mergify/merge-queue/abc',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(7),
+        // The draft's own body pairs nothing: only its members' bodies do.
+        body: 'Contract pair: project-1#9',
+      }),
+      pull({ number: 7, headRefOid: sha('7') }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    expect(
+      world.calls.some(
+        (call) =>
+          call.args.includes('fetch') &&
+          call.args.includes('refs/pull/30/head'),
+      ),
+    ).toBe(true);
+    expect(world.calls.some((call) => call.args[1] === 'view')).toBe(false);
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
+    );
+  });
+
+  test("a queue draft runs a paired project at the pair its batch's pull request names", () => {
+    switchOn();
+    world.pulls = [
+      pull({
+        number: 30,
+        headRefOid: HEAD,
+        headRefName: 'mergify/merge-queue/abc',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(7),
+      }),
+      pull({
+        number: 7,
+        headRefOid: sha('7'),
+        body: 'Contract pair: project-1#42',
+      }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    // The same fork and open checks as a pull request's pair.
+    expect(
+      world.calls.some(
+        (call) =>
+          call.command === 'gh' &&
+          call.args.join(' ') ===
+            `pr view 42 -R owner/${SECRET_NAME} --json isCrossRepository,headRefOid,state`,
+      ),
+    ).toBe(true);
+    expect(
+      world.calls.some((call) =>
+        call.args.includes('+refs/pull/42/merge:refs/remotes/origin/trunk'),
+      ),
+    ).toBe(true);
+    expect(contractProblem(readContractState(root, 'queue'), HEAD)).toBeNull();
+
+    // A fork's pair is refused for a draft too, and nothing of it is fetched.
+    root = testTempDir('contract-runs-');
+    scratch = join(root, 'scratch');
+    mkdirSync(scratch);
+    switchOn();
+    world.calls = [];
+    world.pairFork = true;
+    pass(true, targets, undefined, 'queue');
+    expect(
+      world.calls.some((call) =>
+        call.args.some((arg) => arg.includes('refs/pull/42/merge')),
+      ),
+    ).toBe(false);
+    expect(
+      contractProblem(readContractState(root, 'queue'), HEAD)?.problem,
+    ).toBe('Contract: project 1 failed on aaaaaaaa');
+  });
+
+  test('a stacked queue draft runs with the pairs of the pull requests queued ahead of its batch', () => {
+    switchOn();
+    const draft = pull({
+      number: 30,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/stylish-rillettes-0555e2-b92c847f27',
+      isDraft: true,
+      author: BOT,
+      // A real stacked draft's title (2026-12-23).
+      title:
+        'merge queue: batch stylish-rillettes-0555e2 checking #7 on main (c486541), stacked on #5 and #6',
+    });
+    world.pulls = [
+      draft,
+      pull({ number: 7, headRefOid: sha('7') }),
+      pull({
+        number: 5,
+        headRefOid: sha('5'),
+        body: 'Contract pair: project-1#42',
+      }),
+      pull({ number: 6, headRefOid: sha('6') }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    // #5 is only queued ahead of the batch, and its pair is still the one run.
+    expect(
+      world.calls.some((call) =>
+        call.args.includes('+refs/pull/42/merge:refs/remotes/origin/trunk'),
+      ),
+    ).toBe(true);
+    expect(contractProblem(readContractState(root, 'queue'), HEAD)).toBeNull();
+  });
+
+  test('a queue draft drops a member that merged meanwhile, and fails on one closed unmerged', () => {
+    switchOn();
+    const draft = pull({
+      number: 30,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/abc',
+      isDraft: true,
+      author: BOT,
+      title:
+        'merge queue: batch abc checking #7 on main (c486541), stacked on #5',
+    });
+    // #5 merged, so the open list no longer has it, and the draft stays open.
+    world.pulls = [draft, pull({ number: 7, headRefOid: sha('7') })];
+    world.members = {
+      5: { state: 'MERGED', body: 'Contract pair: project-1#42' },
+    };
+    pass(true, targets, undefined, 'queue');
+    expect(
+      world.calls.some(
+        (call) =>
+          call.args.join(' ') ===
+          `pr view 5 -R ${REPO} --json state,body,isCrossRepository`,
+      ),
+    ).toBe(true);
+    // On main now: its pair no longer counts, and the draft is not failed.
+    expect(
+      world.calls.some((call) =>
+        call.args.some((arg) => arg.includes('refs/pull/42/merge')),
+      ),
+    ).toBe(false);
+    expect(contractProblem(readContractState(root, 'queue'), HEAD)).toBeNull();
+
+    // An open member beyond the list's limit is read by itself.
+    root = testTempDir('contract-runs-');
+    scratch = join(root, 'scratch');
+    mkdirSync(scratch);
+    switchOn();
+    world.calls = [];
+    world.members = {
+      5: {
+        state: 'OPEN',
+        body: 'Contract pair: project-1#42',
+        isCrossRepository: false,
+      },
+    };
+    pass(true, targets, undefined, 'queue');
+    expect(
+      world.calls.some((call) =>
+        call.args.includes('+refs/pull/42/merge:refs/remotes/origin/trunk'),
+      ),
+    ).toBe(true);
+
+    // Closed without merging, or unknown to GitHub: the draft fails closed.
+    for (const members of [{ 5: { state: 'CLOSED' } }, {}] as NonNullable<
+      World['members']
+    >[]) {
+      root = testTempDir('contract-runs-');
+      scratch = join(root, 'scratch');
+      mkdirSync(scratch);
+      switchOn();
+      world.members = members;
+      pass(true, targets, undefined, 'queue');
+      expect(
+        contractProblem(readContractState(root, 'queue'), HEAD)?.problem,
+      ).toBe('Contract: project 1 failed on aaaaaaaa');
+      expect(
+        readContractState(root, 'queue').heads[HEAD]!.results[
+          'Contract: project 1'
+        ]!.reason,
+      ).toMatch(/#5 of the batch is not open/);
+    }
+  });
+
+  test("a queue draft holding a fork's pull request not released runs nothing: it is held", () => {
+    const draft = pull({
+      number: 30,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/abc',
+      isDraft: true,
+      author: BOT,
+      title: 'merge queue: batch abc checking #7, #8 on main (c486541)',
+    });
+    const cases: [string, () => void][] = [
+      [
+        'a listed fork',
+        () =>
+          (world.pulls = [
+            draft,
+            pull({ number: 7, headRefOid: sha('7') }),
+            pull({ number: 8, headRefOid: sha('8'), isCrossRepository: true }),
+          ]),
+      ],
+      [
+        'a fork outside the list',
+        () => {
+          world.pulls = [draft, pull({ number: 7, headRefOid: sha('7') })];
+          world.members = {
+            8: { state: 'OPEN', body: '', isCrossRepository: true },
+          };
+        },
+      ],
+      [
+        'an open member outside the list GitHub does not say is not a fork',
+        () => {
+          world.pulls = [draft, pull({ number: 7, headRefOid: sha('7') })];
+          world.members = { 8: { state: 'OPEN', body: '' } };
+        },
+      ],
+    ];
+    for (const [, arrange] of cases) {
+      root = testTempDir('contract-runs-');
+      scratch = join(root, 'scratch');
+      mkdirSync(scratch);
+      switchOn();
+      world.calls = [];
+      delete world.members;
+      arrange();
+      pass(true, targets, undefined, 'queue');
+      expect(
+        world.calls.filter(
+          (call) =>
+            call.command === 'pnpm' ||
+            (call.command === 'git' && call.args.includes('fetch')),
+        ),
+      ).toEqual([]);
+      const problem = contractProblem(readContractState(root, 'queue'), HEAD);
+      expect(problem?.problem).toMatch(/^the contract runs hold aaaaaaaa: /);
+      expect(problem?.awaiting).toBe(true);
+      expect(statuses().map((call) => call.args.join(' '))).toContain(
+        `api -X POST repos/${REPO}/statuses/${HEAD} -f state=pending -f context=Contract runs -f description=held: a fork head waits for G6 and the lead's release`,
+      );
+    }
+  });
+
+  test("a queue draft's plan fails with FORK_BATCH for a fork member not released, the second guard, and takes a released one", () => {
+    const fork = {
+      number: 8,
+      body: 'Contract pair: project-1#42',
+      isCrossRepository: true,
+    };
+    expect(batchPlan([fork], targets).pairs).toBe(`error:${FORK_BATCH}`);
+    // GitHub not saying counts as a fork.
+    expect(batchPlan([{ number: 8, body: '' }], targets).pairs).toBe(
+      `error:${FORK_BATCH}`,
+    );
+    expect(batchPlan([{ ...fork, released: true }], targets).pairs).toBe(
+      JSON.stringify({ 'Contract: project 1': 'refs/pull/42/merge' }),
+    );
+  });
+
+  test('a finished draft does not run again when a paired member merges', () => {
+    switchOn();
+    const draft = pull({
+      number: 30,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/abc',
+      isDraft: true,
+      author: BOT,
+      title:
+        'merge queue: batch abc checking #7 on main (c486541), stacked on #5',
+    });
+    const paired = 'Contract pair: project-1#42';
+    world.pulls = [
+      draft,
+      pull({ number: 7, headRefOid: sha('7') }),
+      pull({ number: 5, headRefOid: sha('5'), body: paired }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    expect(testRuns()).toHaveLength(1);
+    expect(contractProblem(readContractState(root, 'queue'), HEAD)).toBeNull();
+    // #5 lands while the draft is still open; its project side has not.
+    world.calls = [];
+    world.pulls = [draft, pull({ number: 7, headRefOid: sha('7') })];
+    world.members = { 5: { state: 'MERGED', body: paired } };
+    pass(true, targets, undefined, 'queue');
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    expect(contractProblem(readContractState(root, 'queue'), HEAD)).toBeNull();
+    // A pair line changed on a member that is still open runs it again.
+    world.calls = [];
+    world.pulls = [
+      draft,
+      pull({
+        number: 7,
+        headRefOid: sha('7'),
+        body: 'Contract pair: project-1#43',
+      }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    expect(testRuns()).toHaveLength(1);
+  });
+
+  test('a member GitHub cannot tell of now leaves the draft for a later pass, with nothing posted', () => {
+    switchOn();
+    world.pulls = [
+      pull({
+        number: 30,
+        headRefOid: HEAD,
+        headRefName: 'mergify/merge-queue/abc',
+        isDraft: true,
+        author: BOT,
+        title:
+          'merge queue: batch abc checking #7 on main (c486541), stacked on #5',
+      }),
+      pull({ number: 7, headRefOid: sha('7') }),
+    ];
+    world.memberViewDown = true;
+    const { ok, lines } = pass(true, targets, undefined, 'queue');
+    // The pass fails, as a failed list does, so a lasting failure shows.
+    expect(ok).toBe(false);
+    expect(lines).toContain(
+      'contract-runs: queue:30 at aaaaaaaa: cannot read #5 of the batch now; a later pass tries again',
+    );
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    expect(readContractState(root, 'queue').heads[HEAD]).toBeUndefined();
+    // So does an answer that is no pull request.
+    world.memberViewDown = false;
+    for (const answer of ['not json', 'null']) {
+      world.memberAnswer = answer;
+      expect(pass(true, targets, undefined, 'queue').ok).toBe(false);
+      expect(testRuns()).toEqual([]);
+      expect(statuses()).toEqual([]);
+    }
+    world.memberAnswer = undefined;
+    // Once GitHub answers, it runs, and the pass succeeds.
+    world.members = {
+      5: { state: 'OPEN', body: '', isCrossRepository: false },
+    };
+    expect(pass(true, targets, undefined, 'queue').ok).toBe(true);
+    expect(testRuns()).toHaveLength(1);
+  });
+
+  test('a queue draft fails when its members pair a project differently, or one is not open', () => {
+    const member = (number: number, body: string | null) => ({
+      number,
+      body,
+      isCrossRepository: false,
+    });
+    expect(
+      batchPlan(
+        [
+          member(7, 'Contract pair: project-1#42'),
+          member(8, 'Contract pair: project-1#43'),
+        ],
+        targets,
+      ).pairs,
+    ).toBe(
+      'error:the batch pairs Contract: project 1 with refs/pull/42/merge and, in #8, with refs/pull/43/merge',
+    );
+    expect(batchPlan([member(7, null)], targets).pairs).toBe(
+      'error:#7 of the batch is not open',
+    );
+    expect(batchPlan([], targets).pairs).toBe(
+      'error:the queue draft names no pull request',
+    );
+    // With keepMerged, as for a plan made while it was open, it pairs again.
+    expect(
+      batchPlan(
+        [{ number: 5, body: 'Contract pair: project-1#42', merged: true }],
+        targets,
+        { keepMerged: true },
+      ).pairs,
+    ).toBe(JSON.stringify({ 'Contract: project 1': 'refs/pull/42/merge' }));
+    // A merged member is on the base branch and pairs nothing.
+    expect(
+      batchPlan(
+        [
+          { number: 5, body: null, merged: true },
+          member(7, 'Contract pair: project-1#42'),
+        ],
+        targets,
+      ).pairs,
+    ).toBe(JSON.stringify({ 'Contract: project 1': 'refs/pull/42/merge' }));
+    expect(
+      batchPlan(
+        [member(7, 'Contract pair: project-1#42'), member(8, '')],
+        targets,
+      ).pairs,
+    ).toBe(JSON.stringify({ 'Contract: project 1': 'refs/pull/42/merge' }));
+  });
+
+  test('a queue draft whose head GitHub has not published waits, with the queue status pending', () => {
+    switchOn();
+    world.pulls = [
+      pull({
+        number: 30,
+        headRefOid: sha('7'),
+        headRefName: 'mergify/merge-queue/abc',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(8),
+      }),
+      pull({ number: 8, headRefOid: sha('8') }),
+    ];
+    pass(true, targets, undefined, 'queue');
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${sha('7')} -f state=pending -f context=Contract runs -f description=running`,
+    );
+    expect(
+      contractProblem(readContractState(root, 'queue'), sha('7'))?.awaiting,
+    ).toBe(true);
+  });
+
+  test('each lane runs only its own heads, with a state file of its own', () => {
+    switchOn();
+    world.pulls = [
+      pull(),
+      pull({
+        number: 30,
+        headRefOid: sha('3'),
+        headRefName: 'mergify/merge-queue/abc',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(7),
+      }),
+    ];
+    world.files[30] = ['scripts/factory/x.ts'];
+    world.mergedHead = HEAD;
+    pass(true, targets, undefined, 'queue');
+    // The draft only, at its head; no base branch read.
+    expect(
+      world.calls
+        .filter((call) => call.args.includes('fetch'))
+        .map((call) => call.args.find((arg) => arg.startsWith('refs/'))),
+    ).toContain('refs/pull/30/head');
+    expect(
+      world.calls.some((call) => call.args.includes('refs/pull/7/merge')),
+    ).toBe(false);
+    expect(
+      world.calls.some(
+        (call) => call.args[0] === 'ls-remote' && call.args[1] === '--',
+      ),
+    ).toBe(false);
+    expect(Object.keys(readContractState(root, 'queue').heads)).toEqual([
+      sha('3'),
+    ]);
+    expect(readContractState(root, 'pulls').heads).toEqual({});
+    world.calls = [];
+    pass();
+    expect(
+      world.calls.some((call) => call.args.includes('refs/pull/30/head')),
+    ).toBe(false);
+    expect(Object.keys(readContractState(root, 'pulls').heads).sort()).toEqual(
+      [HEAD, MAIN].sort(),
+    );
+    expect(Object.keys(readContractState(root, 'queue').heads)).toEqual([
+      sha('3'),
+    ]);
+  });
+
+  test(`a pulls pass starts runs for at most ${PULL_HEADS_PER_PASS} heads`, () => {
+    switchOn();
+    world.pulls = [1, 2, 3, 4, 5].map((n) =>
+      pull({ number: n, headRefOid: sha(String(n)) }),
+    );
+    // Every merge ref holds its own head.
+    world.mergedHeadOf = (ref) => sha(/refs\/pull\/(\d+)/.exec(ref)![1]!);
+    const { lines } = pass();
+    expect(testRuns()).toHaveLength(PULL_HEADS_PER_PASS);
+    expect(lines).toContain(
+      `contract-runs: ${PULL_HEADS_PER_PASS} heads this pass; the next one goes on`,
+    );
+    // The base branch, with no result yet, takes a slot of the first pass,
+    // so steady pushes cannot hold off its red-base incident.
+    expect(
+      statuses().some((call) =>
+        call.args.includes(`repos/${REPO}/statuses/${MAIN}`),
+      ),
+    ).toBe(true);
+    world.calls = [];
+    pass();
+    // The other three pull requests.
+    expect(testRuns()).toHaveLength(3);
+    expect(
+      statuses().some((call) =>
+        call.args.includes(`repos/${REPO}/statuses/${MAIN}`),
+      ),
+    ).toBe(false);
+  });
+
+  test('a tick starts a pulls pass apart when one is due, and always runs the queue lane', () => {
+    const started: string[] = [];
+    const queue: string[] = [];
+    const tick = (at: string, writes = true, spawned = true) =>
+      contractTick({
+        root,
+        now: new Date(at),
+        writes,
+        startPulls: () => {
+          started.push(at);
+          return spawned;
+        },
+        queuePass: () => {
+          queue.push(at);
+          return true;
+        },
+        out: () => undefined,
+      });
+    expect(tick('2026-12-23T11:00:00Z')).toBe(true);
+    tick('2026-12-23T11:01:00Z');
+    tick('2026-12-23T11:04:59Z');
+    tick('2026-12-23T11:05:00Z');
+    expect(started).toEqual(['2026-12-23T11:00:00Z', '2026-12-23T11:05:00Z']);
+    expect(queue).toHaveLength(4);
+    // Dry, or switched off, it starts nothing.
+    tick('2026-12-23T12:00:00Z', false);
+    expect(started).toHaveLength(2);
+    // A start that failed is tried again on the next tick.
+    tick('2026-12-23T12:10:00Z', true, false);
+    tick('2026-12-23T12:11:00Z');
+    expect(started.slice(-2)).toEqual([
+      '2026-12-23T12:10:00Z',
+      '2026-12-23T12:11:00Z',
+    ]);
+  });
+
+  test('a failed project fails the queue status', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.testCode = 1;
+    pass();
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=failure -f context=Contract runs -f description=failed`,
+    );
+  });
+
+  test('with no other project, every head passes the queue status at once', () => {
+    switchOn();
+    world.pulls = [pull()];
+    pass(true, []);
+    expect(testRuns()).toEqual([]);
+    expect(statuses().map((call) => call.args.join(' '))).toEqual([
+      `api -X POST repos/${REPO}/statuses/${MAIN} -f state=success -f context=Contract runs -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
+    ]);
+  });
+
+  test('a red run on the base branch tells the lead once, and again only once sent', () => {
+    switchOn();
+    world.testCode = 1;
+    const told: string[] = [];
+    let sends = false;
+    const notifyLead = (message: string) => {
+      told.push(message);
+      return sends;
+    };
+    pass(true, targets, notifyLead);
+    expect(told).toHaveLength(1);
+    expect(told[0]).toMatch(
+      /^INCIDENT contract-red: the contract suites fail on main at cccccccc; Contract: project 1: the contract tests failed \(cccccccccccc-p1-[0-9a-f]{6}\.log\); logs in contract-runs\/ in the factory home$/,
+    );
+    sends = true;
+    pass(true, targets, notifyLead);
+    expect(told).toHaveLength(2);
+    pass(true, targets, notifyLead);
+    expect(told).toHaveLength(2);
+  });
+
+  test('a red pull request tells nobody: its own status holds it', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.testCode = 1;
+    const told: string[] = [];
+    world.baseUnlisted = true;
+    pass(true, targets, (message) => told.push(message) > 0);
+    expect(told).toEqual([]);
+  });
+
+  test('a malformed pair line fails the head without running it', () => {
+    switchOn();
+    world.pulls = [pull({ body: 'Contract pair: project-3#1' })];
+    pass();
+    expect(contractProblem(readContractState(root), HEAD)?.problem).toBe(
+      'Contract: project 1 failed on aaaaaaaa',
+    );
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=failure -f context=Contract: project 1 -f description=failed: Contract pair line`,
+    );
+  });
+});
+
+test('the status line is empty while no fork waits, and counts one held fork alone', () => {
+  const dir = testTempDir('contract-forks-');
+  expect(contractForksLine(dir)).toBeNull();
+  writeFileSync(
+    join(dir, stateFile('pulls')),
+    JSON.stringify({
+      version: 1,
+      heads: {},
+      forks: {
+        9: { head: HEAD, updatedAt: 'u', hold: 'held' },
+        10: { head: HEAD, updatedAt: 'u', hold: null },
+      },
+    }),
+  );
+  expect(contractForksLine(dir)).toBe(
+    "Contract runs: 1 fork pull request held for G6 and the lead's release",
+  );
+});
+
+test("GitHub's list is read to its last page, a repeat dropped: a head whose repository is gone is a fork's, and the queue bot is named as gh names it", () => {
+  const calls: string[][] = [];
+  const draft = {
+    number: 5,
+    draft: true,
+    title: 'merge queue: embarking #3',
+    body: '',
+    updated_at: 'u5',
+    created_at: 'c5',
+    user: { login: 'mergify[bot]', type: 'Bot' },
+    head: {
+      sha: HEAD,
+      ref: 'mergify/merge-queue/x',
+      repo: { full_name: 'Owner/Factory' },
+    },
+  };
+  const listed = listOpenPulls((command, args) => {
+    calls.push([command, ...args]);
+    return {
+      code: 0,
+      stdout: JSON.stringify([
+        [draft],
+        [
+          {
+            number: 6,
+            draft: false,
+            title: 'A change',
+            body: null,
+            updated_at: 'u6',
+            created_at: 'c6',
+            user: { login: 'someone', type: 'User' },
+            head: { sha: OLD_HEAD, ref: 'x', repo: null },
+          },
+          // Opened between two page reads, so #5 moved onto this page too.
+          { ...draft, title: 'a later copy' },
+        ],
+      ]),
+      stderr: '',
+    };
+  }, REPO);
+  expect(calls).toEqual([
+    [
+      'gh',
+      'api',
+      '--paginate',
+      '--slurp',
+      `repos/${REPO}/pulls?state=open&sort=created&direction=desc&per_page=100`,
+    ],
+  ]);
+  expect(listed).toEqual([
+    {
+      number: 5,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/x',
+      isDraft: true,
+      isCrossRepository: false,
+      body: '',
+      updatedAt: 'u5',
+      createdAt: 'c5',
+      title: 'merge queue: embarking #3',
+      author: BOT,
+    },
+    {
+      number: 6,
+      headRefOid: OLD_HEAD,
+      headRefName: 'x',
+      isDraft: false,
+      isCrossRepository: true,
+      body: '',
+      updatedAt: 'u6',
+      createdAt: 'c6',
+      title: 'A change',
+      author: { login: 'someone', is_bot: false },
+    },
+  ]);
+  expect(isQueueDraft(listed[0]!)).toBe(true);
+  // A draft-like branch whose head is not in this repository is no draft.
+  expect(isQueueDraft({ ...listed[0]!, isCrossRepository: true })).toBe(false);
+  expect(() =>
+    listOpenPulls(
+      () => ({ code: 0, stdout: '[{"number": 1}]', stderr: '' }),
+      REPO,
+    ),
+  ).toThrow('not a list of pages');
+  expect(() =>
+    listOpenPulls(() => ({ code: 0, stdout: '[][]', stderr: '' }), REPO),
+  ).toThrow('the pull request list is not JSON');
+});
+
+test(`the queue lane keeps a queued fork past the ${FORK_TRACK_LIMIT} newest, and reads no other fork`, () => {
+  switchOn();
+  const queued = pull({
+    number: 900,
+    headRefOid: sha('9'),
+    isCrossRepository: true,
+    createdAt: '2026-12-01T00:00:00Z',
+  });
+  const newer = Array.from({ length: FORK_TRACK_LIMIT + 5 }, (_, i) =>
+    pull({
+      number: 1000 + i,
+      headRefOid: sha('f'),
+      isCrossRepository: true,
+      createdAt: `2026-12-23T00:${String(i).padStart(2, '0')}:00Z`,
+    }),
+  );
+  const draft = pull({
+    number: 12,
+    headRefOid: HEAD,
+    headRefName: 'mergify/merge-queue/a',
+    isDraft: true,
+    author: BOT,
+    title: DRAFT_TITLE(900),
+  });
+  world.pulls = [draft, ...newer, queued];
+  const { lines } = pass(true, targets, undefined, 'queue');
+  const read = world.calls
+    .flatMap((call) => call.args)
+    .map((arg) => /issues\/(\d+)\/comments/.exec(arg)?.[1])
+    .filter(Boolean)
+    .map(Number);
+  expect(read).toEqual([900]);
+  expect(lines.join('\n')).not.toContain('is not in the open list');
+  expect(lines.join('\n')).toContain('queue:12 at aaaaaaaa: held');
+});
+
+test('the queue lane lists nothing while no merge-queue branch exists', () => {
+  switchOn();
+  world.pulls = [pull()];
+  const lister = (call: { command: string; args: string[] }) =>
+    call.command === 'gh' &&
+    call.args.some((arg) => arg.includes('pulls?state=open'));
+  world.noQueueBranches = true;
+  expect(pass(true, targets, undefined, 'queue').ok).toBe(true);
+  expect(world.calls.some(lister)).toBe(false);
+  // With one, it lists as before.
+  world.noQueueBranches = false;
+  world.calls = [];
+  pass(true, targets, undefined, 'queue');
+  expect(world.calls.some(lister)).toBe(true);
+  // A failed look, even with an empty answer, lists as before too.
+  world.noQueueBranches = true;
+  world.queueBranchesFail = true;
+  world.calls = [];
+  pass(true, targets, undefined, 'queue');
+  expect(
+    world.calls.some(
+      (call) =>
+        call.command === 'git' &&
+        call.args.includes('refs/heads/mergify/merge-queue/*'),
+    ),
+  ).toBe(true);
+  expect(world.calls.some(lister)).toBe(true);
+});
+
+test(`the ${FORK_TRACK_LIMIT} newest forks are tracked, by creation, whatever their update time`, () => {
+  const forks = Array.from({ length: FORK_TRACK_LIMIT + 1 }, (_, i) =>
+    pull({
+      number: 100 + i,
+      isCrossRepository: true,
+      createdAt: `2026-12-${String(1 + i).padStart(2, '0')}T00:00:00Z`,
+      // The oldest was updated last: that does not keep it tracked.
+      updatedAt: i === 0 ? '2026-12-31T00:00:00Z' : '2026-12-23T00:00:00Z',
+    }),
+  );
+  const tracked = trackedForks([...forks, pull({ number: 1 })]);
+  expect(tracked.size).toBe(FORK_TRACK_LIMIT);
+  expect(tracked.has(100)).toBe(false);
+  expect(tracked.has(1)).toBe(false);
+  expect(tracked.has(120)).toBe(true);
+});
+
+test('the merge job condition: nothing run yet waits, no targets pass', () => {
+  expect(contractProblem(emptyContractState(), HEAD)).toEqual({
+    problem: 'the contract runs have not run on aaaaaaaa',
+    awaiting: true,
+  });
+  expect(
+    contractProblem(
+      {
+        version: 1,
+        heads: {
+          [HEAD]: {
+            subject: 'pr:7',
+            pairs: '{}',
+            contexts: [],
+            results: {},
+            at: '',
+          },
+        },
+      },
+      HEAD,
+    ),
+  ).toBeNull();
+});

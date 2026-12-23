@@ -1,4 +1,10 @@
+import { askCardLinks, type AskLink } from '../../ask-links.ts';
 import { OPERATIONS_SUBJECT } from '../../project-operations.ts';
+import { PRODUCT_REPO } from '../../project.ts';
+import {
+  observationDeadline,
+  type CollectSchedule,
+} from '../../collect-schedule.ts';
 /**
  * The dashboard's view model: a pure function from `state.json` v1 and the
  * clock to what each screen shows. No formatting and no HTML here, so every
@@ -11,7 +17,7 @@ import type { FactoryEvent, FactoryState, Subject } from './types.ts';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-/** The collectors run every 2 minutes; past this, a section says how old it is. */
+/** Default freshness window, extended by a completed paced observation. */
 export const STALE_AFTER = 10 * MINUTE;
 /** How far back "what landed" and resolved incidents reach. */
 export const RECENT = 24 * HOUR;
@@ -39,14 +45,22 @@ export interface AskView {
   issue?: string;
   overdue?: boolean;
   title: string;
+  /** Plain-language summary recorded on the ask; never falls back to title. */
+  summary?: string;
   question: string;
+  /** Collector-fetched Markdown body from the linked GitHub issue comment. */
+  body?: string;
   from: string;
   since?: string;
   due?: string;
   options: Option[];
   recommend?: Option;
+  /** One-line reason for the recommended option (`--why`). */
+  recommendWhy?: string;
   answerKind: string;
   context?: string;
+  /** Clickable `https://github.com/` links to the issue, comment and PRs. */
+  links: AskLink[];
   /** Set when the ask can only be answered through the lead. */
   gated?: string;
 }
@@ -56,6 +70,8 @@ export interface AnsweredAskView {
   slug: string;
   title: string;
   answer: string;
+  /** Free-text answer recorded with `answer: "other"` on a choice ask. */
+  answerText?: string;
   answerLabel: string;
   answeredAt?: string;
   answeredBy?: string;
@@ -195,15 +211,23 @@ export type Ticket =
   | { type: 'deploy'; deploy: DeployView; current: boolean };
 
 export interface Freshness {
-  /** Collectors older than STALE_AFTER or reporting an error. */
+  /** Collectors past their observation deadline or reporting an error. */
   stale: { name: string; ts?: string; error?: string }[];
   /** When the snapshot itself was written. */
   generatedAt?: string;
-  /** Whether the snapshot itself is older than STALE_AFTER. */
+  /** The oldest actual observation waiting for its next scheduled pass. */
+  pacedAt?: string;
+  /** Whether the snapshot itself is past its observation deadline. */
   snapshotStale: boolean;
 }
 
 export interface Model {
+  environments: {
+    staging: boolean;
+    production: boolean;
+    gate: boolean;
+    smoke: boolean;
+  };
   now: number;
   operatingSettings?: {
     at: string;
@@ -329,8 +353,10 @@ function options(value: unknown): Option[] {
 export function ownerAsks(
   state: FactoryState,
   now: number = Date.now(),
+  repository?: string,
 ): AskView[] {
   const open = new Set(state.asks_open ?? []);
+  const repo = state.repository ?? repository ?? PRODUCT_REPO;
   return subjectsOf(state, 'ask')
     .filter(
       ([key, subject]) =>
@@ -342,20 +368,35 @@ export function ownerAsks(
       const fields = subject.fields ?? {};
       const opts = options(fields.options);
       const approval = str(fields.approval);
+      const bodyEntry = state.ask_bodies?.[key];
+      const recommend = opts.find((option) => option.id === fields.recommend);
+      const summary = str(fields.summary)?.trim() || undefined;
+      const recommendWhy = recommend
+        ? str(fields.recommend_why)?.trim() || undefined
+        : undefined;
+      const askedBy = str(fields.asked_by)?.split(':')[0];
       return {
         key,
         slug: subject.id,
         issue: decisionIssue(subject) ?? undefined,
         overdue: isOverdueAsk(subject.since, now),
         title: subject.title ?? str(fields.question) ?? key,
+        ...(summary ? { summary } : {}),
         question: str(fields.question) ?? '',
-        from: subject.role ?? 'agent',
+        ...(bodyEntry &&
+        typeof bodyEntry.body === 'string' &&
+        bodyEntry.body.trim()
+          ? { body: bodyEntry.body }
+          : {}),
+        from: subject.role ?? askedBy ?? 'agent',
         since: subject.since,
         due: str(fields.due),
         options: opts,
-        recommend: opts.find((option) => option.id === fields.recommend),
+        recommend,
+        ...(recommendWhy ? { recommendWhy } : {}),
         answerKind: str(fields.answer_kind) ?? 'choice',
         context: str(fields.context),
+        links: askCardLinks(subject, repo, bodyEntry),
         // Any approval class marks the ask as gated, an unknown one too: the
         // safe reading of a tag the dashboard doesn't know is "ask the lead".
         gated: approval
@@ -384,17 +425,21 @@ export function answeredOwnerAsks(
       const fields = subject.fields ?? {};
       const opts = options(fields.options);
       const answer = str(fields.answer) ?? '';
+      const answerText = str(fields.answer_text)?.trim() || undefined;
       const matched = opts.find((o) => o.id === answer);
       const answerLabel =
         matched?.label ??
-        (str(fields.answer_kind) === 'ack' && answer === 'ack'
-          ? 'Acknowledged'
-          : answer);
+        (answer === 'other' && answerText
+          ? `Other: ${answerText}`
+          : str(fields.answer_kind) === 'ack' && answer === 'ack'
+            ? 'Acknowledged'
+            : answer);
       return {
         key,
         slug: subject.id,
         title: subject.title ?? str(fields.question) ?? key,
         answer,
+        ...(answerText ? { answerText } : {}),
         answerLabel,
         answeredAt: str(fields.answered_at) ?? subject.since,
         answeredBy: str(fields.answered_by),
@@ -644,19 +689,36 @@ function planWaves(state: FactoryState): WaveView[] {
   });
 }
 
-export function buildModel(state: FactoryState, now: number): Model {
+export function buildModel(
+  state: FactoryState,
+  now: number,
+  collectSchedule?: CollectSchedule,
+  repository?: string,
+): Model {
   const collectors = Object.entries(state.collectors ?? {});
   const stale = collectors
     .filter(
       ([, health]) =>
-        health?.ok === false || !(now - time(health?.ts) <= STALE_AFTER),
+        health?.ok === false ||
+        !(now <= observationDeadline(health?.ts, STALE_AFTER, collectSchedule)),
     )
     .map(([name, health]) => ({ name, ts: health?.ts, error: health?.error }));
   const staleNames = new Set(stale.map((item) => item.name));
+  const pacedAt = collectors
+    .filter(
+      ([name, health]) =>
+        !staleNames.has(name) && now - time(health?.ts) > STALE_AFTER,
+    )
+    .map(([, health]) => health!.ts!)
+    .sort()[0];
   const freshness: Freshness = {
     stale,
     generatedAt: state.generated_at,
-    snapshotStale: !(now - time(state.generated_at) <= STALE_AFTER),
+    ...(pacedAt ? { pacedAt } : {}),
+    snapshotStale: !(
+      now <=
+      observationDeadline(state.generated_at, STALE_AFTER, collectSchedule)
+    ),
   };
 
   const trains = subjectsOf(state, 'train').map(([key, s]) =>
@@ -700,7 +762,15 @@ export function buildModel(state: FactoryState, now: number): Model {
         (time(a.since) || 0) - (time(b.since) || 0),
     );
 
-  const deploys = subjectsOf(state, 'deploy')
+  const settings = state.deploymentSettings;
+  const environments = {
+    staging: !settings || settings.stagingHealth || settings.stagingWorkflow,
+    production:
+      !settings || settings.productionHealth || settings.productionSmoke,
+    gate: !settings || settings.stagingWorkflow,
+    smoke: !settings || settings.productionSmoke,
+  };
+  const deploys = (environments.production ? subjectsOf(state, 'deploy') : [])
     .filter(
       ([, s]) =>
         (s.fields?.env ?? 'production') === 'production' && !isPointer(s),
@@ -708,7 +778,9 @@ export function buildModel(state: FactoryState, now: number): Model {
     .map(([key, s]) => deployView(key, s))
     .filter((deploy) => deploy.state === 'done')
     .sort(newestFirst((deploy) => deploy.at));
-  const productionKey = state.production?.deploy;
+  const productionKey = environments.production
+    ? state.production?.deploy
+    : undefined;
   // What production serves comes first. A build no ledger line names is
   // recorded only by the collector's pointer (`deploy:production`, which
   // `deploys` leaves out), and the newest ledger deploy is then not it.
@@ -721,7 +793,7 @@ export function buildModel(state: FactoryState, now: number): Model {
     deploys[0];
   const previousDeploys = deploys.filter((deploy) => deploy !== production);
 
-  const gates = subjectsOf(state, 'gate')
+  const gates = (environments.gate ? subjectsOf(state, 'gate') : [])
     .filter(([, s]) => s.state !== 'skipped')
     .map(([key, s]): GateView => ({
       key,
@@ -741,7 +813,7 @@ export function buildModel(state: FactoryState, now: number): Model {
     .sort(newestFirst((gate) => gate.since));
   // Staging's gate is the newest gate run on the build staging runs; a gate
   // on another build says nothing about this one.
-  const stagingSha = state.staging?.sha;
+  const stagingSha = environments.staging ? state.staging?.sha : undefined;
   const staging = stagingSha
     ? {
         sha: stagingSha,
@@ -763,16 +835,22 @@ export function buildModel(state: FactoryState, now: number): Model {
   // What main holds that production doesn't run: the collector's list of
   // unreleased trains when it gives one, else the trains landed after
   // production's deploy.
-  const productionAt = time(production?.at ?? state.production?.at);
+  const productionAt = environments.production
+    ? time(production?.at ?? state.production?.at)
+    : 0;
   const unreleased = state.main?.unreleased;
-  const onMain = Array.isArray(unreleased)
-    ? unreleased
-        .map((n) => trains.find((train) => train.n === String(n)))
-        .filter((train): train is TrainView => Boolean(train))
-        .sort(newestFirst((train) => train.since))
-    : landed.filter((train) => !(time(train.since) <= productionAt));
+  const onMain = !environments.production
+    ? []
+    : Array.isArray(unreleased)
+      ? unreleased
+          .map((n) => trains.find((train) => train.n === String(n)))
+          .filter((train): train is TrainView => Boolean(train))
+          .sort(newestFirst((train) => train.since))
+      : landed.filter((train) => !(time(train.since) <= productionAt));
 
-  const smokeSubject = state.subjects?.['smoke:production'];
+  const smokeSubject = environments.smoke
+    ? state.subjects?.['smoke:production']
+    : undefined;
   const smoke = smokeSubject
     ? {
         state: smokeSubject.state ?? 'unknown',
@@ -894,13 +972,18 @@ export function buildModel(state: FactoryState, now: number): Model {
     now,
     operatingSettings,
     freshness,
-    asks: ownerAsks(state, now),
+    asks: ownerAsks(state, now, repository),
     answeredAsks: answeredOwnerAsks(state, now),
     openTrains,
     queue,
     blocked,
     landed,
-    rail,
+    rail: rail.filter(
+      ({ station }) =>
+        (station !== 'production' && station !== 'staging') ||
+        environments[station],
+    ),
+    environments,
     production,
     previousDeploys,
     staging,

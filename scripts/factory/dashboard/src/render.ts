@@ -5,8 +5,11 @@
  *
  * Every string that comes from the state is escaped with `esc`.
  */
+import { safeGithubUrl } from '../../ask-links.ts';
+import { parseHttpsOrigin } from '../../passkey.ts';
 import { DASHBOARD_NAME, PRODUCT } from '../../project.ts';
 import { trainName } from '../../landings.ts';
+import { renderMarkdown } from './markdown.ts';
 import {
   showsInLog,
   type AnsweredAskView,
@@ -25,12 +28,15 @@ import {
   clockTime,
   longDate,
   otherDay,
+  seattleTime,
   shortDate,
+  truthSourceLabel,
   until,
   type Clock,
 } from './format.ts';
 import type { FactoryEvent, FactoryState, LoggedEvent } from './types.ts';
-import type { Finding } from './truth.ts';
+import { truthDeferralExpired, type TruthReport } from './truth.ts';
+export type { TruthReport } from './truth.ts';
 
 export type ViewName = 'brief' | 'landing' | 'plan' | 'log';
 export const VIEWS: { id: ViewName; label: string }[] = [
@@ -149,7 +155,9 @@ export function renderFresh(model: Model | null) {
     ? `data ${age(freshness.generatedAt, now)} old`
     : freshness.stale.length
       ? `${freshness.stale.map((item) => collectorName(item.name)).join(', ')} behind`
-      : `data ${age(freshness.generatedAt, now)} old`;
+      : freshness.pacedAt
+        ? `collection ${age(freshness.pacedAt, now)} old`
+        : `data ${age(freshness.generatedAt, now)} old`;
   const late = freshness.snapshotStale || freshness.stale.length > 0;
   return `<span class="fresh${late ? ' late' : ''}"><span class="live" aria-hidden="true"></span><span class="conn">Live</span><span class="long"> · ${esc(behind)}</span></span>`;
 }
@@ -204,79 +212,148 @@ export function briefing(model: Model, clock: Clock) {
   return parts.join(' ');
 }
 
-function askCard(ask: AskView, now: number, passkey = false) {
+function tailnetAskUrl(
+  tailnetOrigin: string | undefined,
+  slug: string,
+  project?: string,
+): string | null {
+  if (!tailnetOrigin) return null;
+  const parsed = parseHttpsOrigin(tailnetOrigin);
+  if (!parsed) return null;
+  const query = project ? `?project=${encodeURIComponent(project)}` : '';
+  return `${parsed.origin}/${query}#ask-${encodeURIComponent(slug)}`;
+}
+
+interface AskCardRenderOptions {
+  passkey?: boolean;
+  tailnetOrigin?: string;
+  project?: string;
+}
+
+function askCard(
+  ask: AskView,
+  clock: Clock,
+  options: AskCardRenderOptions = {},
+) {
+  const passkey = Boolean(options.passkey);
+  const slug = ask.slug ?? ask.key.replace(/^ask:/, '');
+  const summary = ask.summary
+    ? `<p class="ask-summary">${esc(ask.summary)}</p>`
+    : '<p class="ask-summary no-summary">No summary recorded.</p>';
+  const bodySource =
+    ask.body && ask.body.trim()
+      ? ask.body
+      : ask.question && ask.question.trim() !== ask.title.trim()
+        ? ask.question
+        : '';
+  const body = bodySource
+    ? `<div class="ask-body">${renderMarkdown(bodySource)}</div>`
+    : '';
+  const issueNote = ask.issue
+    ? `<p class="reply-note">The answer will be posted on issue #${esc(ask.issue)}. Any note goes to the next builder.</p>`
+    : '';
+  let answer: string;
+  if (ask.gated) {
+    // G6 condition 6: approval-class asks never get an answer control, even on tailnet.
+    answer = `${issueNote}<p class="gate-note"><b>${esc(ask.gated)}.</b> Give your approval in the desk session.</p>`;
+  } else if (passkey) {
+    const noteInput = `<label class="ask-note-wrap"><span class="sr-only">Optional note</span><input type="text" class="ask-note" maxlength="500" placeholder="Optional note (signed with your answer)" autocomplete="off"></label>`;
+    let controls = '';
+    if (ask.answerKind === 'choice' && ask.options.length) {
+      const optionRows = `<ul class="options options-live" aria-label="Options">${ask.options
+        .map((option) => {
+          const rec = option.id === ask.recommend?.id;
+          const why =
+            rec && ask.recommendWhy
+              ? `<span class="option-why">${esc(ask.recommendWhy)}</span>`
+              : '';
+          return `<li class="option${rec ? ' recommended' : ''}"><button type="button" class="option-btn" data-option-id="${esc(option.id)}" data-option-label="${esc(option.label)}"><span class="option-body"><span class="option-head"><span class="option-label">${esc(option.label)}</span>${
+            rec ? '<span class="rec">Recommended</span>' : ''
+          }</span>${why}</span></button></li>`;
+        })
+        .join('')}</ul>`;
+      const otherInput = `<div class="ask-other-wrap"><label class="ask-other-label" for="ask-other-${esc(slug)}">Other answer</label><div class="ask-text-wrap"><input type="text" id="ask-other-${esc(slug)}" class="ask-other-text" maxlength="500" placeholder="Write another answer" autocomplete="off"><button type="button" class="option-btn ask-other-btn" data-answer-other="true">Use other answer</button></div></div>`;
+      controls = `${optionRows}${otherInput}`;
+    } else if (ask.answerKind === 'ack') {
+      controls =
+        '<div class="ask-actions"><button type="button" class="option-btn" data-option-id="ack" data-option-label="Acknowledge">Acknowledge</button></div>';
+    } else if (ask.answerKind === 'text') {
+      controls =
+        '<div class="ask-text-wrap"><input type="text" class="ask-text" maxlength="500" placeholder="Your answer" autocomplete="off"><button type="button" class="option-btn" data-answer-text="true">Review answer</button></div>';
+    }
+    const confirmBox =
+      '<div class="ask-confirm" hidden><p class="ask-confirm-summary">Confirm your answer: <strong class="ask-confirm-choice"></strong></p><p class="ask-confirm-note" hidden></p><div class="ask-confirm-actions"><button type="button" class="ask-confirm-submit">Confirm with passkey</button><button type="button" class="ask-confirm-back">Back</button></div></div>';
+    answer = `<div class="ask-controls">${controls}${noteInput}</div>${confirmBox}${issueNote}<p class="reply-note">Answer here with your passkey or in the desk session.</p><p class="ask-status" role="status" aria-live="polite"></p>`;
+  } else {
+    const tailnetUrl = tailnetAskUrl(
+      options.tailnetOrigin,
+      slug,
+      options.project,
+    );
+    const tailnetAction = tailnetUrl
+      ? `<div class="ask-local-action"><a class="ask-passkey-link" href="${esc(tailnetUrl)}" rel="noopener noreferrer">Answer with your passkey</a></div>`
+      : '';
+    answer = `${
+      ask.options.length
+        ? `<ul class="options" aria-label="Options">${ask.options
+            .map((option) => {
+              const rec = option.id === ask.recommend?.id;
+              const why =
+                rec && ask.recommendWhy
+                  ? `<p class="option-why">${esc(ask.recommendWhy)}</p>`
+                  : '';
+              return `<li class="option${rec ? ' recommended' : ''}"><div class="option-body"><div class="option-head"><span class="option-label">${esc(option.label)}</span>${
+                rec ? '<span class="rec">Recommended</span>' : ''
+              }</div>${why}</div></li>`;
+            })
+            .join('')}</ul>`
+        : ''
+    }${tailnetAction}${issueNote}<p class="reply-note">${
+      tailnetUrl
+        ? 'This Mac’s view is read-only. Open the tailnet card above to answer with your passkey, or reply in the desk session.'
+        : 'Answer on the tailnet URL with your passkey or in the desk session.'
+    }</p>`;
+  }
+  const safeLinks = (ask.links ?? []).flatMap((link) => {
+    const safe = safeGithubUrl(link.url);
+    return safe ? [{ ...link, url: safe }] : [];
+  });
+  const links = safeLinks.length
+    ? `<div class="ask-links" aria-label="Links">${safeLinks
+        .map(
+          (link) =>
+            `<a class="ask-link" href="${esc(link.url)}" target="_blank" rel="noopener noreferrer">${esc(link.label)}</a>`,
+        )
+        .join('')}</div>`
+    : '';
   const who = [
-    `<span>From ${esc(ask.from)}</span>`,
+    `<span>Asked by ${esc(ask.from)}</span>`,
     ask.since
-      ? `<span aria-hidden="true">·</span><span>${rel(ask.since, now)}</span>`
+      ? `<span aria-hidden="true">·</span><time datetime="${esc(ask.since)}">${esc(seattleTime(ask.since))}</time>`
       : '',
     ask.overdue
       ? '<span aria-hidden="true">·</span><strong class="pen">Overdue</strong>'
       : '',
     ask.due
-      ? `<span aria-hidden="true">·</span><span class="pen">Due ${relUntil(ask.due, now)}</span>`
+      ? `<span aria-hidden="true">·</span><span class="pen">Due ${relUntil(ask.due, clock.now)}</span>`
       : '',
-  ].join('');
-  let answer: string;
-  if (ask.gated) {
-    // G6 condition 6: approval-class asks never get an answer control, even on tailnet.
-    answer = `<p class="gate-note"><b>${esc(ask.gated)}.</b> Give your approval in the desk session.</p>`;
-  } else if (passkey) {
-    const noteInput = `<label class="ask-note-wrap"><span class="sr-only">Optional note</span><input type="text" class="ask-note" maxlength="500" placeholder="Optional note (signed with your answer)" autocomplete="off"></label>`;
-    let controls = '';
-    if (ask.answerKind === 'choice' && ask.options.length) {
-      controls = `<ul class="options options-live" aria-label="Options">${ask.options
-        .map(
-          (option) =>
-            `<li class="option${option.id === ask.recommend?.id ? ' recommended' : ''}"><button type="button" class="option-btn" data-option-id="${esc(option.id)}"><span class="option-label">${esc(option.label)}</span>${
-              option.id === ask.recommend?.id
-                ? '<span class="rec">Recommended</span>'
-                : ''
-            }</button></li>`,
-        )
-        .join('')}</ul>`;
-    } else if (ask.answerKind === 'ack') {
-      controls =
-        '<div class="ask-actions"><button type="button" class="option-btn" data-option-id="ack">Acknowledge</button></div>';
-    } else if (ask.answerKind === 'text') {
-      controls =
-        '<div class="ask-text-wrap"><input type="text" class="ask-text" maxlength="500" placeholder="Your answer" autocomplete="off"><button type="button" class="option-btn" data-answer-text="true">Answer with passkey</button></div>';
-    }
-    answer = `<p class="reply-note">Answer here with your passkey or in the desk session.</p>${noteInput}${controls}<p class="ask-status" role="status" aria-live="polite"></p>`;
-  } else {
-    answer = `${
-      ask.options.length
-        ? `<ul class="options" aria-label="Options">${ask.options
-            .map(
-              (option) =>
-                `<li class="option${option.id === ask.recommend?.id ? ' recommended' : ''}">${esc(option.label)}${
-                  option.id === ask.recommend?.id
-                    ? '<span class="rec">Recommended</span>'
-                    : ''
-                }</li>`,
-            )
-            .join('')}</ul>`
-        : ''
-    }<p class="reply-note">Answer on the tailnet URL with your passkey or in the desk session.</p>`;
-  }
-  const slug = ask.slug ?? ask.key.replace(/^ask:/, '');
+  ]
+    .filter(Boolean)
+    .join('');
   const slugAttr =
     passkey && !ask.gated
       ? ` data-ask-slug="${esc(slug)}" data-answer-kind="${esc(ask.answerKind)}"`
       : '';
-  return `<article class="ask sheet" data-key="${esc(ask.key)}"${slugAttr}><div class="who">${who}</div><h3><span class="hl">${esc(ask.title)}</span></h3>${
-    // `crewmill-task decision` without a title makes the question the title.
-    ask.question && ask.question.trim() !== ask.title.trim()
-      ? `<p class="question">${esc(ask.question)}</p>`
-      : ''
-  }${ask.issue ? `<p class="reply-note">The answer will be posted on issue #${esc(ask.issue)}. Any note goes to the next builder.</p>` : ''}${answer}</article>`;
+  return `<article class="ask sheet" id="ask-${esc(slug)}" data-key="${esc(ask.key)}"${slugAttr}><h3><span class="hl">${esc(ask.title)}</span></h3>${summary}${body}${answer}${links}<div class="who">${who}</div></article>`;
 }
 
 function answeredList(items: AnsweredAskView[], clock: Clock) {
   if (!items.length) return '';
   return `<div class="answered-asks"><h3 class="answered-head">Answered</h3><ul class="sheet rows">${items
     .map((item) => {
-      const when = item.answeredAt ? at(item.answeredAt, clock) : '';
+      const when = item.answeredAt
+        ? `<time datetime="${esc(item.answeredAt)}">${esc(seattleTime(item.answeredAt))}</time>`
+        : '';
       const sub = item.answeredAt ? rel(item.answeredAt, clock.now) : '';
       return row(
         'answered',
@@ -479,7 +556,7 @@ function smokeLine(model: Model, clock: Clock) {
   const prod = model.production;
   if (prod?.smoke)
     return `<span class="${prod.smokeOk ? '' : 'pen'}">Smoke ${esc(prod.smoke)}</span>`;
-  return 'Smoke not reported';
+  return model.environments.smoke ? 'Smoke not reported' : '';
 }
 
 function productionCard(model: Model, clock: Clock) {
@@ -488,9 +565,19 @@ function productionCard(model: Model, clock: Clock) {
   const staging = model.staging;
   if (!prod && !staging)
     return '<div class="sheet prod"><p class="empty">No deploy recorded yet.</p></div>';
+  const summary = [
+    smokeLine(model, clock),
+    prod?.trains.length
+      ? `${prod.trains.length === 1 ? 'train' : 'trains'} ${esc(prod.trains.join(', '))}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const head = prod
-    ? `<div class="kicker">Deploy ${esc(prod.id)} · ${rel(prod.at, clock.now)}</div><div class="sha mono">${sha8(prod.sha)}</div><div class="muted">${smokeLine(model, clock)}${prod.trains.length ? ` · ${prod.trains.length === 1 ? 'train' : 'trains'} ${esc(prod.trains.join(', '))}` : ''}</div>`
-    : '<p class="empty">No production deploy recorded yet.</p>';
+    ? `<div class="kicker">Deploy ${esc(prod.id)} · ${rel(prod.at, clock.now)}</div><div class="sha mono">${sha8(prod.sha)}</div>${summary ? `<div class="muted">${summary}</div>` : ''}`
+    : model.environments.production
+      ? '<p class="empty">No production deploy recorded yet.</p>'
+      : '';
   const lines = [
     ...previous.map(
       (deploy) =>
@@ -499,11 +586,15 @@ function productionCard(model: Model, clock: Clock) {
     ...(staging
       ? [
           `<li><span>Staging <span class="mono">${sha8(staging.sha)}</span></span><span class="muted">deployed ${at(staging.at, clock)}</span></li>`,
-          `<li class="gate"><span>Gate on <span class="mono">${sha8(staging.sha)}</span></span>${
-            staging.gate
-              ? `<span class="${GATE_WRONG.has(staging.gate.state) ? 'pen' : 'muted'}">${esc(gateWord(staging.gate))}</span>`
-              : '<span class="muted">none yet</span>'
-          }</li>`,
+          ...(model.environments.gate
+            ? [
+                `<li class="gate"><span>Gate on <span class="mono">${sha8(staging.sha)}</span></span>${
+                  staging.gate
+                    ? `<span class="${GATE_WRONG.has(staging.gate.state) ? 'pen' : 'muted'}">${esc(gateWord(staging.gate))}</span>`
+                    : '<span class="muted">none yet</span>'
+                }</li>`,
+              ]
+            : []),
         ]
       : []),
   ].join('');
@@ -581,10 +672,10 @@ function renderBrief(
   clock: Clock,
   generatedAt?: string,
   note = '',
-  passkey = false,
+  options: AskCardRenderOptions = {},
 ) {
   const asks = model.asks.length
-    ? `<div class="asks">${model.asks.map((ask) => askCard(ask, clock.now, passkey)).join('')}</div>`
+    ? `<div class="asks">${model.asks.map((ask) => askCard(ask, clock, options)).join('')}</div>`
     : '<div class="sheet empty-asks"><p>Nothing needs you right now. New asks show here first.</p></div>';
   const answered = answeredList(model.answeredAsks, clock);
   const waves = model.waves.filter((wave) => wave.state !== 'done');
@@ -596,7 +687,7 @@ ${section('needs', 'Waiting on you', model.asks.length ? `${model.asks.length} o
 ${section('next', 'Landing next', 'Times are yours', staleNote(model, 'landing') + landingRows(model, clock, 4))}
 </div>
 <aside class="side">
-${section('prod', 'In production', '', staleNote(model, 'production') + productionCard(model, clock))}
+${model.environments.production || model.environments.staging ? section('prod', model.environments.production ? 'In production' : 'Staging', '', staleNote(model, 'production') + productionCard(model, clock)) : ''}
 ${section('plan-brief', 'The plan', '', staleNote(model, 'plan') + (waves.length ? `<div class="sheet waves">${waves.map((wave) => waveSummary(wave, clock)).join('')}</div>` : '<div class="sheet waves"><p class="empty">No plan data yet.</p></div>'))}
 ${operatingSettings ? section('operating-settings', 'Operating settings', at(operatingSettings.at, clock), `<div class="sheet"><p>${esc(operatingSettings.reason)} · ${esc(operatingSettings.operator)}</p><details><summary>Settings after change</summary><pre>${esc(operatingSettings.changes)}</pre></details></div>`) : ''}
 ${section('incidents-brief', 'Incidents', 'last day', incidentList(model.incidents, clock))}
@@ -699,7 +790,7 @@ function renderLanding(model: Model, clock: Clock) {
   const aside = next
     ? `Next landing ${at(next.eta, clock)} · ${relUntil(next.eta, clock.now)}`
     : '';
-  const rail = `<ol class="sheet rail-line">${model.rail
+  const rail = `<ol class="sheet rail-line" style="--stations:${model.rail.length}">${model.rail
     .map(
       (station) =>
         `<li class="station ${station.station}${station.tickets.length ? ' has' : ''}"><h3>${esc(station.label)} <small>${stationCount(station.tickets)}</small></h3><span class="stop" aria-hidden="true"></span>${
@@ -1003,12 +1094,6 @@ function emptyView(title: string, text: string) {
 }
 
 /** Every view's HTML for one snapshot. */
-/** The nightly truth check's report, as truth.ts writes it. */
-export interface TruthReport {
-  at: string;
-  findings: Finding[];
-}
-
 /**
  * How old a truth report may be and still count: the check runs every 15
  * minutes, so one older than this means it has stopped.
@@ -1020,13 +1105,36 @@ export const TRUTH_STALE_AFTER = 2 * 3_600_000;
  * fresh, that it is clean (with its age, as the proof the page was checked),
  * or that it has not run lately.
  */
-function truthNote(report: TruthReport | undefined, now: number) {
+function truthNote(
+  report: TruthReport | undefined,
+  now: number,
+  settings: FactoryState['deploymentSettings'],
+) {
   if (!report) return '';
+  const sources = truthSourceLabel(settings);
   const age = now - Date.parse(report.at);
   if (!(age <= TRUTH_STALE_AFTER))
-    return `<div class="truth" role="note">${mark('wrong')}<div><p>The check of this page against GitHub, production and Actions last ran ${rel(report.at, now)}, and has not run since, so its answer may be out of date.</p></div></div>`;
+    return `<div class="truth" role="note">${mark('wrong')}<div><p>The check of this page against ${sources} last ran ${rel(report.at, now)}, and has not run since, so its answer may be out of date.</p></div></div>`;
+  const deferred = report.deferred
+    ? `<p>The check against ${sources} ${rel(report.at, now)} was deferred until the state can be refreshed.${report.deferredSince ? ` Deferred since ${rel(report.deferredSince, now)}.` : ''}</p>`
+    : '';
+  const expired = truthDeferralExpired(report)
+    ? '<p>No successful refresh for at least one hour.</p>'
+    : '';
+  const pendingCheck =
+    report.deferred && report.stateAt
+      ? 'The last successful check'
+      : `The check against ${sources} ${rel(report.at, now)}`;
+  const pending = report.pendingFindings?.length
+    ? `<p>${pendingCheck} found differences awaiting confirmation on the next pass (${esc([...new Set(report.pendingFindings.map((finding) => finding.check))].join(', '))}).</p>`
+    : '';
+  if (report.deferred && !report.findings.length)
+    return expired
+      ? `<div class="truth" role="note">${mark('wrong')}<div>${deferred}${expired}${pending}</div></div>`
+      : deferred + pending;
+  if (!report.findings.length && report.pendingFindings?.length) return pending;
   if (!report.findings.length)
-    return `<p class="truth-ok">Checked against GitHub, production and Actions ${rel(report.at, now)}: no differences.</p>`;
+    return `<p class="truth-ok">Checked against ${sources} ${rel(report.at, now)}: no differences.</p>`;
   const items = report.findings
     .slice(0, 4)
     .map(
@@ -1034,16 +1142,22 @@ function truthNote(report: TruthReport | undefined, now: number) {
         `<li>${esc(finding.view)}, ${esc(finding.check)}: shows ${esc(finding.shown)}; truth ${esc(finding.truth)}</li>`,
     )
     .join('');
+  const findingSources = truthSourceLabel(settings, 'or');
   const more =
     report.findings.length > 4
       ? `<li>and ${report.findings.length - 4} more</li>`
       : '';
-  return `<div class="truth" role="note">${mark('wrong')}<div><p>The check of ${rel(report.at, now)} found this page showing ${report.findings.length === 1 ? 'one thing' : `${report.findings.length} things`} differently from GitHub, production or Actions:</p><ul>${items}${more}</ul></div></div>`;
+  const check = report.deferred
+    ? 'last successful check'
+    : `check of ${rel(report.at, now)}`;
+  return `<div class="truth" role="note">${mark('wrong')}<div>${deferred}${expired}<p>The ${check} found this page showing ${report.findings.length === 1 ? 'one thing' : `${report.findings.length} things`} differently from ${findingSources}:</p><ul>${items}${more}</ul>${pending}</div></div>`;
 }
 
 export interface RenderOptions {
   /** True only on the tailnet listener when passkey answering is enabled (G6 B, V5). */
   passkey?: boolean;
+  /** Configured tailnet HTTPS origin for local-page passkey links (never request Host). */
+  tailnetOrigin?: string;
   /** The project this page is about, when the installation has several. */
   project?: string;
   /** The project switcher's HTML (`renderSwitcher`), when the installation has several. */
@@ -1104,8 +1218,12 @@ export function renderViews(
       model,
       clock,
       state.generated_at,
-      truthNote(truth, clock.now),
-      Boolean(options.passkey),
+      truthNote(truth, clock.now, state.deploymentSettings),
+      {
+        passkey: Boolean(options.passkey),
+        tailnetOrigin: options.tailnetOrigin,
+        project: options.project,
+      },
     ),
     landing: renderLanding(model, clock),
     plan: renderPlan(model, clock),

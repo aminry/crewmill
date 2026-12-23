@@ -1,4 +1,5 @@
 // The main-push watch's fallback. Every GitHub write targets a reviewable PR.
+import { foreignHead, ownerReadable } from './pr-owner-markers.ts';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
@@ -12,7 +13,12 @@ import { rateProblem } from './collectors/github.ts';
 import { jobLog } from './job-log.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
-import { issueComments, landingOwner, MERGE_BOT } from './mergify-landed.ts';
+import {
+  issueComments,
+  landingOwner,
+  MERGE_BOT,
+  namedBuilder,
+} from './mergify-landed.ts';
 import { pushRevert } from './main-revert-git.ts';
 import { failingTests, matchFlake, type FlakyIssue } from './red-report.ts';
 import { guardedPaths, needsG6 } from './project-input.ts';
@@ -22,13 +28,20 @@ import {
   ownerMarker,
   ownerOf,
   PRODUCT,
+  REVIEW_POLICY,
   TASK_PROJECT,
 } from './project.ts';
 import { isQueueCommand, submitQueueCommand } from './queue-command.ts';
+import {
+  productPolicyGates,
+  REVIEW_GATE_FILE_LIMIT,
+  type CompiledReviewPolicy,
+} from './review-policy.ts';
 import { json, type Runner } from './runner.ts';
 import type { MainPushFailure } from './watch-operations.ts';
 
 const WAIT_MS = 15 * 60_000;
+export const SAFETY_REVERT_WAIT_MINUTES = 60;
 const SHA = /^[0-9a-f]{40}$/;
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const LABELS = [PRODUCT.labels.trainPriority, PRODUCT.labels.noTask];
@@ -46,6 +59,7 @@ interface Pull {
   base: { ref: string };
   labels: { name: string }[];
   user?: { login: string };
+  updated_at?: string;
   merged_at?: string | null;
   merged_by?: { login: string };
   merge_commit_sha?: string;
@@ -57,9 +71,44 @@ interface State {
   head?: string;
   opened?: number;
   g6?: boolean;
+  culpritCommented?: boolean;
+  conflictTold?: boolean;
   reviewersTold?: string[];
   queued?: boolean;
   diagnosis?: Exclude<Diagnosis, 'unclassified'>;
+}
+
+export interface AttributedLanding {
+  runId: number;
+  sha: string;
+  pull: number;
+  /** When attribution was verified and the 60-minute window started. */
+  since: number;
+  /** When the failing full safety-net run was created (ms since epoch). */
+  redAt?: number;
+  /** Short labels of the failing tests attributed to this landing. */
+  tests: string[];
+}
+
+export interface SafetyRevertDeps {
+  paths: Paths;
+  scratch: string;
+  now: Date;
+  landing: AttributedLanding;
+  run: Runner;
+  /** Whether a later green full run has already covered this landing. */
+  passedLater: boolean;
+  /** The role of a pull request's owner session (sessionOwner in mergify-landed.ts). */
+  owner: (number: number, pull: object) => string | null;
+  notify: Notify;
+  /** Optional overrides for tests. */
+  push?: typeof pushRevert;
+  isGuarded?: (paths: string[]) => boolean;
+}
+
+export interface SafetyRevertResult {
+  done: boolean;
+  lines: string[];
 }
 
 type Notify = (
@@ -74,7 +123,8 @@ interface Deps {
   now: Date;
   failure: MainPushFailure;
   run: Runner;
-  owner: (number: number) => string | null;
+  /** The role of a pull request's owner session (sessionOwner in mergify-landed.ts). */
+  owner: (number: number, pull: object) => string | null;
   notify: Notify;
 }
 
@@ -242,6 +292,284 @@ function greenChecks(read: Read, head: string) {
     );
 }
 
+/**
+ * Who the revert of a red landing is for (issue 342). `tell` is this
+ * project's builder that owns the landing (landingOwner), told of the
+ * incident. `branch` names the revert's branch: a builder the landing names,
+ * even another project's. `markers` are the revert draft's owner lines: the
+ * owner's role and this project, or none for another project's landing, so
+ * that no seat of this project owns a revert of work it never did. A fork's
+ * landing (foreignHead) names no owner anyone can trust, so the lead, who asked
+ * its reviews, is told and owns its revert like a builder owns its own.
+ */
+export function revertOwner(
+  landing: {
+    body?: string | null;
+    head?: { ref?: string; repo?: { full_name?: string } | null } | null;
+  },
+  recorded: string | null,
+): { tell: string | null; branch: string | null; markers: string[] } {
+  const tell = foreignHead(landing, PRODUCT.repo)
+    ? 'lead'
+    : landingOwner(landing, recorded);
+  return {
+    tell,
+    branch: tell ?? namedBuilder(landing),
+    markers: tell
+      ? [ownerMarker('role', tell), ownerMarker('project', TASK_PROJECT.team)]
+      : [],
+  };
+}
+
+type DriveOutcome =
+  | 'waiting'
+  | 'queued'
+  | 'addressed'
+  | 'prior-revert'
+  | 'closed'
+  | 'cannot-revert';
+
+const safeBodyLine = (text: string) =>
+  text
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/[<>]/g, '')
+    .slice(0, 160);
+
+function isRevertLanding(landing: Pull): boolean {
+  const revertMarkerPrefixes = ['factory', TASK_PROJECT.prefix].map(
+    (prefix) => `<!-- ${prefix}-main-revert: `,
+  );
+  return Boolean(
+    landing.body
+      ?.split('\n')
+      .some((line) =>
+        revertMarkerPrefixes.some(
+          (prefix) =>
+            line.startsWith(prefix) &&
+            /^[a-f0-9]{40} -->$/.test(line.slice(prefix.length)),
+        ),
+      ),
+  );
+}
+
+/**
+ * Whether the paths reverted by an automatic revert PR require G6 under the
+ * active review policy (or legacy `guardedPaths` when no explicit policy is set).
+ */
+export function revertPathsGuarded(
+  paths: string[],
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
+): boolean {
+  if (!policy.hasExplicitPolicy) return checkGuarded(paths);
+  if (paths.length === 0) return false;
+  if (PRODUCT.repo.toLowerCase() === FACTORY.repo.toLowerCase())
+    return policy.gatesForPaths(paths).includes('g6');
+  return productPolicyGates(
+    policy,
+    paths,
+    policy.guardedPathsFloor && paths.length >= REVIEW_GATE_FILE_LIMIT,
+    undefined,
+    checkGuarded,
+  ).includes('g6');
+}
+
+function driveRevert(
+  deps: Pick<Deps, 'paths' | 'scratch' | 'now' | 'run' | 'notify'>,
+  read: Read,
+  write: (...args: string[]) => void,
+  state: State,
+  save: () => void,
+  say: (reason: string) => void,
+  context: {
+    landing: Pull;
+    sha: string;
+    role: string;
+    elapsed: boolean;
+    requireHead: boolean;
+    stillRed: () => boolean;
+    checkMergedFix?: () => boolean;
+    body: (marker: string) => string;
+    reviewMessage: (revertNumber: number, revertHead: string) => string;
+    commentCulprit?: (revertNumber: number) => string;
+    push?: typeof pushRevert;
+    isGuarded?: (paths: string[]) => boolean;
+  },
+): DriveOutcome {
+  const { run, notify } = deps;
+  const { landing, sha, role, elapsed } = context;
+  if (!elapsed || rateProblem(run) || !context.stillRed()) return 'waiting';
+
+  const revertMarkerPrefixes = ['factory', TASK_PROJECT.prefix].map(
+    (prefix) => `<!-- ${prefix}-main-revert: `,
+  );
+  const marker = `<!-- factory-main-revert: ${sha} -->`;
+  const branch = `${role}/revert-main-${sha}`;
+  const ours = (pull: Pull) =>
+    pull.head?.repo?.full_name === PRODUCT.repo &&
+    pull.head.ref === branch &&
+    pull.head.sha === state.head &&
+    pull.user?.login === FACTORY.reviewerLogin &&
+    revertMarkerPrefixes.some((prefix) =>
+      pull.body?.split('\n').includes(`${prefix}${sha} -->`),
+    );
+  const open = openPulls(read);
+  let revert = open.find(ours);
+  if (open.some((pull) => !ours(pull) && addresses(pull, landing, sha)))
+    return revert || state.opened ? 'waiting' : 'addressed';
+  if (context.checkMergedFix?.()) return 'addressed';
+  if (!revert) {
+    if (state.opened) return 'closed';
+    const after = read<Pull[]>(
+      `pulls?state=all&head=${PRODUCT.owner}:${branch}&base=${PRODUCT.base}&per_page=1`,
+    );
+    if (!Array.isArray(after) || after.length) return 'prior-revert'; // Includes a prior closed revert.
+    const inverse = (context.push ?? pushRevert)(
+      run,
+      deps.scratch,
+      sha,
+      branch,
+      { requireHead: context.requireHead },
+    );
+    if (!inverse) return context.requireHead ? 'waiting' : 'cannot-revert';
+    if (
+      !context.stillRed() ||
+      openPulls(read).some((pull) => addresses(pull, landing, sha)) ||
+      context.checkMergedFix?.()
+    )
+      return 'addressed';
+    state.head = inverse.head;
+    const isGuarded =
+      context.isGuarded ??
+      ((paths: string[]) => revertPathsGuarded(paths, REVIEW_POLICY));
+    state.g6 =
+      needsG6(landing.labels.map((label) => label.name)) ||
+      isGuarded(inverse.paths);
+    save();
+    const title = landing.title.replace(/\p{Cc}/gu, ' ').slice(0, 240);
+    write(
+      'pr',
+      'create',
+      '--draft',
+      '--base',
+      PRODUCT.base,
+      '--head',
+      branch,
+      '--title',
+      `Revert "${title}"`,
+      '--body',
+      context.body(marker),
+      ...[...LABELS, ...(state.g6 ? [PRODUCT.labels.needsG6] : [])].flatMap(
+        (label) => ['--label', label],
+      ),
+    );
+    revert = openPulls(read).find(ours);
+    if (!revert) throw new Error('draft creation unconfirmed');
+  }
+
+  if (!isNumber(revert.number) || !SHA.test(revert.head.sha)) return 'waiting';
+  state.opened = revert.number;
+  save();
+  say(`opened-pr:${revert.number}`);
+
+  if (context.commentCulprit && !state.culpritCommented) {
+    const culpritMarker = `<!-- factory-main-revert-culprit: ${sha} -->`;
+    const comments = issueComments(run, landing.number);
+    if (
+      comments?.some(
+        (comment) =>
+          comment.author === FACTORY.reviewerLogin &&
+          comment.body.includes(culpritMarker),
+      )
+    ) {
+      state.culpritCommented = true;
+      save();
+    } else if (comments) {
+      const posted = run('gh', [
+        'api',
+        '--method',
+        'POST',
+        `repos/${PRODUCT.repo}/issues/${landing.number}/comments`,
+        '-f',
+        `body=${context.commentCulprit(revert.number)}`,
+      ]);
+      if (posted.code === 0) {
+        state.culpritCommented = true;
+        save();
+      }
+    }
+  }
+
+  if (revert.labels.some(({ name }) => name === 'hold')) return 'waiting';
+  if (revert.labels.some(({ name }) => name === 'queued')) {
+    state.queued = true;
+    save();
+    return 'queued';
+  }
+  const missing = [
+    ...LABELS,
+    ...(state.g6 ? [PRODUCT.labels.needsG6] : []),
+  ].filter((label) => !revert.labels.some(({ name }) => name === label));
+  if (missing.length) {
+    write(
+      'pr',
+      'edit',
+      String(revert.number),
+      ...missing.flatMap((label) => ['--add-label', label]),
+    );
+    return 'waiting';
+  }
+  const green = greenChecks(read, revert.head.sha);
+  if (!green('Draft checks') || !green('Draft criterion coverage'))
+    return 'waiting';
+  const reviewed = green(PRODUCT.reviewGates.name, PRODUCT.reviewGates.appId);
+  if (!reviewed) {
+    for (const reviewer of state.g6 ? ['g5', 'g6'] : ['g5']) {
+      if (state.reviewersTold?.includes(reviewer)) continue;
+      if (
+        notify(
+          reviewer,
+          context.reviewMessage(revert.number, revert.head.sha),
+        ) === true
+      ) {
+        state.reviewersTold = [...(state.reviewersTold ?? []), reviewer];
+        save();
+      }
+    }
+    return 'waiting';
+  }
+  const fresh = read<Pull>(`pulls/${revert.number}`);
+  if (
+    !ours(fresh) ||
+    fresh.state !== 'open' ||
+    fresh.labels.some(({ name }) => name === 'hold' || name === 'queued')
+  )
+    return 'waiting';
+  if (
+    state.g6 &&
+    !fresh.labels.some(({ name }) => name === PRODUCT.labels.needsG6)
+  )
+    return 'waiting';
+  if (fresh.draft) {
+    write('pr', 'ready', String(fresh.number));
+    return 'waiting';
+  }
+  if (!green('Pre-queue checks')) return 'waiting';
+  const comments = issueComments(run, fresh.number);
+  if (!comments) throw new Error('queue comments unreadable');
+  if (
+    !comments.some(
+      (comment) =>
+        comment.author === FACTORY.reviewerLogin &&
+        isQueueCommand(comment.body),
+    )
+  )
+    submitQueueCommand(deps, fresh.number, fresh.head.sha, 'queue');
+  state.queued = true;
+  save();
+  return 'queued';
+}
+
 function autoRevert(deps: Deps, say: (reason: string) => void): void {
   const { failure, now, run, notify } = deps;
   const { headSha: sha, databaseId: id } = failure;
@@ -277,7 +605,11 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
       pull.base?.ref === PRODUCT.base,
   );
   if (!isNumber(linked?.number)) return;
-  const landing = read<Pull>(`pulls/${linked.number}`);
+  // A fork names no owner here (ownerReadable).
+  const landing = ownerReadable(
+    read<Pull>(`pulls/${linked.number}`),
+    PRODUCT.repo,
+  );
   if (
     landing.number !== linked.number ||
     landing.merged_by?.login !== MERGE_BOT ||
@@ -287,12 +619,16 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
   )
     return;
 
-  const role = landingOwner(landing, deps.owner(landing.number));
+  const {
+    tell: ownerRole,
+    branch: role,
+    markers: ownerLines,
+  } = revertOwner(landing, deps.owner(landing.number, landing));
   const owner = ownerOf(landing.body);
   if (!seen) save();
-  if (role && !state.ownerTold) {
+  if (ownerRole && !state.ownerTold) {
     const told = notify(
-      role,
+      ownerRole,
       `INCIDENT: ${PRODUCT.name} main push CI run ${id} failed on Mergify landing #${landing.number} at ${sha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
       owner && ID.test(owner) ? owner : undefined,
     );
@@ -326,156 +662,214 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
     say('no-landing-owner');
     return;
   }
-  const revertMarkerPrefixes = ['factory', TASK_PROJECT.prefix].map(
-    (prefix) => `<!-- ${prefix}-main-revert: `,
-  );
-  if (
-    landing.body
-      ?.split('\n')
-      .some((line) =>
-        revertMarkerPrefixes.some(
-          (prefix) =>
-            line.startsWith(prefix) &&
-            /^[a-f0-9]{40} -->$/.test(line.slice(prefix.length)),
-        ),
-      )
-  ) {
+  if (isRevertLanding(landing)) {
     say('revert-landing');
     return;
   }
-  if (!elapsed || rateProblem(run) || !stillRed(read, failure)) return;
+  driveRevert(deps, read, write, state, save, say, {
+    landing,
+    sha,
+    role,
+    elapsed,
+    requireHead: true,
+    stillRed: () => stillRed(read, failure),
+    body: (marker) =>
+      [
+        ...ownerLines,
+        marker,
+        '',
+        `Reverts ${PRODUCT.repo}#${landing.number}`,
+        `Main push CI run ${id} stayed red on ${sha} for 15 minutes. The revert restores the landing commit's parent tree.`,
+        '',
+        'No-task: Mechanical rollback of the landing listed above.',
+      ].join('\n'),
+    reviewMessage: (revertNumber, revertHead) =>
+      `Please review ${PRODUCT.name} #${revertNumber} at ${revertHead}, the mechanical revert of landing #${landing.number} at ${sha} after main CI run ${id} failed.`,
+  });
+}
 
-  const marker = `<!-- factory-main-revert: ${sha} -->`;
-  const branch = `${role}/revert-main-${sha}`;
-  const ours = (pull: Pull) =>
-    pull.head?.repo?.full_name === PRODUCT.repo &&
-    pull.head.ref === branch &&
-    pull.head.sha === state.head &&
-    pull.user?.login === FACTORY.reviewerLogin &&
-    revertMarkerPrefixes.some((prefix) =>
-      pull.body?.split('\n').includes(`${prefix}${sha} -->`),
-    );
-  const open = openPulls(read);
-  let revert = open.find(ours);
-  if (open.some((pull) => !ours(pull) && addresses(pull, landing, sha))) return;
-  if (!revert) {
-    if (state.opened) return;
-    const after = read<Pull[]>(
-      `pulls?state=all&head=${PRODUCT.owner}:${branch}&base=${PRODUCT.base}&per_page=1`,
-    );
-    if (!Array.isArray(after) || after.length) return; // Includes a prior closed revert.
-    const inverse = pushRevert(run, deps.scratch, sha, branch);
-    if (
-      !inverse ||
-      !stillRed(read, failure) ||
-      openPulls(read).some((pull) => addresses(pull, landing, sha))
-    )
-      return;
-    state.head = inverse.head;
-    state.g6 =
-      needsG6(landing.labels.map((label) => label.name)) ||
-      guardedPaths(inverse.paths);
-    save();
-    const title = landing.title.replace(/\p{Cc}/gu, ' ').slice(0, 240);
-    const body = [
-      ownerMarker('role', role),
-      marker,
-      '',
-      `Reverts ${PRODUCT.repo}#${landing.number}`,
-      `Main push CI run ${id} stayed red on ${sha} for 15 minutes. The revert restores the landing commit's parent tree.`,
-      '',
-      'No-task: Mechanical rollback of the landing listed above.',
-    ].join('\n');
-    write(
-      'pr',
-      'create',
-      '--draft',
-      '--base',
-      PRODUCT.base,
-      '--head',
-      branch,
-      '--title',
-      `Revert "${title}"`,
-      '--body',
-      body,
-      ...[...LABELS, ...(state.g6 ? [PRODUCT.labels.needsG6] : [])].flatMap(
-        (label) => ['--label', label],
+function autoSafetyRevert(
+  deps: SafetyRevertDeps,
+  say: (reason: string) => void,
+): boolean {
+  const { now, run, notify } = deps;
+  const { sha, runId: id, pull: number, since, redAt, tests } = deps.landing;
+  const read: Read = (path) =>
+    json(run, 'gh', ['api', `repos/${PRODUCT.repo}/${path}`]);
+  const write = (...args: string[]) => {
+    if (run('gh', [...args, '--repo', PRODUCT.repo]).code !== 0)
+      throw new Error('GitHub write unconfirmed');
+  };
+  const file = join(deps.paths.root, 'main-revert.json');
+  const key = `safety ${sha} ${id}`;
+  const states = readStates(file);
+  const seen = states[key];
+  const state = seen ?? { since };
+  const save = () => {
+    delete states[key];
+    states[key] = state;
+    const temp = `${file}.new`;
+    writeFileSync(
+      temp,
+      JSON.stringify(
+        Object.fromEntries(Object.entries(states).slice(-REMEMBERED)),
       ),
+      { mode: 0o600 },
     );
-    revert = openPulls(read).find(ours);
-    if (!revert) throw new Error('draft creation unconfirmed');
+    renameSync(temp, file);
+  };
+  if (state.queued || state.conflictTold) return true;
+  if (deps.passedLater) {
+    say('passed-later');
+    return true;
+  }
+  if (!seen) save();
+  const elapsed =
+    now.getTime() - state.since >= SAFETY_REVERT_WAIT_MINUTES * 60_000;
+  if (!elapsed) return false;
+
+  const landing = ownerReadable(read<Pull>(`pulls/${number}`), PRODUCT.repo);
+  if (
+    landing.number !== number ||
+    landing.merged_by?.login !== MERGE_BOT ||
+    landing.merge_commit_sha !== sha ||
+    !landing.merged_at ||
+    landing.base?.ref !== PRODUCT.base
+  )
+    return true;
+
+  const { branch: role, markers: ownerLines } = revertOwner(
+    landing,
+    deps.owner(landing.number, landing),
+  );
+  if (!role) {
+    say('no-landing-owner');
+    return true;
+  }
+  if (isRevertLanding(landing)) {
+    say('revert-landing');
+    return true;
   }
 
-  if (!isNumber(revert.number) || !SHA.test(revert.head.sha)) return;
-  state.opened = revert.number;
-  save();
-  say(`opened-pr:${revert.number}`);
-  if (revert.labels.some(({ name }) => name === 'hold')) return;
-  if (revert.labels.some(({ name }) => name === 'queued')) {
-    state.queued = true;
-    save();
-    return;
-  }
-  const missing = [
-    ...LABELS,
-    ...(state.g6 ? [PRODUCT.labels.needsG6] : []),
-  ].filter((label) => !revert.labels.some(({ name }) => name === label));
-  if (missing.length) {
-    write(
-      'pr',
-      'edit',
-      String(revert.number),
-      ...missing.flatMap((label) => ['--add-label', label]),
-    );
-    return;
-  }
-  const green = greenChecks(read, revert.head.sha);
-  if (!green('Draft checks') || !green('Draft criterion coverage')) return;
-  const reviewed = green(PRODUCT.reviewGates.name, PRODUCT.reviewGates.appId);
-  if (!reviewed) {
-    for (const reviewer of state.g6 ? ['g5', 'g6'] : ['g5']) {
-      if (state.reviewersTold?.includes(reviewer)) continue;
+  const landingMergedAt = Date.parse(landing.merged_at);
+  // Only PRs merged after the failing full run started could have fixed the
+  // reproduced regression; a stacked PR merged before the red run is already
+  // included in the red commit.
+  const mergedAfter = Math.max(
+    landingMergedAt,
+    redAt !== undefined && Number.isFinite(redAt) ? redAt : landingMergedAt,
+  );
+  const checkMergedFix = () => {
+    for (let page = 1; page <= 5; page++) {
+      const batch = read<Pull[]>(
+        `pulls?state=closed&base=${PRODUCT.base}&sort=updated&direction=desc&per_page=100&page=${page}`,
+      );
+      if (!Array.isArray(batch)) break;
       if (
-        notify(
-          reviewer,
-          `Please review ${PRODUCT.name} #${revert.number} at ${revert.head.sha}, the mechanical revert of landing #${landing.number} at ${sha} after main CI run ${id} failed.`,
-        ) === true
-      ) {
-        state.reviewersTold = [...(state.reviewersTold ?? []), reviewer];
-        save();
-      }
+        batch.some(
+          (pull) =>
+            pull.number !== landing.number &&
+            Boolean(pull.merged_at) &&
+            Date.parse(pull.merged_at!) > mergedAfter &&
+            addresses(pull, landing, sha),
+        )
+      )
+        return true;
+      if (batch.length < 100) return false;
+      const oldestUpdated = batch.at(-1)?.updated_at;
+      if (oldestUpdated && Date.parse(oldestUpdated) <= mergedAfter)
+        return false;
     }
-    return;
+    throw new Error('closed pulls incomplete');
+  };
+
+  const outcome = driveRevert(deps, read, write, state, save, say, {
+    landing,
+    sha,
+    role,
+    elapsed,
+    requireHead: false,
+    stillRed: () => !deps.passedLater,
+    checkMergedFix,
+    push: deps.push,
+    isGuarded: deps.isGuarded,
+    body: (marker) => {
+      const safeTests = tests.map(safeBodyLine).filter(Boolean);
+      return [
+        ...ownerLines,
+        marker,
+        '',
+        `Reverts ${PRODUCT.repo}#${landing.number}`,
+        `Main full CI safety-net run ${id} traced a regression to ${sha} and no fix or revert opened within ${SAFETY_REVERT_WAIT_MINUTES} minutes.`,
+        ...(safeTests.length
+          ? ['', 'Attributed failing tests:', ...safeTests.map((t) => `- ${t}`)]
+          : []),
+        '',
+        'No-task: Mechanical rollback of the landing listed above.',
+      ].join('\n');
+    },
+    reviewMessage: (revertNumber, revertHead) =>
+      `Please review ${PRODUCT.name} #${revertNumber} at ${revertHead}, the mechanical revert of landing #${landing.number} at ${sha} after main safety-net run ${id} traced a regression to it.`,
+    commentCulprit: (revertNumber) =>
+      [
+        `<!-- factory-main-revert-culprit: ${sha} -->`,
+        `Main full CI safety-net run [${id}](https://github.com/${PRODUCT.repo}/actions/runs/${id}) traced a regression to this landing (\`${sha.slice(0, 12)}\`).`,
+        `Opened automatic revert #${revertNumber}.`,
+      ].join('\n'),
+  });
+
+  if (outcome === 'addressed') {
+    say('addressed');
+    return true;
   }
-  const fresh = read<Pull>(`pulls/${revert.number}`);
-  if (
-    !ours(fresh) ||
-    fresh.state !== 'open' ||
-    fresh.labels.some(({ name }) => name === 'hold' || name === 'queued')
-  )
-    return;
-  if (
-    state.g6 &&
-    !fresh.labels.some(({ name }) => name === PRODUCT.labels.needsG6)
-  )
-    return;
-  if (fresh.draft) {
-    write('pr', 'ready', String(fresh.number));
-    return;
+  if (outcome === 'cannot-revert') {
+    say('cannot-revert');
+    if (
+      notify(
+        'lead',
+        `INCIDENT: ${PRODUCT.name} main full CI safety-net run ${id} could not open an automatic revert for #${landing.number} at ${sha} (conflict or already reverted).`,
+      ) === true
+    ) {
+      state.conflictTold = true;
+      save();
+      return true;
+    }
+    return false;
   }
-  if (!green('Pre-queue checks')) return;
-  const comments = issueComments(run, fresh.number);
-  if (!comments) throw new Error('queue comments unreadable');
+  return (
+    outcome === 'queued' || outcome === 'prior-revert' || outcome === 'closed'
+  );
+}
+
+export function mainSafetyRevert(deps: SafetyRevertDeps): SafetyRevertResult {
+  const { runId: id, sha, pull, since } = deps.landing;
   if (
-    !comments.some(
-      (comment) =>
-        comment.author === FACTORY.reviewerLogin &&
-        isQueueCommand(comment.body),
-    )
+    !SHA.test(sha) ||
+    !isNumber(id) ||
+    !isNumber(pull) ||
+    !Number.isFinite(since) ||
+    existsSync(join(deps.paths.root, 'mergify-landed.off'))
   )
-    submitQueueCommand(deps, fresh.number, fresh.head.sha, 'queue');
-  state.queued = true;
-  save();
+    return { done: false, lines: [] };
+  const lines: string[] = [];
+  const say = (reason: string) =>
+    lines.push(`ACTION main-revert run:${id} ${reason} 0`);
+  let done = false;
+  try {
+    ensureRoot(deps.paths);
+    withLock(
+      join(deps.paths.root, 'main-revert.lock'),
+      () => {
+        done = autoSafetyRevert(deps, say);
+      },
+      {
+        timeoutMs: 0,
+      },
+    );
+  } catch {
+    say('unconfirmed');
+  }
+  return { done, lines };
 }
 
 export function mainRevert(deps: Deps): string[] {

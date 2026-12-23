@@ -26,7 +26,11 @@ interface Fake {
   at?: string;
 }
 
-function setup(comments: Fake[], tracker: number | null = 3878) {
+function setup(
+  comments: Fake[],
+  tracker: number | null = 3878,
+  measurementSelfPost = false,
+) {
   const paths = factoryPaths({ FACTORY_HOME: testTempDir('lead-notes-') });
   const calls: string[][] = [];
   let sendCode = 0;
@@ -62,7 +66,14 @@ function setup(comments: Fake[], tracker: number | null = 3878) {
       });
     return { code: 1, stdout: '', stderr: 'unexpected' };
   };
-  const deps = { run, paths, roster, out: () => {}, tracker };
+  const deps = {
+    run,
+    paths,
+    roster,
+    out: () => {},
+    tracker,
+    measurementSelfPost,
+  };
   const sends = () => calls.filter((call) => call[1] === 'send');
   return {
     add: (comment: Fake) => {
@@ -189,6 +200,22 @@ describe('telling the lead', () => {
     const h = setup([{ body: HANDOFF }], null);
     expect(tellLeadNote(h.deps, context)).toBe(true);
     expect(h.sends()).toHaveLength(1);
+  });
+
+  test('measurementSelfPost defaults on and drops MEASUREMENT notices while keeping handoffs', () => {
+    const t = setup([{ body: MEASUREMENT }], 3878, true);
+    expect(tellLeadNote(t.deps, context)).toBe(true);
+    expect(t.sends()).toEqual([]);
+    expect(
+      unsentLeadNote(
+        { run: t.deps.run, paths: t.paths, tracker: 3878 },
+        context,
+      ).note,
+    ).toBeNull();
+    t.add({ body: HANDOFF });
+    expect(tellLeadNote(t.deps, context)).toBe(true);
+    expect(t.sends()).toHaveLength(1);
+    expect(t.sends()[0]![3]).toContain('BLOCKED: backend-b handed issue #4112');
   });
 
   test('a failed send is kept and retried on a later tick without a second notice', () => {

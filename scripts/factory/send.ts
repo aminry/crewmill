@@ -4,7 +4,7 @@
 // The ID comes from the private factory roster and is checked against `paseo ls`
 // right before the send. An archived session (not listed) is refused with a
 // plain error: a message to a retired session revives it (a revived old release
-// manager could land trains, G6 on #1493), and nobody should need to know an
+// manager could land trains, G6), and nobody should need to know an
 // ID. A session listed as closed is only unloaded, and Paseo reloads it on a
 // prompt, so it gets the message (lead, 2026-12-02) once no other session of its
 // role is awake and `paseo inspect` shows it unarchived. The watch job shares
@@ -74,7 +74,7 @@ export function turnAge(agent: Listed, nowMs: number): string | null {
 }
 
 /**
- * What the sender is told about a message just handed to paseo (issue 4387): a
+ * What the sender is told about a message just handed to paseo: a
  * message to a running session does not reach it at once unless it interrupts,
  * and a stop order that waits behind a long turn arrives after the work it
  * meant to stop. An idle or unloaded session starts a turn on the message.
@@ -110,17 +110,19 @@ export function deliveryLine(
 /**
  * Why `id` may not receive a message as `role`, or null: it must be listed by
  * `paseo ls` (archived sessions are left out) and carry the team and role label
- * of the role (the lead carries only the team, or none). A session listed as
+ * of the role (a lead may omit its role label, and a standalone legacy lead
+ * may omit its team label). A session listed as
  * closed (unloaded) is refused unless the caller gives `unloaded`; even then it
  * is refused beside an awake session of its role (a gate role's roster row moves
- * only by hand, so it can still name the old session after a recycle, G6 on
- * #1613), and else `unloaded` says why it may not be reloaded, or null.
+ * only by hand, so it can still name the old session after a recycle,
+ * G6), and else `unloaded` says why it may not be reloaded, or null.
  */
 export function recipientProblem(
   agents: unknown,
   id: string,
   role: Role,
   unloaded?: (id: string) => string | null,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   if (!Array.isArray(agents)) return 'the paseo session list could not be read';
   const agent = (agents as Listed[]).find((one) => one?.id === id);
@@ -132,6 +134,16 @@ export function recipientProblem(
     (agent.labels?.team !== PROJECT.team || agent.labels?.role !== label)
   )
     return `${id.slice(0, 8)} does not carry the ${PROJECT.team} team and ${label} role label`;
+  if (role === 'lead') {
+    const team = agent.labels?.team;
+    const deskRole = agent.labels?.role;
+    if (
+      (team !== PROJECT.team &&
+        (team !== undefined || env.FACTORY_PROJECT_ID)) ||
+      (deskRole !== undefined && deskRole !== 'lead')
+    )
+      return `${id.slice(0, 8)} is not a lead session of the ${PROJECT.team} team`;
+  }
   if (agent.status !== 'closed') return null;
   if (!unloaded)
     return `${id.slice(0, 8)} is closed: a message would revive it`;
@@ -180,12 +192,12 @@ export interface SendDeps {
   skipUnloaded?: boolean;
   /**
    * An urgent message (a stop order) replaces the session's running turn
-   * instead of waiting for it (issue 4387). Never to the desk.
+   * instead of waiting for it. Never to the desk.
    */
   interrupt?: boolean;
   /**
    * The recipient's running turn may be waiting for this message (a review
-   * verdict, issue 4652), so it joins that turn from an agent sender too:
+   * verdict), so it joins that turn from an agent sender too:
    * `queue` would hold it until the turn ends.
    */
   joinTurn?: boolean;
@@ -194,9 +206,7 @@ export interface SendDeps {
 }
 
 /**
- * One desk serves every project of an installation, so a notice to it from a
- * project starts with the project's id. Builders and reviewers belong to one
- * project and need none.
+ * Desk notices name the project when the installation has a project registry.
  */
 export function deskTag(role: string, env: NodeJS.ProcessEnv): string {
   const project = env.FACTORY_PROJECT_ID;
@@ -220,7 +230,7 @@ export function sendToRole(
     .filter((one) => ROLE_NAMES[one] !== 'releaseManager')
     .join(', ');
   // A command-line name, or the role's own id: the fold and the collectors
-  // hold ids (backendB), and a notice to one must arrive too (issue 2760).
+  // hold ids (backendB), and a notice to one must arrive too.
   const lower = name.toLowerCase();
   const retired = lower === 'citests' ? 'ci-tests' : lower;
   if (isRetiredRole(retired)) return fail(2, `role "${retired}" is retired`);
@@ -291,6 +301,7 @@ export function sendToRole(
     deps.skipUnloaded
       ? undefined
       : (unloaded) => reloadProblem(deps.run, unloaded),
+    deps.env,
   );
   if (problem) return fail(1, `not sent to ${name}: ${problem}`);
   const context =

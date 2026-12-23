@@ -1,8 +1,8 @@
 // What landed on main, read from a first-parent squash subject. Two shapes:
-// - a train ("Train 106: #986, #997 (#1002)", "Hand Train 241: #1412",
-//   "Train 165 with PRs #1048 and #1124"): its members are the numbers before
+// - a train ("Train 6: #101, #102", "Hand Train 7: #103",
+//   "Train 8 with PRs #104 and #105"): its members are the numbers before
 //   the bot's own squash suffix;
-// - one pull request ("Fix the parser (#2001)"): a merge queue landing
+// - one pull request ("Fix the parser"): a merge queue landing
 //   (`{title} (#{number})`) or one made by hand. Its id is `pr-2001`, so it can
 //   never be read as train 2001.
 // Every reader of main's history uses this one, so they cannot disagree about

@@ -20,9 +20,14 @@ load_factory_project() {
   fi
   # These variables are used by the scripts that source this file.
   # shellcheck disable=SC2034
-  IFS="$(printf '\t')" read -r project_home project_config project_jobs project_name project_repo project_program project_rules project_areas project_factory_base project_factory_ci project_product_base project_team_doc project_prefix project_report_id project_retired_jobs <<EOF_SETTINGS
+  IFS="$(printf '\t')" read -r project_home project_config project_jobs project_name project_repo project_program project_rules project_areas project_factory_base project_factory_ci project_product_base project_team_doc project_prefix project_report_id project_fields_warned project_retired_jobs <<EOF_SETTINGS
 $factory_project_settings
 EOF_SETTINGS
+  # The commands a job runs after this report the fields this factory version
+  # ignores in the project file once per tick, not once each (project-file.ts).
+  if [ "$project_fields_warned" != - ]; then
+    export FACTORY_PROJECT_FIELDS_WARNED="$project_fields_warned"
+  fi
 }
 
 # Updating the checkouts must still work when their last project config is broken.

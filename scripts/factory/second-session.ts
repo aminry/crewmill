@@ -1,4 +1,4 @@
-// A seat's second session (issue 4838). A builder whose pull request is with
+// A seat's second session. A builder whose pull request is with
 // the checks, the reviewers or the merge queue has nothing to do until a
 // notice arrives, so its seat may start the next issue in a second session
 // beside it. This module says whether a session is only waiting, from facts
@@ -8,10 +8,12 @@
 import { issueCommentsRest } from './collectors/github.ts';
 import { latestCheck, type CheckRun } from './factory-merge.ts';
 import type { SubjectState } from './fold.ts';
-import { FACTORY, PRODUCT } from './project.ts';
+import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
+import type { CompiledReviewPolicy } from './review-policy.ts';
 import {
   currentHeadReviews,
   g5Approved,
+  g5Needed,
   g6Missing,
   reviewsOnHead,
 } from './review-facts.ts';
@@ -60,6 +62,8 @@ export interface LivePull {
   owner: string | null;
   role: string | null;
   branch: string;
+  /** Whether its role line and branch may tie it to this project's role (OpenPull, issue 342). */
+  ours: boolean;
 }
 
 const names = (value: unknown): string[] =>
@@ -73,6 +77,7 @@ function productFacts(
   pull: LivePull,
   reviewPending: boolean,
   gateFailed: boolean,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): PullFacts | null {
   if (!subject || subject.sha !== pull.head) return null;
   const { ci, g5Head, g5Verdict, labels, queueBlockers } = subject.fields;
@@ -86,7 +91,10 @@ function productFacts(
       currentHeadReviews(subject).some(({ word }) => word === 'CHANGES'),
     conflict: names(queueBlockers).includes('conflict'),
     gateFailed,
-    g6Owed: g5Approved(subject) && g6Missing(subject),
+    g6Owed:
+      (g5Approved(subject) ||
+        (!pull.draft && g5Needed(subject, policy) === false)) &&
+      g6Missing(subject, policy),
     reviewPending,
   };
 }
@@ -152,12 +160,14 @@ export interface WaitInput {
   reviews: readonly ReviewActivity[];
   /** Product heads whose queue gate failed (auto-queue.ts). */
   gateFailures: ReadonlySet<string>;
+  /** Override the active review policy in tests. */
+  reviewPolicy?: CompiledReviewPolicy;
 }
 
 /**
  * Why a session is only waiting, or null. It answers for the open pull requests
- * that name it, or that name no session and are its role's: it waits only when
- * it has at least one and every one waits.
+ * that name it, or that name no session and are its role's in this project: it
+ * waits only when it has at least one and every one waits.
  */
 export function sessionWait(
   input: WaitInput,
@@ -167,7 +177,7 @@ export function sessionWait(
 ): string | null {
   const own = pulls.filter((pull) =>
     pull.owner === null
-      ? pull.role === role || pull.branch.startsWith(`${role}/`)
+      ? pull.ours && (pull.role === role || pull.branch.startsWith(`${role}/`))
       : pull.owner === session,
   );
   const waits: string[] = [];
@@ -185,6 +195,7 @@ export function sessionWait(
               pull,
               reviewPending,
               input.gateFailures.has(`${number} ${head}`),
+              input.reviewPolicy,
             )
           : factoryFacts(input.run, { ...pull, head }, reviewPending);
     } catch {

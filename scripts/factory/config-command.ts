@@ -8,7 +8,9 @@ import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
 import { OPERATIONS_PATH, PROJECT_DEFAULTS } from './project.ts';
 import {
+  commitOperations,
   effectiveProjectConfig,
+  LEGACY_CAP_MESSAGE,
   mergeOperations,
   operatingSettings,
   OPERATIONS_SUBJECT,
@@ -38,11 +40,21 @@ export function configCommand(
   const [action, fileFlag, file, reasonFlag, reason] = args;
   try {
     if (action === 'show' && args.length === 1) {
-      const config = effectiveProjectConfig(
-        PROJECT_DEFAULTS,
-        readOperations(OPERATIONS_PATH, paths.log),
+      const overrides = readOperations(OPERATIONS_PATH, paths.log);
+      const config = effectiveProjectConfig(PROJECT_DEFAULTS, overrides);
+      const deprecated =
+        config.task.maxBuilderSessionsWithoutAccount ||
+        Object.hasOwn(overrides, 'maxBuilderSessionsWithoutAccount');
+      out(
+        JSON.stringify(
+          {
+            ...operatingSettings(config, overrides),
+            ...(deprecated ? { warnings: [LEGACY_CAP_MESSAGE] } : {}),
+          },
+          null,
+          2,
+        ),
       );
-      out(JSON.stringify(operatingSettings(config), null, 2));
       return 0;
     }
     if (
@@ -58,15 +70,7 @@ export function configCommand(
       );
 
     const caller = env.PASEO_AGENT_ID;
-    const fromOwnerShell = !caller && !env.FACTORY_AGENT_ROLE;
-    if (
-      !fromOwnerShell &&
-      !(
-        caller &&
-        env.FACTORY_AGENT_ROLE === 'lead' &&
-        caller === readRoster(rosterPath(paths.root))?.lead
-      )
-    )
+    if (!leadOrOwner(env, paths))
       throw new Error('Use the owner shell or current lead session');
 
     const patch = readPatch(file);
@@ -81,14 +85,28 @@ export function configCommand(
       const next = mergeOperations(previous, patch);
       const oldSettings = operatingSettings(
         effectiveProjectConfig(PROJECT_DEFAULTS, previous),
+        previous,
       );
       const newSettings = operatingSettings(
         effectiveProjectConfig(PROJECT_DEFAULTS, next),
+        next,
       );
       if (isDeepStrictEqual(previous, next)) {
         out('Operating settings already match');
         return 0;
       }
+
+      const changed = Object.entries(newSettings).flatMap(([key, value]) =>
+        key === 'routingTarget' ||
+        isDeepStrictEqual(value, Reflect.get(oldSettings, key))
+          ? []
+          : [key],
+      );
+      if (
+        !changed.includes('routingPolicy') &&
+        !isDeepStrictEqual(newSettings.routingTarget, oldSettings.routingTarget)
+      )
+        changed.push('routingPolicy');
 
       const id = randomUUID();
       const draft: Draft = {
@@ -102,11 +120,7 @@ export function configCommand(
           operator: caller ? 'lead:' + caller : 'shell:' + userInfo().username,
           old: oldSettings,
           new: newSettings,
-          changed: Object.entries(newSettings).flatMap(([key, value]) =>
-            isDeepStrictEqual(value, Reflect.get(oldSettings, key))
-              ? []
-              : [key],
-          ),
+          changed,
           reason: reason.trim(),
         },
       };
@@ -129,6 +143,7 @@ export function configCommand(
         },
       }));
       if (!result.written) throw new Error(result.reason);
+      commitOperations(OPERATIONS_PATH, next);
       out('Recorded operating settings for the next tick');
       return 0;
     });
@@ -136,4 +151,18 @@ export function configCommand(
     out('crewmill config: ' + (error as Error).message);
     return 2;
   }
+}
+
+/** Whether the caller is the owner's shell (no agent identity) or the project's current lead session. */
+export function leadOrOwner(
+  env: NodeJS.ProcessEnv,
+  paths: { root: string },
+): boolean {
+  const caller = env.PASEO_AGENT_ID;
+  if (!caller && !env.FACTORY_AGENT_ROLE) return true;
+  return Boolean(
+    caller &&
+    env.FACTORY_AGENT_ROLE === 'lead' &&
+    caller === readRoster(rosterPath(paths.root))?.lead,
+  );
 }

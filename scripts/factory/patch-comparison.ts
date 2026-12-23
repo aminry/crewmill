@@ -29,7 +29,7 @@ export interface ChangedFile {
   patch?: string;
   /**
    * Read for a file without a patch, so that two heads can be compared by
-   * their git objects instead (issue 4868). Missing where it could not be read.
+   * their git objects instead. Missing where it could not be read.
    */
   blobs?: Blobs;
 }

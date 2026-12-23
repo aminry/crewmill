@@ -27,6 +27,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { noteLock } from './tick-metrics.ts';
 
 export interface Owner {
   pid: number;
@@ -126,7 +127,39 @@ function release(path: string, self: Owner) {
   rmSync(gone, { recursive: true, force: true });
 }
 
+/**
+ * Remove the lock at `path` when `holder` holds it, for a supervisor whose
+ * pass it killed (pass-watchdog.ts): the killed process runs no more code, so
+ * nothing it guarded is written after this. A start time of '' matches any.
+ */
+export function releaseHeldBy(
+  path: string,
+  holder: Owner,
+  self: Owner = selfOwner(),
+): boolean {
+  const held = (owner: Owner | undefined) =>
+    !!owner &&
+    owner.pid === holder.pid &&
+    (holder.start === '' || owner.start === holder.start);
+  if (!held(readOwner(path))) return false;
+  // Under the breaker, as breakStale removes a dead holder's lock: a waiter
+  // breaking the same lock, or taking it after, cannot lose its own to this.
+  const breaker = `${path}.breaker`;
+  if (tryTake(breaker, self) !== true) return false;
+  try {
+    if (!held(readOwner(path))) return false;
+    const gone = uniqueName(path, 'released', self);
+    renameSync(path, gone);
+    rmSync(gone, { recursive: true, force: true });
+    return true;
+  } finally {
+    release(breaker, self);
+  }
+}
+
 function acquire(path: string, options: LockOptions): () => void {
+  const started = performance.now();
+  let contended = false;
   const startOf = options.startOf ?? processStart;
   const alive = options.alive ?? processAlive;
   const self = options.self ?? selfOwner();
@@ -150,17 +183,21 @@ function acquire(path: string, options: LockOptions): () => void {
   for (;;) {
     const taken = tryTake(path, self);
     if (taken === true) break;
+    contended = true;
     // Straight back only after removing something stale. A stale holder whose
     // breaker a live waiter holds is waited for like a live one: never a hot
     // loop, and never past the deadline.
     if (taken && stale(taken) && breakStale(path, taken, self, stale)) continue;
-    if (Date.now() > deadline)
+    if (Date.now() > deadline) {
+      noteLock(performance.now() - started, contended);
       throw new LockBusyError(
         `the lock ${path} is held by ${taken ? `pid ${taken.pid} (started ${taken.start || 'unknown'})` : 'a writer still creating it'} after ${timeoutMs} ms; nothing was written`,
       );
+    }
     sleep(wait + Math.random() * wait);
     wait = Math.min(wait * 2, 50);
   }
+  noteLock(performance.now() - started, contended);
   return () => release(path, self);
 }
 
@@ -210,7 +247,7 @@ function breakStale(
         return false; // Someone else moved it first.
       }
       // Between judging it and the rename, another waiter may have removed
-      // that dead breaker and taken the breaker itself (G5, #1412). Only the
+      // that dead breaker and taken the breaker itself (G5). Only the
       // directory judged dead is removed; anything else goes back. If a newer
       // breaker took the name meanwhile, the moved one is left where it is:
       // its owner's release finds it is no longer the breaker and leaves it.

@@ -127,7 +127,7 @@ function writeDashboardConfig(
   chmodSync(dirname(path), 0o700);
   // Written whole to a file of its own, then linked into place: the settings path
   // is never there empty or half written for a concurrent install to read and
-  // refuse (issue 4913), and a link refuses a path that already exists.
+  // refuse, and a link refuses a path that already exists.
   const temporary = `${path}.${process.pid}.tmp`;
   try {
     writeFileSync(

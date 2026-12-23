@@ -2,7 +2,7 @@
 // A builder posts `### Handoff to the lead` (work that is not a measurement) or, where the
 // project names a verification tracker (`task.verificationIssue`), `### Measurement for the
 // lead` (a number to read after landing). Neither wakes anyone by itself: on 2026-12-12 a
-// handoff on #4007 waited 1 h 45 min because no message reached the lead (issue 4112).
+// handoff waited 1 h 45 min because no message reached the lead.
 // The recycle job calls `tellLeadNote` once, before it archives the builder's session, and
 // `lead-notes.json` remembers the newest comment it told (comment ids only rise), so a retry
 // after a failed archive stays quiet, and keeps a notice that failed to send for the next tick.
@@ -19,7 +19,7 @@ import { readIssue } from './collectors/backlog.ts';
 import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';
-import { PRODUCT, TASK_PROJECT } from './project.ts';
+import { NOTICE_SETTINGS, PRODUCT, TASK_PROJECT } from './project.ts';
 import type { Runner } from './runner.ts';
 import { sendToRole } from './send.ts';
 
@@ -237,16 +237,27 @@ export interface NoteDeps {
   out: (line: string) => void;
   /** The verification tracker; the project's setting when absent. */
   tracker?: number | null;
+  /** Whether builders self-post measurements to the tracker; NOTICE_SETTINGS.measurementSelfPost when absent. */
+  measurementSelfPost?: boolean;
 }
 
 const trackerOf = (deps: { tracker?: number | null }) =>
   deps.tracker === undefined ? TASK_PROJECT.verificationIssue : deps.tracker;
 
-/** The kinds worth telling: measurements only where a tracker exists, handoffs unless the lead holds the issue. */
-const kindsFor = (tracker: number | null, accepted?: boolean) =>
+const includeMeasurements = (deps: { measurementSelfPost?: boolean }) =>
+  !(deps.measurementSelfPost === undefined
+    ? NOTICE_SETTINGS.measurementSelfPost
+    : deps.measurementSelfPost);
+
+/** The kinds worth telling: measurements only when self-post is off and a tracker exists, handoffs unless held. */
+const kindsFor = (
+  tracker: number | null,
+  accepted?: boolean,
+  measurements = false,
+) =>
   [
     ...(accepted ? [] : (['handoff'] as const)),
-    ...(tracker ? (['measurement'] as const) : []),
+    ...(tracker && measurements ? (['measurement'] as const) : []),
   ] as LeadNoteKind[];
 
 /**
@@ -275,7 +286,7 @@ export function tellLeadNote(deps: NoteDeps, context: NoticeContext): boolean {
     const fresh = readIssue(deps.run, context.issue);
     if (!fresh) return settle(false, false);
     note = latestLeadNote(deps.run, context.issue, fresh.comments, {
-      kinds: kindsFor(tracker, context.accepted),
+      kinds: kindsFor(tracker, context.accepted, includeMeasurements(deps)),
       since: context.since,
     });
   } catch {
@@ -311,14 +322,18 @@ export function queueLeadNote(paths: Paths, context: NoticeContext) {
  * `failed` says the issue or its comments could not be read: nothing is known.
  */
 export function unsentLeadNote(
-  deps: Pick<NoteDeps, 'run' | 'paths' | 'tracker'>,
+  deps: Pick<NoteDeps, 'run' | 'paths' | 'tracker' | 'measurementSelfPost'>,
   context: NoticeContext,
 ): { note: LeadNote | null; failed: boolean } {
   try {
     const fresh = readIssue(deps.run, context.issue);
     if (!fresh) return { note: null, failed: true };
     const note = latestLeadNote(deps.run, context.issue, fresh.comments, {
-      kinds: kindsFor(trackerOf(deps), context.accepted),
+      kinds: kindsFor(
+        trackerOf(deps),
+        context.accepted,
+        includeMeasurements(deps),
+      ),
       since: context.since,
     });
     const sent = readBook(deps.paths).sent[context.issue] ?? 0;

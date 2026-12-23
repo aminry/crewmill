@@ -1,6 +1,13 @@
 import type { SubjectState } from './fold.ts';
 import { parseFindings, type Findings } from './review-findings.ts';
-import { G6_APPROVAL, PRODUCT, REVIEW_COMMENT } from './project.ts';
+import { foldInCount, releases } from './fold-in-hold.ts';
+import {
+  G6_APPROVAL,
+  PRODUCT,
+  REVIEW_COMMENT,
+  REVIEW_POLICY,
+} from './project.ts';
+import type { CompiledReviewPolicy, ReviewGate } from './review-policy.ts';
 
 export interface ReviewComment {
   body: string;
@@ -22,6 +29,56 @@ export interface ReviewCarry {
   g6?: string;
 }
 
+const REVIEW_FREE_LINE =
+  /^review-free: ([a-z][a-z-]{0,39}(?:, [a-z][a-z-]{0,39}){0,19})$/;
+
+/**
+ * The review-free class list a passing `Review gates` check reports when a
+ * head needs no review (for example `operations` or `docs, operations`).
+ * Anything other than that exact bounded single-line marker returns undefined.
+ */
+export function reviewFreeOf(summary: string): string | undefined {
+  const trimmed = summary.trim();
+  if (trimmed.length > 500) return undefined;
+  const match = REVIEW_FREE_LINE.exec(trimmed);
+  return match?.[1];
+}
+
+/**
+ * Whether a recorded G5 verdict objects to landing (`CHANGES` or `UNKNOWN`),
+ * excluding approvals and `WITHDRAWN`.
+ */
+export function isObjectingG5Verdict(verdict: string | undefined): boolean {
+  return (
+    verdict !== undefined && verdict !== 'APPROVE' && verdict !== 'WITHDRAWN'
+  );
+}
+
+/**
+ * Whether trusted reviewer comments on a pull request leave an open objecting
+ * verdict (latest G5 verdict is `CHANGES`/`UNKNOWN`, latest G6 comment is
+ * `g6-changes`, or a `CHANGES` verdict stands on `head`).
+ */
+export function hasObjectingReview(
+  number: number,
+  head: string,
+  author: string,
+  comments: ReviewComment[],
+): boolean {
+  const trusted = comments.filter((comment) => comment.author === author);
+  const facts = reviewFacts(number, trusted);
+  if (isObjectingG5Verdict(facts.g5Verdict)) return true;
+  let g6Negative: string | undefined;
+  for (const { body } of trusted) {
+    const g6 = REVIEW_COMMENT.g6.exec(body)?.groups;
+    if (g6) g6Negative = g6.negative?.toUpperCase();
+  }
+  if (g6Negative === 'CHANGES') return true;
+  return reviewsOnHead(number, head, author, comments).some(
+    ({ word }) => word === 'CHANGES',
+  );
+}
+
 /** The carried approvals a Review gates summary names for this head. */
 export function reviewCarryOf(
   head: string,
@@ -38,7 +95,7 @@ export function reviewCarryOf(
 
 /**
  * Whether one reviewer's approval of an earlier head carried to a head, as the
- * product gate's carry check says (product issue 4869). A refusal keeps
+ * product gate's carry check says. A refusal keeps
  * only its kind and a plain file path, never the gate's own words, so that no
  * text from a pull request reaches a notice.
  */
@@ -207,21 +264,85 @@ export function labelsNeedG6(labels: readonly unknown[]): boolean {
   );
 }
 
+const GATE_ORDER: readonly ReviewGate[] = ['g5', 'g6'];
+
 /**
- * Whether a pull request needs G6: the labels, or `reviewGuarded`, which the
- * collector sets from the product's path rule and file limit. An attempted
- * but incomplete path read also requires G6. `null` means there has been no
+ * Validated `reviewGates` collector observation, or null when absent or
+ * unreadable. An unknown gate entry fails closed to null.
+ */
+export function observedReviewGates(value: unknown): ReviewGate[] | null {
+  if (!Array.isArray(value)) return null;
+  const set = new Set<ReviewGate>();
+  for (const item of value) {
+    if (item !== 'g5' && item !== 'g6') return null;
+    set.add(item);
+  }
+  return GATE_ORDER.filter((gate) => set.has(gate));
+}
+
+/**
+ * Whether a pull request needs G5 under the active review policy. Under the
+ * legacy default (no explicit `review.policy`), G5 is always required. Under an
+ * explicit policy, returns `false` when G5 is absent from `default` or omitted
+ * by the observed `reviewGates`, `true` when required, and `null` when paths
+ * are unread and `g5` is conditional.
+ */
+export function g5Needed(
+  subject: Pick<SubjectState, 'fields'>,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): boolean | null {
+  if (!policy.hasExplicitPolicy) return true;
+  if (!policy.gateInDefault('g5')) return false;
+  const observed = observedReviewGates(subject.fields.reviewGates);
+  if (observed !== null) return observed.includes('g5');
+  if (policy.gateNeeded('g5') === undefined) return true;
+  return null;
+}
+
+/**
+ * Whether a pull request needs G6: the labels, `reviewGates` (under an explicit
+ * `review.policy`), or `reviewGuarded`, which the collector sets from the
+ * project's path rule and file limit. An attempted but incomplete path read
+ * also requires G6 when `g6` is in `default`. `null` means there has been no
  * path read on this head.
  */
 export function g6Needed(
   subject: Pick<SubjectState, 'fields'>,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): boolean | null {
   const labels = Array.isArray(subject.fields.labels)
     ? subject.fields.labels
     : [];
-  if (labelsNeedG6(labels) || subject.fields.reviewGuarded === true)
-    return true;
+  if (labelsNeedG6(labels)) return true;
+  if (policy.hasExplicitPolicy) {
+    if (!policy.gateInDefault('g6') && !policy.guardedPathsFloor) return false;
+    const observed = observedReviewGates(subject.fields.reviewGates);
+    if (observed !== null) return observed.includes('g6');
+    if (policy.gateNeeded('g6') === undefined) return true;
+    return subject.fields.reviewGuarded === true ? true : null;
+  }
+  if (subject.fields.reviewGuarded === true) return true;
   return subject.fields.reviewGuarded === false ? false : null;
+}
+
+/**
+ * G5 is needed and is still owed on this head: it has not approved it (here or
+ * by a carried approval) and has not already answered CHANGES on it.
+ */
+export function g5Missing(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): boolean {
+  const rejected =
+    currentHeadReviews(subject).some(
+      ({ reviewer, word }) => reviewer === 'G5' && word === 'CHANGES',
+    ) ||
+    (!Array.isArray(subject.fields.headReviews) &&
+      subject.fields.g5Verdict === 'CHANGES' &&
+      (!subject.sha || subject.fields.g5Head === subject.sha));
+  return (
+    g5Needed(subject, policy) === true && !g5Approved(subject) && !rejected
+  );
 }
 
 /**
@@ -231,16 +352,35 @@ export function g6Needed(
  */
 export function g6Missing(
   subject: Pick<SubjectState, 'sha' | 'fields'>,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): boolean {
   const rejected = currentHeadReviews(subject).some(
     ({ reviewer, word }) => reviewer === 'G6' && word === 'CHANGES',
   );
   return (
-    g6Needed(subject) === true &&
+    g6Needed(subject, policy) === true &&
     !g6Approved(subject) &&
     !carriedFrom(subject, 'g6') &&
     !rejected
   );
+}
+
+/**
+ * Every review gate required for this head under the active policy is
+ * satisfied. Under an explicit `review.policy`, unread paths fail closed: a
+ * gate whose requirement is `null` still requires approval so an unread PR is
+ * not marked approved prematurely.
+ */
+export function gatesApproved(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): boolean {
+  const g5Ok = g5Approved(subject);
+  const g6Ok = g6Approved(subject) || Boolean(carriedFrom(subject, 'g6'));
+  const needG5 = g5Needed(subject, policy);
+  const needG6 = g6Needed(subject, policy);
+  if (!policy.hasExplicitPolicy) return g5Ok && (needG6 !== true || g6Ok);
+  return (needG5 === false || g5Ok) && (needG6 === false || g6Ok);
 }
 
 /**
@@ -313,6 +453,10 @@ export interface HeadReview {
   id: number;
   /** The reviewer's finding counts, on a verdict that carries them. */
   findings?: Findings;
+  /** How many of its findings are `[fold-in]` items, when any (fold-in-hold.ts). */
+  foldIns?: number;
+  /** Set when the lead released this head after this verdict, deferring its fold-ins. */
+  foldInsDeferred?: true;
 }
 
 /** Display the latest trusted comment per reviewer on this head only. */
@@ -325,6 +469,14 @@ export function reviewsOnHead(
   const latest = new Map<HeadReview['reviewer'], HeadReview>();
   for (const comment of comments) {
     if (comment.author !== author) continue;
+    // A release defers only the fold-ins the lead saw: those of the verdicts
+    // posted before it, not of a later one.
+    if (releases(comment.body, head)) {
+      for (const [gate, review] of latest)
+        if (review.foldIns)
+          latest.set(gate, { ...review, foldInsDeferred: true });
+      continue;
+    }
     const g5 = g5Review(number, comment.body);
     const g6 = REVIEW_COMMENT.g6.exec(comment.body)?.groups;
     const reviewer = g5?.head === head ? 'G5' : g6?.sha === head ? 'G6' : null;
@@ -344,6 +496,7 @@ export function reviewsOnHead(
       continue;
     }
     const findings = parseFindings(comment.body);
+    const foldIns = foldInCount(comment.body);
     latest.set(reviewer, {
       head,
       reviewer,
@@ -351,6 +504,7 @@ export function reviewsOnHead(
       at: new Date(at).toISOString(),
       id,
       ...(findings ? { findings } : {}),
+      ...(foldIns ? { foldIns } : {}),
     });
   }
   return [...latest.values()].sort((a, b) =>

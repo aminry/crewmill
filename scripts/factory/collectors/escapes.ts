@@ -1,5 +1,4 @@
-// The issues that name the pull request that caused them (issue 4880, item D2
-// of #4878): a `Caused by: #N` line in a bug, red-run or flake issue body.
+// The issues that name the pull request that caused them: a `Caused by: #N` line in a bug, red-run or flake issue body.
 // The collector puts each cause on the pull request as `escape_issues`, the
 // issues that name it, so the escape report (escapes.ts) reads one folded
 // state like the cost report does.

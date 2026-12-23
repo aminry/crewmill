@@ -1,6 +1,10 @@
 import { perClosedIssueLines } from './task-metrics.ts';
-// `crewmill status`: how things are going, for the owner's desk and the owner
-// (product #3501). A short plain-text report from live local state: the
+import {
+  observationDeadline,
+  type CollectSchedule,
+} from './collect-schedule.ts';
+// `crewmill status`: how things are going, for the owner's desk and the owner.
+// A short plain-text report from live local state: the
 // folded event log (what the collectors read from GitHub and Paseo every two
 // minutes), the watch's state lines, the merge job's last pass over the pull
 // requests of the repository it merges (project.ts), the capacity file and
@@ -9,13 +13,19 @@ import { perClosedIssueLines } from './task-metrics.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bundleProblems, holdingBundle } from './bundles.ts';
-import { BUILDER_SEATS, SEATS } from './builders.ts';
+import { SEATS } from './builders.ts';
 import {
+  ADOPT_REQUEST_MS,
+  adoptRequest,
+  builderBranch,
   bundleBlockers,
   claimAlive,
+  hasUnownedPull,
   isBuilderLabel,
   issueUrgency,
   liveClaim,
+  priorityClaimProblem,
+  priorityIssue,
   seatProblems,
   unownedClaimable,
   seatProblemText,
@@ -27,15 +37,28 @@ import type { Report } from './cost.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { trainOrder } from './landings.ts';
 import { OPERATIONS_SUBJECT } from './project-operations.ts';
-import { FACTORY, PRODUCT, TASK_PROJECT } from './project.ts';
-import { QUEUE_WINDOW_MS, type QueueRuns } from './queue-runs.ts';
+import {
+  CHECK_REQUEST,
+  FACTORY,
+  OPS_HOOKS,
+  PRODUCT,
+  REVIEW_POLICY,
+  TASK_PROJECT,
+} from './project.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import { checksWait } from './check-request.ts';
+import type { CompiledReviewPolicy } from './review-policy.ts';
+import { QUEUE_WINDOW_MS, rootFailures, type QueueRuns } from './queue-runs.ts';
 import { queueReason } from './queue-blockers.ts';
+import { foldInReason, pendingFoldIns } from './fold-in-hold.ts';
 import type { readFactoryReleaseBlock } from './watch-probes.ts';
 import {
   carriedFrom,
   currentHeadReviews,
   g5Approved,
+  g5Needed,
   g6Missing,
+  gatesApproved,
   refusedCarries,
 } from './review-facts.ts';
 import {
@@ -44,8 +67,10 @@ import {
   elapsedTime,
   issuesNamedBy,
   writer,
-  waveAllowsTaskStart,
+  issueAllowsTaskStart,
   medianOfSorted,
+  priorityContext,
+  priorityStartProblem,
   TASK_COST_WEEK_MS,
   type TaskCost,
 } from './task-runner.ts';
@@ -54,12 +79,13 @@ import {
 export const MAX_LINES = 60;
 /** How far back "landed" reaches. */
 const DAY_MS = 24 * 3_600_000;
-/** A collector older than this is stale (the dashboard's rule). */
+/** Default collector freshness window (the dashboard's rule). */
 const STALE_MS = 10 * 60_000;
 
 export interface StatusInput {
   state: FactoryState;
   now: Date;
+  collectSchedule?: CollectSchedule;
   /** The watch's lines the state answers (stateWatchLines). */
   watch: string[];
   /** `crewmill capacity`'s lines. */
@@ -70,12 +96,29 @@ export interface StatusInput {
   costAt: string | null;
   taskCosts?: readonly TaskCost[];
   /** The merge job's last pass over this repository (factory-merge.json), or null. */
-  factoryMerge: { last?: string; said: Record<string, string> } | null;
+  factoryMerge: {
+    last?: string;
+    said: Record<string, string>;
+    /** The open pull requests with no session owner marker, by number: their branch. */
+    unowned?: Record<string, string>;
+  } | null;
   /** The last bounded read of completed queue CI runs. */
   queueRuns?: QueueRuns | null;
+  /** The project's queue gate state and what pending heads wait on. */
+  queueGate?: string | null;
+  /** Fork pull requests the contract runs hold (contractForksLine). */
+  contractForks?: string | null;
   factoryReleaseBlock?: ReturnType<typeof readFactoryReleaseBlock>;
   mainSafety?: string;
   mainHealth?: string;
+  /** Every entry of the quarantine list (main-health.ts quarantineLines). */
+  quarantine?: string[];
+  /** The open Actions budget incident (actions-budget.ts). */
+  actionsBudget?: string | null;
+  /** Today's published AWS spot fleet spend line (fleet-spend.ts). */
+  fleetSpend?: string | null;
+  /** Kinds of the lead's alerts acknowledged until a time (watch-acks.ts). */
+  acks?: string[];
   reviewSessions?: string;
   /** The waiting reviews and the next dispatch (review-dispatch.ts). */
   reviewQueue?: readonly string[];
@@ -85,6 +128,12 @@ export interface StatusInput {
     count: number;
     reasons: readonly (readonly [string, number])[];
   } | null;
+  /** Override the active review policy in tests. */
+  reviewPolicy?: CompiledReviewPolicy;
+  /** Override the project's check request in tests. */
+  checkRequest?: CheckRequestSettings | null;
+  /** The installation registry's cap on this project's builder sessions (session-caps.ts `projectCapsOf`). */
+  projectCap?: number;
 }
 
 const clip = (text: string, length: number) =>
@@ -212,6 +261,7 @@ type PullKind = 'draft' | 'review' | 'changes' | 'approved' | 'queued';
 export function pullKind(
   subject: SubjectState,
   draft?: SubjectState,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): PullKind {
   const { fields } = subject;
   const labels = strings(fields.labels);
@@ -230,8 +280,8 @@ export function pullKind(
     (!subject.sha || fields.g5Head === subject.sha)
   )
     return 'changes';
-  // G5 approved but G6 is still owed: not ready to queue, so not "approved" (issue 4152).
-  if (g5Approved(subject) && !g6Missing(subject)) return 'approved';
+  // Every gate required under the active review policy is satisfied (430).
+  if (gatesApproved(subject, policy)) return 'approved';
   return 'review';
 }
 
@@ -257,6 +307,8 @@ function queueDraftStatus(draft: SubjectState): string {
 export function pullTrouble(
   subject: SubjectState,
   draft?: SubjectState,
+  now = Date.now(),
+  checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
 ): string | null {
   const { fields } = subject;
   const labels = strings(fields.labels);
@@ -270,6 +322,8 @@ export function pullTrouble(
     why.push('dequeued');
   if (draft?.state === 'red')
     why.push(`queue draft ${queueDraftStatus(draft)}`);
+  if (checksWait(subject, now, checkRequest) === 'missing')
+    why.push('required checks missing on head');
   return why.length ? why.join(', ') : null;
 }
 
@@ -281,22 +335,55 @@ export function statusLines(input: StatusInput): string[] {
   const lines: (string | List)[] = [];
 
   // Freshness: everything below is as old as the collectors' last pass.
-  const stale = Object.entries(state.collectors)
+  const declared = new Set(OPS_HOOKS.watchProbes.map(({ id }) => id));
+  const undeclared = Object.entries({
+    actions: 'actions',
+    deploys: 'deploys-and-health',
+    'push-and-nightly': 'push-and-nightly',
+    'fleet-readiness': 'fleet-readiness',
+  })
+    .filter(([, id]) => !declared.has(id))
+    .map(([name]) => name);
+  const collectors = Object.entries(state.collectors).filter(
+    ([name]) => !undeclared.includes(name),
+  );
+  const stale = collectors
     .filter(
       ([, health]) =>
-        !health.ok || now.getTime() - Date.parse(health.ts) > STALE_MS,
+        !health.ok ||
+        now.getTime() >
+          observationDeadline(health.ts, STALE_MS, input.collectSchedule),
     )
     .map(
       ([name, health]) =>
         `${name} ${health.ok ? ago(now, health.ts) : 'failing'}`,
     );
+  const paced = collectors
+    .filter(
+      ([, health]) =>
+        health.ok &&
+        now.getTime() - Date.parse(health.ts) > STALE_MS &&
+        now.getTime() <=
+          observationDeadline(health.ts, STALE_MS, input.collectSchedule),
+    )
+    .map(([name, health]) => `${name} ${ago(now, health.ts)}`);
   lines.push(
-    `Factory status at ${now.toISOString().slice(0, 16)}Z: main ${state.main?.sha?.slice(0, 8) ?? '?'}, log folded ${ago(now, state.generated_at)}; ${stale.length ? `stale: ${stale.join(', ')}` : 'collectors fresh'}`,
+    `Factory status at ${now.toISOString().slice(0, 16)}Z: main ${state.main?.sha?.slice(0, 8) ?? '?'}, log folded ${ago(now, state.generated_at)}; ${stale.length ? `stale: ${stale.join(', ')}` : 'collectors fresh'}${paced.length ? `; paced: ${paced.join(', ')}` : ''}`,
   );
+
+  if (undeclared.length)
+    lines.push(
+      'Probes: ' + undeclared.map((name) => name + ' not declared').join(', '),
+    );
 
   lines.push(
     `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
   );
+  const { projectCap } = input;
+  if (projectCap !== undefined && projectCap < TASK_PROJECT.maxBuilderSessions)
+    lines.push(
+      `Builder session cap: the installation registry holds this project at ${projectCap} sessions, below its maxBuilderSessions ${TASK_PROJECT.maxBuilderSessions}; the lower one binds`,
+    );
   const operation = state.subjects[OPERATIONS_SUBJECT];
   if (operation && typeof operation.fields.reason === 'string') {
     const { operator, reason, changed } = operation.fields;
@@ -324,7 +411,7 @@ export function statusLines(input: StatusInput): string[] {
       if (
         state !== 'open' ||
         fields.backlog === false ||
-        waveAllowsTaskStart(wave)
+        issueAllowsTaskStart(fields)
       )
         continue;
       const label =
@@ -385,16 +472,52 @@ export function statusLines(input: StatusInput): string[] {
     ),
   );
 
+  // Every open main-red or train-priority issue no session works on, with
+  // why it has not started: a cause dispatch names, or a free start.
+  const context = priorityContext(state, now);
+  const urgent = of('issue')
+    .filter(
+      (issue) =>
+        issue.state === 'open' &&
+        issue.fields.backlog !== false &&
+        priorityIssue(issue.fields) &&
+        priorityClaimProblem(state, issue, now) !== 'known',
+    )
+    .sort((a, b) => Number(a.id) - Number(b.id));
+  lines.push(
+    `Urgent issues no session works on: ${urgent.length || 'none'}`,
+    capped(
+      urgent.map((issue) => {
+        const problem = priorityStartProblem(state, issue, now, context);
+        const asked = adoptRequest(state, issue, now);
+        const until = Date.parse(
+          String(
+            (issue.fields.adopt_request as { at?: unknown } | undefined)?.at,
+          ),
+        );
+        const reason = problem
+          ? problem.why
+          : context.noSeat.has(issue.id)
+            ? 'no seat can start it (above)'
+            : `a builder seat can take it; it waits for a free start under the session caps${hasUnownedPull(state, issue) ? ', and adopts its open PR' : ''}`;
+        // The request is the lead's ask; the task runner honours it only on a
+        // pass its slot can start (recycle.ts), so it is not a reservation.
+        const why = asked
+          ? `${reason}; the lead asked ${asked.slot} to adopt PR #${asked.pr} until ${hhmm(new Date(until + ADOPT_REQUEST_MS).toISOString())}`
+          : reason;
+        return `#${issue.id}: ${clip(why.replace(/\s+/g, ' '), 170)} (${clip(issue.title ?? '', 40)})`;
+      }),
+      8,
+    ),
+  );
+
   const builderPulls = of('pr')
     .filter(
       ({ state, fields }) =>
         state !== 'landed' &&
         state !== 'closed' &&
         fields.foreign_head !== true &&
-        typeof fields.branch === 'string' &&
-        BUILDER_SEATS.some(({ role }) =>
-          (fields.branch as string).startsWith(`${role}/`),
-        ),
+        builderBranch(fields.branch),
     )
     .sort((a, b) => Number(a.id) - Number(b.id));
   const unmarked = builderPulls.filter(
@@ -405,9 +528,10 @@ export function statusLines(input: StatusInput): string[] {
   );
   const markerLine = ({ id, fields }: SubjectState) =>
     `#${id}: ${clip(String(fields.branch), 60)} (adopt it: crewmill-task adopt pr:${id} --for <session>)`;
+  const unmarkedFactory = unmarkedFactoryLines(input.factoryMerge?.unowned);
   lines.push(
-    `Builder PRs without an owner marker: ${unmarked.length || 'none'}`,
-    capped(unmarked.map(markerLine), 8),
+    `Builder PRs without an owner marker: ${unmarked.length + unmarkedFactory.length || 'none'}`,
+    capped([...unmarked.map(markerLine), ...unmarkedFactory], 8),
   );
   const invalid = builderPulls.filter(
     ({ fields }) =>
@@ -422,7 +546,7 @@ export function statusLines(input: StatusInput): string[] {
 
   // The issues those pull requests keep from nobody: any free builder seat
   // takes the issue and adopts the pull request, whatever slot its branch
-  // names (issue 4400).
+  // names.
   const claimable = unownedClaimable(state, now).sort(
     (a, b) =>
       issueUrgency(b.issue) - issueUrgency(a.issue) ||
@@ -454,8 +578,25 @@ export function statusLines(input: StatusInput): string[] {
     for (const pull of train.fields.checking)
       if (Number.isSafeInteger(pull)) draftsByPull.set(String(pull), train);
   }
+  const reviewPolicy = input.reviewPolicy ?? REVIEW_POLICY;
+  const checkRequest =
+    input.checkRequest === undefined ? CHECK_REQUEST : input.checkRequest;
   const kindOf = (pull: SubjectState) =>
-    pullKind(pull, draftsByPull.get(pull.id));
+    pullKind(pull, draftsByPull.get(pull.id), reviewPolicy);
+  // Under a check request, what a review or draft head waits on first: a head
+  // with no request is its owner's next step, not a wait on CI.
+  const checksOf = (pull: SubjectState) => {
+    const kind = kindOf(pull);
+    if (kind !== 'review' && kind !== 'draft') return null;
+    const wait = checksWait(pull, now.getTime(), checkRequest);
+    return wait === 'not-requested'
+      ? 'checks not requested'
+      : wait === 'running'
+        ? 'requested checks not passed'
+        : wait === 'missing'
+          ? 'required checks missing on head'
+          : null;
+  };
 
   // Tasks in progress: live claims and the pull requests that name them.
   const open = of('pr').filter(
@@ -483,7 +624,10 @@ export function statusLines(input: StatusInput): string[] {
               strings(pull.fields.refs).includes(`issue:${issue.id}`) ||
               issuesNamedBy(pull).includes(issue.id),
           )
-          .map((pull) => `#${pull.id} ${kindOf(pull)}`);
+          .map((pull) => {
+            const checks = checksOf(pull);
+            return `#${pull.id} ${kindOf(pull)}${checks ? `, ${checks}` : ''}`;
+          });
         const role = by.split(':')[0]!;
         const id = state.subjects[`agent:${role}`]?.fields.agent;
         const since =
@@ -512,18 +656,22 @@ export function statusLines(input: StatusInput): string[] {
       const waitingFor = [
         ...(kind === 'queued' &&
         !draft &&
+        g5Needed(pull, reviewPolicy) !== false &&
         !g5Approved(pull) &&
         Array.isArray(pull.fields.queueBlockers) &&
         pull.fields.queueBlockers.includes('gate')
           ? ['G5']
           : []),
-        ...(g6Missing(pull) &&
+        ...(g6Missing(pull, reviewPolicy) &&
         (kind === 'queued' ||
-          ((kind === 'review' || kind === 'draft') && g5Approved(pull)))
+          (kind === 'review' &&
+            (g5Approved(pull) || g5Needed(pull, reviewPolicy) === false)) ||
+          (kind === 'draft' && g5Approved(pull)))
           ? ['G6']
           : []),
       ];
-      if (kind === 'draft' && !waitingFor.length) return [];
+      const checks = checksOf(pull);
+      if (kind === 'draft' && !waitingFor.length && !checks) return [];
       const others = Array.isArray(pull.fields.queueBlockers)
         ? pull.fields.queueBlockers.filter((blocker) => blocker !== 'gate')
         : pull.fields.queueBlockers;
@@ -536,13 +684,19 @@ export function statusLines(input: StatusInput): string[] {
                 : []),
             ].join(', ')
           : null;
+      const foldIns =
+        kind === 'approved' && pull.sha
+          ? pendingFoldIns(currentHeadReviews(pull), pull.sha)
+          : [];
       const status =
         kind === 'approved'
-          ? queueReason(
-              pull.fields.queueBlockers,
-              'ready for a queue request',
-              'waiting for queue conditions',
-            )
+          ? foldIns.length
+            ? foldInReason(foldIns)
+            : queueReason(
+                pull.fields.queueBlockers,
+                'ready for a queue request',
+                'waiting for queue conditions',
+              )
           : kind === 'queued'
             ? draft
               ? queueDraftStatus(draft)
@@ -552,7 +706,7 @@ export function statusLines(input: StatusInput): string[] {
                   'waiting for a queue draft',
                 ))
             : kind === 'review' || kind === 'draft'
-              ? gateless('')
+              ? (checks ?? gateless(''))
               : null;
       return `#${pull.id}${ownerOf(pull) ? ` ${ownerOf(pull)}` : ''} ${ago(now, pull.since)}${status ? ` (${status})` : ''}`;
     });
@@ -577,15 +731,16 @@ export function statusLines(input: StatusInput): string[] {
   );
   const changes = reviews.filter(({ word }) => word === 'CHANGES');
   const others = reviews.filter(({ word }) => word !== 'CHANGES');
-  const reviewLines = [...changes, ...others].map(
-    ({ pull, reviewer, word, at }) => {
-      const description =
-        word === 'CHANGES'
-          ? `changes requested by ${reviewer}`
+  const reviewLines = [...changes, ...others].map(({ pull, ...review }) => {
+    const { reviewer, word, at } = review;
+    const description =
+      word === 'CHANGES'
+        ? `changes requested by ${reviewer}`
+        : pendingFoldIns([review], review.head).length
+          ? `${reviewer} APPROVE, fold-ins pending (${review.foldIns})`
           : `${reviewer} ${word}`;
-      return `#${pull.id} ${description} ${at.slice(11, 16)} UTC`;
-    },
-  );
+    return `#${pull.id} ${description} ${at.slice(11, 16)} UTC`;
+  });
   lines.push(capped(reviewLines, 5, ' review verdicts'));
   const carries = open.flatMap((pull) => {
     const approvals = (['g5', 'g6'] as const).flatMap((reviewer) => {
@@ -597,7 +752,7 @@ export function statusLines(input: StatusInput): string[] {
     return approvals.length ? [`#${pull.id} ${approvals.join(', ')}`] : [];
   });
   lines.push(capped(carries, 5, ' carried approvals'));
-  // Why an approval of an earlier head did not carry (issue 4869), so nobody
+  // Why an approval of an earlier head did not carry, so nobody
   // has to open the gate's workflow logs to learn it.
   const refused = open.flatMap((pull) => {
     const reasons = refusedCarries(pull);
@@ -649,27 +804,43 @@ export function statusLines(input: StatusInput): string[] {
   const recentRuns = input.queueRuns?.runs.filter(({ at }) =>
     inQueueWindow(at),
   );
-  const rootFailures = recentRuns?.filter(
-    ({ result }) => result === 'failed',
-  ).length;
+  const roots = recentRuns ? rootFailures(recentRuns) : null;
   const countPrefix = input.queueRuns?.complete ? '' : 'at least ';
   lines.push(
     `  Merge queue in the last 6 h: ${recentLandings} landed, ${
       recentRuns && input.queueRuns
-        ? `${countPrefix}${rootFailures} root ${rootFailures === 1 ? 'failure' : 'failures'}, ${countPrefix}${recentRuns.filter(({ result }) => result === 'cancelled').length} cancelled, ${recentRuns.filter(({ result }) => result === 'unknown').length} unknown (CI data ${ago(now, input.queueRuns.at)})`
+        ? `${countPrefix}${roots!.failed} root ${roots!.failed === 1 ? 'failure' : 'failures'}${roots!.batches ? ` (${roots!.batches} of batch drafts)` : ''}, ${countPrefix}${recentRuns.filter(({ result }) => result === 'cancelled').length} cancelled, ${recentRuns.filter(({ result }) => result === 'unknown').length} unknown (CI data ${ago(now, input.queueRuns.at)})`
         : 'CI run counts unavailable'
     }`,
   );
 
+  if (input.queueGate) lines.push(input.queueGate);
   if (input.mainSafety) lines.push(input.mainSafety);
+  if (input.contractForks) lines.push(input.contractForks);
   if (input.mainHealth) lines.push(input.mainHealth);
+  // The header, then the entries, soonest to expire first, as a list the
+  // report may shorten.
+  if (input.quarantine?.length) {
+    const [head, ...entries] = input.quarantine;
+    lines.push(head!);
+    if (entries.length) lines.push(capped(entries, 8, ' quarantined tests'));
+  }
+  if (input.actionsBudget) lines.push(input.actionsBudget);
+  if (input.fleetSpend) lines.push(input.fleetSpend);
+  if (input.acks?.length)
+    lines.push(`Acknowledged alerts: ${input.acks.join('; ')}`);
 
   // Blocked or red.
   const trouble = [
     ...open
       .map((pull) => ({
         pull,
-        why: pullTrouble(pull, draftsByPull.get(pull.id)),
+        why: pullTrouble(
+          pull,
+          draftsByPull.get(pull.id),
+          now.getTime(),
+          checkRequest,
+        ),
       }))
       .filter((one) => one.why)
       .map(
@@ -793,7 +964,7 @@ export function statusLines(input: StatusInput): string[] {
     `Sessions: ${[...agents].map(([word, ids]) => `${word} ${ids.length} (${ids.join(', ')})`).join('; ') || 'none seen'}`,
   );
   // Closed sessions Paseo still lists past the grace recycle gives them
-  // (issue 4967): one that holds a claim stays by design, any other is one
+  //: one that holds a claim stays by design, any other is one
   // recycle has not archived.
   const lingering = of('agent').flatMap((agent) => {
     const list = agent.fields.closed_sessions;
@@ -918,23 +1089,51 @@ export function statusLines(input: StatusInput): string[] {
   return fitLines(lines);
 }
 
+/**
+ * The factory repository's open builder pull requests with no session owner
+ * marker, from the merge job's last list of its open pull requests, since they
+ * have no collected state. Where the project is the factory
+ * repository itself, the collector already holds them as the project's pull
+ * requests, so they are not listed twice.
+ */
+export function unmarkedFactoryLines(
+  unowned: Readonly<Record<string, string>> | undefined,
+  repos: { factory: string; product: string } = {
+    factory: FACTORY.repo,
+    product: PRODUCT.repo,
+  },
+): string[] {
+  if (repos.factory.toLowerCase() === repos.product.toLowerCase()) return [];
+  return Object.entries(unowned ?? {})
+    .filter(([id, branch]) => /^[1-9]\d*$/.test(id) && builderBranch(branch))
+    .sort(([a], [b]) => Number(a) - Number(b))
+    .map(
+      ([id, branch]) =>
+        `${FACTORY.label} #${id}: ${clip(branch, 60)} (as of the merge job's last pass; adopt it: crewmill-task adopt factory-pr:${id} --for <session>)`,
+    );
+}
+
+/** The string entries of a record read from a state file. */
+function stringRecord(value: unknown): Record<string, string> {
+  return value && typeof value === 'object'
+    ? Object.fromEntries(
+        Object.entries(value).filter(
+          (entry): entry is [string, string] => typeof entry[1] === 'string',
+        ),
+      )
+    : {};
+}
+
 /** The merge job's state file, or null when it has not run. */
 export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
     const read = JSON.parse(
       readFileSync(join(root, 'factory-merge.json'), 'utf8'),
-    ) as { last?: unknown; said?: unknown };
+    ) as { last?: unknown; said?: unknown; unowned?: unknown };
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
-      said:
-        read.said && typeof read.said === 'object'
-          ? Object.fromEntries(
-              Object.entries(read.said).filter(
-                (entry): entry is [string, string] =>
-                  typeof entry[1] === 'string',
-              ),
-            )
-          : {},
+      said: stringRecord(read.said),
+      unowned: stringRecord(read.unowned),
     };
   } catch {
     return null;

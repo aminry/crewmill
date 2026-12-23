@@ -1,4 +1,4 @@
-// The GitHub collector (step1-design.md section 4, G5 change 2, issue 1650):
+// The GitHub collector (step1-design.md section 4, G5 change 2):
 // pull requests and trains. Every agent, the train bot and the RM share one
 // `gh` login, so this collector must never drain it:
 // - it reads `gh api rate_limit` first (free) and skips the run below 40%
@@ -11,7 +11,27 @@
 //   With no such PR, a quiet run makes two REST calls and zero GraphQL calls.
 // Interactive collection reads only. The released tick also reports the
 // private-fork security fallback from the same open PR metadata.
-import { G6_APPROVAL, ownerOf, PLAN_ID, PRODUCT } from '../project.ts';
+import { closesPartial } from '../closing-keywords.ts';
+import { checkRequestFacts, type RequestedChecks } from '../check-request.ts';
+import type { CheckRequestSettings } from '../project-types.ts';
+import {
+  CHECK_REQUEST,
+  FACTORY,
+  G6_APPROVAL,
+  isLandingBase,
+  namesThisProject,
+  ownerOf,
+  PLAN_ID,
+  PRODUCT,
+  REVIEW_POLICY,
+} from '../project.ts';
+import {
+  PROJECT_CONFIG_PATH,
+  REVIEW_GATE_FILE_LIMIT,
+  withGuardedFloor,
+  type CompiledReviewPolicy,
+  type ReviewGate,
+} from '../review-policy.ts';
 import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixedIssueLines, issuesClosedBy } from '../../train/fixed-issues.ts';
@@ -32,16 +52,22 @@ import {
 } from '../pr-description.ts';
 import { openBundleMembers } from '../bundles.ts';
 import { TASK_PROJECT } from '../project.ts';
-import { guardedPaths, needsG6 } from '../project-input.ts';
+import { guardedConfig, guardedPaths, needsG6 } from '../project-input.ts';
+import { limitFor } from '../priority-labels.ts';
 import { readyForReview, REVIEW_WAIT_MIN } from '../resets/watch.ts';
 import {
   carriedFrom,
   carryDecisionOf,
   type CarryDecision,
+  currentHeadReviews,
   g5Approved,
   g6Approved,
+  gatesApproved,
+  isObjectingG5Verdict,
+  labelsNeedG6,
   reviewCarryOf,
   reviewFacts,
+  reviewFreeOf,
   type ReviewCarry,
   reviewsOnHead,
   type HeadReview,
@@ -60,10 +86,17 @@ import { json, type Runner } from '../runner.ts';
 import { textProblem, type Role } from '../schema.ts';
 import { BUILDER_ROLES, ownerRoleOf, ROLE_NAMES } from '../send.ts';
 import { handoffRefs } from '../task-runner.ts';
-import { checkBlockers, queueBlockers } from '../queue-blockers.ts';
+import {
+  checkBlockers,
+  deadQueueChecks,
+  deadQueueSince,
+  queueBlockers,
+  withClosingBlocker,
+} from '../queue-blockers.ts';
 import { rosterRoles } from './roster.ts';
 import { isRefreshClosure } from '../workflow-refresh-state.ts';
 import { repairOwnerMarkers } from './pr-owner-repair.ts';
+import { ownerReadable } from '../pr-owner-markers.ts';
 import { FORK_SECURITY_STATUS, reportForkSecurity } from './fork-security.ts';
 
 /** Below this share of either limit left, a run is skipped. */
@@ -184,6 +217,10 @@ interface GraphqlCommit {
 
 interface GraphqlPullRollup {
   mergeable?: string | null;
+  closingIssuesReferences?: {
+    totalCount?: number;
+    nodes?: ({ number?: number } | null)[] | null;
+  } | null;
   commits?: {
     nodes?: ({ commit?: GraphqlCommit | null } | null)[] | null;
   } | null;
@@ -195,8 +232,33 @@ interface PullChecks {
   mergeable?: string | null;
   gatePassed?: true;
   gateMissing?: true;
+  reviewFree?: string;
   reviewCarry?: ReviewCarry;
   carryDecision?: CarryDecision;
+  /** The issues GitHub closes when this pull request lands (keywords and manual links). */
+  closingIssues?: number[];
+}
+
+/**
+ * GitHub's closing references of a pull request, when the response carries
+ * them all. A list cut short by the page (more than it returns) is unreadable,
+ * like an absent one: the reference left out may be the partial one.
+ */
+function closingOf(pull: GraphqlPullRollup | null | undefined) {
+  const references = pull?.closingIssuesReferences;
+  const nodes = references?.nodes;
+  if (
+    !Array.isArray(nodes) ||
+    !Number.isSafeInteger(references?.totalCount) ||
+    references!.totalCount! > nodes.length
+  )
+    return {};
+  const closingIssues = nodes
+    .map((node) => node?.number)
+    .filter(
+      (number): number is number => Number.isSafeInteger(number) && number! > 0,
+    );
+  return { closingIssues };
 }
 
 interface GraphqlBatchResponse {
@@ -233,8 +295,8 @@ function assertPullNumber(number: number) {
 }
 
 /**
- * List every open pull request over paginated REST (zero GraphQL cost,
- * issue 1650). Fails closed if the list exceeds MAX_OPEN_PAGES so a truncated
+ * List every open pull request over paginated REST (zero GraphQL cost).
+ * Fails closed if the list exceeds MAX_OPEN_PAGES so a truncated
  * list can never falsely close open pull requests.
  */
 export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
@@ -262,7 +324,8 @@ export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
         isDraft: Boolean(item.draft),
         updatedAt: item.updated_at,
         labels: item.labels ?? [],
-        body: item.body ?? '',
+        // A fork names no owner: anyone can write its body (ownerReadable).
+        body: ownerReadable(item, repo).body ?? '',
       });
     }
     if (listed.length < 100) return [...byNumber.values()];
@@ -273,8 +336,8 @@ export function openPullsRest(run: Runner, repo = REPO): ListedPull[] {
 }
 
 /**
- * Read a pull request's issue comments over paginated REST (zero GraphQL cost,
- * issue 1650). Fails closed if a thread exceeds MAX_COMMENT_PAGES so a newer
+ * Read a pull request's issue comments over paginated REST (zero GraphQL cost).
+ * Fails closed if a thread exceeds MAX_COMMENT_PAGES so a newer
  * G5 or G6 verdict at the bottom is never silently dropped.
  */
 export function issueCommentsRest(
@@ -305,13 +368,57 @@ export function issueCommentsRest(
 
 // Read paths only for an overdue head whose labels do not already name G6.
 const MAX_FILE_PAGES = 30; // GitHub returns at most 3,000 changed files.
-// Review gates uses GitHub's compare response, capped at 300 changed files.
-// Even if the pull files endpoint can list more, the gate cannot rule out G6.
-const REVIEW_GATE_FILE_LIMIT = 300;
 interface ReviewPaths {
   guarded: boolean | null;
+  gates?: ReviewGate[] | null;
+  incomplete?: true;
+  hookFailed?: true;
   changes?: number | null;
   gateFileLimit?: true;
+}
+
+const GATE_ORDER: readonly ReviewGate[] = ['g5', 'g6'];
+
+function useGuardedFloor(policy: CompiledReviewPolicy): boolean {
+  return (
+    policy.guardedPathsFloor &&
+    REPO.toLowerCase() !== FACTORY.repo.toLowerCase()
+  );
+}
+
+function fallbackPolicyGates(policy: CompiledReviewPolicy): ReviewGate[] {
+  return withGuardedFloor(
+    policy.gatesForPaths([], true),
+    useGuardedFloor(policy),
+  );
+}
+
+function observedReviewFields(
+  observed: ReviewPaths | undefined,
+  policy: CompiledReviewPolicy,
+): { reviewGuarded: boolean | null; reviewGates: ReviewGate[] | null } {
+  if (!observed) return { reviewGuarded: null, reviewGates: null };
+  if (!policy.hasExplicitPolicy)
+    return {
+      reviewGuarded:
+        observed.gateFileLimit === true || observed.guarded !== false,
+      reviewGates: null,
+    };
+  if (
+    observed.gateFileLimit === true ||
+    observed.incomplete === true ||
+    observed.gates == null
+  ) {
+    const gates = fallbackPolicyGates(policy);
+    return {
+      reviewGuarded: observed.guarded === true || gates.includes('g6'),
+      reviewGates: gates,
+    };
+  }
+  return {
+    reviewGuarded: observed.gates.includes('g6'),
+    reviewGates: [...observed.gates],
+  };
 }
 
 function reviewPaths(
@@ -319,10 +426,20 @@ function reviewPaths(
   number: number,
   measure: boolean,
   head: string,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
+  checkGuardedConfig: (head?: string) => boolean = guardedConfig,
+  defaultBase = false,
 ): ReviewPaths {
   let guarded = false;
+  let hookFailed = false;
   let fileCount = 0;
   let changes: number | null = 0;
+  const seenGates = new Set<ReviewGate>();
+  const useFloor = useGuardedFloor(policy);
+  const maxGates = fallbackPolicyGates(policy);
+  if (policy.hasExplicitPolicy && !measure && maxGates.length === 0)
+    return { guarded: false, gates: [] };
   try {
     for (let page = 1; page <= MAX_FILE_PAGES; page++) {
       const files = json<
@@ -335,8 +452,75 @@ function reviewPaths(
         previous_filename ? [filename, previous_filename] : [filename],
       );
       fileCount += files.length;
-      guarded ||= guardedPaths(names, head);
-      if (!measure && (guarded || fileCount >= REVIEW_GATE_FILE_LIMIT)) break;
+      if (policy.hasExplicitPolicy) {
+        if (!measure && fileCount >= REVIEW_GATE_FILE_LIMIT)
+          return {
+            guarded: maxGates.includes('g6'),
+            gates: maxGates,
+            gateFileLimit: true,
+          };
+        for (const name of names)
+          for (const gate of policy.gatesForPath(name)) seenGates.add(gate);
+        let configSafe = false;
+        if (
+          page === 1 &&
+          files.length === 1 &&
+          names.length === 1 &&
+          names[0] === PROJECT_CONFIG_PATH &&
+          seenGates.has('g6') &&
+          defaultBase &&
+          REPO.toLowerCase() !== FACTORY.repo.toLowerCase() &&
+          !policy.isFloorPath(PROJECT_CONFIG_PATH) &&
+          /^[0-9a-f]{40}$/.test(head)
+        ) {
+          try {
+            if (checkGuardedConfig(head) === false) {
+              configSafe = true;
+              seenGates.clear();
+              if (policy.gateInDefault('g5')) seenGates.add('g5');
+            }
+          } catch {
+            hookFailed = true;
+          }
+        }
+        if (
+          useFloor &&
+          !seenGates.has('g6') &&
+          !configSafe &&
+          names.length > 0 &&
+          fileCount < REVIEW_GATE_FILE_LIMIT
+        ) {
+          try {
+            const verdict = checkGuarded(
+              names,
+              page === 1 &&
+                files.length < 100 &&
+                names.length === 1 &&
+                defaultBase
+                ? head
+                : undefined,
+            );
+            if (verdict !== false) seenGates.add('g6');
+            if (typeof verdict !== 'boolean') hookFailed = true;
+          } catch {
+            hookFailed = true;
+            seenGates.add('g6');
+          }
+        }
+        guarded = seenGates.has('g6');
+        const hitMax = maxGates.every((gate) => seenGates.has(gate));
+        if (!measure && hitMax) {
+          const gates = GATE_ORDER.filter((gate) => seenGates.has(gate));
+          return {
+            guarded: gates.includes('g6'),
+            gates,
+            ...(hookFailed ? { hookFailed: true } : {}),
+          };
+        }
+      } else {
+        guarded ||= checkGuarded(names, head);
+        if (!measure && (guarded || fileCount >= REVIEW_GATE_FILE_LIMIT)) break;
+      }
       if (measure && changes !== null) {
         for (const file of files) {
           if (!Number.isSafeInteger(file.changes) || file.changes! < 0) {
@@ -346,7 +530,23 @@ function reviewPaths(
           changes += file.changes!;
         }
       }
-      if (files.length < 100)
+      if (files.length < 100) {
+        if (policy.hasExplicitPolicy) {
+          const incomplete =
+            fileCount === 0 || fileCount >= REVIEW_GATE_FILE_LIMIT;
+          const gates = incomplete
+            ? maxGates
+            : GATE_ORDER.filter((gate) => seenGates.has(gate));
+          return {
+            guarded: gates.includes('g6'),
+            gates,
+            ...(measure ? { changes } : {}),
+            ...(fileCount >= REVIEW_GATE_FILE_LIMIT
+              ? { gateFileLimit: true }
+              : {}),
+            ...(hookFailed ? { hookFailed: true } : {}),
+          };
+        }
         return {
           guarded,
           ...(measure ? { changes } : {}),
@@ -354,10 +554,19 @@ function reviewPaths(
             ? { gateFileLimit: true }
             : {}),
         };
+      }
     }
   } catch {
     // An incomplete read can confirm a guarded path, but cannot rule one out.
   }
+  if (policy.hasExplicitPolicy)
+    return {
+      guarded: guarded || null,
+      gates: null,
+      incomplete: true,
+      ...(measure ? { changes: null } : {}),
+      ...(fileCount >= REVIEW_GATE_FILE_LIMIT ? { gateFileLimit: true } : {}),
+    };
   return {
     guarded: guarded || null,
     ...(measure ? { changes: null } : {}),
@@ -547,7 +756,7 @@ function latestGateOf(
 
 /**
  * What the gate App's newest carry check for this PR says of the head, if it
- * says anything (product issue 4869). It only reports, so a partial read
+ * says anything. It only reports, so a partial read
  * gives what it has instead of nothing.
  */
 function carryDecisionIn(
@@ -579,22 +788,28 @@ function carryOf(
 
 /**
  * Fetch the check rollup and the Review gates App's result for each refreshed PR
- * in one batched GraphQL query (chunked by ROLLUP_BATCH_SIZE, issue 1650).
+ * in one batched GraphQL query (chunked by ROLLUP_BATCH_SIZE).
  * Makes zero calls when `numbers` is empty.
  */
 export function batchRollups(
   run: Runner,
   numbers: number[],
+  { includeContexts = true } = {},
 ): Map<number, PullChecks | null> {
   const result = new Map<number, PullChecks | null>();
   const unique = [...new Set(numbers)];
   for (const number of unique) assertPullNumber(number);
   for (let start = 0; start < unique.length; start += ROLLUP_BATCH_SIZE) {
     const chunk = unique.slice(start, start + ROLLUP_BATCH_SIZE);
+    // Queue admission uses the Review gates App result and checks the exact
+    // workflow separately. It needs the rollup's presence, but not its jobs.
+    const contextFields = includeContexts
+      ? `contexts(first: 100) { ${ROLLUP_CONTEXT_FIELDS} }`
+      : 'contexts(first: 1) { __typename }';
     const fields = chunk
       .map(
         (number) =>
-          `p${number}: pullRequest(number: ${number}) { mergeable commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { contexts(first: 100) { ${ROLLUP_CONTEXT_FIELDS} } } } } } }`,
+          `p${number}: pullRequest(number: ${number}) { mergeable closingIssuesReferences(first: 25) { totalCount nodes { number } } commits(last: 1) { nodes { commit { oid ${GATE_FIELDS} statusCheckRollup { ${contextFields} } } } } }`,
       )
       .join(' ');
     const query = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${fields} } }`;
@@ -634,15 +849,18 @@ export function batchRollups(
                 gateMissing: true,
                 ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
                 ...carryOf(commit, number),
+                ...closingOf(pull),
               }
             : null,
         );
         continue;
       }
       const items: RollupItem[] = [];
-      for (const node of contexts.nodes ?? [])
-        if (node) items.push(normalizeRollupNode(node));
+      if (includeContexts)
+        for (const node of contexts.nodes ?? [])
+          if (node) items.push(normalizeRollupNode(node));
       if (
+        includeContexts &&
         contexts.pageInfo?.hasNextPage &&
         !appendRollupContexts(
           run,
@@ -659,6 +877,10 @@ export function batchRollups(
       const gatePassed =
         latestGate?.status === 'COMPLETED' &&
         latestGate.conclusion === 'SUCCESS';
+      const reviewFree =
+        gatePassed && latestGate.summary
+          ? reviewFreeOf(latestGate.summary)
+          : undefined;
       const reviewCarry =
         gatePassed && latestGate.summary && commit.oid
           ? reviewCarryOf(commit.oid, latestGate.summary)
@@ -669,8 +891,10 @@ export function batchRollups(
         ...(pull?.mergeable ? { mergeable: pull.mergeable } : {}),
         ...(gatePassed ? { gatePassed } : {}),
         ...(latestGate === null ? { gateMissing: true } : {}),
+        ...(reviewFree ? { reviewFree } : {}),
         ...(reviewCarry ? { reviewCarry } : {}),
         ...carryOf(commit, number),
+        ...closingOf(pull),
       });
     }
   }
@@ -680,6 +904,7 @@ export function batchRollups(
 /** What one fetch of a pull request says, kept until its head or updatedAt moves. */
 export interface Facts extends ReviewFacts {
   headReviews?: HeadReview[];
+  reviewFree?: string;
   reviewCarry?: ReviewCarry;
   /**
    * Whether each earlier approval carried to the head and why not, from the
@@ -694,7 +919,11 @@ export interface Facts extends ReviewFacts {
   /** The criteria the body's `Refs` lines name. */
   linkCriteria?: string[];
   ci?: 'success' | 'failure' | 'pending';
-  /** Latest job start or completion timestamp of a train's CI rollup (issue 2637). */
+  /** How the checks a builder requests stand on the head (check-request.ts). */
+  requestedChecks?: RequestedChecks;
+  /** The `alsoRequired` checks that did not run on the head. */
+  requiredChecksMissing?: string[];
+  /** Latest job start or completion timestamp of a train's CI rollup. */
   ciActivity?: string;
   /** The failed jobs and the run of a red train (watch lines name them). */
   failed?: { jobs: string[]; run: number | null };
@@ -718,16 +947,69 @@ function hasEarlierApproval(pull: ListedPull, facts: Facts): boolean {
   );
 }
 
+function gateReviewFree(
+  pull: Pick<
+    ListedPull,
+    'headRefOid' | 'baseRefName' | 'foreignHead' | 'labels'
+  >,
+  facts: Facts,
+  policy: CompiledReviewPolicy,
+): boolean {
+  if (!policy.hasExplicitPolicy || !facts.reviewFree) return false;
+  if (pull.foreignHead) return false;
+  if (REPO.toLowerCase() === FACTORY.repo.toLowerCase()) return false;
+  if (pull.baseRefName !== PRODUCT.base) return false;
+  if (labelsNeedG6(pull.labels.map(({ name }) => name))) return false;
+  if (isObjectingG5Verdict(facts.g5Verdict)) return false;
+  if (
+    currentHeadReviews({ sha: pull.headRefOid, fields: { ...facts } }).some(
+      ({ word }) => word === 'CHANGES',
+    )
+  )
+    return false;
+  return true;
+}
+
+function effectiveReviewFields(
+  pull: Pick<
+    ListedPull,
+    'headRefOid' | 'baseRefName' | 'foreignHead' | 'labels'
+  >,
+  facts: Facts,
+  observed: ReviewPaths | undefined,
+  policy: CompiledReviewPolicy,
+): { reviewGuarded: boolean | null; reviewGates: ReviewGate[] | null } {
+  if (gateReviewFree(pull, facts, policy))
+    return { reviewGuarded: false, reviewGates: [] };
+  return observedReviewFields(observed, policy);
+}
+
 function watchQueue(
   pull: ListedPull,
   facts: Facts,
   state?: string | null,
+  reviewPathsObserved?: ReviewPaths,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
 ): boolean {
-  return (
-    !pull.isDraft &&
-    (facts.g5Verdict === 'APPROVE' ||
-      state === 'queued' ||
-      pull.labels.some(({ name }) => name === 'queued'))
+  if (pull.isDraft) return false;
+  if (
+    facts.g5Verdict === 'APPROVE' ||
+    state === 'queued' ||
+    pull.labels.some(({ name }) => name === 'queued')
+  )
+    return true;
+  if (!policy.hasExplicitPolicy) return false;
+  const labels = pull.labels.map(({ name }) => name);
+  return gatesApproved(
+    {
+      sha: pull.headRefOid,
+      fields: {
+        ...facts,
+        labels,
+        ...effectiveReviewFields(pull, facts, reviewPathsObserved, policy),
+      },
+    },
+    policy,
   );
 }
 
@@ -751,27 +1033,35 @@ interface Cache {
   ciRule?: number;
   /** The rule used by cached path reads. */
   reviewPathsRule?: number;
+  /** Serialized review policy used by cached path reads. */
+  reviewPathsPolicy?: string;
   /** Of each cancelled train job asked about, whether it hit its time limit. */
   limits?: Record<string, boolean>;
+  /** Recent 404s while filling in already-landed history. */
+  unreadNotFound?: Record<string, number>;
 }
 
 /** Bump when `refsOf` learns a new form, or a new fact comes from the body: each is read again once. */
 const REFS_RULE = 5;
 /** Bump when `trainCiOf` changes: cached trains' checks are read again once. */
 const CI_RULE = 3;
-const REVIEW_PATHS_RULE = 2;
+const REVIEW_PATHS_RULE = 3;
 /** Answers about cancelled jobs that are kept. */
 const LIMITS_KEPT = 500;
 
 const cachePath = (context: Context) =>
   join(context.paths.root, 'github-cache.json');
 
-function readCache(context: Context): Cache {
+function readCache(
+  context: Context,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): Cache {
+  const policyKey = policy.fingerprint;
   try {
     const cache = JSON.parse(readFileSync(cachePath(context), 'utf8')) as Cache;
     if (cache.v === 1) {
-      // Refs from older rules can miss declarations or hold prose citations
-      // (issue 4490). Read each open PR again; keep the agents map.
+      // Refs from older rules can miss declarations or hold prose citations.
+      // Read each open PR again; keep the agents map.
       if (cache.refsRule !== REFS_RULE) {
         for (const entry of Object.values(cache.prs)) delete entry.facts.refs;
         cache.refsRule = REFS_RULE;
@@ -783,9 +1073,13 @@ function readCache(context: Context): Cache {
           if (facts.members) delete facts.ci;
         cache.ciRule = CI_RULE;
       }
-      if (cache.reviewPathsRule !== REVIEW_PATHS_RULE) {
+      if (
+        cache.reviewPathsRule !== REVIEW_PATHS_RULE ||
+        cache.reviewPathsPolicy !== policyKey
+      ) {
         for (const entry of Object.values(cache.prs)) delete entry.reviewPaths;
         cache.reviewPathsRule = REVIEW_PATHS_RULE;
+        cache.reviewPathsPolicy = policyKey;
       }
       return cache;
     }
@@ -800,6 +1094,7 @@ function readCache(context: Context): Cache {
     refsRule: REFS_RULE,
     ciRule: CI_RULE,
     reviewPathsRule: REVIEW_PATHS_RULE,
+    reviewPathsPolicy: policyKey,
   };
 }
 
@@ -823,7 +1118,7 @@ export function refsOf(body: string, branch = ''): string[] {
   // "Related task: X", "Related task X", "Refs: X.AC1, X.AC2", "Refs X.AC3":
   // a line that opens with the keyword (a list bullet is allowed), then only
   // the list of plan IDs right after it, stopping at the first other word. Prose
-  // after the list, such as "Related task: issue 814 (from 2a-OPS-05 item 4 ...)",
+  // after the list, such as "Related task: issue 12 (from 1a-OPS-01 item 4 ...)",
   // names nothing: a no-task PR that mentions a task does not hold it.
   // One blank run before the optional separator, which carries its own: two
   // adjacent runs split the same spaces every way (quadratic, G6 on this change).
@@ -841,6 +1136,8 @@ export function refsOf(body: string, branch = ''): string[] {
 
 /** Most landed bodies read in one pass: the backlog drains over a few. */
 const LANDED_READS = 40;
+/** A missing historical PR can wait a day; current open PRs are read normally. */
+const LANDED_NOT_FOUND_RETRY_MS = 24 * 60 * 60_000;
 /** How far back a landed pull request read before its branch was kept is read again: two cost weeks. */
 const OWNER_READ_DAYS = 15;
 
@@ -857,7 +1154,7 @@ const namedCriteria = (body: string, labels: { name: string }[] = []) =>
 interface Body {
   body?: string;
   labels?: { name: string }[];
-  head?: { ref?: unknown; repo?: { full_name?: string } | null };
+  head?: { ref?: string; repo?: { full_name?: string } | null };
   base?: { ref?: string };
 }
 
@@ -1011,7 +1308,7 @@ export function trainCiOf(rollup: RollupItem[] | null): Facts['ci'] {
 
 /**
  * The latest job start or completion timestamp of a train's CI rollup (ISO
- * string), or undefined when none is recorded (issue 2637).
+ * string), or undefined when none is recorded.
  */
 export function ciActivityOf(rollup: RollupItem[] | null): string | undefined {
   let latestMs = -Infinity;
@@ -1087,14 +1384,19 @@ export function trainMembers(body: string) {
  * The builder a pull request names without a known owner ID: its `factory-owner-role`
  * line, else the role its branch is named for (`platform/...`). Both are text
  * anyone can edit, so they name a role, never a session, and only a builder.
+ * Only a body that names this project as its own names one: another project's
+ * builders have the same role names (issue 342).
  */
-const namedOwner = (line: string | undefined, branch: string) =>
-  [line, branch.split('/')[0]].find(
-    (name): name is string =>
-      name !== undefined &&
-      Object.hasOwn(ROLE_NAMES, name) &&
-      BUILDER_ROLES.has(ROLE_NAMES[name]!),
-  ) ?? null;
+const namedOwner = (body: string | null | undefined, branch: string) =>
+  namesThisProject(body)
+    ? ([ownerRoleOf(body ?? ''), branch.split('/')[0]].find(
+        (name): name is string =>
+          name !== null &&
+          name !== undefined &&
+          Object.hasOwn(ROLE_NAMES, name) &&
+          BUILDER_ROLES.has(ROLE_NAMES[name]!),
+      ) ?? null)
+    : null;
 
 // A placeholder records that the branch was read, so historical reads do not
 // retry it on every pass. The rest of the event still goes through validation.
@@ -1127,13 +1429,19 @@ function queueDraft(run: Runner, number: number) {
   };
   const commitsOf = (pull: number) =>
     read<QueueCommit[]>(`pulls/${pull}/commits?per_page=100`, true);
+  const draft = read<RestPull>(`pulls/${number}`);
+  // Its members are on its own base: the product's base, or a release branch
+  // with its own queue. Any other base is refused by queueCandidates.
+  const base = encodeURIComponent(
+    isLandingBase(draft?.base?.ref) ? draft.base.ref : PRODUCT.base,
+  );
   const input = {
-    draft: read<RestPull>(`pulls/${number}`),
+    draft,
     draftCommits: commitsOf(number),
-    open: read<RestPull[]>('pulls?state=open&base=main&per_page=100', true),
+    open: read<RestPull[]>(`pulls?state=open&base=${base}&per_page=100`, true),
     // A member ahead that landed since the draft was built is among the latest.
     merged: read<RestPull[]>(
-      'pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100',
+      `pulls?state=closed&base=${base}&sort=updated&direction=desc&per_page=100`,
     ).filter((pull) => pull.merged_at !== null),
   };
   return accountedMembers(input, queueCandidates(input), commitsOf).map(
@@ -1160,530 +1468,609 @@ export function rateProblem(run: Runner): string | undefined {
   return undefined;
 }
 
-export const github: Collector = {
-  name: 'github',
-  collect(context) {
-    const { run, state } = context;
-    const skipped = rateProblem(run);
-    if (skipped) return { observations: [], skipped };
+function collectGithub(
+  context: Context,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
+  checkGuardedConfig: (head?: string) => boolean = guardedConfig,
+  checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
+) {
+  const { run, state } = context;
+  const skipped = rateProblem(run);
+  if (skipped) return { observations: [], skipped };
 
-    const cache = readCache(context);
-    for (const [id, role] of rosterRoles()) cache.agents[id] = role;
-    const pulls = openPullsRest(run);
-    const ownerMarkerProblems = repairOwnerMarkers(context, pulls, (body) => [
-      ...refsOf(body),
-      ...issuesClosedBy(body, REPO).map((issue) => `issue:${issue}`),
+  const cache = readCache(context, policy);
+  for (const [id, role] of rosterRoles()) cache.agents[id] = role;
+  const pulls = openPullsRest(run);
+  const ownerMarkerProblems = repairOwnerMarkers(context, pulls, (body) => [
+    ...refsOf(body),
+    ...issuesClosedBy(body, REPO).map((issue) => `issue:${issue}`),
+  ]);
+
+  const observations: Observation[] = [];
+  const openNow = new Set(pulls.map((pull) => pull.number));
+
+  // Pull requests that left the open list since the last run: trains first,
+  // because a landed train's bot-closed members landed with it.
+  const gone = cache.open.filter((number) => !openNow.has(number));
+  const landedTrains = new Set<string>();
+  const closedTrains = new Set<string>();
+  const vanished: {
+    number: number;
+    merged: boolean;
+    train?: string;
+    named: string[];
+    reverts: number[];
+    fixedIssues: number[];
+    handoffs: string[];
+    foreignHead: boolean;
+  }[] = [];
+  for (const number of gone) {
+    assertPullNumber(number);
+    const view = json<RestPullItem>(run, 'gh', [
+      'api',
+      `repos/${REPO}/pulls/${number}`,
     ]);
-
-    const observations: Observation[] = [];
-    const openNow = new Set(pulls.map((pull) => pull.number));
-
-    // Pull requests that left the open list since the last run: trains first,
-    // because a landed train's bot-closed members landed with it.
-    const gone = cache.open.filter((number) => !openNow.has(number));
-    const landedTrains = new Set<string>();
-    const closedTrains = new Set<string>();
-    const vanished: {
-      number: number;
-      merged: boolean;
-      train?: string;
-      named: string[];
-      reverts: number[];
-      fixedIssues: number[];
-      handoffs: string[];
-      foreignHead: boolean;
-    }[] = [];
-    for (const number of gone) {
-      assertPullNumber(number);
-      const view = json<RestPullItem>(run, 'gh', [
-        'api',
-        `repos/${REPO}/pulls/${number}`,
-      ]);
-      const stateText = restPullState(view);
-      if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
-        // The list can race a reopen. Keep this PR in the cache so a later
-        // genuine close is still detected.
-        openNow.add(number);
-        continue;
-      }
-      const train = trainOf(view.head.ref, number);
-      vanished.push({
-        number,
-        merged: stateText === 'MERGED',
-        train,
-        // The body as it left: it may have changed since the last open read.
-        named: namedCriteria(view.body ?? '', view.labels),
-        reverts: revertsOf(view.body ?? ''),
-        fixedIssues: fixesOf(view),
-        handoffs: handoffsOf(view),
-        foreignHead: view.head.repo?.full_name !== REPO,
-      });
-      if (train)
-        (stateText === 'MERGED' ? landedTrains : closedTrains).add(train);
+    const stateText = restPullState(view);
+    if (stateText === 'OPEN' || isRefreshClosure(context.paths.root, view)) {
+      // The list can race a reopen. Keep this PR in the cache so a later
+      // genuine close is still detected.
+      openNow.add(number);
+      continue;
     }
-    for (const {
+    const train = trainOf(view.head.ref, number);
+    vanished.push({
       number,
-      merged,
+      merged: stateText === 'MERGED',
       train,
-      named,
-      reverts,
-      fixedIssues,
-      handoffs,
-      foreignHead,
-    } of vanished) {
-      if (train) {
-        observations.push({
-          subject: `train:${train}`,
-          state: merged ? 'landed' : 'closed',
-        });
-        continue;
-      }
-      const subject = state.subjects[`pr:${number}`];
-      const rode = subject?.fields.train as string | undefined;
-      const landed =
-        merged ||
-        (rode !== undefined &&
-          (landedTrains.has(rode) ||
-            state.subjects[`train:${rode}`]?.state === 'landed'));
-      observations.push({
-        subject: `pr:${number}`,
-        state: landed ? 'landed' : 'closed',
-        fields: landed
-          ? {
-              merged: landed,
-              linkCriteria: named,
-              fixedIssues,
-              handoff_refs: handoffs,
-              foreign_head: foreignHead,
-              ...(reverts.length ? { reverts } : {}),
-            }
-          : { merged: landed },
-      });
-      delete cache.prs[number];
-    }
-
-    // A `pr:` subject an agent wrote for a number that is not a pull request
-    // (`crewmill-task blocked 814 ...` reads a bare number as a PR, and 814 is an
-    // issue) is on no open list and in no cache, so nothing ever closes it and
-    // the rail shows a PR GitHub does not have. Ask once over REST; GitHub's
-    // HTTP 404 closes it, and any other failure waits.
-    const terminal = new Set(['landed', 'closed']);
-    const known = new Set(gone);
-    for (const [key, subject] of Object.entries(state.subjects)) {
-      const match = /^pr:(\d+)$/.exec(key);
-      if (!match || terminal.has(subject.state ?? '')) continue;
-      const number = Number(match[1]);
-      if (
-        !Number.isInteger(number) ||
-        number <= 0 ||
-        openNow.has(number) ||
-        known.has(number)
-      )
-        continue;
-      const view = run('gh', ['api', `repos/${REPO}/pulls/${number}`]);
-      if (view.code !== 0) {
-        if (
-          /\bHTTP 404\b|could not resolve to a pullrequest/i.test(view.stderr)
-        )
-          observations.push({
-            subject: key,
-            state: 'closed',
-            fields: { merged: false, not_a_pr: true },
-          });
-        continue;
-      }
-      let parsed: RestPullItem;
-      let viewed: string;
-      try {
-        parsed = JSON.parse(view.stdout) as RestPullItem;
-        viewed = restPullState(parsed);
-      } catch {
-        continue;
-      }
-      // Open: the list above was read before the agent's write, and the next run sees it.
-      // Not the `gone` rule that lets a train's bot-closed members land with it:
-      // a pull request this collector saw open is in the cache and takes the
-      // `gone` path above, so one that arrives here was never seen on a train.
-      if (
-        viewed === 'MERGED' ||
-        (viewed === 'CLOSED' && !isRefreshClosure(context.paths.root, parsed))
-      )
-        observations.push({
-          subject: key,
-          state: viewed === 'MERGED' ? 'landed' : 'closed',
-          fields:
-            viewed === 'MERGED'
-              ? {
-                  merged: true,
-                  fixedIssues: fixesOf(parsed),
-                  handoff_refs: handoffsOf(parsed),
-                  foreign_head: parsed.head.repo?.full_name !== REPO,
-                }
-              : { merged: false },
-        });
-    }
-
-    // Landed pull requests whose body was never read (landed before this was
-    // read, or opened and landed between two passes): newest first, a few a
-    // pass. One that cannot be read now is tried again. The read also takes
-    // whose it was (its owner lines and branch), so a landing the history
-    // collector wrote with no owner can still be put to a role by the cost
-    // report; one that landed in the last OWNER_READ_DAYS with its body read
-    // before the branch was kept is read once more (product #3501: after
-    // the event log lost 2026-12-08 to 12-10, all 42 of 12-09 were "unknown").
-    // For old records with only loose refs, backfill the closing references
-    // if the old refs could still affect an open issue (product #3549).
-    const recent = context.now.getTime() - OWNER_READ_DAYS * 86_400_000;
-    const unread = Object.values(state.subjects)
-      .filter((subject) => {
-        const number = Number(subject.id);
-        const landedAt = subject.fields.landed_at;
-        const when = Date.parse(
-          typeof landedAt === 'string' ? landedAt : (subject.since ?? ''),
-        );
-        const { fixedIssues, refs } = subject.fields;
-        const needsFixes =
-          fixedIssues === undefined &&
-          Array.isArray(refs) &&
-          refs.some(
-            (ref) =>
-              typeof ref === 'string' &&
-              ref.startsWith('issue:') &&
-              state.subjects[ref]?.state === 'open',
-          );
-        return (
-          subject.kind === 'pr' &&
-          subject.state === 'landed' &&
-          (subject.fields.linkCriteria === undefined ||
-            (subject.fields.branch === undefined && when >= recent) ||
-            needsFixes ||
-            (subject.fields.handoff_refs === undefined &&
-              when >= context.now.getTime() - 4 * 3_600_000 &&
-              Array.isArray(refs) &&
-              refs.some(
-                (ref) =>
-                  typeof ref === 'string' &&
-                  ref.startsWith('issue:') &&
-                  typeof state.subjects[ref]?.fields.claimed_by === 'string',
-              ))) &&
-          Number.isInteger(number) &&
-          number > 0 &&
-          !openNow.has(number) &&
-          !known.has(number)
-        );
-      })
-      .map((subject) => Number(subject.id))
-      .sort((a, b) => b - a)
-      .slice(0, LANDED_READS);
-    for (const number of unread) {
-      const view = run('gh', ['api', `repos/${REPO}/pulls/${number}`]);
-      if (view.code !== 0) continue;
-      let parsed: Body;
-      try {
-        parsed = JSON.parse(view.stdout) as Body;
-      } catch {
-        continue;
-      }
-      const { body, labels } = parsed;
-      const reverts = revertsOf(body ?? '');
-      const branch =
-        typeof parsed.head?.ref === 'string' ? parsed.head.ref : '';
-      // Only what the body names: an owner the open list saw stays.
-      const owner = ownerOf(body) ?? undefined;
-      const ownerRole = namedOwner(
-        ownerRoleOf(body ?? '') ?? undefined,
-        branch,
-      );
-      const role = owner ? cache.agents[owner] : undefined;
-      observations.push({
-        subject: `pr:${number}`,
-        ...(role && !state.subjects[`pr:${number}`]?.role ? { role } : {}),
-        fields: {
-          linkCriteria: namedCriteria(body ?? '', labels),
-          fixedIssues: fixesOf(parsed),
-          handoff_refs: handoffsOf(parsed),
-          foreign_head: parsed.head?.repo?.full_name !== REPO,
-          ...(reverts.length ? { reverts } : {}),
-          branch: branchForEvent(branch),
-          ...(owner ? { owner } : {}),
-          ...(ownerRole ? { owner_role: ownerRole } : {}),
-        },
-      });
-    }
-
-    // Open pull requests: decide which moved and which only need check refresh,
-    // then fetch all needed check rollups in one batched GraphQL query.
-    const changed = new Set<number>();
-    const refreshChecks = new Set<number>();
-    for (const pull of pulls) {
-      const cached = cache.prs[pull.number];
-      if (
-        !cached ||
-        cached.facts.members_error !== undefined ||
-        // Entries from before refs existed are read once more.
-        cached.facts.refs === undefined ||
-        cached.facts.headReviews === undefined ||
-        cached.head !== pull.headRefOid ||
-        cached.updatedAt !== pull.updatedAt
-      )
-        changed.add(pull.number);
-      else if (
-        pull.privateFork ||
-        cached.facts.ci === 'pending' ||
-        cached.facts.ci === 'failure' ||
-        watchQueue(
-          pull,
-          cached.facts,
-          state.subjects[`pr:${pull.number}`]?.state,
-        ) ||
-        hasEarlierApproval(pull, cached.facts) ||
-        (trainOf(pull.headRefName, pull.number) &&
-          cached.facts.ci !== 'success')
-      )
-        refreshChecks.add(pull.number);
-    }
-    const checks = batchRollups(run, [...changed, ...refreshChecks]);
-
-    for (const pull of pulls) {
-      const cached = cache.prs[pull.number];
-      const check = checks.get(pull.number);
-      // The list and the rollup can see different heads during a push.
-      const headMoved =
-        check?.head !== undefined && check.head !== pull.headRefOid;
-      // GitHub statuses follow the commit. A same-repository PR may use the
-      // same SHA as a fork PR and still has its own scanner coverage.
-      const statusCheckRollup =
-        check?.head === pull.headRefOid
-          ? check.items.filter(
-              ({ context }) =>
-                pull.privateFork || context !== FORK_SECURITY_STATUS,
-            )
-          : null;
-      const reviewCarry =
-        check?.reviewCarry?.head === pull.headRefOid
-          ? check.reviewCarry
-          : undefined;
-      // A decision stays with its head: a read that failed, or that saw
-      // another head during a push, keeps the one known rather than logging
-      // it gone and back.
-      const carryDecision =
-        check?.head === pull.headRefOid
-          ? check.carryDecision?.head === pull.headRefOid
-            ? check.carryDecision
-            : undefined
-          : cached?.head === pull.headRefOid &&
-              cached.facts.review_carry?.head === pull.headRefOid
-            ? cached.facts.review_carry
-            : undefined;
-      if (changed.has(pull.number)) {
-        const comments = issueCommentsRest(run, pull.number);
-        const facts: Facts = {
-          ...blockFacts(pull.body),
-          // Only the reviewers' login counts, as in `Review gates`: a stranger's
-          // comment must not start a path read or a G6 request.
-          ...reviewFacts(
-            pull.number,
-            comments.filter(({ author }) => author === PRODUCT.owner),
-          ),
-          headReviews: reviewsOnHead(
-            pull.number,
-            pull.headRefOid,
-            PRODUCT.owner,
-            comments,
-          ),
-          ...(reviewCarry ? { reviewCarry } : {}),
-          ...(carryDecision ? { review_carry: carryDecision } : {}),
-          refs: refsOf(
-            pull.body,
-            pull.foreignHead ? undefined : pull.headRefName,
-          ),
-          linkCriteria: criterionIds(pull.body),
-        };
-        const train = trainOf(pull.headRefName, pull.number);
-        const rollup = train
-          ? withTimeouts(run, statusCheckRollup, (cache.limits ??= {}))
-          : statusCheckRollup;
-        const ci = headMoved ? 'pending' : (train ? trainCiOf : ciOf)(rollup);
-        if (ci) facts.ci = ci;
-        const ciActivity = train ? ciActivityOf(rollup) : undefined;
-        if (ciActivity) facts.ciActivity = ciActivity;
-        const failed = failedOf(rollup, Boolean(train));
-        if (failed) facts.failed = failed;
-        if (pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix))
-          try {
-            facts.members = queueDraft(run, pull.number);
-          } catch (error) {
-            facts.members_error =
-              `could not read its members: ${(error as Error).message}`.slice(
-                0,
-                200,
-              );
-          }
-        else if (train) facts.members = trainMembers(pull.body);
-        const reverts = revertsOf(pull.body);
-        if (reverts.length) facts.reverts = reverts;
-        cache.prs[pull.number] = {
-          head: pull.headRefOid,
-          updatedAt: pull.updatedAt,
-          facts,
-          ...(cached?.head === pull.headRefOid
-            ? { reviewPaths: cached.reviewPaths }
-            : {}),
-        };
-      } else if (refreshChecks.has(pull.number)) {
-        // A check finishing does not move updatedAt (G5, #1413), so a pull
-        // request whose checks were unfinished, and an open train whose checks
-        // had not passed (a red one too: a rerun of a failed job moves no
-        // timestamp), have only their checks read again.
-        if (reviewCarry) cached.facts.reviewCarry = reviewCarry;
-        else delete cached.facts.reviewCarry;
-        if (carryDecision) cached.facts.review_carry = carryDecision;
-        else delete cached.facts.review_carry;
-        const train = Boolean(trainOf(pull.headRefName, pull.number));
-        const rollup = train
-          ? withTimeouts(run, statusCheckRollup, (cache.limits ??= {}))
-          : statusCheckRollup;
-        const ci = headMoved ? 'pending' : (train ? trainCiOf : ciOf)(rollup);
-        if (ci) cached.facts.ci = ci;
-        else delete cached.facts.ci;
-        const ciActivity = train ? ciActivityOf(rollup) : undefined;
-        if (ciActivity) cached.facts.ciActivity = ciActivity;
-        else delete cached.facts.ciActivity;
-        const failed = failedOf(rollup, train);
-        if (failed) cached.facts.failed = failed;
-        else delete cached.facts.failed;
-      }
-    }
-
-    // Members of open trains, so their pull requests show `in-train`.
-    const inTrain = new Map<number, string>();
-    for (const pull of pulls) {
-      const train = trainOf(pull.headRefName, pull.number);
-      if (!train) continue;
-      const { facts } = cache.prs[pull.number];
-      for (const member of facts.members ?? [])
-        inTrain.set(member.number, train);
-      const ci = facts.ci;
+      // The body as it left: it may have changed since the last open read.
+      named: namedCriteria(view.body ?? '', view.labels),
+      reverts: revertsOf(view.body ?? ''),
+      fixedIssues: fixesOf(view),
+      handoffs: handoffsOf(view),
+      foreignHead: view.head.repo?.full_name !== REPO,
+    });
+    if (train)
+      (stateText === 'MERGED' ? landedTrains : closedTrains).add(train);
+  }
+  for (const {
+    number,
+    merged,
+    train,
+    named,
+    reverts,
+    fixedIssues,
+    handoffs,
+    foreignHead,
+  } of vanished) {
+    if (train) {
       observations.push({
         subject: `train:${train}`,
-        title: pull.title,
-        sha: pull.headRefOid,
-        state:
-          ci === 'success'
-            ? 'green'
-            : ci === 'failure'
-              ? 'red'
-              : ci === 'pending'
-                ? 'ci'
-                : 'open',
-        fields: {
-          members:
-            facts.members?.map((member) => member.number) ??
-            (facts.members_error ? null : []),
-          members_error: facts.members_error ?? null,
-          checking: checkedBy(pull.title, facts.members),
-          head: pull.headRefOid,
-          ci: ci ?? null,
-          ci_activity: facts.ciActivity ?? null,
-          failed_jobs: facts.failed?.jobs.join(',') || null,
-          run: facts.failed?.run ?? null,
-        },
-        links: [`pr:${pull.number}`],
+        state: merged ? 'landed' : 'closed',
       });
+      continue;
     }
-
-    const bundles = Object.values(state.subjects).filter(
-      (issue) =>
-        issue.kind === 'issue' &&
-        issue.state === 'open' &&
-        issue.fields.bundle === true,
-    );
-    for (const pull of pulls) {
-      if (trainOf(pull.headRefName, pull.number)) continue;
-      const observed = cache.prs[pull.number];
-      const { facts } = observed;
-      const owner = ownerOf(pull.body);
-      const shown = Object.fromEntries(
-        Object.entries(facts).filter(
-          ([key]) =>
-            !['members', 'members_error', 'owner', 'ownerRole'].includes(key),
-        ),
-      );
-      const subject = state.subjects[`pr:${pull.number}`];
-      const train = inTrain.get(pull.number);
-      const role = owner ? cache.agents[owner] : undefined;
-      const labels = pull.labels.map((label) => label.name).sort();
-      const now = context.now.getTime();
-      const reopened = subject?.state === 'closed';
-      let reviewReadyAt: string | null = null;
-      if (
-        readyForReview(reopened ? null : (subject?.state ?? null), pull.isDraft)
-      ) {
-        reviewReadyAt = context.now.toISOString();
-        if (!reopened && subject?.sha === pull.headRefOid) {
-          const previous = subject.fields.reviewReadyAt;
-          if (typeof previous === 'string') reviewReadyAt = previous;
-          else if (
-            previous === undefined &&
-            (subject.fields.draft === false || subject.state === 'ready')
-          ) {
-            // Seed existing ready heads at cutover with the later of the PR's
-            // last GitHub update and its ledger state change.
-            const latest = Math.max(
-              Date.parse(pull.updatedAt),
-              Date.parse(subject.since ?? pull.updatedAt),
-            );
-            if (Number.isFinite(latest) && latest <= now)
-              reviewReadyAt = new Date(latest).toISOString();
+    const subject = state.subjects[`pr:${number}`];
+    const rode = subject?.fields.train as string | undefined;
+    const landed =
+      merged ||
+      (rode !== undefined &&
+        (landedTrains.has(rode) ||
+          state.subjects[`train:${rode}`]?.state === 'landed'));
+    observations.push({
+      subject: `pr:${number}`,
+      state: landed ? 'landed' : 'closed',
+      fields: landed
+        ? {
+            merged: landed,
+            linkCriteria: named,
+            fixedIssues,
+            handoff_refs: handoffs,
+            foreign_head: foreignHead,
+            ...(reverts.length ? { reverts } : {}),
           }
-        }
-      }
-      const fixes =
-        bundles.length && !pull.foreignHead
-          ? issuesClosedBy(pull.body, REPO)
-          : [];
-      const bundle =
-        !pull.foreignHead &&
-        bundles.find(
-          ({ id }) =>
-            fixes.includes(Number(id)) || facts.refs?.includes(`issue:${id}`),
+        : { merged: landed },
+    });
+    delete cache.prs[number];
+  }
+
+  // A `pr:` subject an agent wrote for a number that is not a pull request
+  // (`crewmill-task blocked 814 ...` reads a bare number as a PR, and 814 is an
+  // issue) is on no open list and in no cache, so nothing ever closes it and
+  // the rail shows a PR GitHub does not have. Ask once over REST; GitHub's
+  // HTTP 404 closes it, and any other failure waits.
+  const terminal = new Set(['landed', 'closed']);
+  const known = new Set(gone);
+  for (const [key, subject] of Object.entries(state.subjects)) {
+    const match = /^pr:(\d+)$/.exec(key);
+    if (!match || terminal.has(subject.state ?? '')) continue;
+    const number = Number(match[1]);
+    if (
+      !Number.isInteger(number) ||
+      number <= 0 ||
+      openNow.has(number) ||
+      known.has(number)
+    )
+      continue;
+    const view = run('gh', ['api', `repos/${REPO}/pulls/${number}`]);
+    if (view.code !== 0) {
+      if (/\bHTTP 404\b|could not resolve to a pullrequest/i.test(view.stderr))
+        observations.push({
+          subject: key,
+          state: 'closed',
+          fields: { merged: false, not_a_pr: true },
+        });
+      continue;
+    }
+    let parsed: RestPullItem;
+    let viewed: string;
+    try {
+      parsed = JSON.parse(view.stdout) as RestPullItem;
+      viewed = restPullState(parsed);
+    } catch {
+      continue;
+    }
+    // Open: the list above was read before the agent's write, and the next run sees it.
+    // Not the `gone` rule that lets a train's bot-closed members land with it:
+    // a pull request this collector saw open is in the cache and takes the
+    // `gone` path above, so one that arrives here was never seen on a train.
+    if (
+      viewed === 'MERGED' ||
+      (viewed === 'CLOSED' && !isRefreshClosure(context.paths.root, parsed))
+    )
+      observations.push({
+        subject: key,
+        state: viewed === 'MERGED' ? 'landed' : 'closed',
+        fields:
+          viewed === 'MERGED'
+            ? {
+                merged: true,
+                fixedIssues: fixesOf(parsed),
+                handoff_refs: handoffsOf(parsed),
+                foreign_head: parsed.head.repo?.full_name !== REPO,
+              }
+            : { merged: false },
+      });
+  }
+
+  // Landed pull requests whose body was never read (landed before this was
+  // read, or opened and landed between two passes): newest first, a few a
+  // pass. One that cannot be read now is tried again. The read also takes
+  // whose it was (its owner lines and branch), so a landing the history
+  // collector wrote with no owner can still be put to a role by the cost
+  // report; one that landed in the last OWNER_READ_DAYS with its body read
+  // before the branch was kept is read once more (after
+  // the event log lost 2026-12-08 to 12-10, all 42 of 12-09 were "unknown").
+  // For old records with only loose refs, backfill the closing references
+  // if the old refs could still affect an open issue.
+  const recent = context.now.getTime() - OWNER_READ_DAYS * 86_400_000;
+  const unread = Object.values(state.subjects)
+    .filter((subject) => {
+      const number = Number(subject.id);
+      const landedAt = subject.fields.landed_at;
+      const when = Date.parse(
+        typeof landedAt === 'string' ? landedAt : (subject.since ?? ''),
+      );
+      const { fixedIssues, refs } = subject.fields;
+      const needsFixes =
+        fixedIssues === undefined &&
+        Array.isArray(refs) &&
+        refs.some(
+          (ref) =>
+            typeof ref === 'string' &&
+            ref.startsWith('issue:') &&
+            state.subjects[ref]?.state === 'open',
         );
-      if (
-        bundle &&
-        (observed.reviewPaths?.changes === undefined ||
-          (observed.reviewPaths.changes === null &&
-            now - observed.reviewPaths.at >= 30 * 60_000))
-      )
-        observed.reviewPaths = {
-          at: now,
-          ...reviewPaths(run, pull.number, true, pull.headRefOid),
-        };
-      const members = bundle ? openBundleMembers(state, bundle.id) : [];
-      const bundleProblem = bundle
-        ? bundlePullProblems(
-            observed.reviewPaths,
-            bundle.fields.bundle_g6 === true &&
-              members.every((member) => member.fields.bundle_g6 === true),
-            [bundle.id, ...members.map(({ id }) => id)],
-            fixes,
+      return (
+        subject.kind === 'pr' &&
+        subject.state === 'landed' &&
+        (subject.fields.linkCriteria === undefined ||
+          (subject.fields.branch === undefined && when >= recent) ||
+          needsFixes ||
+          (subject.fields.handoff_refs === undefined &&
+            when >= context.now.getTime() - 4 * 3_600_000 &&
+            Array.isArray(refs) &&
+            refs.some(
+              (ref) =>
+                typeof ref === 'string' &&
+                ref.startsWith('issue:') &&
+                typeof state.subjects[ref]?.fields.claimed_by === 'string',
+            ))) &&
+        Number.isInteger(number) &&
+        number > 0 &&
+        !openNow.has(number) &&
+        !known.has(number)
+      );
+    })
+    .map((subject) => Number(subject.id));
+  const now = context.now.getTime();
+  const notFound: Record<string, number> = {};
+  for (const number of unread) {
+    const at = cache.unreadNotFound?.[number];
+    if (at !== undefined && at <= now && now - at < LANDED_NOT_FOUND_RETRY_MS)
+      notFound[number] = at;
+  }
+  // A repository can have inherited history whose PR numbers do not exist
+  // here. A 404 must not consume all forty reads every tick, starving the
+  // rest of the history. Keep trying other errors on the next tick.
+  cache.unreadNotFound = notFound;
+  const due = unread
+    .filter((number) => notFound[number] === undefined)
+    .sort((a, b) => b - a)
+    .slice(0, LANDED_READS);
+  for (const number of due) {
+    const view = run('gh', ['api', `repos/${REPO}/pulls/${number}`]);
+    if (view.code !== 0) {
+      if (/\bHTTP 404\b/.test(view.stderr)) notFound[number] = now;
+      continue;
+    }
+    let parsed: Body;
+    try {
+      parsed = ownerReadable(JSON.parse(view.stdout) as Body, REPO);
+    } catch {
+      continue;
+    }
+    const { body, labels } = parsed;
+    const reverts = revertsOf(body ?? '');
+    const branch = typeof parsed.head?.ref === 'string' ? parsed.head.ref : '';
+    // Only what the body names: an owner the open list saw stays.
+    const owner = ownerOf(body) ?? undefined;
+    const ownerRole = namedOwner(body, branch);
+    const role = owner ? cache.agents[owner] : undefined;
+    observations.push({
+      subject: `pr:${number}`,
+      ...(role && !state.subjects[`pr:${number}`]?.role ? { role } : {}),
+      fields: {
+        linkCriteria: namedCriteria(body ?? '', labels),
+        fixedIssues: fixesOf(parsed),
+        handoff_refs: handoffsOf(parsed),
+        foreign_head: parsed.head?.repo?.full_name !== REPO,
+        ...(reverts.length ? { reverts } : {}),
+        branch: branchForEvent(branch),
+        ...(owner ? { owner } : {}),
+        // A null clears a role recorded under earlier rules (issue 342).
+        owner_role: ownerRole,
+      },
+    });
+  }
+
+  // Open pull requests: decide which moved and which only need check refresh,
+  // then fetch all needed check rollups in one batched GraphQL query.
+  const changed = new Set<number>();
+  const refreshChecks = new Set<number>();
+  for (const pull of pulls) {
+    const cached = cache.prs[pull.number];
+    if (
+      !cached ||
+      cached.facts.members_error !== undefined ||
+      // Entries from before refs existed are read once more.
+      cached.facts.refs === undefined ||
+      cached.facts.headReviews === undefined ||
+      cached.head !== pull.headRefOid ||
+      cached.updatedAt !== pull.updatedAt
+    )
+      changed.add(pull.number);
+    else if (
+      pull.privateFork ||
+      cached.facts.ci === 'pending' ||
+      cached.facts.ci === 'failure' ||
+      // A required check a label event left unrun may run later without
+      // moving updatedAt (check-request.ts).
+      Boolean(cached.facts.requiredChecksMissing?.length) ||
+      // A requested head whose requested checks have not passed: their runs
+      // may be created, and finish, after the label event's read.
+      (state.subjects[`pr:${pull.number}`]?.fields.checks_requested_head ===
+        cached.head &&
+        cached.facts.requestedChecks !== 'success') ||
+      watchQueue(
+        pull,
+        cached.facts,
+        state.subjects[`pr:${pull.number}`]?.state,
+        cached.reviewPaths,
+        policy,
+      ) ||
+      hasEarlierApproval(pull, cached.facts) ||
+      (trainOf(pull.headRefName, pull.number) && cached.facts.ci !== 'success')
+    )
+      refreshChecks.add(pull.number);
+  }
+  const checks = batchRollups(run, [...changed, ...refreshChecks]);
+
+  for (const pull of pulls) {
+    const cached = cache.prs[pull.number];
+    const check = checks.get(pull.number);
+    // The list and the rollup can see different heads during a push.
+    const headMoved =
+      check?.head !== undefined && check.head !== pull.headRefOid;
+    // GitHub statuses follow the commit. A same-repository PR may use the
+    // same SHA as a fork PR and still has its own scanner coverage.
+    const statusCheckRollup =
+      check?.head === pull.headRefOid
+        ? check.items.filter(
+            ({ context }) =>
+              pull.privateFork || context !== FORK_SECURITY_STATUS,
           )
         : null;
-      // Read the changed paths once the head is overdue, or at once when G5 has
-      // approved it: from then on the paths decide whether G6 is owed, and a
-      // queued pull request waits in Mergify for a G6 nobody asked for.
-      const g5Done = g5Approved({
-        sha: pull.headRefOid,
-        fields: { ...facts, labels },
-      });
-      if (
-        (reviewReadyAt || g5Done) &&
+    const reviewCarry =
+      check?.reviewCarry?.head === pull.headRefOid
+        ? check.reviewCarry
+        : undefined;
+    const reviewFree =
+      check?.head === pull.headRefOid ? check.reviewFree : undefined;
+    // A decision stays with its head: a read that failed, or that saw
+    // another head during a push, keeps the one known rather than logging
+    // it gone and back.
+    const carryDecision =
+      check?.head === pull.headRefOid
+        ? check.carryDecision?.head === pull.headRefOid
+          ? check.carryDecision
+          : undefined
+        : cached?.head === pull.headRefOid &&
+            cached.facts.review_carry?.head === pull.headRefOid
+          ? cached.facts.review_carry
+          : undefined;
+    if (changed.has(pull.number)) {
+      const comments = issueCommentsRest(run, pull.number);
+      const facts: Facts = {
+        ...blockFacts(pull.body),
+        // Only the reviewers' login counts, as in `Review gates`: a stranger's
+        // comment must not start a path read or a G6 request.
+        ...reviewFacts(
+          pull.number,
+          comments.filter(({ author }) => author === PRODUCT.owner),
+        ),
+        headReviews: reviewsOnHead(
+          pull.number,
+          pull.headRefOid,
+          PRODUCT.owner,
+          comments,
+        ),
+        ...(reviewFree ? { reviewFree } : {}),
+        ...(reviewCarry ? { reviewCarry } : {}),
+        ...(carryDecision ? { review_carry: carryDecision } : {}),
+        refs: refsOf(
+          pull.body,
+          pull.foreignHead ? undefined : pull.headRefName,
+        ),
+        linkCriteria: criterionIds(pull.body),
+      };
+      const train = trainOf(pull.headRefName, pull.number);
+      const rollup = train
+        ? withTimeouts(run, statusCheckRollup, (cache.limits ??= {}))
+        : statusCheckRollup;
+      const ci = headMoved ? 'pending' : (train ? trainCiOf : ciOf)(rollup);
+      if (ci) facts.ci = ci;
+      if (!train)
+        Object.assign(
+          facts,
+          checkRequestFacts(statusCheckRollup, checkRequest),
+        );
+      const ciActivity = train ? ciActivityOf(rollup) : undefined;
+      if (ciActivity) facts.ciActivity = ciActivity;
+      const failed = failedOf(rollup, Boolean(train));
+      if (failed) facts.failed = failed;
+      if (pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix))
+        try {
+          facts.members = queueDraft(run, pull.number);
+        } catch (error) {
+          facts.members_error =
+            `could not read its members: ${(error as Error).message}`.slice(
+              0,
+              200,
+            );
+        }
+      else if (train) facts.members = trainMembers(pull.body);
+      const reverts = revertsOf(pull.body);
+      if (reverts.length) facts.reverts = reverts;
+      cache.prs[pull.number] = {
+        head: pull.headRefOid,
+        updatedAt: pull.updatedAt,
+        facts,
+        ...(cached?.head === pull.headRefOid
+          ? { reviewPaths: cached.reviewPaths }
+          : {}),
+      };
+    } else if (refreshChecks.has(pull.number)) {
+      // A check finishing does not move updatedAt (G5), so a pull
+      // request whose checks were unfinished, and an open train whose checks
+      // had not passed (a red one too: a rerun of a failed job moves no
+      // timestamp), have only their checks read again.
+      if (reviewFree) cached.facts.reviewFree = reviewFree;
+      else delete cached.facts.reviewFree;
+      if (reviewCarry) cached.facts.reviewCarry = reviewCarry;
+      else delete cached.facts.reviewCarry;
+      if (carryDecision) cached.facts.review_carry = carryDecision;
+      else delete cached.facts.review_carry;
+      const train = Boolean(trainOf(pull.headRefName, pull.number));
+      const rollup = train
+        ? withTimeouts(run, statusCheckRollup, (cache.limits ??= {}))
+        : statusCheckRollup;
+      const ci = headMoved ? 'pending' : (train ? trainCiOf : ciOf)(rollup);
+      if (ci) cached.facts.ci = ci;
+      else delete cached.facts.ci;
+      if (statusCheckRollup) {
+        const requested = train
+          ? {}
+          : checkRequestFacts(statusCheckRollup, checkRequest);
+        delete cached.facts.requestedChecks;
+        delete cached.facts.requiredChecksMissing;
+        Object.assign(cached.facts, requested);
+      }
+      const ciActivity = train ? ciActivityOf(rollup) : undefined;
+      if (ciActivity) cached.facts.ciActivity = ciActivity;
+      else delete cached.facts.ciActivity;
+      const failed = failedOf(rollup, train);
+      if (failed) cached.facts.failed = failed;
+      else delete cached.facts.failed;
+    }
+  }
+
+  // Members of open trains, so their pull requests show `in-train`.
+  const inTrain = new Map<number, string>();
+  for (const pull of pulls) {
+    const train = trainOf(pull.headRefName, pull.number);
+    if (!train) continue;
+    const { facts } = cache.prs[pull.number];
+    for (const member of facts.members ?? []) inTrain.set(member.number, train);
+    const ci = facts.ci;
+    observations.push({
+      subject: `train:${train}`,
+      title: pull.title,
+      sha: pull.headRefOid,
+      state:
+        ci === 'success'
+          ? 'green'
+          : ci === 'failure'
+            ? 'red'
+            : ci === 'pending'
+              ? 'ci'
+              : 'open',
+      fields: {
+        members:
+          facts.members?.map((member) => member.number) ??
+          (facts.members_error ? null : []),
+        members_error: facts.members_error ?? null,
+        checking: checkedBy(pull.title, facts.members),
+        head: pull.headRefOid,
+        ci: ci ?? null,
+        ci_activity: facts.ciActivity ?? null,
+        failed_jobs: facts.failed?.jobs.join(',') || null,
+        run: facts.failed?.run ?? null,
+      },
+      links: [`pr:${pull.number}`],
+    });
+  }
+
+  const bundles = Object.values(state.subjects).filter(
+    (issue) =>
+      issue.kind === 'issue' &&
+      issue.state === 'open' &&
+      issue.fields.bundle === true,
+  );
+  for (const pull of pulls) {
+    if (trainOf(pull.headRefName, pull.number)) continue;
+    const observed = cache.prs[pull.number];
+    const { facts } = observed;
+    const owner = ownerOf(pull.body);
+    const shown = Object.fromEntries(
+      Object.entries(facts).filter(
+        ([key]) =>
+          ![
+            'members',
+            'members_error',
+            'owner',
+            'ownerRole',
+            'reviewFree',
+          ].includes(key),
+      ),
+    );
+    const subject = state.subjects[`pr:${pull.number}`];
+    const train = inTrain.get(pull.number);
+    const role = owner ? cache.agents[owner] : undefined;
+    const labels = pull.labels.map((label) => label.name).sort();
+    const now = context.now.getTime();
+    const reopened = subject?.state === 'closed';
+    let reviewReadyAt: string | null = null;
+    if (
+      readyForReview(reopened ? null : (subject?.state ?? null), pull.isDraft)
+    ) {
+      reviewReadyAt = context.now.toISOString();
+      if (!reopened && subject?.sha === pull.headRefOid) {
+        const previous = subject.fields.reviewReadyAt;
+        if (typeof previous === 'string') reviewReadyAt = previous;
+        else if (
+          previous === undefined &&
+          (subject.fields.draft === false || subject.state === 'ready')
+        ) {
+          // Seed existing ready heads at cutover with the later of the PR's
+          // last GitHub update and its ledger state change.
+          const latest = Math.max(
+            Date.parse(pull.updatedAt),
+            Date.parse(subject.since ?? pull.updatedAt),
+          );
+          if (Number.isFinite(latest) && latest <= now)
+            reviewReadyAt = new Date(latest).toISOString();
+        }
+      }
+    }
+    const fixes =
+      bundles.length && !pull.foreignHead
+        ? issuesClosedBy(pull.body, REPO)
+        : [];
+    const bundle =
+      !pull.foreignHead &&
+      bundles.find(
+        ({ id }) =>
+          fixes.includes(Number(id)) || facts.refs?.includes(`issue:${id}`),
+      );
+    const check = checks.get(pull.number);
+    const headMoved =
+      check?.head !== undefined && check.head !== pull.headRefOid;
+    const defaultBase = pull.baseRefName === PRODUCT.base;
+    if (
+      bundle &&
+      !headMoved &&
+      (observed.reviewPaths?.changes === undefined ||
+        ((observed.reviewPaths.changes === null ||
+          observed.reviewPaths.hookFailed === true) &&
+          now - observed.reviewPaths.at >= 30 * 60_000))
+    )
+      observed.reviewPaths = {
+        at: now,
+        ...reviewPaths(
+          run,
+          pull.number,
+          true,
+          pull.headRefOid,
+          policy,
+          checkGuarded,
+          checkGuardedConfig,
+          defaultBase,
+        ),
+      };
+    const members = bundle ? openBundleMembers(state, bundle.id) : [];
+    const bundleProblem = bundle
+      ? bundlePullProblems(
+          observed.reviewPaths,
+          bundle.fields.bundle_g6 === true &&
+            members.every((member) => member.fields.bundle_g6 === true),
+          [bundle.id, ...members.map(({ id }) => id)],
+          fixes,
+        )
+      : null;
+    // Read the changed paths once the head is overdue, or at once when G5 has
+    // approved it (or on every ready head when an explicit review.policy
+    // governs per-path gates): from then on the paths decide which gates are
+    // owed, and status/watch agree with the active policy.
+    const g5Done = g5Approved({
+      sha: pull.headRefOid,
+      fields: { ...facts, labels },
+    });
+    const retryReviewPaths =
+      observed.reviewPaths === undefined ||
+      ((observed.reviewPaths.incomplete === true ||
+        observed.reviewPaths.hookFailed === true ||
+        observed.reviewPaths.guarded === null) &&
+        observed.reviewPaths.gateFileLimit !== true &&
+        now - observed.reviewPaths.at >= 30 * 60_000);
+    const freeByGate = gateReviewFree(pull, facts, policy);
+    const needPolicyPaths = policy.hasExplicitPolicy
+      ? !freeByGate &&
+        (!pull.isDraft || g5Done) &&
+        !pull.foreignHead &&
+        !bundle &&
+        !train
+      : (reviewReadyAt || g5Done) &&
         !pull.foreignHead &&
         !bundle &&
         !train &&
         !labels.includes('hold') &&
         (g5Done || !labels.includes('queued')) &&
         // As `Review gates` counts it: the comment and the label together.
-        !g6Approved({ sha: pull.headRefOid, fields: { ...facts, labels } }) &&
+        !g6Approved({
+          sha: pull.headRefOid,
+          fields: { ...facts, labels },
+        }) &&
         !carriedFrom(
           { sha: pull.headRefOid, fields: { ...facts, labels } },
           'g6',
@@ -1691,107 +2078,165 @@ export const github: Collector = {
         !needsG6(labels) &&
         (g5Done ||
           (reviewReadyAt !== null &&
-            now - Date.parse(reviewReadyAt) > REVIEW_WAIT_MIN * 60_000)) &&
-        (observed.reviewPaths === undefined ||
-          (observed.reviewPaths.guarded === null &&
-            observed.reviewPaths.gateFileLimit !== true &&
-            now - observed.reviewPaths.at >= 30 * 60_000))
-      )
-        observed.reviewPaths = {
-          at: now,
-          ...reviewPaths(run, pull.number, false, pull.headRefOid),
-        };
-      const check = checks.get(pull.number);
-      const blockers =
-        watchQueue(pull, facts, subject?.state) &&
-        check &&
-        check.head === pull.headRefOid
-          ? checkBlockers(
-              check.mergeable,
-              check.gatePassed === true,
-              check.items,
-            )
-          : null;
-      const observation: Observation = {
-        subject: `pr:${pull.number}`,
-        title: pull.title,
-        sha: pull.headRefOid,
-        fields: {
-          labels,
-          draft: pull.isDraft,
-          queueBlockers: queueBlockers(pull, blockers),
-          reviewReadyAt,
-          reviewGuarded: observed.reviewPaths
-            ? observed.reviewPaths.gateFileLimit === true ||
-              observed.reviewPaths.guarded !== false
-            : null,
-          bundle_pr_problem: bundleProblem,
-          fixedIssues: bundle ? fixes : null,
-          closes: pull.foreignHead ? [] : issuesClosedBy(pull.body, REPO),
-          owner: owner ?? null,
-          ...(ownerMarkerProblems.has(pull.number)
-            ? { owner_marker_problem: ownerMarkerProblems.get(pull.number) }
-            : {}),
-          owner_role: namedOwner(
-            ownerRoleOf(pull.body) ?? undefined,
-            pull.headRefName,
-          ),
-          branch: branchForEvent(pull.headRefName),
-          foreign_head: pull.foreignHead,
-          train: train ?? null,
-          blockHead: null,
-          blockMain: null,
-          blockResult: null,
-          blockCriteria: null,
-          linkCriteria: null,
-          g6Head: null,
-          g5Head: null,
-          g5Verdict: null,
-          g5Text: null,
-          headReviews: null,
-          reviewCarry: null,
-          review_carry: null,
-          ci: null,
-          failed: null,
-          refs: null,
-          reverts: null,
-          ...shown,
-          ...(pull.labels.some((label) => label.name === PRODUCT.labels.noTask)
-            ? { linkCriteria: [] }
-            : {}),
-        },
+            now - Date.parse(reviewReadyAt) >
+              limitFor(labels, REVIEW_WAIT_MIN) * 60_000));
+    if (needPolicyPaths && retryReviewPaths && !headMoved)
+      observed.reviewPaths = {
+        at: now,
+        ...reviewPaths(
+          run,
+          pull.number,
+          false,
+          pull.headRefOid,
+          policy,
+          checkGuarded,
+          checkGuardedConfig,
+          defaultBase,
+        ),
       };
-      if (role) observation.role = role;
-      if (train) observation.state = 'in-train';
-      else if (
-        subject?.state === 'in-train' &&
-        typeof subject.fields.in_train_from === 'string' &&
-        (closedTrains.has(String(subject.fields.train)) ||
-          state.subjects[`train:${String(subject.fields.train)}`]?.state ===
-            'closed')
-      )
-        // Its train closed unmerged: hand it back to where it was.
-        observation.state = subject.fields.in_train_from;
-      else observation.state = pull.isDraft ? 'draft' : 'review';
-      observations.push(observation);
-    }
-
-    cache.limits = Object.fromEntries(
-      Object.entries(cache.limits ?? {}).slice(-LIMITS_KEPT),
+    const watched =
+      watchQueue(pull, facts, subject?.state, observed.reviewPaths, policy) &&
+      check &&
+      check.head === pull.headRefOid
+        ? check
+        : null;
+    const blockers = watched
+      ? withClosingBlocker(
+          checkBlockers(
+            watched.mergeable,
+            watched.gatePassed === true,
+            watched.items,
+          ),
+          closesPartial(pull.body, watched.closingIssues).length > 0,
+        )
+      : null;
+    const reviewFields = effectiveReviewFields(
+      pull,
+      facts,
+      observed.reviewPaths,
+      policy,
     );
-    cache.open = [...openNow];
-    for (const number of Object.keys(cache.prs))
-      if (!openNow.has(Number(number))) delete cache.prs[number];
-    writeCache(context, cache);
-    if (context.env.FACTORY_WRITE_FORK_SECURITY === '1') {
-      for (const error of reportForkSecurity(
-        run,
-        REPO,
-        PRODUCT.labels.needsG6,
-        pulls,
-      ))
-        console.error(`private fork security: ${error}`);
-    }
-    return { observations };
-  },
-};
+    const observation: Observation = {
+      subject: `pr:${pull.number}`,
+      title: pull.title,
+      sha: pull.headRefOid,
+      fields: {
+        labels,
+        draft: pull.isDraft,
+        queueBlockers: queueBlockers(pull, blockers),
+        // What Mergify waits on for good (approved-waiting.ts, issue 505).
+        queueDeadChecks: watched
+          ? deadQueueChecks(watched.mergeable, watched.items)
+          : null,
+        queueDeadSince: watched
+          ? deadQueueSince(watched.mergeable, watched.items)
+          : null,
+        reviewReadyAt,
+        // When the collector first saw this head, under a check request: the
+        // owner's nudge to request checks counts from it (check-request.ts).
+        ...(checkRequest
+          ? {
+              headAt:
+                !reopened &&
+                subject?.sha === pull.headRefOid &&
+                typeof subject.fields.headAt === 'string'
+                  ? subject.fields.headAt
+                  : context.now.toISOString(),
+            }
+          : {}),
+        reviewGuarded: reviewFields.reviewGuarded,
+        reviewGates: reviewFields.reviewGates,
+        bundle_pr_problem: bundleProblem,
+        fixedIssues: bundle ? fixes : null,
+        closes: pull.foreignHead ? [] : issuesClosedBy(pull.body, REPO),
+        owner: owner ?? null,
+        ...(ownerMarkerProblems.has(pull.number)
+          ? { owner_marker_problem: ownerMarkerProblems.get(pull.number) }
+          : {}),
+        // A fork's branch names no role either.
+        owner_role: namedOwner(
+          pull.body,
+          pull.foreignHead ? '' : pull.headRefName,
+        ),
+        branch: branchForEvent(pull.headRefName),
+        foreign_head: pull.foreignHead,
+        train: train ?? null,
+        blockHead: null,
+        blockMain: null,
+        blockResult: null,
+        blockCriteria: null,
+        linkCriteria: null,
+        g6Head: null,
+        g5Head: null,
+        g5Verdict: null,
+        g5Text: null,
+        headReviews: null,
+        reviewCarry: null,
+        review_carry: null,
+        ci: null,
+        ...(checkRequest
+          ? { requestedChecks: null, requiredChecksMissing: null }
+          : {}),
+        failed: null,
+        refs: null,
+        reverts: null,
+        ...shown,
+        ...(pull.labels.some((label) => label.name === PRODUCT.labels.noTask)
+          ? { linkCriteria: [] }
+          : {}),
+      },
+    };
+    if (role) observation.role = role;
+    if (train) observation.state = 'in-train';
+    else if (
+      subject?.state === 'in-train' &&
+      typeof subject.fields.in_train_from === 'string' &&
+      (closedTrains.has(String(subject.fields.train)) ||
+        state.subjects[`train:${String(subject.fields.train)}`]?.state ===
+          'closed')
+    )
+      // Its train closed unmerged: hand it back to where it was.
+      observation.state = subject.fields.in_train_from;
+    else observation.state = pull.isDraft ? 'draft' : 'review';
+    observations.push(observation);
+  }
+
+  cache.limits = Object.fromEntries(
+    Object.entries(cache.limits ?? {}).slice(-LIMITS_KEPT),
+  );
+  cache.open = [...openNow];
+  for (const number of Object.keys(cache.prs))
+    if (!openNow.has(Number(number))) delete cache.prs[number];
+  writeCache(context, cache);
+  if (context.env.FACTORY_WRITE_FORK_SECURITY === '1') {
+    for (const error of reportForkSecurity(
+      run,
+      REPO,
+      PRODUCT.labels.needsG6,
+      pulls,
+    ))
+      console.error(`private fork security: ${error}`);
+  }
+  return { observations };
+}
+
+export function githubCollector(
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
+  checkGuardedConfig: (head?: string) => boolean = guardedConfig,
+  checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
+): Collector {
+  return {
+    name: 'github',
+    collect: (context) =>
+      collectGithub(
+        context,
+        policy,
+        checkGuarded,
+        checkGuardedConfig,
+        checkRequest,
+      ),
+  };
+}
+
+export const github: Collector = githubCollector();

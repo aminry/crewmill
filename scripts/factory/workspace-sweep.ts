@@ -1,4 +1,4 @@
-// crewmill workspace-sweep (owner, 2026-12-09; product issue 2645):
+// crewmill workspace-sweep (owner, 2026-12-09):
 // once a day, archive finished Paseo workspaces of the configured project and
 // remove unused product git worktrees under the scratch root and Paseo's
 // configured project worktree directory.
@@ -17,7 +17,7 @@
 //     worktree automatically);
 //   - sends one summary line to the lead only when something was actually removed.
 //
-// Product issue 4904 added:
+// Later additions:
 //   - workspaces on one worktree are judged and archived together, as a group;
 //   - an orphaned process tree left in a finished group's worktree (every
 //     process this user's, working in the worktree, its chain ending at
@@ -32,6 +32,7 @@
 //     pass (45 min or more later) if unchanged, once the sweep has armed;
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 import { PRODUCT } from './project.ts';
+import { paseoWorktreesIn } from './local-settings.ts';
 import {
   chmodSync,
   existsSync,
@@ -70,6 +71,38 @@ export const QUICK_LISTING_GOOD_MS = 3 * 60 * 60_000;
 export const DEFAULT_REPO_SLUG = PRODUCT.repo;
 export const DEFAULT_PROJECT = PRODUCT.paseoProject;
 export const DEFAULT_PASEO_WORKTREES_REL = PRODUCT.paseoWorktrees;
+/** What the real-folder guards protect when the folder is not configured. */
+export const GUARDED_PASEO_WORKTREES_REL =
+  PRODUCT.paseoWorktrees || PRODUCT.paseoWorktreeRoot;
+
+/**
+ * The project's Paseo worktree folder relative to the home folder: the
+ * configured one, else the one Paseo lists the project's worktrees in
+ * (local-settings.ts), else a folder that does not exist, so the sweep removes
+ * no Paseo worktree it cannot place.
+ */
+export function paseoWorktreesRel(
+  run: WorkspaceSweepDeps['run'],
+  home: string,
+  configured = DEFAULT_PASEO_WORKTREES_REL,
+) {
+  if (configured) return configured;
+  let listed: unknown;
+  try {
+    const listing = run('paseo', ['workspace', 'ls', '--json', '--background']);
+    listed = listing.code === 0 ? JSON.parse(listing.stdout) : undefined;
+  } catch {
+    listed = undefined;
+  }
+  return (
+    paseoWorktreesIn(
+      listed,
+      PRODUCT.paseoProject,
+      home,
+      PRODUCT.paseoWorktreeRoot,
+    ) || join(PRODUCT.paseoWorktreeRoot, '.unresolved')
+  );
+}
 export const DEFAULT_PRODUCT_CHECKOUT_REL = PRODUCT.checkout;
 
 const WORKSPACE_ID = /^wks_[A-Za-z0-9_-]{1,64}$/;
@@ -92,6 +125,8 @@ export interface WorkspaceSweepDeps {
   home: string;
   /** A checkout or worktree of the product repo for `git worktree` commands. */
   repo: string;
+  /** Additional checkouts that must stay protected alongside repo. */
+  protectedRepos?: readonly string[];
   /** GitHub owner/repo slug for merged/closed PR head checks. */
   repoSlug: string;
   roster: () => Roster | null;
@@ -371,12 +406,12 @@ export function parseWorktrees(stdout: string): WorktreeEntry[] {
 function protectedFolders(deps: WorkspaceSweepDeps): string[] {
   return [
     ...new Set([
-      deps.repo,
-      real(deps.repo),
-      deps.productCheckout,
-      real(deps.productCheckout),
-      deps.paths.root,
-      real(deps.paths.root),
+      ...[
+        deps.repo,
+        deps.productCheckout,
+        deps.paths.root,
+        ...(deps.protectedRepos ?? []),
+      ].flatMap((folder) => [folder, real(folder)]),
     ]),
   ];
 }
@@ -899,7 +934,8 @@ function strayHolders(
     files.set(file.pid, [...(files.get(file.pid) ?? []), file.path]);
   const otherRoots = evidence.worktrees
     .filter((entry) => !entry.bare && !sameLocation(entry.path, worktree))
-    .flatMap((entry) => forms(entry.path));
+    .flatMap((entry) => forms(entry.path))
+    .concat((deps.protectedRepos ?? []).flatMap(forms));
   const elsewhere = (path: string) =>
     !inside(path) && otherRoots.some((root) => under(path, root));
   // The whole tree under a launchd child serves only this worktree.

@@ -27,7 +27,7 @@ export function readMergeFreeze(
 ): boolean | null {
   const result = invoke('merge-freeze', [resolve(root), now.toISOString()]);
   const frozen =
-    result.code === 0 ? hookRecord(result.stdout)?.frozen : undefined;
+    result?.code === 0 ? hookRecord(result.stdout)?.frozen : undefined;
   return typeof frozen === 'boolean' ? frozen : null;
 }
 

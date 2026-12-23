@@ -11,6 +11,7 @@ export function readReleaseFreezeAlerts(
   invoke: RunWatchHook = runWatchHook,
 ): string[] | null {
   const result = invoke('release-freeze', [resolve(root), now.toISOString()]);
+  if (!result) return [];
   if (result.code !== 0) return null;
   try {
     const lines: unknown = JSON.parse(result.stdout);

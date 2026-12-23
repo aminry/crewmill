@@ -179,6 +179,40 @@ describe('update.sh', () => {
     );
   });
 
+  test('installs the newest commit whose CI passed while the newest one on main is still running', () => {
+    const { app, home, run } = setup(
+      `case "$*" in *"head_sha=$(cat "$FACTORY_HOME/green")"*) echo success ;; *) true ;; esac`,
+    );
+    // A third landing on main whose run has not finished yet.
+    const work = join(home, 'app-work');
+    writeFileSync(join(work, 'file'), 'newer\n');
+    git(work, 'commit', '-qam', 'newer');
+    git(work, 'push', '-q', 'origin', 'HEAD:main');
+    const newer = git(work, 'rev-parse', 'HEAD');
+    writeFileSync(join(home, 'green'), app.next);
+    const result = run();
+    expect([result.status, result.stderr]).toEqual([0, '']);
+    expect(app.head()).toBe(app.next);
+    expect(result.stdout).toContain(
+      `CI of ${newer.slice(0, 9)} on main is not finished; installing ${app.next.slice(0, 9)}, the newest commit whose CI passed`,
+    );
+  });
+
+  test('holds the app back when no commit after the release has passed CI yet', () => {
+    const { app, home, run } = setup('true');
+    const work = join(home, 'app-work');
+    writeFileSync(join(work, 'file'), 'newer\n');
+    git(work, 'commit', '-qam', 'newer');
+    git(work, 'push', '-q', 'origin', 'HEAD:main');
+    const newer = git(work, 'rev-parse', 'HEAD');
+    const result = run();
+    expect(result.status).toBe(0);
+    expect(app.head()).toBe(app.old);
+    expect(result.stdout).toContain(
+      `CI of ${newer.slice(0, 9)} on main is not finished`,
+    );
+  });
+
   // One behaviour per case, and at most three update.sh or factory runs in it:
   // as one scenario these were fourteen such runs in a row, and their sum passed
   // the time limit on a busy Mac (product #4852).
@@ -271,6 +305,147 @@ describe('update.sh', () => {
     expect(result.stderr).toContain('package setup failed');
     expect(app.head()).toBe(app.old);
     expect(product.head()).toBe(product.next);
+  });
+
+  // Issue 352 / 374: a merge queue landing installs on the queue run of its tree.
+  describe("with main's own run unfinished", () => {
+    /**
+     * A pull request head on `parent` whose tree is `treeOf`'s, kept where
+     * GitHub keeps one (refs/pull/N/head), and a gh that answers: main's run
+     * `push`, the pull request runs listed, and each commit's tree.
+     */
+    function queued(
+      push: string,
+      { parent = 'old', treeOf = 'next', extraMain = false } = {},
+    ) {
+      const fixture = setup(`. "$FACTORY_HOME/gh-answer"`);
+      const { app, home } = fixture;
+      const origin = join(home, 'app.git');
+      const work = join(home, 'app-queue');
+      git(home, 'clone', '-q', origin, work);
+      let target = app.next;
+      if (extraMain) {
+        writeFileSync(join(work, 'more'), 'more\n');
+        git(work, 'add', '--all');
+        git(work, 'commit', '-qm', 'more');
+        git(work, 'push', '-q', 'origin', 'HEAD:main');
+        target = git(work, 'rev-parse', 'HEAD');
+      }
+      const tree = git(
+        work,
+        'rev-parse',
+        `${treeOf === 'next' ? target : treeOf}^{tree}`,
+      );
+      const head = git(
+        work,
+        'commit-tree',
+        tree,
+        '-p',
+        parent === 'old' ? app.old : parent,
+        '-m',
+        'Merge queue draft',
+      );
+      git(work, 'push', '-q', 'origin', `${head}:refs/pull/7/head`);
+      writeFileSync(
+        join(home, 'gh-answer'),
+        [
+          'case "$*" in',
+          `  *event=push*) ${push} ;;`,
+          `  *event=pull_request*) echo "4242 ${head}" ;;`,
+          `  *git/commits/${head}*) echo ${git(work, 'rev-parse', `${head}^{tree}`)} ;;`,
+          '  *) exit 1 ;;',
+          'esac',
+          '',
+        ].join('\n'),
+      );
+      return { ...fixture, target, head };
+    }
+
+    test('installs a commit whose tree a pull request run passed', () => {
+      const { app, run, asked, target } = queued('true');
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(app.head()).toBe(target);
+      expect(result.stdout).toContain(
+        `the app moves to ${target.slice(0, 9)}: pull request CI run 4242 passed on its tree`,
+      );
+      expect(asked()).toContain(
+        'actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=20',
+      );
+    });
+
+    test('installs the newest main commit on its queue tree run ahead of an older green push run', () => {
+      const { app, run, target } = queued('true', {
+        parent: 'old',
+        extraMain: true,
+      });
+      // With a 2-commit history on the queue head matching the 2-commit advance
+      // on main, the newest commit installs directly via its queue run.
+      const work = join(app.checkout, '..', 'app-queue');
+      const mid = git(
+        work,
+        'commit-tree',
+        `${app.next}^{tree}`,
+        '-p',
+        app.old,
+        '-m',
+        'PR 1',
+      );
+      const head2 = git(
+        work,
+        'commit-tree',
+        `${target}^{tree}`,
+        '-p',
+        mid,
+        '-m',
+        'PR 2',
+      );
+      git(work, 'push', '-q', 'origin', `${head2}:refs/pull/8/head`);
+      writeFileSync(
+        join(app.checkout, '..', 'gh-answer'),
+        [
+          'case "$*" in',
+          `  *head_sha=${app.next}*event=push*) echo success ;;`,
+          '  *event=push*) true ;;',
+          `  *event=pull_request*) echo "4243 ${head2}" ;;`,
+          `  *git/commits/${head2}*) echo ${git(work, 'rev-parse', `${head2}^{tree}`)} ;;`,
+          '  *) exit 1 ;;',
+          'esac',
+          '',
+        ].join('\n'),
+      );
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(app.head()).toBe(target);
+      expect(result.stdout).toContain(
+        `the app moves to ${target.slice(0, 9)}: pull request CI run 4243 passed on its tree`,
+      );
+    });
+
+    test('waits for a run whose head has another tree', () => {
+      const { app, run } = queued('true', { treeOf: 'HEAD~1' });
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(app.head()).toBe(app.old);
+      expect(result.stdout).toContain('on main is not finished');
+    });
+
+    test('waits when main gained more since the merge base than the head holds', () => {
+      // The run tested the head merged with a main that may have brought more.
+      const { app, run } = queued('true', { extraMain: true });
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(app.head()).toBe(app.old);
+    });
+
+    test("never overrides main's own failed run", () => {
+      const { app, run, asked } = queued('echo failure');
+      const result = run();
+      expect(result.status, result.stderr).toBe(0);
+      expect(app.head()).toBe(app.old);
+      expect(result.stdout).toContain('on main is failure');
+      expect(asked()).not.toContain('event=pull_request');
+    });
   });
 
   test('asks nothing when the app is already at main', () => {

@@ -8,6 +8,91 @@
     "version": {
       "const": 1
     },
+    "queueGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "waitLimitMinutes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "maxCapacityWaitMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10080
+        }
+      }
+    },
+    "mainSafety": {
+      "description": "Post-merge full CI safety-net cadence and automatic revert settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dueMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10080
+        },
+        "dueLandings": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "revert": {
+          "type": "boolean"
+        },
+        "suiteRoots": {
+          "description": "Path roots per main-safety suite, each a repository-relative folder ending in a slash; a declared built-in suite replaces its default roots, and any other name adds a suite of the project's own, with no browser projects.",
+          "type": "object",
+          "maxProperties": 30,
+          "propertyNames": { "pattern": "^[a-z][a-z0-9-]{0,39}$(?![\\s\\S])" },
+          "additionalProperties": { "$ref": "#/$defs/suiteRootList" },
+          "properties": {
+            "worker": { "$ref": "#/$defs/suiteRootList" },
+            "web": { "$ref": "#/$defs/suiteRootList" },
+            "shared": { "$ref": "#/$defs/suiteRootList" },
+            "program": { "$ref": "#/$defs/suiteRootList" },
+            "helpers": { "$ref": "#/$defs/suiteRootList" },
+            "smoke": { "$ref": "#/$defs/suiteRootList" },
+            "stack": { "$ref": "#/$defs/suiteRootList" },
+            "browser": { "$ref": "#/$defs/suiteRootList" },
+            "e2e": { "$ref": "#/$defs/suiteRootList" }
+          }
+        }
+      }
+    },
+    "notices": {
+      "description": "Lead-notice reduction settings, enabled by default for every project.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "releaseRunnerWaitPerRun": {
+          "type": "boolean"
+        },
+        "releaseRunnerWaitMin": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 240
+        },
+        "releaseRunnerWaitSkipOwnHolders": {
+          "type": "boolean"
+        },
+        "collectorStaleRestartHoldMin": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60
+        },
+        "taskDigestMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 240
+        },
+        "skipBackstopOnProgress": {
+          "type": "boolean"
+        },
+        "measurementSelfPost": {
+          "type": "boolean"
+        }
+      }
+    },
     "product": {
       "type": "object",
       "additionalProperties": false,
@@ -75,7 +160,7 @@
               "$ref": "#/$defs/httpsUrl"
             }
           },
-          "required": ["production", "staging"]
+          "minProperties": 1
         },
         "workerPackage": {
           "$ref": "#/$defs/text"
@@ -131,6 +216,10 @@
               "$ref": "#/$defs/text"
             },
             "trainPriority": {
+              "$ref": "#/$defs/text"
+            },
+            "queuePriority": {
+              "description": "The label the project's merge queue priority rules match. When set, the factory also sets it on a pull request whose priority it derives (release-critical, main-red, the pull request's own train-priority label, or one hop of Depends on from a release-critical or main-red pull request), and takes off only the ones it set. It must differ from trainPriority, releaseCritical and main-red.",
               "$ref": "#/$defs/text"
             },
             "releaseCritical": {
@@ -196,7 +285,7 @@
               "$ref": "#/$defs/relativePath"
             }
           },
-          "required": ["ci", "staging", "productionSmoke", "reviewGates"]
+          "required": ["ci", "reviewGates"]
         },
         "reviewGates": {
           "type": "object",
@@ -218,6 +307,20 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/text"
+          }
+        },
+        "nightlyDeferredJobs": {
+          "description": "The jobs a green scheduled CI run of the base branch must have run and passed before close-tasks closes a task: the proof landing runs defer to the nightly. Unset, close-tasks closes nothing; [] defers nothing.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/regex"
+          }
+        },
+        "browserReportJobs": {
+          "description": "The browser report jobs of a merge-queue CI run whose results its criterion-coverage job collects (queue-runs.ts). Unset: none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/regex"
           }
         },
         "prCheck": {
@@ -262,9 +365,7 @@
         "name",
         "base",
         "paseoProject",
-        "paseoProjectId",
         "paseoWorktreeRoot",
-        "paseoWorktrees",
         "checkout",
         "programDir",
         "checkoutFromProgram",
@@ -273,10 +374,7 @@
         "teamDoc",
         "ledger",
         "releaseLog",
-        "memoryDir",
-        "health",
         "workerPackage",
-        "databases",
         "labels",
         "workflows",
         "reviewGates",
@@ -546,6 +644,83 @@
           "items": {
             "$ref": "#/$defs/relativePath"
           }
+        },
+        "sessions": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxPerRole": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 99
+            },
+            "g5": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 99
+            },
+            "g6": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 99
+            }
+          }
+        },
+        "policy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxRounds": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 99
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "default": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/slug"
+              }
+            },
+            "guardedPathsFloor": {
+              "type": "boolean"
+            },
+            "classes": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "$ref": "#/$defs/slug"
+                  },
+                  "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/$defs/regex"
+                    }
+                  },
+                  "gates": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/$defs/slug"
+                    }
+                  }
+                },
+                "required": ["name", "paths", "gates"]
+              }
+            }
+          },
+          "required": ["maxRounds", "default", "classes"]
         }
       },
       "required": ["g6Approval", "roles", "exempt", "scriptReadMarkdown"]
@@ -670,6 +845,38 @@
         "holdLabel": {
           "$ref": "#/$defs/text"
         },
+        "forks": {
+          "type": "boolean",
+          "description": "Whether the merge job and the reviewers take pull requests from forks. Off unless true: switch it on only once a fork's CI runs on GitHub-hosted runners with no secrets."
+        },
+        "branchUpdatesInFlight": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "ciSlots": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "mergeQueue": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bot": {
+              "$ref": "#/$defs/text"
+            },
+            "branchPrefix": {
+              "$ref": "#/$defs/text"
+            },
+            "variable": {
+              "$ref": "#/$defs/text"
+            },
+            "value": {
+              "$ref": "#/$defs/text"
+            },
+            "freezeVariable": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["bot", "branchPrefix", "variable", "value"]
+        },
         "landing": {
           "type": "object",
           "additionalProperties": false,
@@ -719,6 +926,7 @@
           "$ref": "#/$defs/positiveInteger"
         },
         "maxBuilderSessionsWithoutAccount": {
+          "deprecated": true,
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -792,6 +1000,9 @@
             "pattern": "^[a-z0-9][a-z0-9-]*$(?![\\s\\S])"
           }
         },
+        "urgentFastStart": {
+          "type": "boolean"
+        },
         "desk": {
           "$ref": "#/$defs/slug"
         },
@@ -859,6 +1070,36 @@
             "minItems": 1,
             "uniqueItems": true,
             "items": { "$ref": "#/$defs/slug" }
+          }
+        },
+        "routingPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "targetPct": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "secondSessionMarginPct": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100
+            },
+            "preferred": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/slug" }
+            },
+            "bandPct": { "type": "integer", "minimum": 0, "maximum": 100 },
+            "dwellMinutes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10080
+            },
+            "boostHours": { "type": "integer", "minimum": 0, "maximum": 168 },
+            "reserved": { "$ref": "#/properties/usage/properties/reserved" },
+            "builderLastResort": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/slug" }
+            }
           }
         }
       },
@@ -991,6 +1232,132 @@
       },
       "required": ["evidenceJob", "checkSteps"]
     },
+    "checks": {
+      "description": "Pre-review checks that run only when the builder asks for them on a head. Absent runs every check as today.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "enum": ["label", "dispatch"] },
+            "label": { "$ref": "#/$defs/text" },
+            "workflow": { "$ref": "#/$defs/text" },
+            "checks": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/text" }
+            },
+            "alsoRequired": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/text" }
+            },
+            "graceSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 }
+          },
+          "required": ["kind", "checks"]
+        }
+      }
+    },
+    "workKinds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/text"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/text"
+              },
+              "labels": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "source": {
+                      "type": "string",
+                      "$ref": "#/$defs/text",
+                      "format": "regex"
+                    },
+                    "flags": {
+                      "enum": ["", "i"]
+                    }
+                  },
+                  "required": ["source", "flags"]
+                }
+              },
+              "pathsMatch": {
+                "enum": ["any", "all"]
+              }
+            },
+            "required": ["kind"],
+            "anyOf": [{ "required": ["labels"] }, { "required": ["paths"] }]
+          }
+        }
+      },
+      "required": ["default", "rules"]
+    },
+    "watch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "routes": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/slug"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "to": {
+                "enum": [
+                  "owner",
+                  "agent",
+                  "platform",
+                  "lead",
+                  "reviewer",
+                  "log"
+                ]
+              },
+              "everyMin": {
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 525600
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "once": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      }
+    },
     "ops": {
       "type": "object",
       "additionalProperties": false,
@@ -1016,8 +1383,12 @@
             "$ref": "#/$defs/relativePath"
           }
         },
+        "fleetSpendReport": { "const": "fleet/spend.json" },
         "queueGate": {
-          "$ref": "#/$defs/watchProbe"
+          "$ref": "#/$defs/opsHook"
+        },
+        "testAreas": {
+          "$ref": "#/$defs/opsHook"
         }
       },
       "required": ["scheduled", "watchProbes"]
@@ -1041,7 +1412,6 @@
     "factory",
     "task",
     "usage",
-    "resetRecipes",
     "ops"
   ],
   "$defs": {
@@ -1070,6 +1440,18 @@
     "relativePath": {
       "type": "string",
       "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[a-zA-Z0-9_.@-]+(?:/[a-zA-Z0-9_.@-]+)*$(?![\\s\\S])"
+    },
+    "suiteRoot": {
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[a-zA-Z0-9_.@-]+(?:/[a-zA-Z0-9_.@-]+)*/$(?![\\s\\S])"
+    },
+    "suiteRootList": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 20,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/suiteRoot" }
     },
     "branch": {
       "type": "string",
@@ -1136,7 +1518,7 @@
     "opsSource": {
       "const": "product"
     },
-    "watchProbe": {
+    "opsHook": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -1151,6 +1533,49 @@
         }
       },
       "required": ["id", "source", "entrypoint"]
+    },
+    "watchProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "source": {
+          "$ref": "#/$defs/opsSource"
+        },
+        "entrypoint": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "alerts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/declaredAlert"
+          }
+        }
+      },
+      "required": ["id", "source", "entrypoint"]
+    },
+    "declaredAlert": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "pattern": "^(?!hw-)[a-z][a-z-]{2,40}$"
+        },
+        "to": {
+          "enum": ["lead", "platform", "log"]
+        },
+        "everyMin": {
+          "$ref": "#/$defs/positiveInteger"
+        },
+        "once": {
+          "const": true
+        }
+      },
+      "required": ["kind", "to", "everyMin"]
     },
     "scheduledHook": {
       "oneOf": [

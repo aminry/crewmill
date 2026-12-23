@@ -57,6 +57,7 @@ function setup(
     'project-cli.ts',
     'install-commands.sh',
     'retired-names.sh',
+    'tick-phase-v1.sh',
   ]) {
     cpSync(join(source, file), join(scripts, file));
   }
@@ -84,7 +85,7 @@ function setup(
     writeFileSync(
       join(scripts, 'project-env.sh'),
       `${projectEnv}
-load_factory_project() { echo 'config ${release}'; }
+load_factory_project() { echo 'config ${release}'; [ -z "\${FACTORY_TEST_CONFIG_FAILS:-}" ]; }
 ensure_factory_dependencies() {
   echo 'prepare ${release} while live at' "$(git -C "$FACTORY_HOME/app" rev-parse HEAD)"
 }
@@ -93,7 +94,10 @@ ensure_factory_dependencies() {
     writeFileSync(
       join(scripts, 'factory.ts'),
       `if (process.env.FACTORY_TICK_REEXEC !== undefined) console.log('restart guard leaked');
+if (process.argv[2] === 'collect' && process.env.FACTORY_COLLECT_ADMITTED) console.log('admission flag leaked');
+if (process.argv[2] === 'capacity' && process.env.FACTORY_TICK_ACCOUNTING) console.log('accounting flag leaked');
 console.log('${release}', ...process.argv.slice(2));
+if (process.argv[2] === 'project' && process.argv[3] === 'collect-start') process.exitCode = Number(process.env.FACTORY_TEST_PACE_STATUS || 0);
 if (process.argv[2] === 'host-offline' && process.env.FACTORY_TEST_FAIL_OFFLINE) process.exitCode = 1;\n`,
     );
     if (repairManifest) {
@@ -128,20 +132,47 @@ if (process.argv[2] === 'host-offline' && process.env.FACTORY_TEST_FAIL_OFFLINE)
     join(bin, 'gh'),
     `#!/bin/sh\necho ${publish ? 'success' : 'failure'}\n`,
   );
-  const run = () =>
-    spawnSync('bash', [join(app, 'scripts/factory/tick.sh')], {
-      cwd: home,
-      env: {
-        ...gitEnv,
-        PATH: `${bin}:${process.env.PATH}`,
-        HOME: home,
-        FACTORY_HOME: home,
-        ...(failOffline ? { FACTORY_TEST_FAIL_OFFLINE: '1' } : {}),
+  const run = (
+    phase?: 'prepare' | 'work' | 'finish',
+    paceStatus = 0,
+    env: NodeJS.ProcessEnv = {},
+  ) =>
+    spawnSync(
+      'bash',
+      [
+        join(app, 'scripts/factory/tick.sh'),
+        ...(phase ? ['--phase', phase] : []),
+      ],
+      {
+        cwd: home,
+        env: {
+          ...gitEnv,
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: home,
+          FACTORY_HOME: home,
+          ...(phase ? { FACTORY_PROJECT_ID: 'shop' } : {}),
+          FACTORY_TEST_PACE_STATUS: String(paceStatus),
+          ...(failOffline ? { FACTORY_TEST_FAIL_OFFLINE: '1' } : {}),
+          ...env,
+        },
+        encoding: 'utf8',
+        timeout: 15_000,
       },
-      encoding: 'utf8',
-      timeout: 15_000,
-    });
+    );
   return { home, app, product, previous, candidate, run };
+}
+
+// Timing records share the success stream but are distinct from commands.
+function commandLines(stdout: string) {
+  return stdout
+    .trim()
+    .split('\n')
+    .filter(
+      (line) =>
+        !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z tick profile [a-z -]+: \d+ s(?:, exit \d+)?$/.test(
+          line,
+        ),
+    );
 }
 
 test.each([false, true])(
@@ -151,7 +182,7 @@ test.each([false, true])(
     const result = run();
     expect(result.status, result.stderr).toBe(0);
     expect(git(app, 'rev-parse', 'HEAD')).toBe(candidate);
-    const lines = result.stdout.trim().split('\n');
+    const lines = commandLines(result.stdout);
     expect(lines.slice(0, 5)).toEqual([
       'tick previous',
       'update',
@@ -196,6 +227,31 @@ test('the scheduled tick updates a product with a broken compatibility declarati
   ).toBe('.local/share/old-factory');
 });
 
+test('a project file the app cannot load stops the tick and leaves the app update due on the next one', () => {
+  // CI of the next release has not passed, so the app stays where it is.
+  const { home, run } = setup(false, true);
+  const env = { FACTORY_TEST_CONFIG_FAILS: '1' };
+  const first = run(undefined, 0, env);
+  expect(first.status).toBe(1);
+  const lines = commandLines(first.stdout);
+  // The update runs before the project file is read, and nothing runs after it.
+  expect(lines.indexOf('update')).toBeLessThan(
+    lines.indexOf('config previous'),
+  );
+  expect(lines.filter((line) => line.endsWith(' collect'))).toEqual([]);
+  expect(first.stdout).toMatch(
+    /this project's file does not load with the app at [0-9a-f]+; nothing else of this project runs, and the next tick tries the app update again/,
+  );
+  expect(existsSync(join(home, 'app-updated'))).toBe(false);
+  // Well inside the ten-minute interval, the next tick updates again.
+  const second = run(undefined, 0, env);
+  expect(commandLines(second.stdout)).toContain('update');
+  // Once the file loads, the stamp holds the update back again.
+  expect(run().status).toBe(0);
+  expect(existsSync(join(home, 'app-updated'))).toBe(true);
+  expect(commandLines(run().stdout)).not.toContain('update');
+});
+
 test('the collect tick leaves command installation to the installer even with a broken compatibility declaration', () => {
   const { home, run } = setup(false, true, false, true, true);
   const result = run();
@@ -210,7 +266,7 @@ test('updating only the product leaves the current tick running once', () => {
   expect(result.status, result.stderr).toBe(0);
   expect(git(product, 'rev-parse', 'HEAD')).toBe(candidate);
   expect(git(app, 'rev-parse', 'HEAD')).toBe(previous);
-  const lines = result.stdout.trim().split('\n');
+  const lines = commandLines(result.stdout);
   expect(lines.filter((line) => line.startsWith('tick '))).toEqual([
     'tick previous',
   ]);
@@ -228,7 +284,7 @@ test('the tick resumes once when the updater replaces a drifted release at the s
   expect(result.status, result.stderr).toBe(0);
   expect(git(app, 'rev-parse', 'HEAD')).toBe(previous);
   expect(realpathSync(app)).not.toBe(oldRelease);
-  const lines = result.stdout.trim().split('\n');
+  const lines = commandLines(result.stdout);
   expect(lines.filter((line) => line.startsWith('tick '))).toEqual([
     'tick previous',
     'tick previous',
@@ -244,10 +300,93 @@ test('the installed collect tick closes tasks after a host-offline failure', () 
   const { run } = setup(true, false, true);
   const result = run();
   expect(result.status, result.stderr).toBe(0);
-  const lines = result.stdout.trim().split('\n');
+  const lines = commandLines(result.stdout);
   expect(lines.filter((line) => line.includes('host-offline'))).toEqual([
     'candidate host-offline --write',
     expect.stringContaining('the host-offline pass failed'),
   ]);
-  expect(lines.at(-1)).toBe('candidate close-tasks --write');
+  expect(lines.slice(-2)).toEqual([
+    'candidate close-tasks --write',
+    'candidate project collect-finish 1',
+  ]);
+  expect(result.stdout).toMatch(/tick profile host-offline: \d+ s, exit 1/);
+  expect(result.stdout).toMatch(/tick profile close-tasks: \d+ s, exit 0/);
+  expect(result.stdout).toMatch(/tick profile total: \d+ s/);
+});
+
+test('preparation resumes on a newly published app and stops after the shared usage poll', () => {
+  const { app, candidate, run } = setup(true, true);
+  const result = run('prepare');
+  expect(result.status, result.stderr).toBe(0);
+  expect(git(app, 'rev-parse', 'HEAD')).toBe(candidate);
+  expect(result.stdout).toContain('candidate capacity --collect');
+  expect(result.stdout).toContain('candidate watch --watch-job --notify');
+  expect(result.stdout).not.toContain('candidate collect');
+  expect(result.stdout).not.toContain('candidate factory-merge --write');
+});
+
+test('the project work phase runs the product passes without updating or merging the factory', () => {
+  const { run } = setup(true, true);
+  const result = run('work');
+  expect(result.status, result.stderr).toBe(0);
+  expect(commandLines(result.stdout)).toEqual([
+    'tick previous',
+    'previous collect',
+    'previous refresh-workflows --write',
+    'previous auto-queue --write',
+    'previous landed --write',
+    'previous host-offline --write',
+  ]);
+});
+
+test('a paced complete tick still prepares and probes watch health but omits heavy and merge passes', () => {
+  const { run } = setup(true, true);
+  const result = run(undefined, 3);
+  expect(result.status, result.stderr).toBe(0);
+  expect(commandLines(result.stdout).slice(-3)).toEqual([
+    'candidate capacity --collect',
+    'candidate watch --watch-job --notify',
+    'candidate project collect-start',
+  ]);
+});
+
+test('a failed collection reservation stops a complete tick even with an unscoped admission flag', () => {
+  const { run } = setup(true, true);
+  const result = run(undefined, 1, {
+    FACTORY_COLLECT_ADMITTED: '1',
+    FACTORY_TICK_ACCOUNTING: '1',
+  });
+  expect(result.status, result.stderr).toBe(1);
+  expect(commandLines(result.stdout).slice(-3)).toEqual([
+    'candidate capacity --collect',
+    'candidate watch --watch-job --notify',
+    'candidate project collect-start',
+  ]);
+  expect(result.stdout).not.toContain('candidate collect');
+  expect(result.stdout).not.toContain('accounting flag leaked');
+});
+
+test('a scoped, already admitted complete tick skips the reservation and clears the flag before collecting', () => {
+  const { run } = setup(true, true);
+  const result = run(undefined, 1, {
+    FACTORY_PROJECT_ID: 'shop',
+    FACTORY_COLLECT_ADMITTED: '1',
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).not.toContain('project collect-start');
+  expect(result.stdout).not.toContain('admission flag leaked');
+  expect(result.stdout).toContain('candidate collect');
+  expect(result.stdout).toContain('candidate close-tasks --write');
+  expect(result.stdout).not.toContain('project collect-finish');
+});
+
+test('the finish phase runs only factory merge and task closing', () => {
+  const { run } = setup(true, true);
+  const result = run('finish');
+  expect(result.status, result.stderr).toBe(0);
+  expect(commandLines(result.stdout)).toEqual([
+    'tick previous',
+    'previous factory-merge --write',
+    'previous close-tasks --write',
+  ]);
 });

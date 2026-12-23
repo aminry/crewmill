@@ -1,10 +1,10 @@
 // `crewmill onboard` and `crewmill offboard`: put a GitHub project under a factory
 // installation on this Mac, or take it out again. The guide is docs/onboarding.md.
 //
-//   crewmill onboard <owner/repo> --join <installation> [--id <id>] [options]
+//   crewmill onboard <owner/repo> --join <installation> [--id <id>] [--lead <session>] [options]
 //       the project joins an installation that already runs: it is cloned into
-//       its own home, listed in that installation's projects.json, and the
-//       installation's desk becomes its Lead
+//       its own home, listed in that installation's projects.json, and seats
+//       the Lead session selected for that project
 //   crewmill onboard <owner/repo> --new --name <name> [options]
 //       a separate installation of its own (installation.ts), with its dashboard
 //   options:  --dry-run   print the steps and change nothing
@@ -114,7 +114,7 @@ export function realOnboardDeps(scripts: string): OnboardDeps {
   };
 }
 
-const USAGE = `usage: crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--dry-run] [--yes] [--check] [--skip <part>...]
+const USAGE = `usage: crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
        crewmill offboard <id> --join <installation> [--dry-run] [--yes]
        crewmill offboard --new --name <name> [--dry-run] [--yes]
 parts: ${PARTS.join(' ')}`;
@@ -125,6 +125,7 @@ interface Options {
   fresh: boolean;
   name?: string;
   id?: string;
+  lead?: string;
   dryRun: boolean;
   yes: boolean;
   check: boolean;
@@ -153,6 +154,7 @@ function parse(args: string[], onboarding: boolean): Options | string {
       else if (arg === '--new') options.fresh = true;
       else if (arg === '--name') options.name = value();
       else if (arg === '--id' && onboarding) options.id = value();
+      else if (arg === '--lead' && onboarding) options.lead = value();
       else if (arg === '--dry-run') options.dryRun = true;
       else if (arg === '--yes') options.yes = true;
       else if (arg === '--check' && onboarding) options.check = true;
@@ -177,6 +179,9 @@ function parse(args: string[], onboarding: boolean): Options | string {
   if (options.fresh && !options.name) return '--new needs --name <name>';
   if (options.join && options.name) return '--name is for --new';
   if (options.fresh && options.id) return '--id is for --join';
+  if (options.fresh && options.lead) return '--lead is for --join';
+  if (options.lead && !SESSION.test(options.lead))
+    return '--lead needs a Paseo session UUID';
   return options;
 }
 
@@ -194,12 +199,15 @@ const repoName = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
 export const validRepo = (value: string) =>
   value.length <= 140 && repoName.test(value) && !/\/\.{1,2}$/.test(value);
 
+const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 /** The lead of a roster file, or undefined. */
 function leadOf(rosterFile: string): string | undefined {
   try {
-    return /^\| Lead \| ([0-9a-f-]{36}) \|/m.exec(
+    const id = /^\| Lead \| ([0-9a-f-]{36}) \|/m.exec(
       readFileSync(rosterFile, 'utf8'),
     )?.[1];
+    return id && SESSION.test(id) ? id : undefined;
   } catch {
     return undefined;
   }
@@ -370,46 +378,44 @@ function joinSteps(
       return deps.inherit(cli, ['project', 'add', id, repo], env());
     },
   });
-  // The desk is the Lead of the first project, and becomes the Lead of this one.
-  const desk = () => {
-    const first = registry()?.projects[0];
-    return first
-      ? leadOf(join(projectHome(root, first), 'roster.md'))
-      : undefined;
-  };
+  const siblingUsing = (session: string) =>
+    registry()?.projects.find(
+      (other) =>
+        other.id !== id &&
+        leadOf(join(projectHome(root, other), 'roster.md')) === session,
+    );
+  const leadArgs = [
+    '--project',
+    id,
+    'seat',
+    'assign',
+    'lead',
+    options.lead ?? '<session>',
+  ];
   steps.push({
     part: 'seat',
-    title: `the installation's desk is ${id}'s Lead`,
-    command: `${basename(cli)} --project ${id} seat assign lead <desk session>`,
+    title: `${id} has its own Lead session`,
+    command: [basename(cli), ...leadArgs].join(' '),
     done: () => {
-      const wanted = desk();
+      const assigned = leadOf(join(home(), 'roster.md'));
       return (
-        wanted !== undefined && leadOf(join(home(), 'roster.md')) === wanted
+        assigned !== undefined &&
+        (options.lead === undefined || options.lead === assigned) &&
+        !siblingUsing(assigned)
       );
     },
     run: () => {
-      const wanted = desk();
-      if (!wanted)
+      if (!options.lead)
         throw new Refused(
-          "the installation's first project has no Lead in its roster, so there is no desk to share: run `crewmill roster --write` there, or --skip seat",
+          `choose ${id}'s Lead with --lead <session>, or use --skip seat and assign it later`,
         );
-      // Only the owner's shell or the desk itself may seat the desk.
-      const caller = deps.env.PASEO_AGENT_ID;
-      const claimsRole = deps.env.FACTORY_AGENT_ROLE;
-      if ((caller && caller !== wanted) || (!caller && claimsRole))
+      const sibling = siblingUsing(options.lead);
+      if (sibling)
         throw new Refused(
-          "only the owner's shell or the desk may seat the desk: run this there, or --skip seat and assign it later",
+          `that session already leads ${sibling.id}: choose ${id}'s own Lead`,
         );
-      const seatEnv = env();
-      delete seatEnv.PASEO_AGENT_ID;
-      delete seatEnv.FACTORY_AGENT_ROLE;
-      // The assignment makes the project's roster with the desk as its Lead; the
-      // project's reviewers and builders are seated by its own sessions later.
-      return deps.inherit(
-        cli,
-        ['--project', id, 'seat', 'assign', 'lead', wanted],
-        seatEnv,
-      );
+      // The scoped command checks the caller and validates the session's team.
+      return deps.inherit(cli, leadArgs, env());
     },
   });
   return steps;

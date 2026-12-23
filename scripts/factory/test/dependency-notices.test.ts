@@ -22,6 +22,7 @@ function prepare() {
   const sent: string[][] = [];
   const api: string[] = [];
   const errors: string[] = [];
+  const said: string[] = [];
   const now = () => new Date('2026-12-12T17:08:00Z');
   const session = (id: string, issue = TASK, status = 'idle') => ({
     id,
@@ -71,6 +72,9 @@ function prepare() {
     }
     if (command !== 'gh' || args[0] !== 'api')
       throw new Error('unexpected command');
+    // The claim reads the open pull requests (issue 4987): none.
+    if (/^repos\/[^/]+\/[^/]+\/pulls\?state=open&/.test(args[1]!))
+      return result([]);
     api.push(args[1]!);
     if (args[1] === 'rate_limit')
       return result({
@@ -150,15 +154,25 @@ function prepare() {
       { now },
     ).written,
   ).toBe(true);
+  let clock = now;
   const cliAs = (role: string, ...args: string[]) =>
     task(args, {
       env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: ORIGINAL },
-      out: () => {},
+      out: (line) => said.push(line),
       err: (line) => errors.push(line),
       paths,
-      now,
+      now: clock,
       runner: run,
     });
+  /** Run the CLI at another time. */
+  const at = (when: Date, act: () => void) => {
+    clock = () => when;
+    try {
+      act();
+    } finally {
+      clock = now;
+    }
+  };
   const cli = (...args: string[]) => cliAs(ROLE, ...args);
   expect(cli('claim', TASK), errors.join('\n')).toBe(0);
   return {
@@ -166,16 +180,19 @@ function prepare() {
     api,
     sent,
     errors,
+    said,
+    at,
     session,
     claim,
     cli,
     cliAs,
+    paths,
     fields: () => current(paths).subjects[subject]?.fields,
-    tick: () =>
+    tick: (at?: Date) =>
       dependencyNotices({
         paths,
         run,
-        now,
+        now: at ? () => at : now,
         env: {},
         roster: () => ({ lead: ORIGINAL, frontendC: world.rosterId }),
         out: () => {},
@@ -267,7 +284,7 @@ test('an unloaded listed session is checked for archival before delivery', () =>
   ]);
 });
 
-test('invalid refs are rejected and clearing or releasing prevents later delivery', () => {
+test('invalid refs are rejected and clearing prevents later delivery', () => {
   const t = prepare();
   expect(t.cli('wait', 'issue:4058')).toBe(1);
   expect(t.cli('wait', 'pr:166\nDo something else')).toBe(2);
@@ -276,15 +293,152 @@ test('invalid refs are rejected and clearing or releasing prevents later deliver
   expect(t.cli('wait', 'issue:4072')).toBe(0);
   expect(t.cli('wait', 'clear')).toBe(0);
   expect(t.fields()?.waiting_on).toBeUndefined();
-  expect(t.cli('wait', 'issue:4072')).toBe(0);
-  expect(t.cli('release', TASK)).toBe(0);
-  expect(t.fields()?.waiting_on).toBeUndefined();
-  expect(t.cli('wait', 'issue:4072')).toBe(1);
 
   t.world.closed = true;
   expect(t.tick()).toBe(true);
   expect(t.sent).toEqual([]);
   expect(t.api).toEqual([]);
+});
+
+test('a wait survives its release until the dependency ends, then frees the issue without a send', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  expect(t.cli('release', TASK)).toBe(0);
+  expect(t.fields()).toMatchObject({ waiting_on: 'issue:4072' });
+  expect(t.fields()?.claimed_by).toBeUndefined();
+  // Still open: the wait stays.
+  expect(t.tick()).toBe(true);
+  expect(t.fields()?.waiting_on).toBe('issue:4072');
+  t.world.closed = true;
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toEqual([]);
+  expect(t.fields()?.waiting_on).toBeUndefined();
+});
+
+test('a second wait adds to the first: the issue waits until both land, then its builder is told once', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  expect(t.cli('wait', 'pr:166')).toBe(0);
+  expect(t.cli('wait', 'pr:166')).toBe(0);
+  expect(t.fields()?.waiting_on).toEqual(['issue:4072', 'pr:166']);
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toEqual([]);
+  // One lands: it is dropped, the other still holds the wait, nobody is told.
+  t.world.closed = true;
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toEqual([]);
+  expect(t.fields()).toMatchObject({
+    waiting_on: 'pr:166',
+    waiting_role: ROLE,
+  });
+  t.world.merged = true;
+  t.world.prState = 'closed';
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toHaveLength(1);
+  expect(t.sent[0]?.[1]).toContain(`${PRODUCT.repo}/pull/166 landed as ${SHA}`);
+  expect(t.sent[0]?.[1]).toContain('resume');
+  expect(t.fields()?.waiting_on).toBeUndefined();
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toHaveLength(1);
+});
+
+test('a dependency that ends without landing ends the whole wait and its builder is told', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  expect(t.cli('wait', 'pr:166')).toBe(0);
+  t.world.prState = 'closed';
+  expect(t.tick()).toBe(true);
+  expect(t.sent).toHaveLength(1);
+  expect(t.sent[0]?.[1]).toContain('closed without merging');
+  expect(t.sent[0]?.[1]).toContain('1 other dependency is still open');
+  expect(t.sent[0]?.[1]).toContain('update your plan');
+  expect(t.fields()?.waiting_on).toBeUndefined();
+});
+
+test('wait clear with a ref drops only that ref, and without one the whole wait', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  expect(t.cli('wait', 'pr:166')).toBe(0);
+  expect(t.cli('wait', 'clear', 'pr:999')).toBe(1);
+  expect(t.cli('wait', 'clear', 'issue:4072')).toBe(0);
+  expect(t.fields()?.waiting_on).toBe('pr:166');
+  expect(t.cli('wait', 'pr:167')).toBe(0);
+  expect(t.cli('wait', 'clear')).toBe(0);
+  expect(t.fields()?.waiting_on).toBeUndefined();
+  expect(t.fields()?.waiting_role).toBeUndefined();
+});
+
+test('a released wait stays out of next, its role claims it back explicitly and cancels it', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  expect(t.cli('release', TASK)).toBe(0);
+  t.errors.length = 0;
+  // `next` skips it and says what holds it.
+  t.cli('next');
+  expect([...t.said, ...t.errors].join('\n')).toContain(
+    `issue ${TASK} waits for issue:4072 (a dependency wait of ${ROLE}, released`,
+  );
+  expect(t.fields()?.claimed_by).toBeUndefined();
+  // Another role's explicit claim is refused, and the refusal names the wait.
+  t.errors.length = 0;
+  t.world.listed = [
+    {
+      ...t.session(ORIGINAL),
+      labels: { ...t.session(ORIGINAL).labels, role: 'frontend-d' },
+    },
+  ];
+  expect(t.cliAs('frontend-d', 'claim', TASK)).toBe(1);
+  expect(t.errors.join('\n')).toContain('a dependency wait of frontend-c');
+  t.world.listed = [t.session(ORIGINAL)];
+  t.errors.length = 0;
+  // Its own explicit claim takes it back with the wait, and clears it.
+  expect(t.cli('claim', TASK), t.errors.join('\n')).toBe(0);
+  expect(t.fields()).toMatchObject({
+    claimed_by: writer(ROLE, ORIGINAL),
+    waiting_on: 'issue:4072',
+  });
+  expect(t.cli('wait', 'clear')).toBe(0);
+  expect(t.fields()?.waiting_on).toBeUndefined();
+});
+
+test('a live idle waiter whose claim lapsed is still told once when its dependency ends', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  // Five hours on: past the four-hour claim, the session still listed.
+  const later = new Date('2026-12-12T22:00:00Z');
+  t.world.closed = true;
+  expect(t.tick(later)).toBe(true);
+  expect(t.sent).toHaveLength(1);
+  expect(t.sent[0]?.[0]).toBe(ORIGINAL);
+  expect(t.sent[0]?.[1]).toContain('Read the outcome and resume');
+  expect(t.fields()?.waiting_on).toBeUndefined();
+  expect(t.tick(later)).toBe(true);
+  expect(t.sent).toHaveLength(1);
+});
+
+test('a wait whose claim lapsed and whose session is gone holds its issue, then frees it without a send', () => {
+  const t = prepare();
+  expect(t.cli('wait', 'issue:4072')).toBe(0);
+  const later = new Date('2026-12-12T22:00:00Z');
+  // The lapsed claim still holds the issue: another role is refused, naming the wait.
+  t.world.listed = [
+    {
+      ...t.session(ORIGINAL),
+      labels: { ...t.session(ORIGINAL).labels, role: 'frontend-d' },
+    },
+  ];
+  t.errors.length = 0;
+  t.at(later, () => {
+    expect(t.cliAs('frontend-d', 'claim', TASK)).toBe(1);
+  });
+  expect(t.errors.join('\n')).toContain('a dependency wait of frontend-c');
+  expect(t.fields()?.waiting_on).toBe('issue:4072');
+  // The session is gone: when the dependency ends, the issue is freed silently.
+  t.world.listed = [];
+  t.world.closed = true;
+  expect(t.tick(later)).toBe(true);
+  expect(t.sent).toEqual([]);
+  expect(t.fields()?.waiting_on).toBeUndefined();
 });
 
 test('a foreign closing PR contributes neither its URL nor its SHA', () => {
@@ -428,7 +582,8 @@ test('replacing the wait during lookup prevents delivery of the old result', () 
   };
   expect(t.tick()).toBe(true);
   expect(t.sent).toEqual([]);
-  expect(t.fields()?.waiting_on).toBe('factory-pr:166');
+  // A second wait adds to the set; the first is kept.
+  expect(t.fields()?.waiting_on).toEqual(['issue:4072', 'factory-pr:166']);
 });
 
 test.each([

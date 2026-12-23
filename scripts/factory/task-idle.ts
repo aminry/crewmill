@@ -2,24 +2,45 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUNDLE_LABEL } from './bundles.ts';
+import { BUILDER_SEATS } from './builders.ts';
+import {
+  adoptableState,
+  builderBranch,
+  heldByLabel,
+  namedBy,
+} from './claims.ts';
 import { readBundleMembers, readIssue } from './collectors/backlog.ts';
-import { issueCommentsRest } from './collectors/github.ts';
+import { blockFacts, issueCommentsRest, refsOf } from './collectors/github.ts';
 import { verdicts } from './factory-merge.ts';
 import type { FactoryState } from './fold.ts';
+import { issueDecisions } from './issue-decisions.ts';
 import type { Paths } from './log.ts';
+import {
+  readOwnerMarkers,
+  readOwnerPull,
+  withoutOwnerMarkers,
+  withProjectMarker,
+  writeOwnerBody,
+} from './pr-owner-markers.ts';
 import {
   FACTORY,
   G6_APPROVAL,
+  namesTeam,
   PRODUCT,
+  PROJECT,
   TASK_PROJECT,
   ownerOf,
+  ownerProjectOf,
+  pullOfProject,
+  sharedRepository,
 } from './project.ts';
 import type { Roster } from './product.ts';
 import { g5Approved, g6Missing, reviewsOnHead } from './review-facts.ts';
 import type { Runner } from './runner.ts';
 import { HANDOVER_DIR } from './seat-state.ts';
 import { ownerRoleOf, sendToRole } from './send.ts';
-import { record } from './state.ts';
+import { current, record, recordBatch, type Draft } from './state.ts';
+import { factoryPullIssues } from './task-adopt.ts';
 import {
   handoffRefs,
   IDLE_WAKE_MS,
@@ -27,6 +48,7 @@ import {
   writer,
 } from './task-runner.ts';
 import { fixedIssueLines, issuesClosedBy } from '../train/fixed-issues.ts';
+import { recoveryMatches, type PullRecovery } from './pr-recovery-state.ts';
 
 export const CLOSED_NO_PROGRESS = 'the replacement closed without progress';
 export const NO_PROGRESS = 'no progress after a wake: see the handover';
@@ -207,7 +229,7 @@ export function dependenciesClosed(
   });
 }
 
-interface OpenPull {
+export interface OpenPull {
   repo: string;
   number: number;
   head: string | null;
@@ -216,91 +238,219 @@ interface OpenPull {
   owner: string | null;
   role: string | null;
   branch: string;
+  /** The branch it merges into. */
+  base: string;
+  /** A `hold` or `queued` label. */
+  held: boolean;
   refs: string[];
+  /** For a factory pull request, the product issues it names, as `claim` reads them (`factoryPullIssues`). */
+  issues: string[];
+  /** The same less its branch's issue, which only ties a pull request that is `ours` to a slot. */
+  bodyIssues: string[];
+  /** Its `factory-owner-project` line names another project: nothing here is tied to it. */
+  foreign: boolean;
+  /**
+   * Whether its role line and branch may tie it to this project's slot
+   * (pullOfProject): in the factory repository, which every project's seats
+   * open pull requests in, only when its project line names this project
+   * (issue 342).
+   */
+  ours: boolean;
 }
 
-/** One bounded read per repository per recycle pass, shared by sleeping claim decisions. */
+/** Whether labels hold or queue a pull request, including the factory repository's configured hold label. */
+export function isHeldPull(repo: string, labels: unknown): boolean {
+  if (heldByLabel(labels)) return true;
+  if (repo !== FACTORY.repo || !FACTORY.holdLabel || !Array.isArray(labels))
+    return false;
+  return labels.some((label) => {
+    const name =
+      typeof label === 'string'
+        ? label
+        : (label as { name?: unknown } | null)?.name;
+    return name === FACTORY.holdLabel;
+  });
+}
+
+/**
+ * One bounded read per repository per recycle pass, shared by sleeping claim
+ * decisions: the pull requests of a session, its slot or its issue. Its
+ * `factoryNaming` lists the factory pull requests into the factory's base that
+ * name an issue.
+ */
 export function openTaskPulls(run: Runner) {
   const cache = new Map<string, OpenPull[] | null>();
-  return (session: string, slot: string, issue: string): OpenPull[] | null => {
-    const result: OpenPull[] = [];
-    for (const repo of new Set([PRODUCT.repo, FACTORY.repo])) {
-      if (!cache.has(repo)) {
-        const read = run('gh', [
-          'api',
-          `repos/${repo}/pulls?state=open&per_page=100`,
-        ]);
-        try {
-          const rows = read.code === 0 ? JSON.parse(read.stdout) : null;
-          if (!Array.isArray(rows) || rows.length >= 100) return null;
-          const pulls: OpenPull[] = [];
-          for (const row of rows) {
-            // Forks cannot establish ownership through a PR body or branch.
-            if (row?.head?.repo?.full_name !== repo) continue;
-            if (
-              !Number.isSafeInteger(row?.number) ||
-              row.number <= 0 ||
-              typeof row.draft !== 'boolean' ||
-              typeof row.head?.ref !== 'string' ||
-              !Number.isFinite(Date.parse(row.updated_at)) ||
-              (row.body != null && typeof row.body !== 'string')
-            )
-              return null;
-            const body = row.body ?? '';
-            pulls.push({
-              repo,
-              number: row.number,
-              head:
-                typeof row.head.sha === 'string' &&
-                /^[0-9a-f]{40}$/.test(row.head.sha)
-                  ? row.head.sha
-                  : null,
-              draft: row.draft,
-              updated: Date.parse(row.updated_at),
-              owner: ownerOf(body),
-              role: ownerRoleOf(body),
-              branch: row.head.ref,
-              refs: [
-                ...handoffRefs(
-                  body,
-                  repo === PRODUCT.repo ? undefined : PRODUCT.repo,
-                ),
-                ...(repo === PRODUCT.repo
-                  ? issuesClosedBy(body, repo)
-                  : FACTORY.landing
-                    ? fixedIssueLines(body, FACTORY.landing.fixLine)
-                    : []
-                ).map(String),
-              ],
-            });
-          }
-          cache.set(repo, pulls);
-        } catch {
-          return null;
-        } finally {
-          if (!cache.has(repo)) cache.set(repo, null);
+  const readRepo = (repo: string): OpenPull[] | null => {
+    if (!cache.has(repo)) {
+      const read = run('gh', [
+        'api',
+        `repos/${repo}/pulls?state=open&per_page=100`,
+      ]);
+      try {
+        const rows = read.code === 0 ? JSON.parse(read.stdout) : null;
+        if (!Array.isArray(rows) || rows.length >= 100) return null;
+        const pulls: OpenPull[] = [];
+        for (const row of rows) {
+          // Forks cannot establish ownership through a PR body or branch.
+          if (row?.head?.repo?.full_name !== repo) continue;
+          if (
+            !Number.isSafeInteger(row?.number) ||
+            row.number <= 0 ||
+            typeof row.draft !== 'boolean' ||
+            typeof row.head?.ref !== 'string' ||
+            !Number.isFinite(Date.parse(row.updated_at)) ||
+            (row.body != null && typeof row.body !== 'string')
+          )
+            return null;
+          if (row.base != null && typeof row.base?.ref !== 'string')
+            return null;
+          const body = row.body ?? '';
+          const project = ownerProjectOf(body);
+          const ours = pullOfProject(
+            body,
+            PROJECT.team,
+            repo === FACTORY.repo || sharedRepository(),
+          );
+          const refs = new Set<string>([
+            ...handoffRefs(
+              body,
+              repo === PRODUCT.repo ? undefined : PRODUCT.repo,
+            ),
+            ...(repo === PRODUCT.repo ? issuesClosedBy(body, repo) : []).map(
+              String,
+            ),
+            ...(repo === FACTORY.repo && FACTORY.landing
+              ? fixedIssueLines(body, FACTORY.landing.fixLine).map(String)
+              : []),
+          ]);
+          pulls.push({
+            repo,
+            number: row.number,
+            head:
+              typeof row.head.sha === 'string' &&
+              /^[0-9a-f]{40}$/.test(row.head.sha)
+                ? row.head.sha
+                : null,
+            draft: row.draft,
+            updated: Date.parse(row.updated_at),
+            owner: ownerOf(body),
+            role: ownerRoleOf(body),
+            branch: row.head.ref,
+            base: row.base?.ref ?? '',
+            held: isHeldPull(repo, row.labels),
+            refs: [...refs],
+            issues:
+              repo === FACTORY.repo
+                ? factoryPullIssues(body, row.head.ref)
+                : [],
+            bodyIssues: repo === FACTORY.repo ? factoryPullIssues(body) : [],
+            foreign: project !== null && !namesTeam(project, PROJECT.team),
+            ours,
+          });
         }
+        cache.set(repo, pulls);
+      } catch {
+        return null;
+      } finally {
+        if (!cache.has(repo)) cache.set(repo, null);
       }
-      const pulls = cache.get(repo);
+    }
+    return cache.get(repo) ?? null;
+  };
+  const repos = () => [...new Set([PRODUCT.repo, FACTORY.repo])];
+  const read = (
+    session: string,
+    slot: string,
+    issue: string,
+  ): OpenPull[] | null => {
+    const result: OpenPull[] = [];
+    for (const repo of repos()) {
+      const pulls = readRepo(repo);
       if (!pulls) return null;
       result.push(
         ...pulls.filter(
           (pr) =>
             pr.owner === session ||
-            pr.role === slot ||
-            pr.branch.startsWith(`${slot}/`) ||
-            pr.refs.includes(issue),
+            (!pr.foreign &&
+              (pr.refs.includes(issue) ||
+                (pr.ours ? pr.issues : pr.bodyIssues).includes(issue))) ||
+            (pr.ours && (pr.role === slot || pr.branch.startsWith(`${slot}/`))),
         ),
       );
     }
     return result;
   };
+  return Object.assign(read, {
+    factoryNaming: (issue: string): OpenPull[] | null =>
+      readRepo(FACTORY.repo)?.filter(
+        (pr) =>
+          pr.base === FACTORY.base &&
+          pr.issues.includes(issue) &&
+          // Another project's pull request names that project's issues.
+          !pr.foreign,
+      ) ?? null,
+    ownedBy: (session: string): OpenPull[] | null => {
+      const result: OpenPull[] = [];
+      for (const repo of repos()) {
+        const pulls = readRepo(repo);
+        if (!pulls) return null;
+        result.push(...pulls.filter((pr) => pr.owner === session));
+      }
+      return result;
+    },
+    clearOwner: (repo: string, number: number): void => {
+      const pull = cache
+        .get(repo)
+        ?.find((one) => one.repo === repo && one.number === number);
+      if (!pull) return;
+      pull.owner = null;
+      pull.role = null;
+      // The clear stamps this project's line (clearArchivedOwnerPulls).
+      pull.foreign = false;
+      pull.ours = true;
+    },
+  });
+}
+
+/**
+ * Whether the task runner may start a fresh session on an issue, given the
+ * open factory pull requests that name it (`factoryNaming`), and the one the
+ * session adopts. The same rule as `claim`: one on hold, in the
+ * queue, on a branch no builder slot names, or whose owner marker names a
+ * session Paseo still lists (`listed`, closed ones included) holds the issue;
+ * one with no marker or a marker of a session Paseo no longer lists is
+ * adopted. Null when GitHub could not be read.
+ */
+export function factoryPullStart(
+  pulls: readonly OpenPull[] | null,
+  listed: ReadonlySet<string>,
+  recovery?: PullRecovery,
+  live: ReadonlySet<string> = listed,
+): { held: string } | { adopt?: string } | null {
+  if (!pulls) return null;
+  const sorted = [...pulls].sort((a, b) => a.number - b.number);
+  // The recovery of this exact head and owner; a hand-off (issue 505) may
+  // take a live owner's pull request on a branch no builder slot names.
+  const recovered = (pr: OpenPull) =>
+    !!recovery &&
+    recoveryMatches(recovery, pr.repo, pr.number, pr.head, pr.owner);
+  const handedOff = (pr: OpenPull) => recovered(pr) && recovery!.handoff;
+  const holder = sorted.find(
+    (pr) =>
+      pr.held ||
+      (!builderBranch(pr.branch) && !handedOff(pr)) ||
+      (pr.owner !== null &&
+        listed.has(pr.owner) &&
+        !(recovered(pr) && (!live.has(pr.owner) || handedOff(pr)))),
+  );
+  if (holder) return { held: `factory-pr:${holder.number}` };
+  return sorted.length ? { adopt: `factory-pr:${sorted[0]!.number}` } : {};
 }
 
 /**
  * A pull request the state shows G5 has approved and G6 still owes (labels, or
  * the paths it changes): said by name so a builder does not read "G5 approved"
- * as ready to queue (issue 4152). The state is a collector tick old, so the
+ * as ready to queue. The state is a collector tick old, so the
  * caller checks it against the live verdicts and labels first.
  */
 function missingG6Candidate(
@@ -434,7 +584,7 @@ const draftsKey = (pulls: OpenPull[]) =>
 /**
  * Whether open drafts still owe their session the one wake for quiet drafts
  * (`draftWake`): recycle archives a session left behind with drafts open
- * (task-runner.ts leftBehind, issue 4967) only once that wake was sent.
+ * (task-runner.ts leftBehind) only once that wake was sent.
  */
 export function draftWakeOwed(
   pulls: OpenPull[],
@@ -687,6 +837,439 @@ export function releaseTaskClaim(
     },
     { now: deps.now },
   );
+}
+
+/** Release any claim held by an archived session on `issue`, even when `claimed_at` is absent or lapsed. */
+export function releaseArchivedClaim(
+  deps: TaskEffects,
+  slot: string,
+  session: string,
+  issue: string,
+) {
+  const subject = `issue:${issue}`;
+  const holder = writer(slot, session);
+  return record(
+    deps.paths,
+    (state) => {
+      const fields = state.subjects[subject]?.fields;
+      if (fields?.claimed_by !== holder)
+        return { skip: 'the archived session no longer holds this claim' };
+      return {
+        by: 'collector:recycle',
+        op: 'set',
+        subject,
+        fields: {
+          released_claim: holder,
+          claimed_by: null,
+          claimed_at: null,
+          claim_until: null,
+          quiet_retry: null,
+        },
+      };
+    },
+    { now: deps.now },
+  );
+}
+
+const mergedSubjects = (
+  live: FactoryState,
+  state: FactoryState,
+): FactoryState => ({
+  ...live,
+  subjects: { ...state.subjects, ...live.subjects },
+});
+
+export function pullLinkedIssues(
+  repo: string,
+  body: string,
+  branch: string,
+  state: FactoryState,
+): Set<string> {
+  const issues = new Set<string>();
+  const add = (id: string | undefined) => {
+    if (id && isIssueNumber(id)) issues.add(id);
+  };
+  add(/(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(branch)?.[1]);
+  if (repo === PRODUCT.repo) {
+    const refs = namedBy({
+      fields: {
+        ...blockFacts(body),
+        refs: refsOf(body, branch),
+      },
+    });
+    for (const ref of refs) {
+      if (ref.startsWith('issue:')) add(ref.slice('issue:'.length));
+      else if (ref.startsWith('task:')) {
+        const plan = ref.slice('task:'.length);
+        for (const subject of Object.values(state.subjects))
+          if (subject.kind === 'issue' && subject.fields.plan_id === plan)
+            add(subject.id);
+      }
+    }
+    for (const id of issuesClosedBy(body, PRODUCT.repo)) add(String(id));
+    for (const id of handoffRefs(body)) add(id);
+  }
+  if (repo === FACTORY.repo) {
+    for (const id of factoryPullIssues(body, branch)) add(id);
+    for (const id of handoffRefs(body, PRODUCT.repo)) add(id);
+    if (FACTORY.landing)
+      for (const id of fixedIssueLines(body, FACTORY.landing.fixLine))
+        add(String(id));
+  }
+  return issues;
+}
+
+export function pullHeldByDecision(
+  repo: string,
+  number: number,
+  checkIssues: ReadonlySet<string>,
+  state: FactoryState,
+): string | null {
+  const decisions = issueDecisions(state);
+  const prLinks = new Set<string>([`pr:${repo}#${number}`]);
+  if (repo === PRODUCT.repo) prLinks.add(`pr:${number}`);
+  for (const id of checkIssues) {
+    if (decisions.has(id)) return `recorded decision on issue #${id}`;
+    const subject = state.subjects[`issue:${id}`];
+    if (subject?.fields.desk_handoff)
+      return `recorded lead handoff on issue #${id}`;
+    if (subject?.fields.desk_label_owned) return `desk hold on issue #${id}`;
+  }
+  for (const subject of Object.values(state.subjects)) {
+    if (subject.kind !== 'ask' || subject.state !== 'open') continue;
+    if (subject.links.some((link) => prLinks.has(link)))
+      return `open decision ${subject.id} on pull request`;
+    for (const id of checkIssues)
+      if (subject.links.includes(`issue:${id}`))
+        return `open decision ${subject.id} on issue #${id}`;
+  }
+  return null;
+}
+
+/** Preview which open PRs owned by a builder would have their owner markers cleared in dry mode. */
+export function dryClearablePulls(
+  open: readonly OpenPull[] | null | undefined,
+  state: FactoryState,
+  archivedId: string,
+  issue: string | null,
+  skipIssues?: ReadonlySet<string>,
+): string[] {
+  const refs: string[] = [];
+  for (const pr of open ?? []) {
+    if (pr.owner !== archivedId || pr.held || !builderBranch(pr.branch))
+      continue;
+    if (
+      pr.repo === PRODUCT.repo &&
+      pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+    )
+      continue;
+    if (
+      pr.repo === FACTORY.repo &&
+      pr.repo !== PRODUCT.repo &&
+      pr.base !== FACTORY.base
+    )
+      continue;
+    if (pr.repo === PRODUCT.repo) {
+      const collected = state.subjects[`pr:${pr.number}`];
+      if (collected && !adoptableState(collected)) continue;
+    }
+    const linked = new Set<string>(
+      [...pr.refs, ...pr.issues].filter(isIssueNumber),
+    );
+    const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
+      pr.branch,
+    )?.[1];
+    if (branchIssue) linked.add(branchIssue);
+    if (!linked.size && issue !== null && isIssueNumber(issue))
+      linked.add(issue);
+    if (skipIssues && [...linked].some((id) => skipIssues.has(id))) continue;
+    if (pullHeldByDecision(pr.repo, pr.number, linked, state)) continue;
+    refs.push(`${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`);
+  }
+  return refs;
+}
+
+export interface ArchivedPullCleanup {
+  /** Open PRs the archived session owned before clearing. */
+  candidates: OpenPull[];
+  /** Pull request refs (`pr:N` or `factory-pr:N`) whose owner markers were confirmed cleared. */
+  cleared: Set<string>;
+  /** Pull request refs left untouched because of a hold label, queue state, or recorded decision. */
+  held: Set<string>;
+}
+
+/**
+ * After archiving a builder session, clear its owner markers on any open PR it
+ * still owns (both product and factory repositories) so the next session can
+ * adopt it, and release any claim the archived session held on its issue(s).
+ * Runs each fresh GitHub GET, hold check, PATCH and fold write under the state
+ * lock (`recordBatch`) so concurrent `adoptPull` operations serialize cleanly.
+ * Leaves held PRs (`hold` / `queued` / factory hold label, non-adoptable state,
+ * or recorded lead/owner decision on the issue) and PRs owned by any other
+ * session untouched (issue 314).
+ */
+export function clearArchivedOwnerPulls(
+  deps: TaskEffects,
+  state: FactoryState,
+  slot: string,
+  archivedId: string,
+  issue: string | null,
+  readPulls: ReturnType<typeof openTaskPulls>,
+  skipIssues?: ReadonlySet<string>,
+): ArchivedPullCleanup {
+  const short = archivedId.slice(0, 8);
+  const owned = readPulls.ownedBy(archivedId);
+  const cleared = new Set<string>();
+  const held = new Set<string>();
+  if (!owned) {
+    deps.out(
+      `could not read open pull requests after archiving ${slot} (${short}): any open pull request keeps its owner marker`,
+    );
+    return { candidates: [], cleared, held };
+  }
+  const candidates = owned.map((pr) => ({ ...pr }));
+  const clearedIssues = new Set<string>();
+  const heldIssues = new Set<string>();
+  const addHeld = (issues: Iterable<string>) => {
+    for (const id of issues) if (isIssueNumber(id)) heldIssues.add(id);
+  };
+  for (const pr of candidates) {
+    const ref = `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+    if (pr.held) {
+      held.add(ref);
+      addHeld([...pr.refs, ...pr.issues]);
+      const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
+        pr.branch,
+      )?.[1];
+      if (branchIssue) heldIssues.add(branchIssue);
+      deps.out(`kept owner markers on ${ref}: pull request is held`);
+      continue;
+    }
+    if (
+      !builderBranch(pr.branch) ||
+      (pr.repo === FACTORY.repo &&
+        pr.repo !== PRODUCT.repo &&
+        pr.base !== FACTORY.base) ||
+      (pr.repo === PRODUCT.repo &&
+        pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix))
+    )
+      continue;
+    if (skipIssues?.size) {
+      const preLinked = new Set<string>(
+        [...pr.refs, ...pr.issues].filter(isIssueNumber),
+      );
+      const preBranchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
+        pr.branch,
+      )?.[1];
+      if (preBranchIssue) preLinked.add(preBranchIssue);
+      if (!preLinked.size && issue !== null && isIssueNumber(issue))
+        preLinked.add(issue);
+      const preSkipped = [...preLinked].find((id) => skipIssues.has(id));
+      if (preSkipped) {
+        held.add(ref);
+        addHeld(preLinked);
+        deps.out(
+          `kept owner markers on ${ref}: issue #${preSkipped} was already resumed once and waits for the lead`,
+        );
+        continue;
+      }
+    }
+
+    const path = `repos/${pr.repo}/pulls/${pr.number}`;
+    let foundIssues = new Set<string>();
+    const outcome = recordBatch(
+      deps.paths,
+      (fold) => {
+        const latest = mergedSubjects(fold, state);
+        if (pr.repo === PRODUCT.repo) {
+          const collected = latest.subjects[`pr:${pr.number}`];
+          if (collected && !adoptableState(collected)) {
+            held.add(ref);
+            addHeld([...pr.refs, ...pr.issues]);
+            return {
+              skip: `pull request is not adoptable (${collected.state ?? 'held'})`,
+            };
+          }
+        }
+        const freshPull = readOwnerPull(deps.run, path);
+        if (
+          freshPull?.number !== pr.number ||
+          freshPull.state !== 'open' ||
+          freshPull.head?.repo?.full_name !== pr.repo ||
+          typeof freshPull.head?.ref !== 'string' ||
+          !builderBranch(freshPull.head.ref) ||
+          (pr.repo === FACTORY.repo &&
+            pr.repo !== PRODUCT.repo &&
+            freshPull.base?.ref !== FACTORY.base) ||
+          (pr.repo === PRODUCT.repo &&
+            freshPull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix)) ||
+          !Array.isArray(freshPull.labels) ||
+          typeof freshPull.body !== 'string'
+        )
+          return { skip: 'pull request changed or could not be verified' };
+        if (isHeldPull(pr.repo, freshPull.labels)) {
+          held.add(ref);
+          addHeld(
+            pullLinkedIssues(
+              pr.repo,
+              freshPull.body,
+              freshPull.head.ref,
+              latest,
+            ),
+          );
+          return { skip: 'pull request is held' };
+        }
+        const markers = readOwnerMarkers(freshPull.body);
+        if (markers.malformed) return { skip: 'owner markers are malformed' };
+        if (markers.owner !== archivedId) return { skip: 'owner changed' };
+        if (
+          markers.project !== undefined &&
+          !namesTeam(markers.project, PROJECT.team)
+        )
+          return { skip: 'another project' };
+        if (
+          markers.role !== undefined &&
+          !BUILDER_SEATS.some((seat) => seat.role === markers.role)
+        )
+          return { skip: 'non-builder role marker' };
+
+        const prIssues = pullLinkedIssues(
+          pr.repo,
+          freshPull.body,
+          freshPull.head.ref,
+          latest,
+        );
+        const checkIssues = new Set(prIssues);
+        if (!checkIssues.size && issue !== null && isIssueNumber(issue))
+          checkIssues.add(issue);
+        const skippedIssue = skipIssues
+          ? [...checkIssues].find((id) => skipIssues.has(id))
+          : undefined;
+        if (skippedIssue) {
+          held.add(ref);
+          addHeld(checkIssues);
+          return {
+            skip: `issue #${skippedIssue} was already resumed once and waits for the lead`,
+          };
+        }
+        const decisionHold = pullHeldByDecision(
+          pr.repo,
+          pr.number,
+          checkIssues,
+          latest,
+        );
+        if (decisionHold) {
+          held.add(ref);
+          addHeld(checkIssues);
+          return { skip: decisionHold };
+        }
+
+        // The archived session was this project's, so a body from before the
+        // project line gets it, for the session that adopts it (issue 342).
+        const clearedBody = withProjectMarker(
+          withoutOwnerMarkers(freshPull.body),
+          PROJECT.team,
+        );
+        const verify = readOwnerMarkers(clearedBody);
+        if (
+          verify.malformed ||
+          verify.owner !== undefined ||
+          verify.role !== undefined ||
+          !namesTeam(verify.project, PROJECT.team)
+        )
+          return { refuse: `could not clear owner markers on ${ref}` };
+
+        foundIssues = prIssues;
+        const drafts: Draft[] =
+          pr.repo === PRODUCT.repo &&
+          fold.subjects[`pr:${pr.number}`]?.fields.owner === archivedId
+            ? [
+                {
+                  by: 'collector:recycle',
+                  op: 'set',
+                  subject: `pr:${pr.number}`,
+                  fields: { owner: null, owner_role: null },
+                  note: `cleared owner markers after archiving ${slot} (${short})`,
+                },
+              ]
+            : [];
+        return {
+          drafts,
+          beforeWrite: () => {
+            const updated = writeOwnerBody(deps.run, path, clearedBody);
+            if (
+              updated?.number !== pr.number ||
+              updated.state !== 'open' ||
+              (updated.body ?? '') !== clearedBody
+            )
+              return `GitHub did not confirm clearing owner markers on ${ref}`;
+          },
+        };
+      },
+      { now: deps.now },
+    );
+
+    if (outcome.written) {
+      cleared.add(ref);
+      readPulls.clearOwner(pr.repo, pr.number);
+      for (const id of foundIssues) clearedIssues.add(id);
+      if (pr.repo === PRODUCT.repo) {
+        const localPr = state.subjects[`pr:${pr.number}`];
+        if (localPr?.fields.owner === archivedId) {
+          const nextFields = { ...localPr.fields };
+          delete nextFields.owner;
+          delete nextFields.owner_role;
+          localPr.fields = nextFields;
+        }
+      }
+      deps.out(
+        `cleared owner markers on ${ref} (was ${short}) so a fresh session can adopt it`,
+      );
+    } else if (outcome.refused) {
+      deps.out(`FAILED: ${slot}: ${outcome.reason}`);
+    } else if (
+      outcome.reason !== 'owner changed' &&
+      outcome.reason !== 'non-builder role marker'
+    ) {
+      deps.out(`kept owner markers on ${ref}: ${outcome.reason}`);
+    }
+  }
+
+  const holder = writer(slot, archivedId);
+  const issuesToRelease = new Set<string>(clearedIssues);
+  if (issue !== null && isIssueNumber(issue) && !heldIssues.has(issue))
+    issuesToRelease.add(issue);
+  for (const subject of Object.values(current(deps.paths).subjects))
+    if (
+      subject.kind === 'issue' &&
+      subject.fields.claimed_by === holder &&
+      !heldIssues.has(subject.id)
+    )
+      issuesToRelease.add(subject.id);
+
+  for (const id of issuesToRelease) {
+    const release = releaseArchivedClaim(deps, slot, archivedId, id);
+    if (release.written) {
+      deps.out(`released ${slot} (${short}) claim on issue ${id}`);
+      const localIssue = state.subjects[`issue:${id}`];
+      if (localIssue?.fields.claimed_by === holder) {
+        const nextFields: Record<string, unknown> = {
+          ...localIssue.fields,
+          released_claim: holder,
+        };
+        delete nextFields.claimed_by;
+        delete nextFields.claimed_at;
+        delete nextFields.claim_until;
+        delete nextFields.quiet_retry;
+        localIssue.fields = nextFields;
+      }
+    } else if (release.refused) {
+      deps.out(
+        `FAILED: ${slot}: could not release the archived session's claim on issue ${id}`,
+      );
+    }
+  }
+  return { candidates, cleared, held };
 }
 
 export function tellTaskDesk(

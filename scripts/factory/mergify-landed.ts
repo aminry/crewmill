@@ -10,7 +10,7 @@
 //      main from it is to be reverted within 15 minutes. Nobody else is told: a
 //      landing with no builder owner (the lead's, the owner's, a role the factory
 //      does not know) or whose builder has no live session is only logged
-//      (product #3501: the lead is the owner's desk). A send that failed is
+//      (the lead is the owner's desk). A send that failed is
 //      tried again on the next pass;
 //   4. last, comments on it with the full commit SHA and the marker above.
 // Dry unless `--write`; `mergify-landed.off` in the factory home stops every
@@ -20,7 +20,8 @@
 // pull requests are read page by page back to the moment MERGE_QUEUE became
 // `mergify`, so a pass that was held (the off switch, a sleeping host, the rate
 // limit) loses no landing.
-import { PRODUCT } from './project.ts';
+import { namesThisProject, ownerOf, PRODUCT } from './project.ts';
+import { foreignHead, ownerReadable, type HeadOf } from './pr-owner-markers.ts';
 import type { LandingInput, LandingPolicy } from './mergify-hook.ts';
 import {
   appendFileSync,
@@ -48,7 +49,7 @@ import { fixedIssues } from '../train/fixed-issues.ts';
 
 export const REPO = PRODUCT.repo;
 export const MERGE_BOT = PRODUCT.mergeQueue.bot;
-/** Train log issue holding JSON landed records (issue 839, product #2242). */
+/** Train log issue holding JSON landed records. */
 export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue;
 /** Closed pull requests per page, newest update first. */
 export const CLOSED_PAGE = 50;
@@ -112,8 +113,8 @@ export interface LandedDeps {
    * when the role has no live session (the landing is only logged).
    */
   notify: (role: string, message: string) => boolean | 'absent';
-  /** The role the factory recorded as the pull request's owner (the fold's `pr:N`), if any. */
-  recordedOwner?: (number: number) => string | null;
+  /** The role of the pull request's owner session (sessionOwner), if any. */
+  recordedOwner?: (number: number, pull: object) => string | null;
   describe: (input: LandingInput) => LandingPolicy | null;
 }
 
@@ -129,24 +130,65 @@ function builderName(name: string | null | undefined): string | null {
 }
 
 /**
- * The builder that owns a landing: the role the factory recorded for it (the
- * `factory-owner` session's role), else its `factory-owner-role` line, else the role its
- * branch is named for (`platform/...`), as the collector reads an owner
- * (collectors/github.ts). Only a builder: the lead, a gate, a role the factory
- * does not know, or none is nobody's notice.
+ * The builder a pull request's `factory-owner-role` line names, else the one
+ * its branch is named for (`platform/...`), whichever project's it is.
  */
-export function landingOwner(
-  pull: { body?: string | null; head?: { ref?: string } | null },
-  recorded?: string | null,
-): string | null {
+export function namedBuilder(pull: {
+  body?: string | null;
+  head?: { ref?: string } | null;
+}): string | null {
   for (const name of [
-    recorded,
     ownerRoleOf(pull.body ?? ''),
     pull.head?.ref?.split('/')[0],
   ]) {
     const builder = builderName(name);
     if (builder) return builder;
   }
+  return null;
+}
+
+/**
+ * The builder that owns a landing: the role the factory recorded for it (the
+ * `factory-owner` session's role), else, on a body that names this project
+ * (`factory-owner-project`), its `factory-owner-role` line, else the role its
+ * branch is named for (`platform/...`), as the collector reads an owner
+ * (collectors/github.ts). Only a builder: the lead, a gate, a role the factory
+ * does not know, or none is nobody's notice, and so is another project's pull
+ * request, whose builders have the same role names (issue 342).
+ */
+export function landingOwner(
+  pull: { body?: string | null; head?: { ref?: string } | null },
+  recorded?: string | null,
+): string | null {
+  // A fork names no owner (ownerReadable): only what the factory recorded.
+  const read = ownerReadable(pull, PRODUCT.repo);
+  return (
+    builderName(recorded) ??
+    (namesThisProject(read.body) ? namedBuilder(read) : null)
+  );
+}
+
+/**
+ * The builder role of a pull request's owner session, for landingOwner: the
+ * role the collector recorded for its `factory-owner` session (the fold's
+ * `pr:N` role, which only this project's roster sessions give), else the role
+ * the current roster gives the session its body names. Never a role the
+ * collector read from a role line or branch: landingOwner reads those from the
+ * body itself, on a pull request of this project only (issue 342).
+ */
+export function sessionOwner(
+  subject: { role?: string | null } | undefined,
+  roster: Roster | null,
+  pull: object | null | undefined,
+): string | null {
+  // No session owns a fork, whatever the state or its body says.
+  if (foreignHead(pull, PRODUCT.repo)) return null;
+  const recorded = builderName(subject?.role);
+  if (recorded) return recorded;
+  const owner = ownerOf((pull as HeadOf | null | undefined)?.body);
+  if (!owner || !roster) return null;
+  for (const key of BUILDER_ROLES)
+    if (roster[key] === owner) return ROLE_LABEL[key] ?? null;
   return null;
 }
 
@@ -188,12 +230,34 @@ export function tellLiveSession(
   const sent = run('paseo', [
     'send',
     id,
-    deskTag(role, process.env) + message,
+    deskTag(key, process.env) + message,
     '--behavior',
     behavior,
     '--no-wait',
   ]);
   return sent.code === 0;
+}
+
+/**
+ * Tells a pull request's owner a line: the live session of the builder that
+ * owns it (landingOwner, with sessionOwner for its `factory-owner` session),
+ * which must be the session its body names when it names one. A pull request
+ * of another project, or of nobody here, is `absent` (issue 342).
+ */
+export function tellPullOwner(
+  run: Runner,
+  roster: Roster | null,
+  pull: { body?: string | null; head?: { ref?: string } | null },
+  message: string,
+  behavior: 'queue' | 'steer',
+): boolean | 'absent' {
+  const read = ownerReadable(pull, PRODUCT.repo);
+  const role = landingOwner(read, sessionOwner(undefined, roster, pull));
+  return role
+    ? tellLiveSession(run, roster, role, message, behavior, {
+        session: ownerOf(read.body) ?? undefined,
+      })
+    : 'absent';
 }
 
 /** Tells the session named by a factory PR, using the same live-builder checks. */
@@ -509,7 +573,7 @@ export function mergifyLanded(deps: LandedDeps): {
     const { name, notice } = policy;
     const did: string[] = [];
     let ok = true;
-    // Only a landing on main fixes issues in the product backlog (issue 2562).
+    // Only a landing on main fixes issues in the product backlog.
     if (onMain) {
       for (const issue of fixedIssues(body)) {
         const result = closeFixed(run, issue, number, sha, write);
@@ -557,7 +621,7 @@ export function mergifyLanded(deps: LandedDeps): {
         }
       }
     }
-    // The train log issue (#839) records main landings as JSON, once (product #2242).
+    // The train log issue records main landings as JSON, once.
     if (
       onMain &&
       policy.trainRecord &&
@@ -598,9 +662,9 @@ export function mergifyLanded(deps: LandedDeps): {
     } else if (!state.announced.includes(number)) {
       // Only the owning builder's live session is told: it owns the 15-minute
       // revert. The lead is the owner's desk and is never told of a landing
-      // (product #3501, after issue 2633); a landing nobody can be told of
+      //; a landing nobody can be told of
       // is in the release log and the comment below, and on the dashboard.
-      const owner = landingOwner(pull, deps.recordedOwner?.(number));
+      const owner = landingOwner(pull, deps.recordedOwner?.(number, pull));
       const told = state.told[number] ?? [];
       let missed = false;
       let note: string;

@@ -1,5 +1,5 @@
 // Passkey answering and device registration for the tailnet dashboard
-// (product #2603, G6 rulings A/B/C and build conditions V1-V5).
+// (G6 rulings A/B/C and build conditions V1-V5).
 // Loaded ONLY on the tailnet listener; never loaded on 127.0.0.1:8796.
 
 const DEVICE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -79,7 +79,64 @@ function setCardBusy(card, busy) {
   for (const el of card.querySelectorAll('button, input')) el.disabled = busy;
 }
 
-async function answerAsk(card, answer) {
+function showConfirm(card, answer, label, answerText, focus = true) {
+  const controls = card.querySelector('.ask-controls');
+  const confirmBox = card.querySelector('.ask-confirm');
+  const choiceEl = card.querySelector('.ask-confirm-choice');
+  const noteEl = card.querySelector('.ask-confirm-note');
+  const noteInput = card.querySelector('.ask-note');
+  const status = card.querySelector('.ask-status');
+  if (!confirmBox || !choiceEl) return;
+  card.dataset.pendingAnswer = answer;
+  if (answerText !== undefined) card.dataset.pendingText = answerText;
+  else delete card.dataset.pendingText;
+  card.dataset.pendingLabel = label;
+  choiceEl.textContent = label;
+  const note =
+    noteInput instanceof window.HTMLInputElement ? noteInput.value.trim() : '';
+  if (noteEl) {
+    if (note) {
+      noteEl.textContent = `Note: ${note}`;
+      noteEl.hidden = false;
+    } else {
+      noteEl.textContent = '';
+      noteEl.hidden = true;
+    }
+  }
+  if (controls instanceof window.HTMLElement) controls.hidden = true;
+  confirmBox.hidden = false;
+  if (status) status.textContent = '';
+  if (focus) {
+    const submitBtn = confirmBox.querySelector('.ask-confirm-submit');
+    if (submitBtn instanceof window.HTMLButtonElement) submitBtn.focus();
+  }
+}
+
+function cancelConfirm(card) {
+  delete card.dataset.pendingAnswer;
+  delete card.dataset.pendingText;
+  delete card.dataset.pendingLabel;
+  const controls = card.querySelector('.ask-controls');
+  const confirmBox = card.querySelector('.ask-confirm');
+  const status = card.querySelector('.ask-status');
+  if (confirmBox instanceof window.HTMLElement) confirmBox.hidden = true;
+  if (controls instanceof window.HTMLElement) controls.hidden = false;
+  if (status) status.textContent = '';
+}
+
+function restoreConfirmViews() {
+  const brief = document.getElementById('view-brief');
+  if (!brief) return;
+  for (const card of brief.querySelectorAll('article.ask[data-ask-slug]')) {
+    const answer = card.dataset.pendingAnswer;
+    const label = card.dataset.pendingLabel;
+    if (!answer || !label) continue;
+    const answerText = card.dataset.pendingText;
+    showConfirm(card, answer, label, answerText, false);
+  }
+}
+
+async function answerAsk(card, answer, answerText) {
   const slug = card.dataset.askSlug;
   const status = card.querySelector('.ask-status');
   const noteInput = card.querySelector('.ask-note');
@@ -98,12 +155,14 @@ async function answerAsk(card, answer) {
   }
   setCardBusy(card, true);
   if (status) status.textContent = 'Requesting passkey challenge...';
+  const payload = {
+    ask: slug,
+    answer,
+    ...(answerText !== undefined ? { answer_text: answerText } : {}),
+    note,
+  };
   try {
-    const ch = await postJson(withProject('/api/ask/challenge'), {
-      ask: slug,
-      answer,
-      note,
-    });
+    const ch = await postJson(withProject('/api/ask/challenge'), payload);
     if (!ch.ok) {
       if (status)
         status.textContent = ch.data.error || `Refused (${ch.status}).`;
@@ -114,9 +173,7 @@ async function answerAsk(card, answer) {
     const assertion = await requestAssertion(ch.data);
     if (status) status.textContent = 'Verifying...';
     const res = await postJson(withProject('/api/ask/answer'), {
-      ask: slug,
-      answer,
-      note,
+      ...payload,
       nonce: ch.data.nonce,
       assertion,
     });
@@ -127,9 +184,14 @@ async function answerAsk(card, answer) {
       return;
     }
     if (status) status.textContent = 'Answered.';
+    delete card.dataset.pendingAnswer;
+    delete card.dataset.pendingText;
+    delete card.dataset.pendingLabel;
     if (noteInput) noteInput.value = '';
     const textInput = card.querySelector('.ask-text');
     if (textInput) textInput.value = '';
+    const otherInput = card.querySelector('.ask-other-text');
+    if (otherInput) otherInput.value = '';
     // Ask client.js to pull fresh views right away if SSE hasn't delivered yet.
     window.dispatchEvent(new window.CustomEvent('factory:refresh'));
   } catch (err) {
@@ -148,19 +210,69 @@ function wireBrief() {
   brief.addEventListener('click', (event) => {
     const target = event.target;
     if (!(target instanceof window.Element)) return;
+    const card = target.closest('article.ask[data-ask-slug]');
+    if (!(card instanceof window.HTMLElement)) return;
+    const backBtn = target.closest('button.ask-confirm-back');
+    if (backBtn instanceof window.HTMLButtonElement) {
+      cancelConfirm(card);
+      return;
+    }
+    const submitBtn = target.closest('button.ask-confirm-submit');
+    if (submitBtn instanceof window.HTMLButtonElement) {
+      const answer = card.dataset.pendingAnswer || '';
+      const answerText = card.dataset.pendingText;
+      void answerAsk(card, answer, answerText);
+      return;
+    }
     const btn = target.closest('button.option-btn');
     if (!(btn instanceof window.HTMLButtonElement)) return;
-    const card = btn.closest('article.ask[data-ask-slug]');
-    if (!(card instanceof window.HTMLElement)) return;
-    let answer;
+    const status = card.querySelector('.ask-status');
+    if (btn.dataset.answerOther === 'true') {
+      const input = card.querySelector('.ask-other-text');
+      const text =
+        input instanceof window.HTMLInputElement ? input.value.trim() : '';
+      if (!text) {
+        if (status) status.textContent = 'Enter your answer first.';
+        if (input instanceof window.HTMLInputElement) input.focus();
+        return;
+      }
+      showConfirm(card, 'other', `Other: ${text}`, text);
+      return;
+    }
     if (btn.dataset.answerText === 'true') {
       const input = card.querySelector('.ask-text');
-      answer = input instanceof window.HTMLInputElement ? input.value : '';
-    } else {
-      answer = btn.dataset.optionId || '';
+      const value = input instanceof window.HTMLInputElement ? input.value : '';
+      if (!value.trim()) {
+        if (status) status.textContent = 'Enter an answer first.';
+        if (input instanceof window.HTMLInputElement) input.focus();
+        return;
+      }
+      showConfirm(card, value, value.trim());
+      return;
     }
-    void answerAsk(card, answer);
+    const answer = btn.dataset.optionId || '';
+    const label =
+      btn.dataset.optionLabel ||
+      btn.querySelector('.option-label')?.textContent?.trim() ||
+      answer;
+    if (!answer) return;
+    showConfirm(card, answer, label);
   });
+  brief.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    const target = event.target;
+    if (!(target instanceof window.HTMLInputElement)) return;
+    const card = target.closest('article.ask[data-ask-slug]');
+    if (!(card instanceof window.HTMLElement)) return;
+    if (target.classList.contains('ask-other-text')) {
+      event.preventDefault();
+      card.querySelector('button.ask-other-btn')?.click();
+    } else if (target.classList.contains('ask-text')) {
+      event.preventDefault();
+      card.querySelector('button[data-answer-text="true"]')?.click();
+    }
+  });
+  window.addEventListener('factory:brief-updated', restoreConfirmViews);
 }
 
 async function createPasskey(device, rpId) {

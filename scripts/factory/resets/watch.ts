@@ -3,21 +3,49 @@
 // only from fixed words, subject IDs (their patterns allow nothing else),
 // numbers and the state name, never a title, note, reason or collector error:
 // these lines reach a model (G6 condition 6).
-import { carriedFrom, g5Approved, g6Missing } from '../review-facts.ts';
+import {
+  carriedFrom,
+  g5Approved,
+  g5Needed,
+  g6Missing,
+} from '../review-facts.ts';
+import type { CompiledReviewPolicy } from '../review-policy.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isRetiredRole } from '../schema.ts';
+import { approvedConflict } from '../pr-recovery-state.ts';
+import { limitFor, priorityPull } from '../priority-labels.ts';
+import { CHECKS_NUDGE_MS, checksWait } from '../check-request.ts';
 import { trainOrder } from '../landings.ts';
 import { liveClaim, seatProblems } from '../claims.ts';
 import { BUILDERS } from '../builders.ts';
 import type { FactoryState, SubjectState } from '../fold.ts';
 import { RESUME_TAKES_MIN } from '../limit-resume.ts';
 import { parseSubject } from '../schema.ts';
-import { MAX_REVIEWS_PER_ROLE } from '../review-request.ts';
+import {
+  CHECK_REQUEST,
+  REVIEW_POLICY,
+  REVIEW_SESSION_LIMITS,
+} from '../project.ts';
+import type {
+  CheckRequestSettings,
+  ReviewSessionSettings,
+} from '../project-types.ts';
+import {
+  observationDeadline,
+  type CollectSchedule,
+} from '../collect-schedule.ts';
 
 const MINUTE = 60_000;
 export const READY_WAIT_MIN = 30;
 export const REVIEW_WAIT_MIN = 120;
+/**
+ * A ready head whose owed review nobody asked for is asked by the factory
+ * after this long (`review-ready`): once its Self-check is complete, or when
+ * only the head line is missing, which it fixes. Past REVIEW_WAIT_MIN the
+ * review is asked whatever the Self-check says (`review-waiting`).
+ */
+export const REVIEW_GRACE_MIN = 10;
 
 /** A pull request the scheduler blocked is the owner's to fix for this long; past it the line stops. */
 export const PR_BLOCKED_MAX_MIN = 180;
@@ -26,8 +54,14 @@ export const ASK_MAX_MIN = 120;
 export const HEARTBEAT_MAX_MIN = 10;
 /** A GitHub collector that has been failing this long is said, whatever the state holds. */
 export const COLLECTOR_FAILING_MIN = 30;
-/** A train PR green and unmerged this long needs its owner told (HT252 sat 23 minutes, 2026-12-02). */
-export const GREEN_UNMERGED_MIN = 5;
+/**
+ * A train PR green and unmerged this long needs its owner told (HT252 sat 23
+ * minutes, 2026-12-02). Mergify takes several minutes to land a green train:
+ * the 15 green trains the event logs saw from 2026-12-19 to 12-23 closed 2.6
+ * to 9.4 minutes after their last check, most of them in 7 to 9. At 5 minutes
+ * the line fired for trains about to land (issue 505).
+ */
+export const GREEN_UNMERGED_MIN = 15;
 /** A train whose checks run this long without finishing is stalled; one with no check run at all, this long. */
 export const CI_STALLED_MIN = 45;
 export const NO_CI_STALLED_MIN = 10;
@@ -43,6 +77,35 @@ const minutes = (from: string | null, now: number) =>
 /** A subject key that is safe to print: a known kind and an ID of its pattern. */
 const safe = (key: string) =>
   typeof parseSubject(key) !== 'string' || key === 'smoke:production';
+
+/** The reason a landing job health report may print: a short `[a-z0-9-]` token. */
+const LANDING_REASON = /^[a-z][a-z0-9-]{0,39}$(?![\s\S])/;
+
+/**
+ * The product's landing job reported it cannot read its history or has not
+ * deployed for too long. Its reason is in the line, so a new reason is a new
+ * notice; its age runs from the hook's `since` (kept as `failing_since`),
+ * else from when the factory saw it fail.
+ */
+function landingHealthLine(
+  key: string,
+  subject: FactoryState['subjects'][string],
+  waited: number,
+  at: number,
+) {
+  const reason = subject.fields.landing_reason;
+  const since = subject.fields.failing_since;
+  const from = typeof since === 'string' ? Date.parse(since) : NaN;
+  const age =
+    Number.isFinite(from) && from <= at
+      ? Math.floor((at - from) / MINUTE)
+      : waited;
+  return `ACTION landing-health-red ${key} ${
+    typeof reason === 'string' && LANDING_REASON.test(reason)
+      ? reason
+      : 'unknown'
+  } ${age}`;
+}
 
 /** What a red train's line may carry from the state file: fixed-charset job names, a run number. */
 const JOB_TOKEN = /^[A-Za-z0-9._/()-]{1,50}$/;
@@ -151,6 +214,14 @@ export function watchLines(
   stopped: ReadonlySet<string> = new Set(),
   reviewRollout = false,
   frozenAt: string | null = null,
+  collectTickCeilingMs: () => number | undefined = () => undefined,
+  reviewLimits: Pick<
+    ReviewSessionSettings,
+    'g5' | 'g6'
+  > = REVIEW_SESSION_LIMITS,
+  collectSchedule?: CollectSchedule,
+  reviewPolicy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
 ): string[] {
   const at = now.getTime();
   const lines: string[] = [];
@@ -161,35 +232,60 @@ export function watchLines(
 
   for (const [key, subject] of subjects) {
     const waited = minutes(subject.since, at);
+    // A priority pull request waits at most PRIORITY_CEILING_MIN in any
+    // state before the factory acts (issue 505, item 8).
+    const pullLabels: unknown[] =
+      subject.kind === 'pr' && Array.isArray(subject.fields.labels)
+        ? subject.fields.labels
+        : [];
     if (
       subject.kind === 'pr' &&
       (subject.state === 'ready' || subject.state === 'queued') &&
       slotFree &&
-      waited >= READY_WAIT_MIN
+      waited >= limitFor(pullLabels, READY_WAIT_MIN)
     )
       lines.push(`ACTION pr-waiting ${key} ${subject.state} ${waited}`);
     if (
       /^pr:[1-9]\d{0,9}$/.test(key) &&
-      !DONE_PR.has(subject.state ?? '') &&
-      subject.state !== 'blocked' &&
-      subject.fields.draft === false &&
-      typeof subject.fields.train !== 'string' &&
-      subject.sha &&
-      /^[0-9a-f]{40}$/.test(subject.sha) &&
-      (g5Approved(subject) ||
-        subject.state === 'queued' ||
-        (Array.isArray(subject.fields.labels) &&
-          subject.fields.labels.includes('queued'))) &&
-      Array.isArray(subject.fields.queueBlockers) &&
-      subject.fields.queueBlockers.length === 1 &&
-      subject.fields.queueBlockers[0] === 'conflict'
+      approvedConflict(subject, reviewPolicy)
     )
       lines.push(`ACTION pr-conflict ${key} ${subject.sha} 0`);
     // G5 approved this head and the pull request needs G6, by its labels or by
     // the paths it changes (the product's own rule): request G6 now. Waiting
     // out REVIEW_WAIT_MIN, or skipping a queued pull request, left two ready
-    // pull requests waiting in Mergify's queue for hours (issue 4152).
+    // pull requests waiting in Mergify's queue for hours.
+    // Under a check request, a head nobody asked checks for, or whose
+    // requested checks have not passed, has no review to ask: its owner's
+    // next step is the request, and a stall is said to the owner, not the lead.
+    const checks =
+      /^pr:[1-9]\d{0,9}$/.test(key) && !DONE_PR.has(subject.state ?? '')
+        ? checksWait(subject, at, checkRequest)
+        : null;
+    const held = pullLabels.includes('hold');
+    if (
+      checks === 'not-requested' &&
+      readyForReview(subject.state, subject.fields.draft) &&
+      subject.fields.ci === 'success' &&
+      !held &&
+      typeof subject.fields.headAt === 'string'
+    ) {
+      const age = minutes(subject.fields.headAt, at);
+      if (
+        age * MINUTE >=
+        CHECKS_NUDGE_MS[priorityPull(pullLabels) ? 'priority' : 'normal']
+      )
+        lines.push(`ACTION checks-not-requested ${key} ${subject.sha} ${age}`);
+    }
+    if (
+      checks === 'missing' &&
+      !held &&
+      typeof subject.fields.checks_requested_at === 'string'
+    )
+      lines.push(
+        `ACTION checks-missing ${key} ${subject.sha} ${minutes(subject.fields.checks_requested_at, at)}`,
+      );
     const g6Said =
+      !checks &&
       /^pr:[1-9]\d{0,9}$/.test(key) &&
       !DONE_PR.has(subject.state ?? '') &&
       subject.state !== 'blocked' &&
@@ -201,7 +297,7 @@ export function watchLines(
         subject.fields.labels.includes('hold')
       ) &&
       g5Approved(subject) &&
-      g6Missing(subject);
+      g6Missing(subject, reviewPolicy);
     if (g6Said)
       lines.push(
         `ACTION review-waiting ${key} g6:${subject.sha} ${
@@ -211,6 +307,7 @@ export function watchLines(
         }`,
       );
     if (
+      !checks &&
       subject.kind === 'pr' &&
       readyForReview(subject.state, subject.fields.draft) &&
       subject.sha &&
@@ -221,19 +318,22 @@ export function watchLines(
         ? subject.fields.labels
         : [];
       const age = minutes(subject.fields.reviewReadyAt, at);
+      const waitedMs = at - Date.parse(subject.fields.reviewReadyAt);
+      const kind =
+        waitedMs > REVIEW_WAIT_MIN * MINUTE ? 'review-waiting' : 'review-ready';
       if (
-        at - Date.parse(subject.fields.reviewReadyAt) >
-          REVIEW_WAIT_MIN * MINUTE &&
+        waitedMs > REVIEW_GRACE_MIN * MINUTE &&
         !labels.some((label) => label === 'hold' || label === 'queued')
       ) {
         if (
+          g5Needed(subject, reviewPolicy) !== false &&
           !carriedFrom(subject, 'g5') &&
           (subject.fields.g5Head !== subject.sha ||
             !['APPROVE', 'CHANGES'].includes(String(subject.fields.g5Verdict)))
         )
-          lines.push(`ACTION review-waiting ${key} g5:${subject.sha} ${age}`);
-        if (g6Missing(subject) && !g6Said)
-          lines.push(`ACTION review-waiting ${key} g6:${subject.sha} ${age}`);
+          lines.push(`ACTION ${kind} ${key} g5:${subject.sha} ${age}`);
+        if (g6Missing(subject, reviewPolicy) && !g6Said)
+          lines.push(`ACTION ${kind} ${key} g6:${subject.sha} ${age}`);
       }
     }
     // The scheduler blocked a ready pull request: its owner is told (a
@@ -285,7 +385,7 @@ export function watchLines(
     }
     if (subject.kind === 'train' && subject.state === 'ci') {
       // A slow queue run whose jobs keep starting or finishing is not stalled
-      // (issue 2637): count quiet time from the latest job activity when it is
+      //: count quiet time from the latest job activity when it is
       // newer than `since` and not ahead of the clock.
       const activity =
         typeof subject.fields.ci_activity === 'string'
@@ -306,6 +406,8 @@ export function watchLines(
       lines.push(`ACTION train-stalled ${key} no-ci ${waited}`);
     if (key === 'smoke:production' && subject.state === 'failed')
       lines.push(`ACTION smoke-red ${key} failed ${waited}`);
+    if (key === 'landing:health' && subject.state === 'failed')
+      lines.push(landingHealthLine(key, subject, waited, at));
     // A gate on an older main is superseded: it is never re-dispatched, so a
     // stop on it is not the lead's to act on.
     const superseded =
@@ -355,7 +457,7 @@ export function watchLines(
     // Fresh reviews have their own per-role cap. A stopped reviewer has no standing seat.
     const sessionLimits = freshReviews
       ? ([
-          ['review_sessions', 'reviews', MAX_REVIEWS_PER_ROLE],
+          ['review_sessions', 'reviews', reviewLimits[role]],
           ['standing_sessions', 'standing', isStopped ? 0 : 1],
         ] as const)
       : ([
@@ -487,7 +589,7 @@ export function watchLines(
   }
   // An open issue no builder seat can start (a retired or unserved role
   // label, a capability no builder slot has): the lead hears once for each
-  // issue and role, since nothing else ever reports it (issue 4155). Only the
+  // issue and role, since nothing else ever reports it. Only the
   // issue number, the reason word and a validated label are printed.
   for (const { issue, kind, value } of seatProblems(state, now))
     if (/^[1-9]\d{0,9}$/.test(issue.id))
@@ -505,7 +607,7 @@ export function watchLines(
     : github?.since;
   if (failing) {
     const stale = lines.filter((line) =>
-      /^ACTION (train-|pr-|review-waiting )/.test(line),
+      /^ACTION (train-|pr-|review-waiting |review-ready )/.test(line),
     );
     for (const line of stale) lines.splice(lines.indexOf(line), 1);
     const since = new Date(Date.parse(began!));
@@ -513,10 +615,28 @@ export function watchLines(
       `NOTE state-stale collector:github since ${since.toISOString().slice(11, 16).replace(':', '')}Z`,
     );
   }
+  const staleCollectors: { line: string; ageMs: number }[] = [];
   for (const [name, beat] of Object.entries(state.collectors)) {
     const age = minutes(beat.ts, at);
-    if (/^[a-z][a-z0-9-]{0,31}$/.test(name) && age > HEARTBEAT_MAX_MIN)
-      lines.push(`ACTION collector-stale collector:${name} stale ${age}`);
+    if (
+      /^[a-z][a-z0-9-]{0,31}$/.test(name) &&
+      age > HEARTBEAT_MAX_MIN &&
+      at >
+        observationDeadline(
+          beat.ts,
+          HEARTBEAT_MAX_MIN * MINUTE,
+          beat.ok ? collectSchedule : undefined,
+        )
+    )
+      staleCollectors.push({
+        line: `ACTION collector-stale collector:${name} stale ${age}`,
+        ageMs: at - Date.parse(beat.ts),
+      });
+  }
+  if (staleCollectors.length) {
+    const ceiling = collectTickCeilingMs();
+    for (const { line, ageMs } of staleCollectors)
+      if (ceiling === undefined || ageMs >= ceiling) lines.push(line);
   }
   if (failing && minutes(began!, at) >= COLLECTOR_FAILING_MIN)
     lines.push(

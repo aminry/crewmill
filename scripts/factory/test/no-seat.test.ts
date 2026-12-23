@@ -10,6 +10,7 @@ import {
   landedBy,
   liveClaim,
   seatProblems,
+  unownedClaimable,
 } from '../claims.ts';
 import { emptyState, type FactoryState, type SubjectState } from '../fold.ts';
 import { watchLines } from '../resets/watch.ts';
@@ -465,5 +466,66 @@ describe('a bundle no builder can claim', () => {
     expect(bundleBlockers(state, state.subjects['issue:3828']!, NOW)).toEqual(
       [],
     );
+  });
+});
+
+// Product issue 9605: the interface part of a split task landed (`Part of`,
+// two of its seven criteria), and the issue, whose remainder was still open
+// in an unowned pull request after its session's second hard stop, counted as
+// done: no tick offered it and no seat could adopt the remainder.
+describe('a split task whose first part landed', () => {
+  const CRITERIA = ['2c-E5-05.AC1', '2c-E5-05.AC2', '2c-E5-05.AC3'];
+  const task = make('task:2c-E5-05', 'next', { criteria: CRITERIA });
+  const open = issue(
+    9605,
+    'frontend',
+    { plan_id: '2c-E5-05' },
+    { since: ISO(60) },
+  );
+  const part = (id: number, criteria: string[], at: string) =>
+    make(
+      `pr:${id}`,
+      'landed',
+      { refs: ['task:2c-E5-05'], linkCriteria: criteria, landed_at: at },
+      { since: at },
+    );
+  const remainder = make('pr:9614', 'draft', {
+    refs: ['issue:9605', 'task:2c-E5-05'],
+    linkCriteria: CRITERIA,
+    branch: 'frontend-a/issue-9605-x',
+  });
+
+  test('a landing that lists some of its criteria does not complete it', () => {
+    const state = world(
+      task,
+      open,
+      part(6625, ['2c-E5-05.AC1'], ISO(5)),
+      remainder,
+    );
+    expect(landedBy(state.subjects['issue:9605']!, state)).toBeUndefined();
+    expect(candidates(state, 'frontend-a', NOW).map(({ id }) => id)).toEqual([
+      '9605',
+    ]);
+    expect(
+      unownedClaimable(state, NOW).map(({ issue: one }) => one.id),
+    ).toEqual(['9605']);
+  });
+
+  test('the landings together listing every criterion complete it', () => {
+    const state = world(
+      task,
+      open,
+      part(6625, ['2c-E5-05.AC1'], ISO(5)),
+      part(6626, ['2c-E5-05.AC2', '2c-E5-05.AC3'], ISO(3)),
+    );
+    expect(landedBy(state.subjects['issue:9605']!, state)).toBe('6626');
+    expect(candidates(state, 'frontend-a', NOW)).toEqual([]);
+  });
+
+  test('a landing that lists none of them, or a task without listed criteria, completes it as before', () => {
+    const named = world(task, open, part(6627, [], ISO(5)));
+    expect(landedBy(named.subjects['issue:9605']!, named)).toBe('6627');
+    const unplanned = world(open, part(6625, ['2c-E5-05.AC1'], ISO(5)));
+    expect(landedBy(unplanned.subjects['issue:9605']!, unplanned)).toBe('6625');
   });
 });

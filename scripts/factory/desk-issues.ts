@@ -1,3 +1,4 @@
+import { syncAskBodies } from './ask-bodies.ts';
 import type { Collector, Context, Observation } from './collect.ts';
 import { readIssue } from './collectors/backlog.ts';
 import {
@@ -112,7 +113,7 @@ function answerComment(ask: SubjectState, prefix = 'factory') {
   return [
     `Owner answer for \`ask:${ask.id}\` (${answer.via === 'passkey' ? 'verified by passkey' : 'relayed by the desk'}).`,
     '',
-    `    ${JSON.stringify({ answer: answer.answer, ...(answer.label ? { option: answer.label } : {}) })}`,
+    `    ${JSON.stringify({ answer: answer.answer, ...(answer.label ? { option: answer.label } : {}), ...(answer.text ? { text: answer.text } : {}) })}`,
     '',
     `<!-- ${prefix}-desk-answer:${ask.id}:${answer.line} -->`,
   ].join('\n');
@@ -176,9 +177,11 @@ export const deskIssues: Collector = {
       )
         continue;
       // The backlog checks GitHub's label every tick. A stable open hold
-      // needs no issue request until an answer or a label change needs action.
+      // needs no issue request until an answer or a label change needs action,
+      // once this pass has seen the label on the issue itself.
       if (
         subject?.fields.blocked_label &&
+        (subject.fields.desk_label_seen || !subject.fields.desk_handoff) &&
         !entry?.pending.length &&
         (subject.fields.desk_handoff || entry?.open.length)
       )
@@ -208,11 +211,62 @@ export const deskIssues: Collector = {
         }
       }
       if (entry?.pending.length) fields.desk_answers = receipts;
+      // A person who takes the blocked label off an issue the lead held by
+      // handoff ends that hold: the label was seen on the issue (this pass
+      // added it or read it), so its absence now is a removal, not a read
+      // made before the label was added. An owner ask still keeps the issue.
+      const labelRemoved =
+        fresh.state === 'open' &&
+        !hasLabel &&
+        subject?.fields.desk_label_seen === true &&
+        typeof subject.fields.desk_handoff === 'string' &&
+        allPosted &&
+        !entry?.open.length;
+      if (labelRemoved) {
+        // Written against the live state, as the ownership write below is: a
+        // hold the lead set or changed while this pass ran is not released
+        // by the snapshot it read before (G6 round 1).
+        const hold = subject.fields.desk_handoff;
+        const release = record(
+          paths,
+          (live) => {
+            const latest = live.subjects[`issue:${issue}`];
+            return latest?.state === 'open' &&
+              latest.fields.desk_handoff === hold &&
+              latest.fields.desk_label_seen === true &&
+              !issueDecisions(live).get(issue)?.open.length
+              ? {
+                  by: 'collector:desk-issues',
+                  op: 'set',
+                  subject: `issue:${issue}`,
+                  fields: {
+                    ...fields,
+                    desk_handoff: null,
+                    desk_label_owned: null,
+                    desk_label_seen: null,
+                    blocked_label: null,
+                  },
+                }
+              : { skip: 'the hold changed since this pass read it' };
+          },
+          { now: () => now },
+        );
+        if (!release.written && Object.keys(fields).length)
+          observations.push({ subject: `issue:${issue}`, fields });
+        continue;
+      }
       const held =
         fresh.state === 'open' &&
         (!allPosted ||
           Boolean(subject?.fields.desk_handoff) ||
           Boolean(entry?.open.length));
+      if (
+        held &&
+        hasLabel &&
+        typeof subject?.fields.desk_handoff === 'string' &&
+        subject.fields.desk_label_seen !== true
+      )
+        fields.desk_label_seen = true;
       if (held && !hasLabel) {
         // Persist ownership before the GitHub write. A process can crash between
         // the two, so the next pass can still release the label it added.
@@ -259,6 +313,8 @@ export const deskIssues: Collector = {
           ).code === 0
         ) {
           fields.blocked_label = true;
+          if (typeof subject?.fields.desk_handoff === 'string')
+            fields.desk_label_seen = true;
         } else if (owned) {
           errors.push(`#${issue} add blocked label`);
         }
@@ -277,6 +333,7 @@ export const deskIssues: Collector = {
           ).code === 0
         ) {
           fields.desk_label_owned = null;
+          fields.desk_label_seen = null;
           fields.blocked_label = null;
         } else {
           errors.push(`#${issue} remove blocked label`);
@@ -285,6 +342,7 @@ export const deskIssues: Collector = {
       if (Object.keys(fields).length)
         observations.push({ subject: `issue:${issue}`, fields });
     }
+    errors.push(...syncAskBodies({ state, run, paths, now }));
     return {
       observations,
       ...(errors.length

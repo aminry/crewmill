@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import {
+  costSnapshots,
   dayReport,
   dayTokens,
   isCalendarDay,
@@ -455,6 +456,87 @@ describe('snapshots and the written report', () => {
     );
   });
 
+  test('the daily fleet section refreshes when yesterday is published after midnight, preserving the session report', () => {
+    const t = setup();
+    const fleet = join(t.paths.root, 'fleet');
+    mkdirSync(fleet, { recursive: true });
+    const path = join(fleet, 'spend.json');
+    const row = {
+      day: '2026-12-01',
+      asOf: '2026-12-02T00:05:00Z',
+      spent: 0.37,
+      reserved: 0,
+      otherSpend: 4,
+      cap: 45,
+      launches: 1,
+    };
+    const publish = (entry: typeof row) =>
+      writeFileSync(path, JSON.stringify({ version: 1, days: [entry] }));
+    tick(t.deps, stateWith(), () => {});
+    t.advance(125 * 60_000);
+    tick(t.deps, stateWith(), () => {});
+    const report = join(reportDir(t.paths), '2026-12-01.md');
+    const first = readFileSync(report, 'utf8');
+    expect(first).toContain('## AWS spot fleet\n\nnot published');
+
+    publish(row);
+    tick(t.deps, stateWith(), () => {});
+    const written = readFileSync(report, 'utf8');
+    expect(written.split('## AWS spot fleet')[0]).toBe(
+      first.split('## AWS spot fleet')[0],
+    );
+    const expected =
+      'AWS spot fleet on 2026-12-01 (UTC): $4.37 ($0.37 spent, $0.00 reserved, $4.00 other spend; 1 launch) / $45.00 cap, as of 2026-12-02T00:05:00Z';
+    expect(written).toContain(expected);
+    expect(oneDayReport(t.paths, stateWith(), '2026-12-01', t.dirs)).toContain(
+      expected,
+    );
+    const week = weekReport(t.paths, stateWith(), '2026-12-02', t.dirs);
+    expect(week).toContain(
+      'Total $4.37 counted against daily caps across 1 of 7 days published.',
+    );
+    expect(week).toContain(
+      '| 2026-12-01 | $4.37 | $0.37 | $0.00 | $4.00 | $45.00 | 1 | 2026-12-02T00:05:00Z |',
+    );
+    expect(week).toContain(
+      '| 2026-11-25 | not published | - | - | - | - | - | - |',
+    );
+
+    // A stale publication or a temporary publisher failure leaves the latest persisted row intact.
+    publish({ ...row, asOf: '2026-12-01T23:59:00Z', spent: 0.1 });
+    tick(t.deps, stateWith(), () => {});
+    expect(readFileSync(report, 'utf8')).toBe(written);
+    writeFileSync(path, 'corrupt');
+    tick(t.deps, stateWith(), () => {});
+    expect(readFileSync(report, 'utf8')).toBe(written);
+  });
+
+  test('a published fleet row is enough to write yesterday’s cost report before the first session snapshot', () => {
+    const t = setup();
+    mkdirSync(join(t.paths.root, 'fleet'), { recursive: true });
+    writeFileSync(
+      join(t.paths.root, 'fleet', 'spend.json'),
+      JSON.stringify({
+        version: 1,
+        days: [
+          {
+            day: '2026-11-30',
+            asOf: '2026-12-01T00:05:00Z',
+            spent: 2,
+            reserved: 0,
+            otherSpend: 0,
+            cap: 10,
+            launches: 1,
+          },
+        ],
+      }),
+    );
+    tick(t.deps, stateWith(), () => {});
+    expect(
+      readFileSync(join(reportDir(t.paths), '2026-11-30.md'), 'utf8'),
+    ).toContain('AWS spot fleet on 2026-11-30 (UTC): $2.00');
+  });
+
   test('the week report lists seven days, dollars per role and per merged PR, and how it is measured', () => {
     const t = setup();
     takeSnapshot(t.deps);
@@ -469,6 +551,80 @@ describe('snapshots and the written report', () => {
     expect(text).toContain('per merged pull request');
     expect(text).toContain('each request once, on the UTC day');
     expect(text).toContain('only partly measured');
+    expect(text).toContain('## Builder model outcomes');
+  });
+
+  test('the week report includes builder model outcomes by model, role and kind, while the daily report omits it', () => {
+    const t = setup();
+    writeFileSync(
+      t.paths.log,
+      [
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T00:00:00Z',
+          by: 'collector:backlog',
+          op: 'set',
+          subject: 'issue:42',
+          state: 'open',
+          fields: { task_role: 'backend', bug: true },
+        }),
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T01:00:00Z',
+          by: 'collector:recycle',
+          op: 'note',
+          subject: 'agent:backend-a',
+          note: 'started abcd1234 for issue 42 (model codex/gpt-6.2-sol, mode auto)',
+        }),
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T03:00:00Z',
+          by: 'collector:recycle',
+          op: 'note',
+          subject: 'agent:backend-a',
+          note: 'archived abcd1234: its task is finished',
+        }),
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T03:00:00Z',
+          by: 'collector:backlog',
+          op: 'set',
+          subject: 'issue:42',
+          state: 'closed',
+          fields: {
+            issue_closed_as: 'completed',
+            issue_closed_at: '2026-12-01T03:00:00Z',
+          },
+        }),
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(t.paths.root, 'task-costs.json'),
+      JSON.stringify({
+        finished: {
+          'abcd1234-0000-0000-0000-000000000000': {
+            slot: 'backend-a',
+            issue: '42',
+            model: 'gpt-6.2-sol',
+            cost: 8,
+            elapsedMs: 2 * 3_600_000,
+            at: '2026-12-01T03:00:00Z',
+          },
+        },
+        hardStops: {},
+      }),
+    );
+    const week = weekReport(t.paths, stateWith(), '2026-12-02', t.dirs);
+    expect(week).toContain('## Builder model outcomes');
+    expect(week).toContain('### By model');
+    expect(week).toContain(
+      '| gpt-6.2-sol | 1 | 1 (1) | 1 / 0 / 0 | 100% | $8 | $8.00 |',
+    );
+    expect(week).toContain('| gpt-6.2-sol | backend |');
+    expect(week).toContain('| gpt-6.2-sol | bug |');
+
+    const day = oneDayReport(t.paths, stateWith(), '2026-12-01', t.dirs);
+    expect(day).not.toContain('## Builder model outcomes');
   });
 });
 
@@ -991,6 +1147,68 @@ describe('the review cost report by tier', () => {
     );
     expect(text).toContain(
       '| not classified | 0 | 0 | 0 | unavailable | 1 | unavailable |',
+    );
+  });
+
+  test('cost report and review cost summary retain history from review-sessions-archive.jsonl', () => {
+    const t = setup();
+    const archivedRow = {
+      id: '11111111-1111-4111-8111-111111111111',
+      repo: PRODUCT_REPO,
+      number: 50,
+      reviewer: 'g5' as const,
+      proofPlan: false,
+      head: 'a'.repeat(40),
+      requestedAt: '2026-12-12T09:00:00Z',
+      startedAt: '2026-12-12T09:05:00Z',
+      finishedAt: '2026-12-12T09:15:00Z',
+      archivedAt: '2026-12-12T09:20:00Z',
+      status: 'finished' as const,
+      attempts: 1,
+      agent: '22222222-2222-4222-8222-222222222222',
+      tier: { tier: 2, reasons: ['changed files'], head: 'a'.repeat(40) },
+      cost: {
+        amount: 3.5,
+        model: 'm',
+        at: '2026-12-12T09:20:00Z',
+        created: '2026-12-12T09:05:00Z',
+      },
+    };
+    writeFileSync(join(t.paths.root, 'review-sessions.json'), '[]\n');
+    writeFileSync(
+      join(t.paths.root, 'review-sessions-archive.jsonl'),
+      `${JSON.stringify(archivedRow)}\n`,
+    );
+    const state = stateWith(
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-12T10:00:00Z',
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:1',
+        state: 'landed',
+        fields: {
+          landed_at: '2026-12-12T10:00:00Z',
+          reviewTier: {
+            tier: 2,
+            reasons: ['changed files'],
+            head: 'a'.repeat(40),
+          },
+        },
+      }),
+    );
+    const report = dayReport(costSnapshots(t.paths), state, '2026-12-12');
+    expect(report.total).toBeCloseTo(3.5, 6);
+    const text = reviewCostReport(
+      t.paths,
+      state,
+      '2026-12-12',
+      '2026-12-12',
+      t.dirs,
+    );
+    expect(text).toContain('| 2 standard | 1 | 0 | 1 | $3.50 | 1 | $3.50 |');
+    expect(text).toContain(
+      'G5 median request-to-launch after cutover: 5.0 min (n=1).',
     );
   });
 });

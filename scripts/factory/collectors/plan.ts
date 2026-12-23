@@ -19,8 +19,8 @@ export const plan: Collector = {
     const standing = pulls.filter((pull) => !pull.reverted);
     const observations: Observation[] = [];
     const plans = readPlans(directory);
-    // Each wave's title from its milestones' (Design on #1428): "Wave 2a:
-    // Foundations and revenue"; a wave split over two plans names both.
+    // Each wave's title from its milestones' (Design): "Wave 1a:
+    // Foundations"; a wave split over two plans names both.
     const waveTitles = new Map<string, string[]>();
     for (const parsed of plans)
       for (const milestone of parsed.milestones)

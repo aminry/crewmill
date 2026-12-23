@@ -1,12 +1,12 @@
 // The history collector: what landed and what is done, from the records that
 // keep it, so the owner's view never reads "nothing landed" or "0 done" just
-// because the other collectors started after the fact (G5 and Design on #1428).
+// because the other collectors started after the fact (G5 and Design).
 // - Landings and their members, from main's first-parent squash commits (see
 //   landings.ts), read from the local clone with no GitHub call; each pass sees
 //   new landings too.
 // - Done plan tasks, from their GitHub issues: a task's issue (titled with its
 //   ID) closed as completed. Paginated REST (`gh api`) at most every 30 minutes
-//   (zero GraphQL cost, issue 1650).
+//   (zero GraphQL cost).
 import { PRODUCT } from '../project.ts';
 import { PLAN_ID } from '../project.ts';
 import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -38,8 +38,8 @@ interface RestClosedIssue {
 }
 
 /**
- * Read closed `type:task` non-PR issues via GitHub REST (zero GraphQL cost,
- * issue 1650). Fails closed if the list exceeds MAX_PAGES so a truncated page
+ * Read closed `type:task` non-PR issues via GitHub REST (zero GraphQL cost).
+ * Fails closed if the list exceeds MAX_PAGES so a truncated page
  * never reopens completed tasks.
  */
 export function closedTaskIssues(run: Runner): ClosedIssue[] {
@@ -121,8 +121,8 @@ export const history: Collector = {
         });
     }
 
-    // The head of main, and the trains not in production yet (Design on
-    // #1428: "Main = main's head + what is not in production").
+    // The head of main, and the trains not in production yet (Design:
+    // "Main = main's head + what is not in production").
     const trains = landingsOf(log.stdout);
     const head = run('git', ['rev-parse', `origin/${PRODUCT.base}`]);
     const headAt = run('git', [
@@ -185,7 +185,7 @@ export const history: Collector = {
       chmodSync(temp, 0o600);
       renameSync(temp, cachePath(context));
     }
-    // A task whose issue was reopened is not done any more (G5 on #1440): only
+    // A task whose issue was reopened is not done any more (G5): only
     // tasks this collector marked done (it set their issue) go back.
     for (const subject of Object.values(context.state.subjects))
       if (

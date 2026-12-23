@@ -1,0 +1,45 @@
+{
+  "comment": "The project names nothing in this repository may hold, each kept only as a salted SHA-256 of its normalised form (scripts/ci/project-names.ts says how each kind is matched, and check-project-names.py, check-public-text.ts and the factory's own posts share it). The retired product name is no project, so it stays a pattern, split into parts so this file passes its own scan. Add a name with `node scripts/ci/project-names.ts --entry <kind> <name>`.",
+  "salt": "869fdd3e811636fbc075c5c25cd70e7d",
+  "names": [
+    {
+      "kind": "abbr",
+      "length": 2,
+      "hash": "4c8fbe6112ca16f2effea1845429da4d8449ee0dbeacd17c749acf8085904910"
+    },
+    {
+      "kind": "prefix",
+      "length": 2,
+      "hash": "f02db91f0f204c8766d416c185d3c7796e925ab702267561cbd71cfdb45cfcdb"
+    },
+    {
+      "kind": "text",
+      "length": 9,
+      "hash": "22674f6f91886e38e8cffd892d5d46e1939090da272bf9f1cca53c0a05df9669"
+    },
+    {
+      "kind": "text",
+      "length": 10,
+      "hash": "54962effc3b90e8203bde98792cde1083a6aa780ce1786b050743103c003646d"
+    },
+    {
+      "kind": "text",
+      "length": 10,
+      "hash": "78af6cf8e37a60733e2016811bff168ade14265c6cec2b6fef4dcb08295f96e7"
+    },
+    {
+      "kind": "text",
+      "length": 11,
+      "hash": "c2c1316e0bb8f524e8cf8eff714227e497b6927d22829fbe9174e1b961a34731"
+    },
+    {
+      "kind": "word",
+      "length": 4,
+      "hash": "860e6a05c7839ebbf2cfb6e6f15019c51c541b11da78ab3a363d1cf1efcf7c50"
+    }
+  ],
+  "retiredNames": {
+    "flags": "i",
+    "parts": ["soft", "ware[ _-]?factory"]
+  }
+}

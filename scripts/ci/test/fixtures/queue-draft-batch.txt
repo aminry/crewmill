@@ -1,0 +1,96 @@
+> [!NOTE]
+> **This is a merge queue draft opened by Mergify. Its pull requests have merged, and nobody needs to act on it.**
+> Mergify opened it for batch **[zany-brie-b253b7](https://dashboard.mergify.com/orgs/example-owner/repos/factory/queues/status?branch=main&batch=b253b775-5652-4a65-b16b-5e4b24181c63)** of the `default` queue, to test [#577](/example-owner/factory/pull/577) and [#580](/example-owner/factory/pull/580) before they merged into `main`.
+
+### 🎉 What landed
+
+Mergify merged each pull request into `main` on its own, then closed this draft:
+
+- [#577](/example-owner/factory/pull/577) Hold a head whose approval lists fold\-in items out of the queue until a newer head or the lead\'s release \(issue 505\) (example-owner), as [`3ff9b89`](/example-owner/factory/commit/3ff9b896847689b0c700ec811f818f8eefe235de)
+- [#580](/example-owner/factory/pull/580) Say where a verdict names a project\, and ask the reviewer to reword it once (example-owner), as [`68ffc71`](/example-owner/factory/commit/68ffc71ad7337dc9c0b3c9a80fe4074734441285)
+
+This draft's code was built in this order:
+
+1. `main` at [`453b02a`](/example-owner/factory/commit/453b02a229782219365a66558329398dcf4e3bd7)
+2. the 2 pull requests queued ahead of this batch, listed below, which brought the tip to [`ebdbe42`](/example-owner/factory/commit/ebdbe4268ded9a7772d89302acace095537c6b09)
+3. [#577](/example-owner/factory/pull/577) + [#580](/example-owner/factory/pull/580), the pull requests of this batch, tested together as one tip
+
+### Queued ahead of this batch
+
+These pull requests entered the queue before this batch and are not part of it.
+
+- [#563](/example-owner/factory/pull/563)
+- [#564](/example-owner/factory/pull/564)
+
+<details>
+<summary>Batch metadata for CI tooling (deprecated)</summary>
+
+> [!WARNING]
+> **This YAML block is deprecated and will be removed on 2027-06-30.** Read the batch's metadata from the git note `refs/notes/mergify/<branch>` that Mergify writes on the head commit of this batch's branch: `mergify ci queue-info` prints it, on any CI. See [Batch Metadata](https://docs.mergify.com/merge-queue/batches/metadata).
+
+```yaml
+---
+all_scopes: false
+checking_base_sha: ebdbe4268ded9a7772d89302acace095537c6b09
+previous_check_retries: []
+previous_failed_batches: []
+pull_requests:
+  - number: 577
+    scopes: []
+  - number: 580
+    scopes: []
+queue_base_sha: 453b02a229782219365a66558329398dcf4e3bd7
+scopes: []
+...
+
+```
+
+</details>
+
+<details>
+<summary>Required conditions of queue rule <code>default</code> for merge</summary>
+
+- `-label = hold`
+  - [X] #577
+  - [X] #580
+- [X] `check-success = @github-actions/Factory CI result`
+- [`github-review-approved`](https://docs.mergify.com/configuration/conditions/#pull-request-attributes-github-review-approved) [🛡 GitHub repository ruleset rule `protect-main`]
+  - [X] #577
+  - [X] #580
+- [X] any of [🛡 GitHub repository ruleset rule `protect-main`]:
+  - [X] `check-success = @github-actions/Factory CI result`
+  - [ ] `check-neutral = @github-actions/Factory CI result`
+  - [ ] `check-skipped = @github-actions/Factory CI result`
+
+</details>
+
+<details>
+<summary>Required conditions to stay in the queue</summary>
+
+- `-draft`
+  - [X] #577
+  - [X] #580
+- `-label = hold`
+  - [X] #577
+  - [X] #580
+- `base = main`
+  - [X] #577
+  - [X] #580
+- `check-success = @github-actions/Factory CI result`
+  - [X] #577
+  - [X] #580
+- [`github-review-approved`](https://docs.mergify.com/configuration/conditions/#pull-request-attributes-github-review-approved) [🛡 GitHub repository ruleset rule `protect-main`]
+  - [X] #577
+  - [X] #580
+- [X] any of [🛡 GitHub repository ruleset rule `protect-main`]:
+  - `check-success = @github-actions/Factory CI result`
+    - [X] #577
+    - [X] #580
+  - `check-neutral = @github-actions/Factory CI result`
+    - [ ] #577
+    - [ ] #580
+  - `check-skipped = @github-actions/Factory CI result`
+    - [ ] #577
+    - [ ] #580
+
+</details>

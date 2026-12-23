@@ -40,7 +40,7 @@ export const KEEP_DAYS = 14;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 /** Files that say a folder is the program folder. */
 const PROGRAM_MARKER = 'handover';
-/** Factory home files snapshotted daily into `backup/factory/<day>` (incident 2026-12-10, #3485). */
+/** Factory home files snapshotted daily into `backup/factory/<day>` (incident 2026-12-10). */
 export const FACTORY_FILES = [
   'events.jsonl',
   'state.json',
@@ -308,7 +308,7 @@ const LAST_CHECKOUTS = /^(\d{4}-\d{2}-\d{2})\b.*\bcheckouts=([1-9]\d*)(?:\s|$)/;
 
 /**
  * Watch line while the latest program-folder backup left one or more git
- * checkouts out (product #2455). Emits fixed words, the snapshot date, and
+ * checkouts out. Emits fixed words, the snapshot date, and
  * the integer count only (folder names stay in backup.log, never in a watch
  * line).
  */

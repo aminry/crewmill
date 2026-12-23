@@ -1,4 +1,4 @@
-// Where each quota account is heading (item B1 of product issue 4863): its
+// Where each quota account is heading : its
 // burn over the last 6 and 24 hours and its projected use at the weekly reset,
 // with and without one more session of a role, from the usage history the
 // collect tick keeps (usage.ts). On 2026-12-16 Codex stood at 47% of its week
@@ -9,6 +9,7 @@
 // sessions, because the owner also uses some accounts outside the factory. A
 // value the history cannot support is null (unknown), never zero.
 import { seatOf, USAGE_POLICY } from './project.ts';
+import { routingSettings } from './project-operations.ts';
 import type { HistoryEntry, Reading, UsageReadings } from './usage.ts';
 
 const HOUR = 60 * 60_000;
@@ -56,7 +57,7 @@ export interface AccountProjection {
   projectedPct: number | null;
   /** Percentage points one factory session-hour uses on this account, learned from the history. */
   perSessionHourPct: number | null;
-  /** The factory sessions live on the account at the latest fresh poll, by role; null when unknown. */
+  /** The factory sessions live on the account at the latest fresh poll, by role, standing seats left out; null when unknown. */
   sessions: Record<string, number> | null;
   roles: RoleCost[];
 }
@@ -134,7 +135,12 @@ function burnOver(
  * consecutive polls of the same window, over the sessions live across them.
  * Polls with no factory session on the account are left out, so the owner's
  * own use then is not charged to the factory; use beside the factory's
- * sessions still is, which errs high.
+ * sessions still is, which errs high. The listed sessions are the
+ * installation's builder and review sessions, without its standing seats
+ * (capacity.ts, factorySessions): a desk open all week and mostly idle would
+ * add its hours to every poll and make one more builder session look cheaper.
+ * A standing seat's use while builders work is charged to them, which also
+ * errs high.
  */
 function perSessionHour(
   history: readonly HistoryEntry[],
@@ -293,12 +299,10 @@ export function projectUsage(
       100,
       Math.max(0, (100 * (now.getTime() - start)) / WEEK),
     );
+    const target = routingSettings(USAGE_POLICY).targetPct;
     const paceLinePct = paced
-      ? Math.min(
-          USAGE_POLICY.weeklyPct,
-          evenPacePct + USAGE_POLICY.weeklyPaceMarginPct,
-        )
-      : USAGE_POLICY.weeklyPct;
+      ? Math.min(target, evenPacePct + USAGE_POLICY.weeklyPaceMarginPct)
+      : target;
     const hoursLeft = Math.max(0, (reset - now.getTime()) / HOUR);
     return {
       ...base,
@@ -332,20 +336,22 @@ const burnText = (value: number | null) =>
   known(value, (rate) => `${Number(rate.toFixed(2))}%/h`);
 
 /** The lines `crewmill capacity` prints under an account. */
-export function projectionLines(projection: AccountProjection): string[] {
+export function projectionLines(
+  projection: AccountProjection,
+  target = routingSettings(USAGE_POLICY).targetPct,
+): string[] {
   const { sessions } = projection;
   const count =
     sessions && Object.values(sessions).reduce((sum, one) => sum + one, 0);
   const sessionText =
     count === null
-      ? 'open factory sessions unknown'
-      : `${count} open factory session${count === 1 ? '' : 's'} (running or idle)`;
+      ? 'open working sessions unknown'
+      : `${count} open working session${count === 1 ? '' : 's'} (running or idle, standing seats not counted)`;
   const perHour = `cost per session-hour ${known(projection.perSessionHourPct, (rate) => `${Number(rate.toFixed(3))}%`)}`;
   if (projection.unknown)
     return [
       `    weekly unknown (${projection.unknown}) | ${sessionText} | ${perHour}`,
     ];
-  const target = USAGE_POLICY.weeklyPct;
   const over =
     projection.projectedPct !== null && projection.projectedPct > target
       ? ` (over ${target}%)`

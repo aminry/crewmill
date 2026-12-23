@@ -1,0 +1,388 @@
+// Requested checks (`checks.request` in project.yml): a project whose heavy
+// pre-review checks run only when the builder asks for them on a head. The
+// builder runs `crewmill-task request-checks pr:N` once per review round; the
+// factory records the head it asked for, and until that head has a request
+// and its requested checks passed, the pull request waits on its owner, not
+// on CI, and no review is queued for it. A project without the setting runs
+// every check on every push, as before.
+import type { SubjectState } from './fold.ts';
+import type { Paths } from './log.ts';
+import { readOwnerPull } from './pr-owner-markers.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import { CHECK_REQUEST, ownerOf, PRODUCT } from './project.ts';
+import type { Runner } from './runner.ts';
+import { recordBatch } from './state.ts';
+
+/** How long after a request the `alsoRequired` checks may take to appear, by default. */
+export const CHECKS_GRACE_SECONDS = 120;
+/**
+ * How long a green head with no request waits before its owner is nudged:
+ * the hand-off deadline for a CHANGES verdict (seat-handoff.ts), shorter for
+ * a priority pull request.
+ */
+export const CHECKS_NUDGE_MS = {
+  priority: 15 * 60_000,
+  normal: 30 * 60_000,
+} as const;
+/** How often the command looks for the `alsoRequired` checks while it waits. */
+export const CHECKS_POLL_MS = 15_000;
+
+/** One check of a head, as GitHub's rollup or its check-runs and statuses give it. */
+export interface CheckItem {
+  databaseId?: number;
+  name?: string;
+  context?: string;
+  status?: string;
+  conclusion?: string | null;
+  state?: string;
+}
+
+export type RequestedChecks = 'success' | 'failure' | 'pending' | 'absent';
+
+/** Conclusions that mean the check did not run on this head. */
+const NOT_RUN = new Set(['SKIPPED', 'CANCELLED', 'STALE']);
+const FAILED = new Set([
+  'FAILURE',
+  'TIMED_OUT',
+  'ACTION_REQUIRED',
+  'STARTUP_FAILURE',
+  'ERROR',
+]);
+
+const upper = (value: string | null | undefined) => (value ?? '').toUpperCase();
+const nameOf = (item: CheckItem) => item.name ?? item.context ?? '';
+const outcomeOf = (item: CheckItem) => upper(item.conclusion ?? item.state);
+
+/**
+ * The newest run of a named check that ran on the head. A skipped or
+ * cancelled one does not count: a push runs the cheap stage and skips the
+ * heavy jobs, and a label event can leave a cheap job cancelled.
+ */
+function latestRun(items: readonly CheckItem[], name: string) {
+  let latest: CheckItem | undefined;
+  for (const item of items)
+    if (
+      nameOf(item) === name &&
+      !NOT_RUN.has(outcomeOf(item)) &&
+      (!latest || (item.databaseId ?? 0) >= (latest.databaseId ?? 0))
+    )
+      latest = item;
+  return latest;
+}
+
+/** How the checks a request starts stand on a head's rollup. */
+export function requestedChecksOf(
+  items: readonly CheckItem[] | null,
+  settings: CheckRequestSettings,
+): RequestedChecks {
+  const each = settings.checks.map((name): RequestedChecks => {
+    const item = latestRun(items ?? [], name);
+    if (!item) return 'absent';
+    if (FAILED.has(outcomeOf(item))) return 'failure';
+    if (
+      (item.status !== undefined && upper(item.status) !== 'COMPLETED') ||
+      ['PENDING', 'EXPECTED', ''].includes(outcomeOf(item))
+    )
+      return 'pending';
+    return 'success';
+  });
+  for (const word of ['failure', 'pending', 'absent'] as const)
+    if (each.includes(word)) return word;
+  return 'success';
+}
+
+/** The `alsoRequired` checks that did not run on a head's rollup. */
+export function missingRequired(
+  items: readonly CheckItem[] | null,
+  settings: CheckRequestSettings,
+): string[] {
+  return (settings.alsoRequired ?? []).filter(
+    (name) => !latestRun(items ?? [], name),
+  );
+}
+
+/** The facts the GitHub collector keeps for a head's requested checks. */
+export function checkRequestFacts(
+  items: readonly CheckItem[] | null,
+  settings: CheckRequestSettings | null = CHECK_REQUEST,
+): { requestedChecks?: RequestedChecks; requiredChecksMissing?: string[] } {
+  if (!settings || !items) return {};
+  const missing = missingRequired(items, settings);
+  return {
+    requestedChecks: requestedChecksOf(items, settings),
+    ...(missing.length ? { requiredChecksMissing: missing } : {}),
+  };
+}
+
+/**
+ * What a pull request waits on under a check request, or null when nothing
+ * does (no setting, a fork, a train, or a head whose requested checks passed):
+ * - `not-requested`: its owner has not asked for checks on this head;
+ * - `missing`: asked, and past the grace some `alsoRequired` check never ran,
+ *   a stall rather than a wait;
+ * - `running`: asked, and the requested checks have not passed yet.
+ */
+export function checksWait(
+  subject: SubjectState,
+  now: number,
+  settings: CheckRequestSettings | null = CHECK_REQUEST,
+): 'not-requested' | 'missing' | 'running' | null {
+  if (!settings || subject.kind !== 'pr') return null;
+  const { fields } = subject;
+  if (
+    fields.foreign_head === true ||
+    typeof fields.train === 'string' ||
+    (typeof fields.branch === 'string' &&
+      fields.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)) ||
+    !subject.sha ||
+    !/^[0-9a-f]{40}$/.test(subject.sha)
+  )
+    return null;
+  if (fields.checks_requested_head !== subject.sha) return 'not-requested';
+  const askedAt =
+    typeof fields.checks_requested_at === 'string'
+      ? Date.parse(fields.checks_requested_at)
+      : NaN;
+  const grace = (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
+  // A required check, or a requested one, that never ran on the head is a
+  // stall once the grace is over: a cancelled or skipped run, or none.
+  if (
+    (Array.isArray(fields.requiredChecksMissing) &&
+      fields.requiredChecksMissing.length) ||
+    fields.requestedChecks === 'absent'
+  )
+    return Number.isFinite(askedAt) && now - askedAt < grace
+      ? 'running'
+      : 'missing';
+  return fields.requestedChecks === 'success' ? null : 'running';
+}
+
+export interface RequestChecksOptions {
+  run: Runner;
+  paths: Paths;
+  /** The writer (`<role>:<agent>`), the session and the pull request. */
+  by: string;
+  session: string;
+  pr: number;
+  now: () => Date;
+  sleep: (ms: number) => void;
+  out: (text: string) => void;
+  err: (text: string) => void;
+  settings?: CheckRequestSettings | null;
+}
+
+const SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * `crewmill-task request-checks pr:N`: ask for the heavy checks on the exact
+ * pushed head of the session's own pull request, once per head, and record
+ * the head. Then wait up to the grace for the `alsoRequired` checks: one that
+ * never runs is said now, and the factory reports it as a stall.
+ */
+export function requestChecks(options: RequestChecksOptions): number {
+  const { run, pr } = options;
+  const settings =
+    options.settings === undefined ? CHECK_REQUEST : options.settings;
+  const refuse = (reason: string) => {
+    options.err(`refused: ${reason}`);
+    return 1;
+  };
+  if (!settings)
+    return refuse(
+      'this project runs its checks on every push (no checks.request in project.yml)',
+    );
+  const repo = PRODUCT.repo;
+  const pull = readOwnerPull(run, `repos/${repo}/pulls/${pr}`);
+  const head = pull?.head?.sha;
+  if (
+    !pull ||
+    pull.number !== pr ||
+    pull.state !== 'open' ||
+    pull.head?.repo?.full_name !== repo ||
+    typeof head !== 'string' ||
+    !SHA.test(head) ||
+    ownerOf(pull.body) !== options.session
+  )
+    return refuse(`pr:${pr} is not an open pull request this session owns`);
+  const status = run('git', ['status', '--porcelain'], { timeoutMs: 15_000 });
+  if (status.code !== 0 || status.stdout.trim())
+    return refuse(
+      'the worktree has uncommitted work; commit and push it, then ask',
+    );
+  const local = run('git', ['rev-parse', 'HEAD'], { timeoutMs: 5_000 });
+  if (local.code !== 0 || local.stdout.trim() !== head)
+    return refuse(
+      `the local HEAD is not the pull request's head ${head}; push your commits, then ask`,
+    );
+  const subject = `pr:${pr}`;
+  const at = options.now();
+  const result = recordBatch(
+    options.paths,
+    (state) =>
+      // A head asked once is asked again only when a check never ran on it.
+      state.subjects[subject]?.fields.checks_requested_head === head &&
+      !(
+        state.subjects[subject]?.sha === head &&
+        checksWait(state.subjects[subject]!, at.getTime(), settings) ===
+          'missing'
+      )
+        ? { refuse: `checks are already requested for head ${head}` }
+        : {
+            drafts: [
+              {
+                by: options.by,
+                op: 'set',
+                subject,
+                fields: {
+                  checks_requested_head: head,
+                  checks_requested_at: at.toISOString(),
+                },
+              },
+            ],
+            beforeWrite: () =>
+              settings.kind === 'label'
+                ? addLabel(run, repo, pr, settings.label!, pull.labels)
+                : dispatch(run, repo, settings.workflow!, pull.head.ref, {
+                    sha: head,
+                    pr,
+                  }),
+          },
+    { now: () => at },
+  );
+  if (!result.written) return refuse(result.reason);
+  options.out(`Requested checks for ${repo}#${pr} at ${head}`);
+  // Both the cheap-stage checks and the requested ones must have a run on
+  // the head: a label event has left either cancelled or never created.
+  const required = [
+    ...new Set([...(settings.alsoRequired ?? []), ...settings.checks]),
+  ];
+  const deadline =
+    at.getTime() + (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
+  let missing: string[] | null = null;
+  for (;;) {
+    const wait = Math.min(CHECKS_POLL_MS, deadline - options.now().getTime());
+    if (wait > 0) options.sleep(wait);
+    const items = headChecks(run, repo, head);
+    if (items)
+      missing = missingRequired(items, { ...settings, alsoRequired: required });
+    if (missing && !missing.length) return 0;
+    if (options.now().getTime() >= deadline) break;
+  }
+  options.err(
+    missing
+      ? `required checks missing on head ${head}: ${missing.join(', ')}. The factory reports this pull request as stalled until they run: rerun their jobs, or run crewmill-task request-checks pr:${pr} again.`
+      : `could not read the checks of head ${head}: the request stands, and the factory reports a check that never runs.`,
+  );
+  return 1;
+}
+
+/**
+ * Remove the label if it is on, then add it: a label event per head, which
+ * is what starts the heavy jobs (a push runs only the cheap stage).
+ */
+function addLabel(
+  run: Runner,
+  repo: string,
+  pr: number,
+  label: string,
+  labels: { name: string }[] | undefined,
+): string | undefined {
+  if (labels?.some(({ name }) => name === label)) {
+    const removed = run(
+      'gh',
+      [
+        'api',
+        '--method',
+        'DELETE',
+        `repos/${repo}/issues/${pr}/labels/${encodeURIComponent(label)}`,
+      ],
+      { timeoutMs: 10_000 },
+    );
+    if (removed.code !== 0)
+      return `GitHub did not remove the ${label} label for the new request`;
+  }
+  const added = run(
+    'gh',
+    [
+      'api',
+      '--method',
+      'POST',
+      `repos/${repo}/issues/${pr}/labels`,
+      '--input',
+      '-',
+    ],
+    { timeoutMs: 10_000, input: JSON.stringify({ labels: [label] }) },
+  );
+  return added.code === 0 ? undefined : `GitHub did not add the ${label} label`;
+}
+
+function dispatch(
+  run: Runner,
+  repo: string,
+  workflow: string,
+  ref: string,
+  inputs: { sha: string; pr: number },
+): string | undefined {
+  const reply = run(
+    'gh',
+    [
+      'api',
+      '--method',
+      'POST',
+      `repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`,
+      '--input',
+      '-',
+    ],
+    {
+      timeoutMs: 15_000,
+      input: JSON.stringify({
+        ref,
+        inputs: { sha: inputs.sha, pr: String(inputs.pr) },
+      }),
+    },
+  );
+  return reply.code === 0
+    ? undefined
+    : `GitHub did not dispatch ${workflow} for this head`;
+}
+
+/** The head's check runs and commit statuses, or null when unreadable. */
+function headChecks(
+  run: Runner,
+  repo: string,
+  head: string,
+): CheckItem[] | null {
+  const read = <T>(path: string): T | null => {
+    const reply = run('gh', ['api', path], { timeoutMs: 10_000 });
+    if (reply.code !== 0) return null;
+    try {
+      return JSON.parse(reply.stdout) as T;
+    } catch {
+      return null;
+    }
+  };
+  const runs = read<{
+    check_runs?: {
+      id?: number;
+      name?: string;
+      status?: string;
+      conclusion?: string | null;
+    }[];
+  }>(`repos/${repo}/commits/${head}/check-runs?per_page=100`);
+  const statuses = read<{ statuses?: { context?: string; state?: string }[] }>(
+    `repos/${repo}/commits/${head}/status?per_page=100`,
+  );
+  if (!runs || !statuses) return null;
+  return [
+    ...(runs.check_runs ?? []).map((one) => ({
+      databaseId: one.id,
+      name: one.name,
+      status: one.status,
+      conclusion: one.conclusion,
+    })),
+    ...(statuses.statuses ?? []).map((one) => ({
+      context: one.context,
+      state: one.state,
+    })),
+  ];
+}

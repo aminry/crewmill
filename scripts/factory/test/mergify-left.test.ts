@@ -247,6 +247,35 @@ describe('a drop for failed checks', () => {
     expect(notices).toEqual([]);
   });
 
+  test('is left alone after an automatic stacked-draft area requeue comment', () => {
+    comments[PR] = [
+      checks,
+      {
+        u: 'acme',
+        at: '2026-12-08T21:26:00Z',
+        b: 'Requeuing this pull request once.\n<!-- factory-area-requeue #3105 -->',
+      },
+    ];
+    pass('2026-12-08T21:27:00Z');
+    pass('2026-12-08T21:50:00Z');
+    expect(notices).toEqual([]);
+  });
+
+  test('ignores a factory-area-requeue marker authored by anyone other than the product owner', () => {
+    comments[PR] = [
+      checks,
+      {
+        u: 'someone-else',
+        at: '2026-12-08T21:26:00Z',
+        b: 'Spoofed marker.\n<!-- factory-area-requeue #3105 -->',
+      },
+    ];
+    pass('2026-12-08T21:46:00Z');
+    expect(notices).toEqual([
+      ['platform', expect.stringContaining('checks failed (CHECKS_FAILED)')],
+    ]);
+  });
+
   test('is told after twenty minutes without one', () => {
     comments[PR] = [redReport('2026-12-08T20:00:00Z'), checks];
     pass('2026-12-08T21:27:00Z');

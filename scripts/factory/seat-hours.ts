@@ -1,5 +1,5 @@
 // The builder seats' working, idle and gone hours over a window, and the pull
-// requests that landed in it (issue 4838): the same figures for any two
+// requests that landed in it: the same figures for any two
 // windows, so a change to how seats work can be compared with the time before
 // it. A seat is one builder: it works while either of its sessions works, else
 // it is idle while either is idle, else gone while either is gone. Time before

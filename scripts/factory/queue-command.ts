@@ -1,12 +1,18 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { rateProblem } from './collectors/github.ts';
+import { dirname, join } from 'node:path';
+import { baseChangedAfterEvidence } from './base-change.ts';
+import { batchRollups, rateProblem } from './collectors/github.ts';
+import { closesPartial, closesPartialReason } from './closing-keywords.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { landingOwner } from './mergify-landed.ts';
 import type { QueueNotify } from './mergify-notice.ts';
-import { ownerOf, PRODUCT } from './project.ts';
-import { gateRunLinks, type QueueGate } from './queue-gate.ts';
+import { isLandingBase, ownerOf, PRODUCT } from './project.ts';
+import {
+  gateRunLinks,
+  isQueueGateFaultReason,
+  type QueueGate,
+} from './queue-gate.ts';
 import { json, type Runner } from './runner.ts';
 import { refreshCloseInProgress } from './workflow-refresh-state.ts';
 
@@ -91,15 +97,99 @@ export function hasPendingQueueCommand(
   root: string,
   number: number,
   head: string,
+  options?: { since?: number; commands?: readonly Command[] },
 ) {
   const file = join(root, 'queue-commands.json');
   return (
     existsSync(file) &&
-    readRequests(file).some((row) => row.number === number && row.head === head)
+    readRequests(file).some(
+      (row) =>
+        row.number === number &&
+        row.head === head &&
+        (options?.commands?.includes(row.command) ||
+          (options?.since !== undefined
+            ? row.at >= options.since
+            : options?.commands === undefined)),
+    )
   );
 }
 
-function saveRequests(file: string, rows: Request[]) {
+const REQUESTED_FILE = 'queue-requested.json';
+/** How long a posted queue command keeps its head counted as queued. */
+const REQUESTED_MS = 48 * 60 * 60_000;
+
+type Requested = Record<string, { head: string; at: number }>;
+
+function readRequested(root: string): Requested {
+  try {
+    const value: unknown = JSON.parse(
+      readFileSync(join(root, REQUESTED_FILE), 'utf8'),
+    );
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+    const rows: Requested = {};
+    for (const [number, row] of Object.entries(value))
+      if (
+        /^[1-9]\d{0,6}$/.test(number) &&
+        typeof row?.head === 'string' &&
+        SHA.test(row.head) &&
+        Number.isFinite(row.at)
+      )
+        rows[number] = { head: row.head, at: row.at };
+    return rows;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Keep the latest posted queue command of each pull request after the
+ * acknowledgement watch drops it: Mergify can wait on checks for hours before
+ * it labels the pull request `queued`, and the workflow refresh must not close
+ * it meanwhile (issue 505).
+ */
+function recordQueueRequested(
+  file: string,
+  number: number,
+  head: string,
+  at: number,
+) {
+  const root = dirname(file);
+  const rows = readRequested(root);
+  for (const [key, row] of Object.entries(rows))
+    if (at - row.at > REQUESTED_MS) delete rows[key];
+  rows[String(number)] = { head, at };
+  saveRequests(join(root, REQUESTED_FILE), rows);
+}
+
+/**
+ * Whether the factory asked Mergify to queue this exact head, still pending
+ * or acknowledged within 48 hours. The caller rules out a dequeue.
+ */
+export function queueRequested(
+  root: string,
+  number: number,
+  head: string,
+  now: number,
+) {
+  if (hasPendingQueueCommand(root, number, head)) return true;
+  const row = readRequested(root)[String(number)];
+  return row?.head === head && now - row.at <= REQUESTED_MS;
+}
+
+/** When the factory asked Mergify to queue this exact head, within 48 hours. */
+export function queueRequestedAt(
+  root: string,
+  number: number,
+  head: string,
+  now: number,
+): number | undefined {
+  const row = readRequested(root)[String(number)];
+  return row?.head === head && now - row.at <= REQUESTED_MS
+    ? row.at
+    : undefined;
+}
+
+function saveRequests(file: string, rows: Request[] | Requested) {
   const temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(rows), { mode: 0o600 });
   renameSync(temp, file);
@@ -112,13 +202,23 @@ export function readQueuePull(run: Runner, number: number): QueuePull {
   ]);
 }
 
-function eligibleHead(pull: QueuePull, number: number): string | undefined {
+/**
+ * The head to queue, when the pull request may be queued: open, ready, on a
+ * landing base (the product's base or a release branch) and, when `base` is
+ * given, still on the base an earlier read saw.
+ */
+function eligibleHead(
+  pull: QueuePull,
+  number: number,
+  base?: string,
+): string | undefined {
   const head = pull.head?.sha;
   if (
     pull.number === number &&
     pull.state === 'open' &&
     pull.draft === false &&
-    pull.base?.ref === PRODUCT.base &&
+    isLandingBase(pull.base?.ref) &&
+    (base === undefined || pull.base.ref === base) &&
     pull.head?.repo?.full_name === PRODUCT.repo &&
     typeof head === 'string' &&
     SHA.test(head) &&
@@ -142,6 +242,10 @@ function postComment(run: Runner, number: number, body: string) {
 interface AutomaticRequest {
   /** Reserve this head durably before the write. False declines the request. */
   reserve: (pull: QueuePull) => boolean;
+  /** Notify the owning builder session when Mergify acknowledges; defaults to true. */
+  notifyOwner?: boolean;
+  /** Allow an automatic requeue to supersede an older pre-dequeue `queue` row. */
+  supersedeQueueBefore?: number;
 }
 
 export function submitQueueCommand(
@@ -155,8 +259,8 @@ export function submitQueueCommand(
   deps: QueueDeps,
   number: number,
   head: string,
-  command: 'queue',
-  reason: undefined,
+  command: Command,
+  reason: string | undefined,
   automatic: AutomaticRequest,
 ): number | null;
 /** Callers that already checked the pull request supply the head they verified. */
@@ -182,13 +286,25 @@ export function submitQueueCommand(
     const rows = existsSync(file) ? readRequests(file) : [];
     let auto: Request['automatic'];
     if (automatic) {
+      const blocking = rows.some(
+        (row) =>
+          row.number === number &&
+          row.head === head &&
+          !(
+            command === 'requeue' &&
+            automatic.supersedeQueueBefore !== undefined &&
+            row.command === 'queue' &&
+            row.at < automatic.supersedeQueueBefore
+          ),
+      );
+      if (blocking) return null;
       const pull = readQueuePull(run, number);
       if (eligibleHead(pull, number) !== head || !automatic.reserve(pull))
         return null;
-      if (rows.some((row) => row.number === number && row.head === head))
-        return null;
-      const owner = ownerOf(pull.body);
-      auto = { owner: owner && SESSION.test(owner) ? owner : null };
+      if (automatic.notifyOwner !== false) {
+        const owner = ownerOf(pull.body);
+        auto = { owner: owner && SESSION.test(owner) ? owner : null };
+      }
     } else if (command === 'queue' && !reason) {
       const posted = rows.find(
         (row) => row.number === number && row.head === head && row.automatic,
@@ -213,6 +329,7 @@ export function submitQueueCommand(
         ...(auto ? { automatic: auto } : {}),
       },
     ]);
+    recordQueueRequested(file, number, head, at);
     return receipt.id;
   });
 }
@@ -247,14 +364,42 @@ export function queueCommand(
     const head = eligibleHead(pull, number);
     if (!head) {
       deps.err(
-        `#${number} is not an open, ready, unheld pull request into ${PRODUCT.base} from this repository outside the queue.`,
+        `#${number} is not an open, ready, unheld pull request into ${PRODUCT.base} or a release branch from this repository outside the queue.`,
       );
+      return 1;
+    }
+    // GitHub would close a Part-of issue when this head lands (issue 505).
+    const closing = batchRollups(deps.run, [number], {
+      includeContexts: false,
+    }).get(number);
+    if (!closing || closing.head !== head || !closing.closingIssues) {
+      deps.err(
+        `#${number}: could not read the issues it closes on landing, so nothing was posted.`,
+      );
+      return 1;
+    }
+    const partial = closesPartial(pull.body, closing.closingIssues);
+    if (partial.length) {
+      deps.err(
+        `#${number} at ${head} is not queued: ${closesPartialReason(partial)}`,
+      );
+      return 1;
+    }
+    const moved = baseChangedAfterEvidence(deps.run, number, head);
+    if (moved) {
+      deps.err(`#${number} is not queued: ${moved}.`);
       return 1;
     }
     if (deps.gate) {
       let gate;
       try {
-        gate = deps.gate(number, head, pull.head!.ref!);
+        gate = deps.gate(
+          number,
+          head,
+          pull.head!.ref!,
+          false,
+          pull.base?.ref ?? PRODUCT.base,
+        );
       } catch (error) {
         deps.err(
           `#${number}: the queue gate could not run, so nothing was posted: ${(error as Error).message}`,
@@ -266,15 +411,31 @@ export function queueCommand(
           command === 'queue'
             ? 'The factory queues it once the head is approved and the gate passes.'
             : 'Run requeue again once the gate passes.';
+        const why =
+          gate.waiting === 'capacity'
+            ? ' (waiting on capacity)'
+            : gate.waiting === 'running'
+              ? ' (running proofs)'
+              : gate.waiting === 'fault'
+                ? isQueueGateFaultReason(gate.reason)
+                  ? ` (gate fault: ${gate.reason})`
+                  : ' (gate fault)'
+                : '';
         deps.err(
           gate.state === 'pending'
-            ? `#${number}: the queue gate has not passed ${head} yet. ${next}`
+            ? `#${number}: the queue gate has not passed ${head} yet${why}. ${next}`
             : `#${number}: the queue gate failed for ${head}. ${gateRunLinks(gate.runs)}`.trim(),
         );
         return 1;
       }
       // The gate takes a while: a push since then has not been through it.
-      if (eligibleHead(readQueuePull(deps.run, number), number) !== head) {
+      if (
+        eligibleHead(
+          readQueuePull(deps.run, number),
+          number,
+          pull.base?.ref,
+        ) !== head
+      ) {
         deps.err(
           `#${number} changed while the queue gate ran; nothing was posted.`,
         );
@@ -366,7 +527,8 @@ function queueReply(
 interface WatchDeps extends QueueDeps {
   now: Date;
   write: boolean;
-  owner: (number: number) => string | null;
+  /** The role of a pull request's owner session (sessionOwner in mergify-landed.ts). */
+  owner: (number: number, pull: object) => string | null;
   notify: QueueNotify;
   notifyBuilder?: (owner: string, message: string) => boolean | 'absent';
   out: (line: string) => void;
@@ -440,7 +602,7 @@ export function watchQueueCommands(deps: WatchDeps): boolean {
             // mean the write happened, so a later watch only sends the notice.
             row.retry = {
               posted: false,
-              owner: landingOwner(pull, deps.owner(number)),
+              owner: landingOwner(pull, deps.owner(number, pull)),
               told: [],
             };
             save();

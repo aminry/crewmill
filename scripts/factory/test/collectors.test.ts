@@ -29,8 +29,13 @@ import {
 } from '../review-request.ts';
 import { readStoppedRoles, saveSeatState } from '../seat-state.ts';
 import { STALE_AFTER } from '../dashboard/src/model.ts';
+import { Store } from '../dashboard/src/store.ts';
+import { claimCollectStart, extendCollectStart } from '../projects.ts';
+import { readCollectSchedule } from '../collect-schedule.ts';
+import { statusLines } from '../status.ts';
 import { factoryPaths, type Paths } from '../log.ts';
 import type { Runner } from '../runner.ts';
+import { noteCommand, tickMetrics } from '../tick-metrics.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -60,6 +65,44 @@ const pass = (
     env,
     now: () => new Date((clock += 60_000)),
   });
+
+test('collector timing reports distinguish direct GitHub and delegated calls', () => {
+  const [report] = pass([
+    {
+      name: 'profile',
+      collect({ run }) {
+        run('gh', ['api', 'rate_limit']);
+        run('git', ['status']);
+        return { observations: [], calls: 3 };
+      },
+    },
+  ]);
+  expect(report).toMatchObject({
+    calls: 5,
+    githubCommands: 1,
+    delegatedCalls: 3,
+  });
+  expect(report.elapsedMs).toBeGreaterThanOrEqual(0);
+});
+
+test('tick metrics count successful slurped API pages and identify unexpanded calls', () => {
+  const before = tickMetrics();
+  noteCommand('gh', ['api', 'rate_limit'], { code: 0, stdout: '{}' });
+  noteCommand('gh', ['api', 'repos/acme/shop/pulls', '--paginate', '--slurp'], {
+    code: 0,
+    stdout: '[[],[],[]]',
+  });
+  noteCommand(
+    'gh',
+    ['api', 'repos/acme/shop/pulls', '--paginate', '--jq', '.[]'],
+    { code: 0, stdout: '[{},{}]' },
+  );
+  noteCommand('gh', ['pr', 'view', '1'], { code: 0, stdout: '{}' });
+  const after = tickMetrics();
+  expect(after.githubCommands - before.githubCommands).toBe(4);
+  expect(after.githubApiPages - before.githubApiPages).toBe(4);
+  expect(after.githubUnexpanded - before.githubUnexpanded).toBe(2);
+});
 
 describe('the difference a collector writes', () => {
   const state = emptyState();
@@ -185,6 +228,114 @@ describe('collect runs', () => {
     expect(oldest).toBeLessThanOrEqual(HEARTBEAT_MS + 2 * 60_000);
     expect(oldest).toBeLessThan(HEARTBEAT_MAX_MIN * 60_000);
     expect(oldest).toBeLessThan(STALE_AFTER);
+  });
+
+  test('a paced observation stays current until its expected tick window, and a missed due run goes stale', () => {
+    const started = clock;
+    const observed = started + 30_000;
+    // A recent interactive run would ordinarily suppress the next heartbeat.
+    collect([steady], {
+      paths,
+      run: none,
+      now: () => new Date(started - 60_000),
+    });
+    expect(claimCollectStart(home, {}, () => started)).toBe(started);
+    collect([steady], {
+      paths,
+      run: none,
+      now: () => new Date(observed),
+      forceHeartbeat: true,
+    });
+    extendCollectStart(home, {}, started, 270, [home]);
+    const schedule = readCollectSchedule(home)!;
+    expect(schedule.next - started).toBe(607500);
+    const state = current(paths);
+    const actual = state.collectors.steady!.ts;
+    expect(Date.parse(actual)).toBe(observed);
+    let at = started + 720_000;
+    const watch = (
+      collectTickCeilingMs: () => number | undefined = () => undefined,
+    ) =>
+      watchLines(
+        state,
+        new Date(at),
+        undefined,
+        undefined,
+        false,
+        null,
+        collectTickCeilingMs,
+        undefined,
+        readCollectSchedule(home),
+      );
+    const status = () =>
+      statusLines({
+        state,
+        now: new Date(at),
+        collectSchedule: readCollectSchedule(home),
+        watch: [],
+        capacity: [],
+        cost: null,
+        costAt: null,
+        factoryMerge: null,
+      })[0];
+    const dashboard = new Store({
+      statePath: paths.state,
+      logPath: paths.log,
+      timeZone: 'UTC',
+      now: () => at,
+    });
+    dashboard.refresh();
+    let ceilingChecks = 0;
+    expect(
+      watch(() => {
+        ceilingChecks += 1;
+        return undefined;
+      }).some((line) => line.includes('collector-stale collector:steady')),
+    ).toBe(false);
+    expect(ceilingChecks).toBe(0);
+    expect(status()).toContain('collectors fresh');
+    expect(status()).toContain('log folded 12 min ago');
+    expect(status()).toContain('paced: steady 12 min ago');
+    expect(dashboard.model?.freshness.stale).toEqual([]);
+    expect(dashboard.model?.freshness.snapshotStale).toBe(false);
+    expect(dashboard.model?.freshness.generatedAt).toBe(state.generated_at);
+    expect(dashboard.model?.freshness.pacedAt).toBe(actual);
+    expect(dashboard.views?.fresh).toContain('collection 12 min old');
+
+    // A new reservation with no observation cannot postpone this deadline.
+    expect(claimCollectStart(home, {}, () => at)).toBe(at);
+    at = schedule.next + 300_001;
+    dashboard.refresh();
+    expect(readCollectSchedule(home)).toEqual(schedule);
+    expect(watch()).toContain(
+      'ACTION collector-stale collector:steady stale 14',
+    );
+    expect(
+      watch(() => 30 * 60_000).some((line) =>
+        line.includes('collector-stale collector:steady'),
+      ),
+    ).toBe(false);
+    expect(watch(() => 14 * 60_000)).toContain(
+      'ACTION collector-stale collector:steady stale 14',
+    );
+    expect(status()).toContain('stale: steady');
+    expect(dashboard.model?.freshness.stale).toEqual([
+      { name: 'steady', ts: actual, error: null },
+    ]);
+    expect(dashboard.model?.freshness.snapshotStale).toBe(true);
+    expect(current(paths).collectors.steady!.ts).toBe(actual);
+
+    // Even a newer completed reservation cannot make the old heartbeat fresh.
+    extendCollectStart(home, {}, started + 720_000, 270, [home]);
+    dashboard.refresh();
+    expect(readCollectSchedule(home)!.started).toBe(started + 720_000);
+    expect(watch()).toContain(
+      'ACTION collector-stale collector:steady stale 14',
+    );
+    expect(status()).toContain('stale: steady');
+    expect(dashboard.model?.freshness.stale).toEqual([
+      { name: 'steady', ts: actual, error: null },
+    ]);
   });
 
   test('a collector that throws is reported, and the others still write', () => {
@@ -558,6 +709,43 @@ describe('live sessions', () => {
       ]);
     },
   );
+
+  test('watchLines respects raised and per-role review session limits for duplicate-session alerts', () => {
+    writeFileSync(join(home, REVIEW_ROLLOUT), '');
+    const id = (n: number) =>
+      `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const reviewAgent = (n: number, role: 'reviewer' | 'security') => ({
+      ...session(id(n), role, 'running', `/tmp/review-${n}`),
+      labels: {
+        team: PROJECT.team,
+        role,
+        [REVIEW_LABEL]: id(n + 100),
+      },
+    });
+    const agents = [
+      ...Array.from({ length: 9 }, (_, n) => reviewAgent(1 + n, 'reviewer')),
+      ...Array.from({ length: 9 }, (_, n) => reviewAgent(20 + n, 'security')),
+    ];
+    const run: Runner = (_, args) => ({
+      code: 0,
+      stdout: JSON.stringify(args[0] === 'ls' ? agents : []),
+      stderr: '',
+    });
+    expect(pass([paseo], run)).toMatchObject([{ ok: true }]);
+    // With G5 limit 10 and G6 limit 8, 9 G5 sessions are allowed while 9 G6 sessions alert.
+    expect(
+      watchLines(
+        current(paths),
+        new Date(clock),
+        undefined,
+        new Set(),
+        true,
+        null,
+        undefined,
+        { g5: 10, g6: 8 },
+      ).filter((line) => line.startsWith('ACTION duplicate-session ')),
+    ).toEqual(['ACTION duplicate-session agent:g6 reviews 9']);
+  });
 
   test('one worktree spelled two ways (a symlink) is one worktree, as the spawn refusal sees it', () => {
     const real = join(home, 'wt-real');

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import type { Roster } from '../product.ts';
@@ -16,7 +16,13 @@ import {
   withoutRouted,
 } from '../watch-notify.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { PROJECT } from '../project.ts';
+import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
+import { hardwareOutput } from '../hardware-hook.ts';
+import {
+  DEFAULT_FACTORY_ROUTES,
+  effectiveWatchRoutes,
+  watchRoutesDisplay,
+} from '../watch-routes.ts';
 
 const NOTIFY_EVERY_MIN = ROUTES['train-green-unmerged']!.everyMin;
 
@@ -104,8 +110,12 @@ function setup(
     minute: number,
     who: Roster | null = roster,
     stopped?: ReadonlySet<string>,
+    labels?: (subject: string) => readonly string[],
+    escalations?: ReadonlyMap<string, string>,
   ) =>
     notifyRoutes(lines, {
+      labels,
+      escalations,
       ownerRoles: (subject) =>
         owners[subject] ?? (/^train:3\d\d$/.test(subject) ? ['frontendA'] : []),
       run,
@@ -260,9 +270,11 @@ test('only the kinds in the table are ever sent', () => {
     ),
   ).toEqual({
     'smoke-red': 'lead',
+    'landing-health-red': 'lead',
     'health-not-ok': 'lead',
     'release-freeze-stale': 'lead',
     'release-runner-wait': 'lead',
+    'queued-no-runner': 'lead',
     'nightly-overdue': 'lead',
     'merge-bypass': 'lead',
     'merge-bypass-unreadable': 'lead',
@@ -276,6 +288,9 @@ test('only the kinds in the table are ever sent', () => {
     'factory-idle': 'log',
     'pr-waiting': 'owner',
     'pr-conflict': 'owner',
+    'approved-waiting': 'owner',
+    'checks-not-requested': 'owner',
+    'checks-missing': 'owner',
     'gate-budget': 'log',
     'reset-over-cap': 'log',
     'train-red-unclassified': 'log',
@@ -284,6 +299,8 @@ test('only the kinds in the table are ever sent', () => {
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
     'review-waiting': 'reviewer',
+    escalate: 'lead',
+    'review-self-check': 'owner',
     'train-green-unmerged': 'owner',
     'train-red': 'owner',
     'train-stalled': 'owner',
@@ -291,8 +308,11 @@ test('only the kinds in the table are ever sent', () => {
     'recycle-due': 'agent',
     'main-push-red': 'lead',
     'main-green-overdue': 'lead',
+    'main-health-pause-lifted': 'lead',
     'main-revert': 'lead',
+    'main-safety-replay-failed': 'lead',
     'review-gates-red': 'lead',
+    'actions-budget': 'lead',
     'queue-draft-no-ci': 'lead',
     'staging-push-red': 'lead',
     'quota-low': 'lead',
@@ -314,10 +334,14 @@ test('only the kinds in the table are ever sent', () => {
     'hw-collector-stale': 'lead',
     'hw-collector-failed': 'lead',
     'hw-exporter-down': 'lead',
+    'hw-cpu-pressure': 'lead',
     'nightly-red': 'platform',
     'nightly-new-failure': 'platform',
     'nightly-missing': 'platform',
     'nightly-unreadable': 'platform',
+    // The example project's declared alerts (declared-alerts.ts).
+    'stock-low': 'lead',
+    'stock-gone': 'platform',
   });
   const t = setup();
   const lines = [
@@ -585,8 +609,9 @@ test("a train with members of two roles reaches each owner's session", () => {
   expect(half.sends.map((call) => call[1])).toEqual([OWNER, LEAD]);
 });
 
-test('a push run and a duplicate session go to the lead', () => {
+test('a push run, a duplicate session and a declared alert go to the lead', () => {
   for (const line of [
+    'ACTION stock-low item:widget-blue left 3: shelf-a, shelf-b',
     'ACTION main-push-red run:1 failed 0',
     'ACTION staging-push-red run:2 failed 0',
     'ACTION duplicate-session agent:frontend-a sessions 2',
@@ -940,6 +965,23 @@ test('with no live Platform session the lead gets it as an INCIDENT line, IDs an
   expect(t.sends).toHaveLength(1);
 });
 
+test("a project's platform alert reaches Platform without the nightly duty, or the lead as an INCIDENT", () => {
+  const gone = 'ACTION stock-gone item:widget left 0';
+  const t = setup();
+  expect(t.send([gone], 0)).toEqual([gone]);
+  expect(t.sends.map((call) => call.slice(1, 3))).toEqual([
+    [PLATFORM, `WATCH: ${gone}`],
+  ]);
+  const away = setup(0, without(PLATFORM));
+  away.send([gone], 0);
+  expect(away.sends.map((call) => call.slice(1, 3))).toEqual([
+    [
+      LEAD,
+      'WATCH: INCIDENT stock-gone item:widget left 0 | no live Platform session',
+    ],
+  ]);
+});
+
 test("a Mergify queue draft's line points at the pull request's queue state", () => {
   const t = setup();
   const line = 'ACTION train-red train:q3134 run:47700000001 5 jobs:checks';
@@ -1021,6 +1063,42 @@ test('hardware staleness incidents ignore elapsed seconds but alert on state cha
   expect(t.send([missing, c2], 62)).toEqual([missing]);
 });
 
+test('a CPU pressure alert repeats hourly while it lasts and ignores its percent (issue 5692)', () => {
+  const t = setup();
+  const busy74 = 'ACTION hw-cpu-pressure host:shop-ci-1 busy 74';
+  const busy80 = 'ACTION hw-cpu-pressure host:shop-ci-1 busy 80';
+
+  // The key has no percent, so a moving reading is the same alert.
+  expect(lineKey(busy74)).toBe('hw-cpu-pressure host:shop-ci-1 busy');
+  expect(lineKey(busy80)).toBe(lineKey(busy74));
+
+  // First sighting goes to the lead, as an ACTION line.
+  expect(t.send([busy74], 0)).toEqual([busy74]);
+  expect(t.sends.map((call) => call[1])).toEqual([LEAD]);
+  // A changing percent inside the hour is not sent again.
+  expect(t.send([busy80], 30)).toEqual([]);
+  expect(t.send([busy80], 59)).toEqual([]);
+  // After the hour it repeats while the alert lasts.
+  expect(t.send([busy80], 60)).toEqual([busy80]);
+  // A tick without the line ends it, so the next sighting is sent at once.
+  expect(t.send([], 61)).toEqual([]);
+  expect(t.send([busy74], 62)).toEqual([busy74]);
+});
+
+test('the hardware hook accepts the CPU pressure line only because it is routed (issue 5692)', () => {
+  const host = RUNNER_CONFIG.hosts[0]!.name;
+  const line = `ACTION hw-cpu-pressure host:${host} busy 74`;
+  expect(hardwareOutput({ code: 0, stdout: `${line}\n` })).toEqual([line]);
+  // A code no route knows rejects the whole output, whatever else is in it.
+  expect(
+    hardwareOutput({
+      code: 0,
+      stdout: `${line}\nACTION hw-cpu-other host:${host} busy 74\n`,
+    }),
+  ).toBeNull();
+  expect(Object.hasOwn(ROUTES, 'hw-cpu-pressure')).toBe(true);
+});
+
 test('withoutRouted strips delivered hw INCIDENT lines, keeps refused or non-ACTION/INCIDENT lines, and rejects future job timestamps', () => {
   const ac1 = 'INCIDENT hw-sel-ac-lost host:shop-ci-1 events 1';
   const health = 'INCIDENT health-not-ok env:production not-ok 0';
@@ -1094,6 +1172,29 @@ test.each([
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
 });
 
+test('landing-health-red goes to the lead once per reason until the hook reports ok', () => {
+  const t = setup();
+  const unreadable =
+    'ACTION landing-health-red landing:health history-unreadable 195';
+  const later =
+    'ACTION landing-health-red landing:health history-unreadable 400';
+  const noDeploy = 'ACTION landing-health-red landing:health no-deploy-7h 420';
+  expect(ROUTES['landing-health-red']).toEqual({
+    to: 'lead',
+    everyMin: Infinity,
+  });
+  t.send([unreadable], 0);
+  t.send([later], 205);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(t.sends[0]![2]).toContain(unreadable);
+  t.send([noDeploy], 225);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+  expect(t.sends[1]![2]).toContain(noDeploy);
+  t.send([], 230);
+  t.send([noDeploy], 235);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD, LEAD]);
+});
+
 test('only the first finding for a merge-bypass commit and reason goes to the desk', () => {
   const t = setup();
   const line = 'INCIDENT merge-bypass commit:123456789abc no-review-gates 0';
@@ -1126,6 +1227,30 @@ test('sends overdue decisions to the desk', () => {
   ]);
 });
 
+test('an overdue project ask waits for its own desk if the roster still points at a sibling', () => {
+  const sibling = { id: PLATFORM, team: 'sibling', role: 'lead' };
+  const local = { id: LEAD, role: 'lead' };
+  const t = setup(
+    0,
+    { code: 0, stdout: listing(sibling, local) },
+    'queue',
+    true,
+    {
+      FACTORY_PROJECT_ID: 'shop',
+    },
+  );
+  const line = 'ACTION ask-open for:lead past-due 30';
+  expect(t.send([line], 0, { lead: sibling.id })).toEqual([]);
+  expect(t.sends).toEqual([]);
+  expect(t.send([line], 1, { lead: local.id })).toEqual([
+    'DECISION ask-open for:lead past-due 30',
+  ]);
+  expect(t.sends[0]!.slice(1, 3)).toEqual([
+    LEAD,
+    '[shop] WATCH: DECISION ask-open for:lead past-due 30',
+  ]);
+});
+
 test('a waiting PR goes only to its owning seat and is logged if it has none', () => {
   const t = setup();
   const waiting = 'ACTION pr-waiting pr:1585 ready 121';
@@ -1147,6 +1272,49 @@ test.each([
   expect(t.sends.map((send) => send[1])).toEqual([id, id]);
 });
 
+test('an escalation reaches the lead once per cause, and again only after four hours while it stays', () => {
+  const t = setup();
+  const line = 'ACTION escalate esc:pr-stalled:9827 raised 30';
+  const texts = new Map([
+    [
+      'esc:pr-stalled:9827',
+      '#9827 approved but conflicts with main, no seat took it, tried: owner and two seats, decide: who merges main',
+    ],
+  ]);
+  t.send([line], 0, undefined, undefined, undefined, texts);
+  t.send(
+    ['ACTION escalate esc:pr-stalled:9827 raised 60'],
+    30,
+    undefined,
+    undefined,
+    undefined,
+    texts,
+  );
+  t.send([line], 241, undefined, undefined, undefined, texts);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+  expect(t.sends[0]![2]).toBe(
+    'WATCH: ESCALATE: #9827 approved but conflicts with main, no seat took it, tried: owner and two seats, decide: who merges main',
+  );
+  // A line without its text sends nothing.
+  const bare = setup();
+  bare.send([line], 0);
+  expect(bare.sends).toEqual([]);
+});
+
+test('a ready head the factory cannot ask a review for tells its owner, or the lead, what is missing once per head', () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = (number: number) =>
+    `ACTION review-self-check pr:${number} g6:${head} head-line,g6-tests`;
+  t.send([line(1585), line(7)], 0);
+  t.send([line(1585), line(7)], 30);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
+  expect(t.sends[0]![2]).toContain(
+    `its G6 review cannot be asked for aaaaaaaaa: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
+  );
+  expect(t.sends[0]![2]).toContain(`--head ${head}`);
+});
+
 test('a stale fleet readiness incident reaches the lead and is deduplicated', () => {
   const incident = 'INCIDENT fleet-readiness-stale fleet:ci stale 0';
   const t = setup();
@@ -1155,6 +1323,56 @@ test('a stale fleet readiness incident reaches the lead and is deduplicated', ()
   expect(t.sends).toEqual([
     ['send', LEAD, `WATCH: ${incident}`, '--behavior', 'queue', '--no-wait'],
   ]);
+});
+
+test('a conflicted approved pull request no builder owns goes to the lead once per head, marked when it is priority', () => {
+  // #9827, a priority revert with both approvals, sat conflicted and nobody
+  // was told (issue 505, item 3).
+  const t = setup();
+  const head = '1'.repeat(40);
+  const line = `ACTION pr-conflict pr:9827 ${head} 0`;
+  const labels = (subject: string) =>
+    subject === 'pr:9827' ? ['train-priority'] : [];
+  t.send([line], 0, undefined, undefined, labels);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(t.sends[0]![2]).toContain(
+    'priority: no builder owns it. #9827 conflicts with main. Merge main',
+  );
+  // Once per head: the next tick sends nothing, a new head sends again.
+  t.send([line], 2, undefined, undefined, labels);
+  expect(t.sends).toHaveLength(1);
+  const moved = `ACTION pr-conflict pr:9827 ${'2'.repeat(40)} 0`;
+  t.send([moved], 4, undefined, undefined, labels);
+  expect(t.sends).toHaveLength(2);
+  // The project's queue priority label marks it too.
+  const queued = setup();
+  queued.send([line], 0, undefined, undefined, (subject) =>
+    subject === 'pr:9827' ? [PRODUCT.labels.queuePriority!] : [],
+  );
+  expect(queued.sends[0]![2]).toContain('priority: no builder owns it.');
+  // Without the label there is no priority mark.
+  const plain = setup();
+  plain.send([line], 0, undefined, undefined, () => []);
+  expect(plain.sends[0]![2]).toContain('WATCH: ' + line);
+  expect(plain.sends[0]![2]).toContain('| no builder owns it. #9827');
+  expect(plain.sends[0]![2]).not.toContain('priority:');
+});
+
+test('a conflicted pull request whose owning builder is not live waits for that builder, not the lead', () => {
+  const head = '1'.repeat(40);
+  const line = `ACTION pr-conflict pr:1585 ${head} 0`;
+  const ls = without(OWNER);
+  const t = setup(0, ls);
+  t.send([line], 0);
+  expect(t.sends).toEqual([]);
+  // The owner's seat is live again on the same head: it is told then.
+  ls.stdout = LISTED;
+  t.send([line], 2);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  // An owned one that is live goes to its owner only.
+  const owned = setup();
+  owned.send([line], 0);
+  expect(owned.sends.map((send) => send[1])).toEqual([OWNER]);
 });
 
 test('conflict notices require a bounded PR number and a full head', () => {
@@ -1231,4 +1449,110 @@ test('the manual watch suppresses an already routed release-freeze finding and r
   expect(
     withoutRouted([finding], fresh, new Date('2026-12-12T18:30:00Z')),
   ).toEqual([finding, 'ACTION collector-stale collector:watch-job stale 30']);
+});
+
+test('effectiveWatchRoutes applies per-kind target, interval and once overrides while preserving prefix and includeCount', () => {
+  const routes = effectiveWatchRoutes({
+    'hw-cpu-pressure': { to: 'platform', everyMin: 120 },
+    'main-push-red': { everyMin: null, once: true },
+    'smoke-red': { everyMin: 30 },
+    'hw-battery': { to: 'log', everyMin: 180 },
+    'merge-bypass': { once: false },
+  });
+  expect(routes['hw-cpu-pressure']).toEqual({ to: 'platform', everyMin: 120 });
+  expect(routes['main-push-red']).toEqual({
+    to: 'lead',
+    everyMin: Infinity,
+    once: true,
+  });
+  expect(routes['smoke-red']).toEqual({
+    to: 'lead',
+    everyMin: 30,
+    prefix: 'INCIDENT',
+  });
+  expect(routes['hw-battery']).toEqual({
+    to: 'log',
+    everyMin: 180,
+    includeCount: true,
+  });
+  expect(routes['merge-bypass']).toEqual({ to: 'lead', everyMin: Infinity });
+  expect(routes['pr-blocked']).toEqual(DEFAULT_FACTORY_ROUTES['pr-blocked']);
+
+  const displayed = watchRoutesDisplay({
+    'hw-cpu-pressure': { to: 'platform', everyMin: 120 },
+    'main-push-red': { everyMin: null, once: true },
+  });
+  expect(displayed['hw-cpu-pressure']).toEqual({
+    to: 'platform',
+    everyMin: 120,
+  });
+  expect(displayed['main-push-red']).toEqual({
+    to: 'lead',
+    everyMin: null,
+    once: true,
+  });
+});
+
+test('an approved-waiting stall goes once per head and condition to the live owner, else the lead', () => {
+  const head = '1'.repeat(40);
+  const line = (number: number, conditions: string, minutes = 20) =>
+    `ACTION approved-waiting pr:${number} ${head}:${conditions} ${minutes}`;
+  const owned = setup();
+  owned.send([line(1585, 'Pre-queue_checks=cancelled')], 0);
+  expect(owned.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(owned.sends[0]![2]).toContain(
+    'approved-waiting stall: #1585 has waited 20 min in Mergify at 111111111 on check-success=Pre-queue checks (cancelled).',
+  );
+  // Once: the next tick and a longer wait send nothing; a new condition does.
+  owned.send([line(1585, 'Pre-queue_checks=cancelled', 40)], 2);
+  expect(owned.sends).toHaveLength(1);
+  owned.send([line(1585, 'Pre-queue_checks=failure', 60)], 4);
+  expect(owned.sends).toHaveLength(2);
+  // No live builder owner: the lead, saying so.
+  const orphan = setup(0, without(OWNER));
+  orphan.send([line(1585, 'Pre-queue_checks=missing')], 0);
+  expect(orphan.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(orphan.sends[0]![2]).toContain(
+    'no live builder owns it. approved-waiting stall: #1585',
+  );
+  const unowned = setup();
+  unowned.send([line(9827, 'Pre-queue_checks=cancelled')], 0);
+  expect(unowned.sends.map((send) => send[1])).toEqual([LEAD]);
+  // A malformed line sends nothing.
+  const bad = setup();
+  bad.send([`ACTION approved-waiting pr:1585 deadbeef:x=y 20`], 0);
+  expect(bad.sends).toEqual([]);
+});
+
+test('a check request nudge and stall go once per head to the live owner, never to the lead', () => {
+  const head = '1'.repeat(40);
+  const nudge = `ACTION checks-not-requested pr:1585 ${head} 30`;
+  const stall = `ACTION checks-missing pr:1585 ${head} 20`;
+  const owned = setup();
+  owned.send([nudge], 0);
+  expect(owned.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(owned.sends[0]![2]).toContain(
+    'run crewmill-task request-checks pr:1585 (once per review round)',
+  );
+  owned.send([`ACTION checks-not-requested pr:1585 ${head} 60`], 2);
+  expect(owned.sends).toHaveLength(1);
+  owned.send([stall], 4);
+  expect(owned.sends).toHaveLength(2);
+  expect(owned.sends[1]![2]).toContain(
+    'required checks missing on head 111111111 of #1585',
+  );
+  expect(owned.sends[1]![2]).toContain(
+    'for a requested check that was skipped or never created, run crewmill-task request-checks pr:1585 again',
+  );
+  // No live owner, or none named: nobody, not the lead, and no receipt, so
+  // the owner is told once live again.
+  const orphan = setup(0, without(OWNER));
+  orphan.send([nudge, stall], 0);
+  expect(orphan.sends).toEqual([]);
+  expect(
+    existsSync(orphan.stateFile) ? readFileSync(orphan.stateFile, 'utf8') : '',
+  ).not.toContain('checks-');
+  const unowned = setup();
+  unowned.send([`ACTION checks-missing pr:9827 ${head} 20`], 0);
+  expect(unowned.sends).toEqual([]);
 });

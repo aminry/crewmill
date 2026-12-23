@@ -9,9 +9,11 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import { BUILDER_SEATS, seatOf } from './builders.ts';
+import { dependencyWait, dependencyWaitLine } from './dependency-ref.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
 import { bundleProblems, holdingBundle, openBundleMembers } from './bundles.ts';
+import { issueRecovery, pullRecovery } from './pr-recovery-state.ts';
 
 /** A claim lasts this long past the claimant's last `crewmill-task` write. */
 export const CLAIM_TTL_MS = 4 * 3_600_000;
@@ -20,8 +22,7 @@ export const RENEW_BELOW_MS = 2 * 3_600_000;
 
 /**
  * The builder roles, each with its own issue label (builders.ts). A builder
- * takes work of any of these labels, its own first (the owner, 2026-12-09,
- * issue 3346).
+ * takes work of any of these labels, its own first (the owner, 2026-12-09).
  */
 export const TASK_LABEL: Readonly<Record<string, string>> = Object.fromEntries(
   BUILDER_SEATS.map((seat) => [seat.role, seat.label]),
@@ -71,7 +72,7 @@ function heldNames(pr: SubjectState) {
  * Whether the claimant owns a pull request: a same-repository one (never a fork's)
  * whose owner marker is the claimant's session, or, with no session marker, whose
  * owner role is the claimant's role. Another session's or role's pull request
- * that merely names the issue holds nothing for it (issue 4254, G5 and G6).
+ * that merely names the issue holds nothing for it (G5 and G6).
  */
 function ownsPull(pr: SubjectState, role: string, id8: string) {
   if (pr.fields.foreign_head === true) return false;
@@ -107,14 +108,21 @@ function claimantHasPull(
 /**
  * Whether the claimant's session still holds the claim without a `crewmill-task`
  * write, so a builder that waits (a long remote run, a queued review, the merge
- * queue) keeps "In progress" and its issue (issue 4254, 2026-12-13: #4177 and
- * #4173 lapsed at four hours while their sessions and pull requests were live).
+ * queue) keeps "In progress" and its issue (2026-12-13: two
+ * claims lapsed at four hours while their sessions and pull requests were live).
  * It holds it while its session is
  * - working now (deep in a long stretch of coding: G5, step 5), or
  * - not gone and owns a pull request that is not finished naming the issue, or
  * - not gone and active within the TTL (`active_at`, the collector's hour mark).
- * A closed or missing session keeps nothing: a dead claim frees the issue at its
- * TTL, open pull request or not (recycle replaces the session).
+ * A session Paseo lists as closed has only been unloaded, and a message resumes
+ * it: it still holds the claim through its own unfinished pull request, though
+ * no longer by its last activity. Codex ends its turn while it waits for checks
+ * or a verdict and Paseo then unloads it, so its claim lapsed at four hours with
+ * its pull request open, recycle archived it as left behind, and a fresh
+ * session restarted the task (product model trial, 2026-12-21: most of the
+ * Codex sessions that stopped early). The task hard stop still bounds it.
+ * A missing or failed session keeps nothing: a dead claim frees the issue at
+ * its TTL, open pull request or not (recycle replaces the session).
  */
 function claimantHolds(
   state: FactoryState | undefined,
@@ -123,9 +131,12 @@ function claimantHolds(
   now: Date,
 ) {
   const agent = claimantAgent(state, by);
-  if (!agent || !state || agent.state === 'gone') return false;
+  if (!agent || !state) return false;
+  const unloaded = agent.state === 'gone' && agent.fields.status === 'closed';
+  if (agent.state === 'gone' && !unloaded) return false;
   if (agent.state === 'working') return true;
   if (claimantHasPull(state, by, subject)) return true;
+  if (unloaded) return false;
   const activeAt =
     typeof agent.fields.active_at === 'string'
       ? Date.parse(agent.fields.active_at)
@@ -139,7 +150,7 @@ function claimantHolds(
  * names `task:2b-E3-02`). The block is the stricter source: the body's wording
  * varies ("Refs:", "Related task"), and the block is what the bot checks, so a
  * pull request that proves a task's criterion holds that task whatever its
- * prose says (PR 1552 held 2b-E3-02 unseen, 2026-12-02).
+ * prose says (one pull request held a task unseen, 2026-12-02).
  */
 export function namedBy(subject: Pick<SubjectState, 'fields'>) {
   const named = new Set<string>();
@@ -166,7 +177,19 @@ interface Landing {
   at: number;
 }
 
-const landedCache = new WeakMap<FactoryState, Map<string, Landing>>();
+/** A landing that names a plan task, with the task's criteria it lists (empty when it lists none). */
+interface TaskLanding extends Landing {
+  criteria: string[];
+}
+
+interface LandedNames {
+  /** The issues a landed pull request closes, each with its latest landing. */
+  issues: Map<string, Landing>;
+  /** Every landing that names each plan task (`task:ID`). */
+  tasks: Map<string, TaskLanding[]>;
+}
+
+const landedCache = new WeakMap<FactoryState, LandedNames>();
 
 /** When a landed pull request landed; Infinity when neither field is a time, which reads as "after anything" so an unknown landing still completes the issue. */
 function landingTime(subject: SubjectState) {
@@ -177,35 +200,86 @@ function landingTime(subject: SubjectState) {
   return Infinity;
 }
 
-/** The issues and plan tasks a landed pull request completes, each with its latest landing (read once per state). */
-function landedNames(state: FactoryState) {
+/** The criteria a pull request lists (its links and its pr:check block), as strings. */
+function listedCriteria(subject: SubjectState): string[] {
+  return [subject.fields.linkCriteria, subject.fields.blockCriteria].flatMap(
+    (list) => (Array.isArray(list) ? list.map(String) : []),
+  );
+}
+
+/** The issues and plan tasks landed pull requests name, read once per state. */
+function landedNames(state: FactoryState): LandedNames {
   let names = landedCache.get(state);
   if (!names) {
-    names = new Map<string, Landing>();
-    const note = (name: string, landing: Landing) => {
-      const before = names!.get(name);
-      if (!before || landing.at > before.at) names!.set(name, landing);
-    };
+    const issues = new Map<string, Landing>();
+    const tasks = new Map<string, TaskLanding[]>();
     for (const subject of Object.values(state.subjects)) {
       if (subject.kind !== 'pr' || subject.state !== 'landed') continue;
       const landing = { pr: subject.id, at: landingTime(subject) };
       const { fixedIssues } = subject.fields;
       if (Array.isArray(fixedIssues))
-        for (const issue of fixedIssues) note(`issue:${issue}`, landing);
-      for (const name of namedBy(subject))
-        if (name.startsWith('task:')) note(name, landing);
+        for (const issue of fixedIssues) {
+          const before = issues.get(`issue:${issue}`);
+          if (!before || landing.at > before.at)
+            issues.set(`issue:${issue}`, landing);
+        }
+      const criteria = listedCriteria(subject);
+      for (const name of namedBy(subject)) {
+        if (!name.startsWith('task:')) continue;
+        const task = name.slice('task:'.length);
+        const list = tasks.get(name) ?? [];
+        list.push({
+          ...landing,
+          criteria: criteria.filter(
+            (criterion) => PLAN_ID.criterion.exec(criterion)?.[1] === task,
+          ),
+        });
+        tasks.set(name, list);
+      }
     }
+    names = { issues, tasks };
     landedCache.set(state, names);
   }
   return names;
 }
 
 /**
+ * The landed pull request that completes the plan task, given the landings
+ * that count (those after the issue last became open), or undefined. A landing
+ * that lists some of the task's criteria completes it only once the landings
+ * together list every criterion the plan gives the task: a split's first part
+ * (`Part of #N`, its interface criteria only) leaves the task, and the issue
+ * with its open remainder, to be worked on (once, an issue sat
+ * unclaimable after its session's second hard stop because its landed
+ * interface part counted as the whole task). One that lists none of them, or
+ * a task whose criteria the plan does not list, completes it as before.
+ */
+function taskLandedBy(
+  state: FactoryState,
+  name: string,
+  landings: TaskLanding[],
+): string | undefined {
+  if (!landings.length) return undefined;
+  const latest = landings.reduce((a, b) => (b.at > a.at ? b : a));
+  const planned = state.subjects[name]?.fields.criteria;
+  if (
+    !Array.isArray(planned) ||
+    !planned.length ||
+    landings.some(({ criteria }) => !criteria.length)
+  )
+    return latest.pr;
+  const listed = new Set(landings.flatMap(({ criteria }) => criteria));
+  return planned.every((criterion) => listed.has(String(criterion)))
+    ? latest.pr
+    : undefined;
+}
+
+/**
  * The landed pull request that completes the issue or its plan task, or
  * undefined. An open issue is completed only by a pull request that landed
  * after it last became open: one that landed before a reopening fixed what
- * was filed then, not what the reopening says is still wrong (issue 4155:
- * #1949 hid bundle #3828 for two days).
+ * was filed then, not what the reopening says is still wrong (an old
+ * landing once hid a reopened issue for two days).
  */
 export function landedBy(
   subject: SubjectState,
@@ -213,12 +287,17 @@ export function landedBy(
 ) {
   if (!state) return undefined;
   const names = landedNames(state);
-  const issue = names.get(`issue:${subject.id}`);
+  const issue = names.issues.get(`issue:${subject.id}`);
   const open = subject.state === 'open' ? Date.parse(subject.since ?? '') : NaN;
   if (issue && !(issue.at < open)) return issue.pr;
   const plan = subject.fields.plan_id;
-  const task = typeof plan === 'string' ? names.get(`task:${plan}`) : undefined;
-  return task && !(task.at < open) ? task.pr : undefined;
+  if (typeof plan !== 'string') return undefined;
+  const name = `task:${plan}`;
+  return taskLandedBy(
+    state,
+    name,
+    (names.tasks.get(name) ?? []).filter(({ at }) => !(at < open)),
+  );
 }
 
 /** Whether a landed pull request completes the issue or its plan task. */
@@ -262,14 +341,19 @@ const WORKED_ON = new Set(['draft', 'review', 'changes', 'approved', 'ready']);
 /**
  * Whether a pull request is a builder's open work that no session owns: no
  * owner marker names a session, so its notices have nobody to go to and the
- * seat its branch names gets no say in it (issue 4400, #4334: the session that
+ * seat its branch names gets no say in it (once, the session that
  * owned it hit its hard stop, the branch's seat was busy with another task, and
  * the issue sat unclaimed for 85 minutes). Never a fork's, a train's, one in
  * the queue or on `hold`, and never one whose branch names no builder seat (the
  * lead's own pull requests and the merge queue's drafts).
  */
 export function unownedPull(pr: SubjectState): boolean {
-  return adoptableShape(pr) && typeof pr.fields.owner !== 'string';
+  return (
+    (adoptableShape(pr) &&
+      (typeof pr.fields.owner !== 'string' || !!pullRecovery(pr))) ||
+    // The factory handed it to a seat, on whatever branch (issue 505).
+    (adoptableState(pr) && pullRecovery(pr)?.handoff === true)
+  );
 }
 
 /** Whether a branch (or head ref) names a builder seat: `backend-b/issue-4321-x`. */
@@ -377,7 +461,7 @@ function namedByOpenPulls(state: FactoryState) {
  * the body's refs, the issues it closes (the collector's `closes`, and
  * `fixedIssues` of a bundle) and the plan task.
  */
-function namesIssue(pr: SubjectState, issue: string, plan: unknown) {
+export function namesIssue(pr: SubjectState, issue: string, plan: unknown) {
   const listed = (list: unknown) =>
     Array.isArray(list) && list.map(String).includes(issue);
   const named = namedBy(pr);
@@ -387,6 +471,117 @@ function namesIssue(pr: SubjectState, issue: string, plan: unknown) {
     listed(pr.fields.fixedIssues) ||
     listed(pr.fields.closes)
   );
+}
+
+/**
+ * The newest open product pull request that names the issue and a session of
+ * another builder role owns, or undefined. A session handed the issue adopts
+ * it instead of opening a second one (issue 505: a moved seat opened a second
+ * pull request beside another role's for the same issue).
+ */
+export function otherRolePullOf(
+  state: FactoryState,
+  issue: string,
+  slot: string,
+): SubjectState | undefined {
+  const plan = state.subjects[`issue:${issue}`]?.fields.plan_id;
+  return Object.entries(state.subjects)
+    .filter(
+      ([key, pr]) =>
+        /^pr:[1-9]\d{0,6}$/.test(key) &&
+        pr.kind === 'pr' &&
+        pr.state !== 'landed' &&
+        pr.state !== 'closed' &&
+        pr.fields.foreign_head !== true &&
+        typeof pr.fields.owner === 'string' &&
+        typeof pr.fields.owner_role === 'string' &&
+        pr.fields.owner_role !== slot &&
+        BUILDER_SEATS.some((seat) => seat.role === pr.fields.owner_role) &&
+        namesIssue(pr, issue, plan),
+    )
+    .map(([, pr]) => pr)
+    .sort((a, b) => Number(b.id) - Number(a.id))[0];
+}
+
+/**
+ * The names (`issue:N`, `task:ID`) that a pull request no session owns
+ * (`unownedPull`) holds, read once per state: an issue that one names is work
+ * already under way, which a seat adopts instead of starting afresh.
+ */
+const unownedNamesCache = new WeakMap<FactoryState, Set<string>>();
+function unownedNames(state: FactoryState): Set<string> {
+  let names = unownedNamesCache.get(state);
+  if (!names) {
+    names = new Set<string>();
+    for (const pr of Object.values(state.subjects)) {
+      if (!unownedPull(pr)) continue;
+      for (const name of namedBy(pr)) names.add(name);
+      for (const list of [pr.fields.fixedIssues, pr.fields.closes])
+        if (Array.isArray(list))
+          for (const issue of list) names.add(`issue:${issue}`);
+    }
+    unownedNamesCache.set(state, names);
+  }
+  return names;
+}
+
+/** Whether an open pull request that no session owns names the issue (`unownedPullsOf` is not empty), without listing them. */
+export function hasUnownedPull(
+  state: FactoryState,
+  issue: SubjectState,
+): boolean {
+  const names = unownedNames(state);
+  const plan = issue.fields.plan_id;
+  return (
+    names.has(`issue:${issue.id}`) ||
+    (typeof plan === 'string' && names.has(`task:${plan}`))
+  );
+}
+
+/** How long the lead's request that a free slot adopt a pull request stands. */
+export const ADOPT_REQUEST_MS = 2 * 3_600_000;
+
+/** The lead's request that a free builder slot start on the issue and adopt the pull request no session owns (`crewmill-task adopt pr:N --to <slot>`). */
+export interface AdoptRequest {
+  pr: number;
+  slot: string;
+}
+
+/**
+ * The lead's standing request on the issue, or undefined: one the lead wrote
+ * under two hours ago, for a builder slot, whose pull request still names the
+ * issue and still has no owner. Once a session owns it, the request is spent.
+ */
+export function adoptRequest(
+  state: FactoryState,
+  issue: SubjectState | undefined,
+  now: Date,
+): AdoptRequest | undefined {
+  const value = issue?.fields.adopt_request as
+    { pr?: unknown; slot?: unknown; at?: unknown } | null | undefined;
+  if (!issue || issue.state !== 'open' || !value || typeof value !== 'object')
+    return;
+  const { pr, slot, at } = value;
+  const since = typeof at === 'string' ? Date.parse(at) : NaN;
+  if (
+    typeof pr !== 'number' ||
+    !Number.isSafeInteger(pr) ||
+    pr < 1 ||
+    typeof slot !== 'string' ||
+    !BUILDER_SEATS.some(({ role }) => role === slot) ||
+    !Number.isFinite(since) ||
+    now.getTime() - since >= ADOPT_REQUEST_MS ||
+    since - now.getTime() > 60_000
+  )
+    return;
+  const pull = state.subjects[`pr:${pr}`];
+  if (
+    !pull ||
+    !unownedPull(pull) ||
+    !namesIssue(pull, issue.id, issue.fields.plan_id)
+  )
+    return;
+  return { pr, slot };
 }
 
 /** The open pull requests that no session owns and that name the issue, newest first. */
@@ -404,7 +599,7 @@ export function unownedPullsOf(
  * The open pull request of the slot that names the issue, or undefined: one
  * not landed or closed, on a branch of the base repository named for the slot
  * (`backend-a/...`). A session stopped at its hard stop is resumed only for
- * such a pull request (issue 4264), never for another slot's or a fork's.
+ * such a pull request, never for another slot's or a fork's.
  */
 export function openPullOf(
   state: FactoryState,
@@ -571,7 +766,18 @@ export function bundleBlockers(
   );
 }
 
-function claimableIssues(state: FactoryState, now: Date): SubjectState[] {
+/**
+ * `waits`: whose dependency waits still let an issue through. By default none:
+ * a wait holds its issue until its dependencies end, also after its builder
+ * released it. `{ role }` lets the waiting role's explicit claim take its own
+ * wait back (a same-role claim keeps the wait, so `wait clear` then works);
+ * `'all'` lists every waiting issue, to say what holds it.
+ */
+function claimableIssues(
+  state: FactoryState,
+  now: Date,
+  waits: { role: string } | 'all' | undefined = undefined,
+): SubjectState[] {
   const busy = namedByOpenPulls(state);
   const decisions = issueDecisions(state);
   return Object.values(state.subjects).filter(
@@ -582,6 +788,11 @@ function claimableIssues(state: FactoryState, now: Date): SubjectState[] {
         subject.fields.flaky === true ||
         subject.fields.bug === true) &&
       !liveClaim(subject, now, state) &&
+      // A wait holds its issue until its dependencies end, also after its
+      // builder released it or its claim expired.
+      (waits === 'all' ||
+        !dependencyWait(subject) ||
+        dependencyWait(subject)!.role === waits?.role) &&
       !busy.has(`issue:${subject.id}`) &&
       !(
         typeof subject.fields.plan_id === 'string' &&
@@ -592,6 +803,77 @@ function claimableIssues(state: FactoryState, now: Date): SubjectState[] {
           (member) => !memberBlockers(state, member, busy, now).length,
         )),
   );
+}
+
+/**
+ * A main-red or train-priority issue: fresh dispatch starts it whatever its
+ * wave (issue 505). A release-critical one still keeps to its wave, as a held
+ * wave can be held for the release itself.
+ */
+export const priorityIssue = (fields: SubjectState['fields']) =>
+  fields.main_red === true || fields.train_priority === true;
+
+/** Why a priority issue cannot be dispatched, as a cause code and in words. */
+export interface StartProblem {
+  cause: string;
+  why: string;
+}
+
+/**
+ * Why an open priority issue that nobody works on cannot be claimed (the same
+ * conditions as `claimableIssues` and `candidates`): `known` when it is
+ * claimed, named by an open pull request, or held, blocked or deferred (a
+ * state a builder or the lead set), and null when a builder can claim it.
+ */
+export function priorityClaimProblem(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+): StartProblem | 'known' | null {
+  if (
+    issue.kind !== 'issue' ||
+    issue.state !== 'open' ||
+    !priorityIssue(issue.fields)
+  )
+    return 'known';
+  const { fields } = issue;
+  const busy = namedByOpenPulls(state);
+  const decisions = issueDecisions(state);
+  if (
+    liveClaim(issue, now, state) ||
+    busy.has(`issue:${issue.id}`) ||
+    (typeof fields.plan_id === 'string' &&
+      busy.has(`task:${fields.plan_id}`)) ||
+    fields.blocked_label ||
+    fields.desk_label_owned ||
+    fields.deferred_label ||
+    deskHoldReasons(issue, decisions.get(issue.id)).length
+  )
+    return 'known';
+  const role = fields.task_role;
+  if (!isBuilderLabel(role) && fields.flaky !== true && fields.bug !== true)
+    return typeof role === 'string'
+      ? {
+          cause: 'role',
+          why: `its role label role:${role} names no builder seat`,
+        }
+      : { cause: 'no-role', why: 'it has no builder role label' };
+  if (!openBacklogIssue(state, issue, decisions))
+    return {
+      cause: 'backlog',
+      why: 'it is off the backlog (an epic, a landed pull request, a finished plan task or a bundle problem)',
+    };
+  if (fields.bundle === true) {
+    const blockers = openBundleMembers(state, issue.id).flatMap((member) =>
+      memberBlockers(state, member, busy, now),
+    );
+    if (blockers.length) return { cause: 'bundle', why: blockers.join('; ') };
+  }
+  if (!dependenciesDone(issue, state))
+    return { cause: 'depends', why: 'its plan dependencies are not done' };
+  const wait = issueWait(issue);
+  if (wait) return { cause: 'waits', why: wait };
+  return null;
 }
 
 /**
@@ -707,8 +989,8 @@ export function issueWait(subject: SubjectState): string | null {
 }
 
 export function issueWaits(state: FactoryState, now: Date): string[] {
-  return claimableIssues(state, now).flatMap(
-    (subject) => issueWait(subject) ?? [],
+  return claimableIssues(state, now, 'all').flatMap(
+    (subject) => issueWait(subject) ?? dependencyWaitLine(subject) ?? [],
   );
 }
 
@@ -752,6 +1034,8 @@ export function candidates(
   role: string,
   now: Date,
   waveOrder: readonly string[] = TASK_PROJECT.waveOrder ?? [],
+  /** An explicit `claim N`: the role may take back its own dependency wait. */
+  explicit = false,
 ): SubjectState[] {
   const label = TASK_LABEL[role];
   if (!label) return [];
@@ -763,7 +1047,18 @@ export function candidates(
   };
   const rank = (subject: SubjectState) =>
     typeof subject.fields.rank === 'number' ? subject.fields.rank : 10;
-  return claimableIssues(state, now)
+  // A main-red or train-priority issue starts whatever its wave (issue 505),
+  // so its wave does not order it behind one in a listed wave either.
+  const ordered = (subject: SubjectState) =>
+    priorityIssue(subject.fields) ? -1 : waveRank(subject.fields.wave);
+  // Work under way that this slot should finish first: an urgent issue's, or
+  // one of its own role; another role's ordinary one keeps its wave's place.
+  const adopts = (subject: SubjectState) =>
+    (priorityIssue(subject.fields) || subject.fields.task_role === label) &&
+    hasUnownedPull(state, subject);
+  const legacyWave = (subject: SubjectState) =>
+    priorityIssue(subject.fields) ? 0 : WAVE(subject.fields.wave);
+  return claimableIssues(state, now, explicit ? { role } : undefined)
     .filter(
       (subject) =>
         slotCanTake(state, subject, role) &&
@@ -775,11 +1070,16 @@ export function candidates(
       (a, b) =>
         issueUrgency(b) - issueUrgency(a) ||
         rank(a) - rank(b) ||
-        waveRank(a.fields.wave) - waveRank(b.fields.wave) ||
+        Number(Boolean(issueRecovery(state, b))) -
+          Number(Boolean(issueRecovery(state, a))) ||
+        // Work already under way: adopting the open pull request no session
+        // owns comes before starting another issue afresh.
+        Number(adopts(b)) - Number(adopts(a)) ||
+        ordered(a) - ordered(b) ||
         Number(own(b)) - Number(own(a)) ||
         Number(Boolean(b.fields.flaky)) - Number(Boolean(a.fields.flaky)) ||
         Number(Boolean(b.fields.bug)) - Number(Boolean(a.fields.bug)) ||
-        WAVE(a.fields.wave) - WAVE(b.fields.wave) ||
+        legacyWave(a) - legacyWave(b) ||
         SIZE.indexOf(String(a.fields.size)) -
           SIZE.indexOf(String(b.fields.size)) ||
         Number(a.id) - Number(b.id),

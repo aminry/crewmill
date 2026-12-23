@@ -1,3 +1,5 @@
+import hashlib
+import json
 import shutil
 import subprocess
 import sys
@@ -6,8 +8,30 @@ import unittest
 from pathlib import Path
 
 SCANNER = Path(__file__).with_name("check-project-names.py")
-NAME = b"Diagram" + b"Room"
-PREFIX = b"d" + b"r"
+POLICY = Path(__file__).with_name("project-names-policy.json")
+# Placeholder projects only: the test writes its own policy for them, so no
+# test spells a real project's name (test/name-policy-fixture.ts is the same).
+SALT = "0123456789abcdef0123456789abcdef"
+NAME = b"WidgetWorks"
+PREFIX = b"ww"
+WORD = b"zorkle"
+
+
+def entry(kind, value):
+    digest = hashlib.sha256(f"{SALT}\0{kind}\0{value}".encode()).hexdigest()
+    return {"kind": kind, "length": len(value), "hash": digest}
+
+
+TEST_POLICY = {
+    "salt": SALT,
+    "names": [
+        entry("text", "widgetworks"),
+        entry("abbr", "WW"),
+        entry("word", "zorkle"),
+        entry("prefix", "ww"),
+    ],
+    "retiredNames": {"flags": "i", "parts": ["soft", "ware[ _-]?factory"]},
+}
 
 
 class ProjectNameCheck(unittest.TestCase):
@@ -17,6 +41,8 @@ class ProjectNameCheck(unittest.TestCase):
         self.repo = Path(directory.name)
         self.scanner = self.repo / SCANNER.name
         shutil.copyfile(SCANNER, self.scanner)
+        self.policy = self.repo / POLICY.name
+        self.policy.write_text(json.dumps(TEST_POLICY), encoding="utf-8")
         self.git("init", "-q")
 
     def git(self, *args):
@@ -44,7 +70,7 @@ class ProjectNameCheck(unittest.TestCase):
         file = self.repo / "source.txt"
         file.write_bytes(NAME)
         self.commit()
-        file.write_bytes(b"ca" + b"lmer address password-hash\n")
+        file.write_bytes(WORD + b"er address password-hash\n")
         self.commit()
         (self.repo / NAME.decode()).write_bytes(NAME)
         file.write_bytes(NAME)
@@ -60,8 +86,8 @@ class ProjectNameCheck(unittest.TestCase):
 
     def test_spelling_and_case_variants_are_detected(self):
         terms = [
-            b"DIAGRAM " + b"ROOM", b"acme/" + NAME, b"EXCALI" + b"DRAW",
-            b"excli" + b"draw", b"wave:Ca" + b"lm",
+            b"WIDGET WORKS", b"acme/" + NAME, b"widget-works.yml",
+            b"my_widget_works", b"wave:" + WORD.upper(),
             PREFIX.upper() + b"_VALUE", PREFIX.upper() + b"-TASK",
         ]
         (self.repo / "names.txt").write_bytes(b"\n".join(terms))
@@ -70,6 +96,25 @@ class ProjectNameCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         for number in range(1, len(terms) + 1):
             self.assertIn(f"names.txt':{number}\n", result.stdout)
+
+    def test_a_short_name_on_its_own_fails_but_not_inside_other_text(self):
+        short = PREFIX.upper()
+        caught = [
+            short + b" #12 sat", b"(" + short + b" issue)", short,
+            b"see " + short + b": done", b"[" + short + b"]", b"'" + short + b"'",
+        ]
+        kept = [
+            b"sha512-ab/" + short + b"+cd==", b"'" + short + b"x'",
+            short + b"Y", b"A" + short, b"Ww. Who", PREFIX + b" #1",
+        ]
+        (self.repo / "caught.txt").write_bytes(b"\n".join(caught))
+        (self.repo / "kept.txt").write_bytes(b"\n".join(kept))
+        self.commit()
+        result = self.scan()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        for number in range(1, len(caught) + 1):
+            self.assertIn(f"caught.txt':{number}\n", result.stdout)
+        self.assertNotIn("kept.txt", result.stdout)
 
     def test_the_retired_product_name_fails_outside_its_data_file(self):
         spellings = [
@@ -115,6 +160,31 @@ class ProjectNameCheck(unittest.TestCase):
         self.assertIn(f"{name}/empty' (path)", result.stdout)
         self.assertIn("data.bin':1", result.stdout)
         self.assertIn("link':1", result.stdout)
+
+    def test_a_missing_empty_or_malformed_policy_fails(self):
+        (self.repo / "source.txt").write_bytes(b"generic\n")
+        self.commit()
+        for policy in [None, {}, {**TEST_POLICY, "names": []},
+                       {**TEST_POLICY, "salt": ""},
+                       {**TEST_POLICY, "names": [{"kind": "text", "length": 3, "hash": "x"}]}]:
+            if policy is None:
+                self.policy.unlink()
+            else:
+                self.policy.write_text(json.dumps(policy), encoding="utf-8")
+            result = self.scan()
+            self.assertEqual(result.returncode, 1, (policy, result.stdout))
+            self.assertIn("could not be read", result.stdout)
+
+    def test_the_shipped_policy_spells_out_no_name(self):
+        shipped = json.loads(POLICY.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(shipped), ["comment", "names", "retiredNames", "salt"])
+        for item in shipped["names"]:
+            self.assertEqual(sorted(item), ["hash", "kind", "length"])
+        self.policy.write_text(POLICY.read_text(encoding="utf-8"), encoding="utf-8")
+        (self.repo / "source.txt").write_bytes(b"A project, its pull request and the merge queue\n")
+        self.commit()
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

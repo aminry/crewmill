@@ -1,5 +1,5 @@
-// Replay the review tiers over pull requests that already merged (issue 4879),
-// to check the rules against the shares the owner was shown in #4878 before
+// Replay the review tiers over pull requests that already merged,
+// to check the rules against the shares the owner was shown before
 // anything acts on a tier: `crewmill review-tier replay <first UTC day> <last
 // UTC day> [--write <file>]`. It needs the product checkout's history and one
 // `gh pr list` read, and spends no review.
@@ -11,9 +11,10 @@
 // same rules over the same pull requests with no code of the product in this
 // repository.
 import { writeFileSync } from 'node:fs';
-import { guardedPaths } from './project-input.ts';
-import { PRODUCT_REPO } from './project.ts';
+import { guardedConfig, guardedPaths } from './project-input.ts';
+import { PRODUCT, PRODUCT_REPO, REVIEW_POLICY } from './project.ts';
 import { labelsNeedG6 } from './review-facts.ts';
+import { guardedPathOf } from './review-tier-read.ts';
 import {
   changeFacts,
   tierOfFacts,
@@ -154,10 +155,18 @@ export function replayRows(
     ]);
     if (diff.code !== 0) throw new Error(`cannot diff #${pull.number}`);
     const files = parseGitDiff(diff.stdout);
-    const names = files.flatMap(({ filename, previousFilename }) =>
-      previousFilename ? [filename, previousFilename] : [filename],
+    const facts = changeFacts(
+      files,
+      guardedPathOf(
+        PRODUCT_REPO,
+        files,
+        oid,
+        REVIEW_POLICY,
+        guardedPaths,
+        guardedConfig,
+        pull.baseRefName === PRODUCT.base,
+      ),
     );
-    const facts = changeFacts(files, guardedPaths(names));
     rows.push(
       rowOf(
         pull.number,

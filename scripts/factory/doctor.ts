@@ -1,5 +1,5 @@
 // crewmill doctor: inspect the event log from scratch against origin/main's
-// committed owner-keys.json (G6 High 2 & Condition C on product #2603).
+// committed owner-keys.json (G6 High 2 & Condition C).
 // Lists every registered owner passkey fingerprint so changes are visible, and
 // surfaces any malformed line or unverified owner resolve in events.jsonl.
 import { emptyState, foldLines, type Problem } from './fold.ts';

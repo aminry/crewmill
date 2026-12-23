@@ -11,6 +11,7 @@ test('flags synthetic representatives for private details and accepts public exa
   const blocked = [
     [['', 'Users', 'sample', 'project'].join('/'), 'absolute home path'],
     [[192, 168, 12, 34].join('.'), 'private network address'],
+    [[169, 254, 12, 34].join('.'), 'private network address'],
     [[100, 82, 12, 34].join('.'), 'private network address'],
     [['fd45', '', '1234'].join(':'), 'private network address'],
     [['sample@unlisted', 'org'].join('.'), 'personal email'],
@@ -53,18 +54,34 @@ test('flags synthetic representatives for private details and accepts public exa
     `https://${extendedTailnet}`,
   ])
     assert.deepEqual(privateDetails(value), ['internal hostname']);
+  // GitHub noreply addresses name only a public login; a lookalike does not pass.
+  for (const value of [
+    '6414758+aminry@users.noreply.github.com',
+    'aminry@users.noreply.github.com',
+    '41898282+github-actions[bot]@users.noreply.github.com',
+    'Committer <noreply@github.com>',
+  ])
+    assert.deepEqual(privateDetails(value), [], value);
+  for (const value of [
+    ['person@users', 'noreply', 'github', 'com', 'evil', 'org'].join('.'),
+    ['other@github', 'com'].join('.'),
+    ['a.b@users', 'noreply', 'github', 'com'].join('.'),
+  ])
+    assert.deepEqual(privateDetails(value), ['personal email'], value);
   assert.deepEqual(
     privateDetails('https://github.com/acme/archive', 'Acme/Archive'),
     ['private repository reference'],
   );
   for (const value of [
     'http://127.0.0.1:8000',
+    'http://169.254.169.254/latest/api/token',
     'const port = ports.local;',
     'https://mac.example.ts.net',
     'https://shop.example.com',
     'https://github.com/acme/repo',
     'user@example.test',
     'git@github.com:acme/repo.git',
+    'ssh://git@ssh.github.com:443/acme/repo.git',
     'pnpm@10.12.1',
   ])
     assert.deepEqual(privateDetails(value), []);
@@ -133,6 +150,41 @@ test('only private source scans exclude the root project settings', () => {
     '".factory/project.yml":1: private network address',
     '"example/.factory/project.yml":1: private network address',
   ]);
+});
+
+test('a release scan keeps the root project settings and finds the private repository name there', () => {
+  const cwd = testTempDir('private-release-settings-');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', cwd, ...args], { stdio: 'ignore' });
+  git('init', '-q');
+  mkdirSync(join(cwd, '.factory'));
+  writeFileSync(
+    join(cwd, '.factory', 'project.yml'),
+    'product:\n  repo: acme/archive\n',
+  );
+  writeFileSync(join(cwd, 'README.md'), 'Public text\n');
+  git('add', '.');
+  const tree = execFileSync('git', ['-C', cwd, 'write-tree']).toString().trim();
+  assert.deepEqual(scanTree(tree, cwd, 'acme/archive'), []);
+  assert.deepEqual(scanTree(tree, cwd, 'acme/archive', { release: true }), [
+    '".factory/project.yml":2: private repository reference',
+  ]);
+  const script = resolve(import.meta.dirname, '../check-private-details.ts');
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, [script, ...args], { cwd, encoding: 'utf8' });
+  const refused = cli('--release', 'acme/archive', tree);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /private repository reference/);
+  assert.equal(cli('--release').status, 2);
+  writeFileSync(
+    join(cwd, '.factory', 'project.yml'),
+    'product:\n  repo: acme/public\n',
+  );
+  git('add', '.');
+  const flipped = execFileSync('git', ['-C', cwd, 'write-tree'])
+    .toString()
+    .trim();
+  assert.equal(cli('--release', 'acme/archive', flipped).status, 0);
 });
 
 test('inspects symlink targets and rejects gitlinks in the committed tree', () => {

@@ -1,7 +1,14 @@
 // Tells who has to act what a red safety-net run showed: the suspect landing's
-// builder and the red issues that name its tests, and the lead for whatever no
-// builder was told (the project issue 4875). No revert is opened here.
+// builder and the red issues that name its tests, flaky issues for baseline
+// failures, and the lead for whatever no builder was told (the project issue
+// 4875). When automatic revert is enabled, attributed landings are queued for
+// main-revert.ts.
+import { ownerReadable } from './pr-owner-markers.ts';
 import { appendLines, type Paths } from './log.ts';
+import {
+  SAFETY_REVERT_WAIT_MINUTES,
+  type AttributedLanding,
+} from './main-revert.ts';
 import {
   between,
   sameTest,
@@ -28,7 +35,8 @@ export interface ReportDeps {
   paths: Paths;
   now: Date;
   github: SafetyGitHub;
-  owner: (number: number) => string | null;
+  /** The role of a pull request's owner session (sessionOwner in mergify-landed.ts). */
+  owner: (number: number, pull: object) => string | null;
   notify: (
     role: string,
     message: string,
@@ -43,6 +51,10 @@ export interface Facts {
   passedLater: (sha: string) => boolean;
   /** The lanes the queue left out for this landing. */
   skipped: (commit: Commit) => string[] | null;
+  /** Whether automatic revert is enabled for attributed landings. */
+  revertEnabled?: boolean;
+  /** Queue an attributed landing for the automatic revert path. */
+  queueRevert?: (landing: AttributedLanding) => void;
   save: () => void;
 }
 
@@ -92,6 +104,14 @@ export function redIssues(spec: Spec, issues: RedIssue[]): number[] {
     .map(({ number }) => number)
     .sort((a, b) => b - a)
     .slice(0, ISSUES_PER_TEST);
+}
+
+/** The newest open flaky issue naming a failing test, if any. */
+export function flakyIssues(spec: Spec, issues: RedIssue[]): number[] {
+  const flaky = issues.filter((issue) =>
+    issue.labels.includes(PRODUCT.labels.flaky),
+  );
+  return redIssues(spec, flaky).slice(0, 1);
 }
 
 /** True once every notice is delivered; a false answer is retried whole. */
@@ -172,6 +192,27 @@ export function report(
       appendLines(deps.paths, [JSON.stringify(event)]);
       return true;
     });
+    const at = (work.attributedAt ??= {});
+    if (at[culprit.sha] === undefined) {
+      at[culprit.sha] = deps.now.getTime();
+      facts.save();
+    }
+    // Starting the backstop is independent of delivery to the builder and
+    // issue comments. A failed send must never postpone the deadline.
+    const laterPassed = facts.passedLater(culprit.sha);
+    if (facts.revertEnabled && !laterPassed) {
+      once(`revert:${culprit.sha}`, () => {
+        facts.queueRevert?.({
+          runId: run.id,
+          sha: culprit.sha,
+          pull: pull.number,
+          since: at[culprit.sha]!,
+          redAt: Date.parse(run.created_at),
+          tests: culprit.specs.map(label),
+        });
+        return true;
+      });
+    }
 
     // The issues are read once and kept, so a retry comments from the same
     // list even when GitHub's search fails then.
@@ -202,7 +243,7 @@ export function report(
     }
     const action = facts.passedLater(culprit.sha)
       ? 'A later full run passed.'
-      : 'Investigate and open a fix or revert naming this commit within 15 minutes.';
+      : `Investigate and open a fix or revert naming this commit within ${SAFETY_REVERT_WAIT_MINUTES} minutes.`;
     const map = skipped?.length
       ? ' The selection miss is in the factory events log. Fix the lane map and add a regression test.'
       : '';
@@ -216,10 +257,13 @@ export function report(
         ? `${label(spec)} (did not run before this landing)`
         : label(spec),
     );
-    const message = `INCIDENT: Main full CI run ${run.id} failed. Targeted replay traced it to Mergify landing #${pull.number} at ${culprit.sha}. ${action}${map} Tests: ${list(tests)}.${tracked} ${runUrl(run.id)}`;
+    const traceMethod = culprit.specChangeBase
+      ? 'Base replay and spec-file history'
+      : 'Targeted replay';
+    const message = `INCIDENT: Main full CI run ${run.id} failed. ${traceMethod} traced it to Mergify landing #${pull.number} at ${culprit.sha}. ${action}${map} Tests: ${list(tests)}.${tracked} ${runUrl(run.id)}`;
     const told = once(`culprit:${culprit.sha}`, () => {
-      const owner = landingOwner(pull, deps.owner(pull.number));
-      const session = ownerOf(pull.body);
+      const owner = landingOwner(pull, deps.owner(pull.number, pull));
+      const session = ownerOf(ownerReadable(pull, PRODUCT.repo).body);
       const sent =
         owner && session && SESSION.test(session)
           ? deps.notify(owner, message, session)
@@ -234,14 +278,23 @@ export function report(
       `${list(culprit.specs.map(label))} to #${pull.number} at ${culprit.sha}`,
     );
 
+    const revertNote =
+      facts.revertEnabled && !laterPassed
+        ? `An automatic revert will be opened after ${SAFETY_REVERT_WAIT_MINUTES} minutes unless a fix or revert PR exists.`
+        : 'No revert is opened automatically.';
     for (const [issue, specs] of byIssue) {
       const key = `comment:${culprit.sha}:${issue}`;
       const commented = once(key, () => {
         const marker = `<!-- factory-main-safety: run ${run.id} ${culprit.sha} -->`;
+        const evidence = culprit.specChangeBase
+          ? culprit.replayConfirmed
+            ? `Targeted replay confirmed #${pull.number} (\`${culprit.sha.slice(0, 12)}\`) against its parent \`${culprit.parent.slice(0, 12)}\`, and base replay at \`${culprit.specChangeBase.slice(0, 12)}\` with spec-file history attributed the spec it changed.`
+            : `Base replay passed at \`${culprit.specChangeBase.slice(0, 12)}\`, and #${pull.number} (\`${culprit.sha.slice(0, 12)}\`) is the only landing in that range that changed the failing spec file.`
+          : `Targeted replay, twice each: at its parent \`${culprit.parent.slice(0, 12)}\` they pass or do not exist yet, and at \`${culprit.sha.slice(0, 12)}\` they fail.`;
         const body = [
           marker,
           `The main full CI safety-net run [${run.id}](${runUrl(run.id)}) traced failures this issue names to #${pull.number} (\`${culprit.sha.slice(0, 12)}\`).`,
-          `Targeted replay, twice each: at its parent \`${culprit.parent.slice(0, 12)}\` they pass or do not exist yet, and at \`${culprit.sha.slice(0, 12)}\` they fail. No revert is opened automatically.`,
+          `${evidence} ${revertNote}`,
           '',
           ...specs.map(
             (spec) =>
@@ -266,6 +319,78 @@ export function report(
       });
       delivered &&= commented;
       commenting ||= !commented;
+    }
+  }
+
+  // Tests that also fail at the baseline stay "already known": one comment on
+  // their open flaky issue, and no revert.
+  const knownSpecs = [
+    ...work.known.map(({ spec }) => spec),
+    ...(work.baselineFailed ?? []),
+  ];
+  if (knownSpecs.length) {
+    const savedKnown = work.knownIssues;
+    const byKnownIssue = new Map<number, Spec[]>(savedKnown?.found);
+    let unreadKnown = savedKnown?.unread ?? false;
+    let knownWaiting = false;
+    if (!savedKnown) {
+      for (const spec of knownSpecs) {
+        const file = fileName(spec);
+        if (!searched.has(file)) searched.set(file, github.openIssues(file));
+        const found = searched.get(file)!;
+        if (!found) {
+          unreadKnown = true;
+          continue;
+        }
+        for (const issue of flakyIssues(spec, found))
+          byKnownIssue.set(issue, [...(byKnownIssue.get(issue) ?? []), spec]);
+      }
+      if (unreadKnown) {
+        const attempts = (work.attempts ??= {});
+        const key = 'issues:known';
+        attempts[key] = (attempts[key] ?? 0) + 1;
+        facts.save();
+        if (attempts[key] < COMMENT_ATTEMPTS) {
+          waiting = true;
+          knownWaiting = true;
+        }
+      }
+      if (!knownWaiting) {
+        work.knownIssues = { found: [...byKnownIssue], unread: unreadKnown };
+        facts.save();
+      }
+    }
+    if (work.knownIssues) {
+      for (const [issue, specs] of byKnownIssue) {
+        const key = `known-comment:${issue}`;
+        const commented = once(key, () => {
+          const marker = `<!-- factory-main-safety: run ${run.id} known -->`;
+          const body = [
+            marker,
+            `The main full CI safety-net run [${run.id}](${runUrl(run.id)}) saw failures this flaky issue names that also fail at the baseline (already known). No revert is opened.`,
+            '',
+            ...specs.map(
+              (spec) =>
+                `- \`${fileName(spec)}\` on ${engine(spec)}${title(spec) ? `: \`${title(spec)}\`` : ''}`,
+            ),
+          ].join('\n');
+          const attempts = (work.attempts ??= {});
+          const seen = attempts[key] ? github.hasComment(issue, marker) : false;
+          if (seen === true) return true;
+          if (seen === false && github.comment(issue, body)) return true;
+          attempts[key] = (attempts[key] ?? 0) + 1;
+          facts.save();
+          if (attempts[key] < COMMENT_ATTEMPTS) return false;
+          deps.out(
+            `Main CI safety net gave up commenting run ${run.id} on issue ${issue}.`,
+          );
+          const gaveUp = (work.uncommented ??= []);
+          if (!gaveUp.includes(issue)) gaveUp.push(issue);
+          return true;
+        });
+        delivered &&= commented;
+        commenting ||= !commented;
+      }
     }
   }
 

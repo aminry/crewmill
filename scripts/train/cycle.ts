@@ -24,7 +24,7 @@ export interface TrainRun {
   train: number;
   pull: number;
   hand: boolean;
-  /** True when landed directly onto main by `mergify[bot]` (product #2242). */
+  /** True when landed directly onto main by `mergify[bot]`. */
   mergify?: boolean;
   members: number[];
   openedAt: number;
@@ -50,7 +50,7 @@ export function trainRuns(pulls: TrainPull[]): TrainRun[] {
       const branch = /^train\/(\d+)$/.exec(pull.headRefName);
       const ended = pull.mergedAt ?? pull.closedAt;
       if (branch && ended) {
-        // Members are the numbers after the colon: "Hand Train 210: #804, #1300".
+        // Members are the numbers after the colon: "Hand Train 7: #101, #102".
         const members = [
           ...pull.title.slice(pull.title.indexOf(':') + 1).matchAll(/#(\d+)/g),
         ].map((found) => Number(found[1]));

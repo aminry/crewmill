@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, test } from 'vitest';
 import { parse } from 'yaml';
+import { policyMatches, SHIPPED_POLICY } from '../ci/project-names.ts';
 import {
   FACTORY_CONFIG,
   FACTORY_HOME,
@@ -20,19 +21,9 @@ import {
 } from './project.ts';
 
 const root = resolve(import.meta.dirname, '../..');
-// Join the search terms here so the boundary test does not flag itself.
-const formerNames = [
-  ['diagram', 'room'],
-  ['diagram', ' room'],
-  ['exca', 'lidraw'],
-  ['exca', 'lifont'],
-  ['excli', 'draw'],
-  ['ca', 'lm'],
-];
-const productLiteral = new RegExp(
-  formerNames.map((parts) => parts.join('')).join('|'),
-  'i',
-);
+// The shipped project names, without the retired product name, which the
+// installer's own data file still holds (check-project-names.py).
+const projectNames = { ...SHIPPED_POLICY, retired: /(?!)/g };
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(
@@ -65,7 +56,8 @@ test('factory sources keep product literals out of the code that runs a project'
       .toString('utf8')
       .split('\n')
       .forEach((line, index) => {
-        if (productLiteral.test(line)) offenders.push(`${path}:${index + 1}`);
+        if (policyMatches(line, projectNames).length)
+          offenders.push(`${path}:${index + 1}`);
       });
   }
   expect(offenders).toEqual([]);

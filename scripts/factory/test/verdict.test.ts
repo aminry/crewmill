@@ -7,10 +7,12 @@ import {
   ID,
   NUMBER,
   OLD,
+  roster,
   setup,
 } from './verdict-fixture.ts';
 import { reviewFacts } from '../review-facts.ts';
 import { FACTORY } from '../project.ts';
+import type { RecoveryTarget } from '../pr-recovery.ts';
 
 test.each(['APPROVE', 'CHANGES', 'WITHDRAWN'])(
   'G5 %s round-trips through both review parsers',
@@ -90,13 +92,69 @@ test('a stale head or a closed pull request cannot cause a write or a notice', (
   expect(closed.calls).toEqual(stale.calls);
 });
 
-test.each(['session-lead', 'session-g5'])(
-  'a PR naming %s as owner does not wake that session',
+test('a CHANGES verdict offers recovery on the verified current head and posted comment only', () => {
+  const targets: RecoveryTarget[] = [];
+  const recover = (target: RecoveryTarget) => {
+    targets.push(target);
+    return true;
+  };
+  const t = setup({ role: 'g6', owner: 'gone', recover });
+  expect(t.verdict('CHANGES', '--head', HEAD)).toBe(0);
+  expect(targets).toEqual([
+    {
+      repo: PRODUCT_REPO,
+      number: NUMBER,
+      head: HEAD,
+      notice: { kind: 'changes', reviewer: 'G6', comment: ID },
+    },
+  ]);
+  expect(t.calls.some(([command]) => command === 'paseo')).toBe(false);
+  const moved = setup({ role: 'g6', afterPost: { head: OLD }, recover });
+  expect(moved.verdict('CHANGES', '--head', HEAD)).toBe(1);
+  expect(targets).toHaveLength(1);
+});
+
+test("a fork's CHANGES goes to the lead, never to the live builder its body names", () => {
+  // Forks switched on, as after the hosted-runner move (factory.forks).
+  const forks = FACTORY.forks;
+  FACTORY.forks = true;
+  try {
+    const t = setup({
+      repo: FACTORY.repo,
+      role: 'g6',
+      headRepo: 'someone/fork',
+      owner: BOUND_OWNER,
+    });
+    expect(t.verdict('CHANGES', '--head', HEAD)).toBe(0);
+    const sent = t.calls.filter(
+      ([tool, verb]) => tool === 'paseo' && verb === 'send',
+    );
+    expect(sent.map((call) => call[2])).toEqual([roster.lead]);
+    expect(sent[0]![3]).toContain('No builder owns this pull request');
+    // With forks off, a fork's head is not reviewable at all.
+    FACTORY.forks = undefined;
+    const off = setup({
+      repo: FACTORY.repo,
+      role: 'g6',
+      headRepo: 'someone/fork',
+    });
+    expect(off.verdict('CHANGES', '--head', HEAD)).toBe(1);
+  } finally {
+    FACTORY.forks = forks;
+  }
+});
+
+test.each(['session-lead', 'session-g5', 'retired-session'])(
+  'a verdict on a PR naming %s as owner, which no builder owns, goes to the lead only',
   (owner) => {
     const t = setup({ owner });
-    expect(t.verdict('APPROVE')).toBe(1);
+    expect(t.verdict('APPROVE')).toBe(0);
     expect(t.calls).toContainEqual(['out', `${t.url} (comment ID ${ID})`]);
-    expect(t.calls.filter(([tool]) => tool === 'paseo')).toEqual([]);
+    const sent = t.calls.filter(
+      ([tool, verb]) => tool === 'paseo' && verb === 'send',
+    );
+    expect(sent.map((call) => call[2])).toEqual([roster.lead]);
+    expect(sent[0]![3]).not.toContain('builder seat');
   },
 );
 
@@ -155,7 +213,7 @@ test('a posted comment remains discoverable when the label or the notification f
     [setup({ role: 'g6', labelFails: true }), 'APPROVE'],
     [setup({ role: 'g6', hasLabel: true, labelFails: true }), 'WITHDRAWN'],
     [setup({ sendFails: true }), 'APPROVE'],
-    [setup({ owner: 'retired-session' }), 'APPROVE'],
+    [setup({ owner: 'retired-session', sendFails: true }), 'APPROVE'],
   ] as const;
   for (const [t, word] of cases) {
     expect(t.verdict(word)).toBe(1);

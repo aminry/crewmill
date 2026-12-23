@@ -16,6 +16,96 @@ Agents record workflow state in an append-only event log instead of sending stat
 - Every launchd agent and wrapper sets `FACTORY_PRODUCT_DIR` to that `product/`, and the app never reads a `product` inside itself.
   While `app/product` exists (a folder or a link), `tick.sh` runs nothing and the watch prints `INCIDENT app-product-checkout`; a person moves it away.
 
+## Command reference
+
+Each module in `commands/` registers its command names, usage lines and handler.
+To add a command, add a module there.
+Each command gets its own registration module, including operations with shared implementation helpers.
+Keep project-specific dependencies inside its handler so the registry and reference generator can load before a project is configured.
+Run `node scripts/factory/command-reference.ts --write` to update this block and the header of `factory-main.ts`.
+Factory CI checks both blocks against the registry.
+
+<!-- BEGIN COMMAND REFERENCE -->
+
+```text
+crewmill ack hw-battery host:<name> --until <utc> "<note>" | list | clear hw-battery host:<name>  (acknowledge a standing battery fault, with expiry)
+crewmill ack <kind> --until <utc> "<note>" | clear <kind>  (acknowledge a kind of the lead's alerts for at most 7 days: its lines are recorded, not sent)
+crewmill auto-queue [--write]
+crewmill backup                   once a day, a dated snapshot of the program folder into the factory home's backup/ (backup.ts; backup.off stops it)
+crewmill capacity                 each provider account's usage limit (limited until when, or free) and the entry each role would start on now (changes nothing)
+crewmill capacity --collect
+crewmill capacity --clear <account>  the lead or owner: ignore the account's limit errors seen before now (after switching the account it signs in with)
+crewmill close-tasks [--write]    close the issues of proven tasks (dry by default; the tick passes --write)
+crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
+crewmill config show|apply       read or update project operating settings
+crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
+crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
+crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
+crewmill cost reviews <first UTC day> <last UTC day>
+crewmill cost escapes [<first UTC day> [<last UTC day>]]
+crewmill dependency-notices
+crewmill doctor                   list registered owner passkey fingerprints from origin/main, report unverified owner resolves in events.jsonl, and alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
+crewmill fleet-install [off|dry|on]
+crewmill fleet-tick
+crewmill fleet-watchdog [--write]  cancel and re-run Crewmill CI runs stuck queued on the spot fleet (dry by default; --write acts, and the watch tick no longer runs it; fleet-watchdog.off stops writes)
+crewmill fleet                 the spot fleet's controller, a minute of passes (FACTORY_FLEET=off|dry|on; fleet/install.sh)
+crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull request to an open issue, which its Fixes: issue N line then closes when it lands)
+crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
+crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
+crewmill init <owner/repo>
+crewmill installations [list] [--json]
+crewmill installations register <name> <home> [--dashboard-config <path>]
+crewmill installations unregister <name>
+crewmill --installation <name> <command>...
+crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
+crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
+crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
+crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
+crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
+crewmill offboard <id> --join <installation> [--dry-run] [--yes]
+crewmill offboard --new --name <name> [--dry-run] [--yes]
+crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+crewmill ops-notify <lead|platform> "<message>"
+crewmill pr-check-notices
+crewmill --project <id> <command>...
+crewmill project list [--json]
+crewmill project add <id> <owner/repo> [--home <path>] [--max-sessions <n>] [--disabled]
+crewmill project remove <id>
+crewmill project order <id>...
+crewmill project enable <id> | disable <id>
+crewmill project cap [<id>] <n>|off
+crewmill project each -- <command>...
+crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
+crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
+crewmill refresh-workflows --write
+crewmill release-freeze off
+crewmill requeue <pr> [--reason <text>]  (post a standalone Mergify command)
+crewmill reset-end <gate>-<recipe> --reason <why>   (the lead only: end an unfinished reset as failed)
+crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]   the review tiers over merged pull requests, to check the rules (shadow mode)
+crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)
+crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)
+crewmill roster [--write]         show the private roster and stop intent; --write refreshes the generated table
+crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
+crewmill seat <action>           maintain private seat assignments, intent and migration
+crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill slots                    show the live shared heavy slots
+crewmill snapshot
+crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
+crewmill status                   how things are going, for the owner's desk: claims, pull requests, landings, red items, incidents, capacity, cost (reads local state only, sends nothing)
+crewmill sweep                    delete unused folders in the scratch root (sweep.ts; FACTORY_SWEEP)
+crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp
+crewmill sweep legacy-pass --delete  the one-time deletion of those folders that pass every guard (the owner's OK, 2026-12-06); runs once
+crewmill verdict <repo>#<pr> --as g5|g6 APPROVE|CHANGES|WITHDRAWN --body-file <file> [--head <sha>]
+crewmill watch --watch-job --notify  (the separate tick that checks the watcher itself)
+crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
+crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
+crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
+```
+
+<!-- END COMMAND REFERENCE -->
+
 ## For agents
 
 Set `FACTORY_AGENT_ROLE` to your roster role (`platform`, `rm`, `g5`, ...); `PASEO_AGENT_ID` comes from Paseo.
@@ -37,6 +127,29 @@ The full verb list is at the top of `task.ts`.
 
 The collect tick requests the first Mergify queue entry for a product PR into the default branch once the Review gates App and the complete Pre-queue checks workflow pass on its exact head.
 A project can make its Pre-queue checks require more on the exact head, such as visual proof for user interface changes.
+A cherry-picked fix into a release branch (exactly `release/<name>`, at most 40 of `A-Za-z0-9._-`) is queued the same way, into the project's own Mergify release queue: auto-queue, `crewmill queue` and the status blockers accept it, every re-read before the post must still show the base it was listed with, and a queue draft counts only members on its own base.
+The project's own workflows and hooks must handle such a base: Draft and Pre-queue checks on pull requests into `release/**`, Review gates and approval carry against the pull request's base, a queue gate hook that tests against the base it gets as its last argument, a red-report hook that tells a release queue draft's failure from a main one by the draft's base, and a landing hook that returns no release line and no train record for a base other than the main one.
+A pull request whose base changed after its head was made or after its first G5 or G6 verdict is not queued by either path, since its approvals and checks name a head, not a base: open a new pull request on the new base (`base-change.ts`, one issue-events read per queue attempt).
+Issue closing, the release and train logs, the review-free shortcuts, conflict notices and main-revert stay with the main base.
+Among the pull requests ready in one pass, auto-queue asks the most urgent first: `release-critical`, then the main-red, train-priority or queue priority label (`labels.queuePriority`, when the project declares one), then the rest in listed order, so a main-red fix is not left behind the queue gate's time limit for a pass.
+Its place in Mergify's queue comes from the project's own `priority_rules`, which must match the labels it wants to jump the queue; a project that declares `labels.queuePriority` names the label they match, and recycle sets it where priority is derived (below).
+A main-red revert is in the fast lane (`revert-lane.ts`) when it carries the main-red or train-priority label and is an exact revert of one landed pull request.
+The queue priority label alone orders a pull request but does not put it in the fast lane, so a derived label never keeps a pull request out of the workflow refresh; a fast-lane revert that also has it keeps the same order.
+Who added the label is not checked, since every session shares one GitHub login, so the exact revert is the real test.
+Its commits name one reverted commit, by `git revert`'s "This reverts commit <sha>." or the factory's own main-red revert subject (`Revert main landing <sha>`).
+That commit is the squash of one merged pull request into the base, with one parent.
+The pull request's files are the exact inverse of that commit's: the same files, added and removed swapped, and each run of changed lines undone in the same order, with context and hunk line numbers ignored since the base may have moved.
+A rename, a file without a patch, or 100 files or more is no exact revert.
+That is four reads once per head, kept in `revert-lane.json` for 30 days; a pull request without the labels costs none.
+A missing object (HTTP 404 or 422) or an answer of the wrong shape is no exact revert, kept for that head.
+A read that may pass later (any other failure) grants nothing, is logged once per head and is asked again each tick.
+A fast-lane revert is never workflow-refreshed, and otherwise goes through the same gates as any pull request.
+A project's Pre-queue checks can also settle a budget question its standing rules already answer, and say so with one notice annotation per ruling, titled `budget-ruling`, whose message is `<rule> <budget> <figure> <limit>`.
+`<rule>` is `at-or-below-approved`, `churn-only` or `visual-cap-base-plus-own`, and each other token is at most 80 of `A-Za-z0-9:._/+%-`.
+After `pr-check-notices` finds a head's Draft checks green, the same command copies each such line to the one open issue the pull request fixes or refers to (`Fixes:`, a closing keyword or `Refs: issue N`), or else to the pull request itself, once per pull request and line while it is open (`budget-rulings.json`, `budget-rulings.ts`).
+A line counts only from the successful `Pre-queue checks` job of the project's own `draft-checks.yml` run on that head, for a ready pull request whose head keeps the base's copy of that workflow, since the factory posts it under the owner's login.
+The lines are recorded before the post, so a killed pass never posts them twice.
+It reads at most five heads a pass, and a head with no such passed job yet, a draft, or a failed read or post is read again after ten minutes; a line of any other shape is ignored.
 The factory marks an eligible draft ready when G5's final verdict approves the exact head and the same checks pass on that head.
 Add `hold` to your product PR before it qualifies if it should wait.
 The factory also skips `do-not-queue`, `blocked`, already queued PRs and a dequeue label observed on the current head.
@@ -67,7 +180,11 @@ The command accepts the project's repository and its configured factory reposito
 It reads the current head and, when you give `--head`, refuses to post if that head has moved.
 For a G6 verdict on a project pull request, it adds the `g6-approved` label on approval and removes it for `CHANGES` or `WITHDRAWN`.
 The command prints the posted comment's URL and ID, then confirms the PR is still open on the same head before updating labels or notifying its builder owner.
+A pull request no builder owns (the lead's own, or one whose owner the roster does not name as a builder) gets its notice sent to the lead, and a `CHANGES` notice there ends by asking the lead to fix it or hand it to a builder seat; a gone builder session is recovered first, as before.
 If a label update or notice fails after posting, use the printed URL to find the existing comment before taking further action.
+The factory's repository is public, so a verdict there names no project, no project repository and no check name that holds one.
+The command refuses such a body before recording or posting anything, gives the line numbers but not the names, and asks for the same command again once the lines are reworded.
+A review session that ends after such a refusal is asked once to reword and post again before the review counts as ended without a verdict.
 
 ### Open or edit a builder pull request
 
@@ -75,15 +192,44 @@ Push your branch, then run `crewmill-task pr-open <branch> --title <title> --bod
 It opens a draft against the product's default branch.
 Use `--repo factory` for the factory repository or `--base <branch>` for a different base in the selected repository.
 Edit the description with `crewmill-task pr-edit pr:<number> --body-file <file>` or use `factory-pr:<number>` for a factory PR.
-These commands stamp the description with the live builder's Paseo session and its roster role.
-Leave the owner markers out of the description file unless it already contains the exact current markers.
-The factory uses `factory-owner` and `factory-owner-role` in every project.
+These commands stamp the description with the live builder's Paseo session, its roster role and its project (the session team in `project.team`).
+Leave the owner markers out of the description file when preparing a new PR.
+An open accepts the current markers or those of an archived predecessor in the same seat, and stamps the active session.
+An edit checks the current PR's exact owner under the same lock as adoption and stamps that live session and role over well-formed builder markers in the description file.
+Both refuse a description, and an edit refuses a pull request, whose `factory-owner-project` line names another project.
+A product open also refuses when an issue the description or branch links (`Fixes`, `Part of`, `Refs` or the branch's `issue-N`) already has another open pull request of this project, on another branch, whose owner marker names a different session or no session: the refusal names that pull request and says to adopt it with `crewmill-task adopt pr:N`, or to ask the lead for `--to`, instead of opening a second one, or to drop the link if this pull request is not that issue's work (issue 505).
+The factory's state finds the candidate (by the same issue and plan-task match as adoption), and one fresh read of it confirms it is still open and not this session's; if that read fails, the open is refused.
+The factory uses `factory-owner`, `factory-owner-role` and `factory-owner-project` in every project.
+The builders of an installation's projects share role names, and the factory repository holds every project's factory pull requests, so a role line or a branch names a builder of a project only on a pull request whose `factory-owner-project` line names that project (issue 342).
+A pull request of another project gets the path of one with no live owner, never this project's seat of the same role.
+The same holds for the open pull requests recycle reads for a slot's session (its wakes for activity and quiet drafts, its review check-ins and whether a session is still working): a role line, a branch or the issue a branch names ties a pull request to a slot only on a pull request of this project, and another project's ties nothing.
+A pull request in the factory repository stamped before that line existed is owned only by the session its `factory-owner` line names; in a project's own repository, which no other project's seat opens pull requests in, its role line and branch still count.
 Existing project configurations may retain the deprecated `ownerMarker` setting.
 
 The scheduled GitHub collector restores missing product PR markers, or corrects an unknown UUID with the same eight-hex prefix, when the branch role and issue, explicit linked issue, roster session and live claim agree.
 It rechecks ownership and the PR before editing, preserves the description and records `owner_marker_repair` on the PR in the event log.
 Conflicting or unconfirmed ownership appears in `crewmill status` for the lead to resolve.
-Issue #4625 traced a missed check notice to a hand-typed UUID with the right prefix and the wrong suffix.
+One missed check notice was traced to a hand-typed UUID with the right prefix and the wrong suffix.
+The writing factory merge pass and the scheduled check-notice pass also recover a marker naming an archived session when the builder branch, explicit issue reference, live claim and roster agree.
+Product-only repositories can also recover unknown session IDs.
+Every shared factory repository, including when it is the project's own repository, requires positive evidence that the old marker names a listed, archived, top-level builder of this project because issue numbers and builder branch names can overlap across installations.
+A separate, shared factory repository requires a product-qualified issue reference, while a project that is itself the factory repository accepts either of its configured PR reference formats.
+Other linked issues, including issues associated with named plan tasks or recorded criteria, must have no competing live claim or recorded hold.
+The exact verified archived predecessor's remaining claim may expire independently after the marker transfer.
+They recheck the claim, Paseo sessions and the current unheld same-repository PR under the event lock, replace the marker in its current description, and log the repair before addressing notices.
+Neither repair touches a pull request whose `factory-owner-project` line names another project, and both stamp this project's line (issue 342).
+An unloaded, unarchived owner keeps its marker and remains eligible for the normal revival path.
+The merge pass checks all listed drafts and ready PRs for stale markers before judging merge eligibility.
+It defers a ready PR when a required marker repair cannot be confirmed, and retries on a later pass.
+Branch-update, merge-failure and draft-conflict notice receipts follow the exact recipient, so a successor gets its own notice even on the same head.
+When upgrading from a head-only merge-failure receipt, the current exact owner receives one scoped receipt because the old state recorded no recipient.
+
+### Request a pull request's heavy checks
+
+In a project with `checks.request` (README, "Requested checks"), run `crewmill-task request-checks pr:<number>` from the session that owns the pull request (its owner marker), whatever its role, once per review round, after the local checks.
+It refuses uncommitted work, a local `HEAD` that is not the pull request's head, a pull request this session does not own, and a head it already asked for, unless a check never ran on that head past the grace.
+Otherwise it asks for the checks on the exact head (the label removed if on and added again, or the workflow dispatched), records the head and the time on `pr:<number>`, and then waits up to the grace for the `alsoRequired` and requested checks: it exits 1 naming any that never ran (`required checks missing on head <sha>`), and the factory reports that pull request as stalled to its owner; it says so instead when it could not read the checks.
+Until the requested checks passed, `crewmill review` refuses a builder's request for that head.
 
 ### Wait for the pull request checks
 
@@ -92,9 +238,13 @@ The watch tick reads the product's `draft-checks.yml` workflow and the factory's
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
-When the only failed job in a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
+When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
+The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
+After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
+A job of a called workflow is never taken for a refusal, since the base-workflow check does not cover its code.
 An ordinary failure, a refused retry or a failed second attempt reaches the builder in a red notice.
-When the workflow has only cancelled attempts on the current head, aside from skipped runs, the watcher requests one full rerun and tells the builder.
+When the workflow has only cancelled attempts on the current head, aside from skipped runs, the watcher requests one full rerun, but only when GitHub ended the run: a cancelled job lost its runner (a step never finished) or hit its time limit, and tells the builder.
+A run a person or the API cancelled (a builder's cancel of a superseded head, the queue, a concurrency group) is not rerun; the builder gets the red notice.
 It verifies the PR still targets the default branch and uses that base's workflow before requesting the rerun.
 A subsequent successful rerun on the same head produces a green notice after a red one.
 A red result can reload a closed builder when the roster and session identity still match and the builder still holds an open task.
@@ -102,7 +252,7 @@ For a sleeping builder without an owner marker on the PR, the watch requires the
 An unmarked PR on the shared factory repository must also reference that product's issue.
 When an exact green head still lacks a final review request or verdict, the watch wakes the sleeping builder once per head and names the outstanding reviewers.
 The builder checks verification and any carried approvals before requesting review.
-Where the project names the gate's carry check (`product.reviewGates.carryName`), a product notice also says whether each approval of an earlier head carried to this head and, when it did not, why: `Review carry: G5 not carried from <sha>: a file's patch changed (<path>)` (product issue 4869).
+Where the project names the gate's carry check (`product.reviewGates.carryName`), a product notice also says whether each approval of an earlier head carried to this head and, when it did not, why: `Review carry: G5 not carried from <sha>: a file's patch changed (<path>)`.
 The reason is the factory's own words for the kind of difference the gate names, with the file only when it is a plain path, so no text from the pull request reaches the builder; the gate's full words are on the carry check.
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
@@ -114,28 +264,42 @@ GitHub can start Draft checks after the conflict is resolved.
 ### Request a fresh review
 
 ```sh
-crewmill review 'example-org/shop#123' --as g5 --proof-plan
 crewmill review 'example-org/shop#123' --checklist
 crewmill review 'example-org/shop#123' --head <full-head-sha>
 crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --again 'visual proof added: <run link>'
+crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --extra-round
 ```
 
 Use the same commands with the factory repository for its pull requests.
-Omit `--proof-plan` for the final review.
-A proof-plan verdict has its own G5 comment and never satisfies the final review gate.
+
+#### One-review mode
+
+Every pull request is reviewed under the project's review policy (`review.policy` in `.factory/project.yml`, overridable via `crewmill config apply` with `reviewPolicy`), with one-review mode (`review-cap.ts`) as the legacy default when `review.policy` is absent.
+The proof plan sits at the top of the pull request body and gets no review of its own: `crewmill review --proof-plan` and `crewmill verdict --proof-plan` are refused with a message naming the rule, and a proof-plan request left from before is retired without a session.
+The builder asks once, on the head it considers final, for the gates the policy requires for the changed paths (if no gate is required, `crewmill review` prints `No gate owes a verdict on <head>` and exits 0).
+Each capped gate allows at most `maxRounds` consecutive `CHANGES` rounds on one pull request (when `review.policy` is absent, G5 gets one re-review and G6 has no cap; when `maxRounds` is `null`, no gate is capped); past the limit, a further request is refused with a message telling the builder to send the lead a `DECISION:`, and the lead or owner shell lets one more request through with `--extra-round` on `--as <gate>`.
+An approval ends the run: a patch that changes after a gate approves (a fix for another gate or a queue fix) starts a fresh count for that gate.
+The count is the latest final verdicts for that gate on the pull request, from its comments and from the factory's own session records, so a verdict either source holds counts.
+The lead, or the owner's shell, lets one more request through with `--extra-round` on `--as <gate>` (recorded on its row when the round would have been refused); it allows nothing after it: a CHANGES on that round is refused again, a round that never ran (the head moved first) needs the lead again, and an approval ends the run.
+A session of that round lost before it tried a verdict is asked again with the lost notice's own command on the same head: the new request keeps the allowance, as a lost re-review keeps its reason.
+A round whose verdict post was tried but not confirmed goes back to the lead, since its CHANGES may stand on GitHub.
+The watch's overdue queueing asks no gate absent from `review.policy.default` (except G6 when labels or `review.policy.guardedPathsFloor` can require it) and no round past a gate's cap, from the session records alone.
+When a multi-gate request hits one gate's cap, any other owed gate is still asked, and the command exits 1 for the refused gate.
+The factory merge job's fresh reviews of an approved head after a base change are not builder rounds and are not capped.
 When waiting for a verdict, read the PR conversation comments and match the reviewer's comment to the current head.
 The command records the current head when you omit `--head`.
 It accepts heads from the pull request repository.
-One final request asks every gate the change needs on the same head, so they run side by side: G5 always, and G6 when the labels or changed paths ask for it.
+One final request asks every gate the active review policy requires for the changed paths on the same head, so they run side by side (under the legacy default when `review.policy` is absent: G5 always, and G6 when the labels or changed paths ask for it).
+For a product pull request targeting the default base branch under an explicit `review.policy`, a single-file `.factory/project.yml` edit proven safe by `guarded-config` asks G5 (when `g5` is in `review.policy.default`) instead of G6, and a head whose latest `Review gates` App check run passed with a `review-free: <classes>` summary (and no G6 label) owes no gates.
 `--as` names one gate to ask whatever verdict already stands, but a gate whose approval the Review gates check carried to this head is refused with the head it carries from: repeat the command with `--again '<why the carried approval is not enough>'` to ask anyway.
-The other gate is added when it has neither a verdict on the head nor a carried approval, and asking G6 always asks G5 with it.
+The refusal also names the same command without `--as`, which asks only the gates that still owe a verdict on the head: the next step when the named gate is carried and another one owes.
+Any other gate the policy requires is added when it has neither a verdict on the head nor a carried approval (under the legacy default, asking G6 also asks G5 with it).
 The existing watch route can also enqueue an overdue review on a ready product PR.
 
 #### Self-check before a final review
 
 A final request is refused until the pull request body has a `## Self-check` section with the line `Head: <full-head-sha>` and one `- <item>: <what you checked>` line for every checklist item of the gates it asks.
 `--checklist` prints the items and the section to fill in; `review-checklist.ts` is the one list behind it and the reviewer prompts.
-A proof-plan request needs none.
 Without the review session queue (the rollback path below), a request goes to the standing reviewer unchecked.
 
 #### Findings
@@ -143,6 +307,12 @@ Without the review session queue (the rollback path below), a request goes to th
 The reviewer is asked for every finding it can see in one pass, ranked, each on a numbered or bulleted line that starts with `[new]`, `[repeat]` (raised before and still open) or `[miss]` (on unchanged code an earlier pass should have raised).
 Each non-blocking finding also carries exactly one disposition after the history tag: `[fold-in]` for worthwhile small work in this PR, `[follow-up]` for a real defect or operational risk that needs separate work, or `[optional]` for a suggestion to drop.
 A `[follow-up]` includes the impact and estimated size so the builder can file it.
+An approval that lists `[fold-in]` items stays an approval, but the items belong in the pull request before it lands (`fold-in-hold.ts`).
+Neither auto-queue nor the factory merge job queues the exact head such a latest approval names, nor does the merge job update its branch, and the owner is told once per head.
+A newer head ends the hold once its approval carries or is given again, and so does the lead's release of that exact head: `crewmill land-as-is '<repo>#<pr>' --head <sha> [--reason <text>]`, which only the lead's session or the owner's shell may run, posts `land-as-is <sha>: fold-ins deferred` with a `<!-- factory-land-as-is: <sha> -->` marker.
+Only that comment, from the reviewers' login and starting with that line, releases the head, and only for the verdicts posted before it: a later approval with fold-ins of its own holds the head again, and a release of an earlier head releases nothing.
+Every session posts as the same GitHub account, so, as with `--extra-round`, the command keeps the release the lead's decision and is no security boundary.
+`crewmill status` shows such a head as `approved, fold-ins pending`, and the seat hand-off and the recovery of a gone owner treat it like a `CHANGES` verdict, with the same deadlines, until the push or the release.
 A later review is prompted with the earlier verdicts and the command that shows what changed since the last one.
 `crewmill verdict` posts nothing for a `CHANGES` without a tagged finding, or for a `[repeat]` or `[miss]` on a first review.
 The counts are kept in a marker on the verdict comment, in the review session record and in the collector's head reviews.
@@ -153,9 +323,11 @@ The factory removes any line of the reviewer's text that reads as its own findin
 
 `crewmill cost rounds <first-UTC-day> <last-UTC-day>` prints the CHANGES rate, verdicts per merged pull request and the new, repeat and miss counts for up to 14 days, beside the same measures for the pull requests merged from 2026-12-13 to 21:08 UTC on the 16th, when the baseline was taken.
 
-The recycle tick starts up to six fresh sessions per reviewer role (`MAX_REVIEWS_PER_ROLE`) using its existing model routing and usage limits.
-It deduplicates by repository, PR, role, phase and head, plus the PR body revision for a proof-plan request.
-The prompt supplies the proof plan, linked criteria, head CI and a bounded diff with a command to read the pinned patch.
+The dispatch pass starts up to the configured limit of fresh sessions per reviewer role (default 6, `MAX_REVIEWS_PER_ROLE`; overridden per project or per role via `review.sessions` or `crewmill config apply` with `reviewSessions`) using its existing model routing and usage limits.
+The installation's total session cap counts fresh review sessions alongside builder sessions across all projects and serializes capped fresh builder and review starts through `installation-launch.lock` and a short-lived `installation-launches.json` record under the installation's shared root (`sharedRoot(paths)`), so concurrent jobs or sibling projects cannot overshoot the final slot or start multiple deadlock-breaker reviews at once even if Paseo's listing lags briefly (in-place replacements of existing sessions start their successor before archiving the predecessor).
+It deduplicates by repository, PR, role and head.
+The prompt supplies the proof plan (its `Proof plan` section, or else the top of the body before the first heading), linked criteria, head CI and a bounded diff with a command to read the pinned patch.
+A G5 prompt says which round of one-review mode it is: the one review, the one re-review after CHANGES, or a round the lead allowed.
 G6 also gets guidance for the affected paths.
 An assigned session posts with `crewmill verdict --head`, then ends its turn so the factory can archive it and its workspace.
 Starting and active reviews occupy slots.
@@ -166,8 +338,16 @@ An idle, closed or errored one may only be between turns, so its review fails on
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
 The review job (`recycle/reviews-tick.sh`, every 20 seconds, log `reviews.log`, installed by `recycle/install.sh on`) runs `crewmill reviews`, so a free slot is used within a minute.
+It touches its log at the beginning of each pass, including when there is no dispatch work.
 The recycle pass dispatches too, so requests still start every 10 minutes or so while the review job is down.
-Both share `review-sessions.lock`; the job skips a pass while another holds it.
+Both share `review-dispatch.lock` across a pass and take `review-sessions.lock` only for quick state reads and writes, so requests and verdicts do not wait on session launches; the job skips a pass while `review-dispatch.lock` is held, and skips the rest of the pass with one log line whenever `review-sessions.lock` is busy inside it.
+When `caps.installation` is configured, capped fresh builder and review starts acquire `installation-launch.lock` under the shared installation root only after GitHub reads and workspace creation finish, re-check the live Paseo listing and pending launch records under the lock with a bounded wait (15 seconds, failing closed or deferring when busy or unreadable), and follow strict outer-to-inner lock ordering (`recycle.lock` -> `review-dispatch.lock` or `roster.lock` -> `installation-launch.lock` -> `review-sessions.lock` or `seat-state.lock`) so no lock inversion or deadlock can occur.
+The job runs each pass as a child in its own process group under time bounds (`pass-watchdog.ts`): 10 minutes for the pass (`FACTORY_REVIEWS_PASS_SECONDS` sets another), 2 minutes for any one step's own work, and a command's timeout plus 30 seconds for a command.
+A pass past a bound is killed with any command it runs, and its locks are removed.
+The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
+`crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
+On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the append-only `review-sessions-archive.jsonl` so every lock hold reads and writes a small live file.
+History readers (`readAllReviews` in `review-request.ts`: cost snapshots, `crewmill cost reviews`, review tier lookup, one-review cap, overdue checks, auto-queue and future reports) read both files and deduplicate by request ID.
 A start that fails waits 5 minutes before it is tried again, so frequent passes do not spend the GitHub quota, and the requests behind it can take the slot.
 A replaced head requires a new request.
 When the latest review returned CHANGES and the head is unchanged, use `--again` with a new reason of up to 500 bytes describing the evidence that changed.
@@ -176,8 +356,9 @@ Requests without a reason reuse the latest request, and repeated reasons or requ
 If a session ends without a verdict, repeat its request: a manual request replaces a failed one at once, before its workspace is archived, and keeps the reason of the re-review it replaces, even on a head whose approval is carried.
 A failed session that posted its comment is not replaced, because the verdict stands, except a product G6 approval, whose label may be missing.
 `--again` counts a failed session as a review only for a verdict it posted.
-`crewmill status` shows the active and queued counts, each queued request's place and why it waits, and when the next dispatch pass is.
+`crewmill status` shows the active count against each role's limit, the queued count, each queued request's place and why it waits (per-role slots full, installation session cap reached, or no provider account room), and when the next dispatch pass is.
 `Next review dispatch: STUCK` means neither the review job nor the recycle pass has run.
+Queued reviews start in the order they were asked, except that a product pull request's labels move it ahead: release-critical first, then train-priority, as issue claims are ranked; `crewmill status` lists them in that start order, and an unreadable fold leaves them in asked order.
 
 Before cutover, `crewmill review` sends its request to the standing reviewer.
 The lead lets standing reviews finish, enables `review-sessions.on` in the factory home, then verifies two G6 requests can run concurrently and that both sessions archive after their verdicts.
@@ -194,7 +375,7 @@ It ends with a table of review sessions and landed product PRs by review tier.
 
 The factory computes a review tier for every open product PR head and every review request, and records it.
 Nothing acts on it: no request, notice or gate looks at a tier, so which reviews a PR gets does not change.
-The owner decides whether any tier changes a review path, from the shadow data (product issue #4878, item D).
+The owner decides whether any tier changes a review path, from the shadow data (item D).
 
 The tiers and their rules are in `review-tier.ts`:
 
@@ -226,11 +407,11 @@ Bump `REVIEW_TIER_RULE` in `collectors/review-tier.ts` when a rule changes, so e
 
 ### Escapes per landed pull request
 
-`crewmill cost escapes [<first UTC day> [<last UTC day>]]` (default 2026-12-07 to today) counts the landed product pull requests that later proved to carry a problem, per 100 landed, by review tier, by landing week and by both (issue 4880, item D2 of #4878).
+`crewmill cost escapes [<first UTC day> [<last UTC day>]]` (default 2026-12-07 to today) counts the landed product pull requests that later proved to carry a problem, per 100 landed, by review tier, by landing week and by both.
 It reads only the folded state, so it costs no GitHub call.
 A landed pull request has escaped when any of three records names it, and it counts once however many do:
 
-- An issue body (a bug, a red run, a flake) has a `Caused by: #N` line, alone on its line, with one or more pull request numbers (`Caused by: #4610, #4611`).
+- An issue body (a bug, a red run, a flake) has a `Caused by: #N` line, alone on its line, with one or more pull request numbers (`Caused by: #101, #102`).
   The escapes collector lists the issues GitHub says changed since its last pass (open and closed, resuming by time so a long backlog is worked off over several passes), reads the line from each body and puts the issues on the pull request as `escape_issues`.
   An issue closed as not planned or as a duplicate does not count, and an edit that drops the line takes the cause off again.
   A number that is no landed pull request in the state is kept in `escapes-cache.json` but creates no subject and counts nothing.
@@ -239,8 +420,22 @@ A landed pull request has escaped when any of three records names it, and it cou
 - The main safety net traced a red full run to the landing: the `pull_request` field of an `incident:main-safety-attribution-*` or `incident:ci-selection-miss-*` subject.
 
 A pull request counts in the week it landed, so each week's rate is that cohort's and the latest weeks are still collecting escapes.
-The tier is the highest one the review tier collector recorded as `reviewTier` (issue 4879); pull requests that landed before it ran show as "No tier recorded".
+The tier is the highest one the review tier collector recorded as `reviewTier`; pull requests that landed before it ran show as "No tier recorded".
 The denominator is the landed product pull requests as `crewmill cost reviews` counts them.
+
+### Builder model outcomes
+
+`crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]` reports builder outcomes per model, by role (`role:*`) and by work kind, for every registered project and in total (and `crewmill cost week` includes the same section for the seven-day cost window).
+It reads only local factory records (`events.jsonl`, `task-costs.json`, `cost-snapshots.jsonl`, `review-sessions.json` and `review-sessions-archive.jsonl`, plus single-PR changed paths from the local project checkout's git log), so it makes no GitHub API calls.
+
+- Builder sessions come from recycle notes in `events.jsonl`, joined with `task-costs.json` and issue claims; revived sessions inherit their predecessor's issues.
+- Outcome rate counts issues landed while a session of that model held them over all finished issues it worked (handed to another model, closed not completed, or left open); in-flight issues held by a live session are left out of the rate.
+- Mixed issues worked by more than one model are owned by the model with the most session hours on them.
+- Cost per landed issue divides all of the model's builder dollars (from list-price token estimates in `cost-snapshots.jsonl`, falling back to `task-costs.json` dollars or token list prices) by the issues it landed, so unfinished work counts against it.
+- G5 rounds (median and mean) and G5 CHANGES share use finished code reviews in `review-sessions.json` and `review-sessions-archive.jsonl` (excluding proof-plan reviews), attributed to the PR's builder model (most session hours among its owner sessions, else its issue owner).
+- Escapes (`collector:escapes` / `Caused by: #<PR>`) are attributed to the PR's builder model.
+- Churn counts early closures and left-behind revivals per 10 session-hours, with 8-hour hard stops counted separately.
+- Work kinds (such as `feature`, `bug`, `flaky`, `CSS/visual`, `CI/tooling`, `docs`) are configured per project in `.factory/project.yml` under the optional `workKinds` section (`default` plus ordered `rules` matching `labels` and/or changed `paths` with `pathsMatch: any | all`); when omitted, only the project's configured `flaky` and `bug` labels fall back ahead of `feature`.
 
 ### Claim a task
 
@@ -265,7 +460,8 @@ After expiry, the exact session and role markers on a linked open PR can restore
 Successful `crewmill-task` workflow writes also extend live claims when less than two hours remain.
 Git pushes and handover edits do not write to the task ledger.
 A claim also stays live without a write while its holder's session is not gone and either is working, owns a pull request that is not finished naming the issue (a same-repository one, by its session marker or, with none, its owner role, whether it references the issue or closes it), or was active within the last four hours (`active_at`, the Paseo collector's hour mark).
-A closed or missing session keeps nothing past the four hours, so a dead claim still frees the issue.
+A session Paseo lists as closed has only been unloaded, and a message resumes it, so it still holds the claim through its own unfinished pull request, though not by its last activity.
+A missing or failed session keeps nothing past the four hours, so a dead claim still frees the issue.
 A live claim by another session, an unavailable issue, or an existing claim of your own on a different issue returns an error.
 
 ### Wait for a dependency to land
@@ -275,51 +471,139 @@ Use `pr:456` for a product PR or `factory-pr:456` for a factory PR.
 Add `--resume-pr factory-pr:789` to have the notice name the PR that needs its base merged in.
 The watch tick sends the outcome and any merge or closing commit GitHub supplies to the current session of the waiting role for that task.
 An issue closed as not planned or as a duplicate, a PR closed without merging, or a dependency GitHub cannot find prompts the builder to check the dependency and update the task plan.
-The wait survives a same-role recycle and clears after delivery or when the role releases the claim.
-Run `crewmill-task wait clear` to cancel it.
+A wait is a set: each `crewmill-task wait` adds a ref, and the issue waits until every ref has ended.
+A ref that lands while others are still open is dropped from the wait without a message.
+The builder is told once when the last ref lands, or as soon as one ends without landing, which also ends the whole wait.
+A single wait is stored as one ref, as before, so older state reads the same.
+`--resume-pr` names the PR for the whole wait and is kept when a later `wait` leaves it out.
+The wait survives a same-role recycle and a release, and clears after delivery or when another role claims the issue.
+A released wait, or one whose same-role claim has lapsed, keeps the task runner from starting the issue until its dependencies end.
+The watcher then tells the waiting session if it is still listed, even after its claim lapsed, and otherwise ends the wait without a message, which frees the issue.
+`crewmill-task next`, a refused `claim` and the recycle log's `waiting:` lines name such a wait.
+Run `crewmill-task wait clear` to cancel the whole wait, or `crewmill-task wait clear pr:456` to drop one ref.
+After a release, the waiting role takes the issue back with an explicit `crewmill-task claim N`, which keeps the wait so that `wait clear` works.
 
 ### Link a product pull request to its issue
 
 Use an `issue-N` branch component such as `backend-a/issue-4175-b`, or declare the issue on a line starting with `Part of issue N`, `Refs: issue N`, `Fixes: issue N` or `No-task: issue N`.
 The factory also honours GitHub closing keywords and plan task declarations.
 Write related issues in the explanation or verification as ordinary prose or links.
+GitHub closes every issue in a pull request's closing references when it lands: a "close", "fix" or "resolve" before `#N` anywhere in the body, even in prose such as "the full pull request will close #N", and any manual Development link.
+So the factory does not queue a pull request whose closing references include an issue it declares only on a `Part of`, `Refs:` or `No-task:` line and on no `Fixes:` line (`crewmill queue` refuses it, auto-queue tells the owner once per head, and status shows the blocker); rephrase the wording or remove the link.
+Comments, code and quotes do not count as declarations, and `owner/repo#N` names another repository's issue.
+A closing list GitHub did not return whole (absent, or more references than the page) holds the head in both `crewmill queue` and auto-queue until it is read.
+The closing references come with the batched GraphQL check read the collector and auto-queue already make, and `crewmill queue` reads them once.
 Use separate declarations when a bundle deliberately covers multiple issues.
 
 ### Adopt a pull request
 
-Use `crewmill-task adopt pr:<number>` from a continuing builder session to take over an open product pull request after its previous session ends, or `crewmill-task adopt factory-pr:<number>` for an open pull request of the factory repository (issue 4890).
+Use `crewmill-task adopt pr:<number>` from a continuing builder session to take over an open product pull request after its previous session ends, or `crewmill-task adopt factory-pr:<number>` for an open pull request of the factory repository.
 A builder may adopt a pull request that names its own role in the `factory-owner-role` marker, one on a branch of its own slot (`backend-a/...`), and one that names the task the roster gives its session (the `(task #N)` after the model).
-That covers a pull request whose markers are missing, or name a session that is closed, archived or stopped, or another slot's session after a cross-slot handover (issue 4337).
+Neither a builder nor the lead adopts a pull request whose `factory-owner-project` line names another project (issue 342).
+That covers a pull request whose markers are missing, or name a session that is closed, archived or stopped, or another slot's session after a cross-slot handover.
 The lead can direct the adoption to a live builder with `crewmill-task adopt pr:<number> --to <role>`, or to the roster session it names with `--for <session>` (the full ID or its first eight or more characters).
-Adoption writes the pull request's owner markers (it adds one that is missing at the top of the body and changes one that is there in place), claims the declared open issues tracked by the desk for four hours, and directs CI and review verdict notices to the new owner.
+Adoption writes the pull request's owner markers (it changes one that is there in place and adds one that is missing on the line after the others, or at the top of the body when there are none), claims the declared open issues tracked by the desk for four hours, and directs CI and review verdict notices to the new owner.
+After recycle archives a builder and transfers its claim and roster row to the successor, it transfers the predecessor's unheld, still-owned PR markers for that successor.
+This is a marker-only operation and preserves the transferred live claim and quiet retry stamp, while leaving other claims alone.
+If the claim handover was refused, recycle skips the marker transfer.
+An incomplete PR listing, roster refresh or marker transfer is logged and kept in the replacement record for a later recycle pass to retry while the transferred claim still belongs to the replacement chain.
+If the process stops between recording a claim handover and authorizing its marker transfer, the next pass verifies the exact handover event in the log before retrying.
 The command refuses while the previous owner's session is live, while another live session holds a declared issue, and when a marker is present but is not a session ID or a builder role.
 If GitHub applies the owner change but the command is interrupted before it records the claims, run the same adoption again to finish recording them.
 `crewmill status` lists every open builder pull request with no session owner marker under "Builder PRs without an owner marker".
-A builder that holds the live claim on an issue the pull request names may also adopt a pull request with no session owner marker, whatever slot its branch names (issue 4400).
+A factory pull request has no collected state, so that list takes the factory repository's from the merge job's last list of its open pull requests (`unowned` in `factory-merge.json`, no extra request), names each with the repository's label and suggests `crewmill-task adopt factory-pr:<n>`.
+One from a fork or with a malformed marker is not listed, since adoption refuses it.
+Where the project is the factory repository itself, the collector already holds its pull requests, so the merge job's list adds none.
+A builder that holds the live claim on an issue the pull request names may also adopt a pull request with no session owner marker, whatever slot its branch names.
 A factory pull request names a product issue by its branch (`<role>/issue-N-...`), by a `Refs:`, `Fixes:` or `Part of` line that gives the issue as `issue N` or `<product repository>#N`, or by the project's landing line.
-The roster task and the live claim entitle a builder to a builder's open work only: never a branch that names no builder slot, such as the lead's, and never a pull request on `hold` (G6, issue 4890).
+The roster task and the live claim entitle a builder to a builder's open work only: never a branch that names no builder slot, such as the lead's, and never a pull request on `hold` (G6).
 The same rules apply to it as to a product pull request, except that it has no collected state and no plan criteria, and its base must be the factory's base branch.
 `claim` prints `factory-pr:<n> has no owner: run crewmill-task adopt factory-pr:<n>` for one that has no marker, and the notices reach the new owner because they read the marker.
 
 ### A pull request no session owns frees its issue
 
-An open pull request of a builder (its branch starts with a builder slot, `backend-b/...`) with no session owner marker holds nothing: its issue is claimable by any free builder seat, and the branch's seat gets no preference once its session ended (issue 4400: #4321 sat unclaimed for 85 minutes behind #4334 on a busy seat's branch).
+An open pull request of a builder (its branch starts with a builder slot, `backend-b/...`) with no session owner marker holds nothing: its issue is claimable by any free builder seat, and the branch's seat gets no preference once its session ended: once, an issue sat unclaimed for 85 minutes behind a pull request on a busy seat's branch.
 The pull request must be a draft, in review, approved or ready, in the same repository, not in a train or the queue, and not on `hold`; the lead's own pull requests (a branch that names no builder slot) and the merge queue's drafts never count.
 An issue with a live claim stays with its claimant.
 `crewmill-task next` and `claim` take such an issue in the usual order, so a train-priority or release-critical one goes before the rest of the backlog.
 `claim` reads GitHub when the collected owner is stale, and prints `pr:<n> has no owner: run crewmill-task adopt pr:<n>` for each such pull request (`factory-pr:<n>` for one in the factory repository).
 The task runner's start prompt for a fresh session on such an issue says the same, so the session adopts the pull request and continues it instead of opening another.
-A pull request whose marker names a session Paseo no longer lists (archived) counts as having no owner at claim time (issue 4977): `claim` takes its issue and prints `pr:<n> names an archived session as its owner: run crewmill-task adopt pr:<n>`.
-A closed session Paseo still lists keeps its pull request, since recycle may revive it for the pull request's activity (`adopt` alone may still take it over).
+The collector never folds in a factory pull request, so while the factory repository's pull requests name the product's issues (`landing.issueRepo`), `claim` and `next` read its open pull requests for every builder claim, not only when the collected state gives a reason: once a claim was released, `claim` used to take the issue silently past its open factory pull request.
+A factory pull request that names the issue is then either refused (its owner is listed, it is on `hold`, or its branch names no builder slot) or named for adoption; `claim` refuses an issue whose pull requests it cannot read, and `next` passes over it.
+The task runner reads the same list, once per pass, before it starts a fresh session: it does not start an issue such a pull request holds (`not started: <slot>: issue <n> has an open pull request owned by another session`), waits a tick when it cannot read the list, and otherwise names the one to adopt in the start prompt as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
+A pull request whose marker names a session Paseo no longer lists (archived) counts as having no owner at claim time: `claim` takes its issue and prints `pr:<n> names an archived session as its owner: run crewmill-task adopt pr:<n>`.
+A closed session Paseo still lists usually keeps its pull request, since recycle may revive it for the pull request's activity (`adopt` alone may still take it over).
+`CHANGES` or a Mergify dequeue for a gone owner records a pending adoption on the verified pull request head, and releases any claim on its linked open issues held by that exact session (issue 469).
+Verified red queue drafts also record recovery in projects without an `ops.testAreas` hook.
+Projects using stacked-draft auto-requeue use ordinary red delivery and verified dequeue recovery until durable requeue receipts govern red-report retries.
+The recovery checks the current pull request and Paseo listing again under the event lock, and preserves claims of other live sessions, held pull requests and recorded desk decisions.
+Product dequeue recovery uses Mergify's latest recent dequeue entry and a collector observation of the unchanged head queued within that entry.
+When the observations cannot establish the head, ordinary notice delivery continues.
+Failed reads retry.
+Initial network reads run outside the event lock, with a bounded final recheck inside it.
+The task runner starts the pending adoption ahead of other ready work of the same urgency and rank, with the adoption command first in the prompt and the validated notice.
+An eligible free seat can start it on the first tick, subject to capacity and the live issue and pull request checks.
+A closed or stopped predecessor whose claim was released for this recovery can be archived without the ordinary quiet period or draft wake, while the existing heartbeat, revert-window, inspection and running-work guards still apply.
+The exact recorded predecessor ID identifies the recovered issue even when its task label is absent or names a different issue.
+The old worktree is retained for the successor's adoption of the verified pull request.
+When all linked issues are closed or the pull request names no issue, the lead gets an `ACTION unowned-pr` notice once per repository, pull request and head.
 `claim` reads Paseo's session list only when that decides the claim, with its own time budget, and refuses the claim when it cannot read it.
-In the collected state such a pull request still holds its issue, since the collector does not know which sessions are live: the task runner resumes the task of a session it archived as left behind (below), and the lead hands any other to a seat with `crewmill-task adopt --to`.
+In the collected state such a pull request holds its issue until the factory records an actionable recovery or clears its owner marker: the task runner resumes the task of a session it archived as left behind (below), and the lead hands any other to a seat with `crewmill-task adopt --to`.
 `crewmill status` lists these issues under "Unowned PR, claimable".
+
+Recycle also looks for open product pull requests nobody will move (`orphaned-pulls.json`); a pull request whose owner session is live is left to it:
+
+- A linked issue closed while the pull request is open, for each such issue: when the pull request declares it only `Part of` or `Refs`, and one GraphQL read shows it was closed as completed by a pull request whose own body also declared it only partial (a landing that did not finish it), recycle reopens the issue once per head with a comment naming the pull request, so a free seat of its area claims it and adopts the pull request as above.
+  A comment that fails after the reopen is retried on its own, and the issue is not reopened again.
+  Any other case (closed by a person or a commit, as not planned, by a landing that fixes it, or a `Fixes` declaration) is raised for the lead through the escalation path (`escalate.ts`), keyed by pull request and issue, so a push does not raise it again.
+  The issue read happens only for such a candidate.
+- An ownerless pull request with red checks whose linked issues are open and unclaimed: after 60 minutes with no push (20 for a priority one, below), it is raised for the lead, keyed by pull request, naming the failed jobs.
+
+When the project declares `labels.queuePriority` (the label its Mergify `priority_rules` match), recycle sets that label on an open product pull request whose priority follows from collected facts (`pr-priority.ts`, issue 505, items 7 and 8); the review start order, auto-queue's order, the hand-off deadlines and the conflict hint read it as train-priority (`priority-labels.ts`):
+
+- release-critical: the pull request, or an open issue it links (its ref lines, its branch issue, a closing keyword or a bundle's fixed issues), has the release-critical label;
+- main-red: the pull request, or an open issue it links, has `main-red`, as main health labels a failing test's issue;
+- train-priority: the pull request itself has the train-priority label (the lead's, or a main-red revert's); an issue's train-priority label alone does not count, since main health, drift and flake routing add it to many issues;
+- unblocker, one hop only: a pull request whose number, or whose linked issue, an open issue linked by a release-critical or main-red pull request names on its `Depends on:` line (or as a plan dependency).
+
+It takes off only the labels it set (`pr-priority.json`) once that priority ends, and never one a person set.
+A label POST that reports a failure is kept as pending: the next pass takes the label as its own when it is there (GitHub applied it after all), else posts it again.
+When a person takes off a label it set, it does not set it again on that pull request until its priority ends and starts again; it confirms the removal with one fresh label read first (dry mode only says it would read).
+A missing or damaged record only means it takes off nothing it cannot prove it set.
+More than 5 priority pull requests at once (derived, or carrying the label from anyone) are raised for the lead as `priority-cap`, listing each with its reason, since priority that covers everything orders nothing.
+A project that declares no queue priority label sees no change, and project validation refuses one equal to the train-priority, release-critical or `main-red` label, which the pass would derive priority from and never take off.
+A label change starts no project checks: the project's workflows skip an unrelated label.
+
+A priority pull request (train-priority, the queue priority label or release-critical; `priority-labels.ts`) waits at most 20 minutes in any state before the factory acts (issue 505, item 8): `pr-waiting` after 20 minutes instead of 30; its review asked once its Draft checks passed and 20 minutes after it was ready, whatever its Self-check says, instead of two hours (never before green, since a review of a red head is spent), with a path-required G6 read after 20 minutes too; an ownerless red one raised after 20 instead of 60; and the seat hand-off waits already at 10 and 15.
+
+### The factory hands a stalled pull request to a seat
+
+An approved product pull request that GitHub now reports as conflicting with the base (the watch's `pr-conflict` shape) whose builder owner is gone records a `conflict` recovery, as `CHANGES` and a dequeue do above.
+A dequeue for `CONFLICT_WITH_BASE_BRANCH` is the existing `dequeue` recovery, with its code.
+The lead's own pull request, and one on a branch no builder slot names that no live session owns, is handed off the same way when it links an open issue of a builder area (issue 505, item 3).
+The case is an approved head that conflicts with the base, or a current-head `CHANGES` verdict.
+Recycle hands it off once the head has gone without a push for 10 minutes on the lead's own pull request, whatever its priority, since the lead does not fix pull requests.
+An ownerless one waits 15 minutes for a conflict and 30 for a CHANGES verdict, or 10 and 15 for a train-priority or release-critical pull request.
+A push starts the clock again.
+The hand-off is a recovery marked `handoff`: a live owner does not make it stale only when that owner is the lead; any other live owner, a new head or a changed owner marker does.
+The task runner starts a seat of the issue's area as for any recovery, with the adoption command first and the exact work in the prompt: merge the base, resolve the conflicts and push, or fix every finding in the named comment and push, then ask the re-review with `crewmill review`.
+`crewmill-task adopt` takes such a pull request, on its own branch, only through that recorded hand-off of its exact head and owner (the roster's lead for a lead marker), and only for the seat whose roster task is the linked issue; it moves the owner markers, so later notices go to the seat, and auto-queue lands it once approved.
+When the hand-off of the lead's own pull request is recorded, before a seat starts, the lead gets one line, retried until delivered: `<pull request> at <head> goes to a builder seat of its area to <merge the base | fix CHANGES>; do not push to <branch>, a push takes it back.`
+When a seat has taken it the lead gets one line, `<pull request> handed to <slot> to <merge the base | fix CHANGES>; do not push to <branch>.`
+When no seat has taken it within the same deadline the lead gets one `ESCALATE:` line per head with the pull request, the cause, what was tried and what to decide.
+When the deadline has passed and the fresh read refuses the hand-off (its owner markers, a decision on GitHub, a live owner), the lead gets one `ESCALATE:` line per head too; a failed read is only retried.
+A `CHANGES` verdict past the review policy's round limit, a pull request on `hold` or in the queue, and one held by a recorded decision or an open ask stay with the lead.
+A `CHANGES` verdict waits while another required gate still reviews the same head, so the seat's push does not void that review.
+An approved pull request that only conflicts with the base is not held by a lead handoff (`### Handoff to the lead`) alone: once its deadline passes, the pass releases that handoff on the issue (the desk then takes its `blocked` label off), tells the lead once that the override covers the base merge only, and hands the pull request off on the next pass.
+A handoff stays when a decision or an open ask also holds the issue, and on a `CHANGES` verdict, which may carry a judgment question.
+The pass reads no GitHub of its own: it uses the collected state and the review sessions' records, and `recoverPull` reads the pull request once when it records the hand-off.
+Its clocks and receipts are in `seat-handoff.json` in the factory home; an invalid entry in it is dropped, not the whole file.
 
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.
-A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it (issue 4652).
-A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop (issue 4387).
+A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it.
+A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop.
 `crewmill send --interrupt <role> "<message>"` (the flag may also follow the role) replaces the running turn with the message, for a stop order.
 Only the owner shell or the current lead session may use it, and it is refused for the lead as a target.
 BLOCKED or DECISION messages to the lead keep the queued delivery.
@@ -345,13 +629,34 @@ Every collector is read-only and writes only what differs from the folded state,
 | Collector | Reads                                                                                                                                                                                      | Writes                                                                                                                                   |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | `github`  | `gh api rate_limit`, paginated REST open PR list, REST comments and PR lookups for moved/vanished/unread PRs, and one batched GraphQL check-rollup query per tick when any PR needs checks | `pr:N` (block, G5 and G6 on the exact head, checks, labels, owner, branch, `linkCriteria`; `landed`, `closed`, `in-train`) and `train:N` |
-| `actions` | dispatched `staging.yml` runs; a finished run's log once, cached                                                                                                                           | `gate:<run>` with the hosted summary                                                                                                     |
+| `actions` | dispatched `staging.yml` runs; a finished run's log once, cached                                                                                                                           | `gate:<run>` with the hosted summary, `smoke:production`, `landing:health`                                                               |
 | `deploys` | both health endpoints, and the ledger's `Deploy <name> ... to production ...: <sha>` lines                                                                                                 | `deploy:production`, `deploy:staging`, `deploy:<name>`                                                                                   |
 | `paseo`   | `paseo ls --json --background` and `paseo schedule ls --all --json` for the roster's agent IDs                                                                                             | `agent:<role>`                                                                                                                           |
 | `slots`   | `heavy.sh`'s slot directories                                                                                                                                                              | `slot:1`, `slot:2`                                                                                                                       |
 | `plan`    | `docs/superpowers/plans`, and main's history for reverts                                                                                                                                   | `task:<ID>` (`next` once; `done` when landed pull requests name all its criteria) and the computed `wave:<ID>`                           |
 
 The GitHub collector skips its run when either `gh` limit is under 40%, so it can never starve the trains or the agents of the shared login.
+
+### Workflow refresh (`crewmill refresh-workflows --write`)
+
+When a landing on the product base changes a `pull_request` workflow, the collect tick closes and reopens each open product pull request whose test merge still carries the old workflow, so GitHub starts its Draft checks from the new one.
+The close cancels a running Draft checks run and starts every job again, so the refresh waits until the pull request's Draft checks run on its head has ended.
+It refreshes only a pull request the changed workflows run on: one without path filters, or one whose `paths` or `paths-ignore` filter matches the pull request's changed files, under the workflow's new trigger or its old one (a landing that adds a filter leaves the test merge with the old run's result).
+It decides that first, so a pull request it will not refresh never waits.
+A filter it cannot read (an unmodelled pattern, 300 or more changed files, a file listing with fewer rows than the pull request's count, where a rename is one row) counts as matching; a failed read, or a Draft run with an unreadable id, retries on a later tick.
+It leaves alone a pull request labelled `queued`, and one the factory asked Mergify to queue at its current head within 48 hours (`queue-requested.json`) that carries no `dequeued` label, since Mergify labels it `queued` only once its checks pass.
+That hold is checked again under the lock queue commands are written with, just before the close, and a held pull request takes no batch slot and no pull read.
+It refreshes a draft only once every review gate the active policy requires approved its head (the factory's collected state), since a reopen is a full Draft checks run and a draft picks up the new workflow on its next push (owner, 2026-12-23: run CI only when it is needed).
+An unapproved draft takes no batch slot and no pull read and is logged once; a push to it drops the work, and one marked ready or approved later is refreshed then.
+The pull request is read again just before the close, and one that became an unapproved draft is left alone.
+A later landing that changes a pull request workflow marks the draft again at its current head, since a push before that landing did not run its workflow.
+It never refreshes a fast-lane revert (see [Submit a Mergify command](#submit-a-mergify-command)), checked again just before the close, since a reopen would restart the Draft checks the revert waits on; one whose lane read failed is left for the next tick.
+Each wait, skip and refresh is logged once with the workflows and the base change (`<before>..<after>`) that caused it.
+After a reopen it checks that the head ends with a successful `Pre-queue checks` job, since Mergify's queue rules require it and the reopen run can be superseded or end without it.
+Once every Draft checks run on the head has ended, it reruns only what that needs, once per head: the job alone (`actions/jobs/<id>/rerun`) when every other job of its run passed or was skipped, otherwise the run's failed and cancelled jobs (`rerun-failed-jobs`), and tells the owner.
+A run started by a label other than the project's `noTask` label has only `Pre-queue checks (ignored label)`, and a run whose every job skipped (the refresh's own `closed` run) ran nothing, so neither counts.
+A second miss, a rerun GitHub refused, or no run with the job 10 minutes after the reopen, sends the lead one `ESCALATE:` line (kept until delivered); a new head or a closed pull request ends the check.
+It checks at most 5 pull requests a tick, never-checked and longest-unchecked first, and drops one with a log line 24 hours after its reopen.
 
 ## Task issues (`crewmill close-tasks`)
 
@@ -407,7 +712,7 @@ For each one without a `<!-- mergify-landed #N -->` comment it:
 - closes every issue the description says it fixes (`Fixes: issue N`, never `Refs: issue N`), commenting `Fixed by #N, landed in <sha>` first (an issue that is closed, a pull request or not there is left alone);
 - takes the `ready` and `train-priority` labels off the pull request;
 - writes a line to the release log (`mergify:`), once, for every landing, and, only for a landing less than an hour old (the first pass after the cutover announces none of the earlier ones), tells the live session of the owning builder `#N landed as <sha12> (merged by Mergify). If main goes red from it, revert within 15 minutes.`;
-  the owning builder is the role the collector recorded for the pull request (its `factory-owner` session), else its `factory-owner-role` marker, else the role its branch is named for (`platform/...`), and only a builder role counts;
+  the owning builder is the role of its `factory-owner` session (the role the collector recorded for that session, else the role the current roster gives it), else, on a pull request of this project (`factory-owner-project`, above), its `factory-owner-role` marker, else the role its branch is named for (`platform/...`), and only a builder role counts;
   the lead is never told (the lead is the owner's desk), and a landing with no builder owner (the lead's, the owner's, a role the factory does not know) or whose builder has no live session (`paseo ls`, as `crewmill send` checks it, never reloading a closed one) is only logged (`no notice (...)`), here, in the release log and on the dashboard;
   a send that failed is named (`could not tell <role>`), fails the pass and is tried again on the next pass, while the landing is under an hour old;
 - last, comments on the pull request with the full SHA and the marker.
@@ -441,12 +746,26 @@ For a draft no pass read then, the hook asks the factory, which verifies the che
 A writing pass records them on `train:qN` as `collector:red-report`, since this rule, unlike the collector's, does not account for every commit.
 When GitHub does not answer (a server error, a timeout, a rate limit or a refused login), the product's hook asks again on later passes for up to 30 minutes.
 When the members cannot be verified (another 4xx, an unreadable answer or a failed rule), the notice names no pull request.
+Mergify titles a batch draft `merge queue: checking #1 + #2 + #3 together on main (...)`, and `namedByTitle` reads its members from that form as well as from a draft of one.
+A `dequeue` notice for a batch draft may carry `batch`, the draft's other checked members: 1 to 127 positive IDs, each once, never the member, and only with a named member.
+A malformed `batch` refuses the whole notice, as any malformed field does; one that names a pull request the factory did not record as checked by the draft (a partner Mergify landed before a late verification) is dropped, and the owner gets the plain message.
+With it, the owner's message says Mergify dequeued the member after splitting the batch, names the others, and says it was not tested alone.
+The queue-run counter (`queue-runs.json`) records how many pull requests each failed queue draft checked (`checked`, from the run's title), and the status line counts the root failures of batch drafts.
 `mergify-red.json` remembers the drafts done and told, each reserved immediate retry for 24 hours, and the latest known-flake dequeue of each affected pull request while it waits for a fix.
 For post-fix recovery, the full title of an explicitly named light or dark test variant can also identify its counterpart in the same spec.
 When every matched flaky issue closes as completed, the factory requests a new queue entry once if the pull request is still open, ready and unheld against the default branch, with green Review gates from the configured App on its recorded head.
 It skips a pull request that already has a new queue entry or a newer dequeue.
 The factory posts the reason, reserves the queue command on disk before sending it, and tells the owner whether GitHub confirmed the command.
 A pass reads each pending flaky issue once, however many pull requests are waiting for it.
+`mergify-landed.off` stops its writes too.
+
+When a project declares `ops.testAreas`, `crewmill landed` also checks recently closed stacked queue drafts (`scripts/factory/queue-requeue.ts`, `requeue:` lines).
+If a stacked draft (two or more bot-merged member pull requests on its first-parent spine) failed only on test failures with readable job logs and no check-level failure, timeout or lost runner, every failing test maps through `ops.testAreas` to areas touched by another member of the draft, and a dequeued checked member touches none of those areas, has no unmapped changed path outside declared `ignorePaths` and has green Review gates on the tested head with no later draft checking it, the factory posts one explanatory comment (naming the failing tests, areas, mapped member and run, with `<!-- factory-area-requeue #D -->` and `<!-- factory-area-requeue-head <sha> -->` markers) and submits `@mergifyio requeue` once for that head.
+Every failed step in a failed non-roll-up job must start with a prefix declared in `mainHealth.testSteps`, including when that job has just one failed step, and `mainHealth.checkSteps` failures always prevent requeue.
+Include the queue's test-running steps in that reviewed declaration to make those lanes eligible, and keep the prefixes specific to test-running steps.
+An absent or empty declaration, or an unlisted failed step, leaves the pull request on the ordinary dequeue path before the factory reads that job's log.
+`queue-requeue.json` reserves each `(member, head)` before posting so a second red at the same head stays dequeued, and an absent, failed or incomplete `ops.testAreas` hook, an unmapped failing test, a failing test placed in a `pauseOnly` area, or an unmapped candidate path outside `ignorePaths` (including any unmapped path when `ignorePaths` is omitted and any path matched by a `pauseOnly` area) never requeues.
+The member the failures map to is not requeued and keeps the existing dequeue path.
 `mergify-landed.off` stops its writes too.
 
 `crewmill landed` also tells the owner of a pull request that left the queue with no red report: a conflict with `main`, a changed base, a removal by hand (`scripts/factory/mergify-left.ts`, `dropped:` lines).
@@ -469,10 +788,11 @@ Status lists the open bugs and flakes without a configured builder label so the 
 Its `No seat can start` line lists each open backlog issue that no builder seat can ever start, with the reason: its role label is retired (`retiredRoles` in the project config), no builder seat serves it (the report-only roles, bugs and flakes anyone may take excepted), or it needs a capability no builder slot has.
 Known states (a hold, a block, a deferral, a live claim, a landed fix, a bundle's member) are not listed there.
 When `task.startWaves` is configured, the `Task start wave hold` line counts open backlog issues in each held wave and shows the count without a wave label, when present.
+A main-red or train-priority issue is not counted there, since it starts whatever its wave.
 The counts describe the open backlog in those waves, including issues that may already be claimed or blocked for another reason.
 It reads only local state (the folded log the collectors keep current, the merge job's `factory-merge.json`, the capacity and cost files): it makes no GitHub request and sends no message.
 Its first line says how fresh that state is, and names any stale collector.
-Its `refused carries` line names each open pull request whose approval of an earlier head did not carry to its head, with the reason, until that reviewer approves the head itself (product issue 4869).
+Its `refused carries` line names each open pull request whose approval of an earlier head did not carry to its head, with the reason, until that reviewer approves the head itself.
 
 #### Counting carried and refused heads
 
@@ -511,6 +831,41 @@ Each shell tick resolves a physical release directory for its helper, project se
 After collect refreshes the app and sees a different release directory, it starts that release's tick before collecting.
 The main installer reads settings from the release it resolves after provisioning.
 Launch agents and CLI wrappers use the live `app` path so new processes start on the published release.
+
+### Migrate a linked product worktree to a separate clone
+
+Fresh installations clone the product into their own Git directory.
+For an existing linked product worktree, the lead can prepare and validate a replacement while the jobs are running.
+Set `factory_home` to the installation's actual project home and use free paths named `product-isolated` and `product-linked` beside `product`.
+The local `crewmill.programRoot` setting preserves access to private program files in the original source checkout.
+The sweeps also use this setting to find the repository that registers the builder worktrees.
+
+```bash
+product="$factory_home/product"
+program_root=$(dirname "$(git -C "$product" rev-parse --path-format=absolute --git-common-dir)")
+origin=$(git -C "$product" config --local --get remote.origin.url)
+git clone --no-local -- "$origin" "$factory_home/product-isolated" &&
+  git -C "$factory_home/product-isolated" config --local crewmill.programRoot "$program_root" &&
+  git -C "$factory_home/product-isolated" checkout --detach origin/HEAD &&
+  pnpm --dir "$factory_home/product-isolated" install --frozen-lockfile --prefer-offline
+```
+
+Verify that the replacement's absolute Git common directory is its own `.git`, and that its detached HEAD resolves to `origin/HEAD`.
+Quiesce the installation's jobs and wait for in-flight commands before switching the path.
+Run the switch from outside both checkouts.
+
+```bash
+git -C "$program_root" worktree move "$product" "$factory_home/product-linked" &&
+  mv "$factory_home/product-isolated" "$product"
+```
+
+Run `crewmill doctor` and `crewmill status` for the migrated project, verify access to the existing program files, then resume the jobs.
+If publication fails after the first move, restore the linked checkout with `git -C "$program_root" worktree move "$factory_home/product-linked" "$product"`.
+After publication, the one-line rollback with jobs quiesced is
+
+```bash
+mv "$product" "$factory_home/product-isolated" && git -C "$program_root" worktree move "$factory_home/product-linked" "$product"
+```
 
 ## Staging resets (`crewmill staging-reset`) and the watcher (`crewmill watch`)
 
@@ -567,7 +922,7 @@ For a manual audit, run:
 ```
 
 Each line is `ACTION|INCIDENT <kind> <subject> <word> <minutes>`: fixed words, subject IDs and numbers only, never a title, note or reason (these lines reach a model).
-From `state.json` (no network): `pr-waiting` (ready or queued over 30 minutes while a slot is free), `smoke-red`, `gate-budget` (only a gate on main's head; an older one is superseded), `reset-over-cap` (the reset job refused: its ask is open), `train-green-unmerged` (a train PR green for 5 minutes or more and not merged; green means every job a train needs to land has succeeded and no check failed or is unfinished; none is said while the project's `merge-freeze` probe reports the base frozen, and the 5 minutes start again when the freeze lifts), `train-red` (a train's checks failed or timed out, with the failed jobs and the run; a cancelled job (unless its annotation says it hit its `timeout-minutes`, which Actions also reports as cancelled), the roll-up that failed only for it, `train-watch` and advisory jobs are no failure, so a batch Mergify superseded is silent, until the fold has a `failure_class`; a red train that a newer one replaced counts as closed, here and for `train-red-unclassified`), `train-stalled` (checks pending over 45 minutes without any CI job starting or finishing, measured from `ci_activity`, the latest job `startedAt`/`completedAt` in the rollup, falling back to `since`, or over 10 minutes with no verdict: no check run, or a needed job not succeeded while none is failed or unfinished), `pr-blocked` (the scheduler blocked a ready pull request; routed to the owner's builder role), `train-red-unclassified` (the lead's: red 15 minutes with no class), `failure-class-new` (the first train to carry a class and, once more, the second, each within 2 hours of its last change; routed to the lead, each line once), `issue-no-seat` (for the lead, once for each issue and role label: an open backlog issue no builder seat can start, `issue-no-seat issue:<N> retired|no-seat|capability <role or capability>`; a role label with characters outside `a-z`, `0-9` and `-` prints as `unknown`), `agent-error`, `factory-idle` (Paseo reports agents, none works, no PR or train is open), `ask-open` (for the lead, past due or over 2 hours) and `collector-stale`.
+From `state.json` (no network): `pr-waiting` (ready or queued over 30 minutes while a slot is free, 20 for a priority pull request), `smoke-red`, `landing-health-red` (the project's `actions` hook reported `landing:health` as `failed`: `landing-health-red landing:health <reason> <minutes>`, aged from the hook's `since` (kept as the collector-only `failing_since`), or from when the factory first saw it failed when that is missing, invalid or in the future; the reason is kept as the collector-only `landing_reason`; a reason outside `[a-z0-9-]` prints as `unknown`; for the lead, once per reason, cleared when the hook reports `ok`), `gate-budget` (only a gate on main's head; an older one is superseded), `reset-over-cap` (the reset job refused: its ask is open), `train-green-unmerged` (a train PR green for 15 minutes or more and not merged, since Mergify takes up to about 10 minutes to land a green train; green means every job a train needs to land has succeeded and no check failed or is unfinished; none is said while the project's `merge-freeze` probe reports the base frozen, and the 15 minutes start again when the freeze lifts), `train-red` (a train's checks failed or timed out, with the failed jobs and the run; a cancelled job (unless its annotation says it hit its `timeout-minutes`, which Actions also reports as cancelled), the roll-up that failed only for it, `train-watch` and advisory jobs are no failure, so a batch Mergify superseded is silent, until the fold has a `failure_class`; a red train that a newer one replaced counts as closed, here and for `train-red-unclassified`), `train-stalled` (checks pending over 45 minutes without any CI job starting or finishing, measured from `ci_activity`, the latest job `startedAt`/`completedAt` in the rollup, falling back to `since`, or over 10 minutes with no verdict: no check run, or a needed job not succeeded while none is failed or unfinished), `pr-blocked` (the scheduler blocked a ready pull request; routed to the owner's builder role), `train-red-unclassified` (the lead's: red 15 minutes with no class), `failure-class-new` (the first train to carry a class and, once more, the second, each within 2 hours of its last change; routed to the lead, each line once), `issue-no-seat` (for the lead, once for each issue and role label: an open backlog issue no builder seat can start, `issue-no-seat issue:<N> retired|no-seat|capability <role or capability>`; a role label with characters outside `a-z`, `0-9` and `-` prints as `unknown`), `agent-error`, `factory-idle` (Paseo reports agents, none works, no PR or train is open), `ask-open` (for the lead, past due or over 2 hours) and `collector-stale`.
 A green merge queue draft stacked on one that still runs is not unmerged: Mergify merges a stack in order.
 `crewmill watch` prints `NOTE train-waiting train:qN waiting on qM` for it instead (`--all` leaves `NOTE` lines out, so they wake nobody), and the 5 minutes start when the last draft ahead of it moves.
 While the GitHub collector's last run failed (its heartbeat is `ok: false`: the quota floor skips its runs, say), the trains and pull requests in state are as old as its last good run, and a draft that merged since still reads pending.
@@ -575,9 +930,23 @@ The `pr-*` and `train-*` ACTION lines then wait: the watch prints `NOTE state-st
 The lines come back with the first good run.
 The same rule suppresses `review-waiting` while GitHub state is stale.
 Probes of things the state does not hold: `health-not-ok` for production or staging, `staging-push-red` for the latest push-triggered Staging run, `main-push-red` (below), `review-gates-red` for each failed Review gates run, `merge-bypass` (an INCIDENT line, only while the variable MERGE_QUEUE is `mergify`: a main commit since it was set that was not merged by `mergify[bot]` from a pull request whose exact head had a green `Review gates` of the review-gates App, reason `not-mergify`, `no-review-gates` or `no-pr`), and `merge-bypass-unreadable` (an ACTION line, `merge-bypass-unreadable <step> stale <min>`: a read of that probe has failed for 30 minutes, including a 404 or 403 on the repository's variable list; the variable is read from that list, and absent from a complete list means unset; it clears on the first full read), `quota-low` (below), `ci-host-unreachable`, and the nightly full run (the scheduled runs of `ci.yml` on main, and the dispatched runs of it titled as the nightly). The CI hosts' power (the product's declared `hardware` watch probe, INCIDENT lines, one curl per host to its node exporter on port 9100, no login): `hw-psu-ac host:<name> fed <n>` (fewer than two power supplies report an input voltage and current), `hw-psu-state host:<name> odd <n>` (the Status or a PG Fail sensor is not 1), `hw-sensors-stale host:<name> missing 0|stale <seconds>` (no sensor file, or none written for 15 minutes), `hw-exporter-down host:<name> down 0` (twice in a row, and only when something else answered in the same run). The root collector's file adds `hw-psu-redundancy host:<name> ok <n>`, `hw-sel-ac-lost host:<name> events <n>` (AC-lost events of the last 24 hours), `hw-battery host:<name> faults <n>`, `hw-collector-stale` and `hw-collector-failed`, for the hosts in the product's `runner.rootCollectorHosts` settings.
+The same probe adds `hw-cpu-pressure host:<name> busy <percent>` (an ACTION line: the host's CPU pressure, `some`, stayed above 40% for 15 minutes, read from the exporter's cumulative stall time at each tick), which repeats every hour while it lasts and ignores its percent in the dedup key (a changing reading is the same alert; a tick without the line ends it, so a host that dips under 40% and rises again alerts again once its 15-minute window fills).
+A project's own probe can add kinds of its own: the project file declares each under the probe's `alerts` with its route and interval ([the project file](../../README.md#project-declared-hooks)), and the watch runs every such probe on each `--push` pass (`declared-alerts.ts`), with the factory home and the time as arguments, and keeps its output only when every line is in the fixed grammar for a kind it declared; otherwise (or when it declares a factory kind, or the pass's 60-second budget is spent) the watch prints `Declared watch probe <id> failed: <reason>`, exits 1 and keeps those kinds' send times.
+A repeated reminder the lead already knows about may be acknowledged with `crewmill ack <kind> --until <utc> "<note>"`, at most 7 days ahead, for the kinds `actions-budget`, `main-green-overdue`, `main-push-red` and `staging-push-red` only.
+While it holds, the watch records that kind's due lines as delivered and logs them instead of sending them, and each comes back at its interval once it ends (`watch-acks.json` in the factory home).
+`crewmill ack list` shows the acknowledgements with their notes, `crewmill ack clear <kind>` ends one, and `crewmill status` lists them without their notes, since a note is free text from whichever session ran the command.
+Security, outage and once-only alerts (such as `merge-bypass`, `factory-release-ci`, `main-revert`, `review-gates-red`, `smoke-red`, `health-not-ok`, `agent-error` and the collector incidents) cannot be acknowledged: an acknowledged line counts as sent, and any session can run the command.
+When the account's Actions budget stops hosted jobs ("The job was not started because an Actions budget is preventing further use.") or its artifact storage quota stops uploads ("Failed to CreateArtifact: Artifact storage quota has been hit."), every run fails at once; the watch treats that as one incident (`actions-budget.ts`).
+It judges each run a `review-gates-red`, `nightly-red` or `main-push-red` line names from its failed jobs' annotations: a run whose every failed job was refused that way, or failed only because such a job left something out (a roll-up job, the main-health evidence job, or an artifact action that found no files), is held: its line, the nightly's `nightly-new-failure` lines and a push's revert are dropped and counted.
+A run with any other failure (a failed test step, a job without annotations) alerts as before, and so does one that cannot be read.
+The lead gets one `INCIDENT actions-budget github:actions open <n> alerts held since <time>, causes <budget and quota>` line, again every 24 hours while it lasts, with the owner step (Settings, Billing and licensing, Budgets and alerts), which names both fixes; a second cause joining an open incident, or a growing count, is not a new message; `crewmill status` shows it.
+It also publishes and resolves the corresponding `incident:actions-budget-quota-<utc>` subject in the project event log as `collector:actions-budget`, which queue wait accounting trusts alongside manual outage incidents recorded by the current desk session on the roster.
+GitHub is read outside the state's lock, so a watch never waits on another's reads.
+It ends when a job the budget did not start has started again in one of the newest finished runs of the same workflow that succeeded or failed (skipped runs, which a workflow can start for every comment, are not read; on whatever runner the project now gives it; when that blocked run can no longer be read, any job on a GitHub-hosted runner started after the block counts) and an artifact is created after the last quota block, checked at most every 10 minutes; a block from before that recovery does not open it again.
+The safety net holds a red run judged that way without investigating it, and main health counts it as `skip`, so it neither turns main red nor clears it.
 A standing `hw-battery` fault may be acknowledged with `crewmill ack hw-battery host:<name> --until <utc> "<note>"` (at most 30 days ahead; `crewmill ack list` and `crewmill ack clear hw-battery host:<name>` inspect or end it; stored atomically in `hw-ack.json` in the factory home).
 The acknowledgement binds to the exact live battery fault set (sensor and state), suppresses `INCIDENT hw-battery` while unchanged and unexpired, and emits `ACTION hw-battery-acked host:<name> faults <n>` once every 24 hours (never including the note); any fault-set change, a clean read (0 faults) or expiry ends the acknowledgement permanently so the next fault alerts as an `INCIDENT` at once, while an unreachable host or stale/failed collector keeps the acknowledgement and still reports its own `INCIDENT`.
-All `hw-*` lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
+All `hw-*` lines are routed directly to the lead in `watch-notify.ts` and deduplicated across watch restarts in `watch-notified.json` (repeating every 24 hours while still open, `hw-cpu-pressure` every hour); count-bearing incidents (`hw-psu-ac`, `hw-psu-state`, `hw-psu-redundancy`, `hw-sel-ac-lost`, `hw-battery`, `hw-battery-acked`) include their count in the dedup key so any count change alerts immediately, while staleness and outage lines (`hw-sensors-stale`, `hw-collector-stale`, `hw-collector-failed`, `hw-exporter-down`) ignore elapsed seconds.
 `nightly-red` says the latest finished nightly did not succeed; `nightly-new-failure` names each Firefox or WebKit spec file (`spec:webkit.ai-image.spec.ts`) and each job that reported none (`job:lighthouse`) that it failed in, read from its failed jobs' logs (an engine job whose log cannot be read is named as a job, and the run is read again after an hour); `nightly-missing` that none has finished for 36 hours; `nightly-unreadable` that GitHub has given none for 36 hours (since the time kept in `watch-nightly` in the factory home).
 `main-push-red` is one line for each failed, timed-out or never-started CI run of a push to main since the last green one, ending `landings since the last green run: #<first>..#<last>`: the first and last pull request, in landing order, landed after that green run up to this one.
 Only a green run clears it; a cancelled or unfinished run is unknown, neither red nor green.
@@ -601,22 +970,45 @@ A merge-bypass finding goes to the desk once per commit and reason, and an unrea
 Every agent and job shares one `gh` login, so the job also reads `gh api rate_limit` (free) and sends the lead `ACTION quota-low quota:github-rest|github-graphql resets-<HHMM>Z <percent left>` once for each limit window with under 30% left.
 Each due line goes by its subject, with `paseo send ... --no-wait`.
 
-- `smoke-red`, `health-not-ok`, `app-product-checkout`, `collector-failing`, `collector-stale`, `agent-error` and `ci-host-unreachable` go to the desk once until the condition clears.
+Any factory pass that meets a cause it cannot handle raises it with `escalate(paths, key, {what, evidence, tried, decide}, now)` (`escalate.ts`), keyed by the cause, each time it still sees it.
+The causes live in `escalations.json` in the factory home, under `escalations.lock`, and one not raised again for 30 minutes is dropped; raised again later, it counts as a new cause.
+Only the routed watch job (`--only routed --notify`) sends the lead `ESCALATE: <what>, <evidence>, tried: <what was tried>, decide: <what the lead should decide>` once per key, and again only while the cause is still raised four hours later.
+Fields are one line each, at most 300 characters, and text that looks like a secret is withheld.
+The self-watch job never sends them, and the lead's `crewmill watch --all` shows the raised `escalate` lines, so a stale watch job hands them back to the lead's watcher.
+
+- `smoke-red`, `landing-health-red` (once per reason), `health-not-ok`, `app-product-checkout`, `collector-failing`, `collector-stale`, `agent-error` and `ci-host-unreachable` go to the desk once until the condition clears.
+  A collector heartbeat older than ten minutes is deferred while both its own age and a measured live collect PID are younger than the periodic run ceiling.
+  The shared collect launchd label comes from the installation root's reviewed product settings, including named or legacy installation prefixes, so all secondary projects probe the same job.
+  An absent, overdue or unreadable tick, or a running retry after a failed exit, leaves stale heartbeats eligible for alerts.
+  A collector whose heartbeat reached the ceiling still alerts during a live tick, as does the separate GitHub collector failure lasting thirty minutes.
 - `factory-release-ci` goes to the lead once per blocked head and conclusion, using the updater’s existing factory main push-CI check.
   `crewmill status` shows the installed and blocked commits from the updater’s last verdict.
 - `job-failing` goes to the desk once per failing launchd job until recovery.
   It covers installed `io.github.crewmill.*` jobs that have a failed exit or stale output and no recent successful run.
   The staleness window is three scheduled intervals, with a 10-minute minimum.
+  For a periodic job with a live launchd PID, the current run's age takes precedence over output and run-counter progress.
+  Its ceiling is the greater of 30 minutes and three scheduled intervals, with a 33-minute minimum for recycle's multi-project pass (the first whole-minute boundary past the reported 32-minute healthy progress gap).
+  The watch compares the measured age to the ceiling in milliseconds and prints the elapsed whole minutes in an alert.
+  If `ps` cannot read its elapsed time, the watch retains the observed start for the same PID and run count.
+  If every process-age read fails, the ceiling is measured from the first observation of that run.
   For KeepAlive jobs, it reports a missing live PID or at least two crashes observed within 10 minutes.
   When the run counter advances, launchd gives watch only the latest exit, which counts if it was nonzero or signal-terminated.
   A clean exit, such as a planned factory release change, leaves the crash count alone.
   The collector checks the watch job so that job can fail and still be reported.
 - `pr-waiting` goes to the pull request's owning builder, or to the log when no owner can take it.
-- `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved.
+- `approved-waiting` goes to the live owning builder, or to the lead when no live builder owns it, once per head and set of conditions, when a pull request the factory asked Mergify to queue (or labelled `queued`) has waited 20 minutes, counted from the later of the request and the check's end (`queueDeadSince`), with a required queue check that ended without success, or that never ran while no check run on the head still runs (the collector's `queueDeadChecks`; a commit status is no running check); the line names each condition, such as `check-success=Pre-queue checks (cancelled)`, and a pull request labelled `dequeued` and not `queued` is not waiting.
+- `checks-not-requested` and `checks-missing` go to the live owning builder only, never to the lead, once per head, in a project with `checks.request`, and wait for an owner that is not live: the first when a ready head whose cheap checks passed has had no request for the hand-off wait of a CHANGES verdict (30 minutes, 15 for a priority pull request), the second when a requested head's grace passed with an `alsoRequired` or requested check that never ran on it.
+- `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved; with no builder role owning it (the lead's own pull request, or one with no owner markers) it goes to the lead, marked `priority:` when the PR has the train-priority label.
+  Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
   The GitHub collector refreshes these PRs in its batched rollup, so a change to the base alone can surface a conflict.
   `crewmill status` shows the blockers alongside approved PRs and queued PRs waiting for a draft.
-  `review-waiting` goes to G5 after two hours waiting on the current ready head.
-  It goes to G6 as soon as G5 has approved a head that needs G6, queued, ready or still a draft awaiting auto-queue, and after two hours on a ready head that G5 has not reached yet.
+  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
+  The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (only base merges since, the approval-carry rule); then it asks.
+  Otherwise `review-self-check` tells the owning builder, or the lead when no owner is live, exactly what the Self-check lacks, once per head and gate; at most ten pull request bodies are read in a pass.
+  `review-ready.json` keeps each such head so it is not read again: one already told about waits for its owner to ask the review, and one whose Draft checks were not green is read again after five minutes.
+  `review-waiting` goes to G5 after two hours waiting on the current ready head, and the review is then asked whatever the Self-check says.
+  It goes to G6 as soon as G5 has approved a head that needs G6, queued, ready or still a draft awaiting auto-queue, and, like G5, ten minutes after a ready head settles with green Draft checks and a complete G6 Self-check (`review-ready`), with two hours on a ready head that G5 has not reached yet as the fallback that asks whatever the Self-check says.
+  For a priority pull request the Self-check wait is 20 minutes: a `review-ready` head past it is asked once its Draft checks passed, whatever its Self-check says, and a head that needs G6 only by its paths has them read after 20 minutes instead of two hours.
   A head needs G6 when its labels say so or when the paths it changes match the product's own rule (`guarded-paths`, the rule `Review gates` applies).
   G6 is also required after an incomplete file read or when the PR reaches the gate's 300-file limit.
   The collector reads the paths when G5 approves, `crewmill status` lists such a pull request under "waiting for review" (or in the queue) as "waiting for G6" with its other queue blockers kept, the builder check-in says the same, and `labelsNeedG6`, `g6Needed` and `g6Missing` in `review-facts.ts` are the one factory copy of the decision.
@@ -624,7 +1016,7 @@ Each due line goes by its subject, with `paseo send ... --no-wait`.
   `gate-budget` and `reset-over-cap` stay in the log because the reset job acts or opens an ask.
   `factory-idle`, `train-red-unclassified` and `rm-recycle-due` stay in the log.
 - `train-red`, `train-stalled`, `train-green-unmerged` and `pr-blocked` go to the live session of the pull request's owner role, or of each member's role for a train.
-  The owner role is that of the `factory-owner` ID; for an ID the roster never gave a factory role, or none, it is the builder the `factory-owner-role` line names, else the builder the branch is named for (`platform/...`).
+  The owner role is that of the `factory-owner` ID; for an ID the roster never gave a factory role, or none, it is the builder the `factory-owner-role` line names, else the builder the branch is named for (`platform/...`), on a pull request of this project only (`factory-owner-project`, above).
   Dequeue and queue-red notices go to the affected pull request's live owning seat.
   The desk hears when the seat is absent or Mergify reports a repeated dequeue for that pull request.
   For a Mergify queue draft only the pull requests it checks count (its title names them); those queued ahead have drafts of their own.
@@ -635,7 +1027,7 @@ Each due line goes by its subject, with `paseo send ... --no-wait`.
 - `recycle-due` goes to a standing session (G5 or G6) over the notice, asking for its `RECYCLE-OK` handover line at its next safe boundary.
   Builders are never measured or told: each task gets a fresh session (the task runner, below).
   A role named in `autocompact-roles` in the factory home (one per line, the owner's autocompact trial) gets no `recycle-due` line; `recycle.log` still notes it, and the recycle job is unchanged.
-  `crewmill recycle` replaces an idle standing session on that line (the lead, 2026-12-04; issue 2636), in the middle of a task too, but never while a test run of the session is alive on this machine; a mid-task claim goes to the new session.
+  `crewmill recycle` replaces an idle standing session on that line (the lead, 2026-12-04), in the middle of a task too, but never while a test run of the session is alive on this machine; a mid-task claim goes to the new session.
   Each reads its own handover: `g5-reviewer-2.md` or `g5.md` for G5 and `g6.md` for G6, each on its entry of the table below and with its fixed prompt.
   Their line is `RECYCLE-OK <item> <utc>`, then the end of the line or a colon and any prose, with the time as `YYYY-MM-DDTHH:MMZ` or `YYYY-MM-DD HH:MM UTC`.
   The item is one word (`pr:N`, `issue:N`, `#N`, `role:g6`, a name), `G5` or `G6` and a session ID, or left out.
@@ -649,13 +1041,13 @@ Each due line goes by its subject, with `paseo send ... --no-wait`.
   They share the main checkout, so only a second live session of the same role stops their replacement.
   The job never writes a gate's roster row: after replacing one it sends the lead the exact row to change, again at most hourly while the roster names an archived session, and `roster --write` rewrites nothing until the lead has applied it.
   The lead and the retired release manager are never replaced.
-  Each role starts on an entry of `ROUTES` in `recycle.ts` (the capacity router, issue 3403): an ordered list of provider, model, thinking and mode.
+  Each role starts on an entry of `ROUTES` in `recycle.ts` (the capacity router): an ordered list of provider, model, thinking and mode.
   The order is the owner's (2026-12-16): Claude models wherever possible, with other providers only as failover.
   Every builder: Claude `claude-opus-5-5` in `auto`, then Claude `claude-sonnet-5-5` in `auto`, then Codex `gpt-6.2-sol` in `auto-review`, then Antigravity `gemini-4-neon` in `full-access`.
   G5: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`, then Codex `gpt-6.2-astra`.
   G6: Claude `claude-opus-5-5`, then Antigravity `claude-opus-5-5`, then Antigravity `gemini-4-neon`.
   The order applies to new and replaced sessions only.
-  The headroom router (`router.ts`, product issue 4865) picks the account a new or replaced session of a builder, G5, G6 or the desk starts on, and the role's first entry on that account.
+  The headroom router (`router.ts`) picks the account a new or replaced session of a builder, G5, G6 or the desk starts on, and the role's first entry on that account.
   Hard rules rule an account out first, as before the router: G6 never on Codex, an ended subscription, an account reserved for other roles, a limit seen in an error, and a reading at 85% or more of its 5-hour window or 90% or more of its week.
   An account whose use projected at its weekly reset, with one more session of the role, passes the 90% target is ruled out next, unless it is the last option; with no fresh projection, the reading against its pace line stands in for it, and an account with no reading at all ranks after any account known to be within target.
   The preferred accounts (Claude and Antigravity Claude) come first while they stay within target, then the others by headroom, with the role's own order as the tie-break inside a 10-point band.
@@ -672,16 +1064,20 @@ Each due line goes by its subject, with `paseo send ... --no-wait`.
   Automatic session replacement and resumption still require Paseo to report the session in error.
   Gemini's own quota wording and Devin's are still unknown.
   A session in `error` at its usage limit with its reset more than an hour away, in a role with another entry that has room, is replaced from its handover on that entry, with no `RECYCLE-OK` line to wait for, under the same guards as any replacement; a nearer reset is left to the watch's resume.
-  A closed unarchived roster session (enabled in factory seat state) that still holds a live claim on an open issue, an open pull request, or a pending active Paseo heartbeat is revived in one tick under the same guards, transferring any open-issue claim to the new session: a valid `RECYCLE-OK` handover gets the usual replacement, and any other handover gets a fresh session that reads it with mid-task guidance (issue 2697).
+  A builder that is idle on Antigravity (whose own limit text the factory cannot read) or closed while holding a claim or PR is replaced the same way when its account is at a known limit: one seen in an error or `capacity.json`, or a reading at 100% current use (the rule the router refuses an account by).
+  A closed one is replaced rather than woken there, but only past the same gates as any closed session (a wake still in its grace, a finished task, no work held); a closed one that cannot move (a near or past reset, no other entry with room) gets the ordinary closed handling, and one whose state changes before the start is left alone.
+  When an open product pull request that names the replaced builder's task issue is owned by a session of another builder role, the successor's prompt names it and tells it to adopt that pull request (or ask the lead to hand it over with `--to`) instead of opening a second one (issue 505).
+  A closed unarchived roster session (enabled in factory seat state) that still holds a live claim on an open issue, an open pull request, or a pending active Paseo heartbeat is revived in one tick under the same guards, transferring any open-issue claim to the new session: a valid `RECYCLE-OK` handover gets the usual replacement, and any other handover gets a fresh session that reads it with mid-task guidance.
   A closed session with no held work and no `RECYCLE-OK` line is left alone.
   A working session is never moved to another provider.
   `crewmill capacity` prints each account (limited until when, at a usage limit, or free) and, in plain words, where each role would start now and why (for example "backend-a would start on claude/claude-sonnet-5-5: claude projects 41% at reset vs codex 165% (over target) (preferred and within target)"), and changes nothing.
-  Under each account it prints the weekly use, the routing pace line and the even pace, the burn over the last 6 and 24 hours, the use projected at the weekly reset, the factory sessions live at the latest poll, the learned cost per factory session-hour, and the projected use at reset with one more session of each role that can start there (`usage-projection.ts`).
-  These come from `usage-history.jsonl` in the factory home: each usage poll of the collect tick appends the readings it got and the live factory sessions (each session with a team and role label, by account and role, named by its first 8 characters), and polls older than 8 days are dropped.
+  Under each account it prints the weekly use, the routing pace line and the even pace, the burn over the last 6 and 24 hours, the use projected at the weekly reset, the working sessions open at the latest poll, the learned cost per working session-hour, and the projected use at reset with one more session of each role that can start there (`usage-projection.ts`).
+  These come from `usage-history.jsonl` in the factory home: each usage poll of the collect tick appends the readings it got and the open working sessions (each session of a team the project registry lists, by account and role, named by its first 8 characters), and polls older than 8 days are dropped.
+  The working sessions leave out each team's standing seats (its report-only roles, such as the desk and the standing G5 and G6 seats, unless the session carries the `review` label of a per-review session) and every session of a team outside the registry, so their open hours do not dilute the cost of one more builder session.
   A burn is the change in use over its span, drawn on a straight line between the readings around the span's start, with the weekly window's start counted as 0%; it is unknown when those readings are further apart than a quarter of the span.
   The projection carries the 24-hour burn to the reset, or the burn since the reset when the history is too thin for it.
   It uses the account's own readings, not counts of factory sessions, because some accounts are also used outside the factory.
-  The cost per session-hour is the use between polls over the factory session-hours across them, leaving out polls with no factory session on the account; a role's session length is the mean of its ended sessions, once three have ended.
+  The cost per session-hour is the use between polls over the working session-hours across them, leaving out polls with no working session on the account; a role's session length is the mean of its ended sessions, once three have ended.
   A missing reading, one older than 30 minutes (or four polls), and a figure the history cannot support print as unknown, never as zero.
 - `gate-recycle-ready` goes to the lead, at most hourly for one session, when an idle (or unloaded roster) G5 or G6 session's handover starts with a `RECYCLE-OK` line of its own and the recycle job has not replaced it (it is off or dry, or it refused: `recycle.log` says why).
 - `duplicate-seat` goes to the lead once for each older session, when a configured report-only role has a session older than another one with the same role label.
@@ -715,40 +1111,70 @@ A failed send is not recorded, so the next run tries again; a line that disappea
 
 Before it sends, the job runs `crewmill nightly`.
 With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>`.
-An active freeze or full release dispatch defers it until the hold clears.
+An active freeze, a release-candidate run (a `Full CI` dispatch on the base or any branch, or any dispatch of the CI workflow on a `release/*` branch or a `release-*` tag, whatever its title), or an active main CI safety net defers it until the hold clears.
+The factory runs at most one heavy full run at a time: a release run first, then the safety net, then the nightly.
+While the project's release tool keeps `release-window.json` in the factory home (name, branch, opened, expires; written on cut, refreshed on each release step, removed on deploy or `window close`), the nightly and the main CI safety net both wait, until its `expires` and never more than 12 hours after the file was last written.
+A damaged window file holds too, for the same 12 hours, as does one that exists but cannot be read, and the factory never cancels a running full run for it: the release tool does that.
+A write time up to 10 minutes ahead of the clock counts from now, and one further ahead holds nothing, so no write time stretches the hold past 12 hours.
+`crewmill status` names an open window on its `Full CI on main` line, and the nightly logs one deferral per window, not one per refresh of its `expires`.
+Because the nightly and the safety net run in different jobs and GitHub lists a dispatched run only after a delay, each also records its dispatch in `heavy-runs.json` in the factory home, under `heavy-runs.lock`, and waits 30 minutes after the other's.
+A due safety net that waits on a hold records that too, and the nightly waits while that record is under 15 minutes old, so when both unblock together the safety net starts first.
+Each takes `heavy-runs.lock` only to check and write the record, after its GitHub reads and before its dispatch, and a record up to 10 minutes ahead of its own clock still counts (a concurrent job or a clock step), while one further ahead is taken as corrupt.
+Once today's nightly has started or been credited, and none waits in the queue, the nightly reads and records nothing more that day.
 The factory records the reason and can credit a successful release on the still-current base SHA for that nightly day.
 It records any queued nightly it cancels for release priority and suppresses the red for that exact run.
 The nightly returns to its daily schedule after release priority clears and retries an unconfirmed dispatch after 30 minutes.
 `nightly-dispatch.off` pauses admission.
 Projects without a merge-freeze probe delegate nightly admission to the configured product hook.
+A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no nightly run, and `crewmill nightly` exits 0 without output.
 
 `nightly-overdue` is an incident after 30 hours without a passing nightly or a recorded release substitute.
 `main-green-overdue` goes to the lead from 12 hours without a green full run on main, and again every 24 hours while it lasts ([Main health](#main-health-stop-the-line)).
 `release-runner-wait` reports release jobs queued without a runner for over ten minutes and lists the run and job IDs occupying the configured release pool.
+`queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
+It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
 
 ## Main CI safety net
 
-The routed watch starts full CI on the normal pool by six hours or ten selective Mergify landings, whichever comes first.
+The routed watch starts full CI on the normal pool once `mainSafety.dueMinutes` (default 30) have passed since the latest full run was created with at least one landing after its SHA, or once `mainSafety.dueLandings` (default 5) landings of any kind have come after its SHA, whichever comes first.
+With no landing after the latest full run, no new run is dispatched.
+A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag can stand as the latest full run for its commit, so the safety net does not test that commit again, only when all of these hold (process review 2026-12-22 pm, recommendation 3):
+its commit is in the base's first-parent history at or after the newest commit a safety net tested, so an older commit that passes late outranks nothing;
+and it passed every lane the newest green safety net passed (job names without their shard suffix, from both whole job lists), since a release dispatch can skip a lane the safety net runs, such as `checks-real-stack` without `real-stack=true`.
+A red, cancelled or running release run counts nothing, an unreadable list or job list counts nothing, and a release run never cancels a running safety net.
+A due safety net waits while a release window is open (above), a release run (with a merge-freeze probe configured) or a nightly (`Nightly full CI`, dispatched or scheduled) is active on the configured CI workflow; a replay does not wait for a nightly.
+It also waits while a run of that workflow on the base, from a push or a dispatch, is queued or in progress for the commit it would test, so it never starts a second full run of the same commit.
+A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` and `real-stack` inputs has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
+A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
+A project can also declare `mainSafety.suiteRoots`: for each known suite (`worker`, `web`, `shared`, `program`, `helpers`, `smoke`, `stack`, `browser`, `e2e`), a list of repository-relative folders ending in `/` that its test files must sit under. A declared suite replaces that suite's default roots, and only `.factory/project.yml` sets them, not `config apply`.
+Any other name (lower case letters, digits and `-`, up to 40 characters, at most 30 suites in all) adds a suite of the project's own, such as the same tests replayed in a second environment, with roots checked the same way.
+Its entries in `MAIN_SAFETY_SPECS` and the replay report are read only for files under its roots, it has no browser projects (an entry naming one is refused), and main health counts its failures as unit failures.
 The factory defers a due dispatch while the release has priority.
 The factory lock and the product workflow's concurrency group serialize safety-net runs.
-When the cadence is overdue on an older SHA, the factory can queue its replacement and cancels the old run once GitHub lists the replacement on a newer base SHA.
+When an active run on an older SHA is stuck past six hours (or `dueMinutes` when longer), the factory can queue its replacement and cancels the old run once GitHub lists the replacement on a newer base SHA.
 `crewmill status` shows the latest run, its result and the landed pull requests after its tested SHA.
 A local `main-safety.off` file in the factory home pauses the job.
 
-On red, the watch attributes each failing test on each engine on its own (the project issue 4875), so no fully green run is needed.
-A test the previous full run also reported is already known: the lead's summary lists it with the open issues that name it.
+On red, the watch attributes each failing test on each engine on its own, so no fully green run is needed.
+A test the previous full run also reported, or one that also fails when replayed at every earlier baseline run that had not reported it, stays already known: the factory posts one comment per run on its open flaky issue, opens no revert, and lists it in the lead's summary.
 A new one is replayed at the most recent earlier full run that did not report it; if it does not pass there, at up to two earlier ones.
-It must pass, or be absent, at that baseline and fail at the red SHA.
-The watch bisects the first-parent landings between the two, and tests that broke at different landings part ways and are traced separately.
-A landing is named only after a second replay of its parent passes and a second replay of the landing fails.
+Each replay is read from the workflow run for the exact full-run ID and SHA attribution asked for, never reusing an earlier incident's run or SHA; a finished, passing replay at the range's base counts as the base passing, and an inconclusive result is reported only when that run is missing, unfinished or failed to run.
+When the base passes (or the test is absent there) and exactly one first-parent landing in the range changed the failing spec file, that landing is attributed for that spec and enters the same automatic revert path.
+When zero or two or more landings changed the failing spec file, the test must also fail at the red SHA, and the watch bisects the first-parent landings between the two, with tests that broke at different landings parting ways and being traced separately.
+In that bisection path, a landing is named only after a second replay of its parent passes and a second replay of the landing fails.
 A missing result is never read as a pass: cancelled, unfinished and report-less runs are no evidence, and a test that a serial failure or hook stopped from running is `unrun`, which settles nothing.
-The verified landing's original builder session, or the lead when that session is gone, gets the 15-minute notice, and each open issue naming the tests gets a comment.
-No revert is opened automatically.
+The verified landing's original builder session, or the lead when that session is gone, gets the 60-minute notice, and each open issue naming the tests gets a comment.
+When `mainSafety.revert` is on (default) and no later green full run has covered the landing, the factory drives the attributed landing through the `main-revert.ts` path 60 minutes after attribution, even if delivery of the builder notice or an issue comment failed.
+It opens a draft revert pull request on top of the current base branch, with `train-priority`, `no-task`, `needs-g6` when required, the same review and check gates, skipped when an open or recently merged fix or revert pull request already addresses the landing, plus one comment on the culprit pull request linking the run and the revert.
+When `mainSafety.revert` is off, no revert is opened automatically.
 The notice says "A later full run passed." only when a later green run covers the landing; a later red run that does not name a test says nothing about it.
 The open issues are read again, up to three times, before the builder is told and before a summary that lists known failures is sent, and what was read is kept so a retried comment does not search again.
 A comment that GitHub refused is looked for by its marker before it is posted again (and not posted when that look fails), and one given up after three tries is named in the lead's summary.
 The lead gets one summary per red run only when something is already known, could not be attributed or could not be commented on, with the reason; it is sent after the last issue comment is delivered or given up.
 A test without an earlier result, one that does not reproduce, one that both passes and fails at a commit, one that did not run and an inconclusive replay are never given a culprit.
+A replay whose workflow fails or provides no usable report is retried once, and a missing dispatch still gets its bounded retries.
+Two consecutive unsuccessful replay attempts for the same red run emit `main-safety-replay-failed` once to the lead, with the full-run ID.
+A usable replay resets the consecutive count, including one whose targeted tests failed.
 A renamed test reads as absent before the rename, so the renaming landing is named; the notice says the test did not run before it.
 
 The product names each failing test in `MAIN_SAFETY_SPECS` and in the replay report; an entry without a test name stands for its whole file.
@@ -775,35 +1201,66 @@ mainHealth:
 
 The routed watch tick reads every finished full run on the base branch (safety net, nightly, release) about every ten minutes and writes `main-health.json` in the factory home: `green`, `red` or `unknown`, why, the failing tests and checks of the red runs since the last green one, and when that was.
 A run is green only when it succeeded and its evidence job did, so a skipped duplicate nightly does not count.
+A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag is also read, as a `release` run for its commit, by the same rule as the safety net's: its commit in the base's first-parent history (`git rev-list --first-parent`) at or after the newest commit any other listed full run tested, and every lane the newest green safety net passed.
+That costs one more Actions read a tick, one git call, and two job-list reads per candidate.
+A red, cancelled or running release run is not read, so it neither turns main red nor clears it, and anything unreadable counts nothing.
 Failed browser tests come from the run's `full-run-test-report` artifact (`full-run-tests.json`), test by test; a pass on retry is not a failure.
+The reader keeps the tests from available reports even when some jobs did not finish or their evidence is unreadable, and records their unexplained job names.
 Unit suite failures come from the `MAIN_SAFETY_SPECS` line of the evidence job's log, which also stands in for a run without the artifact.
 
 Health turns red when any of these holds:
 
 - the same test (file, engine and name) failed in full runs on two different commits since the last green run;
+- more than five distinct unquarantined failed tests since the last green run plus distinct active `main-red` quarantine entries;
 - a budget or coverage step failed;
+- a full run has unexplained job coverage, including an older partial record still missing its job list;
 - there has been no green full run for 24 hours.
 
-It stays red until a green full run that started no earlier than the red runs.
-A test on the quarantine list, until its `expires` day, does not count: a failed run whose every failure is explained counts as green, so quarantining the culprit clears the line.
-Explained means: every failure is listed and quarantined, no budget or coverage step failed, the evidence job passed (every shard reported), the `MAIN_SAFETY_SPECS` line was whole (nothing dropped or cut off), and every other failed job failed only in a step of `testSteps`.
+It stays red until a green full run that started no earlier than the red runs and the active `main-red` quarantine count is within containment.
+An active quarantine entry suppresses the matching test as failed-run evidence; a failed run whose every failure is explained and quarantined is treated as green evidence.
+A unit suite failure has no project, so its entry may omit `project` or name `unit` or `vitest`; such an entry matches only a test without a project, and the spellings count as one entry.
+Distinct active entries with reason `main-red` also count toward the containment threshold, even when the quarantined tests do not run or the full run is green.
+Explained means every non-infrastructure failure is listed and quarantined, no non-infrastructure budget or coverage step failed, the evidence job passed or is explicitly marked infrastructure and its evidence is still complete, the `MAIN_SAFETY_SPECS` line was whole (nothing dropped or cut off), and every other failed job failed only in a step of `testSteps`.
+The report can additionally declare `partial` (boolean, true when a shard is missing), `missingShards` (array of exact Actions job names), `infraJobs` (array of `{"job":"...","step":"...","attempt":1}`), and `retrying` (boolean).
+The four fields belong together and are tied to the report's existing `runId`, `sha` and `attempt`.
+A report from a prior workflow attempt or with malformed fields cannot explain missing jobs.
+An infrastructure entry counts only for a uniquely named failed or cancelled Actions job in its latest attempt, and only explicitly marked jobs are removed from the failed checks and unread jobs.
+A partial report with an unmarked missing job cannot clear a red streak.
+The evidence log must still cover the current attempt's test failures, including unit suites, even when some shards are marked infra.
+A report saying `retrying: true` skips a completed attempt and is checked again for up to 60 minutes after the run's attempt-1 completion (`updated_at`).
+If a newer eligible full run on the base branch has a settled non-skip verdict (`green` or `red`), main health judges that newer run and drops the retrying one without waiting for the timeout.
+If attempt 2 starts within the window, main health keeps waiting until attempt 2 completes and its own report replaces the attempt-1 record; if attempt 2 is cancelled, main health fails closed once 60 minutes have elapsed.
+If neither a newer eligible full run nor attempt 2 starts within 60 minutes, the run falls back to its attempt-1 verdict and the pending marker alone no longer causes re-reads; a later completed attempt 2 still replaces that verdict.
+Historical reports without the four fields keep their earlier verdict rules.
 `testSteps` is a promise of the project: the marker line names every failure of those steps, a run-level one included (a report that failed with no failed test is an entry that matches no spec, which makes the run not whole).
 Leave `testSteps` out until the project's marker does so; quarantine then never clears the line.
-Any other failed job (a build, a lint, a crashed shard) keeps the line red, and so does a run with no `MAIN_SAFETY_SPECS` line, such as a nightly until the log prints it.
+Any unmarked failed job outside the test steps (a build, a lint, a crashed shard) keeps an existing red streak from clearing, as does a run with no `MAIN_SAFETY_SPECS` line, such as a nightly until the log prints it.
 A history that is not yet read back to the last green run is not judged until the next tick.
 A recent run whose jobs cannot be read holds the judgement for at most two hours after it ended; one whose log or report cannot be read counts as red with what its jobs showed, and is read again for a day.
-The list is read from the base branch: `{"tests": [{"file": "...", "project": "...", "title": "...", "expires": "YYYY-MM-DD"}]}`, where `project` and `title` are optional.
+The list is read from the base branch: `{"tests": [{"file": "...", "project": "...", "title": "...", "expires": "YYYY-MM-DD", "issue": 123, "owner": "role", "reason": "main-red"}]}`, where `project`, `title`, `issue`, `owner` and `reason` are optional.
+Only the exact `main-red` reason contributes to containment, through the entry's UTC expiry day inclusive; repeated entries for the same file, project and title count once.
+`crewmill status`, and so the desk's daily summary, lists every entry as last read with its issue, owner and expiry, and flags an entry that has expired or ends within 24 hours, since its failures then count against main again.
 
 While red:
 
-- the task runner starts no new task, except a bug, a flaky test, an issue labelled `main-red`, a task of an `exemptWaves` wave, and an issue whose open pull request no session owns;
 - open flaky and bug issues that name a failing spec (by its repository path when they give one, else by its file name), or whose title names a failed check's step or job, get `main-red` and the train-priority label;
 - one issue titled "Main full CI red" records the streak: when it began, the runs, the failing tests with their issues, and the failed checks.
 
+The start pause applies only when a budget or coverage check fails, a job's test evidence remains unexplained, or the count of distinct unquarantined failing tests plus distinct active `main-red` quarantine entries exceeds five.
+Unexplained jobs are a coverage gap even when every recorded test failure is quarantined.
+The optional [`test-areas` hook](contract/README.md#test-areas-v1) maps failing and active `main-red` quarantined test files and unread job names to areas and maps their issue labels to starts, including via path patterns.
+Only tasks whose known areas overlap the affected areas, and tasks with unknown areas, are paused.
+A failed explicit check, an unmapped failing test, an unread job without a complete area mapping, or an absent or unreadable hook gives a whole-project pause.
+A failed roll-up job (`ROLL_UPS` in `ci-jobs.ts`) is not an unread job when a job it reports failed beside it, since that job carries the failure; failing alone, it is.
+The log line for a whole-project pause names the first test file or unread job that no area maps.
+Bug, flaky, `main-red`, exempt-wave and unowned-PR tasks can still start.
+The pause lifts after two hours from observation, even while health is red or the next watch read is unavailable, and cannot renew during the same red streak.
+The routed watch sends `main-health-pause-lifted` once to the lead with the latest run and bounded failing test file identifiers, with individual test names in the run and standing issue.
+
 Running tasks and merges are not affected.
 The pause applies where the task runner starts a session: a session that is already running can still take a task with `crewmill-task next` or `claim`, as it can for the wave gate.
-A green run closes the standing issue (the next streak reopens it, and one a person closed or deleted during a streak is opened or made again) and removes the labels the factory added.
-`crewmill status` shows the health, the hours since the last green full run and whether starts are paused.
+A green run that clears the red streak closes the standing issue (the next streak reopens it, and one a person closed or deleted during a streak is opened or made again) and removes the labels the factory added.
+`crewmill status` shows the health, the hours since the last green full run, whether starts are paused, and the names of jobs ignored as infrastructure in the latest recorded run.
 
 A local `main-health.off` file in the factory home resumes starts at once and stops the alert.
 Neither it nor removing `mainHealth` from the settings touches issues: the labels and the standing issue stay until someone removes them.
@@ -821,11 +1278,12 @@ A slot gets a fresh session when all of these hold:
 
 - no session of the slot is listed, closed ones included (an unarchived closed one resumes on a message), and the roster's session of the slot is archived;
 - `crewmill-task next` would hand the slot an issue (`candidates`), less the issues a listed session was started for and has not claimed yet, and those given to an earlier slot this tick: the session is started for the head of the rest;
-- no session of the slot started in the last 30 minutes (`recycle-last.json`), and the tick before saw the slot startable too (`recycle-seen.json`, 5 to 25 minutes back), unless this pass emptied the slot by archiving a finished task: then it starts in the same pass, since the gap and the second tick guard against a slot that cannot settle, not one whose work is done;
-- fewer than `startsPerTick` sessions (one per slot) were started this tick and fewer than `maxBuilderSessions` builders are unarchived, including closed sessions and legacy seats;
+- no session of the slot started in the last 30 minutes (`recycle-last.json`), unless this pass emptied the slot by archiving a finished task (the gap guards against a slot that cannot settle, not one whose work is done), and the tick before saw the slot startable too (`recycle-seen.json`, 5 to 25 minutes back), unless this pass emptied the slot or a free seat is taking a ready `train-priority` or `release-critical` issue (urgency skips only the second tick, keeps the 30-minute gap, and confirms the urgency on the live issue read; a second session beside a waiting one is not a free seat and keeps the two-tick agreement, and a tick that revives or replaces sessions still decides and logs starts for the free seats);
+- fewer than `startsPerTick` sessions (one per slot, counting builders replaced in this tick) were started this tick and fewer than `maxBuilderSessions` builders are unarchived, including closed sessions and legacy seats (an unconfirmed builder launch or a refused replacement after a revival holds further builder launches while still logging free-seat decisions);
 - the entry the capacity router picks from `ROUTES` runs in a reviewed mode, and a fresh listing shows no other session of the slot (when it still shows the session this pass archived, the slot waits for the next tick).
 
 A product landing that completes the task frees the slot when the issue closes, and a red main after it reaches the landing's role and gets a reviewed revert after 15 minutes (`main-revert.ts`) whoever is there.
+The revert of another project's landing is still opened, but tells no seat here and carries no owner markers, so no seat of this project owns it (issue 342).
 A task PR owned by the session that lands while its issue stays open triggers a handoff after 15 minutes idle.
 The runner comments on the issue, holds it with `blocked`, releases the claim and frees the slot.
 Use `Refs: issue N` for this handoff in the product repository, or `Refs: owner/repo#N` in the factory repository.
@@ -835,6 +1293,12 @@ A project can set `task.startWaves` in `.factory/project.yml` to allow fresh tas
 Use wave names without the `wave:` prefix, for example `startWaves: [factory]`.
 Omit the setting to allow every wave, or set `startWaves: []` to pause all fresh starts.
 With a list configured, an issue without a wave label waits too.
+A `main-red` or `train-priority` issue starts whatever its wave, even with none; every other start gate still applies, `startWaves: []` still pauses it, and a `release-critical` issue keeps to its wave (issue 505).
+A main-red or train-priority issue that nobody claims and no open pull request names, and that is not held, blocked or deferred, but that dispatch still cannot start (no builder role label, a report-only role, off the backlog, a bundle member taken, unfinished dependencies or waits, an empty start wave list, or a main health pause it is outside of) reaches the lead as one `ESCALATE:` line once it has been skipped for 15 minutes, naming the reason (`priority-skips.ts`).
+`priority-skips.json` keeps each such issue's current cause and since when; the escalation key is `priority-issue:<issue>:<cause>`, so a new cause is a new escalation with its own 15 minutes.
+A retired or unserved role, or a capability no builder slot has, is left to the `issue-no-seat` notice, so the lead hears of it once.
+The check runs after the pass has recorded its sightings, and a failure in it is logged as `FAILED: priority skip check: ...` without stopping the pass.
+It reads only collected state and makes no GitHub call; waiting for a free slot is capacity, not a skip, and raises nothing.
 The runner checks the list during selection and again against the issue's live label before opening its workspace.
 Claims and adoption in existing sessions, resumed tasks, queueing and reviews continue as usual.
 
@@ -865,7 +1329,7 @@ Set `task.notebookDir` to choose its directory, or use a `notebooks/` directory 
 Slots with the same role label share a notebook.
 The [sample project](example-project/docs/roles/backend.md) shows a backend notebook.
 The prompt asks the builder to keep `handover/<slot>.md` current, and ends the session on landing, issue closure or `crewmill-task release`.
-For a decision, the builder posts the question on the issue and routes it through the desk, which records it with `crewmill-task decision <slug> --for owner --link issue:<N>` and the decision details.
+For a decision, the builder posts the question on the issue and routes it through the desk, which records it with `crewmill-task decision <slug> --for owner --summary "<2 or 3 plain-language sentences>" --link issue:<N>` and the decision details (including `--recommend <id> --why "<reason>"` and a GitHub issue comment link via `--context` or `--link` when the full body lives in a comment).
 For a lead handoff, the builder posts `### Handoff to the lead` and a `Blocked reason:` line on the issue, and the desk records acceptance with `crewmill-task blocked issue:<N> "<reason>"`.
 Where the project sets `task.verificationIssue` (its tracker for post-landing measurements), a landed task whose only remaining work is a measurement takes a shorter path: the builder posts `### Measurement for the lead` (what to measure, the window, the target, when to reopen), closes the issue if the landing did not, and ends its session, with no desk hold.
 Without that setting the prompt does not mention the measurement path, and every lead handoff goes through the desk as above.
@@ -880,6 +1344,11 @@ The factory mirrors its desk holds to the GitHub `blocked` label and lists their
 An owner answer is posted to its linked issue, and the next builder gets the answer and optional note in its prompt.
 The collector releases the ask's hold after posting the answer, while another open ask, a lead handoff, or a previously present GitHub block still holds the issue.
 The desk releases its handoff with `crewmill-task unblock issue:<N>`.
+Taking the `blocked` label off by hand releases a lead handoff too: once the desk pass has seen the label on the issue under that hold (it added the label, or read the issue with it), a later read without it clears the handoff (`desk_handoff`, recording `desk_handoff_cleared` so the handoff comment is not read again) and the issue is dispatched.
+A read without the label before the pass has seen it under the current hold re-adds the label instead, so a hold set while the label was being changed is not lost; a seen label belongs to its hold (`desk_label_seen`), so it never releases a later one.
+An open or unposted owner ask still holds the issue, and its label is put back; an answer the pass posts in the same pass does not.
+This applies to any `blocked` label on the issue, an independently applied one included: taking it off ends a lead handoff the desk saw it under, while the label itself stays its owner's to put back.
+The release is written against the live state, so a hold the lead sets or changes while the pass runs is kept.
 An independently applied GitHub block stays under its original owner's control.
 The dashboard shows owner decisions under **Needs you**, sends one title-only reminder after four hours, and marks open decisions overdue after 24 hours.
 The desk includes overdue decisions in its daily summary until they are answered or withdrawn.
@@ -889,25 +1358,30 @@ A slot's session is archived, with its workspace (Paseo removes a clean worktree
 - its claimed issue is closed; or
 - a pull request naming its issue landed after the session started; an earlier landing on the same issue does not count; or
 - it holds no claim on its issue (it released it, never took one, or let it pass its TTL by the rule `crewmill-task` applies) and started over 15 minutes ago; or
-- it is left behind (issue 4967): Paseo lists it closed, it holds no claim, the collector has seen it closed (the roster session's `closed_since` or its `closed_sessions` entry), and it has been quiet for 15 minutes since then, its last update, and the runner's last draft wake.
+- it is left behind: Paseo lists it closed, it holds no claim, the collector has seen it closed (the roster session's `closed_since` or its `closed_sessions` entry), and it has been quiet for 15 minutes since then, its last update, and the runner's last draft wake.
 
 A session left behind is archived even with a pull request of its slot open, so its slot frees in the same pass.
+In the same pass, after archiving any finished builder session that still owns an open pull request in the product or factory repository, recycle verifies the live pull request, clears its `factory-owner` and `factory-owner-role` markers, keeping its `factory-owner-project` line, or adding this project's to a body from before that line, for the session that adopts it (and records the cleared owner on product pull requests), and releases any claim the archived session still held on its issues so the next tick starts a fresh session that adopts it (issue 314).
+A pull request held deliberately (a `hold`, `queued` or configured factory hold label, a non-adoptable state, or a recorded lead or owner decision or desk hold on its pull request or issues), a second left-behind stop on an issue already resumed once, and any pull request owned by another live session are left untouched.
 Its workspace then stays, as a hard-stopped one's does, since its worktree may hold work for whoever takes the pull request over.
-When it left a pull request open on an issue it was started for, the archive is recorded like a hard stop (`kind: left`, with the pull request, `pr:<n>` or `factory-pr:<n>`), and its task goes on in a fresh session of its slot that adopts the pull request, as the hard-stop resume below describes (issue 4977).
-A closed session the roster names is revived from its handover instead when it holds a product pull request the fold holds or a pending heartbeat, and the replacement loop finds work for it: new activity on that product pull request (a review, checks, the queue, a landing), a review or checks on a factory pull request the session owns, a factory refusal or deferred prompt, or the heartbeat.
-Such a session is not archived in that pass, even when the revival does not start, and the revival is retried on the next tick.
+When it left a pull request open on an issue it was started for, the archive is recorded like a hard stop (`kind: left`, with the pull request, `pr:<n>` or `factory-pr:<n>`), and its task goes on in a fresh session of its slot that adopts the pull request once any hold or decision clears, as the hard-stop resume below describes.
+A closed session the roster names is kept instead when it holds a product pull request the fold holds or a pending heartbeat, and the replacement loop finds work for it: new activity on that product pull request (a review, checks, the queue, a landing), a review or checks on a factory pull request the session owns, a factory refusal or deferred prompt, or the heartbeat.
+When it holds an open pull request and has no pending heartbeat or quiet-claim retry due, new activity wakes the closed session with a message (`paseo send`) after verifying its reviewed provider/mode and worktree roots so Paseo reloads its context instead of starting a replacement (issue 395).
+Recycle records that wake in `recycle-wakes.json` and replaces the session from its handover only when Paseo returns an error or the session stays closed past a five-minute wake grace with no observed wake or new assistant turn.
+A pending heartbeat or other non-PR revival still replaces the session from its handover directly.
+Such a session is not archived in that pass, even when the wake or revival does not start, and it is retried on the next tick.
 A session whose only open pull request is a factory one, which only the live list shows, is revived for nothing, neither its activity nor a factory refusal (as before this rule): it is archived, and its task goes on as the left-behind resume above says.
 Drafts it left open get their one quiet wake before it is archived.
 A closed session that still holds its claim (`closed, holding`) is left alone.
 
 Its workspace goes with it only when every folder Paseo gives for it (the session list's, inspect's, the workspace list's) is known, under the reviewed roots and not the main checkout; otherwise it stays, and `recycle.log` says why.
-Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once (issue 4131).
+Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once.
 A pull request whose every named issue carries an accepted lead handoff (`desk_handoff`) is the desk's, so it neither holds the session nor, once the session is archived, counts toward the builder cap.
-A pull request of an earlier task, one that names none of the session's own task (or its bundle's members) and is not owned by the session, does not hold a session whose own task is closed.
+A pull request of an earlier task, one that names issues but none of the session's own task (or its bundle's members) and is not owned by the session, does not hold the session, whether its own task is closed or still open.
 It is also never archived during a factory landing's revert window, while a Paseo heartbeat aimed at it is pending, or while a landing or test run of its own is alive on this machine.
 `recycle.log` says why each session stays (`working: <slot> (<id>): <why>`) and why each slot gets no session (`not started:`, `waiting:`, `no ready issue for ...`).
 A session stuck at a usage limit is still replaced from its handover on another entry (the capacity router): the new session carries the same `task` label and the claim, and continues the same task.
-An unloaded session can also be revived from its handover when its product or factory PR has actionable activity.
+An unloaded session holding an open product or factory PR is woken by message when actionable activity arrives, and replaced from its handover only if that wake fails or leaves it closed on the next tick.
 After 30 minutes closed without activity, a claimant with a quiet draft or no open PR gets one replacement.
 If that replacement closes for 30 minutes without changing the handover or making PR progress, recycle holds the issue for the desk, releases the claim and frees the slot even when the draft is still open.
 The status report shows when the collector first saw a claimant closed.
@@ -919,32 +1393,37 @@ The desk receives one BLOCKED notice with the elapsed time and the current secti
 When a draft stays open, the desk receives the notice and the slot keeps its draft.
 An idle or unloaded builder without a claim gets one reminder after 30 quiet minutes with the links to its open draft and linked issue.
 A new comment on a linked issue wakes its draft owner after the session's last update, and the runner records the wake so it cannot deliver the same comment twice.
-Use `crewmill-task wait` for a single dependency landing notice on the next watch tick.
+Use `crewmill-task wait` for a landing notice once its dependencies (one or more) end.
 For a group of dependencies, declare them in the current handover section or last reply as `Depends on: #123, PR #456`.
 The runner sends one follow-up when all the declared issues and pull requests close.
 
 After three hours the recycle job sends a live task session one elapsed-time check-in and asks for a short status in the current section of its handover.
 The idle reminder takes priority when both are due, and the check-in waits during its reply window.
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
+The notice also says whether the session is in a turn, idle, closed or gone, and lists its open pull requests with their heads and when they last moved.
+A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
+The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.
 
-At eight hours the recycle job sends a task session one request to save its current state, branch, head and next step, then end its turn.
-Both limits measure wall-clock time from session creation, including idle time spent waiting for review or a merge queue.
+At eight hours of active work the recycle job sends a task session one request to save its current state, branch, head and next step, then end its turn.
+Active work is the time the session runs turns: each recycle pass that finds it running adds the time since the previous pass, at most 15 minutes, to its count in `task-costs.json` (`active`), and time it spends idle or unloaded while its pull request waits for checks or a verdict does not count.
+A session listed for 24 hours in all is stopped the same way whatever its active time.
+The three-hour check-in, the eight-hour floor and the 24-hour ceiling measure wall-clock time from session creation, including idle time spent waiting for review or a merge queue, so no session is stopped before eight hours in all.
 On a later tick, recycle archives the session as soon as it is idle or unloaded, or interrupts and archives it once the ten-minute grace period has elapsed.
 An unloaded session stays unloaded during the grace period.
 The job releases the archived session's claim.
 The pull request, queue position, and workspace stay available for a continuation from the handover.
 
-When the archived session's issue is still open and unclaimed and has an open pull request on a branch of the slot (`<slot>/...`), the task is resumed (issue 4264).
-A session left behind (above) is resumed the same way while the pull request it left is open and its owner marker still names that session or none (issue 4977).
+When the archived session's issue is still open and unclaimed and has an open pull request on a branch of the slot (`<slot>/...`), the task is resumed.
+A session left behind (above) is resumed the same way while the pull request it left is open and its owner marker still names that session or none.
 Its prompt says the session closed without its claim rather than that it reached the eight-hour limit, and it names the factory pull request as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
 Until it is resumed, its issue is no slot's ordinary candidate, so no other slot starts it fresh even when its pull request is the factory's, which the collected state does not show.
-Its stop is dropped, with a `recycle.log` line and no notice, once its pull request closes or another session adopts it, or once the lead clears the pull request's owner marker after the desk was told (the issue is then any seat's, as one whose pull request no session owns); while the open pull requests cannot be read, nothing is decided.
-The recorded pull request is the session's own (its marker names the session) and names its issue, by a reference or its `<slot>/issue-N-` branch; with none, no stop is recorded, and with several, the resume adopts one and `recycle.log` names the others, which keep the archived session's marker until someone adopts them.
+Its stop is dropped, with a `recycle.log` line and no notice, once its pull request closes or another session adopts it, once the lead clears an uncleared pull request's owner marker after the desk was told, or on the tick after the desk is told when recycle had already cleared a first stop's markers (`clearedAt`) and same-slot resume did not start (the issue is then any seat's, as one whose pull request no session owns); while a held or non-adoptable pull request waits or the open pull requests cannot be read, nothing is decided and the desk is not paged.
+The recorded pull request is the session's own (its marker named the session before cleanup) and names its issue, by a reference or its `<slot>/issue-N-` branch; with none, no stop is recorded, and with several, the resume adopts one while `recycle.log` names the others and reports whether their owner markers were cleared for adoption.
 On the next tick with the slot empty, the job opens a workspace on the stopped session's own worktree and starts a fresh session of the same slot on the same issue, ahead of the slot's ordinary candidates and without the usual 30-minute gap or second sighting.
 The prompt names the saved copy of the handover in the factory home's `task-handovers/` directory, and tells the session to run `crewmill-task adopt pr:<n>` first, which moves the pull request's owner marker and the issue's claim to it, so review verdicts and queue notices reach it.
-The fresh session's eight hours count from its own start.
+The fresh session's eight hours of active work count from its own start.
 The stop record keeps `resumedAt` and `resumedBy`.
 A stop is resumed only within 48 hours of its archive, and only once per issue.
 The desk hears nothing of a resumed stop.
@@ -1021,12 +1500,12 @@ APFS clones cannot be told apart, so the `df` figures before and after a pass ar
 
 ## Workspace sweep
 
-`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or `product.paseoWorktrees` in the project file) and remove unused project git worktrees under the scratch root and `product.paseoWorktrees`.
+`crewmill workspace-sweep` (`workspace-sweep.ts`) runs once a day, with an hourly quick lane, to archive finished Paseo workspaces of the project's Paseo project (`product.paseoProject`, under `product.checkout` or the project's Paseo worktree folder: `product.paseoWorktrees`, the installation's `local.paseoWorktrees`, or the folder Paseo lists the project's worktrees in) and remove unused project git worktrees under the scratch root and the project's Paseo worktree folder.
 A project workspace is archived with `paseo workspace archive <id>` (never `--force`) only when it has no non-archived agent, or every non-archived agent in it has been `closed` for 24 hours or more and carries neither a roster role label (`roster.ts`) nor the `lead` role.
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or `product.paseoWorktrees` is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch or is the head commit of a merged or closed pull request.
+A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch or is the head commit of a merged or closed pull request.
 Every other worktree is logged with why it was kept and left untouched.
 When Paseo, the roster, `lsof`, git worktrees or the root checks cannot be read, the pass is refused and removes nothing.
 

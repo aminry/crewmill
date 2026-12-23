@@ -14,7 +14,11 @@ import { legacyInstallationIfValid } from './legacy-installation.ts';
 // serves one project, chosen before any of them is loaded.
 import {
   chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -23,10 +27,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { FACTORY_HOME, hasInstalledFactory } from './project-bootstrap.ts';
 import { installationName, withName } from './installation.ts';
 import { withLock } from './lock.ts';
+import {
+  COLLECT_START_FLOOR_MS,
+  parseCollectSchedule,
+} from './collect-schedule.ts';
 
 export interface ProjectEntry {
   id: string;
@@ -40,7 +49,7 @@ export interface ProjectEntry {
 
 export interface Registry {
   version: 1;
-  /** Most builder sessions all the projects may have at once. */
+  /** Most builder and fresh review sessions all the projects may have at once. */
   maxSessions?: number;
   /** In priority order: the first project is served first. */
   projects: ProjectEntry[];
@@ -262,6 +271,81 @@ export function mutateRegistry<T>(
   });
 }
 
+// Faster ticks must not spend the installation's shared GitHub quota faster.
+// Reserve the heavy collection's start before any of its work, so failures
+// and concurrent attempts cannot bypass the start-to-start floor.
+const COLLECT_GITHUB_COMMANDS_PER_HOUR = 1600;
+
+function readCollectStart(file: string) {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+  try {
+    return parseCollectSchedule(text);
+  } catch (error) {
+    throw new RegistryError((error as Error).message);
+  }
+}
+
+function writeCollectStart(file: string, started: number, next: number) {
+  const pending = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(pending, `${started} ${next}\n`, { mode: 0o600, flag: 'wx' });
+    renameSync(pending, file);
+  } finally {
+    rmSync(pending, { force: true });
+  }
+}
+
+export function claimCollectStart(
+  root: string,
+  env: NodeJS.ProcessEnv = process.env,
+  now: () => number = Date.now,
+): number | undefined {
+  refuseRealHome(root, env);
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  return withLock(join(root, 'collect-start.lock'), () => {
+    const file = join(root, 'collect-start');
+    const at = now();
+    const last = readCollectStart(file);
+    if (last && at < last.next) return undefined;
+    writeCollectStart(file, at, at + COLLECT_START_FLOOR_MS);
+    return at;
+  });
+}
+
+// Charge an unusually expensive pass a longer interval measured from its
+// actual start. An old completion must not change a newer reservation.
+export function extendCollectStart(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  started: number,
+  githubCommands: number,
+  observedHomes: string[] = [],
+): void {
+  refuseRealHome(root, env);
+  for (const home of observedHomes) refuseRealHome(home, env);
+  const next =
+    started +
+    Math.ceil((githubCommands * 3_600_000) / COLLECT_GITHUB_COMMANDS_PER_HOUR);
+  if (!Number.isSafeInteger(next))
+    throw new RegistryError('invalid collect-start budget');
+  withLock(join(root, 'collect-start.lock'), () => {
+    const file = join(root, 'collect-start');
+    const last = readCollectStart(file);
+    if (last?.started !== started) return;
+    const due = Math.max(next, last.next);
+    if (due > last.next) writeCollectStart(file, started, due);
+    // A paced or missed project must keep its previous completed deadline.
+    for (const home of observedHomes)
+      writeCollectStart(join(home, 'collect-schedule'), started, due);
+  });
+}
+
 export const projectHome = (root: string, entry: ProjectEntry) =>
   resolve(root, entry.home);
 
@@ -272,10 +356,11 @@ export const projectCheckout = (root: string, entry: ProjectEntry) =>
 export const enabledProjects = (registry: Registry) =>
   registry.projects.filter(({ enabled }) => enabled);
 
-/** What the session cap needs of another project: its sessions' team label and its builder roles. */
+/** What the session cap needs of another project: its sessions' team label, builder roles and review roles. */
 export interface Sibling {
   team: string;
   roles: string[];
+  reviewRoles?: string[];
 }
 
 /**
@@ -337,24 +422,150 @@ export function isProjectEnv(
   );
 }
 
+const AGENT_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type RegularFile =
+  | { status: 'ok'; text: string }
+  | { status: 'missing' }
+  | { status: 'unreadable' };
+
+function readRegularFile(path: string): RegularFile {
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    if (!fstatSync(fd).isFile()) return { status: 'unreadable' };
+    return { status: 'ok', text: readFileSync(fd, 'utf8') };
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { status: 'missing' }
+      : { status: 'unreadable' };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Seated agent UUIDs in a project's private `roster.md` table. */
+function rosterAgentIds(home: string): 'unreadable' | Set<string> {
+  const file = readRegularFile(join(home, 'roster.md'));
+  if (file.status === 'missing') return new Set();
+  if (file.status === 'unreadable') return 'unreadable';
+  const markdown = file.text;
+  const heading = /^## Roster\b.*$/m.exec(markdown);
+  if (!heading) return 'unreadable';
+  const rest = markdown.slice(heading.index + heading[0].length);
+  const body = rest.slice(0, /^## /m.exec(rest)?.index ?? rest.length);
+  const section = /^((?:\|.*(?:\n|$))+)/m.exec(body);
+  if (!section) return 'unreadable';
+  const rows = section[1].trim().split('\n');
+  if (rows.length < 3) return 'unreadable';
+  const ids = new Set<string>();
+  for (const row of rows.slice(2)) {
+    const trimmed = row.trim();
+    if (!trimmed.startsWith('|') || !trimmed.endsWith('|')) return 'unreadable';
+    const cells = trimmed
+      .slice(1, -1)
+      .split('|')
+      .map((cell) => cell.trim());
+    if (cells.length !== 3) return 'unreadable';
+    const id = cells[1]!;
+    if (id === '-') continue;
+    if (!AGENT_ID.test(id)) return 'unreadable';
+    ids.add(id);
+  }
+  return ids;
+}
+
+/** Unarchived reviewer session UUIDs in a project's `review-sessions.json`. */
+function activeReviewAgentIds(home: string): 'unreadable' | Set<string> {
+  const file = readRegularFile(join(home, 'review-sessions.json'));
+  if (file.status === 'missing') return new Set();
+  if (file.status === 'unreadable') return 'unreadable';
+  let raw: unknown;
+  try {
+    raw = JSON.parse(file.text);
+  } catch {
+    return 'unreadable';
+  }
+  if (!Array.isArray(raw)) return 'unreadable';
+  const ids = new Set<string>();
+  for (const row of raw) {
+    if (!row || typeof row !== 'object' || Array.isArray(row))
+      return 'unreadable';
+    const { agent, archivedAt } = row as {
+      agent?: unknown;
+      archivedAt?: unknown;
+    };
+    if (archivedAt !== undefined && typeof archivedAt !== 'string')
+      return 'unreadable';
+    if (agent === undefined) continue;
+    if (typeof agent !== 'string' || !AGENT_ID.test(agent)) return 'unreadable';
+    if (!archivedAt) ids.add(agent);
+  }
+  return ids;
+}
+
+/**
+ * The single project whose roster or active review sessions seat the caller's
+ * Paseo agent (`PASEO_AGENT_ID`), or null when none does. Throws RegistryError
+ * when the agent is seated in more than one project or when any registered
+ * project's seat files cannot be read to prove uniqueness.
+ */
+export function seatProject(
+  registry: Registry,
+  root: string,
+  env: NodeJS.ProcessEnv,
+): ProjectEntry | null {
+  const id = env.PASEO_AGENT_ID;
+  if (!id || !AGENT_ID.test(id)) return null;
+  const matches: ProjectEntry[] = [];
+  const unreadable: string[] = [];
+  for (const entry of registry.projects) {
+    const home = projectHome(root, entry);
+    const roster = rosterAgentIds(home);
+    const reviews = activeReviewAgentIds(home);
+    if (roster === 'unreadable' || reviews === 'unreadable')
+      unreadable.push(entry.id);
+    const seated =
+      (roster !== 'unreadable' && roster.has(id)) ||
+      (reviews !== 'unreadable' && reviews.has(id));
+    if (seated) matches.push(entry);
+  }
+  if (matches.length > 1)
+    throw new RegistryError(
+      `agent ${id.slice(0, 8)} is seated in more than one project (${matches.map(({ id }) => id).join(', ')}): name one with --project <id>`,
+    );
+  if (unreadable.length)
+    throw new RegistryError(
+      `could not read seat state for ${unreadable.join(', ')}: name one with --project <id>`,
+    );
+  return matches[0] ?? null;
+}
+
 export interface Selection {
   /** `--project <id>`, when the command line gave one. */
   flag?: string;
   env: NodeJS.ProcessEnv;
   /** The `owner/name` of the repository the current folder belongs to. */
   repoOf: () => string | null;
+  /** The project the caller's Paseo session is seated in, if already resolved. */
+  seatOf?: () => ProjectEntry | null;
 }
 
 /**
  * The project a command belongs to, in this order: the command line, the
  * project a job or session was started for (FACTORY_PROJECT_ID), the project
+ * whose roster or active review sessions seat PASEO_AGENT_ID, the project
  * whose repository the current folder belongs to, and the project whose home
  * FACTORY_HOME names (what the command wrappers set). Null when none does.
  */
 export function chooseProject(
   registry: Registry,
   root: string,
-  { flag, env, repoOf }: Selection,
+  { flag, env, repoOf, seatOf }: Selection,
 ): ProjectEntry | null {
   const named = (id: string) => {
     const entry = registry.projects.find((one) => one.id === id);
@@ -366,6 +577,8 @@ export function chooseProject(
   };
   if (flag) return named(flag);
   if (env.FACTORY_PROJECT_ID) return named(env.FACTORY_PROJECT_ID);
+  const bySeat = seatOf ? seatOf() : seatProject(registry, root, env);
+  if (bySeat) return bySeat;
   const repo = repoOf()?.toLowerCase();
   const byRepo = repo
     ? registry.projects.find((one) => one.repo.toLowerCase() === repo)

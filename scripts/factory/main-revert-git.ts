@@ -7,13 +7,28 @@ import type { Runner } from './runner.ts';
 import { ensureScratchRoot } from './scratch.ts';
 
 const REMOTE = `https://github.com/${PRODUCT.repo}.git`;
+/** The subject of a factory main-red revert; `revert-lane.ts` reads it. */
+export const MAIN_REVERT_SUBJECT = 'Revert main landing';
 const SHA = /^[0-9a-f]{40}$/;
+// Match main-safety-github.ts's 201-commit history window plus parent slack.
+const HISTORY_DEPTH = 205;
+
+export interface PushRevertOptions {
+  /**
+   * When true (default, push reds), revert only when `sha` is still the base
+   * branch tip. When false (main-safety attribution), revert `sha` on top of
+   * the current base branch tip when `sha` is in its first-parent history and
+   * the inverse applies cleanly without being a no-op.
+   */
+  requireHead?: boolean;
+}
 
 export function pushRevert(
   run: Runner,
   scratch: string,
   sha: string,
   branch: string,
+  { requireHead = true }: PushRevertOptions = {},
 ): { head: string; paths: string[] } | null {
   if (
     !SHA.test(sha) ||
@@ -28,8 +43,8 @@ export function pushRevert(
   });
   if ('refused' in checked) throw new Error(checked.refused);
   const checkout = mkdtempSync(join(checked.root, 'main-revert-'));
-  const git = (...args: string[]) => {
-    const result = run('git', [
+  const runGit = (...args: string[]) =>
+    run('git', [
       '-C',
       checkout,
       '-c',
@@ -42,6 +57,8 @@ export function pushRevert(
       'push.followTags=false',
       ...args,
     ]);
+  const git = (...args: string[]) => {
+    const result = runGit(...args);
     if (result.code !== 0) throw new Error('revert git command failed');
     return result.stdout;
   };
@@ -51,12 +68,19 @@ export function pushRevert(
       'fetch',
       '--quiet',
       '--no-tags',
-      '--depth=2',
+      `--depth=${requireHead ? 2 : HISTORY_DEPTH}`,
       REMOTE,
       `refs/heads/${PRODUCT.base}`,
     );
-    if (git('rev-parse', 'FETCH_HEAD').trim() !== sha) return null;
+    const baseHead = git('rev-parse', 'FETCH_HEAD').trim();
+    const firstParents = requireHead
+      ? [baseHead]
+      : git('rev-list', '--first-parent', baseHead).trim().split('\n');
+    const shaIndex = firstParents.indexOf(sha);
+    if (requireHead ? baseHead !== sha : shaIndex < 0) return null;
     const parents = git('show', '-s', '--format=%P', sha).trim();
+    if (!requireHead && !parents && shaIndex === firstParents.length - 1)
+      return null;
     if (!SHA.test(parents)) throw new Error('landing is not a squash commit');
     const tree = git('rev-parse', `${parents}^{tree}`).trim();
     const paths = git('diff', '--name-only', '--no-renames', '-z', parents, sha)
@@ -68,18 +92,45 @@ export function pushRevert(
     if (existing) {
       git('fetch', '--quiet', '--no-tags', '--depth=2', REMOTE, ref);
       const head = git('rev-parse', 'FETCH_HEAD').trim();
+      const headParent = git('show', '-s', '--format=%P', head).trim();
+      const headTree = git('rev-parse', `${head}^{tree}`).trim();
+      if (requireHead) {
+        if (headParent !== sha || headTree !== tree)
+          throw new Error('existing revert branch does not match the landing');
+        return { head, paths };
+      }
+      const parentIndex = firstParents.indexOf(headParent);
+      if (!SHA.test(headParent) || parentIndex < 0 || parentIndex > shaIndex)
+        throw new Error('existing revert branch does not match the landing');
+      const headParentTree = git('rev-parse', `${headParent}^{tree}`).trim();
+      if (headTree === headParentTree)
+        throw new Error('existing revert branch does not match the landing');
+      if (headParent === sha) {
+        if (headTree !== tree)
+          throw new Error('existing revert branch does not match the landing');
+        return { head, paths };
+      }
+      git('checkout', '--quiet', '--detach', headParent);
       if (
-        git('show', '-s', '--format=%P', head).trim() !== sha ||
-        git('rev-parse', `${head}^{tree}`).trim() !== tree
+        runGit('revert', '--no-commit', sha).code !== 0 ||
+        git('write-tree').trim() !== headTree
       )
         throw new Error('existing revert branch does not match the landing');
       return { head, paths };
     }
-    git('checkout', '--quiet', '--detach', sha);
-    git('revert', '--no-commit', sha);
-    if (git('write-tree').trim() !== tree)
-      throw new Error('revert tree differs from the parent');
-    git('commit', '--no-verify', '-m', `Revert main landing ${sha}`);
+    git('checkout', '--quiet', '--detach', baseHead);
+    if (runGit('revert', '--no-commit', sha).code !== 0) {
+      if (!requireHead) return null;
+      throw new Error('revert git command failed');
+    }
+    const newTree = git('write-tree').trim();
+    if (requireHead) {
+      if (newTree !== tree)
+        throw new Error('revert tree differs from the parent');
+    } else if (newTree === git('rev-parse', `${baseHead}^{tree}`).trim()) {
+      return null;
+    }
+    git('commit', '--no-verify', '-m', `${MAIN_REVERT_SUBJECT} ${sha}`);
     const head = git('rev-parse', 'HEAD').trim();
     git('push', '--quiet', REMOTE, `${head}:${ref}`);
     return { head, paths };

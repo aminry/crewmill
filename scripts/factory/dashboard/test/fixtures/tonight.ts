@@ -349,7 +349,7 @@ const subjects: Subject[] = [
   ),
   wave(
     '2a',
-    'Wave 2a · Foundations and revenue',
+    'Wave 2a · Core and accounts',
     'running',
     '2026-11-25',
     '2026-12-03',
@@ -358,7 +358,7 @@ const subjects: Subject[] = [
   ),
   wave(
     '2b',
-    'Wave 2b · Presentations, AI, offline',
+    'Wave 2b · Sharing, search, sync',
     'next',
     null,
     '2026-12-12',

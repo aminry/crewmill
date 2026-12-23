@@ -7,6 +7,8 @@
  * views must render a partial state without throwing.
  */
 
+import type { AskBodyEntry } from '../../ask-links.ts';
+
 export interface Subject {
   kind: string;
   id: string;
@@ -39,6 +41,9 @@ export interface CollectorHealth {
 }
 
 export interface FactoryState {
+  deploymentSettings?: import('../../fold.ts').DeploymentSettings;
+  repository?: string;
+  ask_bodies?: Record<string, AskBodyEntry>;
   v: number;
   generated_at?: string;
   log_offset?: number;

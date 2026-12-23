@@ -1,0 +1,546 @@
+import { expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import {
+  checkRequestFacts,
+  checksWait,
+  missingRequired,
+  requestedChecksOf,
+} from '../check-request.ts';
+import type { SubjectState } from '../fold.ts';
+import { factoryPaths } from '../log.ts';
+import { PRODUCT } from '../project.ts';
+import type { CheckRequestSettings } from '../project-types.ts';
+import type { Runner } from '../runner.ts';
+import { current, record } from '../state.ts';
+import { run as task } from '../task-main.ts';
+
+const session = '88f005b3-41c3-4af9-82cd-fc50f36aff1b';
+const other = '99f005b3-41c3-4af9-82cd-fc50f36ada10';
+const head = '4398e45e2f28fc2509ab641a6fb03e2c04f91c54';
+const next = '5398e45e2f28fc2509ab641a6fb03e2c04f91c55';
+const role = 'frontend-d';
+const label: CheckRequestSettings = {
+  kind: 'label',
+  label: 'run-heavy',
+  checks: ['Heavy suite', 'Browser suite'],
+  alsoRequired: ['Draft checks'],
+  graceSeconds: 60,
+};
+const dispatch: CheckRequestSettings = {
+  kind: 'dispatch',
+  workflow: 'heavy.yml',
+  checks: ['Heavy suite'],
+};
+const ok = (value: unknown) => ({
+  code: 0,
+  stdout: typeof value === 'string' ? value : JSON.stringify(value),
+  stderr: '',
+});
+
+interface World {
+  head: string;
+  local: string;
+  dirty: string;
+  owner: string;
+  labels: string[];
+  checkRuns: {
+    id: number;
+    name: string;
+    status: string;
+    conclusion: string | null;
+  }[];
+}
+
+function fixture(world: Partial<World> = {}) {
+  const paths = factoryPaths({ FACTORY_HOME: testTempDir('check-request-') });
+  const state: World = {
+    head,
+    local: head,
+    dirty: '',
+    owner: session,
+    labels: [],
+    checkRuns: [
+      {
+        id: 1,
+        name: 'Draft checks',
+        status: 'completed',
+        conclusion: 'success',
+      },
+      // The runs the request started, queued.
+      { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
+      { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
+    ],
+    ...world,
+  };
+  const calls: string[][] = [];
+  const inputs: unknown[] = [];
+  const runner: Runner = (command, args, options) => {
+    calls.push([command, ...args]);
+    if (options?.input) inputs.push(JSON.parse(options.input));
+    if (command === 'git' && args[0] === 'status') return ok(state.dirty);
+    if (command === 'git' && args[0] === 'rev-parse')
+      return ok(state.local + '\n');
+    const path = args.find((one) => one.startsWith('repos/')) ?? '';
+    if (path === `repos/${PRODUCT.repo}/pulls/4601`)
+      return ok({
+        number: 4601,
+        state: 'open',
+        body: `<!-- factory-owner: ${state.owner} -->\n<!-- factory-owner-role: ${role} -->\n\nFixes: issue 4566`,
+        labels: state.labels.map((name) => ({ name })),
+        head: {
+          sha: state.head,
+          ref: `${role}/issue-4566`,
+          repo: { full_name: PRODUCT.repo },
+        },
+      });
+    if (path.includes('/check-runs'))
+      return ok({ check_runs: state.checkRuns });
+    if (path.includes('/status')) return ok({ statuses: [] });
+    if (args.includes('DELETE')) {
+      state.labels = state.labels.filter((one) => !path.endsWith(`/${one}`));
+      return ok([]);
+    }
+    if (args.includes('POST')) return ok({});
+    return { code: 1, stdout: '', stderr: 'unexpected' };
+  };
+  let clock = Date.parse('2026-12-23T08:00:00.000Z');
+  const out: string[] = [];
+  const err: string[] = [];
+  const ask = (
+    settings: CheckRequestSettings | null = label,
+    ...argv: string[]
+  ) =>
+    task(['request-checks', ...(argv.length ? argv : ['pr:4601'])], {
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+      paths,
+      runner,
+      now: () => new Date(clock),
+      sleep: (ms) => {
+        clock += ms;
+      },
+      out: (line) => out.push(line),
+      err: (line) => err.push(line),
+      checkRequest: settings,
+    });
+  return { paths, state, calls, inputs, ask, out, err };
+}
+
+const writes = (calls: string[][]) =>
+  calls.filter((call) => call.includes('POST') || call.includes('DELETE'));
+
+test('a label request adds the label for the exact head and records it', () => {
+  const { ask, calls, inputs, paths, out } = fixture();
+  expect(ask()).toBe(0);
+  expect(writes(calls)).toEqual([
+    [
+      'gh',
+      'api',
+      '--method',
+      'POST',
+      `repos/${PRODUCT.repo}/issues/4601/labels`,
+      '--input',
+      '-',
+    ],
+  ]);
+  expect(inputs).toEqual([{ labels: ['run-heavy'] }]);
+  expect(current(paths).subjects['pr:4601']?.fields).toMatchObject({
+    checks_requested_head: head,
+    checks_requested_at: '2026-12-23T08:00:00.000Z',
+  });
+  expect(out.join('\n')).toContain(`at ${head}`);
+});
+
+test('a new head removes the label still on and adds it again', () => {
+  const world = fixture();
+  expect(world.ask()).toBe(0);
+  world.state.labels = ['run-heavy'];
+  world.state.head = world.state.local = next;
+  world.calls.length = 0;
+  expect(world.ask()).toBe(0);
+  expect(writes(world.calls).map((call) => call.slice(3, 5))).toEqual([
+    ['DELETE', `repos/${PRODUCT.repo}/issues/4601/labels/run-heavy`],
+    ['POST', `repos/${PRODUCT.repo}/issues/4601/labels`],
+  ]);
+  expect(
+    current(world.paths).subjects['pr:4601']?.fields.checks_requested_head,
+  ).toBe(next);
+});
+
+test('a head already requested is refused, with no GitHub write', () => {
+  const world = fixture();
+  expect(world.ask()).toBe(0);
+  world.calls.length = 0;
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toBe(
+    `refused: checks are already requested for head ${head}`,
+  );
+  expect(writes(world.calls)).toEqual([]);
+});
+
+test.each([
+  ['uncommitted work', { dirty: ' M a.ts\n' }, 'uncommitted work'],
+  ['unpushed commits', { local: next }, 'push your commits'],
+  ['another session’s pull request', { owner: other }, 'this session owns'],
+])('refuses %s, with no GitHub write or record', (_, world, message) => {
+  const { ask, calls, err, paths } = fixture(world);
+  expect(ask()).toBe(1);
+  expect(err.join('\n')).toContain(message);
+  expect(writes(calls)).toEqual([]);
+  expect(current(paths).subjects['pr:4601']).toBeUndefined();
+});
+
+test('a project without the setting refuses and reads nothing', () => {
+  const { ask, calls, err } = fixture();
+  expect(ask(null)).toBe(1);
+  expect(err.join('\n')).toContain('no checks.request');
+  expect(calls).toEqual([]);
+});
+
+test("the pull request's owner requests checks whatever its role, and no one else", () => {
+  const lead = fixture();
+  const asLead = (paths = lead.paths, owner = session) => {
+    const err: string[] = [];
+    const code = task(['request-checks', 'pr:4601'], {
+      env: { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: session },
+      paths,
+      runner: (command, args) => {
+        if (command === 'git') return ok(args[0] === 'status' ? '' : head);
+        if (args.some((one) => one.includes('/check-runs')))
+          return ok({
+            check_runs: [
+              {
+                id: 1,
+                name: 'Draft checks',
+                status: 'completed',
+                conclusion: 'success',
+              },
+              {
+                id: 2,
+                name: 'Heavy suite',
+                status: 'queued',
+                conclusion: null,
+              },
+              {
+                id: 3,
+                name: 'Browser suite',
+                status: 'queued',
+                conclusion: null,
+              },
+            ],
+          });
+        if (args.some((one) => one.includes('/status')))
+          return ok({ statuses: [] });
+        if (args.includes('POST')) return ok({});
+        return ok({
+          number: 4601,
+          state: 'open',
+          body: `<!-- factory-owner: ${owner} -->\n<!-- factory-owner-role: lead -->`,
+          labels: [],
+          head: { sha: head, ref: 'lead/x', repo: { full_name: PRODUCT.repo } },
+        });
+      },
+      out: () => {},
+      err: (line) => err.push(line),
+      checkRequest: label,
+    });
+    return { code, err };
+  };
+  // The lead's own pull request, its owner collected: asked and recorded.
+  expect(
+    record(lead.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4601',
+      fields: { owner: session },
+    })).written,
+  ).toBe(true);
+  expect(asLead().code).toBe(0);
+  expect(
+    current(lead.paths).subjects['pr:4601']?.fields.checks_requested_head,
+  ).toBe(head);
+  // A pull request another session owns is refused, whatever the role.
+  const other_ = fixture();
+  const refused = asLead(other_.paths, other);
+  expect(refused.code).toBe(1);
+  expect(refused.err.join('\n')).toContain('this session owns');
+});
+
+test('a dispatch request dispatches the workflow with the head ref and sha', () => {
+  const { ask, calls, inputs } = fixture();
+  expect(ask(dispatch)).toBe(0);
+  expect(writes(calls)).toEqual([
+    [
+      'gh',
+      'api',
+      '--method',
+      'POST',
+      `repos/${PRODUCT.repo}/actions/workflows/heavy.yml/dispatches`,
+      '--input',
+      '-',
+    ],
+  ]);
+  expect(inputs).toEqual([
+    { ref: `${role}/issue-4566`, inputs: { sha: head, pr: '4601' } },
+  ]);
+});
+
+test('a required check missing after the grace is said, and the request still stands', () => {
+  const { ask, err, paths, calls } = fixture({
+    checkRuns: [
+      {
+        id: 1,
+        name: 'Draft checks',
+        status: 'completed',
+        conclusion: 'cancelled',
+      },
+      {
+        id: 2,
+        name: 'Heavy suite',
+        status: 'completed',
+        conclusion: 'skipped',
+      },
+    ],
+  });
+  expect(ask()).toBe(1);
+  // A requested check that never ran is missing too, and the way out is named.
+  expect(err.at(-1)).toContain(
+    `required checks missing on head ${head}: Draft checks, Heavy suite, Browser suite`,
+  );
+  expect(err.at(-1)).toContain(
+    'run crewmill-task request-checks pr:4601 again',
+  );
+  // Read every CHECKS_POLL_MS until the 60-second grace ran out.
+  expect(calls.filter((call) => call[2]?.includes('/check-runs'))).toHaveLength(
+    4,
+  );
+  expect(current(paths).subjects['pr:4601']?.fields.checks_requested_head).toBe(
+    head,
+  );
+});
+
+test('a GitHub write that fails records nothing', () => {
+  const world = fixture();
+  const { paths } = world;
+  const err: string[] = [];
+  const failing: Runner = (command, args) =>
+    args.includes('POST')
+      ? { code: 1, stdout: '', stderr: 'no' }
+      : command === 'git'
+        ? ok(args[0] === 'status' ? '' : head)
+        : ok({
+            number: 4601,
+            state: 'open',
+            body: `<!-- factory-owner: ${session} -->`,
+            labels: [],
+            head: { sha: head, ref: 'b', repo: { full_name: PRODUCT.repo } },
+          });
+  expect(
+    task(['request-checks', 'pr:4601'], {
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+      paths,
+      runner: failing,
+      out: () => {},
+      err: (line) => err.push(line),
+      checkRequest: label,
+    }),
+  ).toBe(1);
+  expect(err.join('\n')).toContain('did not add the run-heavy label');
+  expect(current(paths).subjects['pr:4601']).toBeUndefined();
+});
+
+test('only a builder or the lead records a requested head', () => {
+  const { paths } = fixture();
+  const write = (by: string) =>
+    record(paths, () => ({
+      by,
+      op: 'set',
+      subject: 'pr:4601',
+      fields: { checks_requested_head: head },
+    }));
+  expect(write('collector:github').written).toBe(false);
+  expect(write('g6:88f005b3').written).toBe(false);
+  expect(write('lead:88f005b3').written).toBe(true);
+});
+
+const run = (
+  name: string,
+  conclusion: string | null,
+  id = 1,
+  status = conclusion ? 'COMPLETED' : 'IN_PROGRESS',
+) => ({ databaseId: id, name, status, conclusion: conclusion ?? undefined });
+
+test('requested checks stand by their newest run that ran', () => {
+  expect(requestedChecksOf([], label)).toBe('absent');
+  expect(
+    requestedChecksOf(
+      [run('Heavy suite', 'SKIPPED'), run('Browser suite', 'SKIPPED')],
+      label,
+    ),
+  ).toBe('absent');
+  expect(
+    requestedChecksOf(
+      [run('Heavy suite', 'SUCCESS'), run('Browser suite', null)],
+      label,
+    ),
+  ).toBe('pending');
+  expect(
+    requestedChecksOf(
+      [
+        run('Heavy suite', 'FAILURE', 1),
+        run('Heavy suite', 'SUCCESS', 2),
+        run('Browser suite', 'SUCCESS'),
+      ],
+      label,
+    ),
+  ).toBe('success');
+  expect(
+    requestedChecksOf(
+      [run('Heavy suite', 'FAILURE'), run('Browser suite', null)],
+      label,
+    ),
+  ).toBe('failure');
+  expect(missingRequired([run('Draft checks', 'CANCELLED')], label)).toEqual([
+    'Draft checks',
+  ]);
+  expect(checkRequestFacts([run('Draft checks', 'SUCCESS')], null)).toEqual({});
+});
+
+const pull = (fields: Record<string, unknown>, sha = head): SubjectState =>
+  ({
+    kind: 'pr',
+    id: '4601',
+    state: 'draft',
+    sha,
+    fields: { foreign_head: false, ...fields },
+  }) as unknown as SubjectState;
+const at = Date.parse('2026-12-23T08:10:00.000Z');
+
+test('what a pull request waits on under a check request', () => {
+  expect(checksWait(pull({}), at, null)).toBeNull();
+  expect(checksWait(pull({}), at, label)).toBe('not-requested');
+  expect(checksWait(pull({ checks_requested_head: next }), at, label)).toBe(
+    'not-requested',
+  );
+  const asked = {
+    checks_requested_head: head,
+    checks_requested_at: '2026-12-23T08:09:30.000Z',
+  };
+  expect(
+    checksWait(pull({ ...asked, requestedChecks: 'pending' }), at, label),
+  ).toBe('running');
+  expect(
+    checksWait(pull({ ...asked, requestedChecks: 'success' }), at, label),
+  ).toBeNull();
+  // Missing within the grace is still a wait; past it, a stall.
+  const missing = {
+    ...asked,
+    requestedChecks: 'success',
+    requiredChecksMissing: ['Draft checks'],
+  };
+  expect(checksWait(pull(missing), at, label)).toBe('running');
+  expect(checksWait(pull(missing), at + 60_000, label)).toBe('missing');
+  expect(checksWait(pull({ foreign_head: true }), at, label)).toBeNull();
+  expect(checksWait(pull({ train: 'q1' }), at, label)).toBeNull();
+});
+
+test('checks it could not read are said as unread, not as missing', () => {
+  const { paths } = fixture();
+  const err: string[] = [];
+  const unreadable: Runner = (command, args) => {
+    if (args.some((one) => one.includes('/check-runs')))
+      return { code: 1, stdout: '', stderr: 'HTTP 502' };
+    if (command === 'git') return ok(args[0] === 'status' ? '' : head);
+    if (args.includes('POST')) return ok({});
+    return ok({
+      number: 4601,
+      state: 'open',
+      body: `<!-- factory-owner: ${session} -->`,
+      labels: [],
+      head: { sha: head, ref: 'b', repo: { full_name: PRODUCT.repo } },
+    });
+  };
+  let clock = Date.parse('2026-12-23T08:00:00.000Z');
+  expect(
+    task(['request-checks', 'pr:4601'], {
+      env: { FACTORY_AGENT_ROLE: role, PASEO_AGENT_ID: session },
+      paths,
+      runner: unreadable,
+      now: () => new Date(clock),
+      sleep: (ms) => {
+        clock += ms;
+      },
+      out: () => {},
+      err: (line) => err.push(line),
+      checkRequest: label,
+    }),
+  ).toBe(1);
+  expect(err.at(-1)).toContain(`could not read the checks of head ${head}`);
+  expect(err.join('\n')).not.toContain('required checks missing');
+});
+
+test('a head whose checks never ran is asked again, and one still running is not', () => {
+  const world = fixture({
+    checkRuns: [
+      {
+        id: 1,
+        name: 'Draft checks',
+        status: 'completed',
+        conclusion: 'success',
+      },
+    ],
+  });
+  expect(world.ask()).toBe(1);
+  const collected = (requestedChecks: string) =>
+    record(world.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4601',
+      sha: head,
+      fields: { foreign_head: false, requestedChecks },
+    }));
+  // The collector sees the requested runs running: no second request.
+  collected('pending');
+  world.calls.length = 0;
+  expect(world.ask()).toBe(1);
+  expect(world.err.at(-1)).toBe(
+    `refused: checks are already requested for head ${head}`,
+  );
+  expect(writes(world.calls)).toEqual([]);
+  // They never ran, past the grace: the head is asked again.
+  collected('absent');
+  world.state.checkRuns.push(
+    { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
+    { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
+  );
+  world.state.labels = ['run-heavy'];
+  world.calls.length = 0;
+  expect(world.ask()).toBe(0);
+  expect(writes(world.calls).map((call) => call[3])).toEqual([
+    'DELETE',
+    'POST',
+  ]);
+});
+
+test('only the owning builder records a requested head', () => {
+  const { paths } = fixture();
+  expect(
+    record(paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4601',
+      fields: { owner: session },
+    })).written,
+  ).toBe(true);
+  const write = (by: string) =>
+    record(paths, () => ({
+      by,
+      op: 'set',
+      subject: 'pr:4601',
+      fields: { checks_requested_head: head },
+    }));
+  expect(write('frontend-a:99f005b3').written).toBe(false);
+  expect(write('g5:99f005b3').written).toBe(false);
+  expect(write('frontend-d:88f005b3').written).toBe(true);
+  // The owner's session in another role, such as a project lead's.
+  expect(write('platform:88f005b3').written).toBe(true);
+});

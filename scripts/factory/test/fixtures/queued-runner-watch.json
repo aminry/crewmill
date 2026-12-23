@@ -1,0 +1,79 @@
+{
+  "description": "Captured GitHub Actions REST responses from live queued-run proof (account, repository, commit, and host details redacted to acme/shop).",
+  "workflowYaml": "name: Scratch queued check\non:\n  workflow_dispatch:\nconcurrency:\n  group: scratch-306-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n  unmatched:\n    name: Unmatched runner job\n    runs-on: [self-hosted, no-such-label]\n    steps:\n      - run: echo never\n",
+  "runs": {
+    "total_count": 1,
+    "workflow_runs": [
+      {
+        "id": 10242453035,
+        "name": "Scratch queued check",
+        "path": ".github/workflows/scratch-queued.yml",
+        "event": "workflow_dispatch",
+        "status": "queued",
+        "conclusion": null,
+        "workflow_id": 458891942,
+        "run_attempt": 1,
+        "head_branch": "main",
+        "head_sha": "0000000000000000000000000000000000000001",
+        "created_at": "2026-12-18T06:44:51Z",
+        "run_started_at": "2026-12-18T06:44:51Z",
+        "updated_at": "2026-12-18T06:44:51Z",
+        "html_url": "https://github.com/acme/shop/actions/runs/10242453035",
+        "pull_requests": [],
+        "repository": {
+          "full_name": "acme/shop",
+          "owner": {
+            "login": "acme",
+            "type": "User"
+          }
+        }
+      }
+    ]
+  },
+  "jobs": {
+    "total_count": 1,
+    "jobs": [
+      {
+        "id": 154958084306,
+        "run_id": 10242453035,
+        "workflow_name": "Scratch queued check",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000001",
+        "status": "queued",
+        "conclusion": null,
+        "created_at": "2026-12-18T06:44:57Z",
+        "started_at": "2026-12-18T06:44:57Z",
+        "completed_at": null,
+        "name": "Unmatched runner job",
+        "steps": [],
+        "labels": ["self-hosted", "no-such-label"],
+        "runner_id": null,
+        "runner_name": null,
+        "runner_group_id": null,
+        "runner_group_name": null
+      }
+    ]
+  },
+  "runnersEmpty": {
+    "total_count": 0,
+    "runners": []
+  },
+  "runnersOnline": {
+    "total_count": 1,
+    "runners": [
+      {
+        "id": 21,
+        "name": "acme-runner-1",
+        "os": "unknown",
+        "status": "online",
+        "busy": true,
+        "version": "2.337.0",
+        "labels": [
+          { "id": 1, "name": "self-hosted", "type": "read-only" },
+          { "id": 0, "name": "no-such-label", "type": "custom" }
+        ]
+      }
+    ]
+  }
+}

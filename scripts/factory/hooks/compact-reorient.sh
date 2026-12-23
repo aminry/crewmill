@@ -46,7 +46,7 @@ else
 fi
 cat <<MSG
 $project_name autocompaction ($role). Re-check live state before acting on the summary.
-1. Read the "Factory sessions and handovers" section of $project_rules at the root of your checkout, then $project_areas.
+1. Read $project_rules at the root of your checkout, then $project_areas.
 2. $read_handover$size For factory operations, see $notes/README.md.
 3. Check git status, current PR heads, review verdicts, the merge queue and any background runs you started.
 4. Update the handover and continue. Follow $project_rules for when to write RECYCLE-OK.

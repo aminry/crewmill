@@ -2,11 +2,16 @@ import { existsSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { autoQueue } from '../auto-queue.ts';
+import { autoQueue, queueGateStatusLine, urgentFirst } from '../auto-queue.ts';
+import { MAIN_RED_LABEL } from '../main-health.ts';
 import { factoryPaths } from '../log.ts';
-import { PRODUCT } from '../project.ts';
+import { isLandingBase, PRODUCT } from '../project.ts';
 import { watchQueueCommands } from '../queue-command.ts';
-import type { QueueGate, QueueGateResult } from '../queue-gate.ts';
+import type {
+  QueueGate,
+  QueueGateResult,
+  QueueGateWaiting,
+} from '../queue-gate.ts';
 import { readQueueWaits, recordQueueWait } from '../queue-wait.ts';
 import { enqueueReview, withReviews } from '../review-request.ts';
 import type { Runner } from '../runner.ts';
@@ -51,6 +56,7 @@ function fixture(draft = false) {
     gate: 'SUCCESS',
     missingGate: false,
     missingRollup: false,
+    manyContexts: false,
     truncatedGate: false,
     gateStatus: 'COMPLETED',
     dispatchFails: false,
@@ -80,6 +86,15 @@ function fixture(draft = false) {
       createdAt?: string;
     }[],
     reviewedHead: head,
+    /** Text after the generated approval's verdict word, such as its findings. */
+    reviewText: '',
+    /** The issues GitHub closes when the pull request lands. */
+    closing: [] as number[],
+    /** GitHub's total of closing references, when it is more than the page. */
+    closingTotal: undefined as number | undefined,
+    /** When GitHub records the pull request's base change, if it changed. */
+    baseChangedAt: undefined as string | undefined,
+    committed: '2026-12-12T07:00:00Z',
   };
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
@@ -123,6 +138,10 @@ function fixture(draft = false) {
           repository: {
             [`p${number}`]: {
               mergeable: pull.mergeable ? 'MERGEABLE' : 'CONFLICTING',
+              closingIssuesReferences: {
+                totalCount: world.closingTotal ?? world.closing.length,
+                nodes: world.closing.map((closes) => ({ number: closes })),
+              },
               commits: {
                 nodes: [
                   {
@@ -130,7 +149,15 @@ function fixture(draft = false) {
                       oid: world.checkHead ?? pull.head.sha,
                       statusCheckRollup: world.missingRollup
                         ? null
-                        : { contexts: { nodes: [] } },
+                        : {
+                            contexts: {
+                              nodes: [],
+                              pageInfo: {
+                                hasNextPage: world.manyContexts,
+                                endCursor: 'next',
+                              },
+                            },
+                          },
                       checkSuites: {
                         pageInfo: { hasPreviousPage: world.truncatedGate },
                         nodes: [
@@ -247,13 +274,20 @@ function fixture(draft = false) {
     }
     if (endpoint === `${repo}/issues/${number}/events?per_page=100`)
       return ok([
-        [{ event: 'labeled', id: world.event, label: { name: 'dequeued' } }],
+        [
+          { event: 'labeled', id: world.event, label: { name: 'dequeued' } },
+          ...(world.baseChangedAt
+            ? [{ event: 'base_ref_changed', created_at: world.baseChangedAt }]
+            : []),
+        ],
       ]);
+    if (endpoint === `${repo}/git/commits/${pull.head.sha}`)
+      return ok({ committer: { date: world.committed } });
     if (endpoint === `${repo}/issues/${number}/comments?per_page=100`) {
       const comments = world.reviewedHead
         ? [
             {
-              body: `### G5 review of #${number} at ${world.reviewedHead}\n\n**APPROVE**\n`,
+              body: `### G5 review of #${number} at ${world.reviewedHead}\n\n**APPROVE**\n${world.reviewText}`,
               author: PRODUCT.owner,
               at: world.approvalAt,
             },
@@ -333,6 +367,182 @@ function fixture(draft = false) {
 }
 
 describe('automatic initial product queue requests', () => {
+  test('a head GitHub would close a Part-of issue with is not queued, and its owner is told once', () => {
+    const { world, pass, notice, out } = fixture();
+    world.pull.body +=
+      '\nPart of #9685\nNo-task: the full PR will close #9685.\n';
+    world.closing = [9685];
+    const told = { notify: notice };
+    expect(pass(true, told)).toBe(true);
+    expect(pass(true, told)).toBe(true);
+    expect(world.writes).toEqual([]);
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      owner,
+      expect.stringMatching(/is not queued: GitHub would close #9685/),
+    );
+    expect(out).toHaveBeenCalledWith(
+      expect.stringMatching(/^auto-queue: #3942 at [0-9a-f]{40}: not queued:/),
+    );
+    // Reworded: the closing reference is gone and the head queues.
+    world.closing = [];
+    expect(pass(true, told)).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  describe('an approval that lists fold-in items', () => {
+    const foldIns =
+      '\n## Findings\n\n1. [new] [fold-in] src/a.ts:12 rename the helper\n2. [new] [optional] src/b.ts:3 a shorter name\n';
+    const newHead = 'c'.repeat(40);
+    const release = (head: string, login = PRODUCT.owner) => ({
+      id: 7650000001,
+      body: `land-as-is ${head}: fold-ins deferred\n\n<!-- factory-land-as-is: ${head} -->`,
+      user: { login },
+      createdAt: '2026-12-12T08:01:00Z',
+    });
+
+    test('holds its exact head, and its owner is told once', () => {
+      const { world, pass, notice, out } = fixture();
+      world.reviewText = foldIns;
+      const told = { notify: notice };
+      expect(pass(true, told)).toBe(true);
+      expect(pass(true, told)).toBe(true);
+      expect(world.writes).toEqual([]);
+      expect(notice).toHaveBeenCalledExactlyOnceWith(
+        owner,
+        `#3942 at ${readyHead} is approved, fold-ins pending: 1 from G5, so it is not queued. Push the fold-in items; the new head is queued once its approval carries or is given again. If the lead defers them, the lead runs crewmill land-as-is on this exact head.`,
+      );
+      expect(out).toHaveBeenCalledWith(
+        `auto-queue: #3942 at ${readyHead}: not queued: approved, fold-ins pending: 1 from G5`,
+      );
+    });
+
+    test('a newer head queues once it is approved again', () => {
+      const { world, pass } = fixture();
+      world.reviewText = foldIns;
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual([]);
+      // The fold-in approval of the earlier head stays on the pull request.
+      world.comments.push({
+        id: 7650000002,
+        body: `### G5 review of #3942 at ${readyHead}\n\n**APPROVE**\n${foldIns}`,
+        user: { login: PRODUCT.owner },
+        createdAt: '2026-12-12T07:58:00Z',
+      });
+      world.pull.head.sha = newHead;
+      world.reviewedHead = newHead;
+      world.reviewText = '';
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual(['@mergifyio queue']);
+    });
+
+    test('a newer head whose approval carries queues', () => {
+      // The fold-in approval names the earlier head, and Review gates passed
+      // the new one with that approval carried.
+      const { world, pass } = fixture();
+      world.reviewedHead = carriedHead;
+      world.reviewText = foldIns;
+      world.carried = true;
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual(['@mergifyio queue']);
+    });
+
+    test('the lead releasing that exact head queues it', () => {
+      const { world, pass } = fixture();
+      world.reviewText = foldIns;
+      world.comments = [release(readyHead)];
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual(['@mergifyio queue']);
+    });
+
+    test('a fold-in approval posted after the release still holds', () => {
+      const { world, pass } = fixture();
+      world.reviewText = foldIns;
+      world.comments = [
+        release(readyHead),
+        {
+          id: 7650000006,
+          body: `g6-approved ${readyHead}\n\n**APPROVE**\n${foldIns}`,
+          user: { login: PRODUCT.owner },
+          createdAt: '2026-12-12T08:02:00Z',
+        },
+      ];
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual([]);
+    });
+
+    test.each([
+      ['an older head', () => release(carriedHead)],
+      ['another login', () => release(readyHead, 'someone-else')],
+      [
+        'a quote inside another comment',
+        () => ({
+          ...release(readyHead),
+          body: `Context.\n\n${release(readyHead).body}`,
+        }),
+      ],
+    ])('a release of %s does not', (_case, comment) => {
+      const { world, pass } = fixture();
+      world.reviewText = foldIns;
+      world.comments = [comment()];
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual([]);
+    });
+
+    test('a later approval of the same head without fold-ins queues it', () => {
+      const { world, pass } = fixture();
+      world.comments = [
+        {
+          id: 7650000003,
+          body: `### G5 review of #3942 at ${readyHead}\n\n**APPROVE**\n${foldIns}`,
+          user: { login: PRODUCT.owner },
+          createdAt: '2026-12-12T07:50:00Z',
+        },
+      ];
+      // The fixture's own approval comes first; put the fold-in one last.
+      world.reviewText = foldIns;
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual([]);
+      world.reviewText = '';
+      world.comments.push({
+        id: 7650000004,
+        body: `### G5 review of #3942 at ${readyHead}\n\n**APPROVE**\n`,
+        user: { login: PRODUCT.owner },
+        createdAt: '2026-12-12T07:59:00Z',
+      });
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual(['@mergifyio queue']);
+    });
+  });
+
+  test('a head whose closing references GitHub cut short is not queued until they are read whole', () => {
+    const { world, pass, out } = fixture();
+    world.closing = Array.from({ length: 25 }, (_, i) => 7000 + i);
+    world.closingTotal = 26;
+    expect(pass(true)).toBe(true);
+    expect(world.writes).toEqual([]);
+    expect(out).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /not queued: could not read the issues it closes on landing; will retry$/,
+      ),
+    );
+    world.closing = [];
+    world.closingTotal = undefined;
+    expect(pass(true)).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('queue admission reads the Review gates result without paging unrelated check contexts', () => {
+    const { world, pass, run } = fixture();
+    world.manyContexts = true;
+    expect(pass()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+    const queries = run.mock.calls.filter(([, args]) => args[1] === 'graphql');
+    expect(queries).toHaveLength(1);
+    expect(queries[0][1].join(' ')).toContain(
+      'contexts(first: 1) { __typename }',
+    );
+  });
+
   test('requests once per head, notifies the builder once when queued, and resets on a new head', () => {
     const { world, pass, watch, notice } = fixture();
     expect(pass()).toBe(true);
@@ -353,6 +563,84 @@ describe('automatic initial product queue requests', () => {
     world.comments = [];
     expect(pass()).toBe(true);
     expect(world.writes).toEqual(['@mergifyio queue', '@mergifyio queue']);
+  });
+
+  test('queues a cherry-picked fix into a release branch, but not one retargeted since it was listed', () => {
+    // Release flow (issue 505): fixes land on release/N through its own queue.
+    const release = fixture();
+    release.world.pull.base = { ref: 'release/25' };
+    expect(release.pass()).toBe(true);
+    expect(release.world.writes).toEqual(['@mergifyio queue']);
+    const moved = fixture();
+    moved.world.pull.base = { ref: 'release/25' };
+    moved.world.overrides = { base: { ref: PRODUCT.base } };
+    expect(moved.pass()).toBe(true);
+    expect(moved.world.writes).toEqual([]);
+    const other = fixture();
+    other.world.pull.base = { ref: 'feature/x' };
+    expect(other.pass()).toBe(true);
+    expect(other.world.writes).toEqual([]);
+  });
+
+  test.each([
+    ['onto a release branch', 'release/25'],
+    ['back onto the main base', PRODUCT.base],
+  ])(
+    'does not queue a pull request retargeted %s after its review, though every read shows the new base',
+    (_case, base) => {
+      // The approval (07:45) and the head (07:00) were checked against the old base.
+      const moved = fixture();
+      moved.world.pull.base = { ref: base };
+      moved.world.approvalAt = '2026-12-12T07:45:00Z';
+      moved.world.baseChangedAt = '2026-12-12T07:50:00Z';
+      expect(moved.pass()).toBe(true);
+      expect(moved.world.writes).toEqual([]);
+      expect(moved.out.mock.calls.flat().join('\n')).toContain(
+        'its base changed at 2026-12-12T07:50:00.000Z',
+      );
+      // The refusal holds for that head without reading again.
+      const calls = moved.run.mock.calls.length;
+      expect(moved.pass()).toBe(true);
+      expect(
+        moved.run.mock.calls
+          .slice(calls)
+          .some(([, args]) => args[1]?.endsWith('/git/commits/' + readyHead)),
+      ).toBe(false);
+      // A head made after the retarget still rests on the earlier review.
+      const carried = fixture();
+      carried.world.pull.base = { ref: base };
+      carried.world.approvalAt = '2026-12-12T07:45:00Z';
+      carried.world.baseChangedAt = '2026-12-12T07:50:00Z';
+      carried.world.committed = '2026-12-12T07:55:00Z';
+      expect(carried.pass()).toBe(true);
+      expect(carried.world.writes).toEqual([]);
+      // Retargeted before the head was made and before any review: queued.
+      const early = fixture();
+      early.world.pull.base = { ref: base };
+      early.world.approvalAt = '2026-12-12T07:45:00Z';
+      early.world.baseChangedAt = '2026-12-12T06:30:00Z';
+      expect(early.pass()).toBe(true);
+      expect(early.world.writes).toEqual(['@mergifyio queue']);
+    },
+  );
+
+  test('a landing base is the base or exactly one release branch', () => {
+    for (const ref of [PRODUCT.base, 'release/25', 'release/2026.12-rc_1'])
+      expect(isLandingBase(ref)).toBe(true);
+    for (const ref of [
+      'release/',
+      'release/a/b',
+      'release/..',
+      'release/a..b',
+      'release/.',
+      'release/-x',
+      'release/_25',
+      'releases/25',
+      'release-25',
+      `release/${'x'.repeat(41)}`,
+      undefined,
+    ])
+      expect(isLandingBase(ref)).toBe(false);
   });
 
   test.each([false, true])(
@@ -434,6 +722,25 @@ describe('automatic initial product queue requests', () => {
     expect(pass()).toBe(true);
     expect(world.writes).toEqual([]);
   });
+
+  test.each([false, true])(
+    'recovers a missing gate on a release pull request, but not one retargeted during the pull read: %s',
+    (retargeted) => {
+      const { world, pass, run } = fixture();
+      world.missingGate = true;
+      world.approvalAt = '2026-12-12T07:45:00Z';
+      world.pull.labels = [{ name: 'queued' }];
+      world.pull.base = { ref: 'release/25' };
+      const baseRun = run.getMockImplementation()!;
+      run.mockImplementation((...args) => {
+        if (retargeted && args[1][1] === `${repo}/pulls/3942`)
+          world.pull.base = { ref: PRODUCT.base };
+        return baseRun(...args);
+      });
+      expect(pass()).toBe(true);
+      expect(world.writes).toEqual(retargeted ? [] : ['dispatch']);
+    },
+  );
 
   test('does not dispatch when the gate appears during the final pull read', () => {
     const { world, pass, run } = fixture();
@@ -733,10 +1040,20 @@ describe('automatic initial product queue requests', () => {
 
 describe('the queue gate before the first queue request', () => {
   const gated = (draft = false) => {
-    const state = { state: 'pending' as QueueGateResult['state'] };
+    const state: {
+      state: QueueGateResult['state'];
+      waiting?: QueueGateWaiting;
+      reason?: string;
+    } = { state: 'pending' };
     const gate = vi.fn<QueueGate>(() => ({
       state: state.state,
       runs: state.state === 'failed' ? [41, 42] : [],
+      ...(state.state === 'pending' && state.waiting
+        ? { waiting: state.waiting }
+        : {}),
+      ...(state.state === 'pending' && state.waiting === 'fault' && state.reason
+        ? { reason: state.reason }
+        : {}),
     }));
     const notify = vi.fn(() => true);
     const made = fixture(draft);
@@ -755,6 +1072,8 @@ describe('the queue gate before the first queue request', () => {
         world.pull.number,
         world.pull.head.sha,
         'builder/issue',
+        false,
+        PRODUCT.base,
       );
       state.state = 'passed';
       expect(pass()).toBe(true);
@@ -829,6 +1148,8 @@ describe('the queue gate before the first queue request', () => {
       made.world.pull.number,
       made.world.pull.head.sha,
       'builder/issue',
+      false,
+      PRODUCT.base,
     );
     expect(made.world.writes).toEqual([]);
   });
@@ -851,6 +1172,31 @@ describe('the queue gate before the first queue request', () => {
     expect(made.gate).not.toHaveBeenCalled();
   });
 
+  test("passes a release pull request's base to the gate, also when it stops its head", () => {
+    const made = gated(true);
+    made.world.pull.base = { ref: 'release/25' };
+    const first = made.world.pull.head.sha;
+    const { number } = made.world.pull;
+    request(made);
+    expect(made.pass()).toBe(true);
+    expect(made.gate.mock.calls.at(-1)).toEqual([
+      number,
+      first,
+      'builder/issue',
+      false,
+      'release/25',
+    ]);
+    made.world.pull.head.sha = 'b'.repeat(40);
+    expect(made.pass()).toBe(true);
+    expect(made.gate).toHaveBeenCalledWith(
+      number,
+      first,
+      'builder/issue',
+      true,
+      'release/25',
+    );
+  });
+
   test('stops the runs of a head that was replaced or closed', () => {
     const made = gated(true);
     const first = made.world.pull.head.sha;
@@ -865,6 +1211,7 @@ describe('the queue gate before the first queue request', () => {
       first,
       'builder/issue',
       true,
+      PRODUCT.base,
     ]);
     request(made);
     expect(made.pass()).toBe(true);
@@ -872,6 +1219,8 @@ describe('the queue gate before the first queue request', () => {
       number,
       second,
       'builder/issue',
+      false,
+      PRODUCT.base,
     ]);
     made.gate.mockClear();
     made.world.closed = true;
@@ -881,6 +1230,7 @@ describe('the queue gate before the first queue request', () => {
       second,
       'builder/issue',
       true,
+      PRODUCT.base,
     );
   });
 
@@ -906,14 +1256,14 @@ describe('the queue gate before the first queue request', () => {
     gate.mockImplementationOnce(unreachable);
     expect(pass()).toBe(false);
     expect(gate.mock.calls).toEqual([
-      [number, first, 'builder/issue', true],
-      [number, second, 'builder/issue'],
+      [number, first, 'builder/issue', true, PRODUCT.base],
+      [number, second, 'builder/issue', false, PRODUCT.base],
     ]);
     gate.mockClear();
     expect(pass()).toBe(true);
     expect(pass()).toBe(true);
     expect(gate.mock.calls.filter((call) => call[3])).toEqual([
-      [number, first, 'builder/issue', true],
+      [number, first, 'builder/issue', true, PRODUCT.base],
     ]);
   });
 
@@ -927,12 +1277,14 @@ describe('the queue gate before the first queue request', () => {
     const state = () =>
       JSON.parse(readFileSync(join(paths.root, 'auto-queue.json'), 'utf8'));
     expect(state()).toEqual({
-      [number]: { stops: [{ head: second, branch: 'builder/issue' }] },
+      [number]: {
+        stops: [{ head: second, branch: 'builder/issue', base: PRODUCT.base }],
+      },
     });
     expect(pass()).toBe(true);
     expect(state()).toEqual({});
     expect(pass()).toBe(true);
-    const stop = [number, second, 'builder/issue', true];
+    const stop = [number, second, 'builder/issue', true, PRODUCT.base];
     expect(gate.mock.calls).toEqual([stop, stop]);
   });
 
@@ -940,7 +1292,9 @@ describe('the queue gate before the first queue request', () => {
     const { paths, pass, gate, first, number } = pushedOver();
     writeFileSync(join(paths.root, 'queue-gate.off'), '');
     expect(pass()).toBe(true);
-    expect(gate.mock.calls).toEqual([[number, first, 'builder/issue', true]]);
+    expect(gate.mock.calls).toEqual([
+      [number, first, 'builder/issue', true, PRODUCT.base],
+    ]);
   });
 
   test('stops calling a hung hook for the rest of the pass', () => {
@@ -1023,6 +1377,7 @@ describe('the queue gate before the first queue request', () => {
         number: made.world.pull.number,
         head: made.world.pull.head.sha,
         minutes: 6,
+        approvedAt: Date.parse(made.world.approvalAt),
       },
     ]);
   });
@@ -1068,6 +1423,18 @@ describe('the queue gate before the first queue request', () => {
       null,
       expect.stringContaining('queue-gate.off'),
     );
+    expect(made.notify).toHaveBeenLastCalledWith(
+      null,
+      expect.stringContaining(
+        `Mid-gate: #${made.world.pull.number} at ${made.world.pull.head.sha}.`,
+      ),
+    );
+    expect(made.notify).toHaveBeenLastCalledWith(
+      null,
+      expect.stringContaining(
+        "use the project's queue-proof commands to run missing proofs manually",
+      ),
+    );
     // Removing the file turns the gate on again: the same waits do not count.
     const off = join(made.paths.root, 'queue-gate.off');
     rmSync(off);
@@ -1090,4 +1457,520 @@ describe('the queue gate before the first queue request', () => {
     expect(pass()).toBe(false);
     expect(world.writes).toEqual([]);
   });
+
+  test('a long capacity wait does not trip and reports waiting on capacity in status', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    made.state.waiting = 'capacity';
+    const t0 = Date.parse(at);
+    // Nine prior heads that each waited 90 min on capacity (0 fault min).
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 90,
+        approvedAt: t0 - 90 * 60_000,
+        excluded: [{ start: t0 - 90 * 60_000, end: t0 }],
+      });
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    // 90 minutes queued for free remote places does not trip the 15 min limit.
+    const t90 = t0 + 90 * 60_000;
+    expect(made.pass(true, new Date(t90))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(made.notify).not.toHaveBeenCalled();
+    expect(queueGateStatusLine(made.paths.root, new Date(t90))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 90 min)`,
+    );
+    // Proofs move to running for 10 minutes, then pass and queue cleanly.
+    made.state.waiting = 'running';
+    const t95 = t90 + 5 * 60_000;
+    expect(made.pass(true, new Date(t95))).toBe(true);
+    expect(
+      queueGateStatusLine(made.paths.root, new Date(t95 + 10 * 60_000)),
+    ).toBe(`Queue gate: 1 running proofs (#${made.world.pull.number} 10 min)`);
+    made.state.state = 'passed';
+    const t105 = t95 + 10 * 60_000;
+    expect(made.pass(true, new Date(t105))).toBe(true);
+    expect(made.world.writes).toEqual(['@mergifyio queue']);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t105))).toBe(
+      'Queue gate: on, no heads waiting',
+    );
+    const recorded = readQueueWaits(made.paths).at(-1)!;
+    expect(recorded.capacity).toEqual([{ start: t0, end: t95 }]);
+    expect(recorded.excluded).toEqual([{ start: t95, end: t105 }]);
+  });
+
+  test('a pending head waiting on capacity does not trigger a trip alongside nine prior faults', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    made.state.waiting = 'capacity';
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    expect(made.pass(true, new Date(t0 + 90 * 60_000))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+  });
+
+  test('a gate fault (hook error) trips at the limit and reports gate fault in status', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    made.gate.mockImplementation(() => {
+      throw new Error('the queue gate hook failed: exit 1');
+    });
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(false);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(
+      queueGateStatusLine(made.paths.root, new Date(t0 + 10 * 60_000)),
+    ).toBe(
+      `Queue gate: 1 waiting on gate fault (#${made.world.pull.number} 10 min); hook failed 1 pass in a row`,
+    );
+    // Past the 15 min limit, the erroring gate trips itself off.
+    const t16 = t0 + 16 * 60_000;
+    expect(made.pass(true, new Date(t16))).toBe(false);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(true);
+    expect(queueGateStatusLine(made.paths.root, new Date(t16))).toBe(
+      'Queue gate: off (queue-gate.off)',
+    );
+  });
+
+  test('a gate fault after a long capacity wait trips once fault time exceeds the limit', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    made.state.waiting = 'capacity';
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    const t60 = t0 + 60 * 60_000;
+    expect(made.pass(true, new Date(t60))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    // Gate now hits a fault (e.g. lost results); 10 min of fault does not trip yet.
+    made.state.waiting = 'fault';
+    const t62 = t60 + 2 * 60_000;
+    expect(made.pass(true, new Date(t62))).toBe(true);
+    const t72 = t62 + 10 * 60_000;
+    expect(made.pass(true, new Date(t72))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t72))).toBe(
+      `Queue gate: 1 waiting on gate fault (#${made.world.pull.number} 10 min)`,
+    );
+    // At 16 min of fault time, the gate trips.
+    const t78 = t62 + 16 * 60_000;
+    expect(made.pass(true, new Date(t78))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(true);
+  });
+
+  test('clears wait status once G5 requests changes and the head is no longer polled', () => {
+    const made = gated(true);
+    made.world.gate = 'FAILURE';
+    made.state.waiting = 'capacity';
+    const row = request(made);
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    expect(queueGateStatusLine(made.paths.root, new Date(t0))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 0 min)`,
+    );
+    withReviews(made.paths, (rows, save) => {
+      Object.assign(
+        rows.find(({ id }) => id === row.id)!,
+        { status: 'finished', verdict: { word: 'CHANGES' } },
+      );
+      save();
+    });
+    expect(made.pass(true, new Date(t0 + 2 * 60_000))).toBe(true);
+    expect(
+      queueGateStatusLine(made.paths.root, new Date(t0 + 2 * 60_000)),
+    ).toBe('Queue gate: on, no heads waiting');
+  });
+
+  test('rerunning a flaky lane on a head in gateFailures does not count as a live fault sample', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    // The head fails the queue gate and its builder is notified (recorded in gateFailures).
+    made.state.state = 'failed';
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    expect(made.notify).toHaveBeenCalledOnce();
+    // 30 minutes later, the builder reruns the flaky lane on the same head and waits on capacity.
+    made.state.state = 'pending';
+    made.state.waiting = 'capacity';
+    const t30 = t0 + 30 * 60_000;
+    expect(made.pass(true, new Date(t30))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t30))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 0 min)`,
+    );
+    const t60 = t30 + 30 * 60_000;
+    expect(made.pass(true, new Date(t60))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t60))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 30 min)`,
+    );
+  });
+
+  test('removing the dequeued label on the same head preserves capacity wait tracking', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    // First observe the dequeued label on this head (sets entry.dequeue = { event, head }).
+    made.world.pull.labels = [{ name: 'dequeued' }];
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    // Removing the dequeued label returns the head to unblocked; capacity wait must accumulate.
+    made.world.pull.labels = [];
+    made.state.waiting = 'capacity';
+    const t2 = t0 + 2 * 60_000;
+    expect(made.pass(true, new Date(t2))).toBe(true);
+    const t20 = t2 + 18 * 60_000;
+    expect(made.pass(true, new Date(t20))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t20))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 18 min)`,
+    );
+    const t40 = t20 + 20 * 60_000;
+    expect(made.pass(true, new Date(t40))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t40))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 38 min)`,
+    );
+  });
+
+  test('an approved head skipped by a hung hook pass budget counts as a gate fault and trips at the limit', () => {
+    const made = pushedOver();
+    made.world.gate = 'SUCCESS';
+    made.world.approvalAt = at;
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    let clock = 0;
+    const spy = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    // The old head's stop uses the whole pass budget so the new head is never answered.
+    made.gate.mockImplementation(() => {
+      clock += 180_000;
+      throw new Error('timed out');
+    });
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(false);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(
+      queueGateStatusLine(made.paths.root, new Date(t0 + 10 * 60_000)),
+    ).toBe(
+      `Queue gate: 1 waiting on gate fault (#${made.number} 10 min); hook failed 1 pass in a row`,
+    );
+    const t16 = t0 + 16 * 60_000;
+    expect(made.pass(true, new Date(t16))).toBe(false);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(true);
+    spy.mockRestore();
+  });
+
+  test('queueGateStatusLine groups wait kinds, caps long lists, and ignores invalid entries', () => {
+    const paths = factoryPaths({ FACTORY_HOME: testTempDir('gate-status-') });
+    const now = new Date('2026-12-18T12:00:00Z');
+    const ago = (min: number) => now.getTime() - min * 60_000;
+    writeFileSync(
+      join(paths.root, 'auto-queue.json'),
+      JSON.stringify({
+        10: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(70),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        11: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(60),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        12: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(50),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        13: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(40),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        14: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(30),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        15: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(20),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        20: {
+          gateWait: {
+            head: readyHead,
+            kind: 'fault',
+            since: ago(12),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        21: {
+          gateWait: {
+            head: readyHead,
+            kind: 'QUOTED untrusted text',
+            since: ago(5),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        22: {
+          attempted: [readyHead],
+          gateWait: {
+            head: readyHead,
+            kind: 'fault',
+            since: ago(99),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+      }),
+    );
+    const line = queueGateStatusLine(paths.root, now);
+    expect(line).toBe(
+      'Queue gate: 1 waiting on gate fault (#20 12 min); 6 waiting on capacity (#10 70 min, #11 60 min, #12 50 min, #13 40 min, #14 30 min, +1 more)',
+    );
+    expect(line).not.toContain('QUOTED');
+    writeFileSync(join(paths.root, 'auto-queue.json'), '{bad json');
+    expect(queueGateStatusLine(paths.root, now)).toBe(
+      'Queue gate: status unavailable',
+    );
+  });
+
+  test('a capacity wait past maxCapacityWaitMinutes names the head in status and trips at the wait limit', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    made.state.waiting = 'capacity';
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    // At 120 min (exact bound): excused, does not trip, status shows capacity wait.
+    const t120 = t0 + 120 * 60_000;
+    expect(made.pass(true, new Date(t120))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t120))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 120 min)`,
+    );
+    // At 130 min (10 min past 120 min bound <= 15 min limit): still on, status flags past bound.
+    const t130 = t0 + 130 * 60_000;
+    expect(made.pass(true, new Date(t130))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t130))).toBe(
+      `Queue gate: 1 waiting on capacity (#${made.world.pull.number} 130 min past 120 min bound)`,
+    );
+    // At 136 min (16 min past 120 min bound > 15 min limit): trips the gate.
+    const t136 = t0 + 136 * 60_000;
+    expect(made.pass(true, new Date(t136))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(true);
+    expect(made.notify).toHaveBeenCalledWith(
+      null,
+      expect.stringContaining(
+        `Mid-gate: #${made.world.pull.number} at ${made.world.pull.head.sha}.`,
+      ),
+    );
+  });
+
+  test('a hook fault report with reason counts at once and surfaces the reason in logs, status and alert', () => {
+    const made = gated();
+    made.world.approvalAt = at;
+    made.state.waiting = 'fault';
+    made.state.reason = 'no-online-runner';
+    for (let number = 1; number <= 9; number++)
+      recordQueueWait(made.paths, {
+        at,
+        number,
+        head: readyHead,
+        minutes: 20,
+      });
+    const t0 = Date.parse(at);
+    expect(made.pass(true, new Date(t0))).toBe(true);
+    expect(made.out).toHaveBeenCalledWith(
+      `auto-queue: #${made.world.pull.number} at ${made.world.pull.head.sha}: queue gate pending (fault: no-online-runner)`,
+    );
+    // At 10 min: still under 15 min wait limit, status names head and fault reason.
+    const t10 = t0 + 10 * 60_000;
+    expect(made.pass(true, new Date(t10))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(false);
+    expect(queueGateStatusLine(made.paths.root, new Date(t10))).toBe(
+      `Queue gate: 1 waiting on gate fault (#${made.world.pull.number} 10 min: no-online-runner)`,
+    );
+    // At 16 min: trips immediately with zero capacity excuse, alert includes fault reason.
+    const t16 = t0 + 16 * 60_000;
+    expect(made.pass(true, new Date(t16))).toBe(true);
+    expect(existsSync(join(made.paths.root, 'queue-gate.off'))).toBe(true);
+    expect(made.notify).toHaveBeenCalledWith(
+      null,
+      expect.stringContaining(
+        `Mid-gate: #${made.world.pull.number} at ${made.world.pull.head.sha} (no-online-runner).`,
+      ),
+    );
+  });
+
+  test('queueGateStatusLine reports per-project capacity count, longest total wait, past-bound flag and validated fault reasons', () => {
+    const projectA = factoryPaths({
+      FACTORY_HOME: testTempDir('gate-status-a-'),
+    });
+    const projectB = factoryPaths({
+      FACTORY_HOME: testTempDir('gate-status-b-'),
+    });
+    const now = new Date('2026-12-18T12:00:00Z');
+    const ago = (min: number) => now.getTime() - min * 60_000;
+    writeFileSync(
+      join(projectA.root, 'auto-queue.json'),
+      JSON.stringify({
+        10: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(50),
+            observedAt: ago(1),
+            excluded: [{ start: ago(60), end: ago(50) }],
+            // 85 min prior capacity + 50 min active = 135 min total (longest wait).
+            capacity: [{ start: ago(145), end: ago(60) }],
+          },
+        },
+        11: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(80),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        20: {
+          gateWait: {
+            head: readyHead,
+            kind: 'fault',
+            reason: 'no-online-runner',
+            since: ago(12),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+        21: {
+          gateWait: {
+            head: readyHead,
+            kind: 'fault',
+            reason: 'QUOTED untrusted text',
+            since: ago(5),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+      }),
+    );
+    writeFileSync(
+      join(projectB.root, 'auto-queue.json'),
+      JSON.stringify({
+        30: {
+          gateWait: {
+            head: readyHead,
+            kind: 'capacity',
+            since: ago(65),
+            observedAt: ago(1),
+            excluded: [],
+          },
+        },
+      }),
+    );
+    const lineA = queueGateStatusLine(projectA.root, now, 120);
+    expect(lineA).toBe(
+      'Queue gate: 2 waiting on gate fault (#20 12 min: no-online-runner, #21 5 min); 2 waiting on capacity (#10 135 min past 120 min bound, #11 80 min)',
+    );
+    expect(lineA).not.toContain('QUOTED');
+    // Project B has its own heads and operating bound (60 min).
+    expect(queueGateStatusLine(projectB.root, now, 60)).toBe(
+      'Queue gate: 1 waiting on capacity (#30 65 min past 60 min bound)',
+    );
+  });
+});
+
+test('the most urgent pull requests are queued first, in listed order within a level', () => {
+  const pull = (number: number, ...names: string[]) => ({
+    number,
+    labels: names.map((name) => ({ name })),
+  });
+  expect(
+    urgentFirst([
+      pull(1),
+      pull(2, MAIN_RED_LABEL),
+      pull(3, PRODUCT.labels.releaseCritical),
+      pull(4),
+      pull(5, PRODUCT.labels.trainPriority),
+      pull(6, PRODUCT.labels.queuePriority!),
+    ]).map(({ number }) => number),
+  ).toEqual([3, 2, 5, 6, 1, 4]);
 });

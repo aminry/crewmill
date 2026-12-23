@@ -1,6 +1,6 @@
 /**
  * End-to-end Chromium virtual-authenticator check for dashboard passkey answers
- * (product #2603, G6 build condition V3):
+ * (G6 build condition V3):
  *
  * 1. Registers a real ES256 WebAuthn passkey on the simulated tailnet HTTPS origin
  *    for the initial trust root, then uses the dashboard to add a second key.
@@ -142,6 +142,26 @@ try {
           { id: '1', label: 'Approve A' },
           { id: '2', label: 'Approve B' },
         ],
+      },
+    },
+    {
+      v: 1,
+      ts: '2026-12-10T04:53:00Z',
+      by: 'lead:12345678',
+      op: 'ask',
+      subject: 'ask:other-choice',
+      title: 'Choice ask answered with Other',
+      fields: {
+        for: 'owner',
+        question: 'Choice ask answered with Other',
+        summary: 'Confirm free-text Other answer works end to end.',
+        answer_kind: 'choice',
+        options: [
+          { id: '1', label: 'Option A' },
+          { id: '2', label: 'Option B' },
+        ],
+        recommend: '1',
+        recommend_why: 'Default safe choice.',
       },
     },
   ];
@@ -338,14 +358,55 @@ try {
     const registeredKeys = loadKeys().keys;
     console.log('PASS 1: seeded an initial WebAuthn passkey on committed main');
 
-    // 2. Answer ask:fleet-routing with a note end-to-end.
+    // 2. Answer ask:fleet-routing through the 3-step confirm flow (option -> confirm -> back -> confirm -> passkey).
     const secretNote = 'Chromium e2e private note';
     const card = page.locator('article.ask[data-ask-slug="fleet-routing"]');
     await card.locator('.ask-note').fill(secretNote);
     await card.locator('button[data-option-id="1"]').click();
-    await page
-      .locator('.answered-asks [data-key="answered:ask:fleet-routing"]')
-      .waitFor({ timeout: 10_000 });
+    // Clicking an option opens the confirm step without answering yet.
+    const confirmBox = card.locator('.ask-confirm');
+    await confirmBox.waitFor({ state: 'visible' });
+    assert(
+      (await confirmBox.locator('.ask-confirm-choice').textContent()) ===
+        'Enable now',
+      'confirm step must name the chosen option',
+    );
+    assert(
+      (await confirmBox.locator('.ask-confirm-note').textContent()) ===
+        `Note: ${secretNote}`,
+      'confirm step must display the entered note',
+    );
+    assert(
+      current(paths, { ownerKeys: registeredKeys, ownerOrigin: origin })
+        .subjects['ask:fleet-routing']!.state === 'open',
+      'ask must remain open before clicking Confirm with passkey',
+    );
+    // Going back restores option buttons and preserves the note.
+    await confirmBox.locator('.ask-confirm-back').click();
+    await card.locator('.ask-controls').waitFor({ state: 'visible' });
+    assert(
+      (await card.locator('.ask-note').inputValue()) === secretNote,
+      'going back must preserve the note',
+    );
+    // Choose again and confirm with passkey.
+    await card.locator('button[data-option-id="1"]').click();
+    await confirmBox.waitFor({ state: 'visible' });
+    await confirmBox.locator('.ask-confirm-submit').click();
+    const answeredRow = page.locator(
+      '.answered-asks [data-key="answered:ask:fleet-routing"]',
+    );
+    await answeredRow.waitFor({ timeout: 10_000 });
+    assert(
+      (await card.count()) === 0,
+      'answered card must leave Waiting on you without manual reload',
+    );
+    const answeredTime =
+      (await answeredRow.locator('.when > time').textContent()) ?? '';
+    const answeredText = (await answeredRow.textContent()) ?? '';
+    assert(
+      answeredText.includes('Enable now') && /\bP[SD]T$/.test(answeredTime),
+      `answered row must include answer and Seattle time, got time=${answeredTime} text=${answeredText}`,
+    );
     const folded = current(paths, {
       ownerKeys: registeredKeys,
       ownerOrigin: origin,
@@ -365,7 +426,51 @@ try {
     );
     assert(!notices[0]!.includes(secretNote), 'note leaked to lead notice');
     console.log(
-      'PASS 2: real WebAuthn ES256 answer verified & moved to Answered',
+      'PASS 2: real WebAuthn ES256 answer verified through confirm/back flow & moved to Answered in Seattle time',
+    );
+
+    // 2b. Answer ask:other-choice with the Other answer free-text field.
+    const otherText = 'Defer until next week';
+    const otherCard = page.locator('article.ask[data-ask-slug="other-choice"]');
+    await otherCard.locator('.ask-other-text').fill(otherText);
+    await otherCard.locator('button[data-answer-other="true"]').click();
+    const otherConfirm = otherCard.locator('.ask-confirm');
+    await otherConfirm.waitFor({ state: 'visible' });
+    assert(
+      (await otherConfirm.locator('.ask-confirm-choice').textContent()) ===
+        `Other: ${otherText}`,
+      'confirm step must name Other answer text',
+    );
+    await otherConfirm.locator('.ask-confirm-submit').click();
+    const otherAnsweredRow = page.locator(
+      '.answered-asks [data-key="answered:ask:other-choice"]',
+    );
+    await otherAnsweredRow.waitFor({ timeout: 10_000 });
+    const otherRowTime =
+      (await otherAnsweredRow.locator('.when > time').textContent()) ?? '';
+    const otherRowText = (await otherAnsweredRow.textContent()) ?? '';
+    assert(
+      otherRowText.includes(`Other: ${otherText}`) &&
+        /\bP[SD]T$/.test(otherRowTime),
+      `answered row must show Other text and Seattle time, got time=${otherRowTime} text=${otherRowText}`,
+    );
+    const foldedOther = current(paths, {
+      ownerKeys: registeredKeys,
+      ownerOrigin: origin,
+    });
+    assert(
+      foldedOther.subjects['ask:other-choice']!.fields.answer === 'other' &&
+        foldedOther.subjects['ask:other-choice']!.fields.answer_text ===
+          otherText,
+      'other answer and answer_text verified in fold',
+    );
+    assert(
+      notices[1] ===
+        'OWNER ANSWER: ask:other-choice option:other (read with crewmill-task show ask:other-choice)',
+      `lead notice for other must contain identifiers only, got ${JSON.stringify(notices[1])}`,
+    );
+    console.log(
+      'PASS 2b: choice ask Other free-text answer verified & moved to Answered without reload',
     );
 
     // 3. UV off: server MUST refuse assertion and leave ask:second-ask open.
@@ -502,7 +607,7 @@ try {
     );
     console.log('PASS 4: assertion for another ask refused (403)');
 
-    // 5. Local port has zero answer buttons and zero Passkey registration control.
+    // 5. Local port has zero answer buttons/passkey controls and links each open card to tailnetOrigin.
     const localPage = await context.newPage();
     await localPage.goto(`http://127.0.0.1:${ports.local}/`);
     assert(
@@ -513,7 +618,21 @@ try {
       (await localPage.locator('.option-btn').count()) === 0,
       'local port must have no .option-btn',
     );
-    console.log('PASS 5: local port shows zero passkey controls');
+    assert(
+      (await localPage.locator('.ask-confirm').count()) === 0,
+      'local port must have no .ask-confirm',
+    );
+    const localLink = localPage.locator(
+      'article#ask-second-ask a.ask-passkey-link',
+    );
+    assert(
+      (await localLink.count()) === 1 &&
+        (await localLink.getAttribute('href')) === `${origin}/#ask-second-ask`,
+      'local open card must link to the same card on configured tailnetOrigin',
+    );
+    console.log(
+      'PASS 5: local port shows zero passkey controls and links open cards to configured tailnetOrigin',
+    );
 
     await page.click('#passkey-register');
     await page.fill('#passkey-device', 'phone');

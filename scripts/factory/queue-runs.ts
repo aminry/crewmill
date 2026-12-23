@@ -4,7 +4,8 @@ import type { Collector } from './collect.ts';
 import { rateProblem } from './collectors/github.ts';
 import { ensureRoot } from './log.ts';
 import { validId } from './main-safety-github.ts';
-import { PRODUCT } from './project.ts';
+import { BROWSER_REPORT_JOBS, PRODUCT } from './project.ts';
+import { namedByTitle } from './queue-members.ts';
 import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 
@@ -35,7 +36,22 @@ export interface QueueRuns {
   version: typeof CACHE_VERSION;
   at: string;
   complete: boolean;
-  runs: { at: string; result: QueueResult; checkedAttempt?: string }[];
+  runs: {
+    at: string;
+    result: QueueResult;
+    checkedAttempt?: string;
+    /** How many pull requests the draft checked, from its title: 2 or more is a batch. */
+    checked?: number;
+  }[];
+}
+
+/** Root failures of the runs, and how many of them were batch drafts. */
+export function rootFailures(runs: QueueRuns['runs']) {
+  const failed = runs.filter(({ result }) => result === 'failed');
+  return {
+    failed: failed.length,
+    batches: failed.filter(({ checked }) => (checked ?? 0) > 1).length,
+  };
 }
 
 /** The desk can read queue outcomes without making a GitHub request. */
@@ -58,7 +74,9 @@ export function readQueueRuns(root: string): QueueRuns | null {
         Number.isFinite(Date.parse(row.at)) &&
         (row.result === 'failed' ||
           row.result === 'cancelled' ||
-          row.result === 'unknown'),
+          row.result === 'unknown') &&
+        (row.checked === undefined ||
+          (Number.isSafeInteger(row.checked) && row.checked > 0)),
     );
     return {
       version: CACHE_VERSION,
@@ -87,13 +105,13 @@ interface AttemptJobs {
 
 // The Actions jobs API exposes display names and steps, not workflow job IDs
 // or needs. Match the steps that propagate specific producers in ci.yml.
-const paths = /^Classify changed paths$/;
+const paths = /^(?:Prepare CI placement|Classify changed paths)$/;
 const checks = /^checks-(?:worker|program|real-stack|static|web)(?: \(\d+\))?$/;
 const chromium = /^Local stack browser tests(?: \(shard \d+\))?$/;
 const otherBrowsers = /^Local stack browser tests \((?:webkit|firefox) /;
 const credentialFree = /^Credential-free browser suite$/;
-const browserReports =
-  /^(?:Accessibility scans \(\d+\)|Visual baselines(?: on the private pool \(\d+\))?|Lighthouse mobile budgets)$/;
+// The project's browser report jobs (`product.browserReportJobs`).
+const browserReports = BROWSER_REPORT_JOBS;
 
 const propagatedSteps = new Map<string, ReadonlyMap<string, RegExp[]>>([
   ['checks', new Map([['Report the required checks', [paths, checks]]])],
@@ -118,7 +136,7 @@ const propagatedSteps = new Map<string, ReadonlyMap<string, RegExp[]>>([
     new Map([
       [
         'Require a report from every shard',
-        [chromium, otherBrowsers, credentialFree, browserReports],
+        [chromium, otherBrowsers, credentialFree, ...browserReports],
       ],
     ]),
   ],
@@ -133,7 +151,7 @@ const propagatedSteps = new Map<string, ReadonlyMap<string, RegExp[]>>([
           chromium,
           otherBrowsers,
           credentialFree,
-          browserReports,
+          ...browserReports,
           /^(?:checks|checks-fast|Local browser tests|Local stack state|criterion-coverage|Full-run criterion coverage|Merge visual baselines and diffs|draft: verify locally)$/,
         ],
       ],
@@ -264,6 +282,7 @@ export const queueRuns: Collector = {
       id?: unknown;
       run_attempt?: unknown;
       head_branch?: unknown;
+      display_title?: unknown;
       updated_at?: unknown;
       conclusion?: unknown;
     } | null)[] = response.workflow_runs;
@@ -298,8 +317,14 @@ export const queueRuns: Collector = {
         complete = false;
         continue;
       }
+      // The run carries its draft's title, which names the members it checked.
+      const named =
+        typeof row.display_title === 'string'
+          ? namedByTitle(row.display_title).length
+          : 0;
+      const members = named ? { checked: named } : {};
       if (FAILED.has(row.conclusion))
-        results.push({ at: row.updated_at, result: 'failed' });
+        results.push({ at: row.updated_at, result: 'failed', ...members });
       if (row.conclusion !== 'cancelled') continue;
       if (!validId(row.id) || !validId(row.run_attempt)) {
         complete = false;
@@ -312,7 +337,7 @@ export const queueRuns: Collector = {
         checked.get(checkedAttempt) ??
         cancelledOutcome(run, row.id, row.run_attempt);
       if (result === 'unknown') complete = false;
-      results.push({ at: row.updated_at, result, checkedAttempt });
+      results.push({ at: row.updated_at, result, checkedAttempt, ...members });
     }
     const cache: QueueRuns = {
       version: CACHE_VERSION,

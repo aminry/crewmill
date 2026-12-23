@@ -84,7 +84,7 @@ const REVIEW_RETIREMENT_WINDOW = REVIEW_VERDICT_GRACE + 10 * 60_000;
  * How many live (not closed) project sessions each factory role has, and
  * how many live builder sessions each worktree has. Closed-but-not-archived
  * sessions are old noise (a message to one revives it, the roster treats it as
- * live: #1494) and are not counted here, or the line would never clear. Reviewers,
+ * live) and are not counted here, or the line would never clear. Reviewers,
  * the RM and the lead share one folder, so a worktree is counted for builders only.
  */
 export function sessionCounts(
@@ -333,7 +333,7 @@ export const paseo: Collector = {
           fields: { status: 'missing', sessions: 0 },
         });
     }
-    // Every closed session still listed, for `crewmill status` (issue 4967).
+    // Every closed session still listed, for `crewmill status`.
     const agentRoles = Object.values(state.subjects)
       .filter((subject) => subject.kind === 'agent')
       .map((subject) => subject.id);

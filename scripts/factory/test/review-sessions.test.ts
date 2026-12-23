@@ -1,16 +1,24 @@
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
+import { useNamePolicy } from '../../ci/project-names.ts';
+import { NAME, TEST_POLICY } from '../../ci/test/name-policy-fixture.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Accounts } from '../capacity.ts';
 import { costSnapshots } from '../cost.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import { processStart, type LockOptions } from '../lock.ts';
 import { factoryPaths } from '../log.ts';
 import {
   FACTORY,
@@ -22,26 +30,55 @@ import {
 } from '../project.ts';
 import { ROUTES } from '../recycle.ts';
 import { observedReviewWait, reviewCostSummary } from '../review-cost.ts';
+import {
+  leadOrOwner,
+  PROOF_PLAN_REFUSAL,
+  sessionVerdicts,
+  spentRereview,
+} from '../review-cap.ts';
+import { REFUSED, type PublicTextGuard } from '../public-text.ts';
+import { proofPlan, PUBLIC_VERDICT_RULE } from '../review-prompt.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { reviewFacts, reviewsOnHead } from '../review-facts.ts';
 import { parseFindings, withoutFindingsMarkers } from '../review-findings.ts';
 import {
+  compactLoadedReviews,
+  compactReviews,
   enqueueReview,
+  finalReviewHeads,
+  lostRereviewReason,
   MAX_REVIEWS_PER_ROLE,
+  queueOverdueReviews,
+  readAllReviews,
+  readReviewArchive,
   readReviews,
   requestReview,
+  requestTier,
+  REVIEW_ARCHIVE,
+  REVIEW_COMPACT_AFTER_MS,
+  REVIEW_LABEL,
   REVIEW_ROLLOUT,
+  standingRequest,
   withReviews,
   type Reviewer,
+  type ReviewRequest,
 } from '../review-request.ts';
 import {
+  pullUrgency,
   readDispatch,
   REVIEW_JOB_SECONDS,
   reviewQueueLines,
+  startOrder,
 } from '../review-dispatch.ts';
-import { dispatchReviews, tickReviews } from '../review-runner.ts';
+import {
+  dispatchReviews,
+  REWORD_PROMPT,
+  tickReviews,
+} from '../review-runner.ts';
+import { sendBehavior } from '../send.ts';
 import { buildRoster } from '../roster.ts';
-import { record } from '../state.ts';
+import { current, record } from '../state.ts';
+import type { CheckRequestSettings } from '../project-types.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { ensureScratchRoot } from '../scratch.ts';
 import { saveSeatState } from '../seat-state.ts';
@@ -121,9 +158,12 @@ function fixture() {
   const printed: string[] = [];
   const heads = new Map<number, string>();
   const controls = {
+    /** The project's check request; the example project's (none) when unset. */
+    checkRequest: undefined as CheckRequestSettings | null | undefined,
     lostLaunch: false,
     lostComment: false,
     rejectComment: false,
+    refuseComment: false,
     labelsDown: false,
     archiveDown: false,
     sendDown: false,
@@ -149,7 +189,14 @@ function fixture() {
     reads: [] as number[],
     headSource: (): HeadSource => 'same',
     duringWorkspaceCreate: (): void => undefined,
+    duringListing: (): void => undefined,
+    duringInspect: (): void => undefined,
+    duringPullRead: (): void => undefined,
+    duringCommentPost: (): void => undefined,
     owner: { id: OWNER, role: 'platform', key: 'platform', status: 'idle' },
+    /** Whether `crewmill review` runs as the lead or the owner. */
+    lead: false,
+    commentsDown: false,
   };
   const seenPaths: string[] = [];
   let time = Date.parse('2026-12-19T00:05:00Z');
@@ -164,6 +211,7 @@ function fixture() {
       const pr = /\/pulls\/(\d+)$/.exec(path)?.[1];
       if (pr) {
         controls.reads.push(Number(pr));
+        controls.duringPullRead();
         if (controls.broken.has(Number(pr)))
           return { code: 1, stdout: '', stderr: 'API rate limit exceeded' };
         const source = controls.headSource();
@@ -197,6 +245,8 @@ function fixture() {
       const listing = /\/issues\/(\d+)\/comments\?per_page=100&page=1$/.exec(
         path,
       )?.[1];
+      if (listing && controls.commentsDown)
+        return { code: 1, stdout: '', stderr: 'API rate limit exceeded' };
       if (listing)
         return okay(
           comments.filter((comment) =>
@@ -225,6 +275,12 @@ function fixture() {
               conclusion: 'success',
             },
             {
+              head_sha: HEAD,
+              name: `Contract of acme/${NAME}`,
+              status: 'completed',
+              conclusion: 'success',
+            },
+            {
               head_sha: NEXT,
               name: 'Wrong head CI',
               status: 'completed',
@@ -233,9 +289,18 @@ function fixture() {
           ],
         });
       if (path.endsWith('/comments')) {
+        controls.duringCommentPost();
         if (controls.rejectComment) {
           controls.rejectComment = false;
           return { code: 1, stdout: '', stderr: 'not posted' };
+        }
+        if (controls.refuseComment) {
+          controls.refuseComment = false;
+          return {
+            code: 1,
+            stdout: '',
+            stderr: `${REFUSED}the text to post names a project`,
+          };
         }
         const [, repo, number] = /^repos\/(.+)\/issues\/(\d+)\/comments$/.exec(
           path,
@@ -267,7 +332,7 @@ function fixture() {
       if (args[0] === 'ls') {
         if (controls.listingDown)
           return { code: 1, stdout: '', stderr: 'daemon not running' };
-        return okay([
+        const result = okay([
           ...agents,
           {
             id: controls.owner.id,
@@ -275,10 +340,13 @@ function fixture() {
             labels: { team: TASK_PROJECT.team, role: controls.owner.role },
           },
         ]);
+        controls.duringListing();
+        return result;
       }
-      if (args[0] === 'inspect' && controls.inspectDown)
-        return { code: 1, stdout: '', stderr: 'no such agent' };
-      if (args[0] === 'inspect')
+      if (args[0] === 'inspect') {
+        controls.duringInspect();
+        if (controls.inspectDown)
+          return { code: 1, stdout: '', stderr: 'no such agent' };
         return okay({
           Id: controls.inspectedAs ?? args[1],
           Archived: archived.includes(args[1]!),
@@ -286,6 +354,7 @@ function fixture() {
           CreatedAt: '2026-12-19T00:05:00Z',
           LastUsage: { CostUsd: 1.25 },
         });
+      }
       if (args[0] === 'send') {
         if (controls.sendDown)
           return { code: 1, stdout: '', stderr: 'session not reachable' };
@@ -352,7 +421,7 @@ function fixture() {
     );
   };
 
-  const request = (args: string[]) =>
+  const request = (args: string[], lockOptions?: LockOptions) =>
     requestReview(args, {
       paths,
       run,
@@ -362,6 +431,9 @@ function fixture() {
       legacy: () => {
         throw new Error('Standing reviewer used after cutover');
       },
+      lead: controls.lead,
+      checkRequest: controls.checkRequest,
+      ...(lockOptions ? { lockOptions } : {}),
     });
   // Most tests follow one session, so this drops the request for the other
   // gate that the same command records; `request` keeps both.
@@ -392,7 +464,14 @@ function fixture() {
     });
     return code;
   };
-  const tick = (accounts: Accounts = {}, mode: 'dry' | 'on' = 'on') =>
+  const tick = (
+    accounts: Accounts = {},
+    mode: 'dry' | 'on' = 'on',
+    extra: {
+      reviewLimits?: { g5: number; g6: number };
+      projectCaps?: Parameters<typeof tickReviews>[0]['projectCaps'];
+    } = {},
+  ) =>
     tickReviews({
       paths,
       run,
@@ -403,10 +482,16 @@ function fixture() {
       accounts,
       usage: [],
       out: (line) => warnings.push(line),
+      ...extra,
     });
   // The review job's pass, REVIEW_JOB_SECONDS after whatever came before it.
   saveSeatState(root, []);
-  const jobPass = () => {
+  const jobPass = (
+    extra: {
+      reviewLimits?: { g5: number; g6: number };
+      projectCaps?: Parameters<typeof dispatchReviews>[0]['projectCaps'];
+    } = {},
+  ) => {
     time += REVIEW_JOB_SECONDS * 1000;
     dispatchReviews({
       paths,
@@ -416,10 +501,11 @@ function fixture() {
       routes: ROUTES,
       seenLimits: () => [],
       out: (line) => warnings.push(line),
+      ...extra,
     });
   };
-  const status = () =>
-    reviewQueueLines(readReviews(paths), readDispatch(paths), now());
+  const status = (limits?: { g5: number; g6: number }) =>
+    reviewQueueLines(readReviews(paths), readDispatch(paths), now(), limits);
   const verdict = (
     actor: string,
     repo: string,
@@ -431,39 +517,41 @@ function fixture() {
     details = word === 'CHANGES'
       ? '1. [new] The head is unverified.'
       : 'Verified the exact head.',
+    lockOptions?: LockOptions,
+    publicText?: PublicTextGuard,
   ) => (
     writeFileSync(bodyFile, details),
-    withReviews(paths, (reviews, save) => {
-      const request = reviews.find((one) => one.agent === actor);
-      return postVerdict(
-        [
-          `${repo}#${number}`,
-          '--as',
-          role,
-          word,
-          '--head',
-          head,
-          '--body-file',
-          bodyFile,
-          ...(plan ? ['--proof-plan'] : []),
-        ],
-        {
-          env: { PASEO_AGENT_ID: actor },
-          roster: {
-            lead: 'fixture-lead',
-            [controls.owner.key]: controls.owner.id,
-            qualityReviewer: STANDING_G5,
-          },
-          run,
-          out: () => undefined,
-          err: (line) => warnings.push(line),
-          standingDisabled: true,
-          ...(request
-            ? { session: { request, rows: reviews, save, now } }
-            : {}),
+    postVerdict(
+      [
+        `${repo}#${number}`,
+        '--as',
+        role,
+        word,
+        '--head',
+        head,
+        '--body-file',
+        bodyFile,
+        ...(plan ? ['--proof-plan'] : []),
+      ],
+      {
+        env: { PASEO_AGENT_ID: actor },
+        roster: {
+          lead: 'fixture-lead',
+          [controls.owner.key]: controls.owner.id,
+          qualityReviewer: STANDING_G5,
         },
-      );
-    })
+        run,
+        out: () => undefined,
+        err: (line) => warnings.push(line),
+        standingDisabled: true,
+        reviewSessions: {
+          paths,
+          now,
+          ...(lockOptions ? { lockOptions } : {}),
+        },
+        ...(publicText ? { publicText } : {}),
+      },
+    )
   );
   return {
     requestsSeen: () => seenPaths,
@@ -493,13 +581,14 @@ function fixture() {
   };
 }
 
-// The #4646 record: a G5 proof-plan verdict was posted while the builder's one
-// turn was still running, and a queued notice never reached it (issue 4652).
+// The #4646 record: a G5 verdict was posted while the builder's one turn was
+// still running, and a queued notice never reached it (issue 4652). It was a
+// proof-plan verdict then; one-review mode leaves the final review to replay.
 test.each([
-  ['APPROVE', 'PROOF PLAN APPROVED'],
-  ['CHANGES', 'PROOF PLAN CHANGES'],
+  ['APPROVE', 'APPROVE'],
+  ['CHANGES', 'CHANGES'],
 ] as const)(
-  'a %s proof-plan verdict replayed from #4646 reaches its builder once, inside the running turn',
+  'a %s verdict replayed from #4646 reaches its builder once, inside the running turn',
   (word, notice) => {
     const f = fixture();
     const owner = '18ec9e40-8c07-4713-b85d-b9e49c1161f8';
@@ -509,10 +598,10 @@ test.each([
       key: 'backendA',
       status: 'running',
     };
-    expect(f.ask(PRODUCT_REPO, 4646, 'g5', true)).toBe(0);
+    expect(f.ask(PRODUCT_REPO, 4646, 'g5')).toBe(0);
     f.tick();
     expect(
-      f.verdict(f.agents[0]!.id, PRODUCT_REPO, 4646, 'g5', true, HEAD, word),
+      f.verdict(f.agents[0]!.id, PRODUCT_REPO, 4646, 'g5', false, HEAD, word),
     ).toBe(0);
     expect(f.sends).toEqual([
       [
@@ -526,6 +615,13 @@ test.each([
     ]);
   },
 );
+
+// The policy names only placeholder projects here (name-policy-fixture.ts).
+let restorePolicy = () => {};
+beforeAll(() => {
+  restorePolicy = useNamePolicy(TEST_POLICY);
+});
+afterAll(() => restorePolicy());
 
 test('a reviewer whose account expires during workspace creation retries on the next route', () => {
   vi.spyOn(USAGE_POLICY, 'accounts', 'get').mockReturnValue({
@@ -692,15 +788,32 @@ test('a same-head G5 re-review queues once for new evidence after CHANGES', () =
       'CHANGES',
     ),
   ).toBe(0);
-  expect(ask('--again', reason)).toBe(0);
+  // One-review mode: the one re-review asked for changes again, so G5 is not
+  // asked again.
   expect(ask()).toBe(0);
+  expect(ask('--again', reason)).toBe(1);
+  expect(ask('--again', 'verified the affected variant')).toBe(1);
+  expect(f.warnings.at(-1)).toContain(
+    `G5 asked for changes again when it re-reviewed the fix on ${PRODUCT_REPO}#4130 (at ${HEAD}, https://github.com/${PRODUCT_REPO}/pull/4130#issuecomment-101)`,
+  );
+  expect(f.warnings.at(-1)).toContain('Send the lead a DECISION:');
   expect(readReviews(f.paths)).toHaveLength(2);
   expect(readReviews(f.paths)[0]).toEqual(history[0]);
 
-  expect(ask('--again', 'verified the affected variant')).toBe(0);
+  // The lead allows one more round, which is recorded as the lead's.
+  f.controls.lead = true;
+  expect(ask('--again', 'verified the affected variant', '--extra-round')).toBe(
+    0,
+  );
+  expect(readReviews(f.paths).at(-1)).toMatchObject({
+    extraRound: true,
+    rereviewReason: 'verified the affected variant',
+  });
+  f.controls.lead = false;
   f.tick();
   expect(f.launches).toHaveLength(3);
   expect(f.verdict(f.agents.at(-1)!.id, PRODUCT_REPO, 4130, 'g5')).toBe(0);
+  // An approval ends the run: a re-review after it is no fix round.
   expect(ask('--again', 'an update after approval')).toBe(0);
   expect(readReviews(f.paths)).toHaveLength(3);
   expect(
@@ -714,49 +827,72 @@ test('an explicit re-review needs a valid reason and a matching prior request', 
     f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD, ['--again', reason]);
   expect(ask('  ')).toBe(2);
   expect(ask('é'.repeat(251))).toBe(2);
-  expect(f.ask(PRODUCT_REPO, 4130, 'g5', true)).toBe(0);
+  // The other gate's request on the same head is no previous G5 review.
+  expect(f.ask(PRODUCT_REPO, 4130, 'g6')).toBe(0);
   expect(ask('proof added')).toBe(1);
-  expect(readReviews(f.paths)).toMatchObject([{ proofPlan: true }]);
-});
-
-test('a factory proof plan and final review can use the same head without sharing a verdict', () => {
-  const f = fixture();
-  expect(f.ask(FACTORY.repo, 138, 'g5', true)).toBe(0);
-  f.tick();
-  const planner = f.agents[0]!;
-  expect(f.verdict(planner.id, FACTORY.repo, 138, 'g5')).toBe(1);
-  expect(f.verdict(planner.id, FACTORY.repo, 138, 'g5', true)).toBe(0);
-  expect(f.comments[0]!.body).toContain('**PROOF PLAN APPROVED**');
-  expect(reviewFacts(138, f.comments)).toEqual({});
-  planner.status = 'idle';
-  expect(f.ask(FACTORY.repo, 138, 'g5')).toBe(0);
-  f.tick();
-  const final = f.agents[0]!;
-  expect(final.id).not.toBe(planner.id);
-  expect(f.verdict(final.id, FACTORY.repo, 138, 'g5')).toBe(0);
-  expect(reviewFacts(138, f.comments)).toMatchObject({
-    g5Head: HEAD,
-    g5Verdict: 'APPROVE',
-  });
-});
-
-test('an edited proof plan gets a fresh review on the same code head', () => {
-  const f = fixture();
-  expect(f.ask(FACTORY.repo, 138, 'g5', true)).toBe(0);
-  f.tick();
-  const original = f.agents[0]!;
-  f.controls.proof = PROOF.replace(
-    'Verify the exact head.',
-    'Verify the revised criteria.',
+  expect(f.warnings.at(-1)).toBe(
+    'crewmill review: --again requires a previous review of this head',
   );
-  expect(f.verdict(original.id, FACTORY.repo, 138, 'g5', true)).toBe(1);
-  expect(f.comments).toEqual([]);
-  original.status = 'idle';
-  expect(f.ask(FACTORY.repo, 138, 'g5', true)).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([{ reviewer: 'g6' }]);
+});
+
+test.each([FACTORY.repo, PRODUCT_REPO])(
+  'one-review mode: %s refuses a separate proof-plan review and verdict, and records nothing',
+  (repo) => {
+    const f = fixture();
+    f.controls.selfCheck = () => '';
+    expect(f.request([`${repo}#138`, '--as', 'g5', '--proof-plan'])).toBe(2);
+    expect(f.request([`${repo}#138`, '--proof-plan'])).toBe(2);
+    expect(f.warnings).toEqual([PROOF_PLAN_REFUSAL, PROOF_PLAN_REFUSAL]);
+    expect(PROOF_PLAN_REFUSAL).toContain('one-review mode (owner, 2026-12-17)');
+    expect(readReviews(f.paths)).toEqual([]);
+    f.tick();
+    expect(f.launches).toEqual([]);
+    // A standing reviewer cannot post one either.
+    expect(f.verdict(STANDING_G5, repo, 138, 'g5', true)).toBe(2);
+    expect(f.warnings.at(-1)).toContain(
+      'a proof plan gets no verdict of its own in one-review mode',
+    );
+    expect(f.comments).toEqual([]);
+  },
+);
+
+test('a proof-plan approval posted before one-review mode never counts as the final G5 verdict', () => {
+  const old = {
+    id: 100,
+    author: FACTORY.reviewerLogin,
+    createdAt: '2026-12-16T00:00:00Z',
+    body: `### G5 proof-plan review of #138 at ${HEAD}\n\n**PROOF PLAN APPROVED**\n\nThe plan covers each criterion.`,
+  };
+  expect(reviewFacts(138, [old])).toEqual({});
+});
+
+test('a proof-plan request left from before one-review mode is retired without a session or a notice', () => {
+  const f = fixture();
+  enqueueReview(
+    f.paths,
+    {
+      repo: FACTORY.repo,
+      number: 138,
+      reviewer: 'g5',
+      proofPlan: true,
+      proofRevision: 'e'.repeat(64),
+      head: HEAD,
+    },
+    f.now(),
+  );
+  expect(f.ask(FACTORY.repo, 139, 'g5')).toBe(0);
   f.tick();
-  expect(f.launches).toHaveLength(2);
-  expect(f.launches[1]?.at(-1)).toContain('Verify the revised criteria.');
-  expect(f.verdict(f.agents[0]!.id, FACTORY.repo, 138, 'g5', true)).toBe(0);
+  expect(f.launches).toHaveLength(1);
+  expect(f.launches[0]!.at(-1)).toContain(`${FACTORY.repo}#139`);
+  expect(readReviews(f.paths)).toMatchObject([
+    { number: 138, proofPlan: true, status: 'stale' },
+    { number: 139, status: 'active' },
+  ]);
+  f.tick();
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+  tellLost(f, { ...readReviews(f.paths)[0]!, status: 'failed' });
+  expect(f.sends).toEqual([]);
 });
 
 test('G6 sessions run concurrently, are separate from the roster and respect provider and role limits', () => {
@@ -838,8 +974,7 @@ test('a finished G5 review frees its slot before its running agent is archived',
   // One request more than a role may run at once: the last waits for a slot.
   const last = 42 + MAX_REVIEWS_PER_ROLE;
   expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
-  expect(f.ask(PRODUCT_REPO, 43, 'g5', true)).toBe(0);
-  for (let number = 44; number <= last; number++)
+  for (let number = 43; number <= last; number++)
     expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
   f.tick();
 
@@ -930,6 +1065,217 @@ test.each(['factory', TASK_PROJECT.prefix])(
     expect(f.labels).toEqual([]);
   },
 );
+
+// The factory's repository is public: a verdict there that names a project is
+// refused, with the lines to reword, before anything is recorded or posted.
+const GUARD: PublicTextGuard = {
+  factoryRepo: FACTORY.repo.toLowerCase(),
+  terms: ['someproject'],
+};
+
+test('a verdict on the factory repository that names a project is refused with its lines, then posts once reworded', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.tick();
+  f.tick();
+  const agent = f.agents[0]!;
+  const named = 'Checked the head.\nThe someproject contract check passed.';
+  expect(
+    f.verdict(
+      agent.id,
+      FACTORY.repo,
+      42,
+      'g6',
+      false,
+      HEAD,
+      'APPROVE',
+      named,
+      undefined,
+      GUARD,
+    ),
+  ).toBe(2);
+  const refusal = f.warnings.at(-1)!;
+  expect(refusal).toContain(
+    'nothing was posted: the verdict body names a project (line 2, 1 in all)',
+  );
+  expect(refusal).toContain('run the same command again');
+  expect(refusal).not.toMatch(/someproject/i);
+  expect(f.comments).toEqual([]);
+  const row = readReviews(f.paths)[0]!;
+  expect(row.verdict).toBeUndefined();
+  expect(row.publicTextRefusedAt).toBeDefined();
+  expect(
+    f.verdict(
+      agent.id,
+      FACTORY.repo,
+      42,
+      'g6',
+      false,
+      HEAD,
+      'APPROVE',
+      'Checked the head.\nThe project contract check passed.',
+      undefined,
+      GUARD,
+    ),
+  ).toBe(0);
+  expect(f.comments).toHaveLength(1);
+});
+
+test('a factory review prompt says the verdict names no project, a project one does not', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 43, 'g6')).toBe(0);
+  f.tick();
+  f.tick();
+  const prompts = f.launches.map((launch) => launch.at(-1)!);
+  const factory = prompts.find((one) => one.includes(`${FACTORY.repo}#42`))!;
+  const project = prompts.find((one) => one.includes(`${PRODUCT_REPO}#43`))!;
+  expect(factory).toContain(PUBLIC_VERDICT_RULE);
+  expect(project).not.toContain(PUBLIC_VERDICT_RULE);
+  // The evidence a factory reviewer quotes holds no project name.
+  const named = NAME;
+  expect(factory).not.toContain(named);
+  expect(factory).toContain('Contract of acme/a project');
+  expect(project).toContain(`Contract of acme/${named}`);
+});
+
+test('a moved head is said before a body that names a project', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.tick();
+  f.tick();
+  f.heads.set(42, NEXT);
+  expect(
+    f.verdict(
+      f.agents[0]!.id,
+      FACTORY.repo,
+      42,
+      'g6',
+      false,
+      HEAD,
+      'APPROVE',
+      'The someproject check passed.',
+      undefined,
+      GUARD,
+    ),
+  ).toBe(1);
+  expect(f.warnings.at(-1)).toContain(`the head moved from ${HEAD} to ${NEXT}`);
+  expect(readReviews(f.paths)[0]?.publicTextRefusedAt).toBeUndefined();
+});
+
+test('a reword request that cannot be sent leaves the review lost, and is not sent again', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  const agent = f.agents[0]!;
+  f.controls.refuseComment = true;
+  expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(2);
+  f.advance(20);
+  agent.status = 'idle';
+  f.jobPass();
+  f.advance(10);
+  f.controls.sendDown = true;
+  f.warnings.length = 0;
+  f.jobPass();
+  expect(f.sends).toEqual([]);
+  expect(readReviews(f.paths)[0]?.status).toBe('failed');
+  expect(f.warnings).toEqual([
+    `REVIEW ACTION: g6 ${FACTORY.repo}#42 ended without a verdict; request it again`,
+  ]);
+});
+
+test('a verdict on a project repository may name its project', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g6')).toBe(0);
+  f.tick();
+  f.tick();
+  expect(
+    f.verdict(
+      f.agents[0]!.id,
+      PRODUCT_REPO,
+      42,
+      'g6',
+      false,
+      HEAD,
+      'APPROVE',
+      'The someproject check passed.',
+      undefined,
+      GUARD,
+    ),
+  ).toBe(0);
+  expect(f.comments).toHaveLength(1);
+});
+
+test('a post the runner refuses for naming a project says to reword, and the same command posts after', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.tick();
+  f.tick();
+  const agent = f.agents[0]!;
+  f.controls.refuseComment = true;
+  expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(2);
+  expect(f.warnings.at(-1)).toContain(
+    'nothing was posted: the verdict names a project',
+  );
+  expect(f.warnings.at(-1)).not.toContain('could not confirm the comment post');
+  expect(readReviews(f.paths)[0]?.publicTextRefusedAt).toBeDefined();
+  expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(0);
+  expect(f.comments).toHaveLength(1);
+});
+
+test('a session that ends after a refused verdict is asked once to reword before the review is lost', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  const agent = f.agents[0]!;
+  f.controls.refuseComment = true;
+  expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(2);
+  f.advance(20);
+  agent.status = 'idle';
+  f.jobPass();
+  f.advance(10);
+  f.warnings.length = 0;
+  f.jobPass();
+  expect(f.sends).toEqual([
+    [
+      'send',
+      agent.id,
+      REWORD_PROMPT,
+      '--behavior',
+      sendBehavior(process.env),
+      '--no-wait',
+    ],
+  ]);
+  expect(f.warnings).toEqual([
+    `REVIEW: asked g6 ${FACTORY.repo}#42 to reword a verdict that named a project`,
+  ]);
+  const asked = readReviews(f.paths)[0]!;
+  expect(asked.status).toBe('active');
+  expect(asked.rewordAskedAt).toBeDefined();
+  expect(asked.settledAt).toBeUndefined();
+  // It stays between turns without posting: now the review is lost.
+  f.jobPass();
+  f.advance(10);
+  f.jobPass();
+  expect(f.sends).toHaveLength(1);
+  expect(readReviews(f.paths)[0]?.status).toBe('failed');
+  expect(f.warnings.at(-1)).toBe(
+    `REVIEW ACTION: g6 ${FACTORY.repo}#42 ended without a verdict; request it again`,
+  );
+});
+
+test('a session that ends with no refusal is not asked to reword', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  f.advance(20);
+  f.agents[0]!.status = 'idle';
+  f.jobPass();
+  f.advance(10);
+  f.jobPass();
+  expect(f.sends).toEqual([]);
+  expect(readReviews(f.paths)[0]?.status).toBe('failed');
+});
 
 test('a moved head is skipped both before startup and before posting a verdict', () => {
   const f = fixture();
@@ -1278,7 +1624,12 @@ test('a named gate whose approval is carried to the head is refused unless asked
   expect(f.warnings.at(-1)).toContain(
     `G5 approval is already carried to ${HEAD} from ${NEXT}`,
   );
-  expect(f.warnings.at(-1)).toContain("--again '");
+  expect(f.warnings.at(-1)).toContain(
+    `To ask only the gates that still owe a verdict on this head, run \`crewmill review '${PRODUCT_REPO}#42' --head ${HEAD}\` without --as`,
+  );
+  expect(f.warnings.at(-1)).toContain(
+    "to ask G5 anyway, repeat the command with --again '",
+  );
   expect(readReviews(f.paths)).toEqual([]);
 
   expect(ask('--again', 'the carried patch changed behaviour')).toBe(0);
@@ -1290,6 +1641,26 @@ test('a named gate whose approval is carried to the head is refused unless asked
   expect(readReviews(f.paths)).toHaveLength(1);
   f.tick();
   expect(f.launches).toHaveLength(1);
+});
+
+test('the refused named gate points to the plain form, which asks only the gate that still owes (issue 4915)', () => {
+  // A needs-g6 pull request whose G5 approval is carried and whose G6 owes.
+  const f = fixture();
+  f.labels.push('needs-g6');
+  f.controls.summary = `- G5 carried from ${NEXT}`;
+  expect(f.request([`${PRODUCT_REPO}#42`, '--as', 'g5', '--head', HEAD])).toBe(
+    1,
+  );
+  expect(readReviews(f.paths)).toEqual([]);
+  const suggested =
+    /run `crewmill review '([^']+)' --head ([0-9a-f]{40})` without --as/.exec(
+      f.warnings.at(-1) ?? '',
+    );
+  expect(suggested?.slice(1)).toEqual([`${PRODUCT_REPO}#42`, HEAD]);
+
+  expect(f.request([suggested![1]!, '--head', suggested![2]!])).toBe(0);
+  expect(queued(f)).toEqual([{ reviewer: 'g6', head: HEAD, status: 'queued' }]);
+  expect(f.printed).toContain(`G5 approval is carried to ${HEAD}; not asked`);
 });
 
 test('a head that does not carry the named gate is queued as before, and the other gate follows its own carry', () => {
@@ -1338,13 +1709,9 @@ test('a final review is refused until the body has a self-check for this head', 
   expect(queued(f)).toHaveLength(2);
 });
 
-test('a proof plan needs no self-check, and the checklist names the items each change owes', () => {
+test('the checklist names the items each change owes, before any self-check', () => {
   const f = fixture();
   f.controls.selfCheck = () => '';
-  expect(f.request([`${PRODUCT_REPO}#42`, '--as', 'g5', '--proof-plan'])).toBe(
-    0,
-  );
-  expect(queued(f).map((row) => row.reviewer)).toEqual(['g5']);
   expect(f.request([`${PRODUCT_REPO}#43`, '--checklist'])).toBe(0);
   expect(f.printed.at(-1)).toContain('g5-criteria');
   expect(f.printed.at(-1)).not.toContain('g6-');
@@ -1352,7 +1719,8 @@ test('a proof plan needs no self-check, and the checklist names the items each c
   expect(f.request([`${PRODUCT_REPO}#43`, '--checklist'])).toBe(0);
   expect(f.printed.at(-1)).toContain('g6-boundaries');
   expect(f.printed.at(-1)).toContain(`Head: ${HEAD}`);
-  expect(queued(f)).toHaveLength(1);
+  expect(f.printed.at(-1)).toContain('g5-proof-plan');
+  expect(queued(f)).toEqual([]);
 });
 
 test('each verdict notice says where the other gate stands, so one push answers both', () => {
@@ -1370,6 +1738,58 @@ test('each verdict notice says where the other gate stands, so one push answers 
   expect(noticed(f)).toContain(
     `${url(PRODUCT_REPO, 42, 101)} Both gates have answered this head (G5 CHANGES: ${url(PRODUCT_REPO, 42, 100)}). Fix every finding from both in one push.`,
   );
+});
+
+test('a verdict on a pull request no builder owns goes to the lead, and CHANGES asks the lead to fix it or hand it on', () => {
+  // Lead-owned #9801 and #9807 got CHANGES that sat about two hours each with
+  // nobody told: the verdict command failed for want of a builder owner.
+  for (const [owner, says] of [
+    [
+      { id: 'fixture-lead', role: 'lead', key: 'lead' },
+      'This is your pull request: fix it, or hand it to a builder seat.',
+    ],
+    [
+      { id: 'e0000000-0000-4000-8000-000000000000', role: 'x', key: 'nobody' },
+      'No builder owns this pull request: fix it, or hand it to a builder seat.',
+    ],
+  ] as const) {
+    const f = fixture();
+    f.controls.owner = { ...owner, status: 'idle' };
+    f.labels.push('needs-g6');
+    f.request([`${PRODUCT_REPO}#42`]);
+    f.tick();
+    // The lead's session is live.
+    f.agents.push({
+      id: 'fixture-lead',
+      status: 'idle',
+      workspaceId: 'w-lead',
+      labels: { team: TASK_PROJECT.team, role: 'lead' },
+      provider: 'claude',
+      name: 'lead',
+    });
+    expect(
+      f.verdict(
+        session(f, 'g5'),
+        PRODUCT_REPO,
+        42,
+        'g5',
+        false,
+        HEAD,
+        'CHANGES',
+      ),
+    ).toBe(0);
+    const sent = f.sends.at(-1)!;
+    expect(sent).toContain('fixture-lead');
+    expect(sent.join(' ')).toContain(
+      `G5 CHANGES for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}`,
+    );
+    expect(sent.join(' ')).toContain(says);
+    // An approval also reaches the lead, without the ask to fix it.
+    expect(f.verdict(session(f, 'g6'), PRODUCT_REPO, 42, 'g6')).toBe(0);
+    expect(f.sends.at(-1)![1]).toBe('fixture-lead');
+    expect(f.sends.at(-1)!.join(' ')).toContain('G6 APPROVE');
+    expect(f.sends.at(-1)!.join(' ')).not.toContain('fix it');
+  }
 });
 
 test('two approvals say so without asking for a push', () => {
@@ -1460,20 +1880,6 @@ const tellLost = (
     review,
   );
 
-test('a lost proof-plan session says to ask for the proof plan again, not a final review', () => {
-  const f = fixture();
-  f.request([`${PRODUCT_REPO}#42`, '--as', 'g5', '--proof-plan']);
-  const tick = lossPass(f);
-  tick();
-  f.agents[0]!.status = 'error';
-  tick();
-  f.advance(16);
-  tick();
-  expect(noticed(f)).toContain(
-    `G5 ended without a verdict for ${PRODUCT_REPO}#42 at ${HEAD} (proof plan). Ask again with \`crewmill review '${PRODUCT_REPO}#42' --as g5 --head ${HEAD} --proof-plan\`.`,
-  );
-});
-
 test('a session lost after its comment was posted reports the verdict it gave', () => {
   const f = fixture();
   f.ask(PRODUCT_REPO, 42, 'g6');
@@ -1489,6 +1895,40 @@ test('a session lost after its comment was posted reports the verdict it gave', 
     `G6 posted APPROVE for ${PRODUCT_REPO}#42 at ${HEAD}: ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. Check the pull request's labels, or ask again with \`crewmill review '${PRODUCT_REPO}#42' --as g6 --head ${HEAD}\`.`,
   );
   expect(noticed(f)).not.toContain('ended without a verdict');
+});
+
+test('a lost session on a pull request the lead owns tells the lead', () => {
+  const f = fixture();
+  f.controls.owner = {
+    id: 'fixture-lead',
+    role: 'lead',
+    key: 'lead',
+    status: 'idle',
+  };
+  f.ask(PRODUCT_REPO, 42, 'g5');
+  tellLost(f, readReviews(f.paths)[0]!);
+  expect(f.sends.at(-1)?.[1]).toBe('fixture-lead');
+  expect(noticed(f)).toContain(
+    `G5 ended without a verdict for ${PRODUCT_REPO}#42`,
+  );
+});
+
+test("a lost session on a fork's pull request tells the lead, never the builder its body names", () => {
+  const f = fixture();
+  f.ask(PRODUCT_REPO, 42, 'g5');
+  // The body names the platform builder (OWNER), but the head is a fork's.
+  f.controls.headSource = () => 'foreign';
+  f.agents.push({
+    id: 'fixture-lead',
+    status: 'idle',
+    workspaceId: 'wks_lead',
+    provider: 'claude',
+    name: 'lead',
+    labels: { team: TASK_PROJECT.team, role: 'lead' },
+  });
+  tellLost(f, readReviews(f.paths)[0]!);
+  expect(f.sends.at(-1)?.[1]).toBe('fixture-lead');
+  expect(f.sends.map((send) => send[1])).not.toContain(OWNER);
 });
 
 test.each(['closed', 'moved'] as const)(
@@ -1525,19 +1965,6 @@ test.each([
     expect(noticed(f)).not.toMatch(/labels|ask again with|crewmill review/);
   },
 );
-
-test('a lost proof-plan verdict that was posted says it was the proof plan', () => {
-  const f = fixture();
-  f.ask(PRODUCT_REPO, 42, 'g5', true);
-  tellLost(f, {
-    ...readReviews(f.paths)[0]!,
-    status: 'failed',
-    verdict: { word: 'CHANGES', id: 100 },
-  });
-  expect(noticed(f)).toContain(
-    `G5 posted CHANGES for ${PRODUCT_REPO}#42 at ${HEAD} (proof plan): ${url(PRODUCT_REPO, 42, 100)}, but its session did not finish. The verdict stands`,
-  );
-});
 
 test('a lost notice that cannot be sent is reported for the lead to act on', () => {
   const f = fixture();
@@ -2006,6 +2433,15 @@ test('a later review is prompted with the earlier findings and counts repeats an
   expect(first).toContain('Report every finding you can see in this pass');
   expect(first).toContain('every finding is [new]');
   expect(first).toContain('- g5-assertions:');
+  expect(first).toContain(
+    `Review the patch at ${HEAD} against the proof plan at the top of the pull request body (evidence.proofPlan) and the completion criteria, in one verdict with all your findings.`,
+  );
+  expect(first).toContain(
+    'One-review mode: raise every finding now. A CHANGES verdict gets one re-review of the fix',
+  );
+  expect(JSON.parse(first.split('\n').at(-1)!).proofPlan).toBe(
+    '## Proof plan\n\n- Verify the exact head.',
+  );
   f.verdict(
     session(f, 'g5'),
     FACTORY.repo,
@@ -2023,6 +2459,9 @@ test('a later review is prompted with the earlier findings and counts repeats an
   f.tick();
   const second = f.launches[1]!.at(-1)!;
   expect(second).toContain('This is your review number 2');
+  expect(second).toContain(
+    'One-review mode: this is the one re-review of the fix after your CHANGES verdict.',
+  );
   expect(second).toContain(`since your last review at ${HEAD}`);
   expect(second).toContain(`compare/${HEAD}...${NEXT}`);
   expect(second).toContain('tagged [miss]');
@@ -2045,6 +2484,342 @@ test('a later review is prompted with the earlier findings and counts repeats an
     repeat: 1,
     miss: 1,
   });
+});
+
+test('one-review mode: G5 re-reviews a CHANGES fix once; after a second CHANGES a further round is refused until the lead allows it, and G6 is still asked', () => {
+  const f = fixture();
+  const THIRD = 'e'.repeat(40);
+  const refusals = () =>
+    f.warnings.filter((line) => line.startsWith('crewmill review:'));
+  const answer = (head: string, word: 'APPROVE' | 'CHANGES') => {
+    expect(
+      f.verdict(session(f, 'g5'), FACTORY.repo, 42, 'g5', false, head, word),
+    ).toBe(0);
+    f.agents.find(({ id }) => id === session(f, 'g5'))!.status = 'idle';
+    f.tick();
+  };
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  f.tick();
+  answer(HEAD, 'CHANGES');
+  // The one re-review of the fix.
+  f.heads.set(42, NEXT);
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, NEXT)).toBe(0);
+  f.tick();
+  answer(NEXT, 'CHANGES');
+  // Asking again on the same head is no new round: it is the same request.
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, NEXT)).toBe(0);
+  expect(refusals()).toEqual([]);
+
+  // A third round, named or with every gate, is refused for G5 only.
+  f.heads.set(42, THIRD);
+  f.controls.changed = ['scripts/factory/send.ts'];
+  // A comment read that fails records nothing, for either gate.
+  f.controls.commentsDown = true;
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+  expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(1);
+  expect(refusals()).toEqual([
+    'crewmill review: could not read the pull request or record the request',
+    'crewmill review: could not read the pull request or record the request',
+  ]);
+  expect(readReviews(f.paths).filter(({ head }) => head === THIRD)).toEqual([]);
+  f.controls.commentsDown = false;
+  f.warnings.length = 0;
+  // A refused G5 asks for no self-check first.
+  f.controls.selfCheck = () => '';
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+  f.controls.selfCheck = (head) => filledSelfCheck(head);
+  const refusal = `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${FACTORY.repo}#42 (at ${NEXT}, https://github.com/${FACTORY.repo}/pull/42#issuecomment-101), and one-review mode (owner, 2026-12-17) gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead asks for it with --extra-round.`;
+  expect(refusals()).toEqual([refusal]);
+  // With every gate, the self-check covers the gates asked: G6 only.
+  f.controls.selfCheck = (head) =>
+    selfCheckTemplate(['g6'], head).replaceAll('<what you checked>', 'checked');
+  expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(1);
+  f.controls.selfCheck = (head) => filledSelfCheck(head);
+  expect(refusals()).toEqual([refusal, refusal]);
+  expect(
+    readReviews(f.paths)
+      .filter(({ head }) => head === THIRD)
+      .map(({ reviewer }) => reviewer),
+  ).toEqual(['g6']);
+  // Only the lead (or the owner) may add a round.
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD, ['--extra-round'])).toBe(
+    2,
+  );
+  expect(f.warnings.at(-1)).toContain("--extra-round is the lead's");
+  f.controls.lead = true;
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, THIRD, ['--extra-round'])).toBe(
+    2,
+  );
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD, ['--extra-round'])).toBe(
+    0,
+  );
+  expect(f.printed).toContain(
+    `queued: G5 ${FACTORY.repo}#42 at ${THIRD} (extra round the lead allowed)`,
+  );
+  f.controls.lead = false;
+  f.tick();
+  expect(
+    f.launches
+      .map((args) => args.at(-1)!)
+      .filter((prompt) =>
+        prompt.startsWith(
+          `Review one G5 request for ${FACTORY.repo}#42 at ${THIRD}.`,
+        ),
+      ),
+  ).toEqual([
+    expect.stringContaining(
+      'One-review mode: the lead allowed this round beyond the one re-review after CHANGES.',
+    ),
+  ]);
+  answer(THIRD, 'CHANGES');
+  // That round asked for changes too, so the next is the lead's again.
+  const FOURTH = 'f'.repeat(40);
+  f.heads.set(42, FOURTH);
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+  expect(f.warnings.at(-1)).toContain(`(at ${THIRD}, `);
+});
+
+test('one-review mode: a patch changed after a G5 approval, for a G6 fix, gets its G5 review', () => {
+  const f = fixture();
+  const answer = (
+    gate: Reviewer,
+    head: string,
+    word: 'APPROVE' | 'CHANGES',
+  ) => {
+    expect(
+      f.verdict(session(f, gate), FACTORY.repo, 42, gate, false, head, word),
+    ).toBe(0);
+    f.agents.find(({ id }) => id === session(f, gate))!.status = 'idle';
+    f.tick();
+  };
+  f.controls.changed = ['scripts/factory/send.ts'];
+  expect(f.request([`${FACTORY.repo}#42`, '--head', HEAD])).toBe(0);
+  f.tick();
+  answer('g5', HEAD, 'CHANGES');
+  answer('g6', HEAD, 'APPROVE');
+  f.heads.set(42, NEXT);
+  expect(f.request([`${FACTORY.repo}#42`, '--head', NEXT])).toBe(0);
+  f.tick();
+  answer('g5', NEXT, 'APPROVE');
+  answer('g6', NEXT, 'CHANGES');
+  // The G6 fix changes the patch: G5 reviews it, as before one-review mode.
+  const THIRD = 'e'.repeat(40);
+  f.heads.set(42, THIRD);
+  expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(0);
+  expect(
+    readReviews(f.paths)
+      .filter(({ head }) => head === THIRD)
+      .map(({ reviewer }) => reviewer)
+      .sort(),
+  ).toEqual(['g5', 'g6']);
+  expect(
+    f.warnings.filter((line) => line.startsWith('crewmill review:')),
+  ).toEqual([]);
+});
+
+test('only the owner shell or the roster lead session may allow an extra round', () => {
+  const lead = () => 'lead-session';
+  expect(leadOrOwner({}, lead)).toBe(true);
+  expect(
+    leadOrOwner(
+      { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
+      lead,
+    ),
+  ).toBe(true);
+  // A builder session, a session that only claims the lead role, a retired
+  // lead, a role with no session identity, and no roster are all refused.
+  for (const env of [
+    { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'realtime' },
+    { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'lead' },
+    { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'realtime' },
+    { PASEO_AGENT_ID: 'lead-session' },
+    { FACTORY_AGENT_ROLE: 'lead' },
+  ])
+    expect(leadOrOwner(env, lead)).toBe(false);
+  expect(
+    leadOrOwner(
+      { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
+      () => undefined,
+    ),
+  ).toBe(false);
+});
+
+test('one-review mode: a round the lead allowed lets one request through, and allows nothing after it', () => {
+  const f = fixture();
+  const THIRD = 'e'.repeat(40);
+  const FOURTH = 'f'.repeat(40);
+  for (const head of [HEAD, NEXT]) {
+    f.heads.set(42, head);
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, head)).toBe(0);
+    f.tick();
+    expect(
+      f.verdict(
+        session(f, 'g5'),
+        FACTORY.repo,
+        42,
+        'g5',
+        false,
+        head,
+        'CHANGES',
+      ),
+    ).toBe(0);
+    f.agents.find(({ id }) => id === session(f, 'g5'))!.status = 'idle';
+    f.tick();
+  }
+  f.heads.set(42, THIRD);
+  f.controls.lead = true;
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD, ['--extra-round'])).toBe(
+    0,
+  );
+  f.controls.lead = false;
+  // The builder pushes before the allowed review starts: it goes stale, and
+  // the new head needs the lead again.
+  f.heads.set(42, FOURTH);
+  f.tick();
+  expect(readReviews(f.paths).find(({ head }) => head === THIRD)).toMatchObject(
+    { extraRound: true, status: 'stale' },
+  );
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+  expect(f.warnings.at(-1)).toContain('G5 asked for changes again');
+});
+
+test('one-review mode: a round the lead allowed whose session is lost is asked again with the lost notice command', () => {
+  const f = fixture();
+  const THIRD = 'e'.repeat(40);
+  for (const head of [HEAD, NEXT]) {
+    f.heads.set(42, head);
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, head)).toBe(0);
+    f.tick();
+    expect(
+      f.verdict(
+        session(f, 'g5'),
+        FACTORY.repo,
+        42,
+        'g5',
+        false,
+        head,
+        'CHANGES',
+      ),
+    ).toBe(0);
+    f.agents.find(({ id }) => id === session(f, 'g5'))!.status = 'idle';
+    f.tick();
+  }
+  f.heads.set(42, THIRD);
+  f.controls.lead = true;
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD, ['--extra-round'])).toBe(
+    0,
+  );
+  f.controls.lead = false;
+  // The allowed round's session ends without a verdict.
+  const tick = lossPass(f);
+  tick();
+  f.agents.at(-1)!.status = 'error';
+  tick();
+  f.advance(16);
+  tick();
+  expect(readReviews(f.paths).at(-1)).toMatchObject({
+    head: THIRD,
+    extraRound: true,
+    status: 'failed',
+  });
+  const again = `\`crewmill review '${FACTORY.repo}#42' --as g5 --head ${THIRD}\``;
+  expect(noticed(f)).toContain(`Ask again with ${again}.`);
+  // The notice's own command, run as the builder would, asks that round
+  // again with the lead's allowance.
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(0);
+  expect(readReviews(f.paths).at(-1)).toMatchObject({
+    head: THIRD,
+    extraRound: true,
+    status: 'queued',
+  });
+  expect(f.printed).toContain(
+    `queued: G5 ${FACTORY.repo}#42 at ${THIRD} (extra round the lead allowed)`,
+  );
+  expect(
+    f.warnings.filter((line) => line.startsWith('crewmill review:')),
+  ).toEqual([]);
+  // That round posts CHANGES, but the post's response is lost: the row keeps
+  // the word with no comment ID and fails. It tried a verdict, so the plain
+  // request goes back to the lead.
+  f.tick();
+  expect(
+    f.verdict(
+      f.agents.at(-1)!.id,
+      FACTORY.repo,
+      42,
+      'g5',
+      false,
+      THIRD,
+      'CHANGES',
+    ),
+  ).toBe(0);
+  withReviews(f.paths, (rows, save) => {
+    Object.assign(rows.at(-1)!, {
+      status: 'failed',
+      verdict: { word: 'CHANGES' },
+    });
+    save();
+  });
+  expect(readReviews(f.paths).at(-1)).toMatchObject({
+    head: THIRD,
+    extraRound: true,
+    status: 'failed',
+    verdict: { word: 'CHANGES' },
+  });
+  expect(readReviews(f.paths).at(-1)?.verdict?.id).toBeUndefined();
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+  expect(f.warnings.at(-1)).toContain(`(at ${THIRD}, `);
+  // The allowance covers that head only: a new head needs the lead again.
+  f.heads.set(42, 'f'.repeat(40));
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, 'f'.repeat(40))).toBe(1);
+  expect(f.warnings.at(-1)).toContain('G5 asked for changes again');
+});
+
+test('one-review mode: the run of CHANGES restarts after an approval, whatever the lead allowed before it', () => {
+  const words = (...list: ('APPROVE' | 'CHANGES')[]) =>
+    list.map((word) => ({ word }));
+  expect(spentRereview(words())).toBeUndefined();
+  expect(spentRereview(words('CHANGES'))).toBeUndefined();
+  expect(spentRereview(words('CHANGES', 'CHANGES'))).toEqual({
+    word: 'CHANGES',
+  });
+  // The lead's extra round asked for changes too: refused again.
+  expect(spentRereview(words('CHANGES', 'CHANGES', 'CHANGES'))).toBeDefined();
+  // A second extra round approved; a G6 fix then gets CHANGES and its one
+  // re-review, and a CHANGES on that is refused with no allowance left over.
+  const run = ['CHANGES', 'CHANGES', 'CHANGES', 'APPROVE'] as const;
+  expect(spentRereview(words(...run))).toBeUndefined();
+  expect(spentRereview(words(...run, 'CHANGES'))).toBeUndefined();
+  expect(spentRereview(words(...run, 'CHANGES', 'CHANGES'))).toBeDefined();
+});
+
+test('the proof plan comes from its section, or else from the top of the body below the owner markers', () => {
+  const markers =
+    '<!-- factory-owner: d0000000-0000-4000-8000-000000000000 -->\n<!-- factory-owner-role: platform -->';
+  expect(
+    proofPlan(
+      `${markers}\n\n1. Prove it on a real pull request.\n2. Replay real threads.\n\n## What changes\n\n- Code.`,
+    ),
+  ).toBe('1. Prove it on a real pull request.\n2. Replay real threads.');
+  expect(proofPlan(`${markers}\n## Proof plan\n\n- Titled.\n\n## Other`)).toBe(
+    '## Proof plan\n\n- Titled.',
+  );
+  expect(proofPlan(`${markers}\n\n## What changes`)).toBe('');
+  // And the prompt carries it.
+  const f = fixture();
+  f.controls.proof = `${markers}\n\n1. Prove it on a real pull request.\n\n## What changes`;
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  f.tick();
+  expect(JSON.parse(f.launches[0]!.at(-1)!.split('\n').at(-1)!).proofPlan).toBe(
+    '1. Prove it on a real pull request.',
+  );
+});
+
+test('an extra round the lead asks for when none is needed records no allowance', () => {
+  const f = fixture();
+  f.controls.lead = true;
+  expect(f.ask(FACTORY.repo, 42, 'g5', false, HEAD, ['--extra-round'])).toBe(0);
+  expect(readReviews(f.paths)[0]?.extraRound).toBeUndefined();
 });
 
 const statuses = (paths: Parameters<typeof readReviews>[0]) =>
@@ -2231,7 +3006,9 @@ test('a job pass leaves reviews alone while a request holds them, and the next o
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
   withReviews(f.paths, () => f.jobPass());
   expect(f.launches).toEqual([]);
-  expect(f.warnings).toEqual([]);
+  expect(f.warnings).toEqual([
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
   f.jobPass();
   expect(f.launches).toHaveLength(1);
 });
@@ -2240,6 +3017,7 @@ test.each([
   ['unreadable review state', 'review-sessions.json', /Unreadable review/],
   // A file where the lock folder goes: taking the lock fails, not for a holder.
   ['a lock that cannot be taken', 'review-sessions.lock', /ENOTDIR/],
+  ['a dispatch lock that cannot be taken', 'review-dispatch.lock', /ENOTDIR/],
 ])(
   'a job pass reports %s instead of taking it for busy',
   (_, file, message) => {
@@ -2280,7 +3058,7 @@ test("status gives each waiting request's place, why it waits and the next pass"
   expect(f.status()).toEqual([]);
   for (const number of overSlots)
     expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
-  expect(f.ask(FACTORY.repo, lastOver + 1, 'g5', true)).toBe(0);
+  expect(f.ask(FACTORY.repo, lastOver + 1, 'g5')).toBe(0);
   const name = PRODUCT_REPO.split('/')[1]!;
   const factory = FACTORY.repo.split('/')[1]!;
   expect(f.status().at(-1)).toBe(
@@ -2289,7 +3067,7 @@ test("status gives each waiting request's place, why it waits and the next pass"
   f.tick();
   f.advance(2);
   expect(f.status()).toEqual([
-    `  G5 queue (waiting: all ${MAX_REVIEWS_PER_ROLE} slots in use): 1. ${name}#${lastOver} (2 min), 2. ${factory}#${lastOver + 1} proof plan (2 min)`,
+    `  G5 queue (waiting: all ${MAX_REVIEWS_PER_ROLE} slots in use): 1. ${name}#${lastOver} (2 min), 2. ${factory}#${lastOver + 1} (2 min)`,
     '  Next review dispatch: about 00:15:00Z (recycle pass; the review job has never run)',
   ]);
   f.jobPass();
@@ -2407,4 +3185,1461 @@ test('a repeated request for a head already queued reads no tier', () => {
   // files again for a tier: fewer reads than the request that made the row.
   expect(fileReads() - first).toBeLessThan(first);
   expect(readReviews(f.paths)).toHaveLength(1);
+});
+
+test('a request that times out on the review lock says the review queue is busy, distinct from a read failure', () => {
+  const f = fixture();
+  withReviews(f.paths, () => {
+    expect(
+      f.request([`${FACTORY.repo}#42`, '--as', 'g6', '--head', HEAD], {
+        timeoutMs: 20,
+      }),
+    ).toBe(1);
+    expect(
+      f.request([`${FACTORY.repo}#42`, '--head', HEAD], { timeoutMs: 20 }),
+    ).toBe(1);
+  });
+  expect(f.warnings).toEqual([
+    'crewmill review: the review queue is busy; run the same command again',
+    'crewmill review: the review queue is busy; run the same command again',
+  ]);
+  expect(readReviews(f.paths)).toEqual([]);
+
+  // Running the same command once the lock is free records the request.
+  expect(f.request([`${FACTORY.repo}#42`, '--head', HEAD])).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([
+    { number: 42, reviewer: 'g5', status: 'queued' },
+  ]);
+
+  // A read failure still reports the read/record error, not a busy queue.
+  f.warnings.length = 0;
+  f.controls.broken.add(43);
+  expect(f.request([`${FACTORY.repo}#43`, '--head', HEAD])).toBe(1);
+  expect(f.warnings).toEqual([
+    'crewmill review: could not read the pull request or record the request',
+  ]);
+});
+
+test('a dispatch pass does not hold the queue lock while starting sessions and preserves concurrent requests and verdicts', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 41, 'g5')).toBe(0);
+  f.jobPass();
+  const active = f.agents[0]!;
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+
+  let ran = 0;
+  f.controls.duringWorkspaceCreate = () => {
+    ran += 1;
+    if (ran > 1) return;
+    // Another dispatch pass still skips while this one holds review-dispatch.lock.
+    f.jobPass();
+    // A builder request and a reviewer verdict both proceed immediately without waiting.
+    expect(
+      f.request([`${FACTORY.repo}#43`, '--as', 'g5', '--head', HEAD], {
+        timeoutMs: 0,
+      }),
+    ).toBe(0);
+    expect(f.verdict(active.id, FACTORY.repo, 41, 'g5')).toBe(0);
+  };
+
+  f.warnings.length = 0;
+  f.jobPass();
+  expect(ran).toBe(1);
+  expect(f.warnings).toEqual([
+    `review started: g6 ${FACTORY.repo}#42 at ${HEAD}`,
+  ]);
+  expect(
+    readReviews(f.paths).map(({ number, reviewer, status, verdict }) => ({
+      number,
+      reviewer,
+      status,
+      verdict: verdict?.word,
+    })),
+  ).toEqual([
+    { number: 41, reviewer: 'g5', status: 'finished', verdict: 'APPROVE' },
+    { number: 42, reviewer: 'g6', status: 'active', verdict: undefined },
+    { number: 43, reviewer: 'g5', status: 'queued', verdict: undefined },
+  ]);
+
+  // The next pass launches the request queued while the earlier pass was starting #42.
+  f.jobPass();
+  expect(readReviews(f.paths).find((row) => row.number === 43)?.status).toBe(
+    'active',
+  );
+});
+
+test('a verdict posted during reconciliation is not overwritten as failed', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  const agent = f.agents[0]!;
+  f.advance(20);
+  agent.status = 'idle';
+  f.jobPass();
+  f.advance(10);
+
+  let posted = false;
+  f.controls.duringListing = () => {
+    if (posted) return;
+    posted = true;
+    expect(f.verdict(agent.id, FACTORY.repo, 42, 'g6')).toBe(0);
+  };
+
+  f.warnings.length = 0;
+  f.jobPass();
+  expect(posted).toBe(true);
+  expect(f.warnings).toEqual([]);
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    number: 42,
+    status: 'finished',
+    verdict: { word: 'APPROVE' },
+  });
+  // Not prematurely archived using the pre-verdict listing; archived on the next pass.
+  expect(f.archived).toEqual([]);
+  f.jobPass();
+  expect(f.archived).toEqual([agent.id]);
+});
+
+function holdQueueLock(root: string): () => void {
+  const lock = join(root, 'review-sessions.lock');
+  mkdirSync(lock, { mode: 0o700 });
+  writeFileSync(
+    join(lock, 'owner'),
+    JSON.stringify({ pid: process.pid, start: processStart(process.pid) }),
+    { mode: 0o600 },
+  );
+  return () => rmSync(lock, { recursive: true, force: true });
+}
+
+test('a verdict that posts slowly does not hold the queue lock during the post', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 41, 'g5')).toBe(0);
+  expect(f.ask(FACTORY.repo, 41, 'g6')).toBe(0);
+  f.jobPass();
+  const g5 = f.agents.find(
+    (agent) => agent.labels.role === REVIEW_ROLES.g5.label,
+  )!;
+  const g6 = f.agents.find(
+    (agent) => agent.labels.role === REVIEW_ROLES.g6.label,
+  )!;
+
+  let during = 0;
+  let lockPresentDuringPost: boolean | undefined;
+  let rowsReadDuringPost: number | undefined;
+  let requestCodeDuringPost: number | undefined;
+  let g6CodeDuringPost: number | undefined;
+  f.controls.duringCommentPost = () => {
+    during += 1;
+    if (during > 1) return;
+    // review-sessions.lock is free during the GitHub POST.
+    lockPresentDuringPost = existsSync(
+      join(f.paths.root, 'review-sessions.lock'),
+    );
+    rowsReadDuringPost = withReviews(f.paths, (rows) => rows.length, {
+      timeoutMs: 0,
+    });
+    // A builder request, a dispatch pass and the other gate's verdict all proceed without waiting.
+    requestCodeDuringPost = f.request(
+      [`${FACTORY.repo}#43`, '--as', 'g5', '--head', HEAD],
+      { timeoutMs: 0 },
+    );
+    f.jobPass();
+    g6CodeDuringPost = f.verdict(g6.id, FACTORY.repo, 41, 'g6');
+  };
+
+  f.sends.length = 0;
+  f.warnings.length = 0;
+  expect(f.verdict(g5.id, FACTORY.repo, 41, 'g5')).toBe(0);
+  expect(during).toBe(2);
+  expect(lockPresentDuringPost).toBe(false);
+  expect(rowsReadDuringPost).toBe(2);
+  expect(requestCodeDuringPost).toBe(0);
+  expect(g6CodeDuringPost).toBe(0);
+  expect(
+    readReviews(f.paths).map(({ number, reviewer, status, verdict }) => ({
+      number,
+      reviewer,
+      status,
+      verdict: verdict?.word,
+    })),
+  ).toEqual([
+    { number: 41, reviewer: 'g5', status: 'finished', verdict: 'APPROVE' },
+    { number: 41, reviewer: 'g6', status: 'finished', verdict: 'APPROVE' },
+    { number: 43, reviewer: 'g5', status: 'active', verdict: undefined },
+  ]);
+  // The G5 notice reads fresh rows at finish time, so it sees G6's concurrent approval.
+  const g5Notice = f.sends.find((args) =>
+    args[2]?.startsWith('G5 APPROVE'),
+  )?.[2];
+  expect(g5Notice).toContain('G6 approved this head too:');
+  // Per-request verdict locks are cleaned up on return.
+  expect(
+    readdirSync(f.paths.root).filter((name) => name.endsWith('.lock')),
+  ).toEqual([]);
+
+  // A verdict that times out on a held queue lock reports the busy queue and posts nothing.
+  const active43 = f.agents.find(
+    (agent) =>
+      agent.id === readReviews(f.paths).find((row) => row.number === 43)?.agent,
+  )!;
+  f.warnings.length = 0;
+  withReviews(f.paths, () => {
+    expect(
+      f.verdict(
+        active43.id,
+        FACTORY.repo,
+        43,
+        'g5',
+        false,
+        HEAD,
+        'APPROVE',
+        'Verified.',
+        { timeoutMs: 20 },
+      ),
+    ).toBe(1);
+  });
+  expect(f.warnings).toEqual([
+    'crewmill verdict: the review queue is busy; run the same command again',
+  ]);
+  expect(
+    f.comments.filter((comment) => comment.html_url.includes('/pull/43#')),
+  ).toHaveLength(0);
+});
+
+test('two verdicts for the same request record once (concurrent, sequential and compare-before-save)', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  expect(f.ask(FACTORY.repo, 43, 'g6')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 44, 'g6')).toBe(0);
+  expect(f.ask(FACTORY.repo, 45, 'g5')).toBe(0);
+  f.jobPass();
+  const agentFor = (number: number) =>
+    readReviews(f.paths).find((row) => row.number === number)!.agent!;
+
+  // 1. Concurrent verdict for the same request during slow comment POST is refused.
+  let raced = 0;
+  let concurrentCode: number | undefined;
+  let concurrentWarning: string | undefined;
+  f.controls.duringCommentPost = () => {
+    raced += 1;
+    if (raced > 1) return;
+    concurrentCode = f.verdict(agentFor(42), FACTORY.repo, 42, 'g5');
+    concurrentWarning = f.warnings.at(-1);
+  };
+  expect(f.verdict(agentFor(42), FACTORY.repo, 42, 'g5')).toBe(0);
+  f.controls.duringCommentPost = () => undefined;
+  expect(raced).toBe(1);
+  expect(concurrentCode).toBe(1);
+  expect(concurrentWarning).toContain(
+    'another verdict is already posting for this review',
+  );
+  // Sequential repeat is also refused without posting again.
+  expect(f.verdict(agentFor(42), FACTORY.repo, 42, 'g5')).toBe(1);
+  expect(
+    f.comments.filter((comment) => comment.html_url.includes('/pull/42#')),
+  ).toHaveLength(1);
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    number: 42,
+    status: 'finished',
+    verdict: { word: 'APPROVE', id: 100 },
+  });
+
+  // 2. Compare-before-save before posting: if the row changed during PR read, refuse and post nothing.
+  let mutatedBeforePost = false;
+  f.controls.duringPullRead = () => {
+    if (mutatedBeforePost) return;
+    mutatedBeforePost = true;
+    withReviews(f.paths, (rows, save) => {
+      const row = rows.find((one) => one.number === 43)!;
+      row.status = 'finished';
+      row.verdict = { word: 'APPROVE', id: 777 };
+      save();
+    });
+  };
+  expect(f.verdict(agentFor(43), FACTORY.repo, 43, 'g6')).toBe(1);
+  f.controls.duringPullRead = () => undefined;
+  expect(mutatedBeforePost).toBe(true);
+  expect(f.warnings.at(-1)).toContain(
+    'this review session is no longer active',
+  );
+  expect(
+    f.comments.filter((comment) => comment.html_url.includes('/pull/43#')),
+  ).toHaveLength(0);
+  expect(readReviews(f.paths).find((row) => row.number === 43)).toMatchObject({
+    status: 'finished',
+    verdict: { word: 'APPROVE', id: 777 },
+  });
+
+  // 3. Compare-before-save after posting: if dispatch marked the session failed during POST,
+  // record the landed comment ID without overwriting failed status or mutating labels.
+  let failedDuringPost = false;
+  f.controls.duringCommentPost = () => {
+    if (failedDuringPost) return;
+    failedDuringPost = true;
+    withReviews(f.paths, (rows, save) => {
+      rows.find((one) => one.number === 44)!.status = 'failed';
+      save();
+    });
+  };
+  expect(f.verdict(agentFor(44), PRODUCT_REPO, 44, 'g6')).toBe(1);
+  f.controls.duringCommentPost = () => undefined;
+  expect(failedDuringPost).toBe(true);
+  expect(f.warnings.at(-1)).toContain(
+    'comment posted, but this review session is no longer active',
+  );
+  expect(f.labels).toEqual([]);
+  expect(readReviews(f.paths).find((row) => row.number === 44)).toMatchObject({
+    status: 'failed',
+    verdict: { word: 'APPROVE', id: 101 },
+  });
+
+  // 4. Compare-before-save at finish: if row becomes failed after verdict.id is saved
+  // (during the post-comment PR re-read), exit 1 without overwriting failed or notifying.
+  let pullReads = 0;
+  f.sends.length = 0;
+  f.controls.duringPullRead = () => {
+    pullReads += 1;
+    if (pullReads !== 2) return;
+    withReviews(f.paths, (rows, save) => {
+      rows.find((one) => one.number === 45)!.status = 'failed';
+      save();
+    });
+  };
+  expect(f.verdict(agentFor(45), FACTORY.repo, 45, 'g5')).toBe(1);
+  f.controls.duringPullRead = () => undefined;
+  expect(pullReads).toBe(2);
+  expect(f.warnings.at(-1)).toContain(
+    'comment posted, but this review session is no longer active',
+  );
+  const row45 = readReviews(f.paths).find((row) => row.number === 45);
+  expect(row45).toMatchObject({
+    status: 'failed',
+    verdict: { word: 'APPROVE', id: 102 },
+  });
+  expect(row45?.finishedAt).toBeUndefined();
+  expect(f.sends).toEqual([]);
+});
+
+test('a dispatch pass skips with one log line and exits cleanly when the queue lock is busy mid-pass', () => {
+  // 1. Busy at the per-reviewer read inside dispatchPass (after initial read and listing).
+  const f = fixture();
+  const runWhileLocked = (hook: 'duringListing' | 'duringWorkspaceCreate') => {
+    const held: { release?: () => void } = {};
+    f.controls[hook] = () => {
+      held.release = holdQueueLock(f.paths.root);
+    };
+    f.warnings.length = 0;
+    try {
+      f.jobPass();
+    } finally {
+      f.controls[hook] = () => undefined;
+      held.release?.();
+    }
+  };
+
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  runWhileLocked('duringListing');
+  expect(f.launches).toEqual([]);
+  expect(f.warnings).toEqual([
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
+  expect(readDispatch(f.paths).job).toBeUndefined();
+  // Once free, the next pass starts the queued review.
+  f.jobPass();
+  expect(f.launches).toHaveLength(1);
+
+  // 2. Busy during reconciliation editReview: skips with one log line, no reconcile error.
+  const active = f.agents[0]!;
+  active.status = 'idle';
+  runWhileLocked('duringListing');
+  expect(f.warnings).toEqual([
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
+  expect(readReviews(f.paths)[0]?.settledAt).toBeUndefined();
+
+  // 3. Busy during startReview editReview: skips with one log line, no failed-start retryAt.
+  expect(f.ask(FACTORY.repo, 43, 'g6')).toBe(0);
+  runWhileLocked('duringWorkspaceCreate');
+  expect(f.warnings).toEqual([
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
+  expect(
+    readReviews(f.paths).find((row) => row.number === 43)?.retryAt,
+  ).toBeUndefined();
+
+  // 4. Busy during retireReview after marking a settled review failed:
+  // deps.lost still notifies the builder so the lost notice is never dropped.
+  const f1 = fixture();
+  expect(f1.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  f1.jobPass();
+  f1.advance(20);
+  f1.agents[0]!.status = 'idle';
+  f1.jobPass();
+  f1.advance(10);
+  const lostNumbers: number[] = [];
+  const heldRetire: { release?: () => void } = {};
+  f1.controls.duringInspect = () => {
+    heldRetire.release = holdQueueLock(f1.paths.root);
+  };
+  f1.warnings.length = 0;
+  try {
+    dispatchReviews({
+      paths: f1.paths,
+      run: f1.run,
+      now: f1.now,
+      scratch: f1.scratch,
+      routes: ROUTES,
+      seenLimits: () => [],
+      out: (line) => f1.warnings.push(line),
+      lost: (review) => lostNumbers.push(review.number),
+    });
+  } finally {
+    f1.controls.duringInspect = () => undefined;
+    heldRetire.release?.();
+  }
+  expect(lostNumbers).toEqual([42]);
+  expect(readReviews(f1.paths).find((row) => row.number === 42)?.status).toBe(
+    'failed',
+  );
+  expect(f1.warnings).toEqual([
+    `REVIEW ACTION: g5 ${FACTORY.repo}#42 ended without a verdict; request it again`,
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
+
+  // 5. Busy when trouble() records troubleLoggedAt: emits only the single skip line
+  // and leaves troubleLoggedAt unset.
+  const f2 = fixture();
+  expect(f2.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  f2.jobPass();
+  f2.agents.length = 0;
+  f2.controls.inspectDown = true;
+  const heldTrouble: { release?: () => void } = {};
+  f2.controls.duringInspect = () => {
+    heldTrouble.release = holdQueueLock(f2.paths.root);
+  };
+  f2.warnings.length = 0;
+  try {
+    f2.jobPass();
+  } finally {
+    f2.controls.duringInspect = () => undefined;
+    heldTrouble.release?.();
+  }
+  expect(f2.warnings).toEqual([
+    'busy: review queue lock is held; skipped dispatch pass',
+  ]);
+  expect(readReviews(f2.paths)[0]?.troubleLoggedAt).toBeUndefined();
+});
+
+test('dispatch passes compact retired rows past the retention bound into an append-only archive while keeping live and recent rows', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
+  f.tick();
+  const firstAgent = f.agents[0]!;
+  expect(f.verdict(firstAgent.id, PRODUCT_REPO, 42, 'g5')).toBe(0);
+  firstAgent.status = 'idle';
+  f.advance(2);
+  f.tick();
+  const firstId = readReviews(f.paths)[0]!.id;
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+  expect(readReviewArchive(f.paths)).toEqual([]);
+
+  // Seed retired stale and failed rows at the same age, plus an unarchived finished
+  // row and a queued row that must never compact even past the age bound.
+  const oldArchivedAt = readReviews(f.paths)[0]!.archivedAt!;
+  const staleId = '11111111-1111-4111-8111-111111111111';
+  const failedId = '22222222-2222-4222-8222-222222222222';
+  const unarchivedFinishedId = '33333333-3333-4333-8333-333333333333';
+  const queuedId = '44444444-4444-4444-8444-444444444444';
+  withReviews(f.paths, (rows, save) => {
+    const base = rows[0]!;
+    rows.push(
+      {
+        ...base,
+        id: staleId,
+        number: 45,
+        status: 'stale',
+        archivedAt: oldArchivedAt,
+      },
+      {
+        ...base,
+        id: failedId,
+        number: 46,
+        status: 'failed',
+        archivedAt: oldArchivedAt,
+      },
+      {
+        id: unarchivedFinishedId,
+        repo: PRODUCT_REPO,
+        number: 47,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: HEAD,
+        requestedAt: base.requestedAt,
+        status: 'finished',
+        attempts: 1,
+        // Keep within verdict grace so retireReview leaves archivedAt unset.
+        finishedAt: new Date(
+          f.now().getTime() + 4 * REVIEW_COMPACT_AFTER_MS,
+        ).toISOString(),
+        agent: '55555555-5555-4555-8555-555555555555',
+      },
+      {
+        id: queuedId,
+        repo: PRODUCT_REPO,
+        number: 48,
+        reviewer: 'g6',
+        proofPlan: false,
+        head: HEAD,
+        requestedAt: base.requestedAt,
+        status: 'queued',
+        attempts: 0,
+        retryAt: new Date(
+          f.now().getTime() + 4 * REVIEW_COMPACT_AFTER_MS,
+        ).toISOString(),
+      },
+    );
+    save();
+  });
+  f.agents.push({
+    id: '55555555-5555-4555-8555-555555555555',
+    status: 'running',
+    workspaceId: 'wks_deadbeef',
+    provider: 'claude',
+    name: 'g5',
+    labels: {
+      team: TASK_PROJECT.team,
+      role: REVIEW_ROLES.g5.label,
+      [REVIEW_LABEL]: unarchivedFinishedId,
+    },
+  });
+
+  // Just before the retention bound: all rows stay in the live file.
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 - 1);
+  f.tick();
+  expect(readReviews(f.paths).map((row) => row.id)).toEqual([
+    firstId,
+    staleId,
+    failedId,
+    unarchivedFinishedId,
+    queuedId,
+  ]);
+  expect(readReviewArchive(f.paths)).toEqual([]);
+
+  // Add a recent retired row (#43) and an active row (#44) before crossing the bound.
+  expect(f.ask(PRODUCT_REPO, 43, 'g5')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 44, 'g6')).toBe(0);
+  f.tick();
+  const secondAgent = f.agents.find(
+    (one) =>
+      one.id === readReviews(f.paths).find((row) => row.number === 43)?.agent,
+  )!;
+  expect(f.verdict(secondAgent.id, PRODUCT_REPO, 43, 'g5')).toBe(0);
+  secondAgent.status = 'idle';
+  f.advance(2);
+  // First (#42 finished), #45 stale, and #46 failed cross REVIEW_COMPACT_AFTER_MS;
+  // #43 gets retired now (recent); #44 stays active; #47 stays unarchived finished;
+  // #48 stays queued.
+  f.tick();
+
+  const live = readReviews(f.paths);
+  const archived = readReviewArchive(f.paths);
+  expect(archived.map((row) => [row.number, row.status])).toEqual([
+    [42, 'finished'],
+    [45, 'stale'],
+    [46, 'failed'],
+  ]);
+  expect(live.map((row) => [row.number, row.status])).toEqual([
+    [47, 'finished'],
+    [48, 'queued'],
+    [43, 'finished'],
+    [44, 'active'],
+  ]);
+  expect(live[0]?.archivedAt).toBeUndefined();
+  expect(live[2]?.archivedAt).toBeDefined();
+  expect(readAllReviews(f.paths).map((row) => row.number)).toEqual([
+    42, 45, 46, 47, 48, 43, 44,
+  ]);
+  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  expect(statSync(archivePath).mode & 0o777).toBe(0o600);
+  expect(readFileSync(archivePath, 'utf8').endsWith('\n')).toBe(true);
+
+  // Even past the retention bound, active, queued, and unarchived finished rows never compact.
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  f.tick();
+  expect(readReviewArchive(f.paths).map((row) => row.number)).toEqual([
+    42, 45, 46, 43,
+  ]);
+  expect(readReviews(f.paths).map((row) => [row.number, row.status])).toEqual([
+    [47, 'finished'],
+    [48, 'queued'],
+    [44, 'active'],
+  ]);
+});
+
+test('compacted rows keep full history across cost snapshots, review cost summary, dedup, re-review, one-review cap, tier lookup, auto-queue and other-gate notices', () => {
+  const f = fixture();
+  f.controls.tierFiles = [
+    { filename: 'docs/a.md', additions: 1500, deletions: 0 },
+  ];
+  // Round 1: G5 requests changes on PR #42 at HEAD (deep tier from changed lines).
+  expect(f.ask(PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
+  f.tick();
+  const round1 = f.agents[0]!;
+  expect(
+    f.verdict(round1.id, PRODUCT_REPO, 42, 'g5', false, HEAD, 'CHANGES'),
+  ).toBe(0);
+  round1.status = 'idle';
+  f.advance(2);
+  f.tick();
+  const round1Row = readReviews(f.paths)[0]!;
+  expect(round1Row.cost?.amount).toBe(1.25);
+  expect(round1Row.tier?.tier).toBe(3);
+
+  // Also approve PR #45 G5 on HEAD so we can test other-gate notice and finalReviewHeads.
+  expect(f.ask(PRODUCT_REPO, 45, 'g5', false, HEAD)).toBe(0);
+  f.tick();
+  const g5Approve = f.agents.at(-1)!;
+  expect(
+    f.verdict(g5Approve.id, PRODUCT_REPO, 45, 'g5', false, HEAD, 'APPROVE'),
+  ).toBe(0);
+  g5Approve.status = 'idle';
+  f.advance(2);
+  f.tick();
+
+  // Advance past the compaction bound and compact everything out of the live file.
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  f.tick();
+  expect(readReviews(f.paths)).toEqual([]);
+  expect(readReviewArchive(f.paths)).toHaveLength(2);
+
+  // 1. Cost snapshots and reviewCostSummary still see archived rows.
+  const snapshots = costSnapshots(f.paths);
+  expect(snapshots.map((one) => Object.keys(one.agents)[0])).toEqual([
+    round1.id,
+    g5Approve.id,
+  ]);
+  const day = round1Row.startedAt!.slice(0, 10);
+  const summary = reviewCostSummary(f.paths, [], day, day);
+  expect(summary).toContain('G5 median request-to-launch after cutover:');
+  expect(summary).toContain('(n=2)');
+  expect(summary).toContain('| 3 deep | 2 | 0 | 2 | $2.50 |');
+
+  // 2. Auto-queue finalReviewHeads still sees the compacted G5 approval on #45.
+  expect(finalReviewHeads(f.paths, PRODUCT_REPO).has(`45 ${HEAD}`)).toBe(true);
+
+  // 3. Plain request (both enqueueReview and requestReview) for already-reviewed head
+  // returns the archived row without adding a live row.
+  const deduped = enqueueReview(
+    f.paths,
+    {
+      repo: PRODUCT_REPO,
+      number: 45,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: HEAD,
+    },
+    f.now(),
+  );
+  expect(deduped?.id).toBe(
+    readReviewArchive(f.paths).find((row) => row.number === 45)?.id,
+  );
+  expect(f.ask(PRODUCT_REPO, 45, 'g5', false, HEAD)).toBe(0);
+  expect(readReviews(f.paths)).toEqual([]);
+
+  // 4. --again re-review sees the archived CHANGES row and queues a new live row.
+  const again = enqueueReview(
+    f.paths,
+    {
+      repo: PRODUCT_REPO,
+      number: 42,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: HEAD,
+      rereviewReason: 'fixed the edge case',
+    },
+    f.now(),
+  );
+  expect(again?.status).toBe('queued');
+  expect(readReviews(f.paths)).toHaveLength(1);
+  // Repeating the same reason dedups against live.
+  expect(
+    enqueueReview(
+      f.paths,
+      {
+        repo: PRODUCT_REPO,
+        number: 42,
+        reviewer: 'g5',
+        proofPlan: false,
+        head: HEAD,
+        rereviewReason: 'fixed the edge case',
+      },
+      f.now(),
+    )?.id,
+  ).toBe(again?.id);
+
+  // Finish round 2 with CHANGES and compact it too so both CHANGES verdicts live only in the archive.
+  f.tick();
+  const round2 = f.agents.at(-1)!;
+  expect(
+    f.verdict(round2.id, PRODUCT_REPO, 42, 'g5', false, HEAD, 'CHANGES'),
+  ).toBe(0);
+  round2.status = 'idle';
+  f.advance(2);
+  f.tick();
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  f.tick();
+  expect(readReviews(f.paths)).toEqual([]);
+
+  // 5. One-review cap (both queueOverdueReviews and requestReview) still sees both
+  // archived CHANGES verdicts even when GitHub comments are absent.
+  const state = emptyState();
+  foldLines(state, [
+    JSON.stringify({
+      v: 1,
+      ts: f.now().toISOString(),
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:42',
+      state: 'open',
+      fields: { foreign_head: false, labels: [] },
+    }),
+  ]);
+  queueOverdueReviews(
+    f.paths,
+    state,
+    [`ACTION review-waiting pr:42 g5:${NEXT} 10`],
+    f.now(),
+    () => undefined,
+  );
+  expect(readReviews(f.paths)).toEqual([]);
+  f.comments.length = 0;
+  f.heads.set(42, NEXT);
+  f.warnings.length = 0;
+  expect(f.ask(PRODUCT_REPO, 42, 'g5', false, NEXT)).toBe(1);
+  expect(f.warnings.at(-1)).toContain(
+    'G5 asked for changes again when it re-reviewed the fix',
+  );
+  expect(readReviews(f.paths)).toEqual([]);
+
+  // 6. requestTier still inherits tier 3 from the archived row even when the new head is light.
+  const inherited = requestTier(
+    f.paths,
+    () => ({ code: 1, stdout: '', stderr: 'no reads' }),
+    PRODUCT_REPO,
+    42,
+    NEXT,
+    [],
+    false,
+    state,
+  );
+  expect(inherited?.tier).toBe(3);
+
+  // 7. Other-gate notice in postVerdict still reports the compacted G5 approval when G6 approves #45.
+  expect(f.ask(PRODUCT_REPO, 45, 'g6', false, HEAD)).toBe(0);
+  f.tick();
+  const g6Approve = f.agents.at(-1)!;
+  const sentBefore = f.sends.length;
+  expect(
+    f.verdict(g6Approve.id, PRODUCT_REPO, 45, 'g6', false, HEAD, 'APPROVE'),
+  ).toBe(0);
+  expect(f.sends.slice(sentBefore).join('\n')).toContain(
+    'G5 approved this head too:',
+  );
+});
+
+test('out-of-order retirement preserves requestedAt order across live and archive for dedup, cap, and other-gate notices', () => {
+  const f = fixture();
+  const baseTime = f.now().getTime();
+  const t = (minutes: number) =>
+    new Date(baseTime + minutes * 60_000).toISOString();
+  const row1: ReviewRequest = {
+    id: '11111111-1111-4111-8111-111111111111',
+    repo: PRODUCT_REPO,
+    number: 42,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    rereviewReason: 'old lost reason',
+    requestedAt: t(0),
+    status: 'failed',
+    attempts: 1,
+    // Still live without archivedAt (e.g. slow cleanup after failure).
+  };
+  const row2: ReviewRequest = {
+    id: '22222222-2222-4222-8222-222222222222',
+    repo: PRODUCT_REPO,
+    number: 42,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    requestedAt: t(10),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'APPROVE', id: 501 },
+    finishedAt: t(15),
+    archivedAt: t(20),
+  };
+  withReviews(f.paths, (rows, save) => {
+    rows.push(row1, row2);
+    save();
+  });
+
+  // Compact row2 into the archive while earlier row1 stays live.
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 30);
+  expect(compactReviews(f.paths, f.now())).toBe(1);
+  expect(readReviews(f.paths).map((row) => row.id)).toEqual([row1.id]);
+  expect(readReviewArchive(f.paths).map((row) => row.id)).toEqual([row2.id]);
+
+  // 1. readAllReviews keeps requestedAt order [row1, row2], not [row2, row1].
+  const target = {
+    repo: PRODUCT_REPO,
+    number: 42,
+    reviewer: 'g5' as const,
+    proofPlan: false,
+    head: HEAD,
+  };
+  const allWhileLive = readAllReviews(f.paths);
+  expect(allWhileLive.map((row) => row.id)).toEqual([row1.id, row2.id]);
+  expect(standingRequest(allWhileLive, target, true)?.id).toBe(row2.id);
+  expect(lostRereviewReason(allWhileLive, target)).toBeUndefined();
+
+  // 2. enqueueReview does not queue a duplicate review on the already-approved head.
+  expect(enqueueReview(f.paths, target, f.now())?.id).toBe(row2.id);
+  expect(readReviews(f.paths).map((row) => row.id)).toEqual([row1.id]);
+
+  // 3. postVerdict for G6 on the same head sees newer archived row2 (APPROVE),
+  // not shadowed by older live row1 (failed).
+  expect(f.ask(PRODUCT_REPO, 42, 'g6', false, HEAD)).toBe(0);
+  f.tick();
+  const g6 = f.agents.at(-1)!;
+  const sentBefore = f.sends.length;
+  expect(f.verdict(g6.id, PRODUCT_REPO, 42, 'g6', false, HEAD, 'APPROVE')).toBe(
+    0,
+  );
+  expect(f.sends.slice(sentBefore).join('\n')).toContain(
+    `G5 approved this head too: https://github.com/${PRODUCT_REPO}/pull/42#issuecomment-501`,
+  );
+
+  // 4. Conversely, a newer live row takes precedence over an older archived row.
+  const g5NewerLive: ReviewRequest = {
+    id: '33333333-3333-4333-8333-333333333333',
+    repo: PRODUCT_REPO,
+    number: 42,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    requestedAt: t(30),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'CHANGES', id: 502 },
+    finishedAt: t(35),
+  };
+  withReviews(f.paths, (rows, save) => {
+    rows.push(g5NewerLive, {
+      id: '44444444-4444-4444-8444-444444444444',
+      repo: PRODUCT_REPO,
+      number: 42,
+      reviewer: 'g6',
+      proofPlan: false,
+      head: HEAD,
+      requestedAt: t(40),
+      status: 'queued',
+      attempts: 0,
+    });
+    save();
+  });
+  f.tick();
+  const g6Second = f.agents.at(-1)!;
+  const sentBeforeLive = f.sends.length;
+  expect(
+    f.verdict(g6Second.id, PRODUCT_REPO, 42, 'g6', false, HEAD, 'APPROVE'),
+  ).toBe(0);
+  expect(f.sends.slice(sentBeforeLive).join('\n')).toContain(
+    `Both gates have answered this head (G5 CHANGES: https://github.com/${PRODUCT_REPO}/pull/42#issuecomment-502)`,
+  );
+
+  // 5. When earlier CHANGES (R1) retires AFTER later APPROVE (R2) and is appended
+  // later in the archive, request order [CHANGES (R1), APPROVE (R2), CHANGES (R3)]
+  // does not falsely trip spentRereview.
+  const g = fixture();
+  const gBase = g.now().getTime();
+  const gt = (minutes: number) =>
+    new Date(gBase + minutes * 60_000).toISOString();
+  const r1: ReviewRequest = {
+    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    repo: PRODUCT_REPO,
+    number: 99,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    requestedAt: gt(0),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'CHANGES', id: 601 },
+    finishedAt: gt(5),
+    archivedAt: gt(200),
+  };
+  const r2: ReviewRequest = {
+    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    repo: PRODUCT_REPO,
+    number: 99,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: NEXT,
+    requestedAt: gt(10),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'APPROVE', id: 602 },
+    finishedAt: gt(15),
+    archivedAt: gt(20),
+  };
+  const r3: ReviewRequest = {
+    id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    repo: PRODUCT_REPO,
+    number: 99,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: 'c'.repeat(40),
+    requestedAt: gt(30),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'CHANGES', id: 603 },
+    finishedAt: gt(35),
+    archivedAt: gt(250),
+  };
+  withReviews(g.paths, (rows, save) => {
+    rows.push(r1, r2, r3);
+    save();
+  });
+  // First compact r2 (archivedAt +20m); then later compact r1 and r3 so r1 lands after r2 on disk.
+  g.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 30);
+  expect(compactReviews(g.paths, g.now())).toBe(1);
+  g.advance(300);
+  expect(compactReviews(g.paths, g.now())).toBe(2);
+  expect(readReviewArchive(g.paths).map((row) => row.id)).toEqual([
+    r1.id,
+    r2.id,
+    r3.id,
+  ]);
+  expect(
+    spentRereview(sessionVerdicts(readAllReviews(g.paths), PRODUCT_REPO, 99)),
+  ).toBeUndefined();
+});
+
+test('review archive deduplicates crashed writes, skips incomplete lines, handles concurrent compaction and save rollback, and throttles symlink warnings without blocking dispatch', () => {
+  const f = fixture();
+  expect(f.ask(PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
+  f.tick();
+  const agent = f.agents[0]!;
+  expect(f.verdict(agent.id, PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
+  agent.status = 'idle';
+  f.advance(2);
+  f.tick();
+  const row = readReviews(f.paths)[0]!;
+
+  // Simulate a crash after archive append (with duplicate + partial trailing line) before live rewrite.
+  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  writeFileSync(
+    archivePath,
+    `${JSON.stringify(row)}\n${JSON.stringify(row)}\n{"id":"partial-without-newline`,
+    { mode: 0o600 },
+  );
+  expect(readReviewArchive(f.paths)).toHaveLength(1);
+  expect(readAllReviews(f.paths)).toHaveLength(1);
+  expect(costSnapshots(f.paths)).toHaveLength(1);
+
+  // If save() fails after appending, compactLoadedReviews restores in-memory rows.
+  f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  const inMemory = [row];
+  expect(() =>
+    compactLoadedReviews(
+      f.paths,
+      inMemory,
+      () => {
+        throw new Error('disk full');
+      },
+      f.now(),
+    ),
+  ).toThrow('disk full');
+  expect(inMemory).toEqual([row]);
+
+  // Subsequent compaction prefixes a newline after the partial line and appends cleanly.
+  expect(compactReviews(f.paths, f.now())).toBe(1);
+  expect(readReviews(f.paths)).toEqual([]);
+  expect(readReviewArchive(f.paths)).toHaveLength(1);
+  expect(readAllReviews(f.paths)).toHaveLength(1);
+
+  // Concurrent compaction between enqueueReview's pre-lock read and lock acquisition
+  // triggers the in-lock tail re-read and still deduplicates without queueing a duplicate.
+  const h = fixture();
+  const compactTarget = {
+    repo: PRODUCT_REPO,
+    number: 55,
+    reviewer: 'g5' as const,
+    proofPlan: false,
+    head: HEAD,
+  };
+  const oldRow: ReviewRequest = {
+    ...compactTarget,
+    id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    requestedAt: h.now().toISOString(),
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'APPROVE', id: 701 },
+    finishedAt: h.now().toISOString(),
+    archivedAt: h.now().toISOString(),
+  };
+  withReviews(h.paths, (rows, save) => {
+    rows.push(oldRow);
+    save();
+  });
+  h.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  const release = holdQueueLock(h.paths.root);
+  let compactedDuringWait = false;
+  let result: ReviewRequest | undefined;
+  try {
+    result = enqueueReview(h.paths, compactTarget, h.now(), true, false, {
+      alive: () => {
+        if (!compactedDuringWait) {
+          compactedDuringWait = true;
+          release();
+          expect(compactReviews(h.paths, h.now())).toBe(1);
+        }
+        return true;
+      },
+    });
+  } finally {
+    if (!compactedDuringWait) release();
+  }
+  expect(compactedDuringWait).toBe(true);
+  expect(result?.id).toBe(oldRow.id);
+  expect(readReviews(h.paths)).toEqual([]);
+
+  // Symlink at the archive path is refused by compactReviews and readReviewArchive,
+  // and tickReviews logs a throttled warning while still dispatching queued reviews.
+  const g = fixture();
+  expect(g.ask(PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
+  g.tick();
+  const a1 = g.agents[0]!;
+  expect(g.verdict(a1.id, PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
+  a1.status = 'idle';
+  g.advance(2);
+  g.tick();
+  const outside = join(testTempDir('outside-archive-'), 'target.jsonl');
+  writeFileSync(outside, '', { mode: 0o600 });
+  symlinkSync(outside, join(g.paths.root, REVIEW_ARCHIVE));
+  expect(() => readReviewArchive(g.paths)).toThrow();
+  g.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+  expect(() => compactReviews(g.paths, g.now())).toThrow();
+  expect(readFileSync(outside, 'utf8')).toBe('');
+  // Queue a new review directly in live state and verify tickReviews still launches it.
+  withReviews(g.paths, (rows, save) => {
+    rows.push({
+      id: '33333333-3333-4333-8333-333333333333',
+      repo: PRODUCT_REPO,
+      number: 43,
+      reviewer: 'g6',
+      proofPlan: false,
+      head: HEAD,
+      requestedAt: g.now().toISOString(),
+      status: 'queued',
+      attempts: 0,
+    });
+    save();
+  });
+  g.warnings.length = 0;
+  g.tick();
+  expect(g.warnings).toContain(
+    'REVIEW ACTION: could not compact review session archive',
+  );
+  // A second pass within the hour does not repeat the compaction warning.
+  g.warnings.length = 0;
+  g.advance(5);
+  g.tick();
+  expect(g.warnings).not.toContain(
+    'REVIEW ACTION: could not compact review session archive',
+  );
+  // Original row stayed intact in live file and queued #43 still launched.
+  expect(readReviews(g.paths).map((r) => r.number)).toEqual([42, 43]);
+  expect(readReviews(g.paths)[1]?.status).toBe('active');
+  expect(readFileSync(outside, 'utf8')).toBe('');
+});
+
+test('the most urgent pull request starts its review first, the rest keep their order, and status lists that order', () => {
+  // #9827, a priority revert, waited in line like any other (issue 505, item 7).
+  const f = fixture();
+  for (const number of [100, 101, 102, 103])
+    expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
+  // A factory pull request with a labelled product PR's number keeps its place.
+  expect(f.ask(FACTORY.repo, 102, 'g5')).toBe(0);
+  for (const [number, label] of [
+    [102, PRODUCT.labels.trainPriority],
+    [103, PRODUCT.labels.releaseCritical],
+  ] as const)
+    record(f.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: `pr:${number}`,
+      state: 'review',
+      fields: { labels: [label] },
+    }));
+  const state = current(f.paths);
+  expect(
+    reviewQueueLines(
+      readReviews(f.paths),
+      readDispatch(f.paths),
+      f.now(),
+      { g5: 1, g6: 1 },
+      state,
+    )[0],
+  ).toContain(
+    '1. shop#103 (0 min), 2. shop#102 (0 min), 3. shop#100 (0 min), 4. shop#101 (0 min), 5. crewmill#102',
+  );
+  const active = () =>
+    readReviews(f.paths)
+      .filter((row) => row.status === 'active')
+      .map(
+        (row) => `${row.repo === PRODUCT_REPO ? '' : 'factory '}${row.number}`,
+      );
+  f.jobPass({ reviewLimits: { g5: 1, g6: 1 } });
+  expect(active()).toEqual(['103']);
+  f.jobPass({ reviewLimits: { g5: 2, g6: 1 } });
+  expect(active()).toEqual(['102', '103']);
+  f.jobPass({ reviewLimits: { g5: 4, g6: 1 } });
+  expect(active()).toEqual(['100', '101', '102', '103']);
+});
+
+test('startOrder ranks by urgency, keeps asked order within a level, and asks nothing for one row', () => {
+  const asked: number[] = [];
+  const rank = (n: number) => (asked.push(n), n % 3);
+  expect(startOrder([1, 2, 3, 4, 5, 6], rank)).toEqual([2, 5, 1, 4, 3, 6]);
+  asked.length = 0;
+  expect(startOrder([2], rank)).toEqual([2]);
+  expect(asked).toEqual([]);
+});
+
+test('pullUrgency reads only product pull requests, release-critical above train-priority', () => {
+  const state = {
+    subjects: {
+      'pr:7': {
+        fields: {
+          labels: [
+            PRODUCT.labels.trainPriority,
+            PRODUCT.labels.releaseCritical,
+          ],
+        },
+      },
+      'pr:8': { fields: { labels: [PRODUCT.labels.trainPriority] } },
+      // The project's queue priority label counts as train-priority (issue 505).
+      'pr:10': { fields: { labels: [PRODUCT.labels.queuePriority] } },
+    },
+  } as never;
+  expect(pullUrgency(state, { repo: PRODUCT_REPO, number: 7 })).toBe(2);
+  expect(pullUrgency(state, { repo: PRODUCT_REPO, number: 8 })).toBe(1);
+  expect(pullUrgency(state, { repo: PRODUCT_REPO, number: 10 })).toBe(1);
+  expect(pullUrgency(state, { repo: PRODUCT_REPO, number: 9 })).toBe(0);
+  expect(pullUrgency(state, { repo: FACTORY.repo, number: 7 })).toBe(0);
+});
+
+test('supports a raised per-role review limit and independent G5/G6 overrides', () => {
+  const f = fixture();
+  const raised = { g5: 8, g6: 8 };
+  for (let number = 100; number < 109; number += 1)
+    expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
+  f.jobPass({ reviewLimits: raised });
+  expect(
+    readReviews(f.paths).filter(
+      (row) => row.reviewer === 'g5' && row.status === 'active',
+    ),
+  ).toHaveLength(8);
+  expect(f.status(raised)[0]).toContain(
+    'G5 queue (waiting: all 8 slots in use): 1. shop#108',
+  );
+
+  // Separate per-role overrides: G5 raised to 10, G6 set to 8.
+  const perRole = { g5: 10, g6: 8 };
+  for (let number = 109; number < 111; number += 1)
+    expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
+  for (let number = 200; number < 209; number += 1)
+    expect(f.ask(PRODUCT_REPO, number, 'g6')).toBe(0);
+  f.jobPass({ reviewLimits: perRole });
+  expect(
+    readReviews(f.paths).filter(
+      (row) => row.reviewer === 'g5' && row.status === 'active',
+    ),
+  ).toHaveLength(10);
+  expect(
+    readReviews(f.paths).filter(
+      (row) => row.reviewer === 'g6' && row.status === 'active',
+    ),
+  ).toHaveLength(8);
+  expect(f.status(perRole)).toEqual([
+    '  G5 queue (waiting: all 10 slots in use): 1. shop#110 (0 min)',
+    '  G6 queue (waiting: all 8 slots in use): 1. shop#208 (0 min)',
+    expect.stringContaining('Next review dispatch: by'),
+  ]);
+});
+
+test('installation session cap counts own builders, own reviews and sibling builder/review sessions, and status names the reason', () => {
+  const f = fixture();
+  const perRole = { g5: 10, g6: 8 };
+  // Running: controls.owner (own builder) + 1 pushed own builder + 1 sibling builder + 1 sibling fresh review = 4.
+  // Standing sibling reviewer (no review UUID label) does not count.
+  f.agents.push(
+    {
+      id: 'aaaa0001-1111-4222-8333-000000000001',
+      status: 'running',
+      workspaceId: 'wks_a001',
+      provider: 'claude/claude-opus-4-6',
+      name: 'builder',
+      labels: { team: TASK_PROJECT.team, role: 'backend-b' },
+    },
+    {
+      id: 'aaaa0002-1111-4222-8333-000000000002',
+      status: 'running',
+      workspaceId: 'wks_a002',
+      provider: 'claude/claude-opus-4-6',
+      name: 'other-builder',
+      labels: { team: 'other', role: 'other-a' },
+    },
+    {
+      id: 'aaaa0003-1111-4222-8333-000000000003',
+      status: 'running',
+      workspaceId: 'wks_a003',
+      provider: 'claude/claude-opus-4-6',
+      name: 'other-review',
+      labels: {
+        team: 'other',
+        role: 'reviewer',
+        [REVIEW_LABEL]: 'bbbb0003-1111-4222-8333-000000000003',
+      },
+    },
+    {
+      id: 'aaaa0004-1111-4222-8333-000000000004',
+      status: 'running',
+      workspaceId: 'wks_a004',
+      provider: 'claude/claude-opus-4-6',
+      name: 'other-standing',
+      labels: { team: 'other', role: 'reviewer' },
+    },
+  );
+  const projectCaps = {
+    installation: 6,
+    siblings: [
+      {
+        team: 'other',
+        roles: ['other-a'],
+        reviewRoles: ['reviewer', 'security'],
+      },
+    ],
+  };
+  for (const number of [301, 302, 303])
+    expect(f.ask(PRODUCT_REPO, number, 'g5')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 304, 'g6')).toBe(0);
+
+  // Only 2 installation slots left (6 - 4 = 2): G5 takes 2, then G5 #303 and G6 #304 wait on the installation cap.
+  f.jobPass({ reviewLimits: perRole, projectCaps });
+  expect(
+    readReviews(f.paths).filter((row) => row.status === 'active'),
+  ).toHaveLength(2);
+  expect(f.status(perRole)).toEqual([
+    '  G5 queue (waiting: installation session cap 6/6 reached): 1. shop#303 (0 min)',
+    '  G6 queue (waiting: installation session cap 6/6 reached): 1. shop#304 (0 min)',
+    expect.stringContaining('Next review dispatch: by'),
+  ]);
+
+  // Freeing the two sibling sessions lets the two waiting reviews start and clears the cap wait.
+  f.agents.splice(1, 2);
+  f.jobPass({ reviewLimits: perRole, projectCaps });
+  expect(
+    readReviews(f.paths).filter((row) => row.status === 'active'),
+  ).toHaveLength(4);
+  expect(f.status(perRole)).toEqual([]);
+  expect(readDispatch(f.paths).atInstallationCap).toBeUndefined();
+});
+
+test('when builders alone fill the installation cap with zero reviews running, one review starts to break deadlock while further reviews wait', () => {
+  const f = fixture();
+  const perRole = { g5: 10, g6: 8 };
+  // controls.owner (1 own builder) + 5 more own builders = 6 builders filling installation cap 6, 0 reviews.
+  for (let i = 1; i <= 5; i += 1) {
+    f.agents.push({
+      id: `cccc000${i}-1111-4222-8333-00000000000${i}`,
+      status: 'running',
+      workspaceId: `wks_c00${i}`,
+      provider: 'claude/claude-opus-4-6',
+      name: `builder-${i}`,
+      labels: { team: TASK_PROJECT.team, role: 'backend-b' },
+    });
+  }
+  const projectCaps = { installation: 6, siblings: [] };
+  expect(f.ask(PRODUCT_REPO, 401, 'g5')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 402, 'g5')).toBe(0);
+
+  f.jobPass({ reviewLimits: perRole, projectCaps });
+  expect(
+    readReviews(f.paths).filter((row) => row.status === 'active'),
+  ).toHaveLength(1);
+  expect(f.status(perRole)).toEqual([
+    '  G5 queue (waiting: installation session cap 7/6 reached): 1. shop#402 (0 min)',
+    expect.stringContaining('Next review dispatch: by'),
+  ]);
+});
+
+test('refreshes Paseo listing before each capped launch so mid-pass builder starts block the next review and listing failures fail closed', () => {
+  const f = fixture();
+  const perRole = { g5: 10, g6: 8 };
+  // Running at pass start: controls.owner (own builder) + 1 sibling fresh review = 2, cap = 4 (room for 2).
+  f.agents.push({
+    id: 'dddd0001-1111-4222-8333-000000000001',
+    status: 'running',
+    workspaceId: 'wks_d001',
+    provider: 'claude/claude-opus-4-6',
+    name: 'other-review',
+    labels: {
+      team: 'other',
+      role: 'reviewer',
+      [REVIEW_LABEL]: 'eeee0001-1111-4222-8333-000000000001',
+    },
+  });
+  const projectCaps = {
+    installation: 4,
+    siblings: [
+      {
+        team: 'other',
+        roles: ['other-a'],
+        reviewRoles: ['reviewer', 'security'],
+      },
+    ],
+  };
+  expect(f.ask(PRODUCT_REPO, 501, 'g5')).toBe(0);
+  expect(f.ask(PRODUCT_REPO, 502, 'g5')).toBe(0);
+
+  // While the 2nd review creates its workspace, a concurrent builder appears in Paseo (total becomes 4/4).
+  let created = 0;
+  f.controls.duringWorkspaceCreate = () => {
+    created += 1;
+    if (created === 2) {
+      f.agents.push({
+        id: 'dddd0002-1111-4222-8333-000000000002',
+        status: 'running',
+        workspaceId: 'wks_d002',
+        provider: 'claude/claude-opus-4-6',
+        name: 'mid-pass-builder',
+        labels: { team: 'other', role: 'other-a' },
+      });
+    }
+  };
+  f.jobPass({ reviewLimits: perRole, projectCaps });
+  const rows = readReviews(f.paths);
+  expect(rows.map((row) => [row.number, row.status, row.attempts])).toEqual([
+    [501, 'active', 1],
+    [502, 'queued', 0],
+  ]);
+  expect(f.launches).toHaveLength(1);
+  expect(f.status(perRole)).toEqual([
+    '  G5 queue (waiting: installation session cap 4/4 reached): 1. shop#502 (0 min)',
+    expect.stringContaining('Next review dispatch: by'),
+  ]);
+
+  // Fail closed when the pre-launch Paseo listing fails during a capped start.
+  const f2 = fixture();
+  expect(f2.ask(PRODUCT_REPO, 503, 'g5')).toBe(0);
+  f2.controls.duringWorkspaceCreate = () => {
+    f2.controls.listingDown = true;
+  };
+  f2.jobPass({
+    reviewLimits: perRole,
+    projectCaps: { installation: 4, siblings: [] },
+  });
+  expect(readReviews(f2.paths)).toMatchObject([
+    { number: 503, status: 'queued', attempts: 0 },
+  ]);
+  expect(f2.launches).toHaveLength(0);
+  expect(f2.warnings.join('\n')).toContain(
+    'could not check installation session cap before starting review',
+  );
+});
+
+test('readDispatch sanitizes and rejects malformed installation-cap fields', () => {
+  const f = fixture();
+  const dispatchFile = join(f.paths.root, 'review-dispatch.json');
+  const writeAndRead = (body: unknown) => {
+    writeFileSync(dispatchFile, JSON.stringify(body));
+    return readDispatch(f.paths);
+  };
+  expect(
+    writeAndRead({
+      atInstallationCap: ['g5', 'g7', 42],
+      installationCap: { limit: 6, running: 6 },
+    }),
+  ).toMatchObject({
+    atInstallationCap: ['g5'],
+    installationCap: { limit: 6, running: 6 },
+  });
+  for (const malformed of [
+    { atInstallationCap: ['g5'] },
+    { atInstallationCap: ['g5'], installationCap: { limit: 0, running: 0 } },
+    { atInstallationCap: ['g5'], installationCap: { limit: 6, running: -1 } },
+    { atInstallationCap: ['g5'], installationCap: { limit: 6.5, running: 6 } },
+    { atInstallationCap: ['g5'], installationCap: [] },
+    { atInstallationCap: ['g7'], installationCap: { limit: 6, running: 6 } },
+  ]) {
+    const parsed = writeAndRead(malformed);
+    expect(parsed.atInstallationCap).toBeUndefined();
+    expect(parsed.installationCap).toBeUndefined();
+  }
+});
+
+test("under a check request a builder asks a review only once the head's requested checks passed", () => {
+  const f = fixture();
+  f.controls.checkRequest = {
+    kind: 'label',
+    label: 'run-heavy',
+    checks: ['Heavy suite'],
+  };
+  const collected = (fields: Record<string, unknown>, sha = HEAD) =>
+    record(f.paths, () => ({
+      by: 'collector:github',
+      op: 'set',
+      subject: 'pr:4130',
+      state: 'draft',
+      sha,
+      fields: { foreign_head: false, ...fields },
+    }));
+  const ask = () => f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD);
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain(`has not collected ${HEAD} yet`);
+  collected({});
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('no checks are requested for');
+  expect(f.warnings.at(-1)).toContain('crewmill-task request-checks pr:4130');
+  record(f.paths, () => ({
+    by: 'lead:88f005b3',
+    op: 'set',
+    subject: 'pr:4130',
+    fields: {
+      checks_requested_head: HEAD,
+      checks_requested_at: f.now().toISOString(),
+    },
+  }));
+  collected({ requestedChecks: 'pending' });
+  expect(ask()).toBe(1);
+  expect(f.warnings.at(-1)).toContain('requested checks have not passed');
+  expect(readReviews(f.paths)).toEqual([]);
+  collected({ requestedChecks: 'success' });
+  expect(ask()).toBe(0);
+  expect(readReviews(f.paths)).toMatchObject([{ head: HEAD, reviewer: 'g5' }]);
+});
+
+test('the lead may still ask a review of a head whose requested checks have not passed, and is told', () => {
+  const f = fixture();
+  f.controls.checkRequest = {
+    kind: 'label',
+    label: 'run-heavy',
+    checks: ['Heavy suite'],
+  };
+  f.controls.lead = true;
+  expect(f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD)).toBe(0);
+  expect(f.warnings.join('\n')).toContain('asking as the lead, although');
 });

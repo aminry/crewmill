@@ -10,9 +10,11 @@
 //   crewmill project each -- <command> [args]...    run a command for each enabled project, in order
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { closeSync, existsSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
 import { loadProjectSnapshot } from './project-file.ts';
+import { checkoutGit, defaultBranch } from './project-bootstrap.ts';
 import { withSecondSeats } from './project-roles.ts';
 import {
   effectiveProjectConfig,
@@ -20,7 +22,9 @@ import {
   readOperations,
 } from './project-operations.ts';
 import {
+  claimCollectStart,
   enabledProjects,
+  extendCollectStart,
   installationRoot,
   projectCheckout,
   projectEnv,
@@ -32,6 +36,7 @@ import {
   type ProjectEntry,
   type Registry,
 } from './projects.ts';
+import { readTickAccounting, writeTickAccounting } from './tick-metrics.ts';
 
 export interface ProjectDeps {
   root: string;
@@ -40,23 +45,26 @@ export interface ProjectDeps {
   err: (line: string) => void;
   /** The session team and builder roles a project's reviewed settings name, or null. */
   seatsOf: (checkout: string, root: string) => Sibling | null;
+  /** Whether the product is at its reviewed default branch after preparation. */
+  preparedCheckout: (checkout: string) => boolean;
   /** Runs a command with output lines passed to `line`; resolves its exit status. */
   exec: (
     command: string[],
     env: NodeJS.ProcessEnv,
     line: (text: string, stderr: boolean) => void,
+    accountingFd?: number,
   ) => Promise<number>;
 }
 
 /**
- * The session team (`project.team`) and builder roles (`builderSeats`) of a
- * project's reviewed settings, read the way every project's settings are: the
- * default branch's regular file, validated against the schema.
+ * A project's reviewed settings, read the way every project's settings are:
+ * the default branch's regular file, validated against the schema, with the
+ * installation's operations applied when `root` is given. Null when unreadable.
  */
-export function reviewedSeats(checkout: string, root?: string): Sibling | null {
+function reviewedConfig(checkout: string, root?: string) {
   try {
     const { config: defaults } = loadProjectSnapshot(checkout);
-    const config = effectiveProjectConfig(
+    return effectiveProjectConfig(
       defaults,
       root
         ? readOperations(
@@ -65,24 +73,88 @@ export function reviewedSeats(checkout: string, root?: string): Sibling | null {
           )
         : {},
     );
-    return {
-      team: config.project.team,
-      roles: withSecondSeats(config.builderSeats).map(({ role }) => role),
-    };
   } catch {
     return null;
   }
 }
 
-const execLines: ProjectDeps['exec'] = (command, env, line) =>
+/**
+ * The session team (`project.team`), builder roles (`builderSeats`) and review
+ * roles (`review.roles`) of a project's reviewed settings.
+ */
+export function reviewedSeats(checkout: string, root?: string): Sibling | null {
+  const config = reviewedConfig(checkout, root);
+  return config
+    ? {
+        team: config.project.team,
+        roles: withSecondSeats(config.builderSeats).map(({ role }) => role),
+        reviewRoles: [
+          config.review.roles.g5.label,
+          config.review.roles.g6.label,
+        ],
+      }
+    : null;
+}
+
+/** A project's session team and the roles of its standing seats. */
+export interface ProjectTeam {
+  team: string;
+  /** Its report-only roles (`reportOnlyRoles`): the desk and the standing gates, open whether or not they work. */
+  standing: string[];
+}
+
+/** The session team and standing seats of a project's reviewed settings. */
+export function reviewedTeam(
+  checkout: string,
+  root?: string,
+): ProjectTeam | null {
+  const config = reviewedConfig(checkout, root);
+  return config
+    ? { team: config.project.team, standing: [...config.reportOnlyRoles] }
+    : null;
+}
+
+/**
+ * The session teams of every project of this installation, from the project
+ * registry, with `own` (the project this process serves) first: the sessions
+ * whose spending the usage projection learns from. A project whose settings
+ * cannot be read, or that repeats a team already listed, adds nothing; without
+ * a readable registry the installation is `own` alone.
+ */
+export function installationProjectTeams(
+  own: ProjectTeam,
+  env: NodeJS.ProcessEnv = process.env,
+  read: (checkout: string, root: string) => ProjectTeam | null = reviewedTeam,
+): ProjectTeam[] {
+  const root = installationRoot(env);
+  let registry: Registry | null = null;
+  try {
+    registry = readRegistry(root);
+  } catch {
+    // An invalid registry serves no project but this one.
+  }
+  const teams = [own];
+  for (const entry of registry?.projects ?? []) {
+    const one = read(projectCheckout(root, entry), root);
+    if (one && !teams.some(({ team }) => team === one.team)) teams.push(one);
+  }
+  return teams;
+}
+
+const execLines: ProjectDeps['exec'] = (command, env, line, accountingFd) =>
   new Promise((done) => {
     const child = spawn(command[0]!, command.slice(1), {
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [
+        'ignore',
+        'pipe',
+        'pipe',
+        ...(accountingFd === undefined ? [] : [accountingFd]),
+      ],
     });
     for (const [stream, stderr] of [
-      [child.stdout, false],
-      [child.stderr, true],
+      [child.stdout!, false],
+      [child.stderr!, true],
     ] as const)
       createInterface({ input: stream }).on('line', (text) =>
         line(text, stderr),
@@ -101,29 +173,18 @@ export function realProjectDeps(env = process.env): ProjectDeps {
     out: (line) => process.stdout.write(`${line}\n`),
     err: (line) => process.stderr.write(`${line}\n`),
     seatsOf: reviewedSeats,
+    preparedCheckout: (checkout) => {
+      try {
+        return (
+          checkoutGit(checkout, 'rev-parse', 'HEAD').trim() ===
+          defaultBranch(checkout).commit
+        );
+      } catch {
+        return false;
+      }
+    },
     exec: execLines,
   };
-}
-
-/**
- * The session teams of every project of this installation, for the desk: one
- * session is the Lead of all of them. Empty when it serves one project.
- */
-export function installationTeams(
-  env: NodeJS.ProcessEnv = process.env,
-  seatsOf: ProjectDeps['seatsOf'] = reviewedSeats,
-): string[] {
-  const root = installationRoot(env);
-  let registry: Registry | null;
-  try {
-    registry = readRegistry(root);
-  } catch {
-    return [];
-  }
-  return (registry?.projects ?? []).flatMap((entry) => {
-    const seats = seatsOf(projectCheckout(root, entry), root);
-    return seats ? [seats.team] : [];
-  });
 }
 
 /**
@@ -186,6 +247,156 @@ export async function runForProjects(
     }
   }
   return worst;
+}
+
+/** The collect tick has installation-wide preparation and merge passes.
+ * Only the work between those phases can run independently by project.
+ * Keep at most two projects' work in flight to limit concurrent API reads. */
+export async function runCollectTick(
+  registry: Registry,
+  deps: ProjectDeps,
+): Promise<number> {
+  const entries = enabledProjects(registry);
+  const env = { ...deps.env };
+  delete env.FACTORY_COLLECT_ADMITTED;
+  delete env.FACTORY_TICK_ACCOUNTING;
+  deps = { ...deps, env };
+  const scripts = join(deps.root, 'app', 'scripts', 'factory');
+  const phaseScript = join(scripts, 'tick-phase-v1.sh');
+  const serial = (admitted = false) =>
+    runForProjects(
+      registry,
+      entries,
+      ['bash', join(scripts, 'tick.sh')],
+      admitted
+        ? { ...deps, env: { ...deps.env, FACTORY_COLLECT_ADMITTED: '1' } }
+        : deps,
+      true,
+    );
+  if (entries.length <= 1) return serial();
+  let started: number | undefined;
+  const observedHomes: string[] = [];
+  // A private descriptor carries only records written by the profiled CLI.
+  // All child stdout/stderr, including diagnostics from hooks, remains logs.
+  let accountingFd: number | undefined;
+  let accountingReadFd: number | undefined;
+  const exec = deps.exec;
+  deps = {
+    ...deps,
+    exec: (command, env, line) =>
+      accountingFd === undefined
+        ? exec(command, env, line)
+        : exec(
+            command,
+            { ...env, FACTORY_TICK_ACCOUNTING: '1' },
+            line,
+            accountingFd,
+          ),
+  };
+  const begin = () => {
+    started = claimCollectStart(deps.root, deps.env);
+    if (started !== undefined) {
+      const file = join(deps.root, `.collect-accounting-${randomUUID()}`);
+      accountingFd = openSync(file, 'ax', 0o600);
+      try {
+        accountingReadFd = openSync(file, 'r');
+      } finally {
+        rmSync(file, { force: true });
+      }
+      return true;
+    }
+    deps.out(
+      'collect: heavy passes paced (400 s minimum, shared GitHub budget)',
+    );
+    return false;
+  };
+  try {
+    if (!existsSync(phaseScript)) return begin() ? await serial(true) : 0;
+
+    let worst = 0;
+    const ready: { entry: ProjectEntry; env: NodeJS.ProcessEnv }[] = [];
+    const phase = async (
+      entry: ProjectEntry,
+      env: NodeJS.ProcessEnv,
+      name: 'prepare' | 'work' | 'finish',
+    ) => {
+      const status = await deps.exec(
+        ['bash', phaseScript, name],
+        env,
+        (text, stderr) =>
+          (stderr ? deps.err : deps.out)(`[${entry.id}] ${text}`),
+      );
+      if (name === 'prepare' && status === 75 && !existsSync(phaseScript)) {
+        deps.out(
+          `[${entry.id}] app no longer supports phased collection; running complete ticks`,
+        );
+      } else if (status !== 0) {
+        deps.err(`[${entry.id}] ${name} exited with status ${status}`);
+        worst = Math.max(worst, status);
+      }
+      return status === 0;
+    };
+    for (const entry of entries) {
+      const env = projectEnv(
+        registry,
+        deps.root,
+        entry,
+        deps.env,
+        siblingBuilders(registry, entry, deps),
+      );
+      if (await phase(entry, env, 'prepare')) ready.push({ entry, env });
+      // An update may publish a release without this versioned protocol.
+      // All work is still ahead of us, so running ordinary ticks is safe.
+      if (!existsSync(phaseScript))
+        return begin() ? Math.max(worst, await serial(true)) : worst;
+    }
+    // Preparation, including the watch health probe, still runs on every tick.
+    // The quota-heavy work and finish phases share one installation reservation.
+    if (!ready.length || !begin()) return worst;
+    const finished: typeof ready = [];
+    for (let offset = 0; offset < ready.length;) {
+      let batch = ready.slice(offset, offset + 2);
+      // A failed update can leave a product behind its reviewed hook. That
+      // hook may need the shared app-update lock to advance the checkout.
+      // Leave such work out of the concurrent phase.
+      if (
+        batch.length === 2 &&
+        !batch.every(({ entry }) =>
+          deps.preparedCheckout(projectCheckout(deps.root, entry)),
+        )
+      )
+        batch = batch.slice(0, 1);
+      offset += batch.length;
+      const successful = await Promise.all(
+        batch.map(({ entry, env }) => phase(entry, env, 'work')),
+      );
+      const observed = batch.filter((_, index) => successful[index]);
+      finished.push(...observed);
+      observedHomes.push(
+        ...observed.map(({ entry }) => projectHome(deps.root, entry)),
+      );
+    }
+    for (const { entry, env } of finished) await phase(entry, env, 'finish');
+    return worst;
+  } finally {
+    try {
+      if (accountingFd !== undefined) closeSync(accountingFd);
+      if (started !== undefined && accountingReadFd !== undefined) {
+        const { githubCommands } = readTickAccounting(
+          readFileSync(accountingReadFd, 'utf8'),
+        );
+        extendCollectStart(
+          deps.root,
+          deps.env,
+          started,
+          githubCommands,
+          observedHomes,
+        );
+      }
+    } finally {
+      if (accountingReadFd !== undefined) closeSync(accountingReadFd);
+    }
+  }
 }
 
 const withoutCap = <T extends { maxSessions?: number }>(value: T) => {
@@ -264,7 +475,9 @@ async function run(
         return 0;
       }
       if (registry.maxSessions)
-        deps.out(`installation cap: ${registry.maxSessions} builder sessions`);
+        deps.out(
+          `installation cap: ${registry.maxSessions} builder and review sessions`,
+        );
       registry.projects.forEach((one, index) =>
         deps.out(
           `${index + 1}. ${one.id} ${one.repo} ${one.enabled ? 'enabled' : 'disabled'} home=${projectHome(root, one)}${one.maxSessions ? ` cap=${one.maxSessions}` : ''}`,
@@ -434,6 +647,52 @@ async function run(
         deps,
         true,
       );
+    }
+    case 'collect-tick': {
+      if (rest.length) return fail(deps, USAGE);
+      return runCollectTick(needed(registry), deps);
+    }
+    case 'collect-start': {
+      if (rest.length) return fail(deps, USAGE);
+      const started = claimCollectStart(root, deps.env);
+      if (started !== undefined) {
+        writeTickAccounting('start', started);
+        return 0;
+      }
+      deps.out(
+        'collect: heavy passes paced (400 s minimum, shared GitHub budget)',
+      );
+      return 3;
+    }
+    case 'collect-finish': {
+      if (rest.length !== 1 || !['0', '1'].includes(rest[0]!))
+        return fail(deps, USAGE);
+      const entry = registry?.projects.find(
+        ({ id }) => id === deps.env.FACTORY_PROJECT_ID,
+      );
+      const home = entry
+        ? projectHome(root, entry)
+        : registry
+          ? undefined
+          : root;
+      // Charge the pass even if the registry changed while it ran. Only
+      // publish a freshness deadline to its still-matching project home.
+      const observedHome =
+        home && resolve(deps.env.FACTORY_HOME || root) === resolve(home)
+          ? home
+          : undefined;
+      const { started, githubCommands } = readTickAccounting(
+        readFileSync(0, 'utf8'),
+      );
+      if (started === undefined) return fail(deps, 'missing collect start');
+      extendCollectStart(
+        root,
+        deps.env,
+        started,
+        githubCommands,
+        rest[0] === '1' && observedHome ? [observedHome] : [],
+      );
+      return 0;
     }
     default:
       return fail(deps, USAGE);

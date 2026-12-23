@@ -24,9 +24,11 @@ import {
   repeatedlyDequeued,
   type QueueNotify,
 } from './mergify-notice.ts';
+import { PRODUCT } from './project.ts';
 import { rateProblem } from './collectors/github.ts';
 import type { Paths } from './log.ts';
 import type { Runner } from './runner.ts';
+import type { RecoverPull } from './pr-recovery.ts';
 
 /** A handled pull request that still has the label is read again this often. */
 const REPORTS_PER_PASS = 5;
@@ -36,6 +38,7 @@ const REMEMBERED = 300;
 
 export interface LeftPull {
   number: number;
+  head?: string;
   labels: string[];
   owners: string[];
 }
@@ -48,6 +51,7 @@ export interface LeftDeps {
   /** The open pull requests, as the collector read them. */
   pulls: LeftPull[];
   notify: QueueNotify;
+  recover?: RecoverPull;
 }
 
 /** The open pull requests of the factory state. */
@@ -55,7 +59,12 @@ export function openPulls(
   state: {
     subjects: Record<
       string,
-      { state?: string | null; fields: Record<string, unknown> } | undefined
+      | {
+          state?: string | null;
+          sha?: string | null;
+          fields: Record<string, unknown>;
+        }
+      | undefined
     >;
   },
   ownersOf: (subject: string) => string[],
@@ -68,6 +77,7 @@ export function openPulls(
     return [
       {
         number: Number(number),
+        ...(entry.sha ? { head: entry.sha } : {}),
         labels: Array.isArray(labels) ? labels.map(String) : [],
         owners: ownersOf(subject),
       },
@@ -76,7 +86,7 @@ export function openPulls(
 }
 
 /** Mergify's latest status comment: it writes one per queue entry. */
-function latestEntry(comments: IssueComment[]): QueueEntry | null {
+export function latestEntry(comments: IssueComment[]): QueueEntry | null {
   for (const comment of [...comments].reverse()) {
     if (comment.author !== MERGE_BOT) continue;
     const entry = queueEntryOf(comment.body);
@@ -85,8 +95,25 @@ function latestEntry(comments: IssueComment[]): QueueEntry | null {
   return null;
 }
 
-/** Whether the red report has commented since this queue entry began. */
+/** A trusted auto-requeue marker for this entry, optionally bound to its exact head. */
+export const areaRequeueReported = (
+  comments: IssueComment[],
+  since: number,
+  head?: string,
+) =>
+  comments.some(({ author, at, body }) => {
+    if (author !== PRODUCT.owner || !(Date.parse(at) >= since)) return false;
+    const lines = body.split('\n').map((line) => line.trim());
+    return (
+      lines.some((line) => /^<!-- factory-area-requeue #\d+ -->$/.test(line)) &&
+      (head === undefined ||
+        lines.includes(`<!-- factory-area-requeue-head ${head} -->`))
+    );
+  });
+
+/** Whether the red report or stacked-draft requeue has commented since this queue entry began. */
 const redReported = (comments: IssueComment[], since: number) =>
+  areaRequeueReported(comments, since) ||
   comments.some(
     (comment) =>
       Date.parse(comment.at) >= since &&
@@ -215,6 +242,28 @@ export function mergifyLeft(deps: LeftDeps): {
       pending?.at === at && Array.isArray(pending.receipts)
         ? pending.receipts
         : [];
+    const recovered =
+      pull.head && deps.recover
+        ? deps.recover({
+            repo: PRODUCT.repo,
+            number: pull.number,
+            head: pull.head,
+            notice: {
+              kind: 'dequeue',
+              ...(reason.code ? { code: reason.code } : {}),
+            },
+          })
+        : null;
+    if (recovered === true) {
+      handled(at);
+      say(`${label}: recorded ownerless work`);
+      continue;
+    }
+    if (recovered === false) {
+      failed = true;
+      say(`${label}: could not record ownerless work, will retry`);
+      continue;
+    }
     const missed = notifyDequeue(
       deps.notify,
       pull.owners,

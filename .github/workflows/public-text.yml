@@ -1,0 +1,69 @@
+# The factory's repository is public, and a squash lands a pull request's title
+# and body in main's history, so neither they nor a commit message may name a
+# project (scripts/ci/project-names-policy.json, AGENTS.md). Unlike Factory CI,
+# this runs again when the title or body is edited, and the merge queue's
+# conditions require it (.mergify.yml), so an edit after admission takes a
+# pull request out of the queue.
+name: Public text
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: public-text-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  public-text:
+    name: Public text
+    # As Factory CI's jobs (ci.yml): a GitHub-hosted runner with no secret in
+    # the public repository, a factory slot in a private one, which pays for
+    # hosted minutes. On a slot it first proves the slot fresh, as ci.yml does.
+    runs-on: ${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      # A copy of ci.yml's step (an anchor reaches no other file); a test holds
+      # the two the same.
+      - name: Verify fresh factory slot state
+        env:
+          SLOT: ${{ github.event.repository.private && 'true' || 'false' }}
+        run: |
+          if [[ $SLOT == false ]]; then
+            echo "GitHub-hosted runner: nothing left by an earlier job."
+            exit 0
+          fi
+          for directory in /runner-work /runner-cache /runner-home; do
+            marker="$directory/.factory-ci-previous-job"
+            if [[ $(stat -f -c %T "$directory") != tmpfs || -e $marker || -L $marker ]]; then
+              echo "::error::Factory runner did not start with fresh tmpfs at $directory."
+              exit 1
+            fi
+            printf '%s/%s\n' "$GITHUB_RUN_ID" "$GITHUB_JOB" > "$marker"
+            echo "Fresh tmpfs at $directory."
+          done
+          (
+            while :; do
+              df -B1 --output=used /runner-work /runner-cache |
+                awk 'NR == 2 { work = $1 } NR == 3 { print work, $1 }'
+              sleep 2
+            done
+          ) </dev/null >>"$RUNNER_TEMP/factory-slot-use" 2>&1 &
+      # The base's checker, never the pull request's own copy, so a change
+      # cannot make its own check pass. Not pull_request_target: its check run
+      # sits on the base commit, where neither Mergify's check-success nor the
+      # merge job's required checks look for it.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Check the title, body and commit messages for project names
+        env:
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/check-public-text.ts

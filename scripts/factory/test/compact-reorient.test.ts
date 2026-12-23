@@ -34,8 +34,11 @@ test('reorients an enabled G5 seat on checkout rules and its standing handover',
     });
   const output = run('reviewer');
   expect(output).toContain(
-    'Read the "Factory sessions and handovers" section of AGENTS.md at the root of your checkout, then docs/agents/README.md.',
+    '1. Read AGENTS.md at the root of your checkout, then docs/agents/README.md.',
   );
+  // The project names its rules file; the hook names no heading in it, so a
+  // project can restructure its rules without stranding compacted seats.
+  expect(output).not.toContain('section of');
   expect(output).toContain(`Read ${handover} down to its '## History' line.`);
   expect(output).toContain('docs/notes/README.md');
   expect(output).not.toContain('how-we-work.md');

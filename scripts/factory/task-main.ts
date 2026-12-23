@@ -6,10 +6,10 @@
 //   crewmill-task blocked 1357 "breakpoint short at 1181px"
 //   crewmill-task unblock 1357
 //   crewmill-task set <subject> <state>            changes, approved, checking; task states
-//   crewmill-task decision <slug> --question "..." --option "1: ..." --option "2: ..."
-//                    [--recommend 1] [--for rm|lead|owner] [--context file:...] [--due <utc>]
+//   crewmill-task decision <slug> --question "..." --summary "..." --option "1: ..." --option "2: ..."
+//                    [--recommend 1] [--why "..."] [--for rm|lead|owner] [--context file:...|url:https://github.com/...#issuecomment-...] [--due <utc>]
 //                    [--approval production|secret|billing|data|standing-exception]
-//   crewmill-task resolve <slug> --answer "..."
+//   crewmill-task resolve <slug> --answer "<id|other|text>" [--text "<other answer text>"] [--note "..."]
 //   crewmill-task withdraw <slug> --reason "..."   lead only: an ask overtaken by events
 //   crewmill-task done 2b-E7-02 [--pr 1378]
 //   crewmill-task incident <slug> --severity prod|staging|ci --summary "..." [--state ...] [--fix 1410]
@@ -21,6 +21,7 @@
 //   crewmill-task pr-open <branch> --title <title> --body-file <file> [--repo factory] [--base <branch>]
 //   crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>
 //   crewmill-task adopt <pr:N|factory-pr:N> [--to <role> | --for <session>]  take over an orphaned PR
+//   crewmill-task request-checks <pr:N>  ask once per review round for the heavy checks on the pushed head (checks.request)
 //   crewmill-task claim <issue>         claim a specific issue that next could hand out
 //   crewmill-task next                  claim the next unblocked backlog issue for your role (4 h, renewed by your writes)
 //   crewmill-task unbundle <bundle> <member>    detach a member from a held bundle
@@ -64,7 +65,14 @@ import {
   issueDecisions,
 } from './issue-decisions.ts';
 import { isBuilderRole } from './builders.ts';
-import { clearWait, dependencyRef } from './dependency-ref.ts';
+import {
+  clearWait,
+  dependencyRef,
+  dependencyWait,
+  dependencyWaitLine,
+  storedWait,
+  waitKeys,
+} from './dependency-ref.ts';
 import { factoryPaths, type Paths } from './log.ts';
 import {
   FACTORY,
@@ -72,6 +80,7 @@ import {
   PLAN_ID,
   PRODUCT,
   PRODUCT_REPO,
+  ROLE_NAMES,
   TASK_PROJECT,
 } from './project.ts';
 import { realRunner, type Runner } from './runner.ts';
@@ -80,6 +89,8 @@ import {
   ANSWER_KINDS,
   ASK_FOR,
   type AskOption,
+  isQueueOutageIncident,
+  mayWriteQueueOutageIncident,
   parseSubject,
   parseWriter,
   ROLES,
@@ -111,11 +122,24 @@ import {
 } from './collectors/backlog.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
-import { adoptPull, factoryPullIssues, listedSessions } from './task-adopt.ts';
+import {
+  adoptPull,
+  factoryNamesIssues,
+  factoryPullIssues,
+  listedSessions,
+} from './task-adopt.ts';
 import { builderPull } from './task-pr.ts';
-import { blockFacts, openPullsRest, refsOf } from './collectors/github.ts';
+import { requestChecks } from './check-request.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import {
+  blockFacts,
+  openPullsRest,
+  refsOf,
+  type ListedPull,
+} from './collectors/github.ts';
 import { ownerRoleOf } from './send.ts';
 import { fixedIssueLines, issuesClosedBy } from '../train/fixed-issues.ts';
+import { hasParent } from './session-caps.ts';
 
 export interface Io {
   env: NodeJS.ProcessEnv;
@@ -124,7 +148,13 @@ export interface Io {
   paths?: Paths;
   now?: () => Date;
   runner?: Runner;
+  /** Tests: the wait between check reads, and the project's check request. */
+  sleep?: (ms: number) => void;
+  checkRequest?: CheckRequestSettings | null;
 }
+
+const sleepSync = (ms: number) =>
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 class Usage extends Error {}
 
@@ -142,11 +172,13 @@ const VALUED = new Set([
   'question',
   'option',
   'recommend',
+  'why',
   'for',
   'context',
   'due',
   'kind',
   'answer',
+  'text',
   'reason',
   'approval',
   'pr',
@@ -225,6 +257,30 @@ function writerOf(env: NodeJS.ProcessEnv): string {
   return by;
 }
 
+function queueOutageWriteProblem(
+  paths: Paths,
+  env: NodeJS.ProcessEnv,
+  by: string,
+  subject: string,
+): string | undefined {
+  const parsed = parseSubject(subject);
+  if (typeof parsed === 'string' || !isQueueOutageIncident(parsed))
+    return undefined;
+  const writer = parseWriter(by);
+  if (
+    typeof writer === 'string' ||
+    !mayWriteQueueOutageIncident(writer, parsed.id)
+  )
+    return `${by.split(':')[0]} may not change queue-gate outage incident ${subject}; only ${TASK_PROJECT.desk} may record or resolve it`;
+  const roleKey = writer.type === 'agent' ? ROLE_NAMES[writer.role] : undefined;
+  const expected = roleKey
+    ? readRoster(rosterPath(paths.root))?.[roleKey]
+    : undefined;
+  if (!env.PASEO_AGENT_ID || env.PASEO_AGENT_ID !== expected)
+    return `only the current ${TASK_PROJECT.desk} session on the roster may change queue-gate outage incident ${subject}`;
+  return undefined;
+}
+
 /** Only a current, top-level Paseo task session can take builder work. */
 function requireClaimSession(io: Io, role: string): void {
   const { code, stdout, stderr } = (io.runner ?? realRunner)('paseo', [
@@ -260,7 +316,7 @@ function requireClaimSession(io: Io, role: string): void {
     throw new Usage('this Paseo session needs the expected team label');
   if (session.labels.role !== role)
     throw new Usage('this Paseo session needs the expected role label');
-  if ('paseo.parent-agent-id' in session.labels)
+  if (hasParent(session.labels))
     throw new Usage(
       'only top-level Paseo sessions can claim work; this session has a parent agent',
     );
@@ -269,19 +325,31 @@ function requireClaimSession(io: Io, role: string): void {
 }
 
 /**
+ * What one claim decision has read from GitHub and Paseo. `next` checks each
+ * candidate against GitHub, and reads each list once for all of
+ * them, so a slow GitHub holds the claim lock for one time budget, not one per
+ * candidate.
+ */
+interface ClaimReads {
+  pulls: Map<string, ListedPull[]>;
+  sessions?: ReturnType<typeof listedSessions>;
+}
+
+/**
  * Check current PR bodies on recovery. A collected PR may have closed or
  * changed owner. `unowned`: every linked pull request is a builder's with no
- * session marker (issue 4400), so the claim takes the issue and its builder
- * adopts them; `pulls` lists those as `pr:N` or `factory-pr:N` (issue 4890).
+ * session marker, so the claim takes the issue and its builder
+ * adopts them; `pulls` lists those as `pr:N` or `factory-pr:N`.
  */
 function pullClaim(
   io: Io,
   role: string,
   issue: SubjectState,
+  reads: ClaimReads = { pulls: new Map() },
 ): {
   ownership: 'owned' | 'other' | 'unowned' | 'none' | 'unreadable';
   pulls: string[];
-  /** Of `pulls`, the ones whose owner marker names a session Paseo no longer lists (issue 4977). */
+  /** Of `pulls`, the ones whose owner marker names a session Paseo no longer lists. */
   ownerGone?: string[];
 } {
   const run = io.runner ?? realRunner;
@@ -290,6 +358,14 @@ function pullClaim(
     const timeoutMs = deadline - Date.now();
     if (timeoutMs <= 0) throw new Error('timed out reading open pull requests');
     return run(command, args, { timeoutMs });
+  };
+  const openPulls = (repo: string) => {
+    let pulls = reads.pulls.get(repo);
+    if (!pulls) {
+      pulls = openPullsRest(read, repo);
+      reads.pulls.set(repo, pulls);
+    }
+    return pulls;
   };
   const owns = (body: string) =>
     ownerOf(body) === io.env.PASEO_AGENT_ID && ownerRoleOf(body) === role;
@@ -311,7 +387,7 @@ function pullClaim(
           issuesClosedBy(pull.body, PRODUCT.repo).includes(Number(issue.id)))
       );
     };
-    const named = openPullsRest(read, PRODUCT.repo).filter(names);
+    const named = openPulls(PRODUCT.repo).filter(names);
     const isQueueOrFork = (pull: (typeof named)[number]) =>
       pull.foreignHead ||
       pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix);
@@ -321,8 +397,8 @@ function pullClaim(
     const heldElsewhere = named.some(isQueueOrFork);
     const landing = FACTORY.landing;
     const factory =
-      landing?.issueRepo === PRODUCT.repo
-        ? openPullsRest(read, FACTORY.repo).filter(
+      landing && factoryNamesIssues()
+        ? openPulls(FACTORY.repo).filter(
             (pull) =>
               !pull.foreignHead &&
               pull.baseRefName === FACTORY.base &&
@@ -344,7 +420,7 @@ function pullClaim(
       !heldByLabel(pull.labels) && builderBranch(pull.headRefName);
     // A marker that names a session Paseo no longer lists (archived, as
     // recycle does when a session left its pull request open) answers for
-    // nothing: the pull request is free to adopt (issue 4977: the lead
+    // nothing: the pull request is free to adopt (once the lead
     // restamped four factory pull requests by hand so their issues could be
     // claimed). A closed session is still listed and may be revived for its
     // pull request's activity, so it keeps it. Paseo is read only when that
@@ -355,7 +431,8 @@ function pullClaim(
       linked.every(shaped) &&
       linked.some((pull) => ownerOf(pull.body) !== null)
     ) {
-      const sessions = listedSessions(run);
+      if (reads.sessions === undefined) reads.sessions = listedSessions(run);
+      const sessions = reads.sessions;
       if (!sessions) return { ownership: 'unreadable', pulls: [] };
       listed = new Set(sessions.map(({ id }) => id));
     }
@@ -413,7 +490,12 @@ function changes(state: FactoryState, draft: Draft): boolean {
     ...emptyState(),
     subjects: before ? { [draft.subject]: structuredClone(before) } : {},
   };
-  applyEvent(trial, { v: 1, ts: '1970-01-01T00:00:00Z', ...draft });
+  const ignored = applyEvent(trial, {
+    v: 1,
+    ts: '1970-01-01T00:00:00Z',
+    ...draft,
+  });
+  if (ignored.length) return true;
   const strip = (subject: object | undefined) =>
     subject && JSON.stringify({ ...subject, updated: null });
   return strip(before) !== strip(trial.subjects[draft.subject]);
@@ -445,6 +527,14 @@ function askDraft(
   const forWhom = one(parsed, 'for') ?? 'rm';
   if (!(ASK_FOR as readonly string[]).includes(forWhom))
     throw new Usage(`--for is one of ${ASK_FOR.join(', ')}`);
+  const summaryRaw = one(parsed, 'summary');
+  const summary = summaryRaw?.trim();
+  if (forWhom === 'owner' && !summary)
+    throw new Usage(
+      'a decision for the owner needs --summary "<2 or 3 plain-language sentences: what is being decided and why it matters>"',
+    );
+  if (summaryRaw !== undefined && !summary)
+    throw new Usage('--summary cannot be empty');
   const options: AskOption[] = (parsed.options.get('option') ?? []).map(
     (text) => {
       const match = /^([\w-]{1,16}):\s*(.+)$/.exec(text);
@@ -461,9 +551,18 @@ function askDraft(
     question,
     answer_kind: answerKind,
   };
+  if (summary) fields.summary = summary;
   if (options.length) fields.options = options;
   const recommend = one(parsed, 'recommend');
   if (recommend !== undefined) fields.recommend = recommend;
+  const whyRaw = one(parsed, 'why');
+  const why = whyRaw?.trim();
+  if (whyRaw !== undefined) {
+    if (recommend === undefined)
+      throw new Usage('--why needs --recommend <id>');
+    if (!why) throw new Usage('--why cannot be empty');
+    fields.recommend_why = why;
+  }
   const context = one(parsed, 'context');
   if (context !== undefined) fields.context = context;
   const due = one(parsed, 'due');
@@ -699,6 +798,10 @@ export function run(argv: string[], io: Io): number {
       throw new Usage('--resume-pr is for wait');
     if (verb !== 'adopt' && parsed.options.has('to'))
       throw new Usage('--to is for adopt');
+    if (verb !== 'decision' && parsed.options.has('why'))
+      throw new Usage('--why is for decision');
+    if (verb !== 'resolve' && parsed.options.has('text'))
+      throw new Usage('--text is for resolve');
     if (verb === 'show') {
       const text = format(current(paths), target(first));
       if (!text) {
@@ -755,7 +858,7 @@ export function run(argv: string[], io: Io): number {
         );
       const options = {
         run: io.runner ?? realRunner,
-        root: paths.root,
+        paths,
         role: io.env.FACTORY_AGENT_ROLE!,
         session: io.env.PASEO_AGENT_ID!,
         bodyFile,
@@ -803,6 +906,25 @@ export function run(argv: string[], io: Io): number {
     }
     if (['body-file', 'repo', 'base'].some((key) => parsed.options.has(key)))
       throw new Usage('--body-file, --repo and --base are for PR descriptions');
+    if (verb === 'request-checks') {
+      const [, pr] = /^pr:([1-9]\d{0,6})$/.exec(first ?? '') ?? [];
+      if (!pr || second || parsed.options.size)
+        throw new Usage('request-checks takes <pr:N>');
+      // The pull request's owner asks, whatever its role: the command checks
+      // the live owner marker against this session.
+      return requestChecks({
+        run: io.runner ?? realRunner,
+        paths,
+        by,
+        session: io.env.PASEO_AGENT_ID!,
+        pr: Number(pr),
+        now,
+        sleep: io.sleep ?? sleepSync,
+        out: io.out,
+        err: io.err,
+        settings: io.checkRequest,
+      });
+    }
     if (verb === 'adopt') {
       const [, kind, pr] =
         /^(pr|factory-pr):([1-9]\d{0,6})$/.exec(first ?? '') ?? [];
@@ -982,6 +1104,10 @@ export function run(argv: string[], io: Io): number {
         const answer = one(parsed, 'answer');
         if (!first || !answer)
           throw new Usage('resolve needs a slug and --answer');
+        const answerTextRaw = one(parsed, 'text');
+        if (answerTextRaw !== undefined && !answerTextRaw.trim())
+          throw new Usage('--text cannot be empty');
+        const answerText = answerTextRaw?.trim();
         const subject = `ask:${first}`;
         decide = (state) => {
           const found = state.subjects[subject];
@@ -996,6 +1122,25 @@ export function run(argv: string[], io: Io): number {
             return {
               refuse: `${by.split(':')[0]} may not answer an ask for ${String(found.fields.for)}`,
             };
+          const kindOf = found.fields.answer_kind;
+          const normalized = kindOf === 'text' ? answer : answer.trim();
+          const optionsList = (found.fields.options ?? []) as AskOption[];
+          const matchedOption = optionsList.find((o) => o.id === normalized);
+          const isOther =
+            kindOf === 'choice' && !matchedOption && normalized === 'other';
+          if (kindOf === 'choice' && !matchedOption && !isOther)
+            return {
+              refuse: `"${normalized}" is not one of ${subject}'s options or "other"`,
+            };
+          if (isOther && !answerText)
+            return {
+              refuse:
+                'answering "other" on a choice ask needs --text "<answer>"',
+            };
+          if (!isOther && answerTextRaw !== undefined)
+            return {
+              refuse: '--text is only for --answer other on a choice ask',
+            };
           resolved = found;
           const issue =
             found.fields.for === 'owner' ? decisionIssue(found) : null;
@@ -1004,7 +1149,11 @@ export function run(argv: string[], io: Io): number {
             op: 'resolve',
             subject,
             ...base,
-            fields: { answer, ...(issue ? { issue } : {}) },
+            fields: {
+              answer: normalized,
+              ...(answerText ? { answer_text: answerText } : {}),
+              ...(issue ? { issue } : {}),
+            },
           };
         };
         break;
@@ -1054,6 +1203,8 @@ export function run(argv: string[], io: Io): number {
         if (severity && !['prod', 'staging', 'ci'].includes(severity))
           throw new Usage('--severity is one of prod, staging, ci');
         decide = (state) => {
+          const problem = queueOutageWriteProblem(paths, io.env, by, subject);
+          if (problem) return { refuse: problem };
           const found = state.subjects[subject];
           if (!found && (!severity || !summary))
             return { refuse: 'a new incident needs --severity and --summary' };
@@ -1127,20 +1278,30 @@ export function run(argv: string[], io: Io): number {
           const available = candidates(state, role, at);
           // `next` takes the first candidate; one that rests on a collected
           // pull request with no owner is checked against GitHub first, as
-          // `claim` does (G6, issue 4400): it is skipped when the marker or a
-          // hold has appeared since, and when GitHub cannot be read.
+          // `claim` does (G6): it is skipped when the marker or a
+          // hold has appeared since, and when GitHub cannot be read. While the
+          // factory's pull requests name the product's issues, which the
+          // collected state never shows, every candidate is.
           const firstFree = () => {
+            const reads: ClaimReads = { pulls: new Map() };
+            // What could not be read for one candidate cannot be read for the
+            // next either: those that need GitHub are skipped from then on.
+            let unreadable = false;
             for (const candidate of available) {
               if (
                 !isBuilderRole(role) ||
-                !unownedPullsOf(state, candidate.id).length
+                (!factoryNamesIssues() &&
+                  !unownedPullsOf(state, candidate.id).length)
               )
                 return candidate;
+              if (unreadable) continue;
               const { ownership, pulls, ownerGone } = pullClaim(
                 io,
                 role,
                 candidate,
+                reads,
               );
+              if (ownership === 'unreadable') unreadable = true;
               if (
                 ownership === 'unowned' ||
                 ownership === 'none' ||
@@ -1156,7 +1317,9 @@ export function run(argv: string[], io: Io): number {
           let pick =
             requested === undefined
               ? firstFree()
-              : available.find(({ id }) => id === requested);
+              : candidates(state, role, at, undefined, true).find(
+                  ({ id }) => id === requested,
+                );
           if (
             issue &&
             isBuilderRole(role) &&
@@ -1171,7 +1334,11 @@ export function run(argv: string[], io: Io): number {
                     typeof issue.fields.claimed_by === 'string' ||
                     // A claim that rests on a pull request with no owner
                     // checks GitHub: the marker or a hold may have come since.
-                    unownedPullsOf(state, issue.id).length > 0
+                    unownedPullsOf(state, issue.id).length > 0 ||
+                    // The collected state holds no factory pull request, so
+                    // nothing in it shows one that names the issue (issue
+                    // 4987: a released issue's open factory pull request).
+                    factoryNamesIssues()
                   ? pullClaim(io, role, issue)
                   : { ownership: 'none' as const, pulls: [] };
             liveOrphans = pulls;
@@ -1222,6 +1389,7 @@ export function run(argv: string[], io: Io): number {
                   ? `issue:${requested} is held: ${holds.join('; ')}`
                   : null) ??
                 (issue && issueWait(issue)) ??
+                (issue && dependencyWaitLine(issue)) ??
                 `issue:${requested} is not available to claim for ${role}`,
             };
           }
@@ -1246,11 +1414,14 @@ export function run(argv: string[], io: Io): number {
       case 'wait': {
         const resumeKey = one(parsed, 'resume-pr');
         const resume = dependencyRef(resumeKey);
+        // `wait clear <ref>` drops one ref of the wait; `wait clear` all.
+        const dropped = first === 'clear' ? parsed.positional[1] : undefined;
         if (
           !first ||
-          parsed.positional.length !== 1 ||
+          parsed.positional.length !== (dropped === undefined ? 1 : 2) ||
           [...parsed.options.keys()].some((key) => key !== 'resume-pr') ||
           (first !== 'clear' && !dependencyRef(first)) ||
+          (dropped !== undefined && !dependencyRef(dropped)) ||
           (resumeKey !== undefined &&
             (!resume ||
               resume.kind === 'issue' ||
@@ -1258,7 +1429,7 @@ export function run(argv: string[], io: Io): number {
               first === resumeKey))
         )
           throw new Usage(
-            'usage: crewmill-task wait <issue:N|pr:N|factory-pr:N|clear> [--resume-pr <pr:N|factory-pr:N>]',
+            'usage: crewmill-task wait <issue:N|pr:N|factory-pr:N|clear [ref]> [--resume-pr <pr:N|factory-pr:N>]',
           );
         const role = by.split(':')[0]!;
         if (!isBuilderRole(role))
@@ -1271,14 +1442,29 @@ export function run(argv: string[], io: Io): number {
           const subject = `issue:${issue.id}`;
           if (first === subject)
             return { refuse: 'a task cannot wait on itself' };
-          const fields =
-            first === 'clear'
-              ? clearWait
-              : {
-                  waiting_on: first,
-                  waiting_role: role,
-                  waiting_resume_pr: resumeKey ?? null,
-                };
+          // A wait is a set: each `wait` adds a ref to the issue's wait, and
+          // the issue waits until every ref has ended (dependency-notices).
+          const held =
+            dependencyWait(issue)?.role === role
+              ? (waitKeys(issue.fields.waiting_on, issue.id) ?? [])
+              : [];
+          let fields: Record<string, unknown>;
+          if (first !== 'clear')
+            fields = {
+              waiting_on: storedWait(
+                held.includes(first) ? held : [...held, first],
+              ),
+              waiting_role: role,
+              waiting_resume_pr:
+                resumeKey ?? issue.fields.waiting_resume_pr ?? null,
+            };
+          else if (dropped === undefined) fields = clearWait;
+          else if (!held.includes(dropped))
+            return { refuse: `${subject} does not wait on ${dropped}` };
+          else {
+            const rest = held.filter((key) => key !== dropped);
+            fields = rest.length ? { waiting_on: storedWait(rest) } : clearWait;
+          }
           const draft: Draft = { by, op: 'set', subject, fields };
           return changes(state, draft)
             ? draft
@@ -1317,7 +1503,21 @@ export function run(argv: string[], io: Io): number {
         throw new Usage(`unknown verb "${verb ?? ''}"`);
     }
     const claiming = verb === 'next' || verb === 'claim';
-    const outcome = record(paths, decide, { now });
+    const outcome = record(
+      paths,
+      (state) => {
+        const draft = decide(state);
+        if ('skip' in draft || 'refuse' in draft) return draft;
+        const problem = queueOutageWriteProblem(
+          paths,
+          io.env,
+          by,
+          draft.subject,
+        );
+        return problem ? { refuse: problem } : draft;
+      },
+      { now },
+    );
     if (outcome.written && verb === 'done') endClaims(paths, by, first, now);
     else if (outcome.written && !claiming && verb !== 'release')
       renewClaim(paths, by, now);

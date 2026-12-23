@@ -12,11 +12,19 @@ import {
 import { join } from 'node:path';
 import process from 'node:process';
 import { describe, expect, test, vi } from 'vitest';
-import { FACTORY_JOB_PREFIX } from '../project.ts';
+import { FACTORY_JOB_PREFIX, PRODUCT } from '../project.ts';
+import { productWorktreeRepository, programDirectory } from '../product.ts';
 import { productDirectory } from '../project-bootstrap.ts';
-import { projectFixture } from './project-fixture.ts';
-import { folder, install, scripts, stub } from './product-pin-fixture.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
+import {
+  folder,
+  HOST_TOOLS,
+  install,
+  scripts,
+  stub,
+} from './product-pin-fixture.ts';
 import { appProductLines } from '../watch-probes.ts';
+import { MARKER, MARKER_TEXT } from '../scratch.ts';
 
 // Issue 2616 (G6): the factory's jobs load the product only from the checkout
 // beside the app, which update.sh keeps at origin/main, never from a `product`
@@ -79,8 +87,11 @@ describe('a product inside the app', () => {
       'installation.ts',
       'project-file.ts',
       'project-operations.ts',
+      'local-settings.ts',
       'model-routes.ts',
       'project-roles.ts',
+      'review-policy.ts',
+      'watch-routes.ts',
       'project.schema.json',
       'project.ts',
     ])
@@ -174,6 +185,56 @@ describe('a product inside the app', () => {
   });
 });
 
+// A project's contract suite runs these installers, the factory's and the
+// project's fleet hook, through install() on CI slots whose image has neither
+// lsof nor aws (runs 10216373079 and 10218344011). So a tool an installer only
+// looks up must be a stand-in, and only the tools it runs come from the host.
+const requiredTools = (text: string) =>
+  [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(([, tools]) =>
+    tools!.trim().split(/\s+/),
+  );
+const resolvesToStandIn = (
+  { bin, env }: ReturnType<typeof install>,
+  tools: Iterable<string>,
+) => {
+  for (const tool of [...tools].filter((tool) => !HOST_TOOLS.has(tool)))
+    expect([
+      tool,
+      spawnSync('sh', ['-c', `command -v ${tool}`], { env, encoding: 'utf8' })
+        .stdout,
+    ]).toEqual([tool, `${join(bin, tool)}\n`]);
+};
+
+test("every tool a factory installer requires is a stand-in or one it runs, so the host's image does not matter", () => {
+  const installers = execFileSync(
+    'git',
+    ['ls-files', 'scripts/factory/install.sh', 'scripts/factory/*/install.sh'],
+    { cwd: join(scripts, '..'), encoding: 'utf8' },
+  )
+    .split('\n')
+    .filter(Boolean);
+  const required = new Set(
+    installers.flatMap((installer) =>
+      requiredTools(readFileSync(join(scripts, '..', installer), 'utf8')),
+    ),
+  );
+  expect(required).toContain('lsof');
+  resolvesToStandIn(install(), required);
+});
+
+test("a tool the project's fleet hook requires is a stand-in too", () => {
+  const source = folder();
+  mkdirSync(join(source, 'scripts/ops/fleet'), { recursive: true });
+  mkdirSync(join(source, 'scripts/ci'), { recursive: true });
+  writeFileSync(
+    join(source, 'scripts/ops/fleet/install.sh'),
+    '#!/usr/bin/env bash\nif true; then\n  for tool in node example-cloud-cli gh; do\n    command -v "$tool"\n  done\nfi\n',
+  );
+  writeFileSync(join(source, 'scripts/ci/entry-point.mjs'), '');
+  writeFileSync(join(source, 'scripts/ci/queue-cancellation.ts'), '');
+  resolvesToStandIn(install(source), ['example-cloud-cli', 'gh']);
+});
+
 test('failed initial dependency provisioning leaves no published app or candidate', () => {
   const { bin, env, execute } = install();
   stub(bin, 'pnpm', 'exit 17');
@@ -182,6 +243,150 @@ test('failed initial dependency provisioning leaves no published app or candidat
   expect(result.status, result.error?.message ?? result.stderr).toBe(17);
   expect(readdirSync(env.FACTORY_HOME).sort()).toEqual(['product']);
   expect(readdirSync(join(env.HOME, 'Library/LaunchAgents'))).toEqual([]);
+});
+
+test('a fresh install separates product refs and retains its source program root', () => {
+  const { root, git, env, run } = install();
+  run('scripts/factory/install.sh');
+  const source = join(root, 'product-source');
+  const checkout = join(env.FACTORY_HOME, 'product');
+  expect(git(checkout, 'rev-parse', '--git-common-dir').trim()).toBe('.git');
+  expect(
+    git(checkout, 'config', '--local', '--get', 'crewmill.programRoot').trim(),
+  ).toBe(source);
+  const before = git(checkout, 'rev-parse', 'origin/main');
+  git(source, 'commit', '--allow-empty', '-qm', 'Scratch candidate');
+  git(source, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  expect(git(checkout, 'rev-parse', 'origin/main')).toBe(before);
+  expect(git(checkout, 'rev-parse', 'HEAD')).toBe(before);
+});
+
+test('an interrupted product setup does not publish an incomplete clone', () => {
+  const { bin, env, execute, run } = install();
+  const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  stub(
+    bin,
+    'git',
+    `if [ "$3 $4" = 'remote set-head' ]; then exit 87; fi
+exec '${git}' "$@"`,
+  );
+  const installer = 'scripts/factory/install.sh';
+  expect(execute(installer).status).toBe(87);
+  expect(readdirSync(env.FACTORY_HOME)).toEqual([]);
+  stub(bin, 'git', `exec '${git}' "$@"`);
+  run(installer);
+  expect(existsSync(join(env.FACTORY_HOME, 'product/.git'))).toBe(true);
+});
+
+test('a separate clone retains the private program and builder repository and protects both checkouts from sweeps', () => {
+  const root = folder();
+  const home = join(root, 'home');
+  const factoryHome = join(root, 'installation');
+  const source = projectFixture(join(root, 'source'));
+  const checkout = join(root, 'factory-product');
+  const linked = join(root, 'linked');
+  fixtureGit(root, 'clone', '--quiet', '--no-local', source, checkout);
+  fixtureGit(source, 'worktree', 'add', '--quiet', '--detach', linked);
+
+  expect(productWorktreeRepository(checkout)).toBe(checkout);
+  expect(programDirectory({}, checkout)).toBe(
+    join(checkout, PRODUCT.programDir),
+  );
+  expect(productWorktreeRepository(linked)).toBe(linked);
+  expect(programDirectory({}, linked)).toBe(join(source, PRODUCT.programDir));
+  fixtureGit(checkout, 'config', '--local', 'crewmill.programRoot', source);
+  expect(programDirectory({}, checkout)).toBe(join(source, PRODUCT.programDir));
+  expect(
+    fixtureGit(
+      productWorktreeRepository(checkout),
+      'worktree',
+      'list',
+      '--porcelain',
+    ),
+  ).toContain(`worktree ${linked}`);
+
+  mkdirSync(home);
+  mkdirSync(factoryHome);
+  const runSweep = (verb: string, scratch: string, path = process.env.PATH) =>
+    spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', join(scripts, 'factory/factory.ts'), verb],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          PATH: path,
+          HOME: home,
+          FACTORY_HOME: factoryHome,
+          FACTORY_PRODUCT_DIR: checkout,
+          FACTORY_PRODUCT_CHECKOUT: join(root, 'operator-checkout'),
+          FACTORY_PASEO_WORKTREES: join(root, 'paseo-worktrees'),
+          FACTORY_SCRATCH: scratch,
+          FACTORY_SWEEP: 'dry',
+          FACTORY_WORKSPACE_SWEEP: 'dry',
+          VITEST: 'true',
+        },
+      },
+    );
+  for (const protectedCheckout of [source, checkout]) {
+    for (const verb of ['sweep', 'workspace-sweep']) {
+      const result = runSweep(
+        verb,
+        join(protectedCheckout, 'would-be-scratch'),
+      );
+      expect(result.status, result.stderr || result.stdout).toBe(1);
+      expect(result.stdout).toMatch(
+        /REFUSED: .*checkout|REFUSED: .*protected folder/,
+      );
+    }
+  }
+
+  const scratch = join(root, 'scratch');
+  const bin = join(root, 'bin');
+  const trace = join(root, 'worktree-queries');
+  const lead = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  mkdirSync(scratch, { mode: 0o700 });
+  writeFileSync(join(scratch, MARKER), MARKER_TEXT);
+  writeFileSync(
+    join(factoryHome, 'roster.md'),
+    `## Roster\n\n| Role | Agent ID | Model |\n| --- | --- | --- |\n| Lead | ${lead} | Test |\n`,
+  );
+  stub(
+    bin,
+    'paseo',
+    `if [ "$1" = workspace ]; then
+  echo '[{"workspaceId":"wks_test","cwd":"${linked}"}]'
+else
+  echo '[{"id":"${lead}","status":"idle"}]'
+fi`,
+  );
+  stub(bin, 'lsof', 'printf "n%s\\n" "$PWD"');
+  stub(bin, 'ps', 'exit 0');
+  stub(
+    bin,
+    'git',
+    `if [ "$3 $4 $5" = 'worktree list --porcelain' ]; then
+  printf '%s\\n' "$2" >> '${trace}'
+  exit 71
+fi
+exec '${git}' "$@"`,
+  );
+  for (const verb of ['sweep', 'workspace-sweep']) {
+    const result = runSweep(verb, scratch, `${bin}:${process.env.PATH}`);
+    expect(result.status, result.stderr || result.stdout).toBe(1);
+    expect(result.stdout).toContain('the git worktrees could not be read');
+  }
+  expect(readFileSync(trace, 'utf8').trim().split('\n')).toEqual([
+    source,
+    source,
+  ]);
+
+  fixtureGit(checkout, 'config', '--local', 'crewmill.programRoot', 'relative');
+  expect(() => productWorktreeRepository(checkout)).toThrow(
+    'Expected an absolute',
+  );
+  expect(programDirectory({}, checkout)).toBeNull();
 });
 
 test('reinstall loads settings from the helper shipped with the newly published app', () => {
