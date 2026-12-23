@@ -11,6 +11,7 @@ import { ok } from 'node:assert/strict';
 import {
   chmodSync,
   existsSync,
+  rmSync,
   statSync,
   mkdirSync,
   readFileSync,
@@ -21,7 +22,7 @@ import {
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState, foldLines } from '../fold.ts';
-import { factoryPaths } from '../log.ts';
+import { factoryPaths, type Paths } from '../log.ts';
 import {
   accountOf,
   type Accounts,
@@ -34,6 +35,8 @@ import {
   BUILDERS,
   STANDING,
   closedWork,
+  errorTail,
+  failureSummary,
   promptFor,
   ROUTES,
   recycle,
@@ -345,7 +348,9 @@ function setup(options: Options = {}) {
             ),
           );
     if (args[0] === 'ls') {
-      lists += 1;
+      // The global listing rides along with each plain one and answers the
+      // same (session-listing.ts), so only the plain one is counted.
+      if (!args.includes('--global')) lists += 1;
       if (lists > 1 && options.emptyList) return ok('');
       if (lists > 1 && options.lsFails)
         return { code: 1, stdout: '', stderr: 'no' };
@@ -500,6 +505,20 @@ test.each(['ci-tests', 'dispatcher'])(
     expect(mutating(t.calls)).toEqual([]);
   },
 );
+
+/** A failed archive's pending step (archiveOnce in recycle.ts), for what it is. */
+const archivePending = (what: string) =>
+  `${what} is not archived yet: its archive call failed (no); the next pass checks it again and retries once`;
+
+/** What the pass after a pending archive says when its retry fails too. */
+const RETRY_FAILED =
+  'could NOT be archived: its archive call failed (no), and its retry on the next pass failed too: archive it by hand';
+
+/** The pass after one that left an archive pending; with `archiveFails` its retry fails too. */
+function nextPass(t: { deps: Deps; paths: Paths; out: string[] }) {
+  t.out.length = 0;
+  return recycle(t.deps, current(t.paths));
+}
 
 describe('who is due', () => {
   test('an idle standing session with a fresh line: replaced, new first', () => {
@@ -740,7 +759,16 @@ describe('a mid-task handover', () => {
         },
       ],
     });
-    expect(recycle(t.deps, t.state)).toBe('failed');
+    // The archive is left pending, and the pass after it fails on its retry.
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(t.out.at(-1)).toContain(
+      archivePending(`reviewer: the old session ${OLD.slice(0, 8)}`),
+    );
+    expect(current(t.paths).subjects['issue:790'].fields.claimed_by).toBe(
+      'g5:3c7d9fd3',
+    );
+    expect(nextPass(t)).toBe('failed');
+    expect(t.out.join('\n')).toContain(RETRY_FAILED);
     expect(current(t.paths).subjects['issue:790'].fields.claimed_by).toBe(
       'g5:3c7d9fd3',
     );
@@ -859,16 +887,354 @@ describe('what it refuses', () => {
     expect(recycle(old.deps, old.state)).toBe('done');
   });
 
-  test('a new session that does not start archives nothing', () => {
+  test('a new session that does not start archives nothing, and waits for a late start', () => {
     const t = setup({ runFails: true });
-    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(recycle(t.deps, t.state)).toBe('idle');
     expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+    expect(t.out.at(-1)).toMatch(
+      /^recycle unfinished: 1 step: pending: reviewer: the launch on .* was refused \(paseo run exited 1: no\); it may still start late/,
+    );
   });
 
   test('an archive that fails is reported, not hidden', () => {
     const t = setup({ archiveFails: true });
-    expect(recycle(t.deps, t.state)).toBe('failed');
-    expect(t.out.join('\n')).toContain('archive it by hand');
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(t.out.at(-1)).toMatch(/^recycle unfinished: 1 step: /);
+    expect(t.out.at(-1)).toContain(
+      archivePending(`reviewer: the old session ${OLD.slice(0, 8)}`),
+    );
+    expect(nextPass(t)).toBe('failed');
+    expect(t.out.at(-1)).toMatch(/^recycle failed: /);
+    expect(t.out.at(-1)).toContain(
+      `reviewer: the old session ${OLD.slice(0, 8)} ${RETRY_FAILED}`,
+    );
+  });
+
+  describe('an archive whose call fails is checked again before it is reported', () => {
+    /**
+     * The old session's archive call times out; `paseo inspect` shows it
+     * archived from the `landsAt`th check on (never when absent).
+     */
+    const slow = (landsAt?: number) => {
+      const t = setup();
+      const run = t.deps.run;
+      const pauses: number[] = [];
+      let checks = 0;
+      t.deps.pause = (ms) => pauses.push(ms);
+      t.deps.run = (command, args, options) => {
+        if (command === 'paseo' && args[0] === 'archive' && args[1] === OLD) {
+          t.calls.push([command, ...args]);
+          return { code: 1, stdout: '', stderr: 'The operation timed out' };
+        }
+        const answer = run(command, args, options);
+        if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
+          if (pauses.length === 0) return answer;
+          checks += 1;
+          if (landsAt !== undefined && checks >= landsAt)
+            return {
+              ...answer,
+              stdout: JSON.stringify({
+                ...JSON.parse(answer.stdout),
+                Archived: true,
+              }),
+            };
+        }
+        return answer;
+      };
+      return { t, pauses, checks: () => checks };
+    };
+
+    test('an archive that lands after its call timed out is logged as archived late, and the pass does not fail', () => {
+      const { t, pauses, checks } = slow(3);
+      expect(recycle(t.deps, t.state), t.out.join('\n')).toBe('done');
+      expect(checks()).toBe(3);
+      expect(pauses).toEqual([5_000, 5_000, 5_000]);
+      expect(t.out).toContain(
+        `reviewer: the old session ${OLD.slice(0, 8)} was archived late: its archive call failed (The operation timed out)`,
+      );
+      expect(t.out.join('\n')).not.toContain('could not be archived');
+      expect(t.out.some((line) => line.startsWith('recycle '))).toBe(false);
+    });
+
+    const pendingFile = (t: { paths: Paths }) =>
+      join(t.paths.root, 'recycle-pending-archives.json');
+
+    test('an archive still not done after about 30 seconds is left pending, not failed', () => {
+      const { t, pauses, checks } = slow();
+      expect(recycle(t.deps, t.state)).toBe('done');
+      expect(checks()).toBe(6);
+      expect(pauses.reduce((sum, ms) => sum + ms, 0)).toBe(30_000);
+      expect(t.out.join('\n')).not.toContain('archived late');
+      expect(t.out.at(-1)).toBe(
+        `recycle unfinished: 1 step: pending: reviewer: the old session ${OLD.slice(0, 8)} is not archived yet: its archive call failed (The operation timed out); the next pass checks it again and retries once (then owed: the replacement record, the roster, the gate row)`,
+      );
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toEqual([
+        {
+          kind: 'session',
+          id: OLD,
+          what: `reviewer: the old session ${OLD.slice(0, 8)}`,
+          at: NOW.replace('Z', '.000Z'),
+          said: 'its archive call failed (The operation timed out)',
+          // The reviewer seat's replacement, finished once it is archived.
+          owed: {
+            role: 'reviewer',
+            next: NEW,
+            provider: expect.any(String),
+          },
+        },
+      ]);
+      expect(statSync(pendingFile(t)).mode & 0o777).toBe(0o600);
+    });
+
+    test('an archive that lands by the next pass is logged as archived late there, with no retry', () => {
+      const { t } = slow();
+      recycle(t.deps, t.state);
+      const before = t.calls.length;
+      // Paseo finished it after the pass: it reads archived from now on.
+      const run = t.deps.run;
+      t.deps.run = (command, args, options) => {
+        const answer = run(command, args, options);
+        return command === 'paseo' && args[0] === 'inspect' && args[1] === OLD
+          ? {
+              ...answer,
+              stdout: JSON.stringify({
+                ...JSON.parse(answer.stdout),
+                Archived: true,
+              }),
+            }
+          : answer;
+      };
+      nextPass(t);
+      expect(t.out).toContain(
+        `reviewer: the old session ${OLD.slice(0, 8)} was archived late: its archive call failed (The operation timed out)`,
+      );
+      expect(
+        t.calls.slice(before).filter((call) => call[1] === 'archive'),
+      ).toEqual([]);
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toEqual([]);
+      expect(t.out.join('\n')).not.toContain('could NOT be archived');
+    });
+
+    test.each([
+      ['archives it', true],
+      ['fails too', false],
+    ])(
+      'the next pass retries an archive still not done once: a retry that %s',
+      (_, works) => {
+        const { t } = slow();
+        recycle(t.deps, t.state);
+        const before = t.calls.length;
+        const run = t.deps.run;
+        t.deps.run = (command, args, options) =>
+          works &&
+          command === 'paseo' &&
+          args[0] === 'archive' &&
+          args[1] === OLD
+            ? (t.calls.push([command, ...args]),
+              { code: 0, stdout: '', stderr: '' })
+            : run(command, args, options);
+        const result = nextPass(t);
+        expect(
+          t.calls
+            .slice(before)
+            .filter((call) => call[1] === 'archive' && call[2] === OLD),
+        ).toHaveLength(1);
+        expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toEqual([]);
+        if (works) {
+          expect(t.out).toContain(
+            `reviewer: the old session ${OLD.slice(0, 8)} is archived on its retry`,
+          );
+          expect(t.out.join('\n')).not.toContain('could NOT be archived');
+        } else {
+          expect(result).toBe('failed');
+          expect(t.out.at(-1)).toMatch(/^recycle failed: /);
+          expect(t.out.at(-1)).toContain(
+            `reviewer: the old session ${OLD.slice(0, 8)} could NOT be archived: its archive call failed (The operation timed out), and its retry on the next pass failed too: archive it by hand, then finish by hand: the replacement record, the roster, the gate row`,
+          );
+        }
+      },
+    );
+
+    test('a pending archive whose state cannot be read for 30 minutes fails the pass, naming what it owed', () => {
+      const { t } = slow();
+      recycle(t.deps, t.state);
+      const run = t.deps.run;
+      t.deps.run = (command, args, options) =>
+        command === 'paseo' && args[0] === 'inspect' && args[1] === OLD
+          ? { code: 1, stdout: '', stderr: 'no such session' }
+          : run(command, args, options);
+      t.deps.now = () => new Date(Date.parse(NOW) + 31 * 60_000);
+      expect(nextPass(t)).toBe('failed');
+      expect(t.out.at(-1)).toContain(
+        `reviewer: the old session ${OLD.slice(0, 8)} could NOT be archived: its archive call failed (The operation timed out), and for 30 minutes its state could not be read: archive it by hand, then finish by hand: the replacement record, the roster, the gate row`,
+      );
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toEqual([]);
+    });
+
+    test('an archive that lands when its replacement cannot be finished fails the pass, naming what is owed', () => {
+      const { t } = slow(7);
+      recycle(t.deps, t.state);
+      // Archived by the next pass, but the roster cannot be read then.
+      const run = t.deps.run;
+      t.deps.run = (command, args, options) => {
+        const answer = run(command, args, options);
+        return command === 'paseo' && args[0] === 'inspect' && args[1] === OLD
+          ? {
+              ...answer,
+              stdout: JSON.stringify({
+                ...JSON.parse(answer.stdout),
+                Archived: true,
+              }),
+            }
+          : answer;
+      };
+      rmSync(join(t.paths.root, 'roster.md'));
+      expect(nextPass(t)).toBe('failed');
+      expect(t.out.join('\n')).toContain(
+        `reviewer: the old session ${OLD.slice(0, 8)} is archived, but the roster could not be read to finish its replacement: finish by hand: the replacement record, the roster, the gate row`,
+      );
+    });
+
+    test('a pending archive of a stopped seat is left untouched while it is stopped', () => {
+      const { t } = slow();
+      recycle(t.deps, t.state);
+      saveSeatState(t.paths.root, [
+        {
+          role: 'qualityReviewer',
+          action: 'stop',
+          at: new Date(NOW).toISOString(),
+          reason: 'paused by the operator',
+        },
+      ]);
+      const before = t.calls.length;
+      nextPass(t);
+      expect(t.out).toContain(
+        `waiting: reviewer: the old session ${OLD.slice(0, 8)} is not archived yet: its seat is stopped; the next pass checks it again (then owed: the replacement record, the roster, the gate row)`,
+      );
+      expect(
+        t.calls
+          .slice(before)
+          .filter((call) => call[1] === 'archive' && call[2] === OLD),
+      ).toEqual([]);
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toHaveLength(1);
+    });
+
+    test('a pending entry whose ID is not one Paseo names is dropped, never passed to paseo', () => {
+      const t = setup();
+      writeFileSync(
+        pendingFile(t),
+        JSON.stringify([
+          {
+            kind: 'session',
+            id: '--force',
+            what: 'a bad entry',
+            at: NOW,
+            said: 'x',
+          },
+          {
+            kind: 'workspace',
+            id: '../elsewhere',
+            what: 'another bad entry',
+            at: NOW,
+            said: 'x',
+          },
+        ]),
+      );
+      recycle(t.deps, t.state);
+      expect(
+        t.calls.filter(
+          (call) => call.includes('--force') || call.includes('../elsewhere'),
+        ),
+      ).toEqual([]);
+      expect(t.out.join('\n')).not.toContain('bad entry');
+    });
+
+    test('a pending archive whose state cannot be read stays pending, and is not retried', () => {
+      const { t } = slow();
+      recycle(t.deps, t.state);
+      const before = t.calls.length;
+      const run = t.deps.run;
+      t.deps.run = (command, args, options) =>
+        command === 'paseo' && args[0] === 'inspect' && args[1] === OLD
+          ? { code: 1, stdout: '', stderr: 'daemon busy' }
+          : run(command, args, options);
+      nextPass(t);
+      expect(t.out).toContain(
+        `waiting: reviewer: the old session ${OLD.slice(0, 8)} is not archived yet: its state could not be read; the next pass checks it again (then owed: the replacement record, the roster, the gate row)`,
+      );
+      expect(
+        t.calls.slice(before).filter((call) => call[1] === 'archive'),
+      ).toEqual([]);
+      expect(JSON.parse(readFileSync(pendingFile(t), 'utf8'))).toHaveLength(1);
+    });
+
+    test.each([
+      ['lands', true, false],
+      ['does not land', false, false],
+      ['the active list cannot be read', false, true],
+    ])(
+      'a workspace whose archive call fails and %s is checked against the active workspaces',
+      (_, lands, unread) => {
+        const t = setup({ checkoutElsewhere: true });
+        const run = t.deps.run;
+        const pauses: number[] = [];
+        t.deps.pause = (ms) => pauses.push(ms);
+        t.deps.run = (command, args, options) => {
+          if (
+            command === 'paseo' &&
+            args[0] === 'workspace' &&
+            args[1] === 'archive'
+          ) {
+            t.calls.push([command, ...args]);
+            return { code: 1, stdout: '', stderr: 'The operation timed out' };
+          }
+          // An unreadable active list never counts as the workspace gone.
+          if (
+            unread &&
+            pauses.length > 0 &&
+            command === 'paseo' &&
+            args[0] === 'workspace' &&
+            args[1] === 'ls'
+          )
+            return { code: 1, stdout: '', stderr: 'daemon busy' };
+          const answer = run(command, args, options);
+          // Once checked again, the workspace is gone from the active list.
+          if (
+            lands &&
+            pauses.length > 0 &&
+            command === 'paseo' &&
+            args[0] === 'workspace' &&
+            args[1] === 'ls'
+          )
+            return {
+              ...answer,
+              stdout: JSON.stringify(
+                (JSON.parse(answer.stdout) as { workspaceId: string }[]).filter(
+                  (one) => one.workspaceId !== OLD_WORKSPACE,
+                ),
+              ),
+            };
+          return answer;
+        };
+        const result = recycle(t.deps, t.state);
+        expect(
+          t.calls.filter(
+            (call) => call[1] === 'workspace' && call[2] === 'archive',
+          ),
+        ).toEqual([['paseo', 'workspace', 'archive', OLD_WORKSPACE]]);
+        if (lands) {
+          expect(result, t.out.join('\n')).toBe('done');
+          expect(pauses).toEqual([5_000]);
+          expect(t.out).toContain(
+            `the old workspace ${OLD_WORKSPACE} was archived late: its archive call failed (The operation timed out)`,
+          );
+        } else {
+          expect(pauses).toHaveLength(6);
+          expect(t.out.join('\n')).not.toContain('archived late');
+          expect(t.out.join('\n')).toContain(OLD_WORKSPACE);
+        }
+      },
+    );
   });
 });
 
@@ -2325,24 +2691,33 @@ describe('the workspace of a session (owner, 2026-12-06)', () => {
 
   test('a session that does not start leaves no new workspace behind', () => {
     const t = setup({ runFails: true, checkoutElsewhere: true });
-    expect(recycle(t.deps, t.state)).toBe('failed');
-    expect(workspaceCalls(t.calls)).toEqual(['create', 'archive']);
-    const closed = t.calls.filter((call) => call[1] === 'workspace')[1]!;
-    expect(closed.at(-1)).toBe(NEW_WORKSPACE);
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    // The new workspace's folder is read for the late start, and the
+    // workspace is kept while the late start may come (its worktree stays);
+    // it is given back when the wait ends (the late-start tests).
+    expect(workspaceCalls(t.calls)).toEqual(['create', 'ls']);
     expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
   });
-
   test('an old session that stays archived-failed keeps its workspace; a workspace archive that fails is said, not fatal', () => {
     const kept = setup({ archiveFails: true, checkoutElsewhere: true });
-    expect(recycle(kept.deps, kept.state)).toBe('failed');
-    expect(workspaceCalls(kept.calls)).toEqual(['create']);
+    expect(recycle(kept.deps, kept.state)).toBe('done');
+    // Its workspace is read for what is owed, but not archived.
+    expect(kept.out.at(-1)).toContain(
+      archivePending(`reviewer: the old session ${OLD.slice(0, 8)}`),
+    );
+    expect(workspaceCalls(kept.calls)).toEqual(['create', 'ls']);
     const failed = setup({
       workspaceArchiveFails: true,
       checkoutElsewhere: true,
     });
     expect(recycle(failed.deps, failed.state)).toBe('done');
     expect(failed.out.join('\n')).toContain(
-      `the old workspace ${OLD_WORKSPACE} was NOT archived: archive it by hand`,
+      archivePending(`the old workspace ${OLD_WORKSPACE}`),
+    );
+    // The next pass retries it once, and fails only when that fails too.
+    expect(nextPass(failed)).toBe('failed');
+    expect(failed.out.join('\n')).toContain(
+      `the old workspace ${OLD_WORKSPACE} ${RETRY_FAILED}`,
     );
   });
 
@@ -2427,6 +2802,464 @@ describe('the workspace of a session (owner, 2026-12-06)', () => {
   });
 });
 
+describe('a launch Paseo refused that may still start late', () => {
+  const LATE = 'dddddddd-1111-4222-8333-444444444444';
+  const LATE_WORKSPACE = 'wks_00000000000000dd';
+  const minutes = (n: number) =>
+    new Date(Date.parse(NOW) + n * 60_000).toISOString();
+
+  /**
+   * The reviewer's launch is refused; later passes list `extra` only in the
+   * global listing (a session Paseo made after `paseo run` gave up) and run
+   * at `at`, with launches that succeed.
+   */
+  const refused = () => {
+    const t = setup({
+      runFails: true,
+      checkoutElsewhere: true,
+      // The late session is the newest of its role.
+      inspectedBy: { [LATE]: { Id: LATE, CreatedAt: minutes(3) } },
+    });
+    expect(recycle(t.deps, t.state)).toBe('idle');
+    const later = (at: string, extra: PaseoAgent[] = []) => {
+      const before = t.calls.length;
+      const run = t.deps.run;
+      t.deps.now = () => new Date(at);
+      t.deps.run = (command, args, options) => {
+        if (command === 'paseo' && args[0] === 'run') {
+          t.calls.push([command, ...args]);
+          return { code: 0, stdout: JSON.stringify({ id: NEW }), stderr: '' };
+        }
+        const answer = run(command, args, options);
+        return command === 'paseo' &&
+          args[0] === 'ls' &&
+          args.includes('--global')
+          ? {
+              ...answer,
+              stdout: JSON.stringify([...JSON.parse(answer.stdout), ...extra]),
+            }
+          : answer;
+      };
+      t.out.length = 0;
+      const result = recycle(t.deps, t.state);
+      t.deps.run = run;
+      return { result, calls: t.calls.slice(before) };
+    };
+    return { t, later };
+  };
+
+  const late = (
+    t: ReturnType<typeof setup>,
+    change: Partial<PaseoAgent> = {},
+  ): PaseoAgent => ({
+    id: LATE,
+    name: 'late',
+    status: 'running',
+    createdAt: minutes(3),
+    cwd: join(t.program, 'shop-backend'),
+    workspaceId: LATE_WORKSPACE,
+    labels: { team: PROJECT_CONFIG.team, role: 'reviewer' },
+    provider: 'claude/claude-sonnet-5-5',
+    ...change,
+  });
+
+  test('records what the late session would carry', () => {
+    const { t } = refused();
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toEqual([
+      {
+        role: 'reviewer',
+        at: NOW.replace('Z', '.000Z'),
+        team: PROJECT_CONFIG.team,
+        cwd: join(t.program, 'shop-backend'),
+        workspace: NEW_WORKSPACE,
+        // The session it replaces never counts as its late session's evidence.
+        replaces: OLD,
+      },
+    ]);
+  });
+
+  test('takes the late session as the replacement, as a normal recycle does', () => {
+    const { t, later } = refused();
+    const { result, calls } = later(minutes(5), [late(t)]);
+    expect(result, t.out.join('\n')).toBe('done');
+    // No second launch: the late session is the replacement.
+    expect(calls.filter((call) => call[1] === 'run')).toEqual([]);
+    expect(t.out).toContain(
+      `recycled reviewer: late start ${LATE.slice(0, 8)} of its launch at ${NOW.replace('Z', '.000Z')}`,
+    );
+    expect(t.out.join('\n')).toContain(
+      `recycled reviewer: ${OLD.slice(0, 8)} to ${LATE.slice(0, 8)}`,
+    );
+    expect(calls).toContainEqual(['paseo', 'archive', OLD]);
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+      ).at(-1),
+    ).toMatchObject({ old: OLD, next: LATE });
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toEqual([]);
+    expect(t.out.some((line) => line.startsWith('recycle '))).toBe(false);
+    // The workspace the refused launch kept is given back once taken.
+    expect(calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+    // The late session makes the old one no duplicate to report.
+    expect(t.out.join('\n')).not.toContain('is a duplicate of');
+  });
+
+  test.each([
+    ['another team', { labels: { team: 'other', role: 'reviewer' } }],
+    [
+      'another role',
+      { labels: { team: PROJECT_CONFIG.team, role: 'security' } },
+    ],
+    [
+      'a task the launch did not give',
+      { labels: { team: PROJECT_CONFIG.team, role: 'reviewer', task: '9' } },
+    ],
+    ['another folder', { cwd: '/elsewhere' }],
+    ['made before the launch', { createdAt: minutes(-1) }],
+    [
+      'a child session',
+      {
+        labels: {
+          team: PROJECT_CONFIG.team,
+          role: 'reviewer',
+          'paseo.parent-agent-id': LEAD,
+        },
+      },
+    ],
+  ] as const)(
+    'a session with %s is not taken: nothing is launched beside it or archived',
+    (_, change) => {
+      const { t, later } = refused();
+      const { result, calls } = later(minutes(5), [late(t, change)]);
+      expect(result).toBe('idle');
+      expect(calls.filter((call) => call[1] === 'run')).toEqual([]);
+      expect(calls).not.toContainEqual(['paseo', 'archive', OLD]);
+      // The launch still waits for its own late session.
+      expect(
+        JSON.parse(
+          readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  test('within the grace with no late session, the seat waits without a launch', () => {
+    const { t, later } = refused();
+    const { result, calls } = later(minutes(5));
+    expect(result).toBe('idle');
+    expect(calls.filter((call) => call[1] === 'run')).toEqual([]);
+    expect(calls).not.toContainEqual(['paseo', 'archive', OLD]);
+    expect(t.out).toContain(
+      `waiting: reviewer: its launch at ${NOW.replace('Z', '.000Z')} may still start late; no new launch before ${minutes(10)}`,
+    );
+    // A pending late start is a step the pass did not finish.
+    expect(t.out.at(-1)).toBe(
+      `recycle unfinished: 1 step: pending: reviewer: its launch at ${NOW.replace('Z', '.000Z')} may still start late; no new launch before ${minutes(10)}`,
+    );
+  });
+
+  test('after the grace with no late session, the seat launches again', () => {
+    const { t, later } = refused();
+    const { result, calls } = later(minutes(11));
+    expect(result, t.out.join('\n')).toBe('done');
+    expect(t.out).toContain(
+      `reviewer: its launch at ${NOW.replace('Z', '.000Z')} did not start late in 10 minutes: launching again`,
+    );
+    expect(calls.filter((call) => call[1] === 'run')).toHaveLength(1);
+    expect(calls).toContainEqual(['paseo', 'archive', OLD]);
+  });
+
+  test('within the grace, a session list that cannot be read keeps the seat waiting', () => {
+    const { t } = refused();
+    const run = t.deps.run;
+    const calls: string[][] = [];
+    let plainReads = 0;
+    t.deps.now = () => new Date(minutes(5));
+    t.deps.run = (command, args, options) => {
+      calls.push([command, ...args]);
+      // The pass's own two listing reads answer; the one that looks for the late
+      // start does not.
+      if (
+        command === 'paseo' &&
+        args.join(' ') === 'ls --json --background' &&
+        ++plainReads > 2
+      )
+        return { code: 1, stdout: '', stderr: 'daemon busy' };
+      if (command === 'paseo' && args[0] === 'run')
+        return { code: 0, stdout: JSON.stringify({ id: NEW }), stderr: '' };
+      return run(command, args, options);
+    };
+    t.out.length = 0;
+    recycle(t.deps, t.state);
+    t.deps.run = run;
+    expect(calls.filter((call) => call[1] === 'run')).toEqual([]);
+    expect(calls).not.toContainEqual(['paseo', 'archive', OLD]);
+    expect(t.out).toContain(
+      'waiting: reviewer: the session list could not be read to look for its late start',
+    );
+  });
+
+  test('a launch stopped by a signal is waited on as a late start, not launched again', () => {
+    const t = setup({ checkoutElsewhere: true });
+    const run = t.deps.run;
+    let runs = 0;
+    t.deps.run = (command, args, options) => {
+      if (command === 'paseo' && args[0] === 'run') {
+        runs++;
+        // Killed at its timeout: the create may still be in flight.
+        return { code: 0, stdout: '', stderr: '', signal: 'SIGTERM' };
+      }
+      return run(command, args, options);
+    };
+    recycle(t.deps, t.state);
+    expect(runs).toBe(1);
+    expect(t.out.join('\n')).toContain('paseo run was stopped by SIGTERM');
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toMatchObject([{ role: 'reviewer' }]);
+    expect(t.out.at(-1)).toMatch(
+      /^recycle unfinished: 1 step: pending: reviewer: /,
+    );
+  });
+
+  test('a seat found not due within the grace keeps its record: its state can turn back', () => {
+    const { t, later } = refused();
+    const handover = join(t.paths.root, 'handover', 'g5.md');
+    const due = readFileSync(handover, 'utf8');
+    writeFileSync(handover, 'Working.\n');
+    const { calls } = later(minutes(5));
+    expect(t.out.join('\n')).not.toContain('late-start wait from');
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toMatchObject([{ role: 'reviewer' }]);
+    expect(calls).not.toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+    // Due again within the grace: it waits, and launches nothing.
+    writeFileSync(handover, due);
+    const again = later(minutes(7));
+    expect(again.calls.filter((call) => call[1] === 'run')).toEqual([]);
+    expect(t.out).toContain(
+      `waiting: reviewer: its launch at ${NOW.replace('Z', '.000Z')} may still start late; no new launch before ${minutes(10)}`,
+    );
+  });
+
+  test('a record ends when its seat is no longer due past the grace, and its late session is listed as any other again', () => {
+    const { t, later } = refused();
+    // The seat's handover no longer asks for a recycle: it is not due.
+    writeFileSync(join(t.paths.root, 'handover', 'g5.md'), 'Working.\n');
+    const { calls } = later(minutes(11), [late(t)]);
+    expect(t.out).toContain(
+      `reviewer: its late-start wait from ${NOW.replace('Z', '.000Z')} ends: the seat is no longer due`,
+    );
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toEqual([]);
+    // The workspace kept for the late start is given back.
+    expect(calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+    // On the next pass the late session counts: two sessions hold the seat.
+    later(minutes(12), [late(t)]);
+    expect(t.out.join('\n')).toMatch(
+      new RegExp(
+        `duplicate of ${LATE.slice(0, 8)}|${LATE.slice(0, 8)}.*duplicate|more than one live session`,
+      ),
+    );
+  });
+
+  test('a record that ends keeps its workspace when the late session runs in it', () => {
+    const { t, later } = refused();
+    writeFileSync(join(t.paths.root, 'handover', 'g5.md'), 'Working.\n');
+    // Paseo finished the create late in the workspace the launch kept.
+    const { calls } = later(minutes(11), [
+      late(t, { workspaceId: NEW_WORKSPACE }),
+    ]);
+    expect(t.out).toContain(
+      `reviewer: its late-start wait from ${NOW.replace('Z', '.000Z')} ends: the seat is no longer due`,
+    );
+    expect(t.out).toContain(
+      `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch is kept: session ${LATE.slice(0, 8)} runs in it`,
+    );
+    expect(calls).not.toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+  });
+
+  test('a kept workspace that cannot be archived is named in the pass’s last line', () => {
+    const { t, later } = refused();
+    const run = t.deps.run;
+    t.deps.run = (command, args, options) =>
+      command === 'paseo' && args[0] === 'workspace' && args[1] === 'archive'
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : run(command, args, options);
+    later(minutes(31));
+    const what = `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch`;
+    expect(t.out.at(-1)).toMatch(/^recycle unfinished: /);
+    expect(t.out.at(-1)).toContain(archivePending(what));
+    // The next pass retries it once, and fails only when that fails too.
+    expect(nextPass(t)).toBe('failed');
+    expect(t.out.at(-1)).toMatch(/^recycle failed: /);
+    expect(t.out.at(-1)).toContain(`${what} ${RETRY_FAILED}`);
+  });
+
+  test('a pending workspace a session now runs in is kept by the next pass, not archived', () => {
+    const { t, later } = refused();
+    const run = t.deps.run;
+    let failArchive = true;
+    t.deps.run = (command, args, options) =>
+      failArchive &&
+      command === 'paseo' &&
+      args[0] === 'workspace' &&
+      args[1] === 'archive' &&
+      args[2] === NEW_WORKSPACE
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : run(command, args, options);
+    later(minutes(31));
+    failArchive = false;
+    // Paseo finished the create late in that workspace after all.
+    const { calls } = later(minutes(32), [
+      late(t, { workspaceId: NEW_WORKSPACE }),
+    ]);
+    expect(t.out).toContain(
+      `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch is kept: session ${LATE.slice(0, 8)} runs in it now`,
+    );
+    expect(calls).not.toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+  });
+
+  test('a kept workspace that cannot be archived when the grace ends is left pending, and fails the next pass when its retry fails', () => {
+    const { t, later } = refused();
+    const run = t.deps.run;
+    t.deps.run = (command, args, options) =>
+      command === 'paseo' &&
+      args[0] === 'workspace' &&
+      args[1] === 'archive' &&
+      args[2] === NEW_WORKSPACE
+        ? { code: 1, stdout: '', stderr: 'no' }
+        : run(command, args, options);
+    const { result } = later(minutes(11));
+    expect(t.out).toContain(
+      `reviewer: its launch at ${NOW.replace('Z', '.000Z')} did not start late in 10 minutes: launching again`,
+    );
+    const what = `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch`;
+    expect(result).toBe('done');
+    expect(t.out.at(-1)).toContain(archivePending(what));
+    expect(nextPass(t)).toBe('failed');
+    expect(t.out.at(-1)).toMatch(/^recycle failed: /);
+    expect(t.out.at(-1)).toContain(`${what} ${RETRY_FAILED}`);
+  });
+
+  test('a record that ends while the session list cannot be read leaves its workspace pending, and the next pass archives it', () => {
+    const { t, later } = refused();
+    const run = t.deps.run;
+    let plainReads = 0;
+    // The pass's own two listing reads answer; the later ones do not.
+    t.deps.run = (command, args, options) =>
+      command === 'paseo' &&
+      args.join(' ') === 'ls --json --background' &&
+      ++plainReads > 2
+        ? { code: 1, stdout: '', stderr: 'daemon busy' }
+        : run(command, args, options);
+    const { calls } = later(minutes(31));
+    const reason = `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch is not archived yet: its archive was put off: the session list could not be read to see that no session runs in it; the next pass checks it again and retries once`;
+    expect(t.out).toContain(`waiting: ${reason}`);
+    expect(t.out.at(-1)).toBe(`recycle unfinished: 1 step: pending: ${reason}`);
+    expect(calls).not.toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+    // The next pass reads the list, finds no session in it, and archives it.
+    t.deps.run = run;
+    const next = later(minutes(32));
+    expect(next.calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+    expect(t.out).toContain(
+      `reviewer: the workspace ${NEW_WORKSPACE} of its refused launch is archived on its retry`,
+    );
+  });
+
+  test('a record ends past its lifetime, and a late session is no longer taken then', () => {
+    const { t, later } = refused();
+    const { calls } = later(minutes(31), [late(t)]);
+    expect(t.out).toContain(
+      `reviewer: its late-start wait from ${NOW.replace('Z', '.000Z')} ends: past 30 minutes`,
+    );
+    expect(t.out.join('\n')).not.toContain('late start dddddddd');
+    expect(
+      JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ),
+    ).toEqual([]);
+    expect(calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
+  });
+
+  test('the record is replaced whole through a rename, never written in place', () => {
+    const { t, later } = refused();
+    const file = join(t.paths.root, 'recycle-late-starts.json');
+    const before = statSync(file).ino;
+    later(minutes(5), [late(t)]);
+    // Taken: the record was rewritten (empty) as a new file, not truncated
+    // and rewritten in place, so a stop mid-write leaves the old one whole.
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([]);
+    expect(statSync(file).ino).not.toBe(before);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  test('a late session found after the grace is still taken, never launched beside', () => {
+    const { t, later } = refused();
+    const { result, calls } = later(minutes(20), [late(t)]);
+    expect(result).toBe('done');
+    expect(calls.filter((call) => call[1] === 'run')).toEqual([]);
+    expect(t.out).toContain(
+      `recycled reviewer: late start ${LATE.slice(0, 8)} of its launch at ${NOW.replace('Z', '.000Z')}`,
+    );
+  });
+});
+
 describe('every due session in a pass (#2120)', () => {
   const ROLES = [['security', 'cccccccc-1111-4222-8333-444444444444']] as const;
 
@@ -2493,6 +3326,10 @@ describe('every due session in a pass (#2120)', () => {
   test('both handed-over standing sessions are all replaced by one run of the job', () => {
     const t = two();
     expect(recycle(t.deps, t.state)).toBe('done');
+    // A pass that does not fail prints no failure summary.
+    expect(t.out.filter((line) => line.startsWith('recycle failed'))).toEqual(
+      [],
+    );
     const runs = t.calls.filter((call) => call[1] === 'run');
     expect(
       runs.map((call) => call.find((arg) => arg.startsWith('role='))),
@@ -2521,17 +3358,40 @@ describe('every due session in a pass (#2120)', () => {
 
   test('one that fails does not hold back the others, and the pass reports the failure', () => {
     const t = two(ROLES[0][1]);
-    expect(recycle(t.deps, t.state)).toBe('failed');
+
+    // The archive is left pending for the next pass, which retries it once.
+    expect(recycle(t.deps, t.state)).toBe('done');
     expect(t.calls.filter((call) => call[1] === 'run')).toHaveLength(2);
+    expect(t.out.at(-1)).toContain(
+      archivePending(`security: the old session ${ROLES[0][1].slice(0, 8)}`),
+    );
+    // The job's exit 1 ends its output with the step that failed and why.
+    expect(nextPass(t)).toBe('failed');
+    expect(t.out.at(-1)).toMatch(/^recycle failed: /);
+    expect(t.out.at(-1)).toContain(
+      `security: the old session ${ROLES[0][1].slice(0, 8)} ${RETRY_FAILED}`,
+    );
   });
 
   test.each(['workspace', 'run'] as const)(
-    'a first session whose %s does not start is reported failed, and the other is still replaced and stamped',
+    'a first session whose %s does not start is reported, and the other is still replaced and stamped',
     (failFirst) => {
       const t = two(undefined, failFirst);
-      expect(recycle(t.deps, t.state)).toBe('failed');
-      expect(t.out.join('\n')).toContain(
-        'FAILED: reviewer: the new session did not start',
+      // A workspace that never opened fails the pass. A launch `paseo run`
+      // refused may still start late, so it waits instead of failing.
+      expect(recycle(t.deps, t.state)).toBe(
+        failFirst === 'run' ? 'done' : 'failed',
+      );
+      expect(
+        t.out.includes('FAILED: reviewer: the new session did not start'),
+      ).toBe(failFirst === 'workspace');
+      // The last line names the seat, the provider and model it tried, and
+      // what the failing command said.
+      const last = t.out.at(-1)!;
+      expect(last).toMatch(
+        failFirst === 'run'
+          ? /^recycle unfinished: 1 step: pending: reviewer: the launch on [^ ]+\/[^ ]+ was refused \(paseo run exited 1: no\); it may still start late, so no new launch before 2026-12-01T20:40:00\.000Z$/
+          : /^recycle failed: 1 step: reviewer: the new session on [^ ]+\/[^ ]+ did not start: its workspace did not open$/,
       );
       // The failed one keeps its old session; the others are archived, in order.
       expect(
@@ -2541,12 +3401,13 @@ describe('every due session in a pass (#2120)', () => {
         .filter((call) => call[1] === 'run')
         .map((call) => call.find((arg) => arg.startsWith('role=')));
       expect(started).toEqual(['role=security']);
-      // A run that failed gives its new workspace back; a workspace that never opened has none to give back.
+      // A run that failed keeps its new workspace while it may still start
+      // late; a workspace that never opened has none to give back.
       expect(
         t.calls.filter(
           (call) => call[1] === 'workspace' && call[2] === 'archive',
         ),
-      ).toHaveLength(failFirst === 'run' ? 1 : 0);
+      ).toHaveLength(0);
       // Only the replaced roles are stamped: the failed one is tried again next pass.
       const stamped = JSON.parse(
         readFileSync(join(t.paths.root, 'recycle-last.json'), 'utf8'),
@@ -3016,6 +3877,8 @@ describe('an older session of a role that has a newer one', () => {
       `the older alpha-designer session ${C1.slice(0, 8)} could NOT be archived`,
     );
     expect(workspaceArchives(t.calls)).toEqual([]);
+    // The next pass sweeps it again while it stays listed: nothing is pending.
+    expect(t.out.join('\n')).not.toContain('is not archived yet');
   });
 
   test('its own workspace goes with it, and the main checkout stays', () => {
@@ -3242,7 +4105,14 @@ describe('a replaced session that wakes again', () => {
     const t = woken({ archiveFails: true, checkoutElsewhere: true });
     swapped(t);
     recycle(t.deps, t.state);
-    expect(t.out.join('\n')).toContain('could NOT be archived');
+    expect(t.out.join('\n')).toContain(
+      archivePending(
+        `the replaced session ${OLD.slice(0, 8)}, which woke again,`,
+      ),
+    );
+    expect(workspaceArchives(t.calls)).toEqual([]);
+    nextPass(t);
+    expect(t.out.join('\n')).toContain(RETRY_FAILED);
     expect(workspaceArchives(t.calls)).toEqual([]);
   });
 
@@ -3648,6 +4518,89 @@ describe('the capacity router (issue 3403)', () => {
       t.deps.seenLimits = claudeOut;
       return t;
     }
+
+    // The stuck session stays listed while its replacement may still start
+    // late; it must never count as that late session's evidence, even with a
+    // clock that puts its creation after the launch.
+    test.each([
+      ['the stuck session has no creation time', undefined, false],
+      [
+        'the stuck session reads as made after the launch',
+        '2026-12-01T20:31:00Z',
+        false,
+      ],
+      [
+        'the stuck session is made before the launch, on a record that names no replaced session',
+        '2026-12-01T18:00:00Z',
+        true,
+      ],
+    ])(
+      "a stuck builder's refused replacement keeps its wait through a pass that skips the seat (%s)",
+      (_, skewed, unnamed) => {
+        const t = stuck({ task: '790' });
+        const runner = t.deps.run;
+        let runs = 0;
+        let skip = false;
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'run') {
+            runs++;
+            return { code: 1, stdout: '', stderr: 'create timed out' };
+          }
+          // This pass cannot read the stuck session, so it skips the seat.
+          if (skip && command === 'paseo' && args[0] === 'inspect')
+            return { code: 1, stdout: '', stderr: 'inspect failed' };
+          const answer = runner(command, args, options);
+          if (command !== 'paseo' || args[0] !== 'ls' || !skip || !skewed)
+            return answer;
+          const listed = JSON.parse(answer.stdout) as PaseoAgent[];
+          return {
+            ...answer,
+            stdout: JSON.stringify(
+              listed.map((one) =>
+                one.id === OLD ? { ...one, createdAt: skewed } : one,
+              ),
+            ),
+          };
+        };
+        const records = () =>
+          JSON.parse(
+            readFileSync(
+              join(t.paths.root, 'recycle-late-starts.json'),
+              'utf8',
+            ),
+          ) as { role: string; replaces?: string }[];
+        recycle(t.deps, t.state);
+        expect(runs).toBe(1);
+        expect(records()).toMatchObject([{ role: 'backend-a', replaces: OLD }]);
+        // A record written before records named the session they replace.
+        if (unnamed)
+          writeFileSync(
+            join(t.paths.root, 'recycle-late-starts.json'),
+            JSON.stringify(
+              records().map((one) => {
+                delete one.replaces;
+                return one;
+              }),
+            ),
+          );
+        t.deps.now = () => new Date('2026-12-01T20:32:00Z');
+        t.out.length = 0;
+        skip = true;
+        recycle(t.deps, current(t.paths));
+        skip = false;
+        expect(t.out.join('\n')).not.toContain('late-start wait from');
+        expect(records()).toMatchObject([{ role: 'backend-a' }]);
+        // The session reads again within the grace: the seat waits, no launch.
+        t.deps.now = () => new Date('2026-12-01T20:34:00Z');
+        t.out.length = 0;
+        recycle(t.deps, current(t.paths));
+        expect(t.out.join('\n')).toContain(
+          'waiting: backend-a: its launch at 2026-12-01T20:30:00.000Z may still start late',
+        );
+        expect(runs).toBe(1);
+        expect(records()).toMatchObject([{ role: 'backend-a' }]);
+      },
+    );
 
     test('with its reset over an hour away, it is replaced from its handover on the next entry with room', () => {
       const t = stuck({
@@ -5056,6 +6009,176 @@ describe('the capacity router (issue 3403)', () => {
       expect(live.subjects['issue:2000'].fields.claimed_by).toBeUndefined();
     });
 
+    // A slow archive must not lose the handover: what the replacement owes
+    // (the record, the claim, the owner marker, the roster) is finished by the
+    // pass that finds the old session archived.
+    test.each([
+      ['lands by itself before the next pass', 'late'],
+      ["is archived by the next pass's retry", 'retry'],
+    ] as const)(
+      'a builder whose old-session archive %s gets its claim, PR owner and roster then',
+      (_, lands) => {
+        const t = setup({
+          role: 'backend-a',
+          status: 'closed',
+          task: '2656',
+          handover: midTask,
+          events: [
+            ...openIssueClaim,
+            pendingHeartbeat,
+            {
+              subject: 'pr:2660',
+              state: 'draft',
+              role: 'backend-a',
+              by: 'collector:github',
+              fields: { owner: OLD, branch: 'backend-a/issue-2656-task' },
+            },
+          ],
+        });
+        const description = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\nRefs: issue 2656\n\nExisting verification.`;
+        const pull = {
+          number: 2660,
+          state: 'open',
+          draft: true,
+          body: description,
+          head: {
+            sha: 'a'.repeat(40),
+            ref: 'backend-a/issue-2656-task',
+            repo: { full_name: PRODUCT.repo },
+          },
+          base: { ref: PRODUCT.base },
+          labels: [],
+          updated_at: '2026-12-01T20:20:00Z',
+        };
+        const reply = (value: unknown) => ({
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify(value),
+        });
+        const runner = t.deps.run;
+        let pass = 1;
+        let rosterRuns = 0;
+        let edits = 0;
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'archive' && args[1] === OLD) {
+            t.calls.push([command, ...args]);
+            return pass === 2 && lands === 'retry'
+              ? reply('')
+              : { code: 1, stdout: '', stderr: 'The operation timed out' };
+          }
+          if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
+            const answer = runner(command, args, options);
+            return pass === 2 && lands === 'late'
+              ? {
+                  ...answer,
+                  stdout: JSON.stringify({
+                    ...JSON.parse(answer.stdout),
+                    Archived: true,
+                  }),
+                }
+              : answer;
+          }
+          if (command === process.execPath && args[0] === 'roster') {
+            rosterRuns++;
+            const file = join(t.paths.root, 'roster.md');
+            writeFileSync(file, readFileSync(file, 'utf8').replace(OLD, NEW));
+          }
+          if (pass === 2 && command === 'paseo' && args[0] === 'ls')
+            return reply([
+              {
+                id: NEW,
+                status: 'running',
+                labels: {
+                  team: PROJECT_CONFIG.team,
+                  role: 'backend-a',
+                  task: '2656',
+                },
+              },
+              {
+                id: LEAD,
+                status: 'running',
+                labels: { team: PROJECT_CONFIG.team, role: 'lead' },
+              },
+            ]);
+          if (command === 'gh') {
+            const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
+            if (
+              args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`
+            )
+              return reply([pull]);
+            if (args[1] === path) return reply(pull);
+            if (
+              args[1] === '--method' &&
+              args[2] === 'PATCH' &&
+              args[3] === path
+            ) {
+              pull.body = JSON.parse(options?.input ?? '').body;
+              edits++;
+              return reply(pull);
+            }
+            if (args[1]?.includes('/comments?')) return reply([]);
+          }
+          return runner(command, args, options);
+        };
+        // The first pass starts the new session; the old one's archive is
+        // left pending, so nothing that needs it has run yet.
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out.at(-1)).toMatch(
+          /^recycle unfinished: 1 step: pending: backend-a: the old session 3c7d9fd3 is not archived yet: .* \(then owed: the replacement record, the claim on issue:2656, the owner transfer, the roster\)$/,
+        );
+        expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+          'backend-a:3c7d9fd3',
+        );
+        expect(edits).toBe(0);
+        expect(rosterRuns).toBe(0);
+        expect(existsSync(join(t.paths.root, 'recycle-replaced.json'))).toBe(
+          false,
+        );
+        // The next pass finds it archived and finishes the replacement.
+        pass = 2;
+        t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+        t.out.length = 0;
+        expect(recycle(t.deps, current(t.paths)), t.out.join('\n')).not.toBe(
+          'failed',
+        );
+        expect(t.out).toContain(
+          lands === 'late'
+            ? 'backend-a: the old session 3c7d9fd3 was archived late: its archive call failed (The operation timed out)'
+            : 'backend-a: the old session 3c7d9fd3 is archived on its retry',
+        );
+        expect(t.out).toContain(
+          'backend-a: the old session 3c7d9fd3 is archived: finishing its replacement by aaaaaaaa',
+        );
+        expect(t.out).toContain('issue:2656: its claim goes to aaaaaaaa');
+        expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+          'backend-a:aaaaaaaa',
+        );
+        expect(edits).toBe(1);
+        expect(pull.body).toBe(
+          description
+            .replace(OLD, NEW)
+            .replace(
+              `project: ${PROJECT_CONFIG.team} -->`,
+              `project: ${projectMarkerValue(PROJECT_CONFIG.team)} -->`,
+            ),
+        );
+        expect(rosterRuns).toBe(1);
+        const replaced = JSON.parse(
+          readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+        );
+        expect(replaced.at(-1)).toMatchObject({ old: OLD, next: NEW });
+        expect(replaced.at(-1).transfer).toBeUndefined();
+        expect(
+          JSON.parse(
+            readFileSync(
+              join(t.paths.root, 'recycle-pending-archives.json'),
+              'utf8',
+            ),
+          ),
+        ).toEqual([]);
+      },
+    );
+
     test.each([
       'success',
       'patch failure',
@@ -5202,6 +6325,9 @@ describe('the capacity router (issue 3403)', () => {
             authorized: true,
           });
           expect(t.out.join('\n')).toContain('owner transfer incomplete');
+          expect(t.out.at(-1)).toMatch(
+            /^recycle failed: 1 step: backend-a \([0-9a-f]{8}\) owner transfer incomplete: ./,
+          );
           failTransfer = false;
           if (scenario === 'roster failure') {
             const file = join(t.paths.root, 'roster.md');
@@ -5282,6 +6408,286 @@ describe('the capacity router (issue 3403)', () => {
         ).toBeUndefined();
       },
     );
+
+    test('a builder whose launch Paseo refused takes its late session, with the claim and the PR owner moved to it', () => {
+      const LATE_ID = 'dddddddd-1111-4222-8333-444444444444';
+      const LATE_WS = 'wks_00000000000000dd';
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        task: '2656',
+        handover: midTask,
+        inspectedBy: {
+          [LATE_ID]: { Id: LATE_ID, CreatedAt: '2026-12-01T20:33:00Z' },
+        },
+        events: [
+          ...openIssueClaim,
+          pendingHeartbeat,
+          {
+            subject: 'pr:2660',
+            state: 'draft',
+            role: 'backend-a',
+            by: 'collector:github',
+            fields: { owner: OLD, branch: 'backend-a/issue-2656-task' },
+          },
+        ],
+      });
+      const description = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\nRefs: issue 2656\n\nExisting verification.`;
+      const pull = {
+        number: 2660,
+        state: 'open',
+        draft: true,
+        body: description,
+        head: {
+          sha: 'a'.repeat(40),
+          ref: 'backend-a/issue-2656-task',
+          repo: { full_name: PRODUCT.repo },
+        },
+        base: { ref: PRODUCT.base },
+        labels: [],
+        updated_at: '2026-12-01T20:20:00Z',
+      };
+      const reply = (value: unknown) => ({
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify(value),
+      });
+      const runner = t.deps.run;
+      let runs = 0;
+      let refuse = true;
+      let appeared: PaseoAgent | undefined = undefined;
+      let replaced = false;
+      let edits = 0;
+      t.deps.run = (command, args, options) => {
+        if (command === 'paseo' && args[0] === 'run') {
+          runs++;
+          // The provider stalls: Paseo gives up on the create.
+          if (refuse)
+            return { code: 1, stdout: '', stderr: 'create timed out' };
+        }
+        if (command === process.execPath && args[0] === 'roster') {
+          replaced = true;
+          const file = join(t.paths.root, 'roster.md');
+          writeFileSync(file, readFileSync(file, 'utf8').replace(OLD, LATE_ID));
+        }
+        if (command === 'paseo' && args[0] === 'ls' && appeared) {
+          const plain = runner(command, args, options);
+          const listed = JSON.parse(plain.stdout) as PaseoAgent[];
+          // The late session is in a workspace only the global listing shows;
+          // once it is the seat, the old one is gone from the list.
+          const others = listed.filter((one) => !replaced || one.id !== OLD);
+          return reply(
+            args.includes('--global') || replaced
+              ? [...others, appeared]
+              : others,
+          );
+        }
+        if (command === 'gh') {
+          const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
+          if (args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`)
+            return reply([pull]);
+          if (args[1] === path) return reply(pull);
+          if (
+            args[1] === '--method' &&
+            args[2] === 'PATCH' &&
+            args[3] === path
+          ) {
+            pull.body = JSON.parse(options?.input ?? '').body;
+            edits++;
+            return reply(pull);
+          }
+          if (args[1]?.includes('/comments?')) return reply([]);
+        }
+        return runner(command, args, options);
+      };
+
+      // The first pass: the launch is refused and remembered.
+      recycle(t.deps, t.state);
+      expect(runs).toBe(1);
+      const [late] = JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ) as { cwd: string; task?: string; at: string }[];
+      expect(late).toMatchObject({ role: 'backend-a', task: '2656' });
+      expect(edits).toBe(0);
+
+      // Minutes later the session appears, only in the global listing.
+      refuse = false;
+      appeared = {
+        id: LATE_ID,
+        name: 'late',
+        status: 'running',
+        createdAt: '2026-12-01T20:33:00Z',
+        cwd: late!.cwd,
+        workspaceId: LATE_WS,
+        labels: { team: PROJECT_CONFIG.team, role: 'backend-a', task: '2656' },
+        provider: 'claude/claude-sonnet-5-5',
+      };
+      t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+      t.out.length = 0;
+      const result = recycle(t.deps, current(t.paths));
+      expect(result, t.out.join('\n')).toBe('done');
+      // No second launch: the late session is the replacement.
+      expect(runs).toBe(1);
+      expect(t.out.join('\n')).toContain(
+        `recycled backend-a: late start ${LATE_ID.slice(0, 8)}`,
+      );
+      expect(
+        JSON.parse(
+          readFileSync(join(t.paths.root, 'recycle-replaced.json'), 'utf8'),
+        ).at(-1),
+      ).toMatchObject({ old: OLD, next: LATE_ID });
+      // The claim and the PR owner marker are the late session's.
+      expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+        `backend-a:${LATE_ID.slice(0, 8)}`,
+      );
+      expect(edits).toBe(1);
+      expect(pull.body).toBe(
+        description
+          .replace(OLD, LATE_ID)
+          .replace(
+            `project: ${PROJECT_CONFIG.team} -->`,
+            `project: ${projectMarkerValue(PROJECT_CONFIG.team)} -->`,
+          ),
+      );
+    });
+
+    test('a builder refuses a late session whose task label is not its launch’s, once, and moves nothing to it', () => {
+      const LATE_ID = 'dddddddd-1111-4222-8333-444444444444';
+      const LATE_WS = 'wks_00000000000000dd';
+      const t = setup({
+        role: 'backend-a',
+        status: 'closed',
+        task: '2656',
+        handover: midTask,
+        inspectedBy: {
+          [LATE_ID]: { Id: LATE_ID, CreatedAt: '2026-12-01T20:33:00Z' },
+        },
+        events: [
+          ...openIssueClaim,
+          pendingHeartbeat,
+          {
+            subject: 'pr:2660',
+            state: 'draft',
+            role: 'backend-a',
+            by: 'collector:github',
+            fields: { owner: OLD, branch: 'backend-a/issue-2656-task' },
+          },
+        ],
+      });
+      const description = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: ${PROJECT_CONFIG.team} -->\n\nRefs: issue 2656\n\nExisting verification.`;
+      const pull = {
+        number: 2660,
+        state: 'open',
+        draft: true,
+        body: description,
+        head: {
+          sha: 'a'.repeat(40),
+          ref: 'backend-a/issue-2656-task',
+          repo: { full_name: PRODUCT.repo },
+        },
+        base: { ref: PRODUCT.base },
+        labels: [],
+        updated_at: '2026-12-01T20:20:00Z',
+      };
+      const reply = (value: unknown) => ({
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify(value),
+      });
+      const runner = t.deps.run;
+      let runs = 0;
+      let refuse = true;
+      let appeared: PaseoAgent | undefined = undefined;
+      let replaced = false;
+      let edits = 0;
+      t.deps.run = (command, args, options) => {
+        if (command === 'paseo' && args[0] === 'run') {
+          runs++;
+          // The provider stalls: Paseo gives up on the create.
+          if (refuse)
+            return { code: 1, stdout: '', stderr: 'create timed out' };
+        }
+        if (command === process.execPath && args[0] === 'roster') {
+          replaced = true;
+          const file = join(t.paths.root, 'roster.md');
+          writeFileSync(file, readFileSync(file, 'utf8').replace(OLD, LATE_ID));
+        }
+        if (command === 'paseo' && args[0] === 'ls' && appeared) {
+          const plain = runner(command, args, options);
+          const listed = JSON.parse(plain.stdout) as PaseoAgent[];
+          // The late session is in a workspace only the global listing shows;
+          // once it is the seat, the old one is gone from the list.
+          const others = listed.filter((one) => !replaced || one.id !== OLD);
+          return reply(
+            args.includes('--global') || replaced
+              ? [...others, appeared]
+              : others,
+          );
+        }
+        if (command === 'gh') {
+          const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
+          if (args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`)
+            return reply([pull]);
+          if (args[1] === path) return reply(pull);
+          if (
+            args[1] === '--method' &&
+            args[2] === 'PATCH' &&
+            args[3] === path
+          ) {
+            pull.body = JSON.parse(options?.input ?? '').body;
+            edits++;
+            return reply(pull);
+          }
+          if (args[1]?.includes('/comments?')) return reply([]);
+        }
+        return runner(command, args, options);
+      };
+
+      // The first pass: the launch is refused and remembered.
+      recycle(t.deps, t.state);
+      expect(runs).toBe(1);
+      const [late] = JSON.parse(
+        readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+      ) as { cwd: string; task?: string; at: string }[];
+      expect(late).toMatchObject({ role: 'backend-a', task: '2656' });
+      expect(edits).toBe(0);
+
+      // The record names another issue than the one the seat launches for.
+      writeFileSync(
+        join(t.paths.root, 'recycle-late-starts.json'),
+        JSON.stringify([{ ...late, task: '2655' }]),
+      );
+      refuse = false;
+      appeared = {
+        id: LATE_ID,
+        name: 'late',
+        status: 'running',
+        createdAt: '2026-12-01T20:33:00Z',
+        cwd: late!.cwd,
+        workspaceId: LATE_WS,
+        labels: { team: PROJECT_CONFIG.team, role: 'backend-a', task: '2655' },
+        provider: 'claude/claude-sonnet-5-5',
+      };
+      t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+      t.out.length = 0;
+      recycle(t.deps, current(t.paths));
+      expect(runs).toBe(1);
+      expect(t.out.join('\n')).toContain(
+        `REFUSED: backend-a: a late start ${LATE_ID.slice(0, 8)} runs for issue 2655, not issue 2656: archive it or assign it by hand`,
+      );
+      expect(t.out.join('\n')).not.toContain('recycled backend-a: late start');
+      // Refused once: the record ends; nothing moved to the session.
+      expect(
+        JSON.parse(
+          readFileSync(join(t.paths.root, 'recycle-late-starts.json'), 'utf8'),
+        ),
+      ).toEqual([]);
+      expect(edits).toBe(0);
+      expect(pull.body).toBe(description);
+      expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+        'backend-a:3c7d9fd3',
+      );
+    });
 
     test('revives a closed builder when an open PR has a new verdict or a heartbeat is pending', () => {
       const withPr = setup({
@@ -6287,6 +7693,19 @@ describe('daily desk replacement', () => {
     );
   });
 
+  test('an unassigned successor that cannot be archived fails the pass at once and leaves nothing pending', () => {
+    const t = desk({
+      laterStatus: 'running',
+      statusChangesOnList: 4,
+      archiveFails: true,
+    });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(t.out.join('\n')).toContain(
+      'its unassigned successor could not be archived',
+    );
+    expect(t.out.join('\n')).not.toContain('is not archived yet');
+  });
+
   test('skips a desk whose handover is a symlink', () => {
     const t = desk();
     const handover = join(t.paths.root, 'handover', 'lead.md');
@@ -6351,5 +7770,49 @@ describe('daily desk replacement', () => {
     expect(recycle(t.deps, t.state)).toBe('dry');
     expect(t.out.join('\n')).toContain('due: lead (3c7d9fd3): daily desk');
     expect(t.out.join('\n')).not.toContain('would start a fresh');
+  });
+});
+
+describe('the summary a failed pass ends with', () => {
+  test('lists each recorded reason once', () => {
+    expect(
+      failureSummary(
+        ['a: one', 'b: two', 'a: one'],
+        'recycled a: 11111111 to 22222222',
+      ),
+    ).toBe('recycle failed: 2 steps: a: one; b: two');
+  });
+
+  test('names the last logged step when a failure recorded no reason', () => {
+    expect(failureSummary([], 'no ready issue for a,b')).toBe(
+      'recycle failed: after "no ready issue for a,b" (no reason recorded)',
+    );
+    expect(failureSummary([], undefined)).toBe(
+      'recycle failed: before any step was logged (no reason recorded)',
+    );
+  });
+});
+
+describe('errorTail', () => {
+  test('keeps the last non-empty line of the error output, on one line', () => {
+    expect(errorTail({ stderr: 'first\n\nlast line\n\n', stdout: 'out' })).toBe(
+      'last line',
+    );
+  });
+  test('reads standard output when the error output is empty', () => {
+    expect(errorTail({ stderr: '  \n', stdout: 'from stdout\n' })).toBe(
+      'from stdout',
+    );
+  });
+  test('replaces control and format characters, and keeps 240 characters', () => {
+    expect(
+      errorTail({ stderr: 'a\u001b[31mred\u200bzero\u0007', stdout: '' }),
+    ).toBe('a [31mred zero ');
+    expect(errorTail({ stderr: 'x'.repeat(500), stdout: '' })).toBe(
+      'x'.repeat(240),
+    );
+  });
+  test('is empty when the command said nothing', () => {
+    expect(errorTail({ stderr: '', stdout: '' })).toBe('');
   });
 });

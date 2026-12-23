@@ -39,6 +39,9 @@ export default {
         paths,
         run: realRunner,
         now: () => new Date(),
+        // A failed archive is checked again over about 30 seconds.
+        pause: (ms) =>
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
         mode,
         modeFromDefault: !envSet,
         program,
