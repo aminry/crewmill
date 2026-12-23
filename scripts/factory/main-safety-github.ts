@@ -4,29 +4,47 @@ import { landingOf } from './landings.ts';
 import { MERGE_BOT } from './mergify-landed.ts';
 import { namedByTitle } from './queue-members.ts';
 import { coversFullRun, greenReleaseRuns } from './release-ci.ts';
-import { MAIN_SAFETY_SUITE_ROOTS, PRODUCT } from './project.ts';
+import {
+  MAIN_SAFETY_SUITE_ROOTS,
+  PRODUCT,
+  PRODUCT_CI,
+  escapeRegExp,
+} from './project.ts';
 import { json, type Runner } from './runner.ts';
 import { parse } from 'yaml';
 
 export const fullTitle = 'Main CI safety net';
 const replayFile = 'main-safety-replay.yml';
 const fullPath = PRODUCT.workflows.ci;
-const lanes = [
-  'static',
-  'program',
-  'web',
-  'browser',
-  'visual',
-  'accessibility',
-  'worker',
-  'real-stack',
-];
 export const SHA = /^[0-9a-f]{40}$/;
+
+/**
+ * The step name that records an equivalent checkout for a pull request, from
+ * the project's `{pr}` and `{sha}` template (`product.ci.equivalentCheckoutStep`).
+ */
+export const checkoutRecord = (template: string, pull: number) =>
+  new RegExp(
+    '^' +
+      template
+        .split(/(\{pr\}|\{sha\})/)
+        .map((part) =>
+          part === '{pr}'
+            ? String(pull)
+            : part === '{sha}'
+              ? '[0-9a-f]{40}'
+              : escapeRegExp(part),
+        )
+        .join('') +
+      '$',
+  );
 export const validId = (id: unknown): id is number =>
   typeof id === 'number' && Number.isSafeInteger(id) && id > 0;
 
-/** The inputs `startFull` sends; the CI workflow must declare each one. */
-export const FULL_RUN_INPUTS = ['mainSafetyNet', 'real-stack'];
+/**
+ * The inputs `startFull` sends: `mainSafetyNet`, and the project's own
+ * (`product.ci.fullRunInputs`). The CI workflow must declare each one.
+ */
+export const FULL_RUN_INPUTS = ['mainSafetyNet', ...PRODUCT_CI.fullRunInputs];
 
 /**
  * Whether a CI workflow can take the safety net's dispatch: it declares a
@@ -54,7 +72,7 @@ export function fullRunDispatchable(workflow: string): boolean {
       ? (trigger as Record<string, unknown>).inputs
       : undefined;
   if (!inputs || typeof inputs !== 'object') return false;
-  return FULL_RUN_INPUTS.every((name) => name in inputs);
+  return FULL_RUN_INPUTS.every((name) => Object.hasOwn(inputs, name));
 }
 
 export interface Run {
@@ -288,11 +306,14 @@ export function safetyGitHub(run: Runner, product: string) {
     }
   }
   function queueSkipped(job: Job): string[] | null {
+    // The project's lane selector (`product.ci.laneSelector`); none, no lane
+    // counts as left out.
+    const selector = PRODUCT_CI.laneSelector;
     if (
+      !selector ||
       !job.steps.some(
         ({ name, conclusion }) =>
-          name === 'Select queue lanes and replay selector changes' &&
-          conclusion === 'success',
+          name === selector.step && conclusion === 'success',
       )
     )
       return [];
@@ -302,18 +323,18 @@ export function safetyGitHub(run: Runner, product: string) {
     const records = log.stdout
       .split(/\r?\n/)
       .map(withoutTimestamp)
-      .filter((line) => line.startsWith('CI lanes: '));
+      .filter((line) => line.startsWith(selector.marker));
     // The selector writes the line only while its switch is enabled.
     if (records.length === 0) return [];
     if (records.length !== 1) return null;
-    const selected = records[0]!.slice('CI lanes: '.length).split(', ');
+    const selected = records[0]!.slice(selector.marker.length).split(', ');
     if (
-      !selected.includes('static') ||
+      !selector.always.every((lane) => selected.includes(lane)) ||
       new Set(selected).size !== selected.length ||
-      !selected.every((lane) => lanes.includes(lane))
+      !selected.every((lane) => selector.lanes.includes(lane))
     )
       return null;
-    return lanes.filter((lane) => !selected.includes(lane));
+    return selector.lanes.filter((lane) => !selected.includes(lane));
   }
   let recentPulls: Pull[] | undefined;
   return {
@@ -407,6 +428,11 @@ export function safetyGitHub(run: Runner, product: string) {
     },
     skipped: (commit: Commit): string[] | null => {
       if (!validId(commit.pull)) return null;
+      // The project's result, paths and checkout-record names
+      // (`product.ci`); without them no queue run is found, as for a landing
+      // whose queue run is gone.
+      const { resultJob, pathsJob, equivalentCheckoutStep } = PRODUCT_CI;
+      if (!resultJob || !pathsJob || !equivalentCheckoutStep) return null;
       recentPulls ??= api<Pull[]>(
         `pulls?state=all&base=${PRODUCT.base}&sort=created&direction=desc&per_page=100`,
       );
@@ -451,7 +477,7 @@ export function safetyGitHub(run: Runner, product: string) {
             listed.jobs.length !== listed.total_count ||
             !listed.jobs.some(
               (job) =>
-                job.name === 'CI result' &&
+                job.name === resultJob &&
                 job.conclusion === 'success' &&
                 Date.parse(job.completed_at) <= commit.time,
             )
@@ -459,14 +485,14 @@ export function safetyGitHub(run: Runner, product: string) {
             continue;
           const classified = listed.jobs.find(
             (job) =>
-              job.name === 'Classify changed paths' &&
+              job.name === pathsJob &&
               job.conclusion === 'success' &&
               job.steps?.some(
                 (step) =>
                   step.conclusion === 'success' &&
-                  new RegExp(
-                    `^Record equivalent checkout for PR #${pull.number} at [0-9a-f]{40}$`,
-                  ).test(step.name),
+                  checkoutRecord(equivalentCheckoutStep, pull.number).test(
+                    step.name,
+                  ),
               ),
           );
           if (classified) return queueSkipped(classified);

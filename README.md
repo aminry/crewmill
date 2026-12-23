@@ -345,7 +345,7 @@ The file declares:
 - **Usage limits and runner hosts**: the session and weekly percentages and account windows, and the CI hosts and pool labels the watchers know.
 - **Staging reset recipes**: the database, the counters the factory may reset and the keys it must never touch.
 - **CI job and step names** (`product.ci`): the jobs that only report others, the jobs whose end says nothing, the steps of a cancelled merge-queue attempt that only propagate their producers, the jobs and steps the safety net reads a queue run's lanes from, the job and step whose log lists a full run's failing specs, and the extra inputs of its full-run dispatch.
-  Each field is optional, and its description in the schema says what the factory does without it; the factory's CI readers switch to these settings in a later change, so a project lands its values first.
+  The factory's code names no job or step of a project's CI; each field is optional, and its description in the schema says what the factory does without it.
 - **Operations hooks**: the project's own commands, below.
 
 Projects without deployments can omit `product.health`, `product.databases`, `product.workflows.staging`, `product.workflows.productionSmoke` and `resetRecipes`.

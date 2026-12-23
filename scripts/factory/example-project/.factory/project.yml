@@ -82,6 +82,101 @@ product:
   browserReportJobs:
     - source: '^(?:Accessibility scans \(\d+\)|Visual baselines(?: on the private pool \(\d+\))?|Lighthouse mobile budgets)$'
       flags: ''
+  # The product's CI job and step names the factory reads (README, "The
+  # product's CI names").
+  ci:
+    rollUps:
+      - job: checks
+        reports:
+          source: '^checks-'
+          flags: ''
+      - job: Local browser tests
+        reports:
+          source: '^(Local stack browser tests|Credential-free browser suite)'
+          flags: ''
+      - job: criterion-coverage
+        reports:
+          source: '^(checks|Local |Credential-free|Accessibility|Visual|Merge visual)'
+          flags: ''
+      - job: CI result
+        reports:
+          source: '^'
+          flags: ''
+    noVerdictJobs:
+      - source: '^train-watch$'
+        flags: ''
+    queuePropagation:
+      - job: checks
+        step: Report the required checks
+        producers:
+          - source: '^(?:Prepare CI placement|Classify changed paths)$'
+            flags: ''
+          - source: '^checks-(?:worker|program|real-stack|static|web)(?: \(\d+\))?$'
+            flags: ''
+      - job: Local browser tests
+        step: Report the required browser check
+        producers:
+          - source: '^(?:Prepare CI placement|Classify changed paths)$'
+            flags: ''
+          - source: '^Credential-free browser suite$'
+            flags: ''
+          - source: '^Local stack browser tests(?: \(shard \d+\))?$'
+            flags: ''
+      - job: criterion-coverage
+        step: Require a report from every shard
+        producers:
+          - source: '^Local stack browser tests(?: \(shard \d+\))?$'
+            flags: ''
+      - job: criterion-coverage
+        step: Require a report from every WebKit shard
+        producers:
+          - source: '^Local stack browser tests \(webkit '
+            flags: ''
+      - job: Full-run criterion coverage
+        step: Require a report from every shard
+        browserReports: true
+        producers:
+          - source: '^Local stack browser tests(?: \(shard \d+\))?$'
+            flags: ''
+          - source: '^Local stack browser tests \((?:webkit|firefox) '
+            flags: ''
+          - source: '^Credential-free browser suite$'
+            flags: ''
+      - job: CI result
+        step: "Report the run's result"
+        browserReports: true
+        producers:
+          - source: '^(?:Prepare CI placement|Classify changed paths)$'
+            flags: ''
+          - source: '^checks-(?:worker|program|real-stack|static|web)(?: \(\d+\))?$'
+            flags: ''
+          - source: '^Local stack browser tests(?: \(shard \d+\))?$'
+            flags: ''
+          - source: '^Local stack browser tests \((?:webkit|firefox) '
+            flags: ''
+          - source: '^Credential-free browser suite$'
+            flags: ''
+          - source: '^(?:checks|checks-fast|Local browser tests|Local stack state|criterion-coverage|Full-run criterion coverage|Merge visual baselines and diffs|draft: verify locally)$'
+            flags: ''
+    resultJob: CI result
+    pathsJob: Classify changed paths
+    equivalentCheckoutStep: 'Record equivalent checkout for PR #{pr} at {sha}'
+    laneSelector:
+      step: Select queue lanes and replay selector changes
+      marker: 'CI lanes: '
+      lanes:
+        [
+          static,
+          program,
+          web,
+          browser,
+          visual,
+          accessibility,
+          worker,
+          real-stack,
+        ]
+      always: [static]
+    fullRunInputs: [real-stack]
   prCheck:
     start: === pr:check v1 ===
     end: === end pr:check ===

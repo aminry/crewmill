@@ -4,7 +4,7 @@ import type { Collector } from './collect.ts';
 import { rateProblem } from './collectors/github.ts';
 import { ensureRoot } from './log.ts';
 import { validId } from './main-safety-github.ts';
-import { BROWSER_REPORT_JOBS, PRODUCT } from './project.ts';
+import { PRODUCT, PRODUCT_CI } from './project.ts';
 import { namedByTitle } from './queue-members.ts';
 import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
@@ -104,60 +104,14 @@ interface AttemptJobs {
 }
 
 // The Actions jobs API exposes display names and steps, not workflow job IDs
-// or needs. Match the steps that propagate specific producers in ci.yml.
-const paths = /^(?:Prepare CI placement|Classify changed paths)$/;
-const checks = /^checks-(?:worker|program|real-stack|static|web)(?: \(\d+\))?$/;
-const chromium = /^Local stack browser tests(?: \(shard \d+\))?$/;
-const otherBrowsers = /^Local stack browser tests \((?:webkit|firefox) /;
-const credentialFree = /^Credential-free browser suite$/;
-// The project's browser report jobs (`product.browserReportJobs`).
-const browserReports = BROWSER_REPORT_JOBS;
-
-const propagatedSteps = new Map<string, ReadonlyMap<string, RegExp[]>>([
-  ['checks', new Map([['Report the required checks', [paths, checks]]])],
-  [
-    'Local browser tests',
-    new Map([
-      ['Report the required browser check', [paths, credentialFree, chromium]],
-    ]),
-  ],
-  [
-    'criterion-coverage',
-    new Map([
-      ['Require a report from every shard', [chromium]],
-      [
-        'Require a report from every WebKit shard',
-        [/^Local stack browser tests \(webkit /],
-      ],
-    ]),
-  ],
-  [
-    'Full-run criterion coverage',
-    new Map([
-      [
-        'Require a report from every shard',
-        [chromium, otherBrowsers, credentialFree, ...browserReports],
-      ],
-    ]),
-  ],
-  [
-    'CI result',
-    new Map([
-      [
-        "Report the run's result",
-        [
-          paths,
-          checks,
-          chromium,
-          otherBrowsers,
-          credentialFree,
-          ...browserReports,
-          /^(?:checks|checks-fast|Local browser tests|Local stack state|criterion-coverage|Full-run criterion coverage|Merge visual baselines and diffs|draft: verify locally)$/,
-        ],
-      ],
-    ]),
-  ],
-]);
+// or needs. Match the steps that propagate specific producers in the
+// project's CI (`product.ci.queuePropagation`).
+const propagatedSteps = new Map<string, Map<string, RegExp[]>>();
+for (const { job, step, producers } of PRODUCT_CI.queuePropagation) {
+  const steps = propagatedSteps.get(job) ?? new Map<string, RegExp[]>();
+  steps.set(step, [...(steps.get(step) ?? []), ...producers]);
+  propagatedSteps.set(job, steps);
+}
 
 /** Classify a cancelled CI attempt from its attempt-specific jobs response. */
 export function classifyCancelledQueueAttempt(
