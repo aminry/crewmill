@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir } from '../../testing/temp-dir.ts';
 import { checkoutGit, PRODUCT_DIR } from '../project-bootstrap.ts';
 
 const cachedDefaultYaml = new Map<string, string>();
@@ -89,7 +89,7 @@ function ensureDefaultTemplate(yaml: string) {
   )
     return defaultTemplate.directory;
   const directory = initProjectFixture(
-    testTempDir('project-fixture-template-'),
+    fileTempDir('project-fixture-template-'),
     yaml,
     'main',
   );

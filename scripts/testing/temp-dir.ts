@@ -1,6 +1,12 @@
-// Temp folders for tests. `testTempDir` is the only way a test makes one
-// (scripts/program/test/temp-dir-check.test.ts), and temp-dir-setup.ts removes
-// them when the test file ends, whether its tests passed or not.
+// Temp folders for tests. `testTempDir` and `fileTempDir` are the only way a
+// test makes one (scripts/program/test/temp-dir-check.test.ts), and
+// temp-dir-setup.ts removes them whether the tests passed or not.
+//
+// A folder a test makes goes when that test ends, so no hook removes more than
+// one test's folders: a file of many tests that each cloned a repository once
+// left one tree whose removal at the file's end passed the 10 s hook limit on a
+// busy host. A folder made outside a test (at module scope or in `beforeAll`),
+// in a concurrent test, or with `fileTempDir` goes when the file ends.
 import {
   chmodSync,
   lstatSync,
@@ -11,23 +17,94 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const made: string[] = [];
-let removal = false;
+/** The test the runner is running, as `vitest/suite`'s `getCurrentTest` gives it. */
+type RunningTest = { concurrent?: boolean };
 
-/** A new folder under the temp folder (or `parent`), removed with the file. */
-export function testTempDir(prefix: string, parent = tmpdir()): string {
-  if (!removal)
-    throw new Error(
-      'testTempDir needs scripts/testing/temp-dir-setup.ts in setupFiles',
-    );
-  const dir = mkdtempSync(join(parent, prefix));
-  made.push(dir);
-  return dir;
+/** The hooks temp-dir-setup.ts passes in, from Vitest. */
+export type TempDirHooks = {
+  afterAll: (hook: () => void) => void;
+  beforeEach: (
+    hook: (context: {
+      task: RunningTest;
+      onTestFinished: (hook: () => void) => void;
+    }) => void,
+  ) => void;
+  currentTest: () => RunningTest | undefined;
+};
+
+/** The folders of one test file, and the hooks that remove them. */
+export function createTempDirs() {
+  let currentTest: TempDirHooks['currentTest'] | undefined;
+  const ofFile: string[] = [];
+  const ofTest = new Map<RunningTest, string[]>();
+
+  function make(prefix: string, parent: string): string {
+    if (!currentTest)
+      throw new Error(
+        'Test temp folders need scripts/testing/temp-dir-setup.ts in setupFiles',
+      );
+    return mkdtempSync(join(parent, prefix));
+  }
+
+  function removeTestDirs(test: RunningTest) {
+    const dirs = ofTest.get(test);
+    ofTest.delete(test);
+    if (dirs) removeAll(dirs);
+  }
+
+  return {
+    /**
+     * A new folder under the temp folder (or `parent`), removed when the test
+     * that made it ends, or with the file when no single test made it.
+     */
+    testTempDir(prefix: string, parent = tmpdir()): string {
+      const dir = make(prefix, parent);
+      const test = currentTest!();
+      // Concurrent tests overlap, so the current test need not be the caller.
+      if (!test || test.concurrent) ofFile.push(dir);
+      else {
+        const dirs = ofTest.get(test);
+        if (dirs) dirs.push(dir);
+        else ofTest.set(test, [dir]);
+      }
+      return dir;
+    },
+
+    /**
+     * A new folder that outlives the test that made it, removed when the file
+     * ends: for a fixture one test builds and later tests of the file reuse.
+     */
+    fileTempDir(prefix: string, parent = tmpdir()): string {
+      const dir = make(prefix, parent);
+      ofFile.push(dir);
+      return dir;
+    },
+
+    /**
+     * For the setup file: registers the removals with the test file's hooks.
+     * Registered first, the test's removal runs after the test's own
+     * `onTestFinished` and `afterEach` hooks (Vitest runs them as a stack), so
+     * those can still read the test's folders.
+     */
+    removeTempDirs(hooks: TempDirHooks): void {
+      currentTest = hooks.currentTest;
+      hooks.beforeEach(({ task, onTestFinished }) =>
+        onTestFinished(() => removeTestDirs(task)),
+      );
+      // A defence: what a test's own removal did not take, such as folders made
+      // after its end hook ran, goes with the file's.
+      hooks.afterAll(() => {
+        const dirs = [...ofFile.splice(0), ...[...ofTest.values()].flat()];
+        ofTest.clear();
+        removeAll(dirs);
+      });
+    },
+  };
 }
 
-function removeAll() {
+function removeAll(dirs: string[]) {
   const failures: unknown[] = [];
-  for (const dir of made.splice(0))
+  for (const dir of dirs)
     try {
       removeTree(dir);
     } catch (error) {
@@ -37,13 +114,8 @@ function removeAll() {
     throw new AggregateError(failures, 'Temp folders could not be removed');
 }
 
-/** For the setup file: registers the removal with the test file's hooks. */
-export function removeTempDirsAfterFile(
-  afterAll: (hook: () => void) => void,
-): void {
-  removal = true;
-  afterAll(removeAll);
-}
+// One instance per test file: Vitest isolates each file's modules.
+export const { testTempDir, fileTempDir, removeTempDirs } = createTempDirs();
 
 /** A folder a test made unreadable or read-only can't be emptied as it is. */
 function restoreOwnerAccess(path: string) {
