@@ -1243,7 +1243,7 @@ The task runner then starts that seat for the issue as for any recovery, with th
 A refused hand-off tells the owner the pull request stays its own, and tells the lead.
 A gone owner's fix goes to a seat at once (the verdict's own recovery usually recorded it already).
 Once the check-in supplies its reader of silent sessions (issue 79; `RouteDeps.silent`, which the watch does not pass yet), a live owner it found silent (woken with no reply) is past its deadline already, so its fix is taken over at once in the same way; until then no owner counts as silent.
-Before telling an owner to stop, the pass reads the pull request once and hands nothing off while its head has moved, its base is not the base, or a stale Self-check lacks more or less than its head line; a later pass tries again.
+Before telling an owner to stop, the pass reads the pull request once: a head that moved, or a stale Self-check that lacks more or less than its head line, is left to a later pass (the Self-check's own body recheck still asks a fixed one), and a base other than the base goes to the lead as `refused`.
 The seat that takes a fix over gets its own `pr-deadline` at once, and when it lets that pass too, or when no seat takes a hand-off within the same wait, or when no seat is free at the owner's deadline, the lead gets `pr-unrouted` instead; a head is taken over at most once.
 A `CHANGES` verdict waits while another gate still reviews the same head, a round past the review policy's limit goes to the lead and never to a seat, and a pull request held by a decision is left alone.
 The lead's own pull request, and one on a branch no builder slot names, stay the [seat hand-off](#the-factory-hands-a-stalled-pull-request-to-a-seat)'s.

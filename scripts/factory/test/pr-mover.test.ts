@@ -766,7 +766,7 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
   });
 
-  test('a fresh read before the hand-off leaves a moved head, another base or a fixed Self-check to a later pass, with no owner told', () => {
+  test('a fresh read before the hand-off leaves a moved head to a later pass, tells the lead of another base once, and lets a fixed Self-check be asked', () => {
     const t = world();
     issue();
     pull();
@@ -778,23 +778,42 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     // The owner pushed just now; the collector has not seen it yet.
     t.heads.set(5, sha('c'));
     t.pass();
-    // A base the recovery would refuse.
-    t.heads.delete(5);
-    t.bases.set(5, 'release/1');
-    clock += MINUTE;
-    t.pass();
     expect(r.log).toEqual([]);
     expect(record(5)!.actions.map((one) => one.kind)).toEqual(['deadline']);
     expect(t.out).toContain(
       `pr-mover: ${PRODUCT_REPO}#5 at ${HEAD} changed since it was read; its g5 fix is not handed off this pass`,
     );
     // Back as the collector saw it: the next pass hands it off.
-    t.bases.delete(5);
+    t.heads.delete(5);
     clock += MINUTE;
     t.pass();
     expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
 
-    // A stale Self-check its owner fixed since the last body read.
+    // A base the recovery would refuse does not change on a later pass:
+    // the lead hears once, and nobody is told to stop.
+    const based = world();
+    seed({
+      number: 7,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const b = routed(based);
+    based.bases.set(7, 'release/1');
+    based.pass();
+    clock += LIMIT;
+    based.pass();
+    clock += LIMIT;
+    const lead = `ACTION pr-unrouted pr:7 g5:${HEAD} refused`;
+    expect(based.pass().filter((one) => one.includes('pr:7'))).toContain(lead);
+    const reads = based.reads.length;
+    clock += MINUTE;
+    expect(based.pass().filter((one) => one.includes('pr:7'))).toEqual([lead]);
+    expect(based.reads).toHaveLength(reads);
+    expect(b.log).toEqual([]);
+
+    // A stale Self-check its owner fixed since the last body read: no
+    // hand-off, and step 1's own recheck still comes due and asks.
     const fixed = world();
     fixed.bodies.set(
       6,
@@ -806,15 +825,19 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     fixed.pass();
     clock += STALE_WAIT_MS;
     fixed.pass();
-    fixed.bodies.set(6, complete(['g5']));
-    clock += LIMIT;
-    // Read before the body recheck is due: the Self-check is complete now.
-    fixed.answer = () => ({ code: 1, out: [], err: [REVIEW_QUEUE_BUSY] });
+    clock += LIMIT - 5 * MINUTE;
     fixed.pass();
+    fixed.bodies.set(6, complete(['g5']));
+    for (let i = 0; i < 10; i += 1) {
+      clock += 2 * MINUTE;
+      fixed.pass();
+    }
     expect(f.log).toEqual([]);
     expect(fixed.out).toContain(
       `pr-mover: ${PRODUCT_REPO}#6 at ${HEAD} changed since it was read; its self-check fix is not handed off this pass`,
     );
+    expect(fixed.asks).toEqual(['6 a']);
+    expect(record(6)!.state).toBe('in-review');
   });
 
   test('a routing action or line the file cannot vouch for is dropped, and no decision uses it', () => {

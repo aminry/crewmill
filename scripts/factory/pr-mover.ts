@@ -1061,7 +1061,11 @@ function pass(deps: MoverDeps): string[] {
         if (reads >= MOVER_READS) return;
         reads += 1;
         const fresh = pulls.read(pr);
-        if (fresh) record.bodyAt = at;
+        // The fresh read leaves the body-read clock alone: step 1's own
+        // recheck (act) must still come due to ask a Self-check fixed since.
+        // Another base will not change on a later pass, so the lead hears.
+        if (fresh && fresh.head === head && fresh.base !== PRODUCT.base)
+          return toLead('refused');
         const lacks =
           fresh && cause === 'self-check'
             ? selfCheckMissing(fresh.body, record.gates ?? [], head)
@@ -1069,7 +1073,6 @@ function pass(deps: MoverDeps): string[] {
         if (
           !fresh ||
           fresh.head !== head ||
-          fresh.base !== PRODUCT.base ||
           (cause === 'self-check' &&
             (!record.gates || !lacks.length || !lacks.every(isHeadLineItem)))
         ) {
