@@ -1249,7 +1249,7 @@ Before telling an owner to stop, the pass reads the pull request once: a head th
 The seat that takes a fix over gets its own `pr-deadline` at once, and when it lets that pass too, or when no seat takes a hand-off within the same wait, or when no seat is free at the owner's deadline, the lead gets `pr-unrouted` instead; a head is taken over at most once.
 A `CHANGES` verdict waits while another gate still reviews the same head, a round past the review policy's limit goes to the lead and never to a seat, and a pull request held by a decision is left alone.
 The lead's own pull request, and one on a branch no builder slot names, stay the [seat hand-off](#the-factory-hands-a-stalled-pull-request-to-a-seat)'s.
-The pass reads Paseo's listing once, and only when a fix is due.
+The pass reads Paseo's listing at most once, and only when a fix is due or a build step 4 state needs its owner.
 
 Build step 4 acts on an approved head once its state has lasted its limit, counted from when a pass first saw the state on that head, so a push starts it again: 15 minutes for `approved-dirty` and for `approved-waiting`, or 10 and 5 for a pull request with the train-priority, queue priority or release-critical label.
 `approved-dirty` is an approved pull request whose only queue blocker is a conflict with the base; a `dequeued` label with no `queued` one counts it out of the queue whatever train the facts still name, so a conflict dequeue is one.

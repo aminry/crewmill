@@ -109,15 +109,8 @@ import {
   type Reviewer,
   type ReviewRequest,
 } from './review-request.ts';
-export type ActionKind =
-  | 'ask'
-  | 'head-line'
-  | 'tell'
-  | 'merge-base'
-  | 'ready'
-  | 'deadline'
-  | 'handoff'
-  | 'lead';
+import { json, type Runner } from './runner.ts';
+import { HANDOFF_WAIT_MS } from './seat-handoff.ts';
 import { writePrivate } from './seat-state.ts';
 import { pullHeldByDecision } from './task-idle.ts';
 import { issuesNamedBy } from './task-runner.ts';
@@ -170,8 +163,15 @@ const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
 const DONE = new Set(['landed', 'closed']);
 
-import { json, type Runner } from './runner.ts';
-import { HANDOFF_WAIT_MS } from './seat-handoff.ts';
+export type ActionKind =
+  | 'ask'
+  | 'head-line'
+  | 'tell'
+  | 'merge-base'
+  | 'ready'
+  | 'deadline'
+  | 'handoff'
+  | 'lead';
 export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed';
 
 export interface MoverAction {
