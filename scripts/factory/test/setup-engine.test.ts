@@ -1,13 +1,28 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { RunResult, Runner } from '../runner.ts';
-import { lineDiff, makeChange, previewChange } from '../setup/changes.ts';
+import { takeLock } from '../lock.ts';
+import {
+  lineDiff,
+  makeChange,
+  previewChange,
+  readOnlyRunner,
+  readsOnly,
+} from '../setup/changes.ts';
 import {
   parseTyped,
   refusal,
   runSetup,
+  SETUP_LOCK,
   type EngineDeps,
   type SetupIo,
   type SetupOptions,
@@ -863,5 +878,144 @@ describe('questions, previews and changes', () => {
         failing,
       ),
     ).rejects.toThrow('setup: GitHub PUT repos/a/b failed: HTTP 422');
+  });
+});
+
+describe('the read-only phases and the change guards', () => {
+  test.each([
+    ['gh', ['api', 'repos/acme/shop/rulesets'], true],
+    ['gh', ['api', '--method', 'GET', 'repos/acme/shop'], true],
+    ['gh', ['api', '-X', 'PATCH', 'repos/acme/shop'], false],
+    ['gh', ['api', 'repos/acme/shop/labels', '-f', 'name=x'], false],
+    ['gh', ['pr', 'view', '1'], true],
+    ['gh', ['auth', 'status'], true],
+    ['gh', ['auth', 'token'], false],
+    ['gh', ['label', 'create', 'x'], false],
+    ['gh', ['secret', 'set', 'X'], false],
+    ['gh', ['repo', 'edit', '--enable-auto-merge'], false],
+    ['gh', ['workflow', 'run', 'ci.yml'], false],
+    ['git', ['rev-parse', 'HEAD'], true],
+    ['git', ['-C', '/tmp/x', '-c', 'a=b', 'status', '--porcelain'], true],
+    ['git', ['fetch', 'origin'], false],
+    ['git', ['push', 'origin', 'HEAD'], false],
+    ['git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], false],
+    ['git', ['symbolic-ref', 'refs/remotes/origin/HEAD'], true],
+    ['git', ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/x'], false],
+    ['git', ['config', '--get', 'remote.origin.url'], true],
+    ['git', ['config', 'user.name', 'x'], false],
+    ['git', ['remote', 'get-url', 'origin'], true],
+    ['git', ['remote', 'add', 'x', 'y'], false],
+    ['git', ['worktree', 'list', '--porcelain'], true],
+    ['git', ['worktree', 'add', '/tmp/x'], false],
+    ['git', ['branch', '--show-current'], true],
+    ['git', ['branch', '-D', 'main'], false],
+    ['launchctl', ['print', 'gui/501/io.example.collect'], true],
+    ['launchctl', ['bootstrap', 'gui/501', '/tmp/x.plist'], false],
+    ['security', ['find-generic-password', '-s', 'crewmill'], true],
+    ['security', ['find-generic-password', '-s', 'crewmill', '-w'], false],
+    ['security', ['add-generic-password', '-s', 'crewmill'], false],
+    ['node', ['--version'], true],
+  ] as const)('%s %j reads only: %s', (command, args, reads) => {
+    expect(readsOnly(command, args)).toBe(reads);
+    const run = readOnlyRunner(() => ok, 'state detect');
+    if (reads) expect(run(command, [...args])).toBe(ok);
+    else
+      expect(() => run(command, [...args])).toThrow(
+        /^setup: state detect is read-only: refused /,
+      );
+  });
+
+  test('refuses a GitHub path or a command that reads as an option', async () => {
+    const ran: string[][] = [];
+    const deps = {
+      run: ((command, args) => {
+        ran.push([command, ...args]);
+        return ok;
+      }) as Runner,
+      userHome: testTempDir('setup-inject-'),
+      uid: 501,
+      waitForPerson: async () => {},
+    };
+    for (const path of [
+      '--hostname=evil.example',
+      'https://evil.example/x',
+      '',
+    ])
+      await expect(
+        makeChange(
+          { kind: 'github', summary: 's', method: 'POST', path },
+          deps,
+        ),
+      ).rejects.toThrow(/is not a GitHub API path/);
+    await expect(
+      makeChange(
+        { kind: 'command', summary: 's', command: '--version', args: [] },
+        deps,
+      ),
+    ).rejects.toThrow(/is not a command name or path/);
+    expect(ran).toEqual([]);
+  });
+
+  test('writes a file through a new temporary file, never through one left behind', async () => {
+    const home = testTempDir('setup-temp-');
+    const target = join(home, 'settings.txt');
+    const elsewhere = join(home, 'elsewhere.txt');
+    writeFileSync(elsewhere, 'keep\n');
+    symlinkSync(elsewhere, `${target}.setup-${process.pid}`);
+    await makeChange(
+      { kind: 'file', summary: 's', path: target, content: 'new\n' },
+      {
+        run: () => ok,
+        userHome: home,
+        uid: 501,
+        waitForPerson: async () => {},
+      },
+    );
+    expect(readFileSync(target, 'utf8')).toBe('new\n');
+    expect(readFileSync(elsewhere, 'utf8')).toBe('keep\n');
+    expect(lstatSync(target).isSymbolicLink()).toBe(false);
+    await expect(
+      makeChange(
+        { kind: 'file', summary: 's', path: 'relative.txt', content: '' },
+        {
+          run: () => ok,
+          userHome: home,
+          uid: 501,
+          waitForPerson: async () => {},
+        },
+      ),
+    ).rejects.toThrow(/is not an absolute path/);
+  });
+
+  test('one setup run at a time changes an installation; a preview needs no lock', async () => {
+    const home = testTempDir('setup-lock-');
+    const path = join(home, 'settings.txt');
+    const release = takeLock(join(home, SETUP_LOCK));
+    try {
+      const busy = harness([fileStep(path, 'x\n')], { home });
+      expect(await runSetup(busy.deps, options({ yes: true }))).toBe(1);
+      expect(busy.err).toEqual([
+        `setup: another crewmill setup is running on this installation (${join(home, SETUP_LOCK)})`,
+      ]);
+      expect(existsSync(path)).toBe(false);
+      const preview = harness([fileStep(path, 'x\n')], { home });
+      expect(await runSetup(preview.deps, options({ dryRun: true }))).toBe(0);
+    } finally {
+      release();
+    }
+    const free = harness([fileStep(path, 'x\n')], { home });
+    expect(await runSetup(free.deps, options({ yes: true }))).toBe(0);
+    expect(existsSync(join(home, SETUP_LOCK))).toBe(false);
+  });
+
+  test('refuses a setup state keyed by anything but question IDs', async () => {
+    const home = testTempDir('setup-keys-');
+    writeFileSync(
+      setupStatePath(home),
+      JSON.stringify({ version: 1, answers: { '--yes': true }, completed: [] }),
+    );
+    expect(() => loadSetupState(home)).toThrow(
+      /is not a version 1 setup state/,
+    );
   });
 });

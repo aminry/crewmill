@@ -7,13 +7,17 @@ import { Writable } from 'node:stream';
 import { parse } from 'yaml';
 import { realRunner } from '../runner.ts';
 import type { EngineDeps, SetupIo, SetupOptions } from './engine.ts';
-import { isAnswerValue, type Answers, type Question } from './step.ts';
+import {
+  isAnswerValue,
+  QUESTION_ID,
+  type Answers,
+  type Question,
+} from './step.ts';
 import { SETUP_STEPS } from './steps.ts';
 
 export const SETUP_USAGE =
   'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json]';
 
-const QUESTION_ID = /^[A-Za-z][A-Za-z0-9_.-]*$/;
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
 
 /** The options, or why the arguments are refused. */

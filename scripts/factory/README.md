@@ -895,12 +895,13 @@ The dashboard labels answers recorded by the desk as relayed and unverified.
 
 Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
 Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
-`detect`, `plan` and `verify` change nothing: the engine gives them a runner that refuses a GitHub, launchd or Git write, and a `perform` that refuses every change.
+`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl` and `security` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd or the keychain.
 A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments, or a `manual` change a person makes.
 The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
 After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
+A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
 It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
 `--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.

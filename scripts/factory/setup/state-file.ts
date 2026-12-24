@@ -5,12 +5,13 @@ import {
   chmodSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { refuseRealFactoryHome } from '../log.ts';
-import { isAnswerValue, type AnswerValue } from './step.ts';
+import { isAnswerValue, QUESTION_ID, type AnswerValue } from './step.ts';
 
 export const SETUP_STATE = 'setup-state.json';
 
@@ -57,6 +58,7 @@ export function loadSetupState(home: string): SetupState {
     typeof state.answers !== 'object' ||
     Array.isArray(state.answers) ||
     !isAnswerValue(state.answers) ||
+    !Object.keys(state.answers).every((id) => QUESTION_ID.test(id)) ||
     !Array.isArray(state.completed) ||
     !state.completed.every((id) => typeof id === 'string')
   )
@@ -93,8 +95,10 @@ export function saveSetupState(
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}.tmp`;
   const next: SetupState = { ...state, updatedAt: now.toISOString() };
+  rmSync(temporary, { force: true });
   writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, {
     mode: 0o600,
+    flag: 'wx',
   });
   chmodSync(temporary, 0o600);
   renameSync(temporary, path);

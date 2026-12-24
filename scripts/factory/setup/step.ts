@@ -32,6 +32,9 @@ export function isAnswerValue(value: unknown, depth = 0): value is AnswerValue {
   return false;
 }
 
+/** A question ID: what the answers file and the setup state key by. */
+export const QUESTION_ID = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+
 /** Answers keyed by question ID. */
 export type Answers = Readonly<Record<string, AnswerValue>>;
 

@@ -3,6 +3,8 @@
 // verify only). The engine owns every effect: detect, plan and verify get a
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
   changeKey,
@@ -433,98 +435,28 @@ export async function runSetup(
 ): Promise<number> {
   const { io } = deps;
   try {
-    const { loadSetupState, saveSetupState, setupStatePath } =
-      await import('./state-file.ts');
-    const steps = selectSteps(deps.steps, options.only);
-    const state = loadSetupState(deps.home);
-    const changesNothing = options.dryRun || options.planJson;
-    const answering: Answering = new Answering(deps, options, state, () => {
-      if (!changesNothing)
-        saveSetupState(deps.home, state, answering.secretIds, io.now());
-    });
-    const resumed = state.completed.length || Object.keys(state.answers).length;
-    if (!options.planJson) {
-      if (options.dryRun)
-        io.out('setup --dry-run: previews only, nothing is changed');
-      if (resumed)
-        io.out(
-          `setup: resuming from ${setupStatePath(deps.home)} (${Object.keys(state.answers).length} answers kept${state.completed.length ? `, completed: ${state.completed.join(', ')}` : ''})`,
-        );
-    }
-    const plans: ReturnType<typeof planJson>[] = [];
-    for (const [index, step] of steps.entries()) {
-      if (!options.planJson)
-        io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
-      const detected = await step.detect(
-        readContext(deps, `${step.id} detect`),
+    if (options.dryRun || options.planJson)
+      return await setupRun(deps, options);
+    // One run at a time per installation, or two would each overwrite the
+    // other's answers in the setup state.
+    const { LockBusyError, withAsyncLock } = await import('../lock.ts');
+    const { refuseRealFactoryHome } = await import('../log.ts');
+    refuseRealFactoryHome(deps.home);
+    mkdirSync(deps.home, { recursive: true, mode: 0o700 });
+    try {
+      return await withAsyncLock(
+        join(deps.home, SETUP_LOCK),
+        () => setupRun(deps, options),
+        { timeoutMs: 1_000 },
       );
-      const settled = await answering.settle(step, detected, !changesNothing);
-      const changes = settled.open.length
-        ? null
-        : step.plan(detected, answering.all());
-      if (changes) refuseSecrets(step, changes, answering);
-      if (options.planJson) {
-        plans.push(planJson(step, detected, settled, changes, deps.userHome));
-        continue;
-      }
-      io.out('  detected:');
-      for (const line of indent(detectionLines(detected), '    ')) io.out(line);
-      if (!changes) {
-        for (const line of indent(questionLines(settled.open))) io.out(line);
-        io.out('  changes: waiting on the answers above');
-        continue;
-      }
-      for (const line of indent(previewLines(changes, deps.userHome)))
-        io.out(line);
-      if (options.dryRun) continue;
-      if (changes.length > 0) {
-        if (!options.yes) {
-          if (!io.interactive)
-            throw new SetupStop(
-              `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
-              2,
-            );
-          if (!(await io.confirm(`Make these ${changes.length} changes?`)))
-            throw new SetupStop(
-              `setup: stopped before ${step.id}'s changes`,
-              1,
-            );
-        }
-        await applyPlanned(deps, step, changes);
-        // The outcome holds once the step, detecting afresh, plans nothing more.
-        const after = await step.detect(readContext(deps, `${step.id} detect`));
-        const more = step.plan(after, answering.all());
-        if (more.length)
-          throw new SetupStop(
-            `setup: step ${step.id} still plans ${more.length} changes after making them: ${more.map((change) => change.summary).join('; ')}`,
-            1,
-          );
-      }
-      const checks = await step.verify(readContext(deps, `${step.id} verify`));
-      reportChecks(io, checks, '  ');
-      const failed = checks.filter((check) => !check.ok);
-      if (failed.length)
+    } catch (error) {
+      if (error instanceof LockBusyError)
         throw new SetupStop(
-          `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
+          `setup: another crewmill setup is running on this installation (${join(deps.home, SETUP_LOCK)})`,
           1,
         );
-      io.out(`  ${step.id}: done`);
-      if (!state.completed.includes(step.id)) state.completed.push(step.id);
-      answering.save();
+      throw error;
     }
-    if (options.planJson) {
-      io.out(
-        JSON.stringify(
-          { steps: plans, answers: publicAnswers(answering) },
-          null,
-          2,
-        ),
-      );
-      return 0;
-    }
-    if (options.dryRun) return 0;
-    io.out('setup: every step is done');
-    return 0;
   } catch (error) {
     if (error instanceof SetupStop) {
       io.err(error.message);
@@ -533,6 +465,103 @@ export async function runSetup(
     io.err((error as Error).message);
     return 1;
   }
+}
+
+/** Held by a setup run that may change something. */
+export const SETUP_LOCK = 'setup.lock';
+
+async function setupRun(
+  deps: EngineDeps,
+  options: SetupOptions,
+): Promise<number> {
+  const { io } = deps;
+  const { loadSetupState, saveSetupState, setupStatePath } =
+    await import('./state-file.ts');
+  const steps = selectSteps(deps.steps, options.only);
+  const state = loadSetupState(deps.home);
+  const changesNothing = options.dryRun || options.planJson;
+  const answering: Answering = new Answering(deps, options, state, () => {
+    if (!changesNothing)
+      saveSetupState(deps.home, state, answering.secretIds, io.now());
+  });
+  const resumed = state.completed.length || Object.keys(state.answers).length;
+  if (!options.planJson) {
+    if (options.dryRun)
+      io.out('setup --dry-run: previews only, nothing is changed');
+    if (resumed)
+      io.out(
+        `setup: resuming from ${setupStatePath(deps.home)} (${Object.keys(state.answers).length} answers kept${state.completed.length ? `, completed: ${state.completed.join(', ')}` : ''})`,
+      );
+  }
+  const plans: ReturnType<typeof planJson>[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (!options.planJson)
+      io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
+    const detected = await step.detect(readContext(deps, `${step.id} detect`));
+    const settled = await answering.settle(step, detected, !changesNothing);
+    const changes = settled.open.length
+      ? null
+      : step.plan(detected, answering.all());
+    if (changes) refuseSecrets(step, changes, answering);
+    if (options.planJson) {
+      plans.push(planJson(step, detected, settled, changes, deps.userHome));
+      continue;
+    }
+    io.out('  detected:');
+    for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    if (!changes) {
+      for (const line of indent(questionLines(settled.open))) io.out(line);
+      io.out('  changes: waiting on the answers above');
+      continue;
+    }
+    for (const line of indent(previewLines(changes, deps.userHome)))
+      io.out(line);
+    if (options.dryRun) continue;
+    if (changes.length > 0) {
+      if (!options.yes) {
+        if (!io.interactive)
+          throw new SetupStop(
+            `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
+            2,
+          );
+        if (!(await io.confirm(`Make these ${changes.length} changes?`)))
+          throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
+      }
+      await applyPlanned(deps, step, changes);
+      // The outcome holds once the step, detecting afresh, plans nothing more.
+      const after = await step.detect(readContext(deps, `${step.id} detect`));
+      const more = step.plan(after, answering.all());
+      if (more.length)
+        throw new SetupStop(
+          `setup: step ${step.id} still plans ${more.length} changes after making them: ${more.map((change) => change.summary).join('; ')}`,
+          1,
+        );
+    }
+    const checks = await step.verify(readContext(deps, `${step.id} verify`));
+    reportChecks(io, checks, '  ');
+    const failed = checks.filter((check) => !check.ok);
+    if (failed.length)
+      throw new SetupStop(
+        `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
+        1,
+      );
+    io.out(`  ${step.id}: done`);
+    if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    answering.save();
+  }
+  if (options.planJson) {
+    io.out(
+      JSON.stringify(
+        { steps: plans, answers: publicAnswers(answering) },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  if (options.dryRun) return 0;
+  io.out('setup: every step is done');
+  return 0;
 }
 
 /** The answers given so far, without any secret's. */

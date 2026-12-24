@@ -5,6 +5,7 @@
 import {
   chmodSync,
   mkdirSync,
+  rmSync,
   readFileSync,
   renameSync,
   writeFileSync,
@@ -29,6 +30,11 @@ export function shellLine(command: string, args: readonly string[]) {
 export const changeKey = (change: Change) => JSON.stringify(change);
 
 const LAUNCHD_LABEL = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
+/** An API path `gh api` takes as one, never as an option or a full URL. */
+const GITHUB_PATH =
+  /^(?![A-Za-z][A-Za-z0-9+.-]*:)[A-Za-z0-9][A-Za-z0-9/_.,:=&%?+-]*$/;
+/** A program by name or by absolute path, never an option. */
+const COMMAND_NAME = /^(\/[^\0]+|[A-Za-z0-9_][A-Za-z0-9_.+-]*)$/;
 
 /** Where a launchd agent's property list goes. */
 export function launchdPlistPath(userHome: string, label: string) {
@@ -187,7 +193,10 @@ function writeAtomically(path: string, content: string, mode: number) {
     throw new Error(`setup: ${path.slice(0, 80)} is not an absolute path`);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.setup-${process.pid}`;
-  writeFileSync(temporary, content, { mode });
+  // A file or link left at the temporary name by a killed run goes first; the
+  // new one is created, never opened through whatever is there.
+  rmSync(temporary, { force: true });
+  writeFileSync(temporary, content, { mode, flag: 'wx' });
   chmodSync(temporary, mode);
   renameSync(temporary, path);
 }
@@ -196,6 +205,10 @@ function writeAtomically(path: string, content: string, mode: number) {
 export async function makeChange(change: Change, deps: MakeDeps) {
   switch (change.kind) {
     case 'github': {
+      if (!GITHUB_PATH.test(change.path))
+        throw new Error(
+          `setup: ${change.path.slice(0, 80)} is not a GitHub API path`,
+        );
       const args = ['api', '--method', change.method, change.path];
       if (change.body !== undefined) args.push('--input', '-');
       check(
@@ -226,6 +239,10 @@ export async function makeChange(change: Change, deps: MakeDeps) {
       return;
     }
     case 'command':
+      if (!COMMAND_NAME.test(change.command))
+        throw new Error(
+          `setup: ${change.command.slice(0, 80)} is not a command name or path`,
+        );
       check(
         deps.run(change.command, change.args, {
           timeoutMs: 15 * 60_000,
@@ -240,21 +257,119 @@ export async function makeChange(change: Change, deps: MakeDeps) {
   }
 }
 
-/** Commands a read-only phase may not run: they change GitHub or launchd. */
-export function writesSomething(command: string, args: readonly string[]) {
-  if (command === 'gh') return ghWrites(args);
-  if (command === 'launchctl')
-    return !['print', 'list', 'blame', 'print-disabled'].includes(
-      args[0] ?? '',
-    );
-  if (command === 'git') return ['push', 'update-ref'].includes(args[0] ?? '');
-  return false;
+/** `gh` groups whose listed verbs only read. */
+const GH_READS: Readonly<Record<string, readonly string[]>> = {
+  auth: ['status'],
+  issue: ['list', 'status', 'view'],
+  label: ['list'],
+  pr: ['checks', 'diff', 'list', 'status', 'view'],
+  release: ['list', 'view'],
+  repo: ['list', 'view'],
+  ruleset: ['check', 'list', 'view'],
+  run: ['list', 'view'],
+  search: ['code', 'commits', 'issues', 'prs', 'repos'],
+  secret: ['list'],
+  variable: ['get', 'list'],
+  workflow: ['list', 'view'],
+};
+
+/** `git` subcommands that only read, whatever their arguments. */
+const GIT_READS = new Set([
+  '--version',
+  'cat-file',
+  'describe',
+  'diff',
+  'for-each-ref',
+  'log',
+  'ls-files',
+  'ls-remote',
+  'merge-base',
+  'rev-list',
+  'rev-parse',
+  'show',
+  'status',
+  'version',
+]);
+
+/** A git command line without its leading `-C <dir>` and `-c <key=value>`. */
+function gitSubcommand(args: readonly string[]) {
+  let i = 0;
+  while (args[i] === '-C' || args[i] === '-c') i += 2;
+  return args.slice(i);
 }
 
-/** A runner that refuses every command `writesSomething` names. */
+function gitReads(args: readonly string[]) {
+  const [sub, ...rest] = gitSubcommand(args);
+  if (sub === undefined) return false;
+  if (GIT_READS.has(sub)) return true;
+  const positional = rest.filter((arg) => !arg.startsWith('-'));
+  switch (sub) {
+    case 'config':
+      return rest.some((arg) =>
+        ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(arg),
+      );
+    case 'remote':
+      return (
+        positional.length === 0 ||
+        (positional[0] === 'get-url' && positional.length === 2) ||
+        (positional[0] === 'show' && rest.includes('-n'))
+      );
+    case 'symbolic-ref':
+      // With a second name it would point the first at it.
+      return positional.length === 1 && !rest.includes('-d');
+    case 'worktree':
+      return positional[0] === 'list';
+    case 'branch':
+      return (
+        positional.length === 0 &&
+        rest.every((arg) =>
+          ['--list', '-a', '-r', '--show-current', '-v', '-vv'].includes(arg),
+        )
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a read-only phase may run a command. The tools that change what is
+ * shared beyond this process (GitHub, the refs every worktree shares, launchd
+ * and the keychain) run only in the forms listed here, so a probe may read
+ * them and nothing else; any other command is a step's own probe (`node
+ * --version`), which the plan's review keeps read-only.
+ */
+export function readsOnly(command: string, args: readonly string[]) {
+  switch (command) {
+    case 'gh': {
+      const [group, verb] = args;
+      if (group === 'api') return !ghWrites(args);
+      if (group === '--version' || group === 'version') return true;
+      return (GH_READS[group ?? ''] ?? []).includes(verb ?? '');
+    }
+    case 'git':
+      return gitReads(args);
+    case 'launchctl':
+      return ['print', 'list', 'blame', 'print-disabled'].includes(
+        args[0] ?? '',
+      );
+    case 'security':
+      // Without -w or -g, a find prints a password's attributes, not the password.
+      return (
+        (['find-generic-password', 'find-internet-password'].includes(
+          args[0] ?? '',
+        ) &&
+          !args.some((arg) => /^-[a-zA-Z]*[wg]/.test(arg))) ||
+        ['list-keychains', 'show-keychain-info'].includes(args[0] ?? '')
+      );
+    default:
+      return true;
+  }
+}
+
+/** A runner that refuses every command `readsOnly` does not take. */
 export function readOnlyRunner(run: Runner, phase: string): Runner {
   return (command, args, options) => {
-    if (writesSomething(command, args))
+    if (!readsOnly(command, args))
       throw new Error(
         `setup: ${phase} is read-only: refused ${shellLine(command, args.slice(0, 4))}`,
       );
