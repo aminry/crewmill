@@ -260,6 +260,7 @@ import type { OpenPull } from './task-idle.ts';
 import { handOffPulls } from './seat-handoff.ts';
 import {
   diagnosePulls,
+  keptPools,
   pullText,
   wakeMessage,
   type PullDiagnosis,
@@ -3795,12 +3796,17 @@ function tellDeskOfBackstops(
             byLabel: notices.runnerPoolWaitMinByLabel,
           },
           readRuns,
+          ...(notice.pools ? { known: notice.pools } : {}),
         },
         pulls ?? [],
         now,
       );
+      // What the read found is kept, so a retried line still names it.
       if (readRuns && deps.mode !== 'dry' && pulls?.length) {
         notice.runsReadAt = now.toISOString();
+        const pools = keptPools(diagnosed, now);
+        if (Object.keys(pools).length) notice.pools = pools;
+        else delete notice.pools;
         writeCosts(deps, book, now);
       }
       return diagnosed;

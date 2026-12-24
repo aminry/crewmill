@@ -18,7 +18,11 @@ import {
   type PoolWait,
 } from './runner-pools.ts';
 import type { Runner } from './runner.ts';
-import { elapsedTime, readTaskCosts } from './task-runner.ts';
+import {
+  elapsedTime,
+  readTaskCosts,
+  type BackstopPool,
+} from './task-runner.ts';
 
 /** At most this many of a session's pull requests have their runs read. */
 export const DIAGNOSED_PULLS = 3;
@@ -75,8 +79,10 @@ export function diagnosePulls(
     paths: Paths;
     run: Runner;
     limits: PoolLimits;
-    /** False reads no runs: the mover's local record only. */
+    /** False reads no runs: the mover's local record and `known` only. */
     readRuns?: boolean;
+    /** The waits an earlier read found, by `<repo>#<number>`, used when no runs are read. */
+    known?: Readonly<Record<string, BackstopPool>>;
   },
   pulls: readonly DiagnosedPull[],
   now: Date,
@@ -97,7 +103,23 @@ export function diagnosePulls(
         since: record.since,
         owner: record.owner,
       };
-    if (deps.readRuns !== false && pull.head && index < DIAGNOSED_PULLS) {
+    const kept = deps.known?.[`${pull.repo}#${pull.number}`];
+    if (deps.readRuns === false) {
+      if (kept && pull.head && kept.head === pull.head) {
+        const waitedMs = now.getTime() - Date.parse(kept.since);
+        if (Number.isFinite(waitedMs) && waitedMs >= 0)
+          found.pool = {
+            runId: 0,
+            jobId: 0,
+            job: null,
+            labels: kept.labels,
+            waitedMs,
+            total: kept.total,
+            free: kept.free,
+            ...(kept.orgUnreadable ? { orgUnreadable: true as const } : {}),
+          };
+      }
+    } else if (pull.head && index < DIAGNOSED_PULLS) {
       let waits: PoolWait[] | null;
       try {
         waits = headPoolWaits(deps.run, pull.repo, pull.head, now, deps.limits);
@@ -155,6 +177,32 @@ export function wakeMessage(
     ? steps.join(' ')
     : 'You have no open pull request.';
   return `CHECK-IN: your elapsed-time check-in on issue ${issue} has no answer in your handover yet. ${work} ${reply(session)}`;
+}
+
+/** The waits a read found, to keep on the check-in record for its retries. */
+export function keptPools(
+  facts: readonly PullDiagnosis[],
+  now: Date,
+): Record<string, BackstopPool> {
+  return Object.fromEntries(
+    facts.flatMap(({ pull, pool }) =>
+      pool && pull.head
+        ? [
+            [
+              `${pull.repo}#${pull.number}`,
+              {
+                head: pull.head,
+                since: new Date(now.getTime() - pool.waitedMs).toISOString(),
+                labels: pool.labels.slice(0, 20).map((one) => one.slice(0, 64)),
+                total: pool.total,
+                free: pool.free,
+                ...(pool.orgUnreadable ? { orgUnreadable: true as const } : {}),
+              },
+            ],
+          ]
+        : [],
+    ),
+  );
 }
 
 /**

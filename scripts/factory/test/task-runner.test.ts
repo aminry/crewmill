@@ -10173,27 +10173,41 @@ describe('the soft cost limit', () => {
       }
     });
 
-    test('a wake that is never delivered gives way to the desk after two reply waits (rule 6)', () => {
+    test('a wake that is never delivered gives way to the desk after two reply waits, and every try keeps the pool wait (rule 6)', () => {
       const { t, at, desk, live } = moving();
+      const listed = runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
       live.status = 'idle';
       at(NOW);
       const run = t.deps.run;
-      t.deps.run = (command, args, options) =>
-        command === 'paseo' &&
-        args[0] === 'send' &&
-        args.some((arg) => arg.startsWith('CHECK-IN:'))
-          ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
-          : run(command, args, options);
+      const tried: string[] = [];
+      t.deps.run = (command, args, options) => {
+        const wake = args.find((arg) => arg.startsWith('CHECK-IN:'));
+        if (command === 'paseo' && args[0] === 'send' && wake) {
+          tried.push(wake);
+          return { code: 1, stdout: '', stderr: 'temporarily unavailable' };
+        }
+        return run(command, args, options);
+      };
       at('2026-12-10T10:10:00Z');
       expect(kept(t.home).backstops?.[OLD]?.wakeTriedAt).toBe(
         '2026-12-10T10:10:00.000Z',
       );
       at('2026-12-10T10:20:00Z');
       expect(desk()).toEqual([]);
+      // The retried wake still names the wait, read only once.
+      expect(tried).toHaveLength(2);
+      expect(tried[0]).toContain(
+        "waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free, which is the pool's wait, not yours.",
+      );
+      expect(tried[1]).toContain(
+        "waiting 53 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free, which is the pool's wait, not yours.",
+      );
+      expect(listed()).toBe(1);
       at('2026-12-10T10:30:00Z');
       expect(desk()).toEqual([
-        'BLOCKED: backend-a on issue 4099 has run for 3h 30m. Status: no handover reply yet. Session idle, and a wake could not be delivered. Pull requests: #4007 (draft, head d69d133); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+        'BLOCKED: backend-a on issue 4099 has run for 3h 30m. Status: no handover reply yet. Session idle, and a wake could not be delivered. Pull requests: #4007 (draft, head d69d133, waiting 63 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
       ]);
+      expect(listed()).toBe(1);
       expect(silentSessions(t.home)).toEqual(new Set([OLD]));
       at('2026-12-10T10:40:00Z');
       expect(desk()).toHaveLength(1);
@@ -10227,15 +10241,35 @@ describe('the soft cost limit', () => {
         at(NOW);
         const run = t.deps.run;
         // The desk cannot be reached, so each pass tries the line again.
-        t.deps.run = (command, args, options) =>
-          command === 'paseo' && args[0] === 'send' && args[1] === LEAD
-            ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
-            : run(command, args, options);
+        const tries: string[] = [];
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'send' && args[1] === LEAD) {
+            tries.push(args.join(' '));
+            return { code: 1, stdout: '', stderr: 'temporarily unavailable' };
+          }
+          return run(command, args, options);
+        };
         at('2026-12-10T10:10:00Z');
         expect(listed()).toBe(1);
         for (const time of ['10:20', '10:30', '10:40', '10:50'])
           at(`2026-12-10T${time}:00Z`);
         expect(listed()).toBe(2);
+        // A retried line keeps the wait its read found, counted to its time.
+        if (digest === 0) {
+          expect(tries.length).toBeGreaterThan(1);
+          expect(tries.at(-1)).toContain(
+            'waiting 83 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free',
+          );
+        }
+        expect(kept(t.home).backstops?.[OLD]?.pools).toEqual({
+          [`${PRODUCT_REPO}#4007`]: {
+            head,
+            since: '2026-12-10T09:27:00.000Z',
+            labels: ['self-hosted', 'shop-fleet-light'],
+            total: 2,
+            free: 0,
+          },
+        });
       }
     });
 

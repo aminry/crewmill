@@ -866,6 +866,22 @@ export interface TaskBackstop {
   wakeTriedAt?: string;
   /** When the diagnosis last read the heads' runs: once before the wake and once after it. */
   runsReadAt?: string;
+  /**
+   * The longest capacity wait that read found per pull request
+   * (`<repo>#<number>`), so a retried wake or desk line keeps it.
+   */
+  pools?: Record<string, BackstopPool>;
+}
+
+/** A head's capacity wait as the check-in last read it: since when, on which pool, how full. */
+export interface BackstopPool {
+  head: string;
+  /** When the job was queued, so its wait is counted to the time of the line. */
+  since: string;
+  labels: string[];
+  total: number;
+  free: number;
+  orgUnreadable?: true;
 }
 
 export interface TaskHardStop extends TaskBackstop {
@@ -988,6 +1004,7 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.silentAt !== undefined && !time(notice.silentAt)) ||
         (notice.wakeTriedAt !== undefined && !time(notice.wakeTriedAt)) ||
         (notice.runsReadAt !== undefined && !time(notice.runsReadAt)) ||
+        (notice.pools !== undefined && !backstopPools(notice.pools)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&
@@ -1132,6 +1149,30 @@ export function medianOfSorted(values: number[]): number {
 export const backstopHeadKey = (key: string) =>
   /^[A-Za-z0-9][\w.-]{0,99}\/[A-Za-z0-9][\w.-]{0,99}#[1-9]\d{0,6}$/.test(key) &&
   !key.includes('..');
+
+function backstopPools(pools: unknown): boolean {
+  if (!isRecord(pools)) return false;
+  const entries = Object.entries(pools);
+  return (
+    entries.length <= 20 &&
+    entries.every(
+      ([key, pool]) =>
+        backstopHeadKey(key) &&
+        isRecord(pool) &&
+        typeof pool.head === 'string' &&
+        /^[0-9a-f]{40}$/.test(pool.head) &&
+        time(pool.since) &&
+        Array.isArray(pool.labels) &&
+        pool.labels.length <= 20 &&
+        pool.labels.every(
+          (label) => typeof label === 'string' && label.length <= 64,
+        ) &&
+        count(pool.total) &&
+        count(pool.free) &&
+        (pool.orgUnreadable === undefined || pool.orgUnreadable === true),
+    )
+  );
+}
 
 function backstopHeads(heads: unknown): boolean {
   if (!isRecord(heads)) return false;
