@@ -7,6 +7,7 @@
 // does not hold. Anything unread or unclear counts as work to do.
 import { issueCommentsRest } from './collectors/github.ts';
 import { latestCheck, type CheckRun } from './factory-merge.ts';
+import { QUEUED_LABEL } from './factory-queue.ts';
 import type { SubjectState } from './fold.ts';
 import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
@@ -105,12 +106,19 @@ const object = (run: Runner, endpoint: string) => {
   return JSON.parse(read.stdout) as Record<string, unknown>;
 };
 
-/** A factory pull request's facts, read now; throws when GitHub cannot be read. */
-function factoryFacts(
+/**
+ * A factory pull request's labels, mergeability and required checks on its
+ * head, read now; null unless GitHub still has that head. Throws when GitHub
+ * cannot be read.
+ */
+function factoryLive(
   run: Runner,
   pull: LivePull & { head: string },
-  reviewPending: boolean,
-): PullFacts | null {
+): {
+  labels: string[];
+  mergeable: unknown;
+  checks: NonNullable<PullFacts['checks']>;
+} | null {
   const { repo, number, head } = pull;
   const live = object(run, `repos/${repo}/pulls/${number}`);
   if (
@@ -119,7 +127,7 @@ function factoryFacts(
     !FACTORY.requiredChecks.length
   )
     return null;
-  let checks: PullFacts['checks'] = 'success';
+  let checks: NonNullable<PullFacts['checks']> = 'success';
   for (const check of FACTORY.requiredChecks) {
     const { check_runs: runs } = object(
       run,
@@ -135,11 +143,27 @@ function factoryFacts(
     if (latest?.status !== 'completed') checks = 'pending';
   }
   return {
-    draft: pull.draft,
     labels: live.labels.map((label) =>
       String((label as { name?: unknown } | null)?.name),
     ),
+    mergeable: live.mergeable,
     checks,
+  };
+}
+
+/** A factory pull request's facts, read now; throws when GitHub cannot be read. */
+function factoryFacts(
+  run: Runner,
+  pull: LivePull & { head: string },
+  reviewPending: boolean,
+): PullFacts | null {
+  const { repo, number, head } = pull;
+  const live = factoryLive(run, pull);
+  if (!live) return null;
+  return {
+    draft: pull.draft,
+    labels: live.labels,
+    checks: live.checks,
     changes: reviewsOnHead(
       number,
       head,
@@ -208,4 +232,58 @@ export function sessionWait(
     );
   }
   return waits.length ? waits.join(', ') : null;
+}
+
+/**
+ * What one of the pull requests waits on the factory for, or null: it is in
+ * the merge queue, the checks on its current head are queued or running, or a
+ * final review of that head is queued or running. Unlike `sessionWait`, one
+ * such pull request is enough and nothing else counts, since the long-task
+ * check-in asks only whether the factory or CI holds the session's work
+ * (issue 54). Each wait keeps its own limit and notice, so one past its limit
+ * still counts here. A pull request whose facts cannot be read, or a factory
+ * head that conflicts with its base, waits on nothing. Product facts are the
+ * collected state's; a factory pull request is read from GitHub only when no
+ * cheaper fact already answers.
+ */
+export function factoryWait(
+  input: Pick<WaitInput, 'run' | 'subjects' | 'reviews'>,
+  pulls: readonly LivePull[],
+): string | null {
+  const named = (pull: LivePull, why: string) =>
+    `${pull.repo === PRODUCT.repo ? '' : 'factory '}#${pull.number} is ${why}`;
+  const live: (LivePull & { head: string })[] = [];
+  for (const pull of pulls) {
+    const { repo, number, head } = pull;
+    if (!head) continue;
+    if (pendingFinalReviews(input.reviews, repo, number, head).size > 0)
+      return named(pull, 'in review');
+    if (repo !== PRODUCT.repo) {
+      live.push({ ...pull, head });
+      continue;
+    }
+    const subject = input.subjects[`pr:${number}`];
+    if (!subject || subject.sha !== head) continue;
+    if (
+      subject.state === 'queued' ||
+      names(subject.fields.labels).includes(QUEUED_LABEL)
+    )
+      return named(pull, 'in the merge queue');
+    if (subject.fields.ci === 'pending') return named(pull, 'running checks');
+  }
+  for (const pull of live) {
+    let facts: ReturnType<typeof factoryLive>;
+    try {
+      facts = factoryLive(input.run, pull);
+    } catch {
+      continue;
+    }
+    // A conflicting head gets no CI run at all (GitHub runs no
+    // `pull_request` workflow on it), so a check not reported is no wait.
+    if (!facts || facts.mergeable === false) continue;
+    if (facts.labels.includes(QUEUED_LABEL))
+      return named(pull, 'in the merge queue');
+    if (facts.checks === 'pending') return named(pull, 'running checks');
+  }
+  return null;
 }
