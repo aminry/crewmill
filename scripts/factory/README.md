@@ -1246,7 +1246,26 @@ A run is green only when it succeeded and its evidence job did, so a skipped dup
 A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag is also read, as a `release` run for its commit, by the same rule as the safety net's: its commit in the base's first-parent history (`git rev-list --first-parent`) at or after the newest commit any other listed full run tested, and every lane the newest green safety net passed.
 That costs one more Actions read a tick, one git call, and two job-list reads per candidate.
 A red, cancelled or running release run is not read, so it neither turns main red nor clears it, and anything unreadable counts nothing.
-Failed browser tests come from the run's `full-run-test-report` artifact (`full-run-tests.json`), test by test; a pass on retry is not a failure.
+Failed browser tests come from the run's per-test report, test by test; a pass on retry is not a failure.
+A project that keeps the report in its own storage declares a reader for it, the [`full-run-report` hook](contract/README.md#full-run-report-v1):
+
+```yaml
+ops:
+  fullRunReport:
+    id: full-run-report
+    source: product
+    entrypoint: scripts/ops/full-run-report.mjs # prints the report of the run ID it is given
+```
+
+Main health runs the reader with the run ID first, and reads the run's `full-run-test-report` artifact (`full-run-tests.json`) only when the reader fails or prints something that is not a report, so a report is read even when its artifact upload failed (for example on a full artifact storage quota).
+Without the reader the artifact is the only source, as before.
+The reader runs from the reviewed product checkout with the installation's environment and the run ID as its only argument, never with input from a pull request, for at most 30 seconds a run and 60 seconds a tick; after a timeout it is not run again in that tick.
+Its output is checked against the same report format as the artifact's and the same 2 MB limit.
+With the reader declared every full run has a report, so a run that neither source gives one for is `report unreadable`, with the reason in fixed words (such as `reader exited 1; artifact absent`, never the reader's output).
+A failed run then counts as red with what its log and steps show, and its unread jobs are not a coverage gap, so it pauses no starts; a successful run neither clears nor extends a red.
+Either is read again on later ticks for a day.
+The standing issue lists such runs under "Unreadable reports", and `crewmill status` names the latest one.
+Main push runs and queue drafts read the artifact alone.
 The reader keeps the tests from available reports even when some jobs did not finish or their evidence is unreadable, and records their unexplained job names.
 Unit suite failures come from the `MAIN_SAFETY_SPECS` line of the evidence job's log, which also stands in for a run without the artifact.
 
@@ -1256,6 +1275,7 @@ Health turns red when any of these holds:
 - more than five distinct unquarantined failed tests since the last green run plus distinct active `main-red` quarantine entries;
 - a budget or coverage step failed;
 - a full run has unexplained job coverage, including an older partial record still missing its job list;
+- a red full run's report is unreadable from the project's reader and the artifact (`report unreadable`);
 - there has been no green full run for 24 hours;
 - a test failed every try on a main push run (`sources.push`);
 - a test failed in the queue drafts of two unrelated pull requests (`sources.queue`).
@@ -1310,6 +1330,7 @@ While red:
 
 The start pause applies only when a budget or coverage check fails, a job's test evidence remains unexplained, or the count of distinct unquarantined failing tests plus distinct active `main-red` quarantine entries exceeds five.
 Unexplained jobs are a coverage gap even when every recorded test failure is quarantined.
+A run whose report is unreadable adds no coverage gap: its budget and coverage steps and the tests its log names still count.
 The optional [`test-areas` hook](contract/README.md#test-areas-v1) maps failing and active `main-red` quarantined test files and unread job names to areas and maps their issue labels to starts, including via path patterns.
 Only tasks whose known areas overlap the affected areas, and tasks with unknown areas, are paused.
 A failed explicit check, an unmapped failing test, an unread job without a complete area mapping, or an absent or unreadable hook gives a whole-project pause.

@@ -113,6 +113,11 @@ export interface RunRecord extends FullRun {
   infraJobs?: string[];
   /** Evidence is not yet readable or a retry is pending: read the run again. */
   unread?: boolean;
+  /**
+   * Why no source gave the report the project keeps (`ops.fullRunReport`,
+   * then the artifact): its unread jobs are no coverage gap.
+   */
+  reportUnreadable?: string;
 }
 
 export interface Quarantined {
@@ -407,15 +412,22 @@ const byStart = (
 ) => Date.parse(a.created) - Date.parse(b.created) || a.id - b.id;
 
 /** The reader's unread jobs are unresolved coverage, even when the tests it
- * did read are quarantined. Older partial records may have no job names. */
+ * did read are quarantined. Older partial records may have no job names. A
+ * run whose report no source gave is unreadable instead (issue 40): what its
+ * jobs cannot say is not a gap in the project's coverage. */
 function coverageGaps(streak: readonly RunRecord[]) {
+  const read = streak.filter((run) => run.reportUnreadable === undefined);
   return {
-    jobs: [...new Set(streak.flatMap((run) => run.unreadJobs ?? []))].sort(),
-    unknown: streak.some(
+    jobs: [...new Set(read.flatMap((run) => run.unreadJobs ?? []))].sort(),
+    unknown: read.some(
       (run) => run.whole === false && run.unreadJobs === undefined,
     ),
   };
 }
+
+/** The red runs whose report no source gave, oldest first. */
+const unreadableReports = (streak: readonly RunRecord[]) =>
+  streak.filter((run) => run.reportUnreadable !== undefined);
 
 /**
  * Whether a queue draft's changed path can bear on the test: a path in one of
@@ -725,6 +737,9 @@ export function evaluate(
     );
   if (gaps.unknown)
     reasons.push('coverage gap: partial run without a job list');
+  const unreadable = unreadableReports(streak).length;
+  if (unreadable)
+    reasons.push(`report unreadable: ${plural(unreadable, 'full run')}`);
   const hours = hoursSince(since, now);
   if (hours !== null && hours >= RED_AFTER_H)
     reasons.push(`no green full run for ${RED_AFTER_H} h or more`);
@@ -1003,6 +1018,17 @@ export function standingBody(
               `- ${safeJobName(job) ? code(job) : 'Unread job with an invalid name'}: ${links(health.streak.filter((run) => run.unreadJobs?.includes(job)).map(({ id }) => id))}`,
           ),
           ...(gaps.unknown ? ['- Older partial run with no job list.'] : []),
+        ]
+      : []),
+    ...(unreadableReports(health.streak).length
+      ? [
+          '',
+          '### Unreadable reports',
+          '',
+          ...rows(
+            [...unreadableReports(health.streak)].reverse(),
+            (run) => `- ${link(run.id)}: ${code(run.reportUnreadable!)}`,
+          ),
         ]
       : []),
     '',
@@ -1502,10 +1528,20 @@ function latestInfra(records: readonly RunRecord[]): string | undefined {
   return `run ${latest.id}: ignored as infra: ${latest.infraJobs.map(code).join(', ')}`;
 }
 
+/** The latest observed full run, when no source gave its report. */
+function latestUnreadable(records: readonly RunRecord[]): string | undefined {
+  const latest = [...records].sort(byStart).at(-1);
+  const reason = latest?.reportUnreadable;
+  return reason === undefined
+    ? undefined
+    : `run ${latest!.id}: report unreadable (${code(reason)})`;
+}
+
 /** `crewmill status`: the health, the hours since green and whether starts are paused. */
 export function mainHealthLine(root: string, now: Date): string {
   const state = readHealth(root);
   const infra = state && latestInfra(state.records);
+  const unreadable = state && latestUnreadable(state.records);
   if (existsSync(offFile(root)))
     return [
       'Main health: off (main-health.off); new product task starts are not paused',
@@ -1529,6 +1565,7 @@ export function mainHealthLine(root: string, now: Date): string {
       : 'new product task starts are not paused',
     ...(state.standing?.open ? [`issue #${state.standing.number}`] : []),
     ...(infra ? [infra] : []),
+    ...(unreadable ? [unreadable] : []),
   ].join('; ');
 }
 

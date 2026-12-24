@@ -23,6 +23,7 @@ import {
   type SignalRecord,
   type SignalRun,
 } from './main-health.ts';
+import type { ReportReader } from './main-health-report.ts';
 import type { MainHealthSources } from './project-types.ts';
 import {
   actionData,
@@ -305,6 +306,8 @@ export function healthGitHub(
   now: Date,
   /** The Actions budget verdict on a run (actions-budget.ts). */
   budget?: (id: number) => Judgement | null,
+  /** The project's reader of a full run's report (`ops.fullRunReport`). */
+  readReport?: ReportReader,
 ): HealthGitHub {
   const { repo, base } = project;
   const read = (args: string[]) => run('gh', args, { timeoutMs: 20_000 });
@@ -349,11 +352,15 @@ export function healthGitHub(
   }
 
   /**
-   * The report's failures: undefined when the run has none, null to try again.
-   * `tests: null` is a report that is there and cannot be used: the log line
-   * stands in, and the run is not whole.
+   * The run's report artifact, or why it gave none: `retry` when GitHub could
+   * not say, `none` when the run has none, else one that is there and cannot
+   * be used.
    */
-  function report(id: number): BrowserReport | null | undefined {
+  function artifactReport(
+    id: number,
+  ):
+    | { report: BrowserReport }
+    | { reason: string; kind: 'retry' | 'none' | 'unusable' } {
     const listed = api<{
       artifacts: {
         name: string;
@@ -361,14 +368,14 @@ export function healthGitHub(
         size_in_bytes: number;
       }[];
     }>([`repos/${repo}/actions/runs/${id}/artifacts?name=${REPORT_ARTIFACT}`]);
-    if (!Array.isArray(listed?.artifacts)) return null;
+    if (!Array.isArray(listed?.artifacts))
+      return { reason: 'list unreadable', kind: 'retry' };
     const artifact = listed.artifacts.find(
       (one) => one.name === REPORT_ARTIFACT && !one.expired,
     );
-    if (!artifact) return undefined;
-    // Too big to read: the log line stands in, and the run is not whole.
+    if (!artifact) return { reason: 'absent', kind: 'none' };
     if (artifact.size_in_bytes > MAX_REPORT_BYTES)
-      return { tests: null, whole: false };
+      return { reason: 'too large', kind: 'unusable' };
     const dir = mkdtempSync(join(tmpdir(), 'factory-main-health-'));
     try {
       const got = read([
@@ -382,19 +389,48 @@ export function healthGitHub(
         '-D',
         dir,
       ]);
-      if (got.code !== 0) return null;
-      // A report that is there and cannot be read hides browser failures.
-      return (
-        reportListed(readFileSync(join(dir, REPORT_FILE), 'utf8')) ?? {
-          tests: null,
-          whole: false,
-        }
-      );
+      if (got.code !== 0) return { reason: 'download failed', kind: 'retry' };
+      const report = reportListed(readFileSync(join(dir, REPORT_FILE), 'utf8'));
+      return report ? { report } : { reason: 'malformed', kind: 'unusable' };
     } catch {
-      return { tests: null, whole: false };
+      return { reason: 'malformed', kind: 'unusable' };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * The report's failures: undefined when the run has none, null to try again.
+   * `tests: null` is a report that is there and cannot be used: the log line
+   * stands in, and the run is not whole.
+   */
+  function report(id: number): BrowserReport | null | undefined {
+    const got = artifactReport(id);
+    if ('report' in got) return got.report;
+    if (got.kind === 'retry') return null;
+    if (got.kind === 'none') return undefined;
+    return { tests: null, whole: false };
+  }
+
+  /**
+   * A full run's report: from the project's reader when it declares one, else
+   * or then from the artifact. With a reader declared every full run has a
+   * report, so one that neither source gives is unreadable, with the reasons.
+   */
+  function fullReport(
+    id: number,
+  ): { browser: BrowserReport | null | undefined } | { unreadable: string } {
+    if (!readReport) return { browser: report(id) };
+    const answer = readReport(id);
+    let reader: string;
+    if ('text' in answer) {
+      const listed = reportListed(answer.text);
+      if (listed) return { browser: listed };
+      reader = 'output malformed';
+    } else reader = answer.reason;
+    const artifact = artifactReport(id);
+    if ('report' in artifact) return { browser: artifact.report };
+    return { unreadable: `reader ${reader}; artifact ${artifact.reason}` };
   }
 
   function recordOne(full: FullRun, context?: RecordContext): RunRecord | null {
@@ -432,7 +468,20 @@ export function healthGitHub(
     const success = full.conclusion === 'success' && currentAttempt;
     if (success && evidence?.conclusion !== 'success')
       return { ...empty, verdict: 'skip' };
-    const browser = report(full.id);
+    const age = now.getTime() - Date.parse(full.updated);
+    const read = fullReport(full.id);
+    // No source gave the report the project keeps: a successful run neither
+    // clears nor holds a red, and a failed one is judged on its log and steps
+    // without counting its unread jobs as a coverage gap. Both are read again
+    // for a day.
+    const reportUnreadable = 'unreadable' in read ? read.unreadable : undefined;
+    const unreadableFields = reportUnreadable
+      ? { reportUnreadable, ...(age < LOG_WAIT_MS ? { unread: true } : {}) }
+      : {};
+    if (success && reportUnreadable)
+      return { ...empty, verdict: 'skip', ...unreadableFields };
+    const browser =
+      'browser' in read ? read.browser : { tests: null, whole: false };
     if (success && browser === null) return null;
     const published = browser?.evidence;
     const metadata =
@@ -469,7 +518,6 @@ export function healthGitHub(
     );
     const infraJobs = [...infra];
     const infraFields = infraJobs.length ? { infraJobs } : {};
-    const age = now.getTime() - Date.parse(full.updated);
     const retryAttemptInProgress =
       published !== null &&
       published !== undefined &&
@@ -633,6 +681,7 @@ export function healthGitHub(
       whole,
       unreadJobs: [...unreadJobs],
       ...(unread ? { unread: true } : {}),
+      ...unreadableFields,
     };
   }
 

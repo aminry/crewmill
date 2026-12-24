@@ -56,6 +56,7 @@ export default {
       await import('../main-safety.ts');
     const { readTestAreas } = await import('../main-health-areas.ts');
     const { healthGitHub } = await import('../main-health-github.ts');
+    const { fullRunReader } = await import('../main-health-report.ts');
     const { budgetIncidentLines, consequenceOf, holdRun, judgeRun } =
       await import('../actions-budget.ts');
     const { acknowledged } = await import('../watch-acks.ts');
@@ -644,6 +645,13 @@ export default {
                 MAIN_HEALTH,
                 new Date(),
                 (id) => judgeRun(budgetDeps(new Date()), id),
+                OPS_HOOKS.fullRunReport
+                  ? fullRunReader(OPS_HOOKS.fullRunReport, opsCheckout, {
+                      // Like the probes: it reads the project's own storage.
+                      env: process.env,
+                      factoryHome: paths.root,
+                    })
+                  : undefined,
               ),
               labels: {
                 mainRed: MAIN_RED_LABEL,

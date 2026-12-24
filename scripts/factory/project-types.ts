@@ -598,6 +598,8 @@ export interface ProjectFile {
     queueGate?: OpsHook;
     /** Maps failing test files and issue labels to areas for main-health pauses. */
     testAreas?: OpsHook;
+    /** Prints a full run's per-test report for main health, before the artifact. */
+    fullRunReport?: OpsHook;
   };
 }
 
