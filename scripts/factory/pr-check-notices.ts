@@ -1142,7 +1142,34 @@ export function prCheckNotices(deps: Deps): boolean {
 }
 
 /**
- * Whether the Draft checks passed on the pull request's head. The check
+ * The checks a pull request of the project's own repository runs: the Draft
+ * checks, or Factory CI where the project's repository is the factory's,
+ * whose pull requests run no Draft workflow.
+ */
+const ownChecks = () =>
+  sharedRepository() ? repositories[1]! : repositories[0]!;
+
+/**
+ * What the check notice last told the owner of this head of one of the
+ * project's own pull requests, with no read: undefined when it told nothing
+ * for this head, or its record is damaged.
+ */
+export function deliveredResult(
+  stateFile: string,
+  number: number,
+  head: string,
+): Result | undefined {
+  try {
+    const delivery = readDeliveries(stateFile)[`${PRODUCT.repo}#${number}`];
+    return delivery?.head === head ? delivery.result : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the Draft checks (Factory CI in the factory's own repository)
+ * passed on the pull request's head. The check
  * notice's record answers first with no GitHub read, but it holds a result
  * only for a pull request with a live owner it told; any other head is read:
  * its Draft runs, then the jobs of the newest finished one (two requests). A
@@ -1157,15 +1184,9 @@ export function draftChecksGreen(
   pull: { number: number; headRefOid: string; headRefName: string },
   settings: CheckRequestSettings | null = CHECK_REQUEST,
 ): boolean {
-  const config = repositories[0]!;
-  let delivery: Delivery | undefined;
-  try {
-    delivery = readDeliveries(stateFile)[`${config.repo}#${pull.number}`];
-  } catch {
-    // A damaged record answers nothing: the head is read instead.
-  }
-  if (delivery?.head === pull.headRefOid && delivery.result !== undefined)
-    return delivery.result === 'green';
+  const config = ownChecks();
+  const delivered = deliveredResult(stateFile, pull.number, pull.headRefOid);
+  if (delivered !== undefined) return delivered === 'green';
   try {
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
