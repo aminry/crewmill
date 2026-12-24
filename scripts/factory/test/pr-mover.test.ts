@@ -1,9 +1,10 @@
 // pr-mover (issue 3), build step 1: the factory asks a settled draft's owed
 // review itself, writes the Self-check head line where rule 1 allows, and
 // otherwise tells the owner once per head what is missing.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { beforeEach, describe, expect, test } from 'vitest';
 import { parse, stringify } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
@@ -450,6 +451,11 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
     settle(t);
     t.pass();
     expect(t.asks).toEqual(['5 a']);
+    // The stale line is replaced by this head, in one write.
+    expect(t.writes).toEqual(['5']);
+    expect(t.bodies.get(5)).toBe(
+      stale.replace(`Head: ${sha('b')}`, `Head: ${HEAD}`),
+    );
 
     const moved = world();
     moved.bodies.set(6, stale);
@@ -490,6 +496,41 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
     expect(t.asks).toEqual(['5 a']);
     expect(record(5)!.state).toBe('in-review');
   });
+
+  test.each([
+    [
+      'no head line',
+      false,
+      (body: string) => body.replace(`Head: ${HEAD}\n`, ''),
+    ],
+    [
+      'an earlier head with only base merges since',
+      true,
+      (body: string) => body.replace(`Head: ${HEAD}`, `Head: ${sha('b')}`),
+    ],
+  ])(
+    'with %s and an item not filled in, the body is not written and the owner is told once',
+    (_case, samePatch, stale) => {
+      const t = world();
+      t.samePatch = samePatch;
+      t.bodies.set(
+        5,
+        stale(complete(['g5'])).replace(
+          '- g5-caps: checked',
+          '- g5-caps: <what you checked>',
+        ),
+      );
+      seed({ number: 5 });
+      settle(t);
+      expect(t.pass()).toEqual([
+        `ACTION review-self-check pr:5 g5:${HEAD} head-line,g5-caps`,
+      ]);
+      t.pass();
+      expect(t.writes).toEqual([]);
+      expect(t.asks).toEqual([]);
+      expect(record(5)!.actions.map((one) => one.kind)).toEqual(['tell']);
+    },
+  );
 
   test("a head line it could not write is the owner's, said once and not tried again", () => {
     const t = world();
@@ -602,6 +643,46 @@ describe('pr-mover.json', () => {
       [3, 1],
     ]);
     expect(Object.values(file.hours)).toEqual([{ passes: 2, requests: 3 }]);
+  });
+
+  test('a pass that finds another holding the lock skips, and changes nothing', async () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5 });
+    settle(t);
+    const file = join(paths.root, 'pr-mover.json');
+    const before = readFileSync(file, 'utf8');
+    // Another process holds the lock for longer than a pass waits for it.
+    const lockUrl = pathToFileURL(join(import.meta.dirname, '../lock.ts'));
+    const holder = spawn(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--input-type=module',
+        '--eval',
+        `import { withLock } from ${JSON.stringify(lockUrl.href)};
+withLock(${JSON.stringify(join(paths.root, 'pr-mover.lock'))}, () => {
+  console.log('held');
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000);
+});`,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.stdout.on('data', (chunk) => {
+          if (String(chunk).includes('held')) resolve();
+        });
+        holder.on('exit', () => reject(new Error('the holder ended')));
+      });
+      expect(t.pass()).toEqual([]);
+    } finally {
+      holder.kill();
+    }
+    expect(t.out).toContain('pr-mover: another pass holds the lock; skipped');
+    expect(t.asks).toEqual([]);
+    expect(t.rows).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe(before);
   });
 
   test('a damaged file starts again from the facts without asking a review twice', () => {
