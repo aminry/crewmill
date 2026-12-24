@@ -1,5 +1,6 @@
 // `crewmill onboard` and `crewmill offboard`: put a GitHub project under a factory
-// installation on this Mac, or take it out again. The guide is docs/onboarding.md.
+// installation on this Mac, or take it out again. The guide is
+// docs/guides/onboarding.md.
 //
 //   crewmill onboard <owner/repo> --join <installation> [--id <id>] [--lead <session>] [options]
 //       the project joins an installation that already runs: it is cloned into

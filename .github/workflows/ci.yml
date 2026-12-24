@@ -116,9 +116,9 @@ jobs:
   # pull request gets no secret, and only while the repository variable
   # FACTORY_CONTRACT_CI is not `off` and FACTORY_CONTRACT_PROJECTS is not
   # exactly `[]`. Either switch skips the job once an installation runs the
-  # suites (README, "Contract runs on the installation"): the merge queue takes
-  # this job's success in place of the installation's `Contract runs` status,
-  # so an empty list must never pass it.
+  # suites (docs/contributing/ci.md, "Contract runs on the installation"): the
+  # merge queue takes this job's success in place of the installation's
+  # `Contract runs` status, so an empty list must never pass it.
   contract-projects:
     name: Contract projects
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FACTORY_CONTRACT_CI != 'off' && vars.FACTORY_CONTRACT_PROJECTS != '[]'

@@ -43,7 +43,7 @@ A guessed timestamp once put the sequence of events out of order.
 
 ## Let the factory judge merge eligibility
 
-A factory PR lands when its exact head meets the checks and review rules in the [factory README](../../README.md#landing-this-repository).
+A factory PR lands when its exact head meets the checks and review rules in [Landing a factory pull request](../contributing/landing.md).
 With the merge queue on, the merge job admits it to Mergify's queue, which tests it on top of main, so the head need not contain current main; with the queue off, it must.
 When you merge main, compare the patches before asking reviewers to repeat their verdicts.
 Only the merge job posts queue commands, each as a whole comment, since Mergify ignores one with prose around it.
