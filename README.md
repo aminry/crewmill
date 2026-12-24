@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>An AI software factory for your GitHub repository.</strong><br>
+  <strong>An AI engineering crew for your GitHub repository.</strong><br>
   Crewmill keeps a team of AI coding agents working through your issues, reviews every change, lands what passes and tells you only what needs a human.
 </p>
 
@@ -16,7 +16,7 @@
 
 ## What it is
 
-Crewmill is a software factory you run on a Mac against your own repository.
+Crewmill is an agent factory you run on a Mac against your own repository.
 You describe how your project wants to be run in one file, `.factory/project.yml`.
 The factory then picks up the repository's issues, gives each one to a fresh agent session, has the pull request reviewed by the gates your policy requires, lands it through a merge queue, and watches the base branch afterwards.
 
