@@ -306,6 +306,7 @@ test('only the kinds in the table are ever sent', () => {
     'review-self-check': 'owner',
     'pr-deadline': 'owner',
     'pr-unrouted': 'lead',
+    'merge-base': 'owner',
     'train-green-unmerged': 'owner',
     'train-red': 'owner',
     'train-stalled': 'owner',
@@ -1446,6 +1447,27 @@ test('a routed fix no seat could take goes to the lead once per head, cause and 
   );
   expect(t.send([`ACTION pr-unrouted pr:1585 g6:${head} other`], 31)).toEqual(
     [],
+  );
+});
+
+test('an approved pull request conflicting past its limit tells its live builder owner once per head to merge the base, with the paths, and nobody else', () => {
+  // pr-mover.ts, approved-dirty (issue 3, build step 4). A pull request no
+  // live builder owns goes to a seat through the hand-off passes instead.
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = (number: number, files: string) =>
+    `ACTION merge-base pr:${number} ${head}:${files} 15`;
+  const lines = [line(1585, 'src/app.ts,docs/a.md'), line(7, ''), line(8, '')];
+  expect(t.send(lines, 0)).toEqual([line(1585, 'src/app.ts,docs/a.md')]);
+  expect(t.send(lines, 30)).toEqual([]);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(t.sends[0]![2]).toContain(
+    `#1585 was approved at aaaaaaaaa and has conflicted with ${PRODUCT.base} for 15 min. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, and push: a clean merge keeps the approvals, and otherwise the factory asks the re-review of the merge once its checks pass. Conflicting files include src/app.ts, docs/a.md.`,
+  );
+  const unlisted = setup();
+  unlisted.send([line(1585, '')], 0);
+  expect(unlisted.sends[0]![2]).toContain(
+    'Could not list the conflicting files.',
   );
 });
 

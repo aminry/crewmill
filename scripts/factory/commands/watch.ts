@@ -539,8 +539,6 @@ export default {
         const out = (line: string) =>
           process.stdout.write(`${new Date().toISOString()} ${line}\n`);
         return {
-          lead: roster?.lead,
-          sessions: () => listedSessions(realRunner),
           recover: recoverPull(
             paths,
             realRunner,
@@ -586,6 +584,8 @@ export default {
                 return { code, out, err };
               },
               reviews: () => readAllReviews(paths),
+              sessions: () => listedSessions(realRunner),
+              lead: readRoster()?.lead,
               delivered: (number, head) =>
                 deliveredResult(
                   join(paths.root, 'pr-check-notices.json'),

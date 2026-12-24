@@ -336,6 +336,8 @@ const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
   'no-issue':
     'it links no open issue of a builder area, so no seat can take it: link one, fix it, or close it',
 };
+const MERGE_BASE =
+  /^ACTION merge-base pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w./,-]*) (\d+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
 /**
  * An alert the watch observed but held back this pass (a stale collector
@@ -520,6 +522,15 @@ function addressees(
         ? `run crewmill review '${PRODUCT.repo}#${number}' --checklist, update the Self-check for its head, then ask with --head ${head}`
         : 'push the fix';
     const hint = `${fixText(cause!, number!, head!)}: ${step} by ${due!.slice(11, 16)} UTC, or the factory hands it to another builder seat.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
+  if (kind === 'merge-base') {
+    const parsed = MERGE_BASE.exec(line);
+    if (!parsed) return [];
+    const [, number, head, files, minutes] = parsed;
+    const paths = files ? files.split(',') : [];
+    const hint = `#${number} was approved at ${head!.slice(0, 9)} and has conflicted with ${PRODUCT.base} for ${minutes} min. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, and push: a clean merge keeps the approvals, and otherwise the factory asks the re-review of the merge once its checks pass.${paths.length ? ` Conflicting files include ${paths.join(', ')}.` : ' Could not list the conflicting files.'}`;
+    // Only a live owner: a gone one's goes to a builder seat (seat-handoff.ts).
     return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'approved-waiting') {

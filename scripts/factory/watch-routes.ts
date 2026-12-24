@@ -120,6 +120,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
     once: true,
     includeCount: true,
   },
+  // An approved pull request still conflicting with the base past its limit
+  // (pr-mover.ts, `approved-dirty`): once per head, to its live builder owner
+  // only, with the conflicting paths. A gone owner's goes to a seat instead.
+  'merge-base': { to: 'owner', everyMin: Infinity, once: true },
   // Tell the builder when a landing stalled, went red or sits green.
   'train-green-unmerged': { to: 'owner', everyMin: 10 },
   'train-red': { to: 'owner', everyMin: 30 },
