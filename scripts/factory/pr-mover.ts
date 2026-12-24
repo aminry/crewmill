@@ -172,8 +172,10 @@ export interface MoverRecord {
   bodyAt?: string;
   /** Why the factory leaves this head alone (its base, say). */
   skip?: string;
-  /** When a merge with the base's tip last found this head clean, which the facts had not caught up with. */
+  /** When a merge with the base's tip last found this head clean, which the facts had not caught up with ... */
   mergedAt?: string;
+  /** ... and how many times on this head (at most ASK_ATTEMPTS). */
+  mergedClean?: number;
   actions: MoverAction[];
 }
 
@@ -264,6 +266,11 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
     record.checks = { result: checks.result, at: checks.at };
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
   if (isoTime(entry.mergedAt)) record.mergedAt = entry.mergedAt;
+  if (
+    Number.isSafeInteger(entry.mergedClean) &&
+    (entry.mergedClean as number) > 0
+  )
+    record.mergedClean = entry.mergedClean as number;
   if (typeof entry.skip === 'string' && /^[a-z-]{1,40}$/.test(entry.skip))
     record.skip = entry.skip;
   // A line names its own pull request and head, or it is dropped.
@@ -394,6 +401,48 @@ export function owedGates(
     return gate === 'g5'
       ? !g5Approved(subject)
       : !g6Approved(subject) && !carriedFrom(subject, 'g6');
+  });
+}
+
+/**
+ * Whether the factory may promote this draft on its verdicts: at least one
+ * gate is needed (by the gates a pass read on the head, else by the collected
+ * facts, an unread need counting), and each one's latest verdict is an
+ * approval of this very head. A carried approval, or a head no gate needs,
+ * is not enough, as auto-queue holds for the same step: the owner did not
+ * ask a review of this head, so the factory does not finish it.
+ */
+export function approvedOnHead(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  gates: readonly Reviewer[] | undefined,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): boolean {
+  const needed =
+    gates ??
+    (['g5', 'g6'] as const).filter(
+      (gate) =>
+        (gate === 'g5'
+          ? g5Needed(subject, policy)
+          : g6Needed(subject, policy)) !== false,
+    );
+  if (!needed.length) return false;
+  const reviews = currentHeadReviews(subject);
+  return needed.every((gate) => {
+    if (!Array.isArray(subject.fields.headReviews))
+      // Facts from before the collector listed each verdict: G5's own
+      // fields, when they name this head and no carry.
+      return (
+        gate === 'g5' &&
+        subject.fields.g5Verdict === 'APPROVE' &&
+        subject.fields.g5Head === subject.sha &&
+        !carriedFrom(subject, 'g5')
+      );
+    return (
+      reviews
+        .filter(({ reviewer }) => reviewer === gate.toUpperCase())
+        .sort((a, b) => a.id - b.id)
+        .at(-1)?.word === 'APPROVE'
+    );
   });
 }
 
@@ -802,14 +851,17 @@ function pass(deps: MoverDeps): string[] {
       if (!missing.length) return askGates(asking);
       const stated = statedHead(pull.body);
       // Rule 1: the head line only, on a Self-check whose items are filled
-      // in, naming no head or one whose own change is this head's (only base
-      // merges since: the approval-carry rule). One try per head: a write
-      // that failed is the owner's to make.
+      // in, naming no head, one whose own change is this head's (the
+      // approval-carry rule), or one since which only merges of the base came
+      // (a conflict resolution included, which the re-review then sees). One
+      // try per head: a write that failed is the owner's to make.
       if (
         missing.every(isHeadLineItem) &&
         !lastOf(record.actions, 'head-line') &&
         (stated === undefined ||
-          (stated !== null && pulls.samePatch(stated, head)))
+          (stated !== null &&
+            (pulls.samePatch(stated, head) ||
+              pulls.baseMergesOnly(stated, head))))
       ) {
         const repair = remember({ kind: 'head-line', at, gates: asking });
         const body = withHeadLine(pull.body, head);
@@ -879,6 +931,9 @@ function pass(deps: MoverDeps): string[] {
         lastOf(record.actions, 'merge-base') ||
         (record.mergedAt &&
           now - Date.parse(record.mergedAt) < CHECKS_RECHECK_MS) ||
+        // GitHub and the scratch merge can disagree for good (rename
+        // detection, say): the owner had pr-conflict, so the pass stops.
+        (record.mergedClean ?? 0) >= ASK_ATTEMPTS ||
         ownerAway() !== false ||
         reads >= MOVER_READS
       )
@@ -901,6 +956,7 @@ function pass(deps: MoverDeps): string[] {
       // later, and leaves the state once the collector sees it.
       if (merge.state === 'clean') {
         record.mergedAt = at;
+        record.mergedClean = (record.mergedClean ?? 0) + 1;
         return;
       }
       const files = [...new Set(merge.paths)]
@@ -933,6 +989,7 @@ function pass(deps: MoverDeps): string[] {
       if (
         record.state === 'working' &&
         !owedGates(subject, record.gates, policy).length &&
+        approvedOnHead(subject, record.gates, policy) &&
         now - Date.parse(record.headSince) >= SETTLE_MS &&
         ownerAway() === true &&
         green()
@@ -942,6 +999,7 @@ function pass(deps: MoverDeps): string[] {
       const last = tried.at(-1);
       if (
         !due('approved-waiting') ||
+        !approvedOnHead(subject, record.gates, policy) ||
         (last &&
           (last.result !== 'error' ||
             tried.length >= ASK_ATTEMPTS ||

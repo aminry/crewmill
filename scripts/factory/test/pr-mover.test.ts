@@ -12,6 +12,7 @@ import { collect, type Collector } from '../collect.ts';
 import { factoryPaths, type Paths } from '../log.ts';
 import { PRODUCT, PRODUCT_REPO } from '../project.ts';
 import {
+  approvedOnHead,
   ASK_ATTEMPTS,
   ASK_RETRY_MS,
   BODY_RECHECK_MS,
@@ -497,6 +498,28 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
     expect(record(6)!.owner).toBe('factory');
   });
 
+  test('naming an earlier head since which only merges of the base came, a conflict resolution included, it writes the line and asks (rule 1)', () => {
+    // G6 round 1 of the pull request for build step 4: the draft half of
+    // "else the factory requests the scoped re-review".
+    const t = world();
+    const stale = complete(['g5'], sha('b'));
+    t.bodies.set(5, stale);
+    t.samePatch = false;
+    t.baseMerges = true;
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    expect(t.writes).toEqual(['5']);
+    expect(t.bodies.get(5)).toBe(
+      stale.replace(`Head: ${sha('b')}`, `Head: ${HEAD}`),
+    );
+    expect(t.asks).toEqual(['5 a']);
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual([
+      'head-line',
+      'ask',
+    ]);
+  });
+
   test('tells the owner once per head what is missing, keeps the line, and asks once the body is complete', () => {
     const t = world();
     t.gates = ['g5', 'g6'];
@@ -731,6 +754,27 @@ describe('approved-dirty: an approved head that conflicts with the base', () => 
     expect(t.pass()).toEqual([told(20, 'src/app.ts')]);
   });
 
+  test('a head the scratch merge keeps finding clean is merged at most a few times', () => {
+    // GitHub and git merge-tree can disagree for good (G6 round 1, finding 3).
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.conflict = { state: 'clean', paths: [] };
+    conflicting();
+    t.pass();
+    clock += 15 * MINUTE;
+    for (let i = 0; i < ASK_ATTEMPTS + 3; i++) {
+      expect(t.pass()).toEqual([]);
+      clock += CHECKS_RECHECK_MS;
+    }
+    expect(t.reads.filter((one) => one.startsWith('conflicts'))).toHaveLength(
+      ASK_ATTEMPTS,
+    );
+    expect(record(5)).toMatchObject({
+      mergedClean: ASK_ATTEMPTS,
+      actions: [],
+    });
+  });
+
   test('paths it cannot list are said as such', () => {
     const t = world();
     t.bodies.set(5, complete(['g5']));
@@ -893,6 +937,90 @@ describe('approved-waiting: an approved draft with green checks', () => {
     clock += 60 * MINUTE;
     t.pass();
     expect(t.writes).toEqual([]);
+  });
+
+  test("a gone owner's green draft whose head needs no gate is not marked ready", () => {
+    // G6 round 1, finding 1: a builder gone partway through a docs change
+    // left a green draft; nothing approved it, so the factory does not
+    // finish it. The pass reads the gates the head needs: none.
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = GONE;
+    t.gates = [];
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    expect(record(5)).toMatchObject({ state: 'approved-waiting', gates: [] });
+    clock += 60 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual([]);
+  });
+
+  test("a gone owner's green draft whose approval is carried from an earlier head is not marked ready", () => {
+    // G6 round 1, finding 1: auto-queue holds the same for promoting a draft.
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = GONE;
+    waiting([], {
+      g5Head: sha('b'),
+      g5Verdict: 'APPROVE',
+      reviewCarry: { head: HEAD, g5: sha('b') },
+      headReviews: [
+        {
+          head: sha('b'),
+          reviewer: 'G5',
+          word: 'APPROVE',
+          at: '2026-12-24T09:00:00Z',
+          id: 1,
+        },
+      ],
+    });
+    t.pass();
+    expect(record(5)!.state).toBe('approved-waiting');
+    clock += 60 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual([]);
+    expect(t.reads).toEqual([]);
+  });
+
+  test('approvedOnHead needs each needed gate to approve this very head, and at least one gate', () => {
+    seed({ number: 5, fields: approved() });
+    const subject = current(paths).subjects['pr:5']!;
+    expect(approvedOnHead(subject, ['g5'])).toBe(true);
+    expect(approvedOnHead(subject, undefined)).toBe(true);
+    expect(approvedOnHead(subject, ['g5', 'g6'])).toBe(false);
+    expect(approvedOnHead(subject, [])).toBe(false);
+    // A later CHANGES of the same gate on the head replaces the approval.
+    seed({
+      number: 5,
+      fields: {
+        ...approved(),
+        headReviews: [
+          ...approved().headReviews,
+          {
+            head: HEAD,
+            reviewer: 'G5',
+            word: 'CHANGES',
+            at: '2026-12-24T09:30:00Z',
+            id: 2,
+          },
+        ],
+      },
+    });
+    expect(approvedOnHead(current(paths).subjects['pr:5']!, ['g5'])).toBe(
+      false,
+    );
+    // Facts with no verdict list: G5's own fields, on this head, not carried.
+    seed({
+      number: 5,
+      fields: { g5Head: HEAD, g5Verdict: 'APPROVE', headReviews: null },
+    });
+    expect(approvedOnHead(current(paths).subjects['pr:5']!, ['g5'])).toBe(true);
+    expect(approvedOnHead(current(paths).subjects['pr:5']!, ['g6'])).toBe(
+      false,
+    );
   });
 
   test('a draft held by a decision on its issue is not marked ready', () => {
