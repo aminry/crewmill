@@ -55,6 +55,14 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
       throw new Error('project.review.policy.default contains an unknown gate');
   }
   const defaultSet = new Set(policy.default);
+  for (const gate of Object.keys(policy.delta ?? {}))
+    if (!knownGates.has(gate))
+      throw new Error('project.review.policy.delta names an unknown gate');
+  for (const gate of policy.defaultRisk ?? [])
+    if (!knownGates.has(gate))
+      throw new Error(
+        'project.review.policy.defaultRisk contains an unknown gate',
+      );
   for (const [classIndex, cls] of policy.classes.entries()) {
     if (seenNames.has(cls.name))
       throw new Error(
@@ -71,6 +79,11 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
           `project.review.policy.default must include every gate used by class ${cls.name}`,
         );
     }
+    for (const gate of cls.risk ?? [])
+      if (!knownGates.has(gate))
+        throw new Error(
+          `project.review.policy.classes[${classIndex}].risk contains an unknown gate`,
+        );
     for (const [pathIndex, spec] of cls.paths.entries()) {
       try {
         new RegExp(spec.source, spec.flags);
@@ -113,6 +126,19 @@ export interface CompiledReviewPolicy {
    * keeps legacy one-review mode (G5 capped at 2, G6 uncapped).
    */
   maxRoundsFor(gate: ReviewGate): number | null;
+  /**
+   * Whether a review this gate is asked for after it approved an earlier head
+   * covers only the change since that head (`review.policy.delta`, on unless
+   * the policy turns it off for the gate).
+   */
+  deltaReviews(gate: ReviewGate): boolean;
+  /**
+   * Why a change to this path needs a full review from this gate rather than a
+   * delta review, or undefined when it does not: a floor path, a path of a
+   * class whose `risk` names the gate, or a path no class matches when
+   * `defaultRisk` names it.
+   */
+  riskFor(gate: ReviewGate, path: string): string | undefined;
 }
 
 function orderedGates(gates: Iterable<string>): ReviewGate[] {
@@ -266,7 +292,9 @@ export function compiledReviewPolicy(
       }
     }),
     gates: orderedGates(cls.gates),
+    risk: new Set(cls.risk ?? []),
   }));
+  const defaultRisk = new Set(policy.defaultRisk ?? []);
 
   const isFloorPath = (path: string): boolean =>
     path.split('/').includes('..') || scriptReadMarkdown.has(path);
@@ -312,6 +340,22 @@ export function compiledReviewPolicy(
     return gate === 'g5' ? 2 : null;
   };
 
+  const deltaReviews = (gate: ReviewGate): boolean =>
+    policy.delta?.[gate] !== false;
+
+  const riskFor = (gate: ReviewGate, path: string): string | undefined => {
+    if (path.split('/').includes('..')) return `${path} has a .. segment`;
+    if (scriptReadMarkdown.has(path)) return `${path} is script-read Markdown`;
+    for (const cls of classes)
+      if (cls.paths.some((re) => re.test(path)))
+        return cls.risk.has(gate)
+          ? `${path} is in the ${cls.name} class, a risk tier for ${gate.toUpperCase()}`
+          : undefined;
+    return defaultRisk.has(gate)
+      ? `${path} matches no class, and unmatched paths are a risk tier for ${gate.toUpperCase()}`
+      : undefined;
+  };
+
   return {
     policy,
     hasExplicitPolicy,
@@ -323,5 +367,7 @@ export function compiledReviewPolicy(
     gateNeeded,
     gateInDefault,
     maxRoundsFor,
+    deltaReviews,
+    riskFor,
   };
 }

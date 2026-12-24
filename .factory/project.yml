@@ -225,9 +225,14 @@ review:
   # Per-path review policy (owner decision 2026-12-19, issue 413): no AI review
   # for settings, docs and notes; G6 only for code and everything else; at most
   # two rounds per gate on one PR. Overridable via `crewmill config apply`.
+  # A review after an approval that does not carry covers only the change since
+  # the approved head, except when that change touches a risk tier: here every
+  # path no class matches (workflows, the merge queue's settings, package
+  # manifests), which installations run with the owner's login.
   policy:
     maxRounds: 2
     default: [g6]
+    defaultRisk: [g6]
     classes:
       - name: settings
         paths:
