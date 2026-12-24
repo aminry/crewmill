@@ -3,9 +3,8 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
-import { stringify } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { parse } from 'yaml';
 import { isNoVerdict, isRollUp, ROLL_UPS } from '../ci-jobs.ts';
 import { checkoutRecord, FULL_RUN_INPUTS } from '../main-safety-github.ts';
 import { PRODUCT_CI } from '../project.ts';
@@ -19,7 +18,7 @@ const exampleCi = (
 test("the factory's code names no job or step of a product's CI", () => {
   // Each of these was a literal of one product's CI before `product.ci`.
   const literals =
-    /Local stack|Credential-free|checks-\(|checks-fast|Classify changed paths|Prepare CI placement|Select queue lanes|Record equivalent checkout|CI lanes: |train-watch|'real-stack'|'CI result'|Report the required|Require a report from|Report the run's result|Merge visual|draft: verify locally/;
+    /Local stack|Credential-free|checks-\(|checks-fast|Classify changed paths|Prepare CI placement|Select queue lanes|Record equivalent checkout|CI lanes: |train-watch|'real-stack'|'CI result'|Report the required|Require a report from|Report the run's result|Merge visual|draft: verify locally|Full-run criterion coverage|Collect failing specs/;
   for (const file of ['ci-jobs.ts', 'queue-runs.ts', 'main-safety-github.ts'])
     expect(
       readFileSync(join(import.meta.dirname, '..', file), 'utf8'),
@@ -40,6 +39,7 @@ test("the example project's product.ci is what the readers use", () => {
   expect(isNoVerdict('train-watch-2')).toBe(false);
   expect(FULL_RUN_INPUTS).toEqual(['mainSafetyNet', 'real-stack']);
   expect(PRODUCT_CI.laneSelector?.always).toEqual(['static']);
+  expect(PRODUCT_CI.failureList).toEqual(exampleCi.failureList);
 });
 
 test('a propagation entry with browserReports takes the browser report jobs as producers', () => {
@@ -133,6 +133,10 @@ test('a project with no product.ci gets every default: no roll-up, no propagatio
         time: 0,
       }),
     ).toBeNull();
+    expect(calls).toEqual([]);
+    // Without the failure list's job and step, no failure list is read:
+    // nothing is replayed or attributed, and GitHub is not asked.
+    expect(github.failures(12)).toBeNull();
     expect(calls).toEqual([]);
     // No propagation: a failed job makes a cancelled attempt failed.
     const failed = [

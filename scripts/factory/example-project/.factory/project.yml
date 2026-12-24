@@ -176,6 +176,9 @@ product:
           real-stack,
         ]
       always: [static]
+    failureList:
+      job: Full-run criterion coverage
+      step: Collect failing specs for the main safety net
     fullRunInputs: [real-stack]
   prCheck:
     start: === pr:check v1 ===

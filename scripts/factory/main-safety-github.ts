@@ -430,7 +430,8 @@ export function safetyGitHub(run: Runner, product: string) {
       if (!validId(commit.pull)) return null;
       // The project's result, paths and checkout-record names
       // (`product.ci`); without them no queue run is found, as for a landing
-      // whose queue run is gone.
+      // whose queue run is gone: null, so no lane counts as left out, and the
+      // landing is asked again on a later pass rather than cached.
       const { resultJob, pathsJob, equivalentCheckoutStep } = PRODUCT_CI;
       if (!resultJob || !pathsJob || !equivalentCheckoutStep) return null;
       recentPulls ??= api<Pull[]>(
@@ -513,12 +514,12 @@ export function safetyGitHub(run: Runner, product: string) {
         : null;
     },
     failures: (id: number): Spec[] | null => {
-      const report = logEvidence(
-        id,
-        'Full-run criterion coverage',
-        'MAIN_SAFETY_SPECS',
-        'Collect failing specs for the main safety net',
-      );
+      // The project's job and step that log the failing specs
+      // (`product.ci.failureList`); without them no list is read, so
+      // nothing is replayed or attributed.
+      const list = PRODUCT_CI.failureList;
+      if (!list) return null;
+      const report = logEvidence(id, list.job, 'MAIN_SAFETY_SPECS', list.step);
       if (!report) return null;
       // A run-level entry is kept, so the attribution can say it has no test
       // to replay, without making the rest of the list unreadable.
