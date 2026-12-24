@@ -653,12 +653,12 @@ describe('landed PRs and task offers', () => {
               /^repos\/[^/]+\/[^/]+\/pulls\?state=open&/.test(args[1]!)
             )
               return { code: 0, stdout: '[]', stderr: '' };
-            expect([command, ...args]).toEqual([
-              'paseo',
-              'ls',
-              '--json',
-              '--background',
-            ]);
+            // The plain listing, and the global one it adds this team's
+            // late starts from (session-listing.ts).
+            expect([
+              ['paseo', 'ls', '--json', '--background'],
+              ['paseo', 'ls', '--json', '--background', '--global'],
+            ]).toContainEqual([command, ...args]);
             return {
               code: 0,
               stdout: JSON.stringify([

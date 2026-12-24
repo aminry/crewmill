@@ -14,6 +14,8 @@ export default {
     const { KEY, run: roster } = await import('../roster.ts');
     const { rosterLockPath, rosterPath } = await import('../seat-state.ts');
     const { current } = await import('../state.ts');
+    const { LISTING, projectScope, scopedRunner } =
+      await import('../session-listing.ts');
 
     const paths = await commandPaths();
     if (rest.length > 1 || (rest[0] && rest[0] !== '--write')) {
@@ -21,11 +23,12 @@ export default {
       return 2;
     }
     return withLock(rosterLockPath(paths.root), () => {
-      const agents = json<PaseoAgent[]>(realRunner, 'paseo', [
-        'ls',
-        '--json',
-        '--background',
-      ]);
+      // A session Paseo created late counts as listed too (session-listing.ts).
+      const agents = json<PaseoAgent[]>(
+        scopedRunner(realRunner, projectScope()),
+        'paseo',
+        [...LISTING],
+      );
       const folded = current(paths);
       const observed = Object.fromEntries(
         Object.values(KEY).flatMap((role) => {
