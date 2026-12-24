@@ -248,6 +248,10 @@ function checkProjectConfig(
   // What the file leaves out takes its default (project-defaults.ts); the
   // checks below see the settings the factory runs with.
   const config = withProjectDefaults(checked.config);
+  // A value derived from another (the checkout from the repository's name)
+  // holds to its own field's pattern, as it would if the file stated it.
+  if (!validator()(config))
+    throw new Error(schemaIssue(validator().errors![0]!));
   if (config.product.base !== branch)
     throw new Error(
       'project.product.base must match the default branch ' + branch,

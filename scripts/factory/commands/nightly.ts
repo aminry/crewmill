@@ -16,8 +16,6 @@ export default {
     const { realRunner } = await import('../runner.ts');
     const { opsCheckout } = await import('../command-operations.ts');
     const paths = await commandPaths();
-    // A project with no runner fleet names no pool: its workflow picks hosted runners.
-    const pool = RUNNER_CONFIG?.nightlyPool ?? '';
     const ciProject = {
       repo: PRODUCT.repo,
       base: PRODUCT.base,
@@ -44,7 +42,7 @@ export default {
             PRODUCT.repo,
             PRODUCT.base,
             PRODUCT.workflows.ci,
-            pool,
+            RUNNER_CONFIG.nightlyPool,
           ],
           { factoryHome: paths.root },
         );
@@ -62,7 +60,7 @@ export default {
         root: paths.root,
         now,
         run: realRunner,
-        project: { ...ciProject, pool },
+        project: { ...ciProject, pool: RUNNER_CONFIG.nightlyPool },
         freeze: () => freeze(now),
         out: (line) => process.stdout.write(`${now.toISOString()} ${line}\n`),
       }),

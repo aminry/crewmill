@@ -406,6 +406,11 @@ describe('choosing a project', () => {
   });
 });
 
+/** An edit of the example project's settings that gives it the session team `team`. */
+const ownTeam = (team: string) => (settings: Record<string, unknown>) => {
+  (settings.project as { team: string }).team = team;
+};
+
 function fake(root: string, env: NodeJS.ProcessEnv = {}) {
   const lines: string[] = [];
   const errors: string[] = [];
@@ -610,6 +615,22 @@ describe('crewmill project', () => {
         { team: 'team-a', roles: ['a-1'] },
       ]),
     });
+  });
+
+  test('runs no project whose session team an earlier project has, and goes on with the rest', async () => {
+    const root = testTempDir('projects-team-');
+    const f = fake(root);
+    for (const id of ['a', 'b', 'c'])
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+    // Two repositories named alike under different owners default to one team.
+    f.seats.a = { team: 'api', roles: ['a-1'] };
+    f.seats.b = { team: 'api', roles: ['b-1'] };
+    f.seats.c = { team: 'team-c', roles: ['c-1'] };
+    expect(await projectCommand(['each', '--', 'tick'], f.deps)).toBe(1);
+    expect(f.ran.map(({ env }) => env.FACTORY_PROJECT_ID)).toEqual(['a', 'c']);
+    expect(f.errors).toContain(
+      '[b] crewmill project: b is not run: a, which comes first, has its session team "api"; set project.team in one of their project files',
+    );
   });
 
   test('goes on after a project fails and reports the highest status', async () => {
@@ -1044,6 +1065,24 @@ describe('routing a command to its project', () => {
     await routeToProject(['recycle'], r.deps);
     expect(r.reruns[0]?.env.FACTORY_SIBLING_BUILDERS).toBe('[]');
     expect(r.f.errors.join()).toContain('share the session team "same"');
+  });
+
+  test('refuses a command for a project whose session team an earlier project has', async () => {
+    const r = setup();
+    await register(r);
+    r.f.seats.a = { team: 'same', roles: ['a-1'] };
+    r.f.seats.b = { team: 'same', roles: ['b-1'] };
+    expect(
+      await routeToProject(['send', '--project', 'b', 'lead', 'hi'], r.deps),
+    ).toEqual({ code: 1 });
+    expect(r.reruns).toEqual([]);
+    expect(r.f.errors.join()).toContain(
+      'b is not run: a, which comes first, has its session team "same"',
+    );
+    // The earlier project still runs.
+    expect(
+      await routeToProject(['send', '--project', 'a', 'lead', 'hi'], r.deps),
+    ).toEqual({ code: 7 });
   });
 
   test('refuses a command that names no project', async () => {
@@ -1743,7 +1782,11 @@ exit 1
   test('lists, orders and serves each project from its own home', () => {
     const root = testTempDir('projects-real-');
     exampleProjectCheckout(join(root, 'product'));
-    exampleProjectCheckout(join(root, 'projects/blog/product'));
+    // A second project has a session team of its own (sharedTeam).
+    exampleProjectCheckout(
+      join(root, 'projects/blog/product'),
+      ownTeam('blog'),
+    );
     writeFileSync(
       registryPath(root),
       text({
@@ -1810,7 +1853,10 @@ describe('crewmill-task in an installation with two projects and no project at i
   test('writes to the project it is told, before any project is loaded', () => {
     const root = testTempDir('projects-task-');
     for (const id of ['a', 'b'])
-      exampleProjectCheckout(join(root, 'projects', id, 'product'));
+      exampleProjectCheckout(
+        join(root, 'projects', id, 'product'),
+        id === 'b' ? ownTeam('b') : undefined,
+      );
     writeFileSync(
       registryPath(root),
       text({

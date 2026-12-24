@@ -5,7 +5,7 @@ A part that serves only some products (a runner fleet, staging, resets, database
 The defaults live in the factory ([`project-defaults.ts`](../../scripts/factory/project-defaults.ts)), so a short file still fails loudly on a typo: the schema rejects a field it does not know, with its path.
 A file that states every field loads exactly as written.
 
-The loader checks the file against [`project.schema.json`](../../scripts/factory/project.schema.json) first and fills in the defaults after, so the checks that compare fields (roles, rows and keys distinct, the review policy's gates) see the settings the factory runs with.
+The loader checks the file against [`project.schema.json`](../../scripts/factory/project.schema.json) first and fills in the defaults after, then checks the result against the schema again, so a derived value holds to its field's pattern and the checks that compare fields (roles, rows and keys distinct, the review policy's gates) see the settings the factory runs with.
 An installation reads a field only once it runs a factory version that knows it, so leave a section out only once every installation that reads the file runs a version with its default ([landing a new project field](../notes/maintenance.md#land-a-new-project-field-in-two-steps)).
 
 ## Presets
@@ -14,8 +14,8 @@ An installation reads a field only once it runs a factory version that knows it,
 
 | Preset | For | Review policy when the file sets none |
 | --- | --- | --- |
-| `solo` | One person, one repository | G5 on every change, and none on documentation (`docs/` and Markdown); at most 2 rounds per gate. |
-| `team` | A busy repository | G5 on every change, and G6 too on workflows (`.github/`), the project's factory and merge queue settings (`.factory/`, `.mergify.yml`), `CODEOWNERS`, package manifests and lockfiles, and paths with an `auth`, `crypto`, `security` or `secrets` part; at most 2 rounds per gate. |
+| `solo` | One person, one repository | G5 on every change, and none on documentation (`docs/` and Markdown) but agent configuration (a path with a part that starts with a dot, such as `.claude/` or `.github/`, and `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` in any folder); at most 2 rounds per gate. |
+| `team` | A busy repository | G5 on every change, and G6 too on workflows (`.github/`), the project's factory and merge queue settings (`.factory/`, `.mergify.yml`), `CODEOWNERS`, package manifests and lockfiles, and paths with an `auth` (`authn`, `authz`, `authentication`, `authorization`, `oauth`), `crypto`, `security`, `secrets` or `credentials` part; at most 2 rounds per gate. |
 | `custom` | A product with a fleet, staging or resets, or any project with a policy of its own | None of its own: without `review.policy` the factory's rule with no policy applies (G5 on every change, and G6 on every path `review.exempt` does not match). |
 
 No preset is `custom`.
@@ -125,7 +125,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 
 | Field | Default |
 | --- | --- |
-| `project.team` | A slug of the name part of `product.repo` (`Web.App`: `web-app`); it must differ from every other project of the installation. |
+| `project.team` | A slug of the name part of `product.repo` (`Web.App`: `web-app`). It must differ from every other project of the installation: of two projects with one team, the one later in the registry is not run, and says why. |
 | `project.ownerBranches` | `owner` |
 | `project.costNoteMultiple` | `3` |
 
@@ -145,7 +145,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 | --- | --- |
 | `review.g6Approval` | `g6-approved` |
 | `review.roles` | G5 as `reviewer` with the header `### G5 review of #{number} at {head}`, and G6 as `security` with the header `g6-{verdict} {head}` and the verdicts `approved`, `changes` and `withdrawn`. |
-| `review.exempt` | `docs/` and Markdown. |
+| `review.exempt` | Documentation as the `solo` preset counts it: `docs/` and Markdown, but agent configuration. |
 | `review.scriptReadMarkdown` | `AGENTS.md`, `CLAUDE.md`, `task.rules` and `task.areas`, which every session loads as its rules. |
 | `review.sessions` | 6 review sessions per role. |
 | `review.policy` | The preset's (see [Presets](#presets)); none for `custom`. |
@@ -160,6 +160,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 ### `factory`
 
 A file that sets `factory` sets its required fields; left out, the whole section takes the default below.
+The project is then its own factory repository, as this one is: its seats open their factory pull requests in it, its review verdicts follow the rule of a factory repository (they name no project, since a factory repository can be public), and the review-gates app's `review-free` verdict is not read.
 
 | Field | Default |
 | --- | --- |

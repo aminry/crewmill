@@ -49,8 +49,8 @@ import { fixedIssues } from '../train/fixed-issues.ts';
 
 export const REPO = PRODUCT.repo;
 export const MERGE_BOT = PRODUCT.mergeQueue.bot;
-/** Train log issue holding JSON landed records. */
-export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue ?? null;
+/** Train log issue holding JSON landed records; 0 for none (project.ts). */
+export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue;
 /** Closed pull requests per page, newest update first. */
 export const CLOSED_PAGE = 50;
 /**

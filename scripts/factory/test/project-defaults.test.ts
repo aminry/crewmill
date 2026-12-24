@@ -145,6 +145,22 @@ test('a solo starter file of a few lines loads and validates, with no placeholde
   ]);
   for (const path of ['AGENTS.md', 'CLAUDE.md', 'docs/agents/README.md'])
     expect(policy.gatesForPaths([path])).toEqual(['g5']);
+  // Agent configuration is not documentation: sessions load it as
+  // instructions, and a slash command's lines can run shell commands.
+  for (const path of [
+    '.claude/commands/ship.md',
+    '.claude/skills/release/SKILL.md',
+    '.github/copilot-instructions.md',
+    '.cursor/rules/style.md',
+    'packages/api/AGENTS.md',
+    'docs/CLAUDE.md',
+    'apps/web/GEMINI.md',
+    'docs/.claude/notes.md',
+  ])
+    expect([path, policy.gatesForPaths([path])]).toEqual([path, ['g5']]);
+  expect(
+    policy.gatesForPaths(['docs/a/b.md', 'notes/AGENTS-guide.md']),
+  ).toEqual([]);
   expect(
     load(SOLO + 'task:\n  areas: docs/notes/README.md\n').review
       .scriptReadMarkdown,
@@ -231,9 +247,23 @@ test('a team preset reviews workflows, settings, manifests and security paths wi
     'src/auth/session.ts',
     'lib/Security.ts',
     'CODEOWNERS',
+    'src/authentication/login.ts',
+    'src/authorization/policy.ts',
+    'authz/rules.ts',
+    'svc/authn/token.go',
+    'lib/oauth/client.ts',
+    'config/credentials.json',
+    'src/auth',
   ])
     expect([path, policy.gatesForPaths([path])]).toEqual([path, ['g5', 'g6']]);
-  for (const path of ['src/app.ts', 'docs/guide.md', 'README.md', 'authors.md'])
+  for (const path of [
+    'src/app.ts',
+    'docs/guide.md',
+    'README.md',
+    'authors.md',
+    'src/author.ts',
+    'src/authoring/editor.ts',
+  ])
     expect([path, policy.gatesForPaths([path])]).toEqual([path, ['g5']]);
   // An incomplete file list fails closed to every gate.
   expect(policy.gatesForPaths([], true)).toEqual(['g5', 'g6']);
@@ -426,4 +456,55 @@ process.stdout.write(JSON.stringify([readPlans('docs/plans'), guardedPaths(['src
   );
   expect(result.stderr).toBe('');
   expect(JSON.parse(result.stdout)).toEqual([[], true, true, null]);
+});
+
+// What a contract suite imports keeps the types of a file that states these
+// parts: none is an empty value, which every reader takes as none.
+test('a short file exports no runner fleet, input command, worker package or train log as empty values', () => {
+  const checkout = projectFixture(
+    testTempDir('project-defaults-export-'),
+    SOLO,
+  );
+  const project = new URL('../project.ts', import.meta.url).href;
+  const landed = new URL('../mergify-landed.ts', import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      '--input-type=module',
+      '-e',
+      `const { PRODUCT, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
+const { TRAIN_LOG_ISSUE } = await import(${JSON.stringify(landed)});
+process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE }));`,
+    ],
+    {
+      cwd: checkout,
+      env: { ...process.env, FACTORY_PRODUCT_DIR: checkout },
+      encoding: 'utf8',
+      timeout: 20_000,
+    },
+  );
+  expect(result.stderr).toBe('');
+  expect(JSON.parse(result.stdout)).toEqual({
+    runner: {
+      project: '',
+      bakeProject: '',
+      userdataContext: '',
+      hosts: [],
+      rootCollectorHosts: [],
+      nightlyPool: '',
+      fleetLabels: { train: '', light: '' },
+    },
+    inputScript: '',
+    workerPackage: '',
+    trainLogIssue: 0,
+    TRAIN_LOG_ISSUE: 0,
+  });
+});
+
+test('a value derived from another holds to the pattern of its own field', () => {
+  expect(() => load(SOLO.replace('repo: acme/shop', 'repo: acme/..'))).toThrow(
+    'project.product.checkout has an invalid format',
+  );
 });

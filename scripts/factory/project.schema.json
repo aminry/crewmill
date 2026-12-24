@@ -9,7 +9,7 @@
       "const": 1
     },
     "preset": {
-      "description": "How the project is run, which picks the review policy it takes when it sets none: solo takes G5 on every change but documentation, team G5 on every change and G6 too on workflows, settings, manifests and security paths, and custom (the default) adds none.",
+      "description": "How the project is run, which picks the review policy it takes when it sets none: solo takes G5 on every change but documentation (agent configuration is not documentation), team G5 on every change and G6 too on workflows, settings, manifests and security paths, and custom (the default) adds none.",
       "enum": ["solo", "team", "custom"]
     },
     "queueGate": {

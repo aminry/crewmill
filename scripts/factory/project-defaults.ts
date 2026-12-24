@@ -35,6 +35,21 @@ export const GITHUB_ACTIONS_APP_ID = 15368;
  */
 export const NO_REVIEW_GATES_APP_ID = 2147483647;
 
+/**
+ * The runner settings of a project with no self-hosted CI fleet: no hosts, no
+ * pool and no fleet label, which the fleet watchdog, the hardware probe and a
+ * nightly dispatch take as none (project.ts `RUNNER_CONFIG`).
+ */
+export const NO_RUNNER_FLEET: NonNullable<ProjectFile['runner']> = {
+  project: '',
+  bakeProject: '',
+  userdataContext: '',
+  hosts: [],
+  rootCollectorHosts: [],
+  nightlyPool: '',
+  fleetLabels: { train: '', light: '' },
+};
+
 /** A seat of the file: `slots` of one role, each with a derived row and key. */
 export interface BuilderSeatInput {
   role: string;
@@ -177,12 +192,23 @@ const DEFAULT_REVIEWERS: ProjectFile['factory']['reviewers'] = {
   },
 };
 
-const DOCS_PATHS = [regex('^docs/'), regex(String.raw`\.md$`)];
+/**
+ * Documentation: `docs/` and Markdown, but for agent configuration, which
+ * sessions load as instructions: no path with a part that starts with a dot
+ * (`.claude/` commands and skills, `.github/` instructions, `.cursor/` rules)
+ * and no `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` in any folder.
+ */
+const DOCS_PATHS = [
+  regex(
+    String.raw`^(?!(?:.*/)?\.)(?!(?:.*/)?(?:AGENTS|CLAUDE|GEMINI)\.md$)(?:docs/|.*\.md$)`,
+  ),
+];
 
 /**
  * The paths a `team` project's G6 reviews besides G5: workflows, the
  * project's factory and merge queue settings, CODEOWNERS, package manifests
- * and lockfiles, and any path with an auth, crypto, security or secrets part.
+ * and lockfiles, and any path with an auth (authn, authz, authentication,
+ * authorization, oauth), crypto, security, secrets or credentials part.
  */
 const TEAM_G6_PATHS = [
   regex(String.raw`^\.github/`),
@@ -193,7 +219,7 @@ const TEAM_G6_PATHS = [
     String.raw`(?:^|/)(?:package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|Gemfile(?:\.lock)?|go\.(?:mod|sum)|Cargo\.(?:toml|lock))$`,
   ),
   regex(
-    String.raw`(?:^|/)(?:[Aa]uth|[Cc]rypto|[Ss]ecurity|[Ss]ecrets?)(?:/|[._-])`,
+    String.raw`(?:^|/)(?:[Oo]?[Aa]uth(?:[nNzZ]|entication|orization)?|[Cc]rypto(?:graphy)?|[Ss]ecurity|[Ss]ecrets?|[Cc]redentials?)(?:/|[._-]|$)`,
   ),
 ];
 

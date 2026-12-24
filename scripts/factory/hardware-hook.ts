@@ -10,10 +10,7 @@ interface HookResult {
   refusal?: OpsHookRefusal;
 }
 
-const { hosts, rootCollectorHosts } = RUNNER_CONFIG ?? {
-  hosts: [],
-  rootCollectorHosts: [],
-};
+const { hosts, rootCollectorHosts } = RUNNER_CONFIG;
 const settings = JSON.stringify({ hosts, rootCollectorHosts });
 const subjects = new Set(hosts.map(({ name }) => `host:${name}`));
 export const hardwareHook = OPS_HOOKS.watchProbes.find(

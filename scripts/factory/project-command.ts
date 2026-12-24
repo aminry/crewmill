@@ -220,6 +220,48 @@ export function siblingBuilders(
 }
 
 /**
+ * The project registered before `entry` whose reviewed settings name the same
+ * session team, if any. The team label is the boundary between the projects'
+ * sessions (recycle's duplicate sweep, `crewmill send`, the session cap), and
+ * it defaults to a slug of the repository's name (project-defaults.ts), so two
+ * projects can come to share one without either file saying so: the later one
+ * is then refused, and the earlier one runs as before.
+ */
+export function sharedTeam(
+  registry: Registry,
+  entry: ProjectEntry,
+  deps: Pick<ProjectDeps, 'root' | 'seatsOf'>,
+): { other: ProjectEntry; team: string } | undefined {
+  const own = deps.seatsOf(projectCheckout(deps.root, entry), deps.root);
+  if (!own) return undefined;
+  const index = registry.projects.findIndex(({ id }) => id === entry.id);
+  const other = registry.projects
+    .slice(0, Math.max(index, 0))
+    .find(
+      (one) =>
+        deps.seatsOf(projectCheckout(deps.root, one), deps.root)?.team ===
+        own.team,
+    );
+  return other && { other, team: own.team };
+}
+
+/** The refusal a project whose session team an earlier one has gets. */
+export const sharedTeamRefusal = (
+  entry: ProjectEntry,
+  shared: { other: ProjectEntry; team: string },
+) =>
+  `crewmill project: ${entry.id} is not run: ${shared.other.id}, which comes first, has its session team "${shared.team}"; set project.team in one of their project files`;
+
+/** seatsOf, reading each project's settings once. */
+function readOnce(seatsOf: ProjectDeps['seatsOf']): ProjectDeps['seatsOf'] {
+  const read = new Map<string, Sibling | null>();
+  return (checkout, root) => {
+    if (!read.has(checkout)) read.set(checkout, seatsOf(checkout, root));
+    return read.get(checkout)!;
+  };
+}
+
+/**
  * Runs `command` once for each project, in priority order, one after another
  * so an earlier project takes free capacity first. Each output line carries
  * the project's id. A project that fails does not stop the ones after it; the
@@ -233,7 +275,14 @@ export async function runForProjects(
   withTeams: boolean,
 ): Promise<number> {
   let worst = 0;
+  deps = { ...deps, seatsOf: readOnce(deps.seatsOf) };
   for (const entry of entries) {
+    const shared = sharedTeam(registry, entry, deps);
+    if (shared) {
+      deps.err(`[${entry.id}] ${sharedTeamRefusal(entry, shared)}`);
+      worst = Math.max(worst, 1);
+      continue;
+    }
     const siblings = withTeams
       ? siblingBuilders(registry, entry, deps)
       : undefined;
