@@ -1426,6 +1426,34 @@ test('mainSafety.suiteRoots accepts folder roots and refuses bad suite names and
     expect(withRoots(bad), JSON.stringify(bad)).toThrow();
 });
 
+test('mainHealth.sources names a failure list job for main push runs and queue drafts only', async () => {
+  const { validateProjectConfig } = await import('../project-file.ts');
+  const withSources = (sources: unknown) => {
+    const config = parse(defaultProjectYaml()) as Record<string, unknown>;
+    config.mainHealth = {
+      evidenceJob: 'Full-run criterion coverage',
+      checkSteps: [],
+      sources,
+    };
+    return () => validateProjectConfig(config, 'main');
+  };
+  const sources = {
+    push: { evidenceJob: 'Push failure list' },
+    queue: { evidenceJob: 'Queue failure list' },
+  };
+  expect(withSources(sources)().mainHealth?.sources).toEqual(sources);
+  expect(withSources({})().mainHealth?.sources).toEqual({});
+  for (const bad of [
+    { nightly: { evidenceJob: 'x' } },
+    { push: {} },
+    { push: { evidenceJob: '' } },
+    { push: { evidenceJob: 'a\nb' } },
+    { push: { evidenceJob: 'x', steps: [] } },
+    { push: 'Push failure list' },
+  ])
+    expect(withSources(bad), JSON.stringify(bad)).toThrow();
+});
+
 test('mainSafety.suiteRoots adds a suite a project names itself, checked like a built-in one', async () => {
   const { validateProjectConfig } = await import('../project-file.ts');
   const config = parse(defaultProjectYaml()) as Record<string, unknown>;

@@ -1228,6 +1228,15 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "$ref": "#/$defs/text" }
+        },
+        "sources": {
+          "description": "Main signals besides full runs that can name a main-red test, each with the job that logs its failure list. A source left out is not read.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "push": { "$ref": "#/$defs/mainHealthSource" },
+            "queue": { "$ref": "#/$defs/mainHealthSource" }
+          }
         }
       },
       "required": ["evidenceJob", "checkSteps"]
@@ -1419,6 +1428,14 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^[^\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+    },
+    "mainHealthSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidenceJob": { "$ref": "#/$defs/text" }
+      },
+      "required": ["evidenceJob"]
     },
     "positiveInteger": {
       "type": "integer",

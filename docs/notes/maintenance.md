@@ -139,6 +139,12 @@ Only a failed budget or coverage check, an unexplained job's coverage gap, or mo
 The reviewed project hook supplies the area mapping, so a missing or incomplete map never establishes that work is disjoint from a failure.
 The 60-minute safety revert deadline starts when attribution is verified, independently of delivery of the builder's notice.
 
+## Read a red queue draft as GitHub keeps it once closed
+
+A project's CI can cancel the rest of a queue draft once a job failed, so a red draft often ends `cancelled`, not `failure`: a reader of draft failures lists both.
+Once the draft is closed, its run's `pull_requests` is empty and `commits/<sha>/pulls` lists nothing, while the run's title still carries the draft's title and `pulls?state=all&head=<owner>:<branch>` still finds the draft by its branch.
+Main health's queue source relies on both (issue 19), and checks the found draft's head against the run's commit.
+
 ## Require declared test steps before using queue job logs
 
 A whole-job Actions log can retain failing-test output from a step that passed on retry, even when Typecheck, Lint or Build is the only failed step.
