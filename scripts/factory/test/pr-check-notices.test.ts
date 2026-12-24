@@ -102,7 +102,14 @@ function fixture() {
     attempt: 1,
     open: true,
     includeOtherRun: false,
-    olderRuns: [] as { id: number; conclusion: string; run_attempt: number }[],
+    olderRuns: [] as {
+      id: number;
+      conclusion: string;
+      run_attempt: number;
+      status?: string;
+    }[],
+    /** The jobs of an older run's first attempt, by run id. */
+    olderJobs: {} as Record<number, Job[]>,
     hasRun: true,
     baseTip: currentBaseHead,
     /** The pull request's base branch. */
@@ -235,6 +242,11 @@ function fixture() {
       `actions/runs/${event.runId}/attempts/${event.attempt}/jobs?per_page=100`
     )
       return answer({ jobs: event.jobs, total_count: event.jobs.length });
+    const older =
+      /^actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/.exec(repoPath);
+    const olderJobs = older && event.olderJobs[Number(older[1])];
+    if (olderJobs)
+      return answer({ jobs: olderJobs, total_count: olderJobs.length });
 
     if (
       repoPath ===
@@ -1170,6 +1182,58 @@ test.each([
     product.jobs = incidents[0]!.jobs;
     expect(tick()).toBe(true);
     expect(notices[1]).toEqual(greenMessage(product));
+  },
+);
+
+test.each([
+  ['retried once, and its green is sent after the red', true],
+  ['not retried on a ready pull request, and no second red is sent', false],
+])(
+  'a pending run named in a red told early that is then refused a draft slot is %s',
+  (_, draft) => {
+    const { product, retries, notices, run, tick } = draftSlotRefusal();
+    const older = product.runId - 1;
+    product.status = 'in_progress';
+    product.olderRuns = [
+      { id: older, conclusion: 'failure', run_attempt: 1, status: 'completed' },
+    ];
+    product.olderJobs[older] = [
+      completed('Draft inputs'),
+      completed('Draft checks', 'failure'),
+    ];
+    const red = [
+      product.owner,
+      `Draft checks red for ${product.repo}#${product.number} at ${product.head}. Failed in Draft checks. Run ${product.runId} on this head is still running, and a green from it is reported too. https://github.com/${product.repo}/actions/runs/${older}`,
+    ];
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([red]);
+    expect(retries()).toEqual([]);
+
+    product.draft = draft;
+    product.status = 'completed';
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(draft ? 1 : 0);
+    expect(notices).toEqual([red]);
+    // The refused run's jobs are read once, then the record lets it go.
+    expect(
+      run.mock.calls.filter(([, args]) =>
+        args[1]?.endsWith(
+          `/runs/${product.runId}/attempts/1/jobs?per_page=100`,
+        ),
+      ),
+    ).toHaveLength(1);
+    if (!draft) return;
+
+    product.attempt = 2;
+    product.status = 'in_progress';
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([red]);
+    product.status = 'completed';
+    product.conclusion = 'success';
+    product.jobs = incidents[0]!.jobs;
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([red, greenMessage(product)]);
   },
 );
 
