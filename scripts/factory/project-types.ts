@@ -122,6 +122,38 @@ export interface RegexSpec {
   flags: string;
 }
 
+/**
+ * The product's CI job and step names the factory reads. Every field is
+ * optional; unset, the factory knows no such job or step (project.schema.json
+ * says what each reader then does).
+ */
+export interface ProductCi {
+  /** Jobs that only report others, each with the job names it reports. */
+  rollUps?: { job: string; reports: RegexSpec }[];
+  /** Jobs whose end says nothing, besides any `(advisory)` job. */
+  noVerdictJobs?: RegexSpec[];
+  /** A cancelled queue attempt's jobs whose failure only propagates producers. */
+  queuePropagation?: {
+    job: string;
+    step: string;
+    producers: RegexSpec[];
+    browserReports?: boolean;
+  }[];
+  resultJob?: string;
+  pathsJob?: string;
+  /** With `{pr}` and `{sha}`. */
+  equivalentCheckoutStep?: string;
+  laneSelector?: {
+    step: string;
+    marker: string;
+    lanes: string[];
+    always: string[];
+  };
+  /** The job, and its step, whose log holds a full run's failing specs. */
+  failureList?: { job: string; step: string };
+  fullRunInputs?: string[];
+}
+
 /** One rule mapping issue/PR labels or changed paths to a work kind for `crewmill models`. */
 export interface WorkKindRule {
   kind: string;
@@ -341,6 +373,8 @@ export interface ProjectFile {
      * criterion-coverage job collects (queue-runs.ts). Unset: none.
      */
     browserReportJobs?: RegexSpec[];
+    /** The product's CI job and step names the factory reads (ci-jobs.ts). */
+    ci?: ProductCi;
     prCheck: {
       start: string;
       end: string;

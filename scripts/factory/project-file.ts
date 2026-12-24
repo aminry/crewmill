@@ -265,6 +265,48 @@ function checkProjectConfig(
     throw new Error(
       'project.checks.request needs a workflow for kind dispatch',
     );
+  // What the schema cannot say of product.ci: a roll-up job, or a propagated
+  // (job, step), named twice would drop one entry; a checkout template must
+  // match one step name per pull request and head; the run's result job, its
+  // paths job, its checkout step and its lane selector only work together; and
+  // a lane every pick holds but no pick can hold would make every lane record
+  // unreadable.
+  const ci = config.product.ci;
+  assertDistinct(
+    (ci?.rollUps ?? []).map(({ job }) => job),
+    'project.product.ci.rollUps jobs',
+  );
+  assertDistinct(
+    (ci?.queuePropagation ?? []).map(({ job, step }) => `${job}\n${step}`),
+    'project.product.ci.queuePropagation (job, step) pairs',
+  );
+  const template = ci?.equivalentCheckoutStep;
+  if (
+    template !== undefined &&
+    (template.split('{pr}').length !== 2 ||
+      template.split('{sha}').length !== 2)
+  )
+    throw new Error(
+      'project.product.ci.equivalentCheckoutStep must hold {pr} once and {sha} once',
+    );
+  const together = [
+    'resultJob',
+    'pathsJob',
+    'equivalentCheckoutStep',
+    'laneSelector',
+  ] as const;
+  const set = together.filter((field) => ci?.[field] !== undefined);
+  if (set.length > 0 && set.length < together.length)
+    throw new Error(
+      `project.product.ci sets ${set.join(', ')} without ${together.filter((field) => !set.includes(field)).join(', ')}; these four work only together`,
+    );
+  const stray = ci?.laneSelector?.always.find(
+    (lane) => !ci.laneSelector!.lanes.includes(lane),
+  );
+  if (stray !== undefined)
+    throw new Error(
+      `project.product.ci.laneSelector.always holds ${stray}, which laneSelector.lanes does not`,
+    );
   // The factory reads carried approvals from the review gates check, and any
   // branch's workflow can publish a GitHub Actions check of any name.
   if (config.product.reviewGates.appId === GITHUB_ACTIONS_APP_ID)
