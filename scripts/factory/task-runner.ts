@@ -850,6 +850,38 @@ export interface TaskBackstop {
   heads?: Record<string, string>;
   /** When the desk notice last saw one of those heads change. */
   movedAt?: string;
+  /**
+   * When an idle session that had not answered was woken with its pull
+   * requests' diagnosis in place of a desk notice (issue 3, rule 6): once
+   * per check-in, and the desk hears only if it stays silent after it.
+   */
+  wokeAt?: string;
+  /**
+   * When the check-in found the session silent: woken with no answer after
+   * another reply wait, or closed or gone with none. The seat routing reads
+   * it (`silentSessions`) to treat the session as no live owner.
+   */
+  silentAt?: string;
+  /** When a wake was first not delivered: past two reply waits the desk is told instead. */
+  wakeTriedAt?: string;
+  /** When the diagnosis last read the heads' runs: once before the wake and once after it. */
+  runsReadAt?: string;
+  /**
+   * The longest capacity wait that read found per pull request
+   * (`<repo>#<number>`), so a retried wake or desk line keeps it.
+   */
+  pools?: Record<string, BackstopPool>;
+}
+
+/** A head's capacity wait as the check-in last read it: since when, on which pool, how full. */
+export interface BackstopPool {
+  head: string;
+  /** When the job was queued, so its wait is counted to the time of the line. */
+  since: string;
+  labels: string[];
+  total: number;
+  free: number;
+  orgUnreadable?: true;
 }
 
 export interface TaskHardStop extends TaskBackstop {
@@ -968,6 +1000,11 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.deskAt !== undefined && !time(notice.deskAt)) ||
         (notice.heads !== undefined && !backstopHeads(notice.heads)) ||
         (notice.movedAt !== undefined && !time(notice.movedAt)) ||
+        (notice.wokeAt !== undefined && !time(notice.wokeAt)) ||
+        (notice.silentAt !== undefined && !time(notice.silentAt)) ||
+        (notice.wakeTriedAt !== undefined && !time(notice.wakeTriedAt)) ||
+        (notice.runsReadAt !== undefined && !time(notice.runsReadAt)) ||
+        (notice.pools !== undefined && !backstopPools(notice.pools)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&
@@ -1112,6 +1149,30 @@ export function medianOfSorted(values: number[]): number {
 export const backstopHeadKey = (key: string) =>
   /^[A-Za-z0-9][\w.-]{0,99}\/[A-Za-z0-9][\w.-]{0,99}#[1-9]\d{0,6}$/.test(key) &&
   !key.includes('..');
+
+function backstopPools(pools: unknown): boolean {
+  if (!isRecord(pools)) return false;
+  const entries = Object.entries(pools);
+  return (
+    entries.length <= 20 &&
+    entries.every(
+      ([key, pool]) =>
+        backstopHeadKey(key) &&
+        isRecord(pool) &&
+        typeof pool.head === 'string' &&
+        /^[0-9a-f]{40}$/.test(pool.head) &&
+        time(pool.since) &&
+        Array.isArray(pool.labels) &&
+        pool.labels.length <= 20 &&
+        pool.labels.every(
+          (label) => typeof label === 'string' && label.length <= 64,
+        ) &&
+        count(pool.total) &&
+        count(pool.free) &&
+        (pool.orgUnreadable === undefined || pool.orgUnreadable === true),
+    )
+  );
+}
 
 function backstopHeads(heads: unknown): boolean {
   if (!isRecord(heads)) return false;
