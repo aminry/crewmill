@@ -38,7 +38,7 @@ import {
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Runner } from './runner.ts';
-import { LockBusyError, withLock, type LockOptions } from './lock.ts';
+import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
 import type { Project } from './project-types.ts';
 import { FACTORY, G6_NAME } from './project.ts';
@@ -53,6 +53,7 @@ export const CONTRACT_QUEUE_STATE = 'contract-runs-queue.json';
  * `queue` runs only the merge queue's drafts and starts on every tick one is
  * waiting, so a draft never waits behind pull requests; `pulls` runs pull
  * requests and the base branch, at most PULL_HEADS_PER_PASS heads a pass.
+ * Their runs take turns (takeTurn): one suite at a time, a draft first.
  */
 export type Lane = 'queue' | 'pulls';
 export const laneLock = (lane: Lane) =>
@@ -668,6 +669,8 @@ export interface ContractRunDeps {
   factory?: Pick<Project, 'reviewerLogin' | 'reviewers'>;
   /** G6's reviewer name in `factory.reviewers`. */
   g6?: string;
+  /** How long a queue run waits for its turn; QUEUE_TURN_WAIT_MS by default. */
+  turnWaitMs?: number;
 }
 
 /** One pass; false when something could not be read, a queue draft's member included. */
@@ -1063,10 +1066,30 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         stopped = true;
         return record;
       }
-      startedHeads.add(item.head);
-      post(target.context, 'running');
-      save();
-      const outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+      const release = takeTurn(root, lane, { waitMs: deps.turnWaitMs });
+      if (!release && lane === 'pulls') {
+        out(
+          'contract-runs: a queue draft has the next turn; the next pass goes on',
+        );
+        save();
+        stopped = true;
+        return record;
+      }
+      let outcome: Outcome;
+      if (!release)
+        outcome = {
+          state: 'waiting',
+          reason: 'another contract run still has the turn',
+        };
+      else
+        try {
+          startedHeads.add(item.head);
+          post(target.context, 'running');
+          save();
+          outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+        } finally {
+          release();
+        }
       if (outcome.state === 'waiting') {
         out(
           `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, ${outcome.reason}`,
@@ -1571,6 +1594,61 @@ export function lockedPass(
     if (!(error instanceof LockBusyError)) throw error;
     out(`contract-runs: an earlier ${lane} pass is still running`);
     return true;
+  }
+}
+
+/**
+ * One contract run at a time on the installation. Two suites at once on a
+ * loaded host took a test past its time limit, and a failed run on a queue
+ * draft takes it out of the merge queue.
+ *
+ * - TURN_LOCK is held for the whole of one run (runOne).
+ * - A queue run claims the next turn first (QUEUE_NEXT_LOCK) and keeps the
+ *   claim while it waits for a run in flight to end, up to
+ *   QUEUE_TURN_WAIT_MS; then it waits for a later tick.
+ * - A pulls run starts only when it can take both at once, never waiting:
+ *   while a queue run waits or runs, the pulls pass stops and the next pass
+ *   goes on. So a queue draft waits for at most the one run in flight.
+ *
+ * Both locks live in the factory home, so a scratch installation with a home
+ * of its own takes turns only with itself.
+ */
+export const TURN_LOCK = 'contract-runs-turn.lock';
+export const QUEUE_NEXT_LOCK = 'contract-runs-queue-next.lock';
+export const QUEUE_TURN_WAIT_MS = 30 * 60_000;
+/** A queue run's wait for the claim, which a pulls run holds only for an instant. */
+const NEXT_WAIT_MS = 10_000;
+
+/** The release of a turn for one run, or null when the lane does not get one now. */
+export function takeTurn(
+  root: string,
+  lane: Lane,
+  options: { waitMs?: number; lock?: LockOptions } = {},
+): (() => void) | null {
+  const queue = lane === 'queue';
+  const lock = options.lock ?? {};
+  const busy = (error: unknown) => {
+    if (!(error instanceof LockBusyError)) throw error;
+    return null;
+  };
+  let releaseNext: () => void;
+  try {
+    releaseNext = takeLock(join(root, QUEUE_NEXT_LOCK), {
+      ...lock,
+      timeoutMs: queue ? NEXT_WAIT_MS : 1,
+    });
+  } catch (error) {
+    return busy(error);
+  }
+  try {
+    return takeLock(join(root, TURN_LOCK), {
+      ...lock,
+      timeoutMs: queue ? (options.waitMs ?? QUEUE_TURN_WAIT_MS) : 1,
+    });
+  } catch (error) {
+    return busy(error);
+  } finally {
+    releaseNext();
   }
 }
 

@@ -742,10 +742,15 @@ Never make a `product` inside the factory home's `app`: the collect tick stops w
 
 A public factory repository cannot hand its CI a project's deploy key, and anyone can read its logs, so an installation can run the contract suites itself instead.
 `crewmill contract-runs --write`, every minute from `scripts/factory/contract-runs/install.sh on`, does so for the factory's own project only, and only while `contract-runs.on` is in that project's home.
-It works in two lanes, each a process with a lock and a state file of its own, so a queue draft never waits behind pull requests, and two suites can run at once:
+It works in two lanes, each a process with a lock and a state file of its own, so a queue draft never waits behind a pass of pull requests:
 
 - the queue lane runs the merge queue's drafts, and runs in every tick, so a new draft starts within a minute;
 - the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, with the base branch first until it has a result, so steady pushes cannot hold off its incident.
+
+The two lanes' runs take turns, one suite at a time on the installation (`takeTurn` in `scripts/factory/contract-runs.ts`), since two suites at once on a loaded host took a contract test past its time limit, and a failed run on a queue draft takes it out of the queue.
+A queue run claims the next turn and waits for the run in flight to end, for up to 30 minutes, and otherwise waits for a later tick.
+A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
+So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
 
 Each lane runs each other enabled project of the installation, in the registry's order, once per head:
 
