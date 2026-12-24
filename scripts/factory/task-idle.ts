@@ -10,7 +10,12 @@ import {
   namedBy,
 } from './claims.ts';
 import { readBundleMembers, readIssue } from './collectors/backlog.ts';
-import { blockFacts, issueCommentsRest, refsOf } from './collectors/github.ts';
+import {
+  blockFacts,
+  issueCommentsRest,
+  MAX_OPEN_PAGES,
+  refsOf,
+} from './collectors/github.ts';
 import { verdicts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { issueDecisions } from './issue-decisions.ts';
@@ -287,13 +292,31 @@ export function openTaskPulls(run: Runner) {
   const forks = new Map<string, OpenPull[]>();
   const readRepo = (repo: string): OpenPull[] | null => {
     if (!cache.has(repo)) {
-      const read = run('gh', [
-        'api',
-        `repos/${repo}/pulls?state=open&per_page=100`,
-      ]);
       try {
-        const rows = read.code === 0 ? JSON.parse(read.stdout) : null;
-        if (!Array.isArray(rows) || rows.length >= 100) return null;
+        // Page as `claim` does (`openPullsRest`): a repository with 100 or
+        // more open pull requests is read in full, never left unreadable,
+        // up to the same bound (issue 47).
+        // GitHub's rows, checked one by one below.
+        const rows: ReturnType<typeof JSON.parse>[] = [];
+        const seen = new Set<unknown>();
+        for (let page = 1; ; page += 1) {
+          if (page > MAX_OPEN_PAGES) return null;
+          const read = run('gh', [
+            'api',
+            `repos/${repo}/pulls?state=open&per_page=100${page > 1 ? `&page=${page}` : ''}`,
+          ]);
+          const listed = read.code === 0 ? JSON.parse(read.stdout) : null;
+          if (!Array.isArray(listed)) return null;
+          // A pull request opened while the pages are read moves the rest
+          // down one: the one read twice is kept once.
+          for (const row of listed) {
+            const number = row?.number;
+            if (Number.isSafeInteger(number) && seen.has(number)) continue;
+            seen.add(number);
+            rows.push(row);
+          }
+          if (listed.length < 100) break;
+        }
         const pulls: OpenPull[] = [];
         const forked: OpenPull[] = [];
         for (const row of rows) {

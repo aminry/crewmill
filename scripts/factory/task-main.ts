@@ -48,7 +48,6 @@ import {
   bundleMembersFree,
   claimUntil,
   heldBy,
-  heldByLabel,
   heldIssues,
   isBuilderLabel,
   issueWait,
@@ -125,10 +124,12 @@ import { join } from 'node:path';
 import {
   adoptPull,
   anotherProjects,
+  claimReadsOpenPulls,
   factoryNamesIssues,
   listedSessions,
   openPullNames,
 } from './task-adopt.ts';
+import { isHeldPull } from './task-idle.ts';
 import { builderPull } from './task-pr.ts';
 import { requestChecks } from './check-request.ts';
 import type { CheckRequestSettings } from './project-types.ts';
@@ -400,9 +401,15 @@ function pullClaim(
     if (!linked.length)
       return { ownership: heldElsewhere ? 'other' : 'none', pulls: [] };
     // Another project's pull request is never this project's to adopt
-    // (adoptPull), so it holds the issue as the fresh start reads it.
+    // (adoptPull), so it holds the issue as the fresh start reads it. The
+    // labels that hold one are its repository's, the factory's hold label
+    // included (`isHeldPull`), as the fresh start reads them too.
+    const fromFactory = new Set(factory);
     const shaped = (pull: (typeof linked)[number]) =>
-      !heldByLabel(pull.labels) &&
+      !isHeldPull(
+        fromFactory.has(pull) ? FACTORY.repo : PRODUCT.repo,
+        pull.labels,
+      ) &&
       builderBranch(pull.headRefName) &&
       !anotherProjects(pull.body);
     // A marker that names a session Paseo no longer lists (archived, as
@@ -1277,8 +1284,7 @@ export function run(argv: string[], io: Io): number {
             for (const candidate of available) {
               if (
                 !isBuilderRole(role) ||
-                (!factoryNamesIssues() &&
-                  !unownedPullsOf(state, candidate.id).length)
+                !claimReadsOpenPulls(state, candidate)
               )
                 return candidate;
               if (unreadable) continue;
@@ -1317,15 +1323,13 @@ export function run(argv: string[], io: Io): number {
             const { ownership, pulls, ownerGone } =
               claimant === by
                 ? { ownership: 'owned' as const, pulls: [] }
-                : !pick ||
-                    typeof issue.fields.claimed_by === 'string' ||
-                    // A claim that rests on a pull request with no owner
-                    // checks GitHub: the marker or a hold may have come since.
-                    unownedPullsOf(state, issue.id).length > 0 ||
-                    // The collected state holds no factory pull request, so
-                    // nothing in it shows one that names the issue (issue
-                    // 4987: a released issue's open factory pull request).
-                    factoryNamesIssues()
+                : // A claim that rests on a pull request with no owner
+                  // checks GitHub: the marker or a hold may have come since.
+                  // The collected state holds no factory pull request, so
+                  // nothing in it shows one that names the issue (issue
+                  // 4987: a released issue's open factory pull request). The
+                  // task runner's fresh start reads it by the same gate.
+                  !pick || claimReadsOpenPulls(state, issue)
                   ? pullClaim(io, role, issue)
                   : { ownership: 'none' as const, pulls: [] };
             liveOrphans = pulls;

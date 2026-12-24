@@ -436,8 +436,17 @@ function setup(options: Options = {}) {
           return ok(JSON.stringify(pullPayload(own)));
         }
       }
-      if (args[1]?.includes('/pulls?'))
-        return ok(JSON.stringify(open.map(pullPayload)));
+      if (args[1]?.includes('/pulls?')) {
+        // GitHub's pages of `per_page` (30 by default), from `page` 1.
+        const query = new URLSearchParams(args[1].split('?')[1]);
+        const size = Number(query.get('per_page') ?? 30);
+        const page = Number(query.get('page') ?? 1);
+        return ok(
+          JSON.stringify(
+            open.slice((page - 1) * size, page * size).map(pullPayload),
+          ),
+        );
+      }
       if (
         options.dequeueEvidence &&
         /\/issues\/[1-9]\d*\/comments\?per_page=100$/.test(args[1]!)
@@ -2905,6 +2914,9 @@ describe('an open pull request that closes another session’s issue (issue 47)'
     fork?: boolean;
     /** The project its `factory-owner-project` line names; this one's by default. */
     project?: string;
+    labels?: string[];
+    /** Open pull requests of the product repository listed before it, which name no issue. */
+    before?: number;
   }
   const pullOf = (owner: Owner, line: string, shape: Shape) => {
     const marker = owners[owner].owner;
@@ -2914,6 +2926,7 @@ describe('an open pull request that closes another session’s issue (issue 47)'
       number: shape.factory ? 251 : 300,
       branch: BRANCH,
       owner: marker,
+      labels: shape.labels,
       body: [
         ...(marker
           ? [
@@ -2926,6 +2939,15 @@ describe('an open pull request that closes another session’s issue (issue 47)'
       ].join('\n'),
     };
   };
+  const pullsOf = (owner: Owner, line: string, shape: Shape) => [
+    ...Array.from({ length: shape.before ?? 0 }, (_, i) => ({
+      number: 1000 + i,
+      branch: `lead/chore-${i}`,
+      owner: '',
+      body: '',
+    })),
+    pullOf(owner, line, shape),
+  ];
   const dispatch = (
     owner: Owner,
     line: string,
@@ -2953,7 +2975,7 @@ describe('an open pull request that closes another session’s issue (issue 47)'
           : []),
       ],
       sessions: [...owners[owner].sessions],
-      pulls: [pullOf(owner, line, shape)],
+      pulls: pullsOf(owner, line, shape),
       cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
     });
     appendLines(t.deps.paths, t.lines);
@@ -2962,31 +2984,35 @@ describe('an open pull request that closes another session’s issue (issue 47)'
   };
   const startedOn = (t: ReturnType<typeof setup>) =>
     runs(t.calls).map((call) => call.find((arg) => arg.startsWith('task='))!);
+  /** The setup's GitHub and Paseo, where Paseo also lists the claimant: a fresh backend-a session on issue 4099. */
+  const claimRunner =
+    (t: ReturnType<typeof setup>): Runner =>
+    (command, args, opts) => {
+      const result = t.deps.run(command, args, opts);
+      if (command !== 'paseo' || args[0] !== 'ls') return result;
+      const claimant = {
+        id: NEW,
+        status: 'running',
+        labels: { team: TASK_PROJECT.team, role: 'backend-a', task: '4099' },
+      };
+      return {
+        ...result,
+        stdout: JSON.stringify([...JSON.parse(result.stdout), claimant]),
+      };
+    };
   /** `crewmill-task claim 4099` of a fresh backend-a session, against the same GitHub and Paseo. */
   const claim = (owner: Owner, line: string, shape: Shape = {}) => {
     const t = setup({
       events: [ready(4099), ready(4100)],
       sessions: [...owners[owner].sessions],
-      pulls: [pullOf(owner, line, shape)],
+      pulls: pullsOf(owner, line, shape),
     });
     appendLines(t.deps.paths, t.lines);
     const err: string[] = [];
     const code = drTask(['claim', '4099'], {
       ...t.deps,
       env: { FACTORY_AGENT_ROLE: 'backend-a', PASEO_AGENT_ID: NEW },
-      runner: (command, args, opts) => {
-        const result = t.deps.run(command, args, opts);
-        if (command !== 'paseo' || args[0] !== 'ls') return result;
-        const claimant = {
-          id: NEW,
-          status: 'running',
-          labels: { team: TASK_PROJECT.team, role: 'backend-a', task: '4099' },
-        };
-        return {
-          ...result,
-          stdout: JSON.stringify([...JSON.parse(result.stdout), claimant]),
-        };
-      },
+      runner: claimRunner(t),
       out: () => {},
       err: (one) => err.push(one),
     });
@@ -3018,6 +3044,108 @@ describe('an open pull request that closes another session’s issue (issue 47)'
       ).toContain('run `crewmill-task adopt pr:300`');
     },
   );
+
+  // G6 on #48: the fresh start reads every page of a list, as `claim` does,
+  // so a repository with 100 or more open pull requests is no stall.
+  test('past a hundred open product pull requests the dispatch and the claim still agree', () => {
+    const shape = { before: 150 };
+    const t = dispatch('live', 'Closes #4099', shape);
+    expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+    expect(text(t.out)).toContain(
+      'not started: backend-a: issue 4099 has an open pull request owned by another session (pr:300)',
+    );
+    expect(issueReads(t.calls)).toEqual(
+      expect.arrayContaining([
+        ['gh', 'api', `repos/${PRODUCT_REPO}/pulls?state=open&per_page=100`],
+        [
+          'gh',
+          'api',
+          `repos/${PRODUCT_REPO}/pulls?state=open&per_page=100&page=2`,
+        ],
+      ]),
+    );
+    expect(claim('live', 'Closes #4099', shape).err).toContain(
+      'has an open pull request owned by another session',
+    );
+    const free = dispatch('gone', 'Closes #4099', shape);
+    expect(startedOn(free), text(free.out)).toEqual(['task=4099']);
+    expect(claim('gone', 'Closes #4099', shape).code).toBe(0);
+  });
+
+  // G6 on #48: the factory's configured hold label holds a pull request for
+  // the claim as it does for the fresh start (`isHeldPull`).
+  test('a factory pull request on the factory’s hold label holds the issue for both', () => {
+    vi.spyOn(FACTORY, 'holdLabel', 'get').mockReturnValue('factory-hold');
+    const shape = { factory: true, labels: ['factory-hold'] };
+    for (const owner of ['gone', 'none'] as const) {
+      const t = dispatch(owner, 'Fixes: shop#4099', shape);
+      expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+      expect(text(t.out)).toContain(
+        'issue 4099 has an open pull request owned by another session (factory-pr:251)',
+      );
+      expect(claim(owner, 'Fixes: shop#4099', shape).err).toContain(
+        'has an open pull request owned by another session',
+      );
+    }
+  });
+
+  // G6 on #48: while the factory's pull requests name no product issue, the
+  // claim still reads GitHub for an issue the collected state shows an
+  // unowned pull request on, and so does the fresh start.
+  test('without factory issue names, an issue with a collected unowned pull request is read live by both', () => {
+    vi.spyOn(FACTORY, 'landing', 'get').mockReturnValue(undefined);
+    const options = {
+      events: [
+        ready(4099),
+        ready(4100),
+        {
+          subject: 'pr:301',
+          state: 'draft',
+          by: 'collector:github',
+          fields: {
+            refs: ['issue:4099'],
+            branch: 'backend-a/issue-4099-20261217-0700',
+            owner: null,
+            owner_role: 'backend-a',
+          },
+        },
+      ],
+      sessions: [...owners.live.sessions],
+      pulls: [
+        {
+          number: 301,
+          branch: 'backend-a/issue-4099-20261217-0700',
+          owner: '',
+          body: 'Refs: issue 4099',
+        },
+        pullOf('live', 'Closes #4099', {}),
+      ],
+    };
+    const t = setup({
+      ...options,
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+    expect(text(t.out)).toContain(
+      'issue 4099 has an open pull request owned by another session (pr:300)',
+    );
+    const c = setup(options);
+    appendLines(c.deps.paths, c.lines);
+    const err: string[] = [];
+    const code = drTask(['claim', '4099'], {
+      ...c.deps,
+      env: { FACTORY_AGENT_ROLE: 'backend-a', PASEO_AGENT_ID: NEW },
+      runner: claimRunner(c),
+      out: () => {},
+      err: (one) => err.push(one),
+    });
+    expect(code).toBe(1);
+    expect(text(err)).toContain(
+      'has an open pull request owned by another session',
+    );
+  });
 
   test('a fork’s pull request holds the issue it names, and one of an odd shape fails no list', () => {
     const own = {

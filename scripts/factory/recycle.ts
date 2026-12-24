@@ -258,7 +258,11 @@ import { orphanedPulls } from './orphaned-pulls.ts';
 import { prPriority } from './pr-priority.ts';
 import type { OpenPull } from './task-idle.ts';
 import { handOffPulls } from './seat-handoff.ts';
-import { adoptPull, factoryNamesIssues, listedSessions } from './task-adopt.ts';
+import {
+  adoptPull,
+  claimReadsOpenPulls,
+  listedSessions,
+} from './task-adopt.ts';
 
 /** G6 condition 2: the builder roles (builders.ts). */
 export { BUILDERS };
@@ -5897,21 +5901,21 @@ function runTasks(
       continue;
     }
     // GitHub's open pull requests hold the issue as they hold `claim`, by
-    // the same rule (issue 47): the collected state holds no factory pull
-    // request, and misses one opened since the last collect. The session
-    // adopts one no live session owns when the collected state names none.
+    // the same rule and whenever `claim` reads them (issue 47): the
+    // collected state holds no factory pull request, and misses one opened
+    // since the last collect. The session adopts one no live session owns
+    // when the collected state names none.
+    const subject = state.subjects[`issue:${issue}`] ?? {
+      id: issue,
+      fields: {},
+    };
     const livePull =
       (deps.mode === 'dry' && !urgentFastStart) ||
       resume ||
-      !factoryNamesIssues()
+      !claimReadsOpenPulls(state, subject)
         ? {}
         : openPullStart(
-            readPulls.naming(
-              state.subjects[`issue:${issue}`] ?? {
-                id: issue,
-                fields: {},
-              },
-            ),
+            readPulls.naming(subject),
             new Set(fresh.map(({ id }) => id)),
             task.recovery,
             new Set(

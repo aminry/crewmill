@@ -9,6 +9,7 @@ import {
   namedBy,
   namesIssue,
   unownedPull,
+  unownedPullsOf,
 } from './claims.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { blockFacts, refsOf } from './collectors/github.ts';
@@ -126,6 +127,25 @@ export function factoryPullIssues(
   );
   for (const issue of fixedIssueLines(body, line)) found.add(String(issue));
   return [...found].sort();
+}
+
+/**
+ * Whether `claim` checks the issue against GitHub's open pull requests
+ * (`openPullNames`) before it takes it, and so whether the task runner's
+ * fresh start does too (issue 47): while the factory's pull requests name the
+ * product's issues, which the collected state never shows; or when the
+ * collected state gives a reason, an earlier claim or an open pull request no
+ * session owns, whose marker may have come since.
+ */
+export function claimReadsOpenPulls(
+  state: FactoryState,
+  issue: Pick<SubjectState, 'id' | 'fields'>,
+): boolean {
+  return (
+    factoryNamesIssues() ||
+    typeof issue.fields.claimed_by === 'string' ||
+    unownedPullsOf(state, issue.id).length > 0
+  );
 }
 
 /** An open pull request as GitHub lists it, for `openPullNames`. */
