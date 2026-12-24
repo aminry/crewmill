@@ -298,32 +298,29 @@ export function openTaskPulls(run: Runner) {
         const forked: OpenPull[] = [];
         for (const row of rows) {
           // Forks cannot establish ownership through a PR body or branch.
+          // A fork's row only ever adds a hold (`naming`), so one of an odd
+          // shape is read as far as it goes and never fails the list the
+          // other readers take, which skipped forks before (issue 47).
           if (row?.head?.repo?.full_name !== repo) {
-            if (
-              !Number.isSafeInteger(row?.number) ||
-              row.number <= 0 ||
-              (row.body != null && typeof row.body !== 'string') ||
-              (row.base != null && typeof row.base?.ref !== 'string')
-            )
-              return null;
-            forked.push({
-              repo,
-              number: row.number,
-              head: null,
-              draft: row.draft === true,
-              updated: Date.parse(row.updated_at),
-              owner: null,
-              role: null,
-              branch: '',
-              base: row.base?.ref ?? '',
-              held: true,
-              refs: [],
-              issues: [],
-              bodyIssues: [],
-              foreign: false,
-              ours: false,
-              body: row.body ?? '',
-            });
+            if (Number.isSafeInteger(row?.number) && row.number > 0)
+              forked.push({
+                repo,
+                number: row.number,
+                head: null,
+                draft: row.draft === true,
+                updated: Date.parse(row.updated_at),
+                owner: null,
+                role: null,
+                branch: '',
+                base: typeof row.base?.ref === 'string' ? row.base.ref : '',
+                held: true,
+                refs: [],
+                issues: [],
+                bodyIssues: [],
+                foreign: false,
+                ours: false,
+                body: typeof row.body === 'string' ? row.body : '',
+              });
             continue;
           }
           if (

@@ -59,6 +59,7 @@ import {
   clearArchivedOwnerPulls,
   currentHandover,
   isHeldPull,
+  openPullStart,
   openTaskPulls,
   releaseTaskClaim,
 } from '../task-idle.ts';
@@ -3017,6 +3018,43 @@ describe('an open pull request that closes another session’s issue (issue 47)'
       ).toContain('run `crewmill-task adopt pr:300`');
     },
   );
+
+  test('a fork’s pull request holds the issue it names, and one of an odd shape fails no list', () => {
+    const own = {
+      number: 300,
+      draft: true,
+      updated_at: '2026-12-10T09:30:00Z',
+      head: { ref: BRANCH, sha: HEAD, repo: { full_name: PRODUCT_REPO } },
+      base: { ref: PRODUCT.base },
+      labels: [],
+      body: `<!-- factory-owner: ${OLD} -->\nRefs: issue 4098`,
+    };
+    const fork = (number: unknown, body: unknown) => ({
+      number,
+      head: { ref: 'main', repo: { full_name: 'someone/fork' } },
+      base: { ref: PRODUCT.base },
+      body,
+    });
+    const listed = [own, fork(301, 'Closes #4099'), fork('x', 7), fork(302, 7)];
+    const pulls = openTaskPulls((_command, args) => ({
+      code: 0,
+      stdout: JSON.stringify(
+        args[1]!.startsWith(`repos/${PRODUCT_REPO}/`) ? listed : [],
+      ),
+      stderr: '',
+    }));
+    expect(pulls.ownedBy(OLD)?.map(({ number }) => number)).toEqual([300]);
+    const issue = (id: string) => ({ id, fields: {} });
+    expect(
+      pulls.naming(issue('4099'))?.map(({ number, held }) => [number, held]),
+    ).toEqual([[301, true]]);
+    expect(openPullStart(pulls.naming(issue('4099')), new Set())).toEqual({
+      held: 'pr:301',
+    });
+    expect(pulls.naming(issue('4098'))?.map(({ number }) => number)).toEqual([
+      300,
+    ]);
+  });
 
   // The dispatch and the claim read GitHub through one predicate
   // (`openPullNames`): a start goes to an issue exactly when its claim
