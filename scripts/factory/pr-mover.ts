@@ -747,10 +747,11 @@ export interface RouteDeps {
   tellOwner: (session: string, message: string) => boolean;
   /**
    * The sessions the check-in found silent (woken with no reply, or gone at
-   * it; issue 79's check-in-diagnosis.ts): a live owner among them is past
-   * its deadline already. Absent, none is.
+   * it; check-in-diagnosis.ts), each with when it found them so: a live owner
+   * marked after its fix started is past its deadline already. Absent, none
+   * is.
    */
-  silent?: () => ReadonlySet<string>;
+  silent?: () => ReadonlyMap<string, string>;
 }
 
 /** A deadline's end, to the minute, rounded up. */
@@ -815,9 +816,9 @@ function pass(deps: MoverDeps): string[] {
   const shared = sharedRepository();
   let reads = 0;
   let actions = 0;
-  let silent: ReadonlySet<string> | undefined;
+  let silent: ReadonlyMap<string, string> | undefined;
   const silentOwners = (route: RouteDeps) =>
-    (silent ??= route.silent?.() ?? new Set<string>());
+    (silent ??= route.silent?.() ?? new Map<string, string>());
   const open = new Set<string>();
   // Paseo's listing, read once a pass and only when a state needs its owner's.
   let listing: readonly ListedSession[] | null | undefined;
@@ -1297,13 +1298,17 @@ function pass(deps: MoverDeps): string[] {
       // A live owner: its time, a deadline, then a seat. A seat that took a
       // fix over on this head gets its deadline at once. An owner the
       // check-in found silent (woken and no reply) has had its chance: its
-      // fix goes on as at a passed deadline. One in a turn now is at work, as
-      // the check-in itself holds (it clears the mark on its next tick), so
-      // it gets the normal wait.
-      const silent =
-        silentOwners(route).has(owner!) &&
+      // fix goes on as at a passed deadline. Only a mark made after the fix
+      // started counts: the verdict's own wake is a prompt the check-in has
+      // not judged yet. One in a turn now is at work, as the check-in itself
+      // holds (it clears the mark on its next tick), so it gets the normal
+      // wait.
+      const silentAt = silentOwners(route).get(owner!);
+      const silentNow =
+        silentAt !== undefined &&
+        Date.parse(silentAt) > start &&
         listed.find(({ id }) => id === owner)?.status !== 'running';
-      if (!silent) {
+      if (!silentNow) {
         const passed = deadlineDue(owner!, handed !== undefined);
         if (!passed) return;
       }
@@ -1311,7 +1316,10 @@ function pass(deps: MoverDeps): string[] {
       if (!issues.length) return toLead('no-issue');
       if (!idleSeats(deps.state, listed, issues).length)
         return toLead('no-seat');
-      hand(owner, silent ? 'it stayed silent after its check-in' : undefined);
+      hand(
+        owner,
+        silentNow ? 'it stayed silent after its check-in' : undefined,
+      );
     };
 
     /**

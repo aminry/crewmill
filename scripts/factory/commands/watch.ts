@@ -100,7 +100,7 @@ export default {
     } = await import('../review-request.ts');
     const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
     const { recoverPull } = await import('../pr-recovery.ts');
-    const { silentSessions } = await import('../check-in-diagnosis.ts');
+    const { silentSince } = await import('../check-in-diagnosis.ts');
     const { listedSessions } = await import('../task-adopt.ts');
     const { sendToRole } = await import('../send.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
@@ -594,8 +594,8 @@ export default {
           tellOwner: (session: string, message: string) =>
             tellLiveBuilder(realRunner, roster, session, message, 'steer') ===
             true,
-          // The sessions the check-in found silent (check-in-diagnosis.ts).
-          silent: () => silentSessions(paths.root),
+          // The sessions the check-in found silent, and when.
+          silent: () => silentSince(paths.root),
         };
       };
       // The pull request mover (pr-mover.ts): the routed job's, once a tick.

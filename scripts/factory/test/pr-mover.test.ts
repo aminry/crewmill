@@ -816,7 +816,9 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     // In a turn (the verdict woke it): at work, whatever the check-in's
     // mark says until its next tick, so the normal wait and deadline.
     const r = routed(t, [listed(OWNER, 'platform', 'running')]);
-    t.route = { ...t.route!, silent: () => new Set([OWNER]) };
+    // Marked after the fix started (the pass that first sees it).
+    const marked = new Date(clock + MINUTE / 2).toISOString();
+    t.route = { ...t.route!, silent: () => new Map([[OWNER, marked]]) };
     expect(t.pass()).toEqual([]);
     expect(r.log).toEqual([]);
     expect(record(5)!.actions).toEqual([]);
@@ -829,6 +831,22 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
       'goes to another builder seat to fix the G5 CHANGES, since it stayed silent after its check-in. Do not push',
     );
     expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
+  });
+
+  test("a check-in's silent mark made before the fix started does not count: the owner idle again gets the normal wait and deadline", () => {
+    const t = world();
+    issue();
+    pull();
+    // The verdict woke it after the mark; its turn ended with no push.
+    const r = routed(t);
+    const start = clock;
+    const marked = new Date(start - MINUTE).toISOString();
+    t.route = { ...t.route!, silent: () => new Map([[OWNER, marked]]) };
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+    clock += LIMIT;
+    expect(t.pass()).toEqual([deadline(due(start + 2 * LIMIT))]);
+    expect(r.log).toEqual([]);
   });
 
   test('a fresh read before the hand-off leaves a moved head to a later pass, tells the lead of another base once, and lets a fixed Self-check be asked', () => {
