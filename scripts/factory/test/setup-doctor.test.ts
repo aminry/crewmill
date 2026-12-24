@@ -1,0 +1,338 @@
+import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, expect, test, vi } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { checkProductCheckout } from '../checkout-doctor.ts';
+import { runDoctor } from '../doctor.ts';
+import { factoryPaths } from '../log.ts';
+import type { LoadedOwnerKeys } from '../passkey.ts';
+import { FACTORY, PRODUCT } from '../project.ts';
+import type { Runner } from '../runner.ts';
+import { checkRunnerExposure } from '../runner-exposure.ts';
+import { doctorCommand } from '../setup/cli.ts';
+import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
+import type { SetupStep } from '../setup/step.ts';
+import { createStateStep } from '../setup/steps/state.ts';
+import { fixtureGit, projectFixture } from './project-fixture.ts';
+import { folder, scripts, stub } from './product-pin-fixture.ts';
+
+afterEach(() => vi.unstubAllEnvs());
+
+const KEY_FINGERPRINT = 'ab'.repeat(32);
+const keys = (): LoadedOwnerKeys => ({
+  fetched: false,
+  keys: [
+    {
+      device: 'phone',
+      fingerprint: KEY_FINGERPRINT,
+      credential_id: 'credential-0123456789',
+      public_key: '',
+    },
+  ],
+});
+
+/** GitHub's answers for the runner exposure of a public repository. */
+function exposureRunner(
+  calls: string[][],
+  policy = 'all_external_contributors',
+): Runner {
+  return (command, args) => {
+    calls.push([command, ...args]);
+    const path = args[1] ?? '';
+    const stdout = path.endsWith('/actions/runners?per_page=1')
+      ? '{"total_count":0}'
+      : path.endsWith('/fork-pr-contributor-approval')
+        ? JSON.stringify({ approval_policy: policy })
+        : '{"private":false}';
+    return { code: 0, stdout, stderr: '' };
+  };
+}
+
+/** Every file under a folder with its mode and content. */
+function snapshot(root: string): Record<string, string> {
+  const files: Record<string, string> = {};
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      const mode = statSync(path).mode.toString(8);
+      if (entry.isDirectory()) {
+        files[`${path}/`] = mode;
+        walk(path);
+      } else files[path] = `${mode} ${readFileSync(path, 'base64')}`;
+    }
+  };
+  walk(root);
+  return files;
+}
+
+function world(compare = 'identical') {
+  const root = folder();
+  const checkout = projectFixture(join(root, 'product'));
+  fixtureGit(
+    checkout,
+    'remote',
+    'add',
+    'origin',
+    'https://github.com/acme/widgets.git',
+  );
+  const bin = join(root, 'bin');
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+  stub(
+    bin,
+    'gh',
+    `if [ "$6" = .default_branch ]; then echo main; else echo '${compare}'; fi`,
+  );
+  const home = testTempDir('setup-doctor-home-');
+  writeFileSync(join(home, 'events.jsonl'), '', { mode: 0o600 });
+  return { root, checkout, home };
+}
+
+function doctorDeps(
+  steps: readonly SetupStep[],
+  home: string,
+  run: Runner,
+): { deps: EngineDeps; out: string[] } {
+  const out: string[] = [];
+  return {
+    out,
+    deps: {
+      steps,
+      home,
+      userHome: home,
+      uid: 501,
+      env: { ...process.env, FACTORY_HOME: home },
+      run,
+      io: {
+        out: (line) => out.push(line),
+        err: (line) => out.push(`stderr: ${line}`),
+        interactive: false,
+        ask: async () => {
+          throw new Error('doctor asks nothing');
+        },
+        confirm: async () => {
+          throw new Error('doctor confirms nothing');
+        },
+        waitForPerson: async () => {
+          throw new Error('doctor waits for nobody');
+        },
+        now: () => new Date('2026-12-24T23:00:00Z'),
+      },
+    },
+  };
+}
+
+test("reports everything the doctor reported before steps, plus the state step's verify result, and changes nothing", async () => {
+  const { checkout, home } = world();
+  const step = createStateStep({ loadKeys: keys, checkout });
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps([step], home, exposureRunner(calls));
+  const before = snapshot(home);
+  const status = git(checkout);
+
+  expect(await runDoctorSteps(deps)).toBe(0);
+
+  // What `crewmill doctor` printed before setup had steps, in its order.
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const today = [
+    ...checkProductCheckout(checkout).lines,
+    ...runDoctor({ paths, loadKeys: keys }).lines,
+    ...checkRunnerExposure(exposureRunner([]), [FACTORY.repo, PRODUCT.repo])
+      .lines,
+  ];
+  expect(today).toEqual([
+    expect.stringContaining('product checkout: owns its Git directory'),
+    expect.stringContaining("is on GitHub's acme/widgets:main"),
+    'owner-keys (origin/main, cached): 1 registered',
+    `  - phone  ABAB-ABAB-ABAB-ABAB  (${KEY_FINGERPRINT})  cred:credential-0`,
+    'events.jsonl: 0 lines folded, 0 malformed, 0 ignored',
+    'unverified owner resolves: 0',
+    ...[
+      ...new Set(
+        [FACTORY.repo, PRODUCT.repo].map((repo) => repo.toLowerCase()),
+      ),
+    ].map((repo) =>
+      expect.stringMatching(
+        new RegExp(
+          `^runner exposure ${repo}: public, no self-hosted runner`,
+          'i',
+        ),
+      ),
+    ),
+  ]);
+  expect(out).toEqual([
+    `state: ${step.title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: present`,
+    `    product checkout ${checkout}: present`,
+    '  verify:',
+    ...today.map((line) => `    ${line}`),
+    '  state: ok',
+    'doctor: ok (1 step)',
+  ]);
+  expect(snapshot(home)).toEqual(before);
+  expect(git(checkout)).toEqual(status);
+  expect(
+    calls.every(
+      ([command, ...args]) =>
+        command === 'gh' && args[0] === 'api' && args.length === 2,
+    ),
+  ).toBe(true);
+});
+
+test('fails on each check that fails, names its step, and still runs the rest', async () => {
+  const { checkout, home } = world('diverged');
+  const broken: SetupStep = {
+    ...createStateStep({ loadKeys: keys, checkout }),
+    id: 'broken',
+    title: 'a step whose detect throws',
+    detect: async () => {
+      throw new Error('cannot read the thing');
+    },
+  };
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps(
+    [broken, createStateStep({ loadKeys: keys, checkout })],
+    home,
+    exposureRunner(calls, 'first_time_contributors'),
+  );
+  expect(await runDoctorSteps(deps)).toBe(1);
+  expect(out.slice(0, 4)).toEqual([
+    'broken: a step whose detect throws',
+    '  verify:',
+    'stderr: broken detect: cannot read the thing',
+    '    FAILED broken detect',
+  ]);
+  // Its verify still ran: a broken detect hides no other finding.
+  expect(out).toContain(
+    '  broken: FAILED (broken detect, product checkout, runner exposure)',
+  );
+  expect(out).toContainEqual(
+    expect.stringMatching(
+      /^ {4}product ref: ERROR .* is not on GitHub's acme\/widgets:main/,
+    ),
+  );
+  expect(out).toContain('    FAILED product checkout');
+  expect(out).toContain('    FAILED runner exposure');
+  expect(out).toContain('  state: FAILED (product checkout, runner exposure)');
+  expect(out.at(-1)).toBe('doctor: FAILED in broken, state');
+});
+
+test('a doctor step may not change anything, nor write to GitHub', async () => {
+  const home = testTempDir('setup-doctor-writes-');
+  const sneaky: SetupStep = {
+    id: 'sneaky',
+    title: 'a step that writes in verify',
+    detect: async (context) => {
+      context.run('gh', [
+        'api',
+        '--method',
+        'POST',
+        'repos/acme/widgets/labels',
+      ]);
+      return { facts: null, lines: [] };
+    },
+    questions: () => [],
+    plan: () => [],
+    apply: async (changes) => ({ changes }),
+    verify: async (context) => {
+      await context.perform({
+        kind: 'command',
+        summary: 'touch',
+        command: 'touch',
+        args: ['x'],
+      });
+      return [];
+    },
+  };
+  const calls: string[][] = [];
+  const { deps, out } = doctorDeps(
+    [
+      sneaky,
+      {
+        ...sneaky,
+        id: 'sneakier',
+        detect: async () => ({ facts: null, lines: [] }),
+      },
+    ],
+    home,
+    exposureRunner(calls),
+  );
+  expect(await runDoctorSteps(deps)).toBe(1);
+  expect(out).toContainEqual(
+    expect.stringContaining(
+      'sneaky detect is read-only: refused gh api --method POST',
+    ),
+  );
+  expect(out).toContainEqual(
+    expect.stringContaining(
+      'sneakier verify changes nothing: refused the command change "touch"',
+    ),
+  );
+  expect(calls).toEqual([]);
+});
+
+test('crewmill doctor takes no arguments', async () => {
+  const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  try {
+    expect(await doctorCommand(['--fix'])).toBe(2);
+    expect(err).toHaveBeenCalledWith('usage: crewmill doctor\n');
+  } finally {
+    err.mockRestore();
+  }
+});
+
+function git(checkout: string) {
+  return [
+    fixtureGit(checkout, 'status', '--porcelain'),
+    fixtureGit(checkout, 'for-each-ref'),
+  ];
+}
+
+test('crewmill setup previews through the command line and changes nothing', () => {
+  const home = testTempDir('setup-cli-home-');
+  const answers = join(home, 'setup.yml');
+  writeFileSync(answers, 'mergeQueue: none\n');
+  const run = (...args: string[]) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        join(scripts, 'factory', 'factory.ts'),
+        'setup',
+        ...args,
+      ],
+      {
+        env: { ...process.env, HOME: home, FACTORY_HOME: home },
+        encoding: 'utf8',
+        timeout: 20_000,
+      },
+    );
+  const before = snapshot(home);
+  const dry = run('acme/shop', '--dry-run', '--answers', answers);
+  expect(dry.stderr).toBe('');
+  expect(dry.status).toBe(0);
+  expect(dry.stdout.split('\n')).toEqual([
+    'setup --dry-run: previews only, nothing is changed',
+    `[1/1] state: ${createStateStep().title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: missing`,
+    expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    '',
+  ]);
+  const plan = run('--plan', '--json');
+  expect(plan.status).toBe(0);
+  expect(JSON.parse(plan.stdout)).toMatchObject({
+    steps: [{ id: 'state', questions: [], changes: [] }],
+    answers: {},
+  });
+  expect(run('--plan').status).toBe(2);
+  const missing = run('--answers', join(home, 'nope.yml'));
+  expect(missing.status).toBe(2);
+  expect(missing.stderr).toContain('cannot read the answers file');
+  expect(snapshot(home)).toEqual(before);
+});
