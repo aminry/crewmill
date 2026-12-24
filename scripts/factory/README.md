@@ -377,8 +377,12 @@ The job runs each pass as a child in its own process group under time bounds (`p
 A pass past a bound is killed with any command it runs, and its locks are removed.
 The job logs `REVIEW ACTION: reviews pass hung:` with the step it was in, and exits 0, so the next pass runs on the job's interval.
 `crewmill verdict` likewise holds `review-sessions.lock` only to read and save its row, never across GitHub or Paseo calls, and serializes concurrent verdicts for the same request under a per-request lock (`review-verdict-<id>.lock`) with a re-read and comparison before every save.
-On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the append-only `review-sessions-archive.jsonl` so every lock hold reads and writes a small live file.
-History readers (`readAllReviews` in `review-request.ts`: cost snapshots, `crewmill cost reviews`, review tier lookup, one-review cap, overdue checks, auto-queue and future reports) read both files and deduplicate by request ID.
+On each dispatch pass, retired rows (`finished`, `stale` or `failed` with `archivedAt`, after verdict and cost are recorded) older than 24 hours move out of `review-sessions.json` into the review archive so every lock hold reads and writes a small live file.
+The archive is one append-only file per UTC month of the rows' `archivedAt` (`review-sessions-archive-YYYY-MM.jsonl`, `0o600`, fsynced before the live file is rewritten), plus `review-sessions-archive-index.json`, which holds each file's highest pull request number per repository (`review-archive.ts`).
+The single `review-sessions-archive.jsonl` of earlier versions is never written again and is still read.
+History readers (`readAllReviews` in `review-request.ts`: cost snapshots, `crewmill cost reviews`, review tier lookup, one-review cap, overdue checks, auto-queue, seat handoffs, verdict notices, and `crewmill models` in full) read the live file and the archive and deduplicate by request ID.
+Each reads only the files that may hold what it asks: a pull request's readers skip the files whose highest number for its repository is lower, and a report of some days skips the months before them, so a watch pass or `crewmill review` reads only the months since the oldest pull request it asks about, however long the history.
+The index only ever covers more than a file holds: a file larger than its entry says (one an earlier version appended to), or a lost or damaged index, costs a full read of that file and never hides a row, and the next compaction writes the index again.
 A start that fails waits 5 minutes before it is tried again, so frequent passes do not spend the GitHub quota, and the requests behind it can take the slot.
 A replaced head requires a new request.
 When the latest review returned CHANGES and the head is unchanged, use `--again` with a new reason of up to 500 bytes describing the evidence that changed.
@@ -467,13 +471,13 @@ The denominator is the landed product pull requests as `crewmill cost reviews` c
 ### Builder model outcomes
 
 `crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]` reports builder outcomes per model, by role (`role:*`) and by work kind, for every registered project and in total (and `crewmill cost week` includes the same section for the seven-day cost window).
-It reads only local factory records (`events.jsonl`, `task-costs.json`, `cost-snapshots.jsonl`, `review-sessions.json` and `review-sessions-archive.jsonl`, plus single-PR changed paths from the local project checkout's git log), so it makes no GitHub API calls.
+It reads only local factory records (`events.jsonl`, `task-costs.json`, `cost-snapshots.jsonl`, `review-sessions.json` and the review archive, plus single-PR changed paths from the local project checkout's git log), so it makes no GitHub API calls.
 
 - Builder sessions come from recycle notes in `events.jsonl`, joined with `task-costs.json` and issue claims; revived sessions inherit their predecessor's issues.
 - Outcome rate counts issues landed while a session of that model held them over all finished issues it worked (handed to another model, closed not completed, or left open); in-flight issues held by a live session are left out of the rate.
 - Mixed issues worked by more than one model are owned by the model with the most session hours on them.
 - Cost per landed issue divides all of the model's builder dollars (from list-price token estimates in `cost-snapshots.jsonl`, falling back to `task-costs.json` dollars or token list prices) by the issues it landed, so unfinished work counts against it.
-- G5 rounds (median and mean) and G5 CHANGES share use finished code reviews in `review-sessions.json` and `review-sessions-archive.jsonl` (excluding proof-plan reviews), attributed to the PR's builder model (most session hours among its owner sessions, else its issue owner).
+- G5 rounds (median and mean) and G5 CHANGES share use finished code reviews in `review-sessions.json` and the review archive (excluding proof-plan reviews), attributed to the PR's builder model (most session hours among its owner sessions, else its issue owner).
 - Escapes (`collector:escapes` / `Caused by: #<PR>`) are attributed to the PR's builder model.
 - Churn counts early closures and left-behind revivals per 10 session-hours, with 8-hour hard stops counted separately.
 - Work kinds (such as `feature`, `bug`, `flaky`, `CSS/visual`, `CI/tooling`, `docs`) are configured per project in `.factory/project.yml` under the optional `workKinds` section (`default` plus ordered `rules` matching `labels` and/or changed `paths` with `pathsMatch: any | all`); when omitted, only the project's configured `flaky` and `bug` labels fall back ahead of `feature`.

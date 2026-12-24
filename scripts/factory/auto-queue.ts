@@ -718,7 +718,11 @@ export function autoQueue(deps: Deps): boolean {
       }
     }
     if (queueGate && write) {
-      const requested = finalReviewHeads(paths, PRODUCT.repo);
+      const requested = finalReviewHeads(
+        paths,
+        PRODUCT.repo,
+        Math.min(...unblocked.map(({ number }) => number)),
+      );
       const nowMs = now.getTime();
       for (const candidate of unblocked) {
         const { number, headRefOid: head, headRefName: branch } = candidate;

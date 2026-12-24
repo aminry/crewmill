@@ -185,7 +185,13 @@ export function reviewCostSummary(
   state?: FactoryState,
 ) {
   const waits = observedReviewWait(readTail(paths, 0).lines);
-  const requests = readAllReviews(paths);
+  // Only sessions started from `start` on are counted, and a row retires
+  // after it starts, so the archive is read from then.
+  const since = new Date(`${start}T00:00:00.000Z`);
+  const requests = readAllReviews(
+    paths,
+    Number.isFinite(since.getTime()) ? { since } : {},
+  );
   const between = (at: string, from: string, through: string) => {
     const day = at.slice(0, 10);
     return day >= from && day <= through;

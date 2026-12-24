@@ -1,11 +1,17 @@
-import { writeFileSync } from 'node:fs';
+import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { appendLines, factoryPaths } from '../log.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import type { RecoveryTarget } from '../pr-recovery.ts';
 import { recoveryMessage } from '../pr-recovery-state.ts';
-import type { ReviewRequest } from '../review-request.ts';
+import { reviewArchiveMonthFile } from '../review-archive.ts';
+import {
+  compactReviews,
+  readReviews,
+  withReviews,
+  type ReviewRequest,
+} from '../review-request.ts';
 import { HANDOFF_WAIT_MS, handOffPulls } from '../seat-handoff.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -47,6 +53,7 @@ function setup(
     labels?: string[];
     owner?: string | null;
     branch?: string;
+    /** The review rows handed in; with none, the pass reads the project's files. */
     reviews?: ReviewRequest[];
     reviewer?: 'G5' | 'G6';
     live?: string[];
@@ -146,7 +153,7 @@ function setup(
       },
       now: new Date(T0 + minutes * 60_000),
       out: (line) => lines.push(line),
-      reviews: () => options.reviews ?? [],
+      ...(options.reviews ? { reviews: () => options.reviews! } : {}),
     });
   const collect = (fields: object, sha = HEAD) =>
     appendLines(paths, [
@@ -308,6 +315,60 @@ test('the lead is told once when a seat takes the pull request, and once per hea
     ),
   );
   expect(PROJECT.team).toBeTruthy();
+});
+
+test('the round limit counts archived rounds the pass reads itself, from only the files that may hold its pull requests', () => {
+  const t = setup({ kind: 'changes', reviewer: 'G5' });
+  let serial = 0;
+  const retired = (number: number, archivedAt: string): ReviewRequest => {
+    serial += 1;
+    return {
+      id: `${serial.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`,
+      repo: PRODUCT.repo,
+      number,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: HEAD,
+      requestedAt: archivedAt,
+      status: 'finished',
+      attempts: 1,
+      verdict: { word: 'CHANGES', id: serial },
+      finishedAt: archivedAt,
+      archivedAt,
+    };
+  };
+  // An older pull request's round in November, and this one's two spent
+  // rounds in December, all compacted out of the live file.
+  withReviews(t.paths, (rows, save) => {
+    rows.push(
+      retired(PR - 100, '2026-11-10T00:00:00.000Z'),
+      retired(PR, '2026-12-20T00:00:00.000Z'),
+      retired(PR, '2026-12-20T06:00:00.000Z'),
+    );
+    save();
+  });
+  expect(compactReviews(t.paths, new Date(T0))).toBe(3);
+  expect(readReviews(t.paths)).toEqual([]);
+  // The pass never opens the November file: it holds no adoptable pull request.
+  const november = join(t.paths.root, reviewArchiveMonthFile('2026-11'));
+  chmodSync(november, 0o000);
+  try {
+    t.pass(0);
+    t.pass(WAIT + 1);
+  } finally {
+    chmodSync(november, 0o600);
+  }
+  expect(t.targets).toEqual([]);
+  // With one spent round only, the same pass hands it off.
+  const first = setup({ kind: 'changes', reviewer: 'G5' });
+  withReviews(first.paths, (rows, save) => {
+    rows.push(retired(PR, '2026-12-20T00:00:00.000Z'));
+    save();
+  });
+  expect(compactReviews(first.paths, new Date(T0))).toBe(1);
+  first.pass(0);
+  first.pass(WAIT + 1);
+  expect(first.targets).toHaveLength(1);
 });
 
 test('a CHANGES verdict waits while another gate still reviews the same head', () => {
