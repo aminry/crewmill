@@ -52,8 +52,11 @@ import {
   forkHead,
   getReviewPull,
   occupiesSlot,
+  OTHER_PROJECT_PULL,
+  otherProjectPull,
   readReviews,
   requestTier,
+  REVIEW_START_ATTEMPTS,
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
@@ -132,8 +135,14 @@ const TURN_GRACE = 15 * 60_000;
 const SETTLED_FOR = 10 * 60_000;
 /** How often a session that stays unreconcilable is named again. */
 const TROUBLE_REPEAT = 60 * 60_000;
-const LAUNCH_ATTEMPTS = 3;
+const LAUNCH_ATTEMPTS = REVIEW_START_ATTEMPTS;
 const START_RETRY = 5 * 60_000;
+
+/** The first line of why a start failed, bounded, for the job's log. */
+const startError = (error: unknown) =>
+  (error instanceof Error ? error.message : String(error))
+    .split('\n')[0]!
+    .slice(0, 200);
 
 /** What a review session reads when its verdict was refused for naming a project. */
 export const REWORD_PROMPT =
@@ -266,7 +275,8 @@ function installationBlocked(
 
 /**
  * What a start did with its row: `launched` took a review slot, `stale` marked
- * a superseded request without launching, `held` put the row back for the next
+ * a superseded request without launching, `refused` gave up another project's
+ * pull request without launching (`otherProjectPull`), `held` put the row back for the next
  * pass (the account has no room or the cap listing could not be read), `busy`
  * put it back because `installation-launch.lock` was busy past its bounded
  * wait, `lock-error` put it back because `installation-launch.lock` could not
@@ -276,7 +286,13 @@ function installationBlocked(
 type StartOutcome =
   | {
       outcome:
-        'launched' | 'stale' | 'held' | 'busy' | 'lock-error' | 'unconfirmed';
+        | 'launched'
+        | 'stale'
+        | 'refused'
+        | 'held'
+        | 'busy'
+        | 'lock-error'
+        | 'unconfirmed';
     }
   | { outcome: 'capped'; wait: InstallationCapWait };
 
@@ -365,6 +381,21 @@ function startReview(
   }
   if (pull.state !== 'open' || head !== review.head)
     throw new Error('Unreadable review head');
+  // Another project's pull request in the shared factory repository: its own
+  // desk serves it, and asking again here would fail the same way.
+  if (otherProjectPull(review.repo, pull)) {
+    edit(review, (current, save) => {
+      delete current.retryAt;
+      current.status = 'failed';
+      current.unstarted = 'other-project';
+      current.finishedAt = deps.now().toISOString();
+      save();
+    });
+    deps.out(
+      `REVIEW ACTION: did not start ${review.reviewer} ${reviewTarget(review)} at ${review.head}: ${OTHER_PROJECT_PULL}`,
+    );
+    return { outcome: 'refused' };
+  }
 
   const comments = issueCommentsRest(deps.run, review.number, review.repo);
   const earlier = earlierVerdicts(comments, review, reviewerLogin(review.repo));
@@ -791,6 +822,16 @@ export function tickReviews(deps: Deps) {
         return;
       }
       const listed = listAgents(deps.run);
+      /** Whoever waits for a request that will get no verdict is told, once: as the pass makes it `failed`. */
+      const tellLost = (review: ReviewRequest) => {
+        try {
+          step(`tell about review ${review.id}`, () => deps.lost?.(review));
+        } catch {
+          deps.out(
+            `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
+          );
+        }
+      };
       const wasFailed = new Set(
         rows.filter((row) => row.status === 'failed').map((row) => row.id),
       );
@@ -841,8 +882,10 @@ export function tickReviews(deps: Deps) {
                       current.workspace = known.workspaceId;
                     current.status =
                       current.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
-                    if (current.status === 'failed')
+                    if (current.status === 'failed') {
                       current.finishedAt = deps.now().toISOString();
+                      current.unstarted = 'start-failed';
+                    }
                     save();
                     return current.status === 'failed';
                   });
@@ -944,16 +987,9 @@ export function tickReviews(deps: Deps) {
           });
         }
       } finally {
-        for (const review of rows) {
-          if (review.status !== 'failed' || wasFailed.has(review.id)) continue;
-          try {
-            step(`tell about review ${review.id}`, () => deps.lost?.(review));
-          } catch {
-            deps.out(
-              `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)}`,
-            );
-          }
-        }
+        for (const review of rows)
+          if (review.status === 'failed' && !wasFailed.has(review.id))
+            tellLost(review);
       }
 
       const reviewLimits = deps.reviewLimits ?? REVIEW_SESSION_LIMITS;
@@ -1108,24 +1144,39 @@ export function tickReviews(deps: Deps) {
               installationCap = started.wait;
               break;
             }
+            if (started.outcome === 'refused') tellLost(review);
             if (started.outcome === 'launched')
               routed.push(router().started(label, route, 'collector:reviews'));
           } catch (error) {
             if (deps.skipIfBusy && error instanceof LockBusyError) throw error;
             failed = true;
-            // Only a start that never began: a 'starting' row is reconciled above.
-            if (review.status === 'queued') {
+            // Only a start that never began: a 'starting' row is reconciled
+            // above. It counts as an attempt, so a start that keeps failing
+            // ends after LAUNCH_ATTEMPTS, however it fails.
+            const ended =
+              review.status === 'queued' &&
               editReview(review, (current, save) => {
-                if (current.status !== 'queued') return;
-                current.retryAt = new Date(
-                  deps.now().getTime() + START_RETRY,
-                ).toISOString();
+                if (current.status !== 'queued') return false;
+                current.attempts += 1;
+                if (current.attempts < LAUNCH_ATTEMPTS) {
+                  current.retryAt = new Date(
+                    deps.now().getTime() + START_RETRY,
+                  ).toISOString();
+                } else {
+                  delete current.retryAt;
+                  current.status = 'failed';
+                  current.unstarted = 'start-failed';
+                  current.finishedAt = deps.now().toISOString();
+                }
                 save();
+                return current.status === 'failed';
               });
-            }
             deps.out(
-              `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head}`,
+              `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head} (${startError(error)})${
+                ended ? `; gave up after ${LAUNCH_ATTEMPTS} attempts` : ''
+              }`,
             );
+            if (ended) tellLost(review);
           }
           // A start that began, or that failed on a read, uses one of the
           // launches (a failing GitHub or Paseo call is not retried for every row

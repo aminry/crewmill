@@ -23,6 +23,7 @@ import { factoryPaths } from '../log.ts';
 import {
   FACTORY,
   NOTICE_SETTINGS,
+  ownerMarker,
   PRODUCT,
   PRODUCT_REPO,
   PROJECT,
@@ -52,6 +53,8 @@ import {
   finalReviewHeads,
   lostRereviewReason,
   MAX_REVIEWS_PER_ROLE,
+  OTHER_PROJECT_PULL,
+  otherProjectPull,
   queueOverdueReviews,
   readAllReviews,
   readReviewArchive,
@@ -62,6 +65,7 @@ import {
   REVIEW_COMPACT_AFTER_MS,
   REVIEW_LABEL,
   REVIEW_ROLLOUT,
+  REVIEW_START_ATTEMPTS,
   standingRequest,
   withReviews,
   type Reviewer,
@@ -100,10 +104,13 @@ import { ensureScratchRoot } from '../scratch.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { lostReviewNotice, postVerdict } from '../verdict.ts';
 
+/** Whether this desk's project is the one whose repository the factory's is. */
+const homeDesk = vi.hoisted(() => ({ on: false }));
 vi.mock('../project.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../project.ts')>();
   return {
     ...actual,
+    sharedRepository: () => homeDesk.on || actual.sharedRepository(),
     USAGE_POLICY: {
       ...actual.USAGE_POLICY,
       get accounts() {
@@ -114,7 +121,10 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  homeDesk.on = false;
+});
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -210,6 +220,10 @@ function fixture() {
     duringPullRead: (): void => undefined,
     duringCommentPost: (): void => undefined,
     owner: { id: OWNER, role: 'platform', key: 'platform', status: 'idle' },
+    /** The session team a pull request's `factory-owner-project` line names; no line when undefined. */
+    ownerProject: ((): string | undefined => undefined) as (
+      number: number,
+    ) => string | undefined,
     /** The change since an approved head (review-delta.ts), by `<from>...<head>`; unset pairs are not served. */
     deltas: {} as Record<string, OwnDelta>,
     /** A compare's diff, by `<a>...<b>`, where it is not the base's. */
@@ -253,6 +267,9 @@ function fixture() {
             controls.proof,
             controls.selfCheck(heads.get(Number(pr)) ?? HEAD),
             `<!-- factory-owner: ${controls.owner.id} -->`,
+            ...(controls.ownerProject(Number(pr))
+              ? [ownerMarker('project', controls.ownerProject(Number(pr))!)]
+              : []),
           ].join('\n'),
           labels: labels.map((name) => ({ name })),
         });
@@ -525,6 +542,7 @@ function fixture() {
     extra: {
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof dispatchReviews>[0]['projectCaps'];
+      lost?: Parameters<typeof dispatchReviews>[0]['lost'];
     } = {},
   ) => {
     time += REVIEW_JOB_SECONDS * 1000;
@@ -1579,6 +1597,7 @@ test('a start that never finds its session after its last attempt is lost when i
   f.tick();
   expect(readReviews(f.paths)[0]).toMatchObject({
     status: 'failed',
+    unstarted: 'start-failed',
     finishedAt: f.now().toISOString(),
   });
 });
@@ -3372,6 +3391,257 @@ test('a failed start waits before its calls repeat and does not hold up the queu
   f.advance(1);
   f.jobPass();
   expect(statuses(f.paths)[0]).toEqual([42, 'active']);
+});
+
+/** The lead as a live session, so that a notice routed to the lead arrives. */
+const listLead = (f: ReturnType<typeof fixture>) =>
+  f.agents.push({
+    id: 'fixture-lead',
+    status: 'idle',
+    workspaceId: 'wks_900',
+    labels: { team: TASK_PROJECT.team, role: 'lead' },
+    provider: 'claude/claude-opus-5-5',
+    name: 'lead',
+  });
+
+test('a start that keeps failing is given up after its third attempt, and the lead is told when the pull request cannot be read', () => {
+  const f = fixture();
+  listLead(f);
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  const failure = `REVIEW ACTION: could not start g6 ${FACTORY.repo}#42 at ${HEAD} (gh api repos/${FACTORY.repo}/pulls/42 failed: API rate limit exceeded)`;
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    attempts: 1,
+  });
+  expect(f.warnings.at(-1)).toBe(failure);
+  // Each retry waits out START_RETRY; a pass before it reads nothing.
+  f.controls.reads.length = 0;
+  f.jobPass({ lost });
+  expect(f.controls.reads).toEqual([]);
+  f.advance(5);
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    attempts: 2,
+  });
+  expect(f.sends).toEqual([]);
+  f.advance(5);
+  f.jobPass({ lost });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'failed',
+    attempts: REVIEW_START_ATTEMPTS,
+    unstarted: 'start-failed',
+    finishedAt: f.now().toISOString(),
+  });
+  expect(readReviews(f.paths)[0]?.retryAt).toBeUndefined();
+  expect(f.warnings.at(-1)).toBe(
+    `${failure}; gave up after ${REVIEW_START_ATTEMPTS} attempts`,
+  );
+  const again = `\`crewmill review '${FACTORY.repo}#42' --as g6 --head ${HEAD}\``;
+  // Whoever asked cannot be read from the pull request, so the lead is told.
+  expect(f.sends).toEqual([
+    [
+      'send',
+      'fixture-lead',
+      expect.stringContaining(
+        `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD} after ${REVIEW_START_ATTEMPTS} attempts, so the review was given up (the review job's log has each error). Ask again with ${again}.`,
+      ),
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  // A given-up request is never tried again, and no session or workspace
+  // was ever opened for it.
+  f.controls.reads.length = 0;
+  for (const minutes of [5, 10, 60]) {
+    f.advance(minutes);
+    f.jobPass({ lost });
+  }
+  expect(f.controls.reads).toEqual([]);
+  expect(f.sends).toHaveLength(1);
+  expect(f.launches).toEqual([]);
+  expect(f.workspaces).toEqual([]);
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+  // The command the notice names asks it again, once the pull request reads.
+  f.controls.broken.clear();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass({ lost });
+  expect(statuses(f.paths)).toEqual([
+    [42, 'failed'],
+    [42, 'active'],
+  ]);
+});
+
+test('a start that fails after reading its pull request tells the builder that asked when it is given up', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
+  // The head reads and is current; the verdicts so far do not.
+  f.controls.commentsDown = true;
+  for (let attempt = 1; attempt <= REVIEW_START_ATTEMPTS; attempt += 1) {
+    f.jobPass({ lost: (review) => tellLost(f, review) });
+    f.advance(5);
+  }
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'failed',
+    unstarted: 'start-failed',
+  });
+  expect(f.sends).toEqual([
+    [
+      'send',
+      OWNER,
+      `REVIEW ACTION: G5 could not start for ${FACTORY.repo}#42 at ${HEAD} after ${REVIEW_START_ATTEMPTS} attempts, so the review was given up (the review job's log has each error). Ask again with \`crewmill review '${FACTORY.repo}#42' --as g5 --head ${HEAD}\`.`,
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  expect(f.launches).toEqual([]);
+});
+
+test('a queued request whose head moved while its start kept failing is marked stale before any start, not given up', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  f.jobPass({ lost: (review) => tellLost(f, review) });
+  f.advance(5);
+  f.jobPass({ lost: (review) => tellLost(f, review) });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    attempts: REVIEW_START_ATTEMPTS - 1,
+  });
+  // The builder pushed, and GitHub reads again.
+  f.controls.broken.clear();
+  f.heads.set(42, NEXT);
+  f.advance(5);
+  f.controls.reads.length = 0;
+  f.jobPass({ lost: (review) => tellLost(f, review) });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'stale',
+    attempts: REVIEW_START_ATTEMPTS - 1,
+  });
+  expect(readReviews(f.paths)[0]?.unstarted).toBeUndefined();
+  // One read of the pull request, and nothing else: no comments, workspace,
+  // session or notice.
+  expect(f.controls.reads).toEqual([42]);
+  expect(f.workspaces).toEqual([]);
+  expect(f.launches).toEqual([]);
+  expect(f.sends).toEqual([]);
+  f.jobPass({ lost: (review) => tellLost(f, review) });
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+});
+
+test("crewmill review refuses another project's factory pull request on this desk", () => {
+  const f = fixture();
+  f.controls.ownerProject = () => 'another-team';
+  expect(f.request([`${FACTORY.repo}#42`, '--as', 'g6', '--head', HEAD])).toBe(
+    1,
+  );
+  expect(f.request([`${FACTORY.repo}#42`, '--head', HEAD])).toBe(1);
+  expect(f.warnings).toEqual([
+    `crewmill review: ${FACTORY.repo}#42 is not reviewed here: ${OTHER_PROJECT_PULL}`,
+    `crewmill review: ${FACTORY.repo}#42 is not reviewed here: ${OTHER_PROJECT_PULL}`,
+  ]);
+  expect(readReviews(f.paths)).toEqual([]);
+  // This project's own line, in the opaque form or as the team, is served.
+  f.controls.ownerProject = () => PROJECT.team;
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  // The project's own repository is not shared: its line is not read.
+  f.controls.ownerProject = () => 'another-team';
+  expect(f.ask(PRODUCT_REPO, 43, 'g6')).toBe(0);
+  // The desk of the project whose repository the factory's is serves them all.
+  homeDesk.on = true;
+  expect(f.ask(FACTORY.repo, 44, 'g6')).toBe(0);
+  expect(statuses(f.paths)).toEqual([
+    [42, 'queued'],
+    [43, 'queued'],
+    [44, 'queued'],
+  ]);
+});
+
+test("a queued request for another project's factory pull request is refused at its start, uses no slot, and is never retried", () => {
+  const f = fixture();
+  listLead(f);
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  const limits = { g5: 1, g6: 1 };
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  expect(f.ask(FACTORY.repo, 43, 'g6')).toBe(0);
+  // Its body names another project after it was asked (or before this desk
+  // refused such requests).
+  f.controls.ownerProject = (number) =>
+    number === 42 ? 'another-team' : undefined;
+  f.jobPass({ lost, reviewLimits: limits });
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    number: 42,
+    status: 'failed',
+    unstarted: 'other-project',
+    attempts: 0,
+    finishedAt: f.now().toISOString(),
+  });
+  // The one slot went to the request behind it in the same pass.
+  expect(statuses(f.paths)[1]).toEqual([43, 'active']);
+  expect(f.workspaces).toHaveLength(1);
+  expect(f.launches).toHaveLength(1);
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: did not start g6 ${FACTORY.repo}#42 at ${HEAD}: ${OTHER_PROJECT_PULL}`,
+  );
+  // Its builders are another project's, so only this project's lead hears.
+  expect(f.sends).toEqual([
+    [
+      'send',
+      'fixture-lead',
+      expect.stringContaining(
+        `REVIEW ACTION: G6 was not started for ${FACTORY.repo}#42 at ${HEAD}: ${OTHER_PROJECT_PULL}.`,
+      ),
+      '--behavior',
+      'steer',
+      '--no-wait',
+    ],
+  ]);
+  f.controls.reads.length = 0;
+  for (const minutes of [5, 10, 60]) {
+    f.advance(minutes);
+    f.jobPass({ lost, reviewLimits: limits });
+  }
+  expect(f.controls.reads.filter((number) => number === 42)).toEqual([]);
+  expect(f.sends).toHaveLength(1);
+  expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
+});
+
+test("only a branch of the factory's repository names the project that owns it", () => {
+  const body = (team: string) => `Body.\n${ownerMarker('project', team)}`;
+  const pull = (team: string, head = FACTORY.repo) => ({
+    state: 'open',
+    body: body(team),
+    head: { sha: HEAD, repo: { full_name: head } },
+  });
+  expect(otherProjectPull(FACTORY.repo, pull('another-team'))).toBe(true);
+  // A fork's body is anyone's to write.
+  expect(
+    otherProjectPull(FACTORY.repo, pull('another-team', 'fork/crewmill')),
+  ).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, {
+      ...pull('another-team'),
+      head: { sha: HEAD, repo: null },
+    }),
+  ).toBe(false);
+  expect(otherProjectPull(FACTORY.repo, pull(PROJECT.team))).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, {
+      ...pull(PROJECT.team),
+      body: `<!-- factory-owner-project: ${PROJECT.team} -->`,
+    }),
+  ).toBe(false);
+  expect(
+    otherProjectPull(FACTORY.repo, { ...pull('x'), body: 'No owner lines.' }),
+  ).toBe(false);
+  expect(
+    otherProjectPull(PRODUCT_REPO, pull('another-team', PRODUCT_REPO)),
+  ).toBe(false);
 });
 
 test("status gives each waiting request's place, why it waits and the next pass", () => {
