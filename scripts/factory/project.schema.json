@@ -323,6 +323,112 @@
             "$ref": "#/$defs/regex"
           }
         },
+        "ci": {
+          "description": "What the factory reads from the product's CI job and step names (ci-jobs.ts, queue-runs.ts, main-safety-github.ts). Every field is optional; an unset field means the factory knows no such job or step, and each reader takes the safe course described per field.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rollUps": {
+              "description": "Jobs that only report others: each runs even when its run is cancelled and then fails for what was cancelled, so a reader looks at the jobs it reports instead (job name, and a pattern for the job names it reports; each job once). Unset: no job is a roll-up, so a roll-up's failure counts as its own everywhere, the automatic revert included; a project with roll-up jobs must set this.",
+              "type": "array",
+              "maxItems": 20,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "job": { "$ref": "#/$defs/text" },
+                  "reports": { "$ref": "#/$defs/regex" }
+                },
+                "required": ["job", "reports"]
+              }
+            },
+            "noVerdictJobs": {
+              "description": "Jobs whose end says nothing about the change, besides any job whose name holds `(advisory)`. Unset: only the `(advisory)` rule.",
+              "type": "array",
+              "maxItems": 20,
+              "items": { "$ref": "#/$defs/regex" }
+            },
+            "queuePropagation": {
+              "description": "For a cancelled merge-queue CI attempt: a job whose failure only propagates its producers' state through one named step (job, step, and patterns for the producer jobs that step reads). Each (job, step) once; `browserReports` adds `product.browserReportJobs` to the producers. Unset: no failure is propagation, so a failed job makes the attempt failed.",
+              "type": "array",
+              "maxItems": 40,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "job": { "$ref": "#/$defs/text" },
+                  "step": { "$ref": "#/$defs/text" },
+                  "producers": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": { "$ref": "#/$defs/regex" }
+                  },
+                  "browserReports": { "type": "boolean" }
+                },
+                "required": ["job", "step", "producers"]
+              }
+            },
+            "resultJob": {
+              "description": "The job that reports a CI run's overall result. Set it, `pathsJob`, `equivalentCheckoutStep` and `laneSelector` all together or not at all. With them the safety net reads which lanes a landing's merge-queue run left out. Unset: the safety net finds no queue run for a landing, and so no lane left out.",
+              "$ref": "#/$defs/text"
+            },
+            "pathsJob": {
+              "description": "The job that classifies a run's changed paths and records an equivalent checkout. Unset: as for `resultJob`.",
+              "$ref": "#/$defs/text"
+            },
+            "equivalentCheckoutStep": {
+              "description": "The name of `pathsJob`'s step that records an equivalent checkout, with `{pr}` for the pull request number and then `{sha}` for a 40-hex commit, each exactly once and in that order. Unset: as for `resultJob`.",
+              "type": "string",
+              "maxLength": 200,
+              "pattern": "^[^\\x00-\\x1f\\x7f]*\\{pr\\}[^\\x00-\\x1f\\x7f]*\\{sha\\}[^\\x00-\\x1f\\x7f]*$(?![\\s\\S])"
+            },
+            "laneSelector": {
+              "description": "The step of `pathsJob` that picks a merge-queue run's lanes, the log prefix of its one record line (followed by the picked lanes, comma-separated), every lane it can pick, and the lanes every pick holds, each of them one of `lanes`. Unset: no lane counts as left out.",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "step": { "$ref": "#/$defs/text" },
+                "marker": { "$ref": "#/$defs/text" },
+                "lanes": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 40,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/slug" }
+                },
+                "always": {
+                  "type": "array",
+                  "maxItems": 40,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/slug" }
+                }
+              },
+              "required": ["step", "marker", "lanes", "always"]
+            },
+            "failureList": {
+              "description": "Where a full run logs the failing specs the safety net replays: the job, and its step that must have succeeded for the list to be read (the job logs one `MAIN_SAFETY_SPECS [...]` line). Unset: the safety net reads no failure list, so it replays nothing and attributes no failure to a landing.",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "job": { "$ref": "#/$defs/text" },
+                "step": { "$ref": "#/$defs/text" }
+              },
+              "required": ["job", "step"]
+            },
+            "fullRunInputs": {
+              "description": "Inputs of the CI workflow's dispatch that the safety net sets to `true` besides `mainSafetyNet`, which this list does not repeat; the workflow must declare each. Unset: only `mainSafetyNet`.",
+              "type": "array",
+              "maxItems": 20,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z][A-Za-z0-9_-]*$(?![\\s\\S])",
+                "not": { "const": "mainSafetyNet" }
+              }
+            }
+          }
+        },
         "prCheck": {
           "type": "object",
           "additionalProperties": false,
