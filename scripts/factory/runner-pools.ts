@@ -75,6 +75,8 @@ export interface PoolWait {
   /** Online runners that carry every label, and how many of them are not busy (always 0 here). */
   total: number;
   free: number;
+  /** The organisation's runners could not be read: the pool may be larger. */
+  orgUnreadable?: true;
 }
 
 /** A queued job of one of a head's runs, with no runner yet. */
@@ -131,8 +133,9 @@ function readHeadJobs(
  * for an organisation's repository, the organisation's. Not ok when a read
  * failed or is refused: a pool it cannot see is no capacity fact.
  */
-function readPoolRunners(run: Runner, repo: string): Read<PoolRunner[]> {
+function readPoolRunners(run: Runner, repo: string): Read<PoolRead> {
   const runners: PoolRunner[] = [];
+  let orgUnreadable = false;
   const owner = repo.split('/')[0]!;
   for (const [endpoint, optional] of [
     [`repos/${repo}/actions/runners`, false],
@@ -145,8 +148,12 @@ function readPoolRunners(run: Runner, repo: string): Read<PoolRunner[]> {
       allowNotFound: optional,
     });
     if (!paged.ok) {
-      // A user's repository has no organisation runners to list.
-      if (optional && paged.kind === 'forbidden') continue;
+      // A refused organisation list leaves the repository's runners, and
+      // the line says the pool may be larger (as queued-no-runner does).
+      if (optional && paged.kind === 'forbidden') {
+        orgUnreadable = true;
+        continue;
+      }
       return { ok: false };
     }
     for (const one of paged.items) {
@@ -159,13 +166,19 @@ function readPoolRunners(run: Runner, repo: string): Read<PoolRunner[]> {
       runners.push({ labels, busy: one.busy === true });
     }
   }
-  return { ok: true, value: runners };
+  return { ok: true, value: { runners, orgUnreadable } };
+}
+
+/** The runners a read found, and whether the organisation's were refused. */
+interface PoolRead {
+  runners: PoolRunner[];
+  orgUnreadable: boolean;
 }
 
 /** The jobs past their pool's limit whose every runner is busy. */
 function poolWaits(
   jobs: readonly HeadJob[],
-  runners: readonly PoolRunner[],
+  { runners, orgUnreadable }: PoolRead,
   now: number,
   limits: PoolLimits,
 ): PoolWait[] {
@@ -190,6 +203,7 @@ function poolWaits(
       waitedMs,
       total: pool.length,
       free,
+      ...(orgUnreadable ? { orgUnreadable: true as const } : {}),
     });
   }
   return waits.sort((a, b) => b.waitedMs - a.waitedMs);
@@ -233,12 +247,16 @@ export function poolName(labels: readonly string[]): string {
 
 /** "waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free" */
 export function poolWaitText(wait: PoolWait): string {
-  return `waiting ${Math.floor(wait.waitedMs / 60_000)} min on runner pool ${poolName(wait.labels)}: ${wait.free} of ${wait.total} runner${wait.total === 1 ? '' : 's'} free`;
+  return `waiting ${Math.floor(wait.waitedMs / 60_000)} min on runner pool ${poolName(wait.labels)}: ${wait.free} of ${wait.total} runner${wait.total === 1 ? '' : 's'} free${wait.orgUnreadable ? " (the organisation's runners could not be read)" : ''}`;
 }
 
 interface PoolCache {
   heads: Record<string, { at: number; jobs: HeadJob[] }>;
-  runners?: { at: number; runners: { labels: string[]; busy: boolean }[] };
+  runners?: {
+    at: number;
+    runners: { labels: string[]; busy: boolean }[];
+    orgUnreadable: boolean;
+  };
 }
 
 const cacheFile = (root: string) => join(root, 'runner-pool-watch.json');
@@ -293,6 +311,7 @@ function readCache(root: string | undefined, now: number): PoolCache {
     cache.runners = {
       at: runners.at,
       runners: runners.runners as { labels: string[]; busy: boolean }[],
+      orgUnreadable: runners.orgUnreadable === true,
     };
   return cache;
 }
@@ -319,7 +338,8 @@ export interface PoolWatchResult {
  * Rule 7: each open pull request whose head's checks are pending and whose
  * job has waited past its pool's limit while the pool has no free runner
  * gets one capacity line for its owner:
- * `ACTION runner-pool-wait pr:<n> <head>:<pool> <minutes> free:<free>/<total> job:<id>`.
+ * `ACTION runner-pool-wait pr:<n> <head>:<pool> <minutes> free:<free>/<total> job:<id>`,
+ * ending ` org-runners:unreadable` when the organisation's runners were refused.
  * Only heads the factory has seen for at least the smallest limit are read,
  * at most POOL_HEADS_PER_PASS of them a pass, each reused for POOL_CACHE_MS.
  */
@@ -372,20 +392,24 @@ export function runnerPoolWatch(options: PoolWatchOptions): PoolWatchResult {
   }
   const lines: string[] = [];
   if (due.length) {
-    let runners = cache.runners?.runners.map(({ labels, busy }) => ({
-      labels: new Set(labels),
-      busy,
-    }));
+    let runners: PoolRead | undefined = cache.runners && {
+      runners: cache.runners.runners.map(({ labels, busy }) => ({
+        labels: new Set(labels),
+        busy,
+      })),
+      orgUnreadable: cache.runners.orgUnreadable,
+    };
     if (!runners) {
       const read = readPoolRunners(run, repo);
       if (read.ok) {
         runners = read.value;
         cache.runners = {
           at: now,
-          runners: runners.map(({ labels, busy }) => ({
+          runners: runners.runners.map(({ labels, busy }) => ({
             labels: [...labels],
             busy,
           })),
+          orgUnreadable: runners.orgUnreadable,
         };
       } else incomplete = true;
     }
@@ -396,7 +420,7 @@ export function runnerPoolWatch(options: PoolWatchOptions): PoolWatchResult {
         if (seen.has(pool)) continue;
         seen.add(pool);
         lines.push(
-          `ACTION ${RUNNER_POOL_WAIT_KIND} pr:${number} ${head}:${pool} ${Math.floor(wait.waitedMs / 60_000)} free:${wait.free}/${wait.total} job:${wait.jobId}`,
+          `ACTION ${RUNNER_POOL_WAIT_KIND} pr:${number} ${head}:${pool} ${Math.floor(wait.waitedMs / 60_000)} free:${wait.free}/${wait.total} job:${wait.jobId}${wait.orgUnreadable ? ' org-runners:unreadable' : ''}`,
         );
       }
     }

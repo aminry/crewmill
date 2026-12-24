@@ -1222,8 +1222,10 @@ It filters queued runs server-side with `created<=now-1h`, reads runners at most
 A pool is the set of online self-hosted runners, the repository's and its organisation's, that carry every `runs-on` label of a job; a GitHub-hosted label is no pool, and a job no online runner can take is `queued-no-runner`'s.
 The routed watch tells a pull request's owner when its job waits on a full pool (issue 3, rule 7), so a wait that is the pool's is not taken for a broken change, and nobody re-runs or pushes to restart it.
 The line is `ACTION runner-pool-wait pr:<n> <head>:<pool> <minutes> free:<free>/<total> job:<id>`, with the pool's labels, followed by a sentence that says the same in words.
+When the organisation's runners cannot be read (HTTP 403), the pool counts only the repository's runners and the line ends `org-runners:unreadable`, so its sentence says the pool may be larger.
 A job's limit is `notices.runnerPoolWaitMin` minutes (default 30; 0 turns the line off), or a pool's own limit in `notices.runnerPoolWaitMinByLabel` by one of its labels, the smallest that applies.
 It reads only the heads of open pull requests whose checks are pending and that the [pull request mover](#the-pull-request-mover-pr-moverts) first saw at least the smallest limit ago, at most three heads a pass: a head's unfinished runs and their jobs, and the runners once a job is past its limit, each reused for five minutes (`runner-pool-watch.json`).
+A failed read, or a damaged `pr-mover.json`, keeps the open lines rather than sending them again later.
 The three-hour task check-in names the same wait in its diagnosis ([the task runner](#the-task-runner-crewmill-recycle)).
 
 ### The pull request mover (`pr-mover.ts`)
@@ -1559,9 +1561,12 @@ After three hours the recycle job sends a live task session one elapsed-time che
 The idle reminder takes priority when both are due, and the check-in waits during its reply window.
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
 A missing reply is diagnosed first (issue 3, rule 6): a session at rest (idle and loaded) is woken once with each of its open pull requests' state from `pr-mover.json`, how long it has been in that state, the step that state asks of its owner (red checks to fix, a CHANGES verdict to answer, a Self-check to complete, the base to merge, a landing step to take), and any runner pool wait of its jobs, and asked again for its reply.
-The desk hears of it only when it stays silent for another reply interval after the wake (`wokeAt` in the check-in's record in `task-costs.json`); a wake that could not be delivered is tried again on the next pass.
+The desk hears of it only when it stays silent for another reply interval after the wake (`wokeAt` in the check-in's record in `task-costs.json`), whether the wake started a turn or not.
+A wake that could not be delivered is tried again on each pass, and after two reply intervals of failures the desk is told instead, with a note that the wake could not be delivered.
 A session in a turn, closed or gone is not woken.
+The heads' runs are read at most once before the wake and once after it, and not at all while the notice already waits in the task digest, so a retried delivery reads no more of GitHub.
 A session that stays silent after its wake, or is closed or gone when the notice goes, is recorded silent (`silentAt`; `silentSessions` in `check-in-diagnosis.ts`), so the seat routing can treat it as no live owner and hand its pull request on; a session in a turn is at work and is not.
+Silence ends on a sign of life, read from local facts on every pass: the session's own answer in its handover, a turn, or a push to a head the notice recorded.
 The notice also says whether the session is in a turn, idle (and when it was woken), closed or gone, and lists its open pull requests with their heads, each one's mover state and its age, a job of its head that has waited past its pool's limit while every runner of the pool is busy (`waiting 43 min on runner pool self-hosted,ci-light: 0 of 2 runners free`, [runner pool waits](#runner-pool-waits)), and when they last moved.
 A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
 A final review of a current head that the review runner gave up on after the check-in counts as such a change, since the factory then tells the builder to ask again.

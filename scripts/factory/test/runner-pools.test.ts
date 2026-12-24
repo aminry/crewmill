@@ -164,6 +164,36 @@ describe('a head waiting on a runner pool', () => {
     expect(headPoolWaits(gh.run, PRODUCT_REPO, HEAD, NOW, LIMITS)).toEqual([]);
   });
 
+  test("refused organisation runners leave the repository's, and say the pool may be larger", () => {
+    const gh = github({
+      [runsPath()]: ok(runsOf(HEAD)),
+      [jobsPath]: ok(jobsOf('2026-12-24T09:17:00Z')),
+      [runnersPath]: ok(runnersOf([true])),
+      'orgs/acme/actions/runners?per_page=100': {
+        code: 1,
+        stdout: '',
+        stderr: 'gh: Resource not accessible by integration (HTTP 403)',
+      },
+    });
+    const waits = headPoolWaits(gh.run, PRODUCT_REPO, HEAD, NOW, LIMITS);
+    expect(waits).toMatchObject([{ total: 1, free: 0, orgUnreadable: true }]);
+    expect(poolWaitText(waits![0]!)).toBe(
+      "waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 1 runner free (the organisation's runners could not be read)",
+    );
+    expect(
+      runnerPoolWatch({
+        run: gh.run,
+        repo: PRODUCT_REPO,
+        state: stateOf([{ number: 5 }]),
+        now: NOW,
+        limits: LIMITS,
+        headSince: () => new Date(NOW.getTime() - 45 * MINUTE).toISOString(),
+      }).lines,
+    ).toEqual([
+      `ACTION runner-pool-wait pr:5 ${HEAD}:self-hosted,shop-fleet-light 43 free:0/1 job:9002 org-runners:unreadable`,
+    ]);
+  });
+
   test('a job under its limit reads no runners', () => {
     const gh = waiting('2026-12-24T09:31:00Z', [true, true]);
     expect(headPoolWaits(gh.run, PRODUCT_REPO, HEAD, NOW, LIMITS)).toEqual([]);
@@ -354,9 +384,19 @@ describe('the capacity line (rule 7)', () => {
     expect(sends[0]!.join(' ')).toContain(
       `#5's CI job 9002 at ${HEAD.slice(0, 9)} has waited 43 min for a runner of the shared pool self-hosted,shop-fleet-light: 0 of 2 runners free. The wait is the pool's, not your change's`,
     );
+    // The organisation's runners could not be read: said so, once more for
+    // another head.
+    notify(
+      ['platform'],
+      `${line.replace(`pr:5 ${HEAD}`, `pr:7 ${HEAD}`)} org-runners:unreadable`,
+    );
+    expect(sends).toHaveLength(2);
+    expect(sends[1]!.join(' ')).toContain(
+      "0 of 2 runners free (the organisation's runners could not be read). The wait is the pool's",
+    );
     // No live builder owns it: the lead does not hear of a capacity wait.
     notify([], line.replace('pr:5 ', 'pr:6 '));
-    expect(sends).toHaveLength(1);
+    expect(sends).toHaveLength(2);
   });
 });
 

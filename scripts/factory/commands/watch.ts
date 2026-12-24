@@ -392,7 +392,9 @@ export default {
       (!onlySet || onlySet.has(RUNNER_POOL_WAIT_KIND))
     ) {
       try {
-        const mover = readMoverFile(paths).file;
+        const { file: mover, damaged } = readMoverFile(paths);
+        // A damaged file has no heads to read: keep the open lines.
+        if (damaged) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
         const pools = runnerPoolWatch({
           run: realRunner,
           repo: PRODUCT.repo,

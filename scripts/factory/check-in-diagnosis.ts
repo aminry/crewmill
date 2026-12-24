@@ -71,7 +71,13 @@ const ref = (pull: DiagnosedPull) =>
  * leaves that fact out, never the line.
  */
 export function diagnosePulls(
-  deps: { paths: Paths; run: Runner; limits: PoolLimits },
+  deps: {
+    paths: Paths;
+    run: Runner;
+    limits: PoolLimits;
+    /** False reads no runs: the mover's local record only. */
+    readRuns?: boolean;
+  },
   pulls: readonly DiagnosedPull[],
   now: Date,
 ): PullDiagnosis[] {
@@ -91,7 +97,7 @@ export function diagnosePulls(
         since: record.since,
         owner: record.owner,
       };
-    if (pull.head && index < DIAGNOSED_PULLS) {
+    if (deps.readRuns !== false && pull.head && index < DIAGNOSED_PULLS) {
       let waits: PoolWait[] | null;
       try {
         waits = headPoolWaits(deps.run, pull.repo, pull.head, now, deps.limits);

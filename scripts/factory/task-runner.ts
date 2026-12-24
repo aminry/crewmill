@@ -862,6 +862,10 @@ export interface TaskBackstop {
    * it (`silentSessions`) to treat the session as no live owner.
    */
   silentAt?: string;
+  /** When a wake was first not delivered: past two reply waits the desk is told instead. */
+  wakeTriedAt?: string;
+  /** When the diagnosis last read the heads' runs: once before the wake and once after it. */
+  runsReadAt?: string;
 }
 
 export interface TaskHardStop extends TaskBackstop {
@@ -982,6 +986,8 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.movedAt !== undefined && !time(notice.movedAt)) ||
         (notice.wokeAt !== undefined && !time(notice.wokeAt)) ||
         (notice.silentAt !== undefined && !time(notice.silentAt)) ||
+        (notice.wakeTriedAt !== undefined && !time(notice.wakeTriedAt)) ||
+        (notice.runsReadAt !== undefined && !time(notice.runsReadAt)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&

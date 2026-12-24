@@ -10008,8 +10008,10 @@ describe('the soft cost limit', () => {
         stderr: '',
       });
       const labels = ['self-hosted', 'shop-fleet-light'];
+      const reads: string[] = [];
       t.deps.run = (command, args, options) => {
         const path = command === 'gh' && args[0] === 'api' ? args[1] : '';
+        if (path?.includes('/actions/')) reads.push(path);
         if (
           path ===
           `repos/${PRODUCT_REPO}/actions/runs?head_sha=${head}&per_page=100`
@@ -10052,6 +10054,9 @@ describe('the soft cost limit', () => {
           return { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
         return run(command, args, options);
       };
+      /** How many times the head's runs were listed. */
+      return () =>
+        reads.filter((one) => one.includes('/actions/runs?head_sha=')).length;
     };
     const toSession = (t: ReturnType<typeof moving>['t']) =>
       sends(t.calls)
@@ -10166,6 +10171,126 @@ describe('the soft cost limit', () => {
           'Pull requests: #4007 (draft, head d69d133);',
         );
       }
+    });
+
+    test('a wake that is never delivered gives way to the desk after two reply waits (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      const run = t.deps.run;
+      t.deps.run = (command, args, options) =>
+        command === 'paseo' &&
+        args[0] === 'send' &&
+        args.some((arg) => arg.startsWith('CHECK-IN:'))
+          ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
+          : run(command, args, options);
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wakeTriedAt).toBe(
+        '2026-12-10T10:10:00.000Z',
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T10:30:00Z');
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 30m. Status: no handover reply yet. Session idle, and a wake could not be delivered. Pull requests: #4007 (draft, head d69d133); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      at('2026-12-10T10:40:00Z');
+      expect(desk()).toHaveLength(1);
+    });
+
+    test('a woken session in a turn still has its reply wait before the desk hears (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeDefined();
+      // The wake started a turn, and a pass comes early.
+      live.status = 'running';
+      at('2026-12-10T10:15:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain(
+        'Session in a turn, woken 10m ago with no answer.',
+      );
+      // At work, so not silent.
+      expect(silentSessions(t.home)).toEqual(new Set());
+    });
+
+    test("the heads' runs are read once before the wake and once after it, and not again for a queued or retried line (rule 6)", () => {
+      for (const digest of [0, 60]) {
+        const { t, at, live } = moving();
+        t.deps.notices = { taskDigestMinutes: digest };
+        const listed = runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
+        live.status = 'idle';
+        at(NOW);
+        const run = t.deps.run;
+        // The desk cannot be reached, so each pass tries the line again.
+        t.deps.run = (command, args, options) =>
+          command === 'paseo' && args[0] === 'send' && args[1] === LEAD
+            ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
+            : run(command, args, options);
+        at('2026-12-10T10:10:00Z');
+        expect(listed()).toBe(1);
+        for (const time of ['10:20', '10:30', '10:40', '10:50'])
+          at(`2026-12-10T${time}:00Z`);
+        expect(listed()).toBe(2);
+      }
+    });
+
+    test('a session marked silent is no longer silent once it answers, works or pushes (rule 6)', () => {
+      const signs: [
+        string,
+        (
+          t: ReturnType<typeof moving>['t'],
+          live: ReturnType<typeof moving>['live'],
+        ) => void,
+      ][] = [
+        [
+          'answers',
+          (t) =>
+            writeFileSync(
+              join(t.program, 'handover', 'backend-a.md'),
+              `# Current\nTASK BACKSTOP ${OLD} needs more time: a long run\n## History\n`,
+            ),
+        ],
+        ['works', (_, live) => (live.status = 'running')],
+        [
+          'pushes',
+          (t) => {
+            t.state.subjects['pr:4007']!.sha = newer;
+          },
+        ],
+      ];
+      for (const [, sign] of signs) {
+        const { t, at, desk, live } = moving(onHead({}));
+        at(NOW);
+        live.status = 'closed';
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toHaveLength(1);
+        expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+        at('2026-12-10T10:20:00Z');
+        expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+        sign(t, live);
+        at('2026-12-10T10:30:00Z');
+        expect(silentSessions(t.home)).toEqual(new Set());
+        expect(desk()).toHaveLength(1);
+      }
+    });
+
+    test('a dry run says the wake it would send and sends and records nothing (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      t.deps.mode = 'dry';
+      at('2026-12-10T10:10:00Z');
+      expect(text(t.out)).toContain(
+        'DRY: would wake backend-a on issue 4099: CHECK-IN: your elapsed-time check-in on issue 4099 has no answer in your handover yet. #4007 (draft, head d69d133).',
+      );
+      expect(toSession(t)).toHaveLength(1);
+      expect(desk()).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeUndefined();
     });
 
     test('the relay says when the pull requests could not be read', () => {
