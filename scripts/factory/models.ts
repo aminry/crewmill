@@ -491,6 +491,11 @@ export function readLandedPrPaths(
   return result;
 }
 
+const refusedArchive = (error: unknown) =>
+  (error as NodeJS.ErrnoException).code === 'ELOOP' ||
+  (error instanceof Error &&
+    error.message === 'Unreadable review session archive');
+
 /**
  * A repository's review rows, live and archived: every archive file, since
  * whether a project has review rows at all decides how rounds are counted.
@@ -512,8 +517,10 @@ function readReviewRows(home: string, repo: string): ReviewRow[] {
     let values: unknown[];
     try {
       values = readArchiveSlice(file).values;
-    } catch {
-      // A file that is not a regular one is left out of the report.
+    } catch (error) {
+      // A file that is not a regular one (a symlink, a folder) is left out of
+      // the report; any other failure to read stops it, as before.
+      if (!refusedArchive(error)) throw error;
       continue;
     }
     for (const value of values) ingest(value as ReviewRow);
