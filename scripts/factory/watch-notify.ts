@@ -17,6 +17,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
+import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -354,6 +355,10 @@ function addressees(
   if (kind === 'escalate') {
     const text = deps.escalations?.get(subject);
     return text ? [{ role: 'lead', line: `ESCALATE: ${text}` }] : [];
+  }
+  if (to === 'lead' && kind === REVIEW_QUEUED_KIND) {
+    const hint = reviewQueuedHint(line);
+    return hint ? [{ role: 'lead', hint }] : [];
   }
   if (to === 'lead')
     return [

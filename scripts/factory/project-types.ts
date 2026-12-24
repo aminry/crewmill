@@ -284,6 +284,8 @@ export interface NoticeSettings {
   taskDigestMinutes: number;
   skipBackstopOnProgress: boolean;
   measurementSelfPost: boolean;
+  /** Minutes a final review request may stay queued before the lead is told why (0: never). */
+  reviewQueuedMin: number;
 }
 
 /** Weekly routing preferences and gate reservations, editable by the lead. */

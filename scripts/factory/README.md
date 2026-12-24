@@ -322,6 +322,17 @@ A final request is refused until the pull request body has a `## Self-check` sec
 `--checklist` prints the items and the section to fill in; `review-checklist.ts` is the one list behind it and the reviewer prompts.
 Without the review session queue (the rollback path below), a request goes to the standing reviewer unchecked.
 
+#### A review that stays queued
+
+A final review request waits in the queue while every slot of its gate is in use, the installation's session cap is reached, or no provider account has room for its gate; `crewmill status` shows each waiting request's place, age and the reason.
+When a request has waited `notices.reviewQueuedMin` minutes since it was asked (default 60; 0 turns the notice off), the watch job tells the lead, since a review backlog is the factory's to clear and not the builder's (`review-queued`, `review-queued.ts`).
+The notice is `ACTION review-queued review:<request id> <reason> <minutes> <gate> <repo>#<number> <head>`, with the slot limit after `slots` and the running and capped session counts after `cap`, followed by a sentence that says the same in words.
+The reason is the wait as the last dispatch pass saw it: `slots`, `cap` or `accounts` as that pass recorded them for the gate (`full`, `atInstallationCap` and `noRoom` in `review-dispatch.json`), `retry` when the request's session start had failed and was waiting for its retry at that pass, `dispatch` when neither the review job nor the recycle pass has dispatched recently, and `unknown` when the pass recorded none.
+So a slot a verdict frees, or a retry time that passes, is no new reason until a dispatch pass has acted on it.
+A reading becomes the request's reason only once it has lasted 90 seconds over at least two watch passes (`review-queued.json` in the factory home, kept by the routed job's pass), so a reading that lasts one pass, such as a pass skipped on a busy lock or a Mac waking before the review job, changes nothing.
+The lead is told once per request and reason, and again when the settled reason changes; the line goes once the review starts, is superseded or ends, and the builder is not told.
+The watch reads only the factory home's `review-sessions.json`, `review-dispatch.json` and `review-queued.json`, and a queue or settled state it cannot read keeps the notices it already sent.
+
 #### Findings
 
 The reviewer is asked for every finding it can see in one pass, ranked, each on a numbered or bulleted line that starts with `[new]`, `[repeat]` (raised before and still open) or `[miss]` (on unchanged code an earlier pass should have raised).
@@ -1061,6 +1072,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A head needs G6 when its labels say so or when the paths it changes match the product's own rule (`guarded-paths`, the rule `Review gates` applies).
   G6 is also required after an incomplete file read or when the PR reaches the gate's 300-file limit.
   The collector reads the paths when G5 approves, `crewmill status` lists such a pull request under "waiting for review" (or in the queue) as "waiting for G6" with its other queue blockers kept, the builder check-in says the same, and `labelsNeedG6`, `g6Needed` and `g6Missing` in `review-facts.ts` are the one factory copy of the decision.
+- `review-queued` goes to the lead once per review request and reason when a request has stayed queued `notices.reviewQueuedMin` minutes, and again when the reason changes ([a review that stays queued](#a-review-that-stays-queued)).
 - `ask-open` goes to the desk as a decision.
   `gate-budget` and `reset-over-cap` stay in the log because the reset job acts or opens an ask.
   `factory-idle`, `train-red-unclassified` and `rm-recycle-due` stay in the log.
@@ -1501,7 +1513,7 @@ A final review of a current head that the review runner gave up on after the che
 Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
 A factory pull request that conflicts with its base waits on nothing, since GitHub runs no checks on it.
 Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
-A review that stays queued has no limit or notice of its own, so a review backlog holds the notice as long as it lasts (Refs: issue 56).
+A review that stays queued holds the notice too, and its own [queued-review notice](#a-review-that-stays-queued) tells the lead once it has waited `notices.reviewQueuedMin` minutes, with why it waits.
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.
