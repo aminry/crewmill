@@ -299,6 +299,7 @@ test('Crewmill review policy requires no AI review for docs and settings, G6 for
   expect(review.policy).toEqual({
     maxRounds: 2,
     default: ['g6'],
+    defaultRisk: ['g6'],
     classes: [
       {
         name: 'settings',
@@ -348,6 +349,19 @@ test('Crewmill review policy requires no AI review for docs and settings, G6 for
     'g6',
   ]);
   expect(policy.gatesForPaths(['.github/workflows/ci.yml'])).toEqual(['g6']);
+  // A review after an approval that does not carry covers only the change
+  // since, unless that change touches a path no class matches or the floor.
+  expect(policy.deltaReviews('g6')).toBe(true);
+  expect(policy.riskFor('g6', 'scripts/factory/factory-merge.ts')).toBe(
+    undefined,
+  );
+  expect(policy.riskFor('g6', 'docs/notes/messaging.md')).toBe(undefined);
+  expect(policy.riskFor('g6', '.github/workflows/ci.yml')).toMatch(
+    /matches no class/,
+  );
+  expect(policy.riskFor('g6', '.mergify.yml')).toMatch(/matches no class/);
+  expect(policy.riskFor('g6', 'package.json')).toMatch(/matches no class/);
+  expect(policy.riskFor('g6', 'AGENTS.md')).toMatch(/script-read Markdown/);
 });
 
 // A public release ships this file (docs/notes/going-public.md): nothing in it

@@ -12,6 +12,7 @@ import {
   type ReviewRequest,
   type Reviewer,
 } from './review-request.ts';
+import { scopeBrief } from './review-scope.ts';
 import { writePrivate } from './seat-state.ts';
 
 /** The review job's interval (recycle/install.sh). */
@@ -106,8 +107,10 @@ function nextPass(dispatch: Dispatch, now: number): string {
 }
 
 /**
- * For each reviewer with requests waiting: each one's place in the order they
- * start in and why they wait, then when the next pass is.
+ * For each reviewer: the requests waiting, each one's place in the order they
+ * start in and why they wait, then the reviews its sessions are doing; then,
+ * with any request waiting, when the next pass is. Each review says whether it
+ * is a delta or a full one (review-scope.ts).
  */
 export function reviewQueueLines(
   rows: readonly ReviewRequest[],
@@ -118,6 +121,7 @@ export function reviewQueueLines(
 ): string[] {
   const at = now.getTime();
   const lines: string[] = [];
+  let waiting = false;
   for (const reviewer of ['g5', 'g6'] as const) {
     const role = rows.filter(
       (row) => row.reviewer === reviewer && !row.archivedAt,
@@ -126,7 +130,19 @@ export function reviewQueueLines(
       role.filter((row) => row.status === 'queued'),
       (row) => (state ? pullUrgency(state, row) : 0),
     );
-    if (!queued.length) continue;
+    const running = role.filter(
+      (row) => row.status === 'starting' || row.status === 'active',
+    );
+    const reviewing = running.length
+      ? [
+          `  ${reviewer.toUpperCase()} reviewing: ${running.map((row) => `${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${scopeBrief(row.scope)})`).join(', ')}`,
+        ]
+      : [];
+    if (!queued.length) {
+      lines.push(...reviewing);
+      continue;
+    }
+    waiting = true;
     const busy = role.filter(occupiesSlot).length;
     const limit = limits[reviewer];
     const why =
@@ -147,11 +163,14 @@ export function reviewQueueLines(
         Date.parse(row.retryAt ?? '') > at
           ? `, start failed, retries ${clock(Date.parse(row.retryAt!))}`
           : '';
-      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${age} min${retry})`;
+      return `${index + 1}. ${row.repo.slice(row.repo.indexOf('/') + 1)}#${row.number} (${age} min, ${scopeBrief(row.scope)}${retry})`;
     });
-    lines.push(`  ${reviewer.toUpperCase()} queue${why}: ${places.join(', ')}`);
+    lines.push(
+      `  ${reviewer.toUpperCase()} queue${why}: ${places.join(', ')}`,
+      ...reviewing,
+    );
   }
-  return lines.length ? [...lines, `  ${nextPass(dispatch, at)}`] : [];
+  return waiting ? [...lines, `  ${nextPass(dispatch, at)}`] : lines;
 }
 
 /**
