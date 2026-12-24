@@ -9,8 +9,9 @@ import {
   namedBy,
   namesIssue,
   unownedPull,
+  unownedPullsOf,
 } from './claims.ts';
-import type { FactoryState } from './fold.ts';
+import type { FactoryState, SubjectState } from './fold.ts';
 import { blockFacts, refsOf } from './collectors/github.ts';
 import type { Paths } from './log.ts';
 import { readRosterWithTasks } from './product.ts';
@@ -19,6 +20,7 @@ import {
   BUILDER_SEATS,
   FACTORY,
   namesTeam,
+  ownerProjectOf,
   PRODUCT,
   PROJECT,
 } from './project.ts';
@@ -125,6 +127,102 @@ export function factoryPullIssues(
   );
   for (const issue of fixedIssueLines(body, line)) found.add(String(issue));
   return [...found].sort();
+}
+
+/**
+ * Whether `claim` checks the issue against GitHub's open pull requests
+ * (`openPullNames`) before it takes it, and so whether the task runner's
+ * fresh start does too (issue 47): while the factory's pull requests name the
+ * product's issues, which the collected state never shows; or when the
+ * collected state gives a reason, an earlier claim or an open pull request no
+ * session owns, whose marker may have come since.
+ */
+export function claimReadsOpenPulls(
+  state: FactoryState,
+  issue: Pick<SubjectState, 'id' | 'fields'>,
+): boolean {
+  return (
+    factoryNamesIssues() ||
+    typeof issue.fields.claimed_by === 'string' ||
+    unownedPullsOf(state, issue.id).length > 0
+  );
+}
+
+/** An open pull request as GitHub lists it, for `openPullNames`. */
+export interface NamingPull {
+  repo: string;
+  body: string;
+  branch: string;
+  /** The branch it merges into. */
+  base: string;
+  /** Its head is a fork's. */
+  foreignHead: boolean;
+}
+
+/** Whether a pull request body's `factory-owner-project` line names another project. */
+export const anotherProjects = (body: string): boolean => {
+  const project = ownerProjectOf(body);
+  return project !== null && !namesTeam(project, PROJECT.team);
+};
+
+/**
+ * The issues (`issue:N`) and plan tasks (`task:ID`) an open pull request of
+ * the product repository names: its `Refs:`, `Fixes:` or `Part of` lines, its
+ * branch (not a fork's), its proof block's criteria, and the issues it closes
+ * into the product's base (`Closes #N`).
+ */
+export function productPullNames(pull: NamingPull): Set<string> {
+  if (pull.repo !== PRODUCT.repo) return new Set();
+  const names = namedBy({
+    fields: {
+      ...blockFacts(pull.body),
+      refs: refsOf(pull.body, pull.foreignHead ? undefined : pull.branch),
+    },
+  });
+  if (pull.base === PRODUCT.base)
+    for (const id of issuesClosedBy(pull.body, PRODUCT.repo))
+      names.add(`issue:${id}`);
+  return names;
+}
+
+/**
+ * The product issues (`issue:N`) an open pull request of the factory
+ * repository names (`factoryPullIssues`), while the factory's pull requests
+ * name them: one into the factory's base from its own repository, whose body
+ * names no other project (another project's names that project's issues).
+ */
+export function factoryPullNames(pull: NamingPull): Set<string> {
+  if (
+    pull.repo !== FACTORY.repo ||
+    pull.foreignHead ||
+    pull.base !== FACTORY.base ||
+    anotherProjects(pull.body)
+  )
+    return new Set();
+  return new Set(
+    factoryPullIssues(pull.body, pull.branch).map((id) => `issue:${id}`),
+  );
+}
+
+/**
+ * Whether an open pull request holds the issue: the one rule `claim`, `next`
+ * and the task runner's fresh start read GitHub by (issue 47), so a start
+ * never goes to an issue its claim would refuse. Either side may name it in a
+ * repository that is both the product's and the factory's.
+ */
+export function openPullNames(
+  pull: NamingPull,
+  issue: Pick<SubjectState, 'id' | 'fields'>,
+  side: 'product' | 'factory' | 'either' = 'either',
+): boolean {
+  const named = (names: Set<string>) =>
+    names.has(`issue:${issue.id}`) ||
+    (typeof issue.fields.plan_id === 'string' &&
+      names.has(`task:${issue.fields.plan_id}`));
+  return (
+    (side !== 'factory' && named(productPullNames(pull))) ||
+    (side !== 'product' && named(factoryPullNames(pull)))
+  );
 }
 
 function readJson(result: ReturnType<Runner>): unknown {
@@ -400,15 +498,13 @@ export function adoptPull(deps: Deps): number {
               (id) => `issue:${id}`,
             ),
           )
-        : namedBy({
-            fields: {
-              ...blockFacts(pull.body),
-              refs: refsOf(pull.body, pull.head?.ref),
-            },
+        : productPullNames({
+            repo: PRODUCT.repo,
+            body: pull.body,
+            branch: pull.head?.ref ?? '',
+            base: pull.base?.ref ?? '',
+            foreignHead: false,
           });
-      if (!deps.factory && pull.base?.ref === PRODUCT.base)
-        for (const id of issuesClosedBy(pull.body, PRODUCT.repo))
-          refs.add(`issue:${id}`);
       const issues = Object.values(state.subjects).filter(
         (issue) =>
           issue.kind === 'issue' &&
