@@ -49,6 +49,12 @@ const failures = new Set([
   'stale',
   'timed_out',
 ]);
+/**
+ * The run conclusions that report a failure while a newer run of the head is
+ * still pending (issue 73). A cancelled run most often gave way to that newer
+ * run (a concurrency group with cancel-in-progress), so it waits for it.
+ */
+const failedOnItsOwn = new Set(['failure', 'timed_out']);
 
 const draftCheck = 'Draft checks';
 const draftInputs = 'Draft inputs';
@@ -190,6 +196,8 @@ interface Notice {
   failedJobs: string[];
   /** The attempt's complete job list, read once; never saved. */
   jobs: Job[];
+  /** A newer run of the head that has not finished, named in a red notice. */
+  pendingRun?: number;
 }
 
 interface Deps {
@@ -571,6 +579,13 @@ function cancelledByGitHub(
  * (the newest 10 of each event on the head): behind 10 newer cheap runs, as
  * from many label or body edits, the head reads not green, a stall rather
  * than a false green.
+ *
+ * A run that has not finished holds every older green, but not an older run
+ * that failed on its own (issue 73): that failure is decisive for the exact
+ * head and is reported at once, naming the newest pending run, whose green is
+ * then reported too since it differs from the red told. An older cancelled
+ * run or draft-slot refusal waits for the newer run, which judges the head
+ * again.
  */
 function checkResult(
   api: Api,
@@ -580,8 +595,12 @@ function checkResult(
   pendingCancels?: ReadonlySet<number>,
   request?: Requested & { unrequested: Set<string> },
 ): Notice | null {
+  let pending: WorkflowRun | undefined;
   for (const run of runs) {
-    if (run.status !== 'completed') return null;
+    if (run.status !== 'completed') {
+      pending ??= run;
+      continue;
+    }
     if (pendingCancels?.has(run.id)) return null;
     const result =
       run.conclusion === 'success'
@@ -590,6 +609,8 @@ function checkResult(
           ? 'red'
           : null;
     if (!result) continue;
+    if (pending && result === 'red' && !failedOnItsOwn.has(run.conclusion!))
+      continue;
     const key = `${run.id}/${run.run_attempt}`;
     if (result === 'green' && request?.unrequested.has(key)) continue;
     if (result === previous) return null;
@@ -612,6 +633,14 @@ function checkResult(
       request.unrequested.add(key);
       continue;
     }
+    if (result === 'green' && pending) return null;
+    const slotRefusal =
+      config.repo === PRODUCT.repo &&
+      run.path === `.github/workflows/${draftWorkflow}` &&
+      run.conclusion === 'failure' &&
+      run.run_attempt === 1 &&
+      isDraftSlotRefusal(jobs);
+    if (slotRefusal && pending) continue;
     const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
     const matrixJobs = [
       ...new Set(
@@ -633,12 +662,8 @@ function checkResult(
       result,
       failedJobs,
       jobs,
-      slotRefusal:
-        config.repo === PRODUCT.repo &&
-        run.path === `.github/workflows/${draftWorkflow}` &&
-        run.conclusion === 'failure' &&
-        run.run_attempt === 1 &&
-        isDraftSlotRefusal(jobs),
+      slotRefusal,
+      pendingRun: pending?.id,
     };
   }
   return null;
@@ -1106,6 +1131,10 @@ export function prCheckNotices(deps: Deps): boolean {
           const jobs = notice.failedJobs.length
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
             : '';
+          const pendingNote =
+            notice.pendingRun === undefined
+              ? ''
+              : ` Run ${notice.pendingRun} on this head is still running, and a green from it is reported too.`;
           const carry = carryNote(
             read,
             config.repo,
@@ -1115,7 +1144,7 @@ export function prCheckNotices(deps: Deps): boolean {
           );
           const sent = deps.notify(
             owner,
-            `${config.label} ${notice.result} for ${subject} at ${head}.${jobs}${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
+            `${config.label} ${notice.result} for ${subject} at ${head}.${jobs}${pendingNote}${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
             notice.result === 'red' && asleep ? true : undefined,
           );
           if (sent === true) {
