@@ -50,7 +50,7 @@ import { fixedIssues } from '../train/fixed-issues.ts';
 export const REPO = PRODUCT.repo;
 export const MERGE_BOT = PRODUCT.mergeQueue.bot;
 /** Train log issue holding JSON landed records. */
-export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue;
+export const TRAIN_LOG_ISSUE = PRODUCT.trainLogIssue ?? null;
 /** Closed pull requests per page, newest update first. */
 export const CLOSED_PAGE = 50;
 /**

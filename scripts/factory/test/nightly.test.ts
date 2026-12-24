@@ -127,7 +127,7 @@ process.exitCode = ${code};`,
       PRODUCT_REPO,
       'main',
       'ci.yml',
-      RUNNER_CONFIG.nightlyPool,
+      RUNNER_CONFIG?.nightlyPool,
     ]);
     expect(result.stderr).toBe(code ? 'Nightly dispatch hook failed\n' : '');
     expect(messages).toEqual(landing ? ['updated nightly'] : []);

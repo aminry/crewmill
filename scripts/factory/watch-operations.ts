@@ -27,7 +27,7 @@ export const watchSettings = {
   reviewGates: PRODUCT.workflows.reviewGates,
   health: PRODUCT.health,
   // Projects using hosted CI can start with an empty runner list.
-  ciAddress: RUNNER_CONFIG.hosts[0]?.address ?? '',
+  ciAddress: RUNNER_CONFIG?.hosts[0]?.address ?? '',
 };
 
 const healthUrls = Object.values(PRODUCT.health ?? {}).map(

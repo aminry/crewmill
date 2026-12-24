@@ -25,7 +25,8 @@ export default {
     const paths = await commandPaths(false);
     // Crewmill owns the watchdog only for its own CI runs, not other projects.
     if (PRODUCT.repo !== FACTORY.repo) return 0;
-    const fleetLabel = RUNNER_CONFIG.fleetLabels.train;
+    // A project with no runner fleet has nothing to watch.
+    const fleetLabel = RUNNER_CONFIG?.fleetLabels.train;
     if (!fleetLabel || fleetLabel === RUNNER_CONFIG.fleetLabels.light) return 0;
     if (write && existsSync(join(paths.root, 'fleet-watchdog.off'))) {
       process.stdout.write(

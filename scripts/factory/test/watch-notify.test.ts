@@ -1091,7 +1091,7 @@ test('a CPU pressure alert repeats hourly while it lasts and ignores its percent
 });
 
 test('the hardware hook accepts the CPU pressure line only because it is routed (issue 5692)', () => {
-  const host = RUNNER_CONFIG.hosts[0]!.name;
+  const host = RUNNER_CONFIG!.hosts[0]!.name;
   const line = `ACTION hw-cpu-pressure host:${host} busy 74`;
   expect(hardwareOutput({ code: 0, stdout: `${line}\n` })).toEqual([line]);
   // A code no route knows rejects the whole output, whatever else is in it.

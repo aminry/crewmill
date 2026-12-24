@@ -10,13 +10,18 @@ import { KNOWN_ACCOUNTS, modelRouteOrder } from './model-routes.ts';
 import { withSecondSeats } from './project-roles.ts';
 import { validateReviewPolicy } from './review-policy.ts';
 import { FACTORY_WATCH_KINDS } from './watch-routes.ts';
+import {
+  GITHUB_ACTIONS_APP_ID,
+  withProjectDefaults,
+  type ProjectFileInput,
+} from './project-defaults.ts';
 import type { ProjectFile } from './project-types.ts';
 
 const PROJECT_FILE = '.factory/project.yml';
-export const GITHUB_ACTIONS_APP_ID = 15368;
+export { GITHUB_ACTIONS_APP_ID };
 
 const require = createRequire(import.meta.url);
-type Validator = ValidateFunction<ProjectFile>;
+type Validator = ValidateFunction<ProjectFileInput>;
 type Schema = { [keyword: string]: unknown };
 let strictValidator: Validator | undefined;
 let knownSchemas: ((pointer: string) => Validator) | undefined;
@@ -41,7 +46,7 @@ function ajv(strictTypes: boolean) {
 
 /** The schema as written, which rejects a field it does not know. */
 function validator() {
-  strictValidator ??= ajv(true).compile<ProjectFile>(schema);
+  strictValidator ??= ajv(true).compile<ProjectFileInput>(schema);
   return strictValidator;
 }
 
@@ -70,7 +75,7 @@ function knownFields(pointer: string): Validator {
       $id: KNOWN_ID,
     });
     knownSchemas = (at) => {
-      const found = known.getSchema<ProjectFile>(KNOWN_ID + '#' + at);
+      const found = known.getSchema<ProjectFileInput>(KNOWN_ID + '#' + at);
       if (!found) throw new Error('The project schema has no ' + at);
       return found;
     };
@@ -211,7 +216,7 @@ function dropUnknownFields(
 function schemaChecked(
   data: unknown,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[] } {
+): { config: ProjectFileInput; ignored: string[] } {
   const strict = validator();
   if (strict(data)) return { config: data, ignored: [] };
   if (unknownFields === 'reject')
@@ -238,7 +243,11 @@ function checkProjectConfig(
   branch: string,
   unknownFields: UnknownFields,
 ): { config: ProjectFile; ignored: string[] } {
-  const { config, ignored } = schemaChecked(data, unknownFields);
+  const checked = schemaChecked(data, unknownFields);
+  const { ignored } = checked;
+  // What the file leaves out takes its default (project-defaults.ts); the
+  // checks below see the settings the factory runs with.
+  const config = withProjectDefaults(checked.config);
   if (config.product.base !== branch)
     throw new Error(
       'project.product.base must match the default branch ' + branch,
