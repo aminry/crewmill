@@ -412,8 +412,8 @@ test('a job that only resembles a requested check leaves it to another workflow'
   expect(notices).toEqual([notice('green', 100)]);
 });
 
-const stillRunning = (id: number) =>
-  ` Run ${id} on this head is still running, and a green from it is reported too.`;
+const stillRunning = (id: number, requested = false) =>
+  ` Run ${id} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
 /** A run of the head GitHub has not finished: queued or in progress. */
 const pendingRun = (id: number, status = 'queued'): Run => ({
   id,
@@ -464,15 +464,46 @@ test.each(['failure', 'timed_out'])(
   },
 );
 
+test('the newer run red after a red told early sends no second red', () => {
+  const { runs, notices, tick, jobReads } = fixture(null);
+  runs.push(
+    { id: 100, conclusion: 'failure', jobs: [job('Draft checks', 'failure')] },
+    pendingRun(101),
+  );
+  expect(tick()).toBe(true);
+  const red = notice(
+    'red',
+    100,
+    ` Failed in Draft checks.${stillRunning(101)}`,
+  );
+  expect(notices).toEqual([red]);
+
+  finish(runs[1]!, {
+    id: 101,
+    status: 'completed',
+    conclusion: 'failure',
+    jobs: [job('Draft checks', 'failure')],
+  });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([red]);
+  // Its jobs are read once, for a refused draft slot, then not again.
+  expect(jobReads(101)).toBe(1);
+});
+
 test('an older green waits for a newer pending run, as before', () => {
-  const { runs, notices, tick, green, fresh } = fixture(null);
+  const { runs, notices, tick, green, fresh, jobReads } = fixture(null);
   runs.push(
     { id: 100, conclusion: 'success', jobs: [job('Draft checks')] },
     pendingRun(101, 'in_progress'),
   );
   expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
   expect(notices).toEqual([]);
   expect(green(fresh())).toBe(false);
+  // With no check request, a held green needs no read of its jobs.
+  expect(jobReads(100)).toBe(0);
 
   finish(runs[1]!, {
     id: 101,
@@ -492,7 +523,7 @@ test('the requested run red is told while a later push run is pending', () => {
   const red = notice(
     'red',
     101,
-    ` Failed in Draft checks.${stillRunning(102)}`,
+    ` Failed in Draft checks.${stillRunning(102, true)}`,
   );
   expect(notices).toEqual([red]);
 
