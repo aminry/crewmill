@@ -22,6 +22,7 @@ import {
 import {
   failedTests,
   healthGitHub,
+  type HealthConfig,
   quarantineList,
   TESTS_MARKER,
 } from '../main-health-github.ts';
@@ -45,6 +46,8 @@ import {
   type OpenIssue,
   type Quarantined,
   type RunRecord,
+  type SignalRecord,
+  type SignalRun,
 } from '../main-health.ts';
 import { OPS_HOOKS, PRODUCT_CONFIG_COMMIT, PROJECT } from '../project.ts';
 import { PRODUCT_DIR } from '../project-bootstrap.ts';
@@ -81,6 +84,11 @@ const share: FailedTest = {
   title: 'share › copies the link',
 };
 const budget = { job: 'checks-web', step: 'Check production bundle budgets' };
+/** A failing test as the `MAIN_SAFETY_SPECS` line names it. */
+const reportedOf = ({ title, ...spec }: FailedTest) => ({
+  ...spec,
+  test: title,
+});
 const six = Array.from({ length: 6 }, (_, i) => ({
   ...boards,
   title: `case ${i + 1}`,
@@ -96,6 +104,8 @@ function harness() {
   };
   let now = start;
   const runs = new Map<number, RunRecord>();
+  const signals = new Map<number, SignalRecord>();
+  const signalReads: number[] = [];
   let quarantine: Quarantined[] = [];
   const issues: OpenIssue[] = [];
   let standing: {
@@ -104,6 +114,7 @@ function harness() {
     body: string;
   } | null = null;
   const writes: string[] = [];
+  const comments: string[] = [];
   let areas: ReturnType<typeof parseTestAreas> | undefined;
   const github: HealthGitHub = {
     runs: () =>
@@ -119,6 +130,32 @@ function harness() {
         }),
       ),
     record: (run: FullRun) => runs.get(run.id)!,
+    signals: () =>
+      [...signals.values()].map(
+        ({
+          source,
+          id,
+          attempt,
+          sha,
+          created,
+          updated,
+          conclusion,
+          draft,
+        }) => ({
+          source,
+          id,
+          attempt,
+          sha,
+          created,
+          updated,
+          conclusion,
+          draft,
+        }),
+      ),
+    signal: (run: SignalRun) => {
+      signalReads.push(run.id);
+      return signals.get(run.id)!;
+    },
     quarantine: () => quarantine,
     openIssues: () => issues.map((issue) => ({ ...issue })),
     addLabels: (number, added) => {
@@ -143,8 +180,9 @@ function harness() {
       standing = { number, open, body };
       return true;
     },
-    comment: (number) => {
+    comment: (number, body) => {
       writes.push(`comment #${number}`);
+      comments.push(body);
       return true;
     },
     runUrl: (id) => `https://github.com/o/r/actions/runs/${id}`,
@@ -171,6 +209,54 @@ function harness() {
     tests: FailedTest[] = [],
     more: Partial<RunRecord> = {},
   ) => run(id, hours, { verdict: 'red', tests, ...more });
+  /** A main push run that started `hours` after the start of the day: red when it names tests. */
+  const push = (
+    id: number,
+    hours: number,
+    tests: FailedTest[] = [],
+    more: Partial<SignalRecord> = {},
+  ) =>
+    signals.set(id, {
+      source: 'push',
+      id,
+      attempt: 1,
+      sha: sha(id),
+      created: iso(start + hours * HOUR),
+      updated: iso(start + hours * HOUR + HOUR / 2),
+      conclusion: tests.length ? 'failure' : 'success',
+      verdict: tests.length ? 'red' : 'green',
+      tests,
+      // The lane its tests ran in: failed when it names one, passed when green.
+      ...(tests.length
+        ? { failedJobs: ['Web tests'], passedJobs: ['Build'] }
+        : { passedJobs: ['Build', 'Web tests'] }),
+      ...more,
+    });
+  /** A failed queue draft of the pull requests `pulls`, changing `files`. */
+  const draft = (
+    id: number,
+    hours: number,
+    tests: FailedTest[],
+    pulls: number[],
+    files: string[] | null,
+    more: Partial<SignalRecord> = {},
+  ) =>
+    signals.set(id, {
+      source: 'queue',
+      id,
+      attempt: 1,
+      sha: sha(id),
+      created: iso(start + hours * HOUR),
+      updated: iso(start + hours * HOUR + HOUR / 2),
+      conclusion: 'failure',
+      draft: id + 1000,
+      verdict: 'red',
+      tests,
+      failedJobs: ['Web tests'],
+      pulls: pulls.map((number) => ({ number })),
+      files,
+      ...more,
+    });
   const tickWith = (hours: number, out: (line: string) => void) => {
     now = start + hours * HOUR;
     mainHealthTick({
@@ -197,9 +283,14 @@ function harness() {
     runs,
     issues,
     writes,
+    comments,
     github,
     run,
     red,
+    push,
+    draft,
+    signals,
+    signalReads,
     tick,
     tickWith,
     events,
@@ -435,6 +526,306 @@ describe('what turns main health red', () => {
     h.run(1, 0);
     h.run(2, 20, { kind: 'nightly', verdict: 'skip' });
     expect(h.tick(25).status).toBe('red');
+  });
+});
+
+describe('main push runs and queue drafts name main-red tests (issue 19)', () => {
+  const flake = (number: number, title: string): OpenIssue => ({
+    number,
+    title,
+    body: '',
+    labels: ['flaky'],
+  });
+  const exampleAreas = () =>
+    readTestAreas(OPS_HOOKS.testAreas!, {
+      product: PRODUCT_DIR,
+      productCommit: PRODUCT_CONFIG_COMMIT,
+    });
+
+  test('a test that failed every try on a main push run is main red, named and routed, while no full run comes', () => {
+    const h = harness();
+    h.issues.push(flake(41, 'Flaky: boards.spec.ts opens a board'));
+    // The last full run passed; the next one is held, so none is read.
+    h.run(1, 0);
+    h.push(10, 3, [boards]);
+    const state = h.tick(4);
+    expect(state.status).toBe('red');
+    expect(state.reasons).toEqual([
+      '1 test failed every try on a main push run',
+    ]);
+    expect(state.redSince).toBe(iso(start + 3 * HOUR));
+    expect(state.failing).toEqual([
+      {
+        ...boards,
+        runs: [10],
+        lastFailed: iso(start + 3 * HOUR),
+        issues: [41],
+        evidence: [{ source: 'push', run: 10, attempt: 1, sha: sha(10) }],
+      },
+    ]);
+    expect(h.writes).toEqual([
+      'label #41 +main-red,train-priority',
+      'create standing',
+    ]);
+    expect(h.standing()!.body).toContain(
+      '| webkit | `apps/web/e2e/local/boards.spec.ts › boards › opens a board` | push [10](https://github.com/o/r/actions/runs/10) | #41 |',
+    );
+    // One test is within containment: starts go on.
+    expect(state.recorded).toBe(false);
+  });
+
+  test('a later push run that passed the jobs it failed in clears it, and so does a later green full run', () => {
+    const h = harness();
+    h.issues.push(flake(41, 'Flaky: boards.spec.ts opens a board'));
+    h.run(1, 0);
+    h.push(10, 3, [boards]);
+    expect(h.tick(4).status).toBe('red');
+    // A green push run that skipped the job proves nothing: its tree was
+    // tested before, or its change touched another lane.
+    h.push(11, 5, [], { passedJobs: ['Build'] });
+    expect(h.tick(6).status).toBe('red');
+    h.push(12, 7);
+    const state = h.tick(8);
+    expect(state.status).toBe('green');
+    expect(state.failing).toEqual([]);
+    expect(state.lastClearingPush).toEqual({
+      id: 12,
+      sha: sha(12),
+      at: iso(start + 7.5 * HOUR),
+    });
+    expect(h.writes.slice(2)).toEqual([
+      'label #41 -main-red',
+      'label #41 -train-priority',
+      'close standing #900',
+      'comment #900',
+    ]);
+    expect(h.comments).toEqual([
+      'Cleared: main push run [12](https://github.com/o/r/actions/runs/12) passed the jobs the failing tests failed in, at 00000000.',
+    ]);
+    // A run whose tests failed in no job of their own is not cleared that way.
+    const unknown = harness();
+    unknown.run(1, 0);
+    unknown.push(10, 3, [boards], { failedJobs: [] });
+    unknown.push(11, 5);
+    expect(unknown.tick(6).status).toBe('red');
+    // A red push run that passed the job clears it too.
+    const red = harness();
+    red.run(1, 0);
+    red.push(10, 3, [boards]);
+    red.push(11, 5, [share], {
+      failedJobs: ['Unit tests'],
+      passedJobs: ['Web tests'],
+    });
+    expect(red.tick(6).failing.map(({ file }) => file)).toEqual([share.file]);
+
+    const full = harness();
+    full.run(1, 0);
+    full.push(10, 3, [boards]);
+    expect(full.tick(4).status).toBe('red');
+    // A full run that started after the push run, and passed.
+    full.run(2, 7);
+    expect(full.tick(8).status).toBe('green');
+    expect(full.comments).toEqual([
+      'Cleared: full run [2](https://github.com/o/r/actions/runs/2) passed at 00000000.',
+    ]);
+    // A full run that started before it clears nothing.
+    const early = harness();
+    early.run(1, 0);
+    early.push(10, 3, [boards]);
+    early.run(2, 4);
+    expect(early.tick(5).status).toBe('red');
+  });
+
+  test('a push run or draft counts for a day, and one before the newest green full run is not read', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.push(9, 1, [share]);
+    h.run(2, 4);
+    h.push(10, 3, [boards]);
+    // Run 9 started before the green full run 2 did.
+    expect(h.tick(5).failing.map(({ file }) => file)).toEqual([boards.file]);
+    expect(h.signalReads).toEqual([10]);
+    expect(h.tick(26).status).toBe('red');
+    const later = h.tick(27.5);
+    expect(later.status).toBe('green');
+    expect(later.signals!.map(({ id }) => id)).toEqual([10]);
+    expect(h.comments).toEqual([
+      'Cleared: no run names an unquarantined failing test any more (a main push run or queue draft counts for 24 h).',
+    ]);
+    // A day later it is not kept either.
+    expect(h.tick(29).signals).toEqual([]);
+  });
+
+  test('a full run held for a day with a push failure names the test', () => {
+    const held = harness();
+    held.run(1, 0);
+    const before = held.tick(25);
+    expect(before.reasons).toEqual(['no green full run for 24 h or more']);
+    expect(before.failing).toEqual([]);
+    expect(held.standing()!.body).toContain(
+      'No failing test was read from these runs.',
+    );
+
+    const h = harness();
+    h.run(1, 0);
+    h.push(10, 20, [boards]);
+    const state = h.tick(25);
+    expect(state.reasons).toEqual([
+      'no green full run for 24 h or more',
+      '1 test failed every try on a main push run',
+    ]);
+    expect(state.failing.map(({ title }) => title)).toEqual([boards.title]);
+    expect(h.standing()!.body).not.toContain('No failing test was read');
+  });
+
+  test('quarantine, an unread push run and the containment pause work as for full runs', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.setQuarantine([
+      { file: boards.file, project: boards.project, expires: '2026-12-20' },
+    ]);
+    h.push(10, 3, [boards]);
+    expect(h.tick(4).status).toBe('green');
+
+    const unread = harness();
+    unread.run(1, 0);
+    unread.push(10, 3, [boards], { unread: true });
+    expect(unread.tick(4).status).toBe('green');
+    unread.signals.get(10)!.unread = false;
+    expect(unread.tick(4.5).status).toBe('red');
+    expect(unread.signalReads).toEqual([10, 10]);
+
+    const severe = harness();
+    severe.run(1, 0);
+    severe.push(10, 3, six);
+    const state = severe.tick(4);
+    expect(state.recorded).toBe(true);
+    expect(state.pause?.count).toBe(6);
+  });
+
+  test('runs that stay unread do not hold back a new one', () => {
+    const h = harness();
+    h.run(1, 0);
+    for (let id = 10; id < 18; id++)
+      h.push(id, id - 8, [boards], { unread: true });
+    h.tick(10);
+    expect(h.signalReads).toEqual([17, 16, 15, 14, 13, 12, 11, 10]);
+    h.push(20, 1.5, [share]);
+    const state = h.tick(10.5);
+    expect(h.signalReads.slice(8)).toEqual([20, 17, 16, 15, 14, 13, 12, 11]);
+    expect(state.failing.map(({ file }) => file)).toEqual([share.file]);
+  });
+
+  test('a red only the push runs named does not latch once they clear', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.push(10, 3, [boards]);
+    expect(h.tick(4)).toMatchObject({ status: 'red', fullRed: false });
+    h.push(11, 5);
+    expect(h.tick(6).status).toBe('green');
+    // More than five tests from push runs pause starts, and still do not latch.
+    const six_ = harness();
+    six_.run(1, 0);
+    six_.push(10, 3, six);
+    expect(six_.tick(4)).toMatchObject({
+      status: 'red',
+      fullRed: false,
+      reasons: [
+        '6 tests failed every try on a main push run',
+        '6 distinct failures with those of main push runs and queue drafts (6 unquarantined tests)',
+      ],
+      recorded: true,
+    });
+    six_.push(11, 5);
+    expect(six_.tick(6)).toMatchObject({
+      status: 'green',
+      failing: [],
+      recorded: false,
+    });
+    // A full-run red still latches until a green full run.
+    h.red(2, 8, [], { checks: [budget] });
+    expect(h.tick(9)).toMatchObject({ status: 'red', fullRed: true });
+    // A green push run does not clear what the full runs said.
+    h.push(12, 10);
+    expect(h.tick(11)).toMatchObject({
+      status: 'red',
+      reasons: [
+        'budget or coverage check failed: Check production bundle budgets',
+      ],
+    });
+  });
+
+  test('one queue draft failure does not count; the drafts of two unrelated pull requests do', () => {
+    const h = harness();
+    h.setAreas(exampleAreas());
+    h.run(1, 0);
+    h.draft(20, 3, [boards], [101], ['services/api/a.ts']);
+    expect(h.tick(4).status).toBe('green');
+    h.draft(21, 4, [boards], [102, 103], ['src/sharing/b.ts', 'docs/notes.md']);
+    const state = h.tick(5);
+    expect(state.status).toBe('red');
+    expect(state.reasons).toEqual([
+      '1 test failed in the queue drafts of unrelated pull requests',
+    ]);
+    expect(state.failing).toEqual([
+      expect.objectContaining({
+        ...boards,
+        runs: [20, 21],
+        evidence: [
+          { source: 'queue', run: 20, attempt: 1, draft: 1020, pulls: [101] },
+          {
+            source: 'queue',
+            run: 21,
+            attempt: 1,
+            draft: 1021,
+            pulls: [102, 103],
+          },
+        ],
+      }),
+    ]);
+    expect(h.standing()!.body).toContain(
+      'queue [20](https://github.com/o/r/actions/runs/20) draft #1020 of #101; [21](https://github.com/o/r/actions/runs/21) draft #1021 of #102, #103',
+    );
+  });
+
+  test('two queue drafts that share a path, a pull request or the test area, or cannot be placed, do not count', () => {
+    const second: [string, number[], string[] | null][] = [
+      [
+        'a shared changed path',
+        [102],
+        ['services/api/a.ts', 'src/sharing/b.ts'],
+      ],
+      ['the same pull request', [101], ['src/sharing/b.ts']],
+      ["a path in the test's own area", [102], ['apps/web/src/board.ts']],
+      ['the test file itself', [102], [boards.file]],
+      ['a path no area maps', [102], ['tools/build.ts']],
+      ['paths that could not be read whole', [102], null],
+    ];
+    for (const [why, pulls, files] of second) {
+      const h = harness();
+      h.setAreas(exampleAreas());
+      h.run(1, 0);
+      h.draft(20, 3, [boards], [101], ['services/api/a.ts']);
+      h.draft(21, 4, [boards], pulls, files);
+      expect({ why, status: h.tick(5).status }).toEqual({
+        why,
+        status: 'green',
+      });
+    }
+    // Without an area map nothing proves the drafts unrelated to the test.
+    const h = harness();
+    h.run(1, 0);
+    h.draft(20, 3, [boards], [101], ['services/api/a.ts']);
+    h.draft(21, 4, [boards], [102], ['src/sharing/b.ts']);
+    expect(h.tick(5).status).toBe('green');
+    // A related pair counts once a third draft unrelated to them fails too.
+    const three = harness();
+    three.setAreas(exampleAreas());
+    three.run(1, 0);
+    three.draft(20, 3, [boards], [101], ['services/api/a.ts']);
+    three.draft(21, 4, [boards], [102], ['services/api/a.ts']);
+    three.draft(22, 5, [boards], [104], ['src/sharing/b.ts']);
+    expect(three.tick(6).failing[0]!.runs).toEqual([20, 21, 22]);
   });
 });
 
@@ -2248,7 +2639,7 @@ describe('GitHub evidence', () => {
     function recorded(
       list: object[],
       text = wholeLog,
-      settings: typeof config = config,
+      settings: HealthConfig = config,
       artifact?: { size?: number; file?: string | null },
       run: FullRun = full,
     ) {
@@ -4139,6 +4530,443 @@ describe('GitHub evidence', () => {
   });
 });
 
+describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => {
+  const project = {
+    repo: 'o/r',
+    base: 'main',
+    workflow: 'ci.yml',
+    checkout: '/nowhere',
+    flakyLabels: ['flaky'],
+    bugLabel: 'bug',
+    mainRedLabel: 'main-red',
+    standingLabels: ['role:lead'],
+    mergeQueue: { bot: 'queue-bot[bot]', branchPrefix: 'queue/draft/' },
+  };
+  const config: HealthConfig = {
+    evidenceJob: 'Full-run criterion coverage',
+    checkSteps: ['Check production bundle budgets'],
+    testSteps: ['Run Web tests'],
+    sources: {
+      push: { evidenceJob: 'Push failure list' },
+      queue: { evidenceJob: 'Queue failure list' },
+    },
+  };
+  const now = start + 3 * HOUR;
+  const ok = (stdout: unknown): RunResult => ({
+    code: 0,
+    stdout: typeof stdout === 'string' ? stdout : JSON.stringify(stdout),
+    stderr: '',
+  });
+  const unit = { suite: 'web', file: 'apps/web/test/a.test.ts' };
+  const item = (
+    id: number,
+    conclusion: string | null,
+    more: Record<string, unknown> = {},
+  ) => ({
+    id,
+    run_attempt: 1,
+    event: 'push',
+    display_title: 'A landing',
+    path: '.github/workflows/ci.yml',
+    head_branch: 'main',
+    head_sha: sha(id),
+    status: conclusion === null ? 'in_progress' : 'completed',
+    conclusion,
+    created_at: iso(start + HOUR),
+    updated_at: iso(start + 2 * HOUR),
+    ...more,
+  });
+  const runOf = (id: number, more: Partial<SignalRun> = {}): SignalRun => ({
+    source: 'push',
+    id,
+    attempt: 1,
+    sha: sha(id),
+    created: iso(start + HOUR),
+    updated: iso(start + 2 * HOUR),
+    conclusion: 'failure',
+    ...more,
+  });
+
+  function github(
+    answers: (args: string[]) => RunResult | undefined,
+    calls: string[][] = [],
+    settings: HealthConfig = config,
+  ) {
+    const run: Runner = (command, args) => {
+      calls.push([command, ...args]);
+      return answers(args) ?? { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+    return healthGitHub(run, project, settings, new Date(now));
+  }
+
+  /** A failed run whose evidence job logs `logged`, with a report of `reported`. */
+  const failedRun =
+    (
+      id: number,
+      {
+        logged,
+        reported,
+        job = 'Push failure list',
+        jobAttempt = 1,
+        logCode = 0,
+      }: {
+        logged: object[];
+        reported?: object;
+        job?: string;
+        jobAttempt?: number;
+        logCode?: number;
+      },
+    ) =>
+    (args: string[]): RunResult | undefined => {
+      if (args[1]?.includes(`/runs/${id}/jobs`))
+        return ok({
+          total_count: 2,
+          jobs: [
+            {
+              id: 90,
+              name: 'Web tests',
+              conclusion: 'failure',
+              run_attempt: 1,
+            },
+            {
+              id: 91,
+              name: job,
+              conclusion: 'success',
+              run_attempt: jobAttempt,
+            },
+          ],
+        });
+      if (args[1]?.endsWith('/jobs/91/logs'))
+        return logCode
+          ? { code: logCode, stdout: '', stderr: 'HTTP 502' }
+          : ok(
+              `2026-12-16T01:00:00Z ${TESTS_MARKER} ${JSON.stringify(logged)}`,
+            );
+      if (args[1]?.includes(`/runs/${id}/artifacts`))
+        return ok({
+          artifacts: reported
+            ? [
+                {
+                  name: 'full-run-test-report',
+                  expired: false,
+                  size_in_bytes: 500,
+                },
+              ]
+            : [],
+        });
+      if (args[0] === 'run' && args[1] === 'download' && reported) {
+        writeFileSync(
+          join(args[args.indexOf('-D') + 1]!, 'full-run-tests.json'),
+          JSON.stringify(reported),
+        );
+        return ok('');
+      }
+      return undefined;
+    };
+
+  test('a project that declares no source reads nothing', () => {
+    const calls: string[][] = [];
+    const source = github(() => undefined, calls, {
+      ...config,
+      sources: {},
+    });
+    expect(source.signals!()).toEqual([]);
+    expect(source.signal!(runOf(5))).toMatchObject({ verdict: 'skip' });
+    expect(calls).toEqual([]);
+  });
+
+  test('lists finished main push runs and failed queue drafts of the bot', () => {
+    const draft = (id: number, more: Record<string, unknown> = {}) =>
+      item(id, 'failure', {
+        event: 'pull_request',
+        head_branch: `queue/draft/main/${id}`,
+        head_repository: { full_name: 'o/r' },
+        pull_requests: [
+          {
+            number: id + 1000,
+            head: { ref: `queue/draft/main/${id}` },
+            base: { ref: 'main' },
+          },
+        ],
+        ...more,
+      });
+    const calls: string[][] = [];
+    const source = github((args) => {
+      if (args[1]!.includes('event=push'))
+        return ok({
+          workflow_runs: [
+            item(1, 'success'),
+            item(2, 'failure'),
+            item(3, 'cancelled'),
+            item(4, null),
+            item(5, 'failure', { head_branch: 'other' }),
+          ],
+        });
+      if (args[1]!.includes('status=failure'))
+        return ok({
+          workflow_runs: [
+            draft(6),
+            draft(7, { head_branch: 'feature/x' }),
+            draft(8, { head_repository: { full_name: 'fork/r' } }),
+            draft(9, { pull_requests: [] }),
+          ],
+        });
+      // A project's CI can cancel the rest of a red draft.
+      if (args[1]!.includes('status=cancelled'))
+        return ok({ workflow_runs: [draft(10, { conclusion: 'cancelled' })] });
+    }, calls);
+    expect(
+      source.signals!()!.map(({ source, id, conclusion, draft }) => [
+        source,
+        id,
+        conclusion,
+        draft,
+      ]),
+    ).toEqual([
+      ['push', 1, 'success', undefined],
+      ['push', 2, 'failure', undefined],
+      ['queue', 6, 'failure', 1006],
+      ['queue', 9, 'failure', undefined],
+      ['queue', 10, 'cancelled', 1010],
+    ]);
+    const queued = calls.filter((call) => call[2]!.includes('pull_request'));
+    expect(
+      queued.map((call) => {
+        const query = new URLSearchParams(call[2]!.split('?')[1]);
+        return [query.get('actor'), query.get('status')];
+      }),
+    ).toEqual([
+      ['queue-bot[bot]', 'failure'],
+      ['queue-bot[bot]', 'cancelled'],
+    ]);
+    // A listing that cannot be read is not an empty one.
+    expect(github(() => undefined).signals!()).toBeNull();
+  });
+
+  test('a push run names what failed every try: the log line and the report, not a pass on retry', () => {
+    const source = github(
+      failedRun(2, {
+        logged: [unit, { ...boards, test: boards.title }],
+        reported: {
+          tests: [
+            { ...share, outcome: 'failed' },
+            { ...boards, outcome: 'flaky' },
+          ],
+        },
+      }),
+    );
+    expect(source.signal!(runOf(2))).toMatchObject({
+      source: 'push',
+      verdict: 'red',
+      tests: [{ ...unit, title: '' }, share],
+    });
+    // Without a report, the log line names them all.
+    const logged = github(
+      failedRun(2, { logged: [unit, { ...boards, test: boards.title }] }),
+    );
+    expect(logged.signal!(runOf(2))!.tests).toEqual([
+      { ...unit, title: '' },
+      boards,
+    ]);
+    // A passed push run reads only its jobs, to know which lanes passed.
+    const calls: string[][] = [];
+    expect(
+      github(failedRun(3, { logged: [] }), calls).signal!(
+        runOf(3, { conclusion: 'success' }),
+      ),
+    ).toMatchObject({
+      verdict: 'green',
+      tests: [],
+      passedJobs: ['Push failure list'],
+    });
+    expect(calls.map((call) => call[2])).toEqual([
+      'repos/o/r/actions/runs/3/jobs?filter=latest&per_page=100&page=1',
+    ]);
+    // A run the Actions budget stopped names nothing.
+    const stopped = healthGitHub(
+      (_, args) =>
+        failedRun(2, { logged: [unit] })(args) ?? {
+          code: 1,
+          stdout: '',
+          stderr: '',
+        },
+      project,
+      config,
+      new Date(now),
+      () => ({ verdict: 'budget', blocked: { budget: iso(start) } }),
+    );
+    expect(stopped.signal!(runOf(2))).toMatchObject({
+      verdict: 'skip',
+      tests: [],
+    });
+    // The failed jobs of a red one, without its evidence job.
+    expect(
+      github(failedRun(2, { logged: [unit] })).signal!(runOf(2)),
+    ).toMatchObject({
+      verdict: 'red',
+      failedJobs: ['Web tests'],
+      passedJobs: ['Push failure list'],
+    });
+  });
+
+  test('a retry still coming, an older attempt, an unread log or no evidence job count nothing yet', () => {
+    const retrying = {
+      runId: 2,
+      sha: sha(2),
+      attempt: 1,
+      partial: false,
+      missingShards: [],
+      infraJobs: [],
+      retrying: true,
+      tests: [{ ...share, outcome: 'failed' }],
+    };
+    expect(
+      github(failedRun(2, { logged: [], reported: retrying })).signal!(
+        runOf(2, { updated: iso(now - HOUR / 2) }),
+      ),
+    ).toMatchObject({ verdict: 'skip', unread: true });
+    // Once the retry is overdue, the attempt counts.
+    expect(
+      github(failedRun(2, { logged: [], reported: retrying })).signal!(
+        runOf(2, { updated: iso(now - 2 * HOUR) }),
+      ),
+    ).toMatchObject({ verdict: 'red', tests: [share] });
+    // A report of an earlier attempt says nothing of this one.
+    expect(
+      github(
+        failedRun(2, {
+          logged: [unit],
+          reported: { ...retrying, retrying: false, attempt: 1 },
+          jobAttempt: 2,
+        }),
+      ).signal!(runOf(2, { attempt: 2 })),
+    ).toMatchObject({ verdict: 'red', tests: [{ ...unit, title: '' }] });
+    expect(
+      github(failedRun(2, { logged: [unit], jobAttempt: 1 })).signal!(
+        runOf(2, { attempt: 2 }),
+      ),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+    expect(
+      github(failedRun(2, { logged: [unit], logCode: 1 })).signal!(runOf(2)),
+    ).toMatchObject({ verdict: 'skip', unread: true });
+    expect(
+      github(failedRun(2, { logged: [unit], logCode: 1 })).signal!(
+        runOf(2, { updated: iso(now - 25 * HOUR) }),
+      ),
+    ).toEqual(expect.not.objectContaining({ unread: true }));
+    expect(
+      github(
+        failedRun(2, { logged: [unit], job: 'Full-run criterion coverage' }),
+      ).signal!(runOf(2)),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+  });
+
+  test('a queue draft names its pull requests and its changed paths', () => {
+    const title =
+      'merge queue: checking #12 + #13 together on main, stacked on #11';
+    const pulls = (more: Record<string, unknown> = {}) => ({
+      number: 1006,
+      title,
+      user: { login: 'queue-bot[bot]' },
+      head: { ref: 'queue/draft/main/6', sha: sha(6) },
+      base: { ref: 'main' },
+      changed_files: 3,
+      ...more,
+    });
+    const answers =
+      (pull: object, files: object[][]) =>
+      (args: string[]): RunResult | undefined => {
+        if (args[1] === 'repos/o/r/pulls/1006') return ok(pull);
+        if (args[1]?.startsWith('repos/o/r/pulls/1006/files')) return ok(files);
+        if (
+          args[1] ===
+          `repos/o/r/pulls?state=all&head=o%3Aqueue%2Fdraft%2Fmain%2F6`
+        )
+          return ok([
+            { number: 1005, head: { sha: sha(5) } },
+            { number: 1006, head: { sha: sha(6) } },
+          ]);
+        return failedRun(6, {
+          logged: [{ ...boards, test: boards.title }],
+          job: 'Queue failure list',
+        })(args);
+      };
+    const files = [
+      [{ filename: 'services/a.ts' }, { filename: 'src/sharing/b.ts' }],
+      [{ filename: 'docs/c.md', previous_filename: 'docs/old.md' }],
+    ];
+    const draft = runOf(6, {
+      source: 'queue',
+      branch: 'queue/draft/main/6',
+      draft: 1006,
+    });
+    expect(github(answers(pulls(), files)).signal!(draft)).toMatchObject({
+      source: 'queue',
+      verdict: 'red',
+      draft: 1006,
+      tests: [boards],
+      pulls: [{ number: 11 }, { number: 12 }, { number: 13 }],
+      files: ['docs/c.md', 'docs/old.md', 'services/a.ts', 'src/sharing/b.ts'],
+    });
+    // A cancelled draft carries its failure list too; a cancelled push run does not.
+    expect(
+      github(answers(pulls(), files)).signal!({
+        ...draft,
+        conclusion: 'cancelled',
+      }),
+    ).toMatchObject({ verdict: 'red', tests: [boards] });
+    expect(
+      github(answers(pulls(), files)).signal!(
+        runOf(6, { conclusion: 'cancelled' }),
+      ),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+    // A closed draft's run names no pull request: its branch finds it.
+    expect(
+      github(answers(pulls(), files)).signal!({ ...draft, draft: undefined }),
+    ).toMatchObject({ draft: 1006, verdict: 'red' });
+    expect(
+      github(answers(pulls(), files)).signal!({
+        ...draft,
+        draft: undefined,
+        branch: 'feature/x',
+      }),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+    // A draft that moved on, or a list cut short, has no paths to compare.
+    expect(
+      github(
+        answers(
+          pulls({ head: { ref: 'queue/draft/main/6', sha: sha(7) } }),
+          files,
+        ),
+      ).signal!(draft)!.files,
+    ).toBeNull();
+    expect(
+      github(answers(pulls({ changed_files: 4 }), files)).signal!(draft)!.files,
+    ).toBeNull();
+    // A draft against another base is not one of this queue's.
+    expect(
+      github(answers(pulls({ base: { ref: 'other' } }), files)).signal!(draft),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+    // The body's build order and the pull requests queued ahead count too.
+    expect(
+      github(
+        answers(
+          pulls({
+            body: '2. [#14](https://github.com/o/r/pull/14) + [#12](https://github.com/o/r/pull/12), the pull requests of this batch\n\n### Queued ahead of this batch\n\n- [#10](https://github.com/o/r/pull/10)\n',
+          }),
+          files,
+        ),
+      ).signal!(draft)!.pulls,
+    ).toEqual([10, 11, 12, 13, 14].map((number) => ({ number })));
+    // A pull request someone else opened on such a branch is not a draft.
+    expect(
+      github(answers(pulls({ user: { login: 'someone' } }), files)).signal!(
+        draft,
+      ),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+  });
+});
+
 describe('the factory command line', () => {
   const cli = resolve(import.meta.dirname, '../factory.ts');
   // A GitHub with two red safety nets on two commits that fail six tests.
@@ -4171,7 +4999,7 @@ else if (args.includes('-X')) out({ number: 31 });
 else process.exit(1);
 `;
 
-  function factory() {
+  function factory(gh = fakeGh, more: Record<string, unknown> = {}) {
     const home = testTempDir('main-health-cli-');
     const product = join(home, 'product');
     mkdirSync(product);
@@ -4181,12 +5009,13 @@ else process.exit(1);
         checkSteps: ['Check production bundle budgets'],
         exemptWaves: ['factory'],
         standingLabels: ['role:lead'],
+        ...more,
       };
     });
     const bin = join(home, 'bin');
     mkdirSync(bin);
     for (const [name, body] of [
-      ['gh', fakeGh],
+      ['gh', gh],
       ['paseo', '#!/bin/sh\necho "[]"\n'],
       ['launchctl', '#!/bin/sh\nexit 1\n'],
     ] as const) {
@@ -4236,6 +5065,65 @@ else process.exit(1);
     const status = f.run('status');
     expect(status.stdout).toContain(
       'Main health: red; no green full run in the last 6 h; new product task starts are paused in affected areas (6 tests failed in full runs on 2 or more commits; 6 distinct tests failed outside quarantine); issue #31',
+    );
+  });
+
+  test('a project that declares its push failure list gets a main-red test from a push run, with the full run held', () => {
+    // The last full run passed 30 hours ago and none has run since; the
+    // latest push to main failed one test on both tries.
+    const pushGh = `#!${process.execPath}
+const args = process.argv.slice(2);
+require('node:fs').appendFileSync(process.env.GH_LOG, JSON.stringify(args) + '\\n');
+const path = args[1] ?? '';
+const at = (hours) => new Date(Date.now() - hours * 3600000).toISOString();
+const run = (id, event, title, conclusion, hours) => ({
+  id,
+  run_attempt: 1,
+  event,
+  display_title: title,
+  path: '.github/workflows/ci.yml',
+  head_branch: 'main',
+  head_sha: String(id).repeat(40).slice(0, 40),
+  status: 'completed',
+  conclusion,
+  created_at: at(hours),
+  updated_at: at(hours - 1),
+});
+const out = (value) => process.stdout.write(typeof value === 'string' ? value : JSON.stringify(value));
+if (path.includes('event=workflow_dispatch')) out({ workflow_runs: [run(7, 'workflow_dispatch', 'Main CI safety net', 'success', 31)] });
+else if (path.includes('event=schedule')) out({ workflow_runs: [] });
+else if (path.includes('event=push')) out({ workflow_runs: [run(9, 'push', 'A landing', 'failure', 3)] });
+else if (path.includes('runs/7/jobs?')) out({ total_count: 1, jobs: [{ id: 70, name: 'Full-run criterion coverage', conclusion: 'success', run_attempt: 1, steps: [] }] });
+else if (path.includes('runs/9/jobs?')) out({ total_count: 1, jobs: [{ id: 90, name: 'Push failure list', conclusion: 'success', run_attempt: 1, steps: [] }] });
+else if (path.endsWith('jobs/90/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS ' + JSON.stringify([${JSON.stringify(reportedOf(boards))}]));
+else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []');
+else if (path.includes('/artifacts?')) out({ artifacts: [] });
+else if (args[0] === 'issue') out([]);
+else if (args.includes('-X')) out({ number: 31 });
+else process.exit(1);
+`;
+    const f = factory(pushGh, {
+      sources: { push: { evidenceJob: 'Push failure list' } },
+    });
+    const tick = f.run('watch', '--push', '--notify', '--only', 'routed');
+    expect(tick.stdout + tick.stderr).toContain(
+      'Main health is red: no green full run for 24 h or more; 1 test failed every try on a main push run.',
+    );
+    expect(readHealth(f.home)).toMatchObject({
+      status: 'red',
+      failing: [
+        {
+          ...boards,
+          runs: [9],
+          evidence: [
+            { source: 'push', run: 9, attempt: 1, sha: '9'.repeat(40) },
+          ],
+        },
+      ],
+      standing: { number: 31, open: true },
+    });
+    expect(readHealth(f.home)!.standing!.body).toContain(
+      '`apps/web/e2e/local/boards.spec.ts › boards › opens a board` | push [9]',
     );
   });
 
