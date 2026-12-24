@@ -293,6 +293,7 @@ test('only the kinds in the table are ever sent', () => {
     'approved-waiting': 'owner',
     'checks-not-requested': 'owner',
     'checks-missing': 'owner',
+    'runner-pool-wait': 'owner',
     'gate-budget': 'log',
     'reset-over-cap': 'log',
     'train-red-unclassified': 'log',

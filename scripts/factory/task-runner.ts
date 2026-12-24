@@ -850,6 +850,18 @@ export interface TaskBackstop {
   heads?: Record<string, string>;
   /** When the desk notice last saw one of those heads change. */
   movedAt?: string;
+  /**
+   * When an idle session that had not answered was woken with its pull
+   * requests' diagnosis in place of a desk notice (issue 3, rule 6): once
+   * per check-in, and the desk hears only if it stays silent after it.
+   */
+  wokeAt?: string;
+  /**
+   * When the check-in found the session silent: woken with no answer after
+   * another reply wait, or closed or gone with none. The seat routing reads
+   * it (`silentSessions`) to treat the session as no live owner.
+   */
+  silentAt?: string;
 }
 
 export interface TaskHardStop extends TaskBackstop {
@@ -968,6 +980,8 @@ export function parseCostBook(body: unknown): CostBook | null {
         (notice.deskAt !== undefined && !time(notice.deskAt)) ||
         (notice.heads !== undefined && !backstopHeads(notice.heads)) ||
         (notice.movedAt !== undefined && !time(notice.movedAt)) ||
+        (notice.wokeAt !== undefined && !time(notice.wokeAt)) ||
+        (notice.silentAt !== undefined && !time(notice.silentAt)) ||
         (notice.archivedAt !== undefined && !time(notice.archivedAt)) ||
         (notice.kind !== undefined && notice.kind !== 'left') ||
         (notice.pull !== undefined &&

@@ -77,6 +77,7 @@ import {
   STARTS_PER_TICK,
   type CostBook,
 } from '../task-runner.ts';
+import { silentSessions } from '../check-in-diagnosis.ts';
 import { checkoutGit } from '../project-bootstrap.ts';
 import { fixtureGit } from './project-fixture.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -9951,18 +9952,221 @@ describe('the soft cost limit', () => {
     );
 
     test.each([
-      ['idle', 'Session idle. Pull requests: #4007'],
+      // An idle session is woken first (rule 6), and relayed only when it
+      // stays silent for another reply wait.
+      [
+        'idle',
+        'Session idle, woken 10m ago with no answer. Pull requests: #4007',
+      ],
       ['running', 'Session in a turn. Pull requests: #4007'],
     ] as const)(
       'the relay names a %s session and its pull requests',
       (status, says) => {
-        const { at, desk, live } = moving();
+        const { t, at, desk, live } = moving();
         at(NOW);
         live.status = status;
         at('2026-12-10T10:10:00Z');
+        at('2026-12-10T10:20:00Z');
+        expect(desk()).toHaveLength(1);
         expect(desk()[0]).toContain(says);
+        // A session in a turn is at work, so it is no silent owner.
+        expect(silentSessions(t.home).has(OLD)).toBe(status === 'idle');
       },
     );
+
+    // Rule 6 (issue 3): the mover's record of the head (pr-mover.json, the
+    // watch tick's), and the head's CI as GitHub lists it.
+    const moverAt = (home: string, state: string, since: string) =>
+      writeFileSync(
+        join(home, 'pr-mover.json'),
+        JSON.stringify({
+          v: 1,
+          prs: {
+            4007: {
+              head,
+              headSince: '2026-12-10T08:00:00.000Z',
+              state,
+              since,
+              owner: OLD,
+              actions: [],
+            },
+          },
+          passes: [],
+          hours: {},
+        }),
+      );
+    /** One run of the head whose job has waited since `queuedAt`, on a pool whose runners are `busy`. */
+    const runnersBusy = (
+      t: ReturnType<typeof moving>['t'],
+      queuedAt: string,
+      busy: boolean[],
+    ) => {
+      const run = t.deps.run;
+      const ok = (value: unknown): RunResult => ({
+        code: 0,
+        stdout: JSON.stringify(value),
+        stderr: '',
+      });
+      const labels = ['self-hosted', 'shop-fleet-light'];
+      t.deps.run = (command, args, options) => {
+        const path = command === 'gh' && args[0] === 'api' ? args[1] : '';
+        if (
+          path ===
+          `repos/${PRODUCT_REPO}/actions/runs?head_sha=${head}&per_page=100`
+        )
+          return ok({
+            total_count: 1,
+            workflow_runs: [
+              { id: 7001, head_sha: head, status: 'in_progress' },
+            ],
+          });
+        if (
+          path ===
+          `repos/${PRODUCT_REPO}/actions/runs/7001/jobs?filter=latest&per_page=100`
+        )
+          return ok({
+            total_count: 1,
+            jobs: [
+              {
+                id: 9002,
+                name: 'checks-web',
+                status: 'queued',
+                created_at: queuedAt,
+                runner_id: null,
+                runner_name: null,
+                labels,
+              },
+            ],
+          });
+        if (path === `repos/${PRODUCT_REPO}/actions/runners?per_page=100`)
+          return ok({
+            total_count: busy.length,
+            runners: busy.map((one, i) => ({
+              id: i + 1,
+              status: 'online',
+              busy: one,
+              labels: labels.map((name) => ({ name })),
+            })),
+          });
+        if (path?.startsWith('orgs/'))
+          return { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
+        return run(command, args, options);
+      };
+    };
+    const toSession = (t: ReturnType<typeof moving>['t']) =>
+      sends(t.calls)
+        .filter((call) => call[2] === OLD)
+        .map((call) => call[3]!);
+
+    test("an idle session that has not answered is woken once with its pull request's state, and the desk hears only if it stays silent (rule 6)", () => {
+      const { t, at, desk, live } = moving();
+      moverAt(t.home, 'draft-red', '2026-12-10T09:17:00.000Z');
+      live.status = 'idle';
+      at(NOW);
+      expect(toSession(t)).toHaveLength(1);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      expect(toSession(t)).toHaveLength(2);
+      expect(toSession(t)[1]).toBe(
+        `CHECK-IN: your elapsed-time check-in on issue 4099 has no answer in your handover yet. #4007 (draft, head d69d133, draft-red for 53m): its checks are red on this head: fix them and push. In the current section of your handover, add one line starting TASK BACKSTOP ${OLD} followed by "done soon", "blocked: <what>", or "needs more time: <why>", then keep working.`,
+      );
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBe(
+        '2026-12-10T10:10:00.000Z',
+      );
+      // Once per check-in, and the desk waits a reply wait after the wake.
+      at('2026-12-10T10:15:00Z');
+      expect(toSession(t)).toHaveLength(2);
+      expect(desk()).toEqual([]);
+      expect(silentSessions(t.home)).toEqual(new Set());
+      at('2026-12-10T10:20:00Z');
+      // Silent after its wake: no live owner for the seat routing.
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      expect(kept(t.home).backstops?.[OLD]?.silentAt).toBe(
+        '2026-12-10T10:20:00.000Z',
+      );
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 20m. Status: no handover reply yet. Session idle, woken 10m ago with no answer. Pull requests: #4007 (draft, head d69d133, draft-red for 1h 3m); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+      at('2026-12-10T10:30:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(toSession(t)).toHaveLength(2);
+    });
+
+    test('a session that answers after the wake is not relayed as silent (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(toSession(t)[1]).toContain(
+        '#4007 (draft, head d69d133). In the current section',
+      );
+      writeFileSync(
+        join(t.program, 'handover', 'backend-a.md'),
+        `# Current\nTASK BACKSTOP ${OLD} done soon\n## History\n`,
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]?.deskAt).toBe(
+        '2026-12-10T10:20:00.000Z',
+      );
+      expect(silentSessions(t.home)).toEqual(new Set());
+    });
+
+    test('a wake that is not delivered is tried again on the next pass (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      const run = t.deps.run;
+      let refused = 0;
+      t.deps.run = (command, args, options) =>
+        command === 'paseo' &&
+        args[0] === 'send' &&
+        args[1] === OLD &&
+        args.some((arg) => arg.startsWith('CHECK-IN:')) &&
+        refused++ === 0
+          ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
+          : run(command, args, options);
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeUndefined();
+      at('2026-12-10T10:12:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBe(
+        '2026-12-10T10:12:00.000Z',
+      );
+      expect(desk()).toEqual([]);
+    });
+
+    test("the relay names a head's job waiting on a full runner pool, with the pool's free runners (rule 6)", () => {
+      const { t, at, desk, live } = moving();
+      moverAt(t.home, 'working', '2026-12-10T09:00:00.000Z');
+      runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
+      at(NOW);
+      // A closed session cannot answer: it is relayed without a wake, and
+      // is no live owner for the seat routing.
+      live.status = 'closed';
+      at('2026-12-10T10:10:00Z');
+      expect(toSession(t)).toHaveLength(1);
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 10m. Status: no handover reply yet. Session closed. Pull requests: #4007 (draft, head d69d133, working for 1h 10m, waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+    });
+
+    test('a pool with a free runner, or a job under its limit, is no wait in the relay (rule 6)', () => {
+      for (const [queuedAt, busy] of [
+        ['2026-12-10T09:27:00Z', [true, false]],
+        ['2026-12-10T09:50:00Z', [true, true]],
+      ] as const) {
+        const { t, at, desk, live } = moving();
+        runnersBusy(t, queuedAt, [...busy]);
+        at(NOW);
+        live.status = 'closed';
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toHaveLength(1);
+        expect(desk()[0]).toContain(
+          'Pull requests: #4007 (draft, head d69d133);',
+        );
+      }
+    });
 
     test('the relay says when the pull requests could not be read', () => {
       const { at, desk, live } = moving();
@@ -11110,6 +11314,8 @@ describe('the soft cost limit', () => {
           id: OLD,
           role: 'backend-a',
           task: '4099',
+          // In a turn: an idle one is woken before the desk hears (rule 6).
+          status: 'running',
           created: '2026-12-10T06:00:00Z',
         },
       ],
@@ -11134,6 +11340,8 @@ describe('the soft cost limit', () => {
           id: OLD,
           role: 'backend-a',
           task: '4099',
+          // In a turn: an idle one is woken before the desk hears (rule 6).
+          status: 'running',
           created: '2026-12-10T06:00:00Z',
         },
       ],

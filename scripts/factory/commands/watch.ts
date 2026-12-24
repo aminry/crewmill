@@ -37,6 +37,8 @@ export default {
       await import('../fleet-readiness-watch.ts');
     const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
       await import('../queued-runner-watch.ts');
+    const { RUNNER_POOL_WAIT_KIND, runnerPoolWatch } =
+      await import('../runner-pools.ts');
     const { REVIEW_QUEUED_KIND } = await import('../review-queued.ts');
     const { reviewQueuedWatch } = await import('../review-dispatch.ts');
     const { sessionOwner, tellLiveBuilder, tellLiveSession } =
@@ -96,7 +98,7 @@ export default {
       requestReview,
       reviewsEnabled,
     } = await import('../review-request.ts');
-    const { prMoverPass } = await import('../pr-mover.ts');
+    const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
@@ -380,6 +382,33 @@ export default {
       });
       lines.push(...queued.lines);
       if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
+    }
+    // A pull request's job waiting on a full shared runner pool past the
+    // pool's limit: a capacity line for its owner (runner-pools.ts). Only
+    // heads the mover has seen long enough are read.
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has(RUNNER_POOL_WAIT_KIND))
+    ) {
+      const mover = readMoverFile(paths).file;
+      const pools = runnerPoolWatch({
+        run: realRunner,
+        repo: PRODUCT.repo,
+        state,
+        now,
+        limits: {
+          defaultMin: NOTICE_SETTINGS.runnerPoolWaitMin,
+          byLabel: NOTICE_SETTINGS.runnerPoolWaitMinByLabel,
+        },
+        headSince: (number, head) =>
+          mover.prs[number]?.head === head
+            ? mover.prs[number]!.headSince
+            : undefined,
+        root: notify ? paths.root : undefined,
+      });
+      lines.push(...pools.lines);
+      if (pools.incomplete) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
     }
     // Final reviews queued past the project's notice threshold, from the
     // review queue and its last dispatch pass: no GitHub call. Only the
