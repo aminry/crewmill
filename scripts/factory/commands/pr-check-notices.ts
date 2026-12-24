@@ -18,7 +18,7 @@ export default {
     const { json, realRunner } = await import('../runner.ts');
     const { readStoppedRoles } = await import('../seat-state.ts');
     const { taskOf } = await import('../task-runner.ts');
-    const { BUILDER_ROLES, ROLE_LABEL, sendBehavior } =
+    const { BUILDER_ROLES, ROLE_LABEL, sendBehavior, sendToRole } =
       await import('../send.ts');
     const { readReviews } = await import('../review-request.ts');
     const { current } = await import('../state.ts');
@@ -109,6 +109,17 @@ export default {
             { reloadUnarchived: canReload },
           );
         },
+        notifyLead: (message) =>
+          sendToRole(
+            {
+              run: realRunner,
+              roster: readRoster(),
+              env: process.env,
+              out: (line) => process.stdout.write(`${line}\n`),
+            },
+            'lead',
+            message,
+          ).code === 0,
         out: (line) => process.stdout.write(`${line}\n`),
       });
       // Then the budget rulings of the heads it found green (issue 505, item 4).

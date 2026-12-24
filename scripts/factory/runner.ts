@@ -128,12 +128,18 @@ export function counting(run: Runner) {
 /** Run a command and parse its JSON output, or throw with its error. */
 export function json<T>(run: Runner, command: string, args: string[]): T {
   const result = run(command, args);
-  if (result.code !== 0)
+  if (result.code !== 0) {
+    // Shorten the request, not the child's reason: a long query once cut off
+    // GitHub's whole answer (issue 75).
+    const request = args.slice(0, 2).join(' ');
+    const shown =
+      request.length > 120 ? `${request.slice(0, 117)}...` : request;
     throw new Error(
-      `${command} ${args.slice(0, 2).join(' ')} failed: ${result.stderr.trim().split('\n')[0] ?? ''}`.slice(
+      `${command} ${shown} failed: ${result.stderr.trim().split('\n')[0] ?? ''}`.slice(
         0,
         300,
       ),
     );
+  }
   return JSON.parse(result.stdout) as T;
 }
