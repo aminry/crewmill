@@ -1242,6 +1242,7 @@ When that time passes with no push and a builder seat with no session (first or 
 The task runner then starts that seat for the issue as for any recovery, with the verdict or the Self-check work in its prompt, and `crewmill-task adopt` moves the owner markers to it; a still-listed owner does not hold the issue, and a takeover from any other owner, or of another head, is refused.
 A refused hand-off tells the owner the pull request stays its own, and tells the lead.
 A gone owner's fix goes to a seat at once (the verdict's own recovery usually recorded it already).
+A live owner the check-in found silent (woken with no reply, `RouteDeps.silent`) is past its deadline already, so its fix is taken over at once in the same way.
 The seat that takes a fix over gets its own `pr-deadline` at once, and when it lets that pass too, or when no seat takes a hand-off within the same wait, or when no seat is free at the owner's deadline, the lead gets `pr-unrouted` instead; a head is taken over at most once.
 A `CHANGES` verdict waits while another gate still reviews the same head, a round past the review policy's limit goes to the lead and never to a seat, and a pull request held by a decision is left alone.
 The lead's own pull request, and one on a branch no builder slot names, stay the [seat hand-off](#the-factory-hands-a-stalled-pull-request-to-a-seat)'s.

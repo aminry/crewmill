@@ -596,6 +596,12 @@ export interface RouteDeps {
    * fix is taken from hears it before the hand-off is recorded (rule 3).
    */
   tellOwner: (session: string, message: string) => boolean;
+  /**
+   * The sessions the check-in found silent (woken with no reply, or gone at
+   * it; issue 79's check-in-diagnosis.ts): a live owner among them is past
+   * its deadline already. Absent, none is.
+   */
+  silent?: () => ReadonlySet<string>;
 }
 
 /** A deadline's end, to the minute, rounded up. */
@@ -666,6 +672,9 @@ function pass(deps: MoverDeps): string[] {
     if (listing === undefined) listing = route.sessions();
     return listing;
   };
+  let silent: ReadonlySet<string> | undefined;
+  const silentOwners = (route: RouteDeps) =>
+    (silent ??= route.silent?.() ?? new Set<string>());
   const open = new Set<string>();
 
   const subjects = Object.entries(deps.state.subjects)
@@ -984,9 +993,7 @@ function pass(deps: MoverDeps): string[] {
         )
       )
         return;
-      const limit = priorityPull(labelsOf(subject))
-        ? HANDOFF_WAIT_MS.changes.priority
-        : HANDOFF_WAIT_MS.changes.normal;
+      const limit = fixLimit();
       const start = Date.parse(fix.start);
       if (cause !== 'self-check') {
         // A push would void the other gate's review in progress on this
@@ -1016,10 +1023,7 @@ function pass(deps: MoverDeps): string[] {
         if (now - Date.parse(handed.at) >= limit) toLead('not-taken');
         return;
       }
-      const what =
-        cause === 'self-check'
-          ? 'complete its Self-check'
-          : `fix the ${cause.toUpperCase()} CHANGES`;
+      const what = fixWhat(cause);
       const url = `https://github.com/${PRODUCT_REPO}/pull/${number}`;
       /** Hand the fix to a seat: from `from`, a live owner past its deadline. */
       const hand = (from?: string) => {
@@ -1105,12 +1109,40 @@ function pass(deps: MoverDeps): string[] {
         return hand();
       }
       // A live owner: its time, a deadline, then a seat. A seat that took a
-      // fix over on this head gets its deadline at once.
-      const deadline = mine('deadline')
-        .filter((one) => one.owner === owner)
+      // fix over on this head gets its deadline at once. An owner the
+      // check-in found silent (woken and no reply) has had its chance: its
+      // fix goes on as at a passed deadline.
+      if (!silentOwners(route).has(owner!)) {
+        const passed = deadlineDue(owner!, handed !== undefined);
+        if (!passed) return;
+      }
+      if (handed) return toLead('missed');
+      if (!issues.length) return toLead('no-issue');
+      if (!idleSeats(deps.state, listed, issues).length)
+        return toLead('no-seat');
+      hand(owner);
+    };
+
+    /**
+     * The live owner's deadline: given once its time is up, its line kept
+     * while it runs. Whether it has passed.
+     */
+    const deadlineDue = (owner: string, handed: boolean): boolean => {
+      const fix = fixOf()!;
+      const { cause } = fix;
+      const limit = fixLimit();
+      const what = fixWhat(cause);
+      const deadline = record.actions
+        .filter(
+          (one) =>
+            one.kind === 'deadline' &&
+            one.cause === cause &&
+            one.owner === owner,
+        )
         .at(-1);
       if (!deadline) {
-        if (!handed && now - start < fix.wait(limit)) return;
+        if (!handed && now - Date.parse(fix.start) < fix.wait(limit))
+          return false;
         const due = dueAt(now + limit);
         const line = `ACTION pr-deadline pr:${number} ${cause}:${head} ${due}`;
         remember({
@@ -1126,16 +1158,20 @@ function pass(deps: MoverDeps): string[] {
         deps.out(
           `pr-mover: gave the owner of ${PRODUCT_REPO}#${number} at ${head} until ${due} to ${what}`,
         );
-        return;
+        return false;
       }
       lines.push(...(deadline.lines ?? []));
-      if (now < Date.parse(deadline.due!)) return;
-      if (handed) return toLead('missed');
-      if (!issues.length) return toLead('no-issue');
-      if (!idleSeats(deps.state, listed, issues).length)
-        return toLead('no-seat');
-      hand(owner);
+      return now >= Date.parse(deadline.due!);
     };
+
+    const fixLimit = () =>
+      priorityPull(labelsOf(subject))
+        ? HANDOFF_WAIT_MS.changes.priority
+        : HANDOFF_WAIT_MS.changes.normal;
+    const fixWhat = (cause: FixCause) =>
+      cause === 'self-check'
+        ? 'complete its Self-check'
+        : `fix the ${cause.toUpperCase()} CHANGES`;
 
     /** The fix this pull request waits for, if any, and its clock. */
     const fixOf = ():

@@ -752,6 +752,17 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     expect(r.log).toEqual(['recover']);
   });
 
+  test('a live owner the check-in found silent is past its deadline already: its fix goes to a seat at once', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.route = { ...t.route!, silent: () => new Set([OWNER]) };
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
+  });
+
   test("a gone owner's fix the verdict already recorded is not recorded again", () => {
     const t = world();
     issue();
