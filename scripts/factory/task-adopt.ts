@@ -546,6 +546,13 @@ export function adoptPull(deps: Deps): number {
             recovery.owner === (owner ?? null),
         ) &&
         (ownerRole !== 'lead' || (!!owner && owner === roster?.lead));
+      // The recorded owner may still be live only for the lead's own pull
+      // request, or for a builder's whose deadline passed (a takeover by the
+      // pull request mover): the deadline was its consent.
+      const ownerMayBeLive =
+        handingOff &&
+        (ownerRole === 'lead' ||
+          recoveries.every((recovery) => recovery.takeover === true));
       if (ownerRole === 'lead' && !handingOff)
         return {
           refuse: `${subject} needs a valid builder owner, role and project marker`,
@@ -697,7 +704,7 @@ export function adoptPull(deps: Deps): number {
       if (
         owner &&
         owner !== recipient &&
-        !(handingOff && ownerRole === 'lead') &&
+        !ownerMayBeLive &&
         live.some(({ id }) => id === owner)
       )
         return {
@@ -855,7 +862,7 @@ export function adoptPull(deps: Deps): number {
                     id !== recipient &&
                     (((id === owner ||
                       recoveries.some((recovery) => recovery.owner === id)) &&
-                      !(handingOff && ownerRole === 'lead')) ||
+                      !ownerMayBeLive) ||
                       issues.some(
                         (issue) =>
                           typeof issue.fields.claimed_by === 'string' &&

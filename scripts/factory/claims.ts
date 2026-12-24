@@ -995,7 +995,11 @@ export function issueWaits(state: FactoryState, now: Date): string[] {
 }
 
 /** A slot needs every capability required by the issue and its open bundle members. */
-function slotCanTake(state: FactoryState, issue: SubjectState, slot: string) {
+export function slotCanTake(
+  state: FactoryState,
+  issue: SubjectState,
+  slot: string,
+) {
   const unavailable = TASK_PROJECT.capabilities.filter(
     ({ slots }) => !slots.includes(seatOf(slot)),
   );

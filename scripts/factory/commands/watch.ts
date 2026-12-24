@@ -99,7 +99,10 @@ export default {
       reviewsEnabled,
     } = await import('../review-request.ts');
     const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
+    const { recoverPull } = await import('../pr-recovery.ts');
+    const { silentSince } = await import('../check-in-diagnosis.ts');
     const { listedSessions } = await import('../task-adopt.ts');
+    const { sendToRole } = await import('../send.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
@@ -568,6 +571,33 @@ export default {
           (text) => process.stderr.write(text),
           readyPulls(realRunner, paths.root),
         );
+      // Build step 3 of the mover routes a fix to a seat: it reads Paseo
+      // only when a fix is due, and records a hand-off as the recovery
+      // passes do.
+      const moverRoute = () => {
+        const roster = readRoster();
+        const out = (line: string) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`);
+        return {
+          recover: recoverPull(
+            paths,
+            realRunner,
+            () => new Date(),
+            (message: string) =>
+              sendToRole(
+                { run: realRunner, roster, env: process.env, out },
+                'lead',
+                message,
+              ).code === 0,
+          ),
+          // Into the owner's running turn: it must stop before it pushes.
+          tellOwner: (session: string, message: string) =>
+            tellLiveBuilder(realRunner, roster, session, message, 'steer') ===
+            true,
+          // The sessions the check-in found silent, and when.
+          silent: () => silentSince(paths.root),
+        };
+      };
       // The pull request mover (pr-mover.ts): the routed job's, once a tick.
       if (queuesReviews && !watchJobOnly && only === 'routed')
         try {
@@ -606,6 +636,7 @@ export default {
                 ),
               out: (line) =>
                 process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+              route: moverRoute(),
             }),
           );
         } catch (error) {

@@ -5513,7 +5513,16 @@ function runTasks(
       (book.hardStops?.[agent.id] || predecessorRecovery(state, agent, task))
     )
       return;
-    if (task.issue) reserved.add(task.issue);
+    if (!task.issue) return;
+    // A takeover (the pull request mover, issue 3 rule 3) released this live
+    // owner's claim and told it to stop: its issue is another seat's to start.
+    const recovery = issueRecovery(
+      state,
+      state.subjects[`issue:${task.issue}`],
+    );
+    if (!task.claimed && recovery?.takeover && recovery.owner === agent.id)
+      return;
+    reserved.add(task.issue);
   };
   for (const slot of BUILDERS)
     for (const agent of slotSessions(listed, slot)) reserveTask(slot, agent);
@@ -5529,7 +5538,8 @@ function runTasks(
     for (const issue of Object.values(state.subjects)) {
       if (issue.kind !== 'issue') continue;
       const recovery = issueRecovery(state, issue);
-      // A hand-off's owner (the lead) stays listed: its issue is free to start.
+      // A hand-off's owner (the lead, or a builder past its deadline) stays
+      // listed: its issue is free to start.
       if (recovery?.owner && !recovery.handoff && present.has(recovery.owner))
         reserved.add(issue.id);
     }
