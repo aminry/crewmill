@@ -703,6 +703,19 @@ describe('main push runs and queue drafts name main-red tests (issue 19)', () =>
     expect(state.pause?.count).toBe(6);
   });
 
+  test('runs that stay unread do not hold back a new one', () => {
+    const h = harness();
+    h.run(1, 0);
+    for (let id = 10; id < 18; id++)
+      h.push(id, id - 8, [boards], { unread: true });
+    h.tick(10);
+    expect(h.signalReads).toEqual([17, 16, 15, 14, 13, 12, 11, 10]);
+    h.push(20, 1.5, [share]);
+    const state = h.tick(10.5);
+    expect(h.signalReads.slice(8)).toEqual([20, 17, 16, 15, 14, 13, 12, 11]);
+    expect(state.failing.map(({ file }) => file)).toEqual([share.file]);
+  });
+
   test('a red only the push runs named does not latch once they clear', () => {
     const h = harness();
     h.run(1, 0);
@@ -710,6 +723,25 @@ describe('main push runs and queue drafts name main-red tests (issue 19)', () =>
     expect(h.tick(4)).toMatchObject({ status: 'red', fullRed: false });
     h.push(11, 5);
     expect(h.tick(6).status).toBe('green');
+    // More than five tests from push runs pause starts, and still do not latch.
+    const six_ = harness();
+    six_.run(1, 0);
+    six_.push(10, 3, six);
+    expect(six_.tick(4)).toMatchObject({
+      status: 'red',
+      fullRed: false,
+      reasons: [
+        '6 tests failed every try on a main push run',
+        '6 distinct failures with those of main push runs and queue drafts (6 unquarantined tests)',
+      ],
+      recorded: true,
+    });
+    six_.push(11, 5);
+    expect(six_.tick(6)).toMatchObject({
+      status: 'green',
+      failing: [],
+      recorded: false,
+    });
     // A full-run red still latches until a green full run.
     h.red(2, 8, [], { checks: [budget] });
     expect(h.tick(9)).toMatchObject({ status: 'red', fullRed: true });
@@ -4911,6 +4943,21 @@ describe('GitHub evidence of main push runs and queue drafts (issue 19)', () => 
     expect(
       github(answers(pulls({ changed_files: 4 }), files)).signal!(draft)!.files,
     ).toBeNull();
+    // A draft against another base is not one of this queue's.
+    expect(
+      github(answers(pulls({ base: { ref: 'other' } }), files)).signal!(draft),
+    ).toMatchObject({ verdict: 'skip', tests: [] });
+    // The body's build order and the pull requests queued ahead count too.
+    expect(
+      github(
+        answers(
+          pulls({
+            body: '2. [#14](https://github.com/o/r/pull/14) + [#12](https://github.com/o/r/pull/12), the pull requests of this batch\n\n### Queued ahead of this batch\n\n- [#10](https://github.com/o/r/pull/10)\n',
+          }),
+          files,
+        ),
+      ).signal!(draft)!.pulls,
+    ).toEqual([10, 11, 12, 13, 14].map((number) => ({ number })));
     // A pull request someone else opened on such a branch is not a draft.
     expect(
       github(answers(pulls({ user: { login: 'someone' } }), files)).signal!(

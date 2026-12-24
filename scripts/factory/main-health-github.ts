@@ -2,7 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { namedByTitle, stackedByTitle } from '../ci/queue-draft.ts';
+import { queueDraftMembers } from '../ci/queue-draft.ts';
 import type { Judgement } from './actions-budget.ts';
 import { ROLL_UPS, isNoVerdict, isRollUp } from './ci-jobs.ts';
 import { jobLog } from './job-log.ts';
@@ -723,6 +723,7 @@ export function healthGitHub(
     const pull = api<{
       number: number;
       title?: string;
+      body?: string | null;
       user?: { login?: string };
       head?: { ref?: string; sha?: string };
       base?: { ref?: string };
@@ -736,12 +737,9 @@ export function healthGitHub(
       pull.base?.ref !== base
     )
       return 'none';
-    const pulls = [
-      ...new Set([
-        ...namedByTitle(pull.title ?? ''),
-        ...stackedByTitle(pull.title ?? ''),
-      ]),
-    ]
+    // Its title's checked and stacked pull requests, its build order and
+    // those queued ahead of its batch.
+    const pulls = queueDraftMembers(pull.title ?? '', pull.body ?? '')
       .filter((one) => isId(one) && one !== number)
       .sort((a, b) => a - b);
     // The paths of the pull request the run tested, read whole or not at all.

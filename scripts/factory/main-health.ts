@@ -701,12 +701,18 @@ export function evaluate(
     reasons.push(
       `${repeated} test${repeated === 1 ? '' : 's'} failed in full runs on ${REPEAT_COMMITS} or more commits`,
     );
-  const total = failing.size + mainRed.length;
+  // The full runs' containment counts only what full runs named: a red the
+  // other sources made must not latch (its reason is among theirs, below).
+  const fullFailing = [...failing.values()].filter(
+    ({ evidence }) =>
+      !evidence.length || evidence.some(({ source }) => source === 'full'),
+  ).length;
+  const total = fullFailing + mainRed.length;
   if (total > CONTAINMENT_LIMIT)
     reasons.push(
       mainRed.length
-        ? `${total} distinct failures (${failing.size} unquarantined tests and ${mainRed.length} active main-red quarantines)`
-        : `${failing.size} distinct tests failed outside quarantine`,
+        ? `${total} distinct failures (${fullFailing} unquarantined tests and ${mainRed.length} active main-red quarantines)`
+        : `${fullFailing} distinct tests failed outside quarantine`,
     );
   if (checks.size)
     reasons.push(
@@ -740,6 +746,13 @@ export function evaluate(
         ]
       : []),
   ];
+  // Beyond containment with what the other sources named, the pause still
+  // applies (updatePause counts every failing test), but the red does not latch.
+  const allTotal = failing.size + mainRed.length;
+  if (total <= CONTAINMENT_LIMIT && allTotal > CONTAINMENT_LIMIT)
+    sourceReasons.push(
+      `${allTotal} distinct failures with those of main push runs and queue drafts (${failing.size} unquarantined tests${mainRed.length ? ` and ${mainRed.length} active main-red quarantines` : ''})`,
+    );
   const red = fullRed || sourceReasons.length > 0;
   // A red that goes on keeps its start, so its pause cannot renew.
   const began = [
@@ -1464,18 +1477,20 @@ function readSignals(state: HealthState, github: HealthGitHub, now: Date) {
     .sort(
       (a, b) => Date.parse(b.created) - Date.parse(a.created) || b.id - a.id,
     );
-  for (const run of newest) {
+  // New or changed runs first; a run still unread takes what reads are left,
+  // so a few runs that stay unreadable cannot hold back new ones.
+  const changed = (run: SignalRun) => {
     const had = known.get(key(run));
-    if (
-      reads > 0 &&
-      (had?.updated !== run.updated ||
-        had?.attempt !== run.attempt ||
-        had?.unread)
-    ) {
-      reads--;
-      const record = github.signal(run);
-      if (record) known.set(key(run), record);
-    }
+    return had?.updated !== run.updated || had?.attempt !== run.attempt;
+  };
+  for (const run of [
+    ...newest.filter(changed),
+    ...newest.filter((run) => !changed(run) && known.get(key(run))?.unread),
+  ]) {
+    if (reads <= 0) break;
+    reads--;
+    const record = github.signal(run);
+    if (record) known.set(key(run), record);
   }
   state.signals = trimmedSignals([...known.values()], now);
 }

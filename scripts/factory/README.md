@@ -1228,8 +1228,8 @@ A source is read only when the project declares the job that logs its failure li
 The project names a test there only when it failed its first try and its automatic retry; a report's `flaky` test, a pass on its retry, is not a failure.
 Only the run's latest attempt counts, and a report that says `retrying: true` is read again for up to 60 minutes, as for a full run.
 A source left out keeps today's behaviour for it: nothing is read.
-The routed watch lists the base's completed push runs, and the queue's draft runs the merge queue bot started that failed or were cancelled (a project's CI may cancel the rest of a red draft), and reads at most eight new ones a tick, newest first, of those that started in the last 24 hours and after the newest green full run.
-A queue draft's pull requests come from its title (checked and stacked ones), and its changed paths from its own pull request, found by its branch once it is closed; a draft whose head moved on, or whose list of paths cannot be read whole, proves nothing.
+The routed watch lists the base's completed push runs, and the queue's draft runs the merge queue bot started that failed or were cancelled (a project's CI may cancel the rest of a red draft), and reads at most eight a tick, of those that started in the last 24 hours and after the newest green full run: new or changed ones first, newest first, then ones still unreadable with the reads left.
+A queue draft's pull requests come from its title (checked and stacked ones) and its body (the build order and those queued ahead of its batch), and its changed paths from its own pull request, found by its branch once it is closed; a draft whose head moved on, or whose list of paths cannot be read whole, proves nothing.
 One draft failure does not count.
 Two drafts count for a test when they hold different pull requests, share no changed path, and none of their paths is in the test's own area by the [`test-areas` hook](contract/README.md#test-areas-v1) (the test file's area among them), so the failure follows main and not a change.
 A path the map cannot place, or no map at all, proves nothing; a path the map ignores bears on nothing.
@@ -1237,6 +1237,7 @@ A push run or draft names a test for 24 hours: a failure that follows main fails
 A green full run that started after it clears what it named, and so does a later main push run that passed every job its tests failed in, or quarantine.
 A green push run alone clears nothing, since a push run can skip most of its jobs (a tree the queue already tested, or lanes its change does not touch).
 A red that only these sources made does not latch: it ends when their tests clear, while a full run's red still holds until a green full run.
+So the full runs' containment reason counts only the tests full runs named; more than five distinct failures with those the other sources named is a reason of theirs, which pauses starts the same way but does not latch.
 The state keeps each source's evidence with the test (`evidence` in `main-health.json`: the run and attempt of a push run, the run, draft and pull requests of a queue draft), and the standing issue lists it beside the test.
 Routing, quarantine, the containment pause and the main-red notices go by the named test, whatever its source.
 
