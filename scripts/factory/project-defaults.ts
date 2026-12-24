@@ -446,7 +446,8 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
     },
     ops: { scheduled: [], watchProbes: [], ...file.ops },
   };
-  // The defaults are shared constants: no caller may change them through
-  // the settings it was given.
-  return structuredClone(config);
+  // A copy that shares nothing, with itself or with the defaults: no caller
+  // can change a default through the settings it was given, and the settings
+  // are a tree, as the file they come from is (the loader takes no aliases).
+  return JSON.parse(JSON.stringify(config)) as ProjectFile;
 }
