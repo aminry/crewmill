@@ -25,9 +25,6 @@ NOT_ALNUM = re.compile(rb"[^a-z0-9]+")
 SPACES = "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
 ABBR_BEFORE = re.compile(f"[{SPACES}(\\['\"`]")
 ABBR_AFTER = re.compile(f"[{SPACES}#,.:;)\\]'\"`]")
-# The product's own previous name. Only the file that names what an earlier
-# release installed, for the installer to recognize, may hold it.
-RETIRED_DATA = b"scripts/factory/retired-names.sh"
 
 
 class Policy:
@@ -55,11 +52,6 @@ class Policy:
             lengths, hashes = self.kinds.setdefault(kind, (set(), set()))
             lengths.add(length)
             hashes.add(digest)
-        retired = data.get("retiredNames") or {}
-        if not isinstance(retired.get("parts"), list) or not isinstance(retired.get("flags"), str):
-            raise ValueError("the project-name policy has no retired names")
-        flags = re.IGNORECASE if "i" in retired["flags"] else 0
-        self.retired = re.compile("".join(retired["parts"]).encode(), flags)
         self.prefixed = {kind: self.base.copy() for kind in self.kinds}
         for kind, hasher in self.prefixed.items():
             hasher.update(kind.encode() + b"\0")
@@ -104,11 +96,6 @@ class Policy:
                     return True
         return False
 
-    def forbidden(self, path, text):
-        if self.names(text):
-            return True
-        return path != RETIRED_DATA and self.retired.search(text) is not None
-
 
 def load_policy(path=POLICY_FILE):
     return Policy(json.loads(Path(path).read_text(encoding="utf-8")))
@@ -133,7 +120,7 @@ def find_matches(policy):
     request = b"".join(oid + b"\n" for _, oid in entries if oid is not None)
     blobs = BytesIO(git("cat-file", "--batch", data=request))
     for path, oid in entries:
-        if policy.forbidden(path, path):
+        if policy.names(path):
             yield path, 0
         if oid is None:
             continue
@@ -144,7 +131,7 @@ def find_matches(policy):
         if blobs.read(1) != b"\n":
             raise RuntimeError("Incomplete blob from Git")
         for number, line in enumerate(content.split(b"\n"), 1):
-            if policy.forbidden(path, line):
+            if policy.names(line):
                 yield path, number
 
 
@@ -157,7 +144,7 @@ def main():
     failed = False
     for path, number in find_matches(policy):
         location = f"{path!r}:{number}" if number else f"{path!r} (path)"
-        print(f"Project-specific or retired name in {location}")
+        print(f"Project-specific name in {location}")
         failed = True
     return int(failed)
 

@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { copyFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -6,13 +7,27 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { publicTextProblems } from '../check-public-text.ts';
 import { policyMatches, useNamePolicy } from '../project-names.ts';
-import { NAME, SHORT, TEST_POLICY } from './name-policy-fixture.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import {
+  NAME,
+  SHORT,
+  TEST_POLICY,
+  testPolicyFile,
+} from './name-policy-fixture.ts';
 
-const script = join(import.meta.dirname, '../check-public-text.ts');
 const run = promisify(execFile);
-// The shipped policy's names are hashes, so the command line run below is
-// shown the retired product name, the one name it still spells out.
-const RETIRED = 'soft' + 'ware factory';
+// The shipped policy's names are hashes no test can spell, so the command line
+// run below is a copy of the check beside the placeholder test policy.
+function checkWithTestPolicy(): string {
+  const folder = testTempDir('public-text-');
+  for (const file of ['check-public-text.ts', 'project-names.ts'])
+    copyFileSync(join(import.meta.dirname, '..', file), join(folder, file));
+  writeFileSync(
+    join(folder, 'project-names-policy.json'),
+    JSON.stringify(testPolicyFile()),
+  );
+  return join(folder, 'check-public-text.ts');
+}
 
 let restore = () => {};
 beforeAll(() => {
@@ -24,7 +39,8 @@ test('the text policy is the tracked-file policy, short names included', () => {
   expect(policyMatches(`see acme/${NAME}#12`)).toEqual([NAME]);
   expect(policyMatches(`${SHORT} #6827 sat`)).toEqual([SHORT]);
   expect(policyMatches(`(${SHORT}) and '${SHORT}'`)).toEqual([SHORT, SHORT]);
-  expect(policyMatches(RETIRED)).toHaveLength(1);
+  // The concept name is no project's name.
+  expect(policyMatches('an AI software factory')).toEqual([]);
   // Inside a word, a hash or a sentence, it is not a name.
   expect(
     policyMatches(`sha512-ab/${SHORT}+c= ${SHORT}Y A${SHORT} Ww. Who calmly`),
@@ -100,7 +116,7 @@ test('reads the current title, body and every page of commits, and fails on a na
       }
       return response.end(
         JSON.stringify([
-          { sha: 'b'.repeat(40), commit: { message: `For the ${RETIRED}` } },
+          { sha: 'b'.repeat(40), commit: { message: `For the ${NAME}` } },
         ]),
       );
     }
@@ -110,6 +126,7 @@ test('reads the current title, body and every page of commits, and fails on a na
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
     const { port } = server.address() as AddressInfo;
+    const script = checkWithTestPolicy();
     const check = () =>
       run('node', [script], {
         env: {
@@ -131,13 +148,13 @@ test('reads the current title, body and every page of commits, and fails on a na
     expect(failed.stdout).toMatch(
       /^::error::commit bbbbbbbb's message names a project \(1 match\(es\)\)\. /,
     );
-    expect(failed.stdout).not.toContain(RETIRED);
+    expect(failed.stdout).not.toContain(NAME);
     expect(requests).toEqual([
       '/repos/example-owner/factory/pulls/271',
       '/repos/example-owner/factory/pulls/271/commits?per_page=100',
       '/repos/example-owner/factory/pulls/271/commits?per_page=100&page=2',
     ]);
-    body = `Edited to name the ${RETIRED}.`;
+    body = `Edited to name the ${NAME}.`;
     expect((await check()).stdout).toContain(
       '::error::the body names a project',
     );
