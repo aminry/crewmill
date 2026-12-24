@@ -6,6 +6,7 @@ import {
   DEEP_FILES,
   DEEP_LINES,
   LABEL_REASON,
+  parseGitDiff,
   raiseTier,
   readStoredTier,
   STANDARD_FILES,
@@ -15,11 +16,11 @@ import {
   weakeningFacts,
 } from '../review-tier.ts';
 import { emptyState, foldLines } from '../fold.ts';
-import { FACTORY, PRODUCT_REPO } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
+import { compiledReviewPolicy } from '../review-policy.ts';
 import { reviewTierTable } from '../review-cost.ts';
 import type { ReviewRequest } from '../review-request.ts';
 import {
-  parseGitDiff,
   replayRows,
   replayReport,
   shares,
@@ -238,6 +239,136 @@ describe('the tier rules, one case each', () => {
   });
 });
 
+describe('per-change declaration paths and the limit rule', () => {
+  const review = (declarationPaths?: string[]) => ({
+    g6Approval: G6_APPROVAL,
+    roles: {
+      g5: { label: 'reviewer', header: '### G5 review of #{number} at {head}' },
+      g6: {
+        label: 'security',
+        header: 'g6-{verdict} {head}',
+        verdicts: {
+          APPROVE: 'approved',
+          CHANGES: 'changes',
+          WITHDRAWN: 'withdrawn',
+        },
+      },
+    },
+    exempt: [],
+    scriptReadMarkdown: ['AGENTS.md'],
+    policy: {
+      maxRounds: null,
+      default: ['g5'],
+      classes: [],
+      ...(declarationPaths ? { declarationPaths } : {}),
+    },
+  });
+  const declared = compiledReviewPolicy(
+    review(['budgets/changes/*.json', 'config/budget-*.ts']),
+  ).isDeclarationPath;
+  const tierOf = (files: TierFile[], isDeclaration = declared) =>
+    classify(files, { isDeclaration });
+  const LIMIT_REASON =
+    'assertions weakened: a tolerance, threshold, retries, budget or cap line changed in 1 file';
+  const newDeclaration = file(
+    'budgets/changes/pr-1234.json',
+    lines('+', '{', '  "budget": 1200,', '  "cap": 3', '}'),
+  );
+
+  test('a new declaration file under a declared path is not a weakened limit', () => {
+    expect(tierOf([newDeclaration])).toEqual({
+      tier: 1,
+      reasons: ['4 changed lines in 1 files, nothing guarded'],
+    });
+    // A declaration added to an existing file moves no existing limit either,
+    // in a file named for limits or one judged by its limit words.
+    expect(
+      tierOf([
+        file(
+          'config/budget-checkout.ts',
+          lines('+', 'export const budget = 9;'),
+        ),
+      ]).tier,
+    ).toBe(1);
+  });
+
+  test('an edit to an existing limit line under a declared path is a weakened limit', () => {
+    const edited = file(
+      'budgets/changes/pr-1234.json',
+      [lines('-', '  "budget": 1200,'), lines('+', '  "budget": 2400,')].join(
+        '\n',
+      ),
+    );
+    expect(tierOf([edited])).toEqual({ tier: 3, reasons: [LIMIT_REASON] });
+    // So is removing a limit line, or the whole declaration file.
+    expect(
+      tierOf([
+        file(
+          'config/budget-checkout.ts',
+          lines('-', 'export const budget = 9;'),
+        ),
+      ]).reasons,
+    ).toEqual([LIMIT_REASON]);
+    expect(
+      tierOf([
+        file(
+          'budgets/changes/pr-1234.json',
+          lines('-', '{', '  "cap": 3', '}'),
+        ),
+      ]).reasons,
+    ).toEqual([LIMIT_REASON]);
+  });
+
+  test('a file outside the declared paths, or renamed in from outside them, is judged as before', () => {
+    expect(
+      tierOf([file('budgets/bundle.json', lines('+', '  "aggregate": 98433,'))])
+        .reasons,
+    ).toEqual([LIMIT_REASON]);
+    expect(
+      tierOf([
+        {
+          ...newDeclaration,
+          previousFilename: 'budgets/bundle.json',
+        },
+      ]).reasons,
+    ).toEqual([LIMIT_REASON]);
+    // A declared path's glob does not reach into a deeper folder.
+    expect(
+      tierOf([file('budgets/changes/old/pr-1.json', lines('+', '  "cap": 3'))])
+        .tier,
+    ).toBe(3);
+  });
+
+  test('a project without the setting is unchanged: a new file of limits is a weakened limit', () => {
+    const none = compiledReviewPolicy(review()).isDeclarationPath;
+    expect(tierOf([newDeclaration], none)).toEqual({
+      tier: 3,
+      reasons: [LIMIT_REASON],
+    });
+    expect(classify([newDeclaration])).toEqual(tierOf([newDeclaration], none));
+    // Nor does a legacy policy, with no review.policy at all, declare any path.
+    const legacy = { ...review(), policy: undefined };
+    expect(
+      compiledReviewPolicy(legacy).isDeclarationPath(
+        'budgets/changes/pr-1234.json',
+      ),
+    ).toBe(false);
+  });
+
+  test.each([
+    ['**', 'matches every path'],
+    ['*/*', 'matches every path'],
+    ['../budgets/*.json', 'has a .. part'],
+    ['budgets/./*.json', 'has a . part'],
+    ['/budgets/*.json', 'is not relative'],
+    ['budgets/{a,b}.json', 'has a character outside plain path parts'],
+  ])('a declaration path %s is refused: it %s', (pattern) => {
+    expect(() => compiledReviewPolicy(review([pattern]))).toThrow(
+      'project.review.policy.declarationPaths[0] must be a relative glob that does not match every path',
+    );
+  });
+});
+
 describe('a tier only goes up while a pull request lives', () => {
   const tier = (value: 1 | 2 | 3, at: string): StoredTier => ({
     tier: value,
@@ -267,6 +398,9 @@ describe('a tier only goes up while a pull request lives', () => {
 
   test('a stored tier is read back only when it is whole', () => {
     expect(readStoredTier(tier(2, 'c'))).toEqual(tier(2, 'c'));
+    const delta = { ...tier(1, 'c'), from: 'd'.repeat(40) };
+    expect(readStoredTier(delta)).toEqual(delta);
+    expect(readStoredTier({ ...delta, from: 'abc' })).toBeUndefined();
     expect(readStoredTier({ ...tier(2, 'c'), tier: 4 })).toBeUndefined();
     expect(readStoredTier({ ...tier(2, 'c'), head: 'abc' })).toBeUndefined();
     expect(readStoredTier({ ...tier(2, 'c'), reasons: [1] })).toBeUndefined();

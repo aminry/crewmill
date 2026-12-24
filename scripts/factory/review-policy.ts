@@ -1,6 +1,7 @@
 // Per-path review policy evaluation (owner decision 2026-12-19, issue 413).
 // Kept free of project.ts imports so schema validation, operating settings,
 // project.ts, review-gates-owed.ts and factory-merge.ts share one rule set.
+import { posix } from 'node:path';
 import type { ProjectFile, ReviewPolicy } from './project-types.ts';
 
 export type ReviewGate = keyof ProjectFile['review']['roles'];
@@ -63,6 +64,11 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
       throw new Error(
         'project.review.policy.defaultRisk contains an unknown gate',
       );
+  for (const [index, pattern] of (policy.declarationPaths ?? []).entries())
+    if (!declarationPattern(pattern))
+      throw new Error(
+        `project.review.policy.declarationPaths[${index}] must be a relative glob that does not match every path`,
+      );
   for (const [classIndex, cls] of policy.classes.entries()) {
     if (seenNames.has(cls.name))
       throw new Error(
@@ -94,6 +100,23 @@ export function validateReviewPolicy(review: ProjectFile['review']): void {
       }
     }
   }
+}
+
+/**
+ * A declaration path pattern: a relative glob of plain path parts with `*`
+ * and `?`, no `.` or `..` part, and not one that matches every path (every
+ * part only wildcards), which would exempt every added limit line.
+ */
+function declarationPattern(pattern: unknown): pattern is string {
+  if (typeof pattern !== 'string' || !pattern || pattern.length > 240)
+    return false;
+  const parts = pattern.split('/');
+  return (
+    parts.every(
+      (part) =>
+        part !== '.' && part !== '..' && /^[A-Za-z0-9_.@*?-]+$/.test(part),
+    ) && !parts.every((part) => /^[?*.]+$/.test(part))
+  );
 }
 
 export interface CompiledReviewPolicy {
@@ -139,6 +162,12 @@ export interface CompiledReviewPolicy {
    * `defaultRisk` names it.
    */
   riskFor(gate: ReviewGate, path: string): string | undefined;
+  /**
+   * Whether a path holds per-change declarations (`declarationPaths`), which
+   * the review tier's limit rule judges by the lines it removes. No path does
+   * without the setting.
+   */
+  isDeclarationPath(path: string): boolean;
 }
 
 function orderedGates(gates: Iterable<string>): ReviewGate[] {
@@ -356,6 +385,13 @@ export function compiledReviewPolicy(
       : undefined;
   };
 
+  const declarationPaths = hasExplicitPolicy
+    ? [...(policy.declarationPaths ?? [])]
+    : [];
+  const isDeclarationPath = (path: string): boolean =>
+    !path.split('/').includes('..') &&
+    declarationPaths.some((pattern) => posix.matchesGlob(path, pattern));
+
   return {
     policy,
     hasExplicitPolicy,
@@ -369,5 +405,6 @@ export function compiledReviewPolicy(
     maxRoundsFor,
     deltaReviews,
     riskFor,
+    isDeclarationPath,
   };
 }
