@@ -10,7 +10,14 @@ import type { ProjectFile } from '../project-types.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
 import { buildRoster, rewrite, BEGIN, END } from '../roster.ts';
 import type { Runner } from '../runner.ts';
-import { pullWait, sessionWait, type PullFacts } from '../second-session.ts';
+import type { ReviewActivity } from '../review-request.ts';
+import {
+  factoryWait,
+  pullWait,
+  sessionWait,
+  type LivePull,
+  type PullFacts,
+} from '../second-session.ts';
 import { sendToRole } from '../send.ts';
 import { BOUND_OWNER, SECOND, setup } from './verdict-fixture.ts';
 
@@ -242,5 +249,257 @@ describe('notices reach the session that owns the waiting pull request (issue 48
         labels: [PRODUCT.labels.needsG6],
       }),
     ).toBeNull();
+  });
+});
+
+describe('what a pull request waits on the factory or CI for (issue 54)', () => {
+  const head = 'a'.repeat(40);
+  const older = 'b'.repeat(40);
+  const pull = (more: Partial<LivePull> = {}): LivePull => ({
+    repo: PRODUCT.repo,
+    number: 901,
+    head,
+    draft: true,
+    owner: FIRST_ID,
+    role: 'platform',
+    branch: 'platform/issue-1',
+    ours: true,
+    ...more,
+  });
+  const subject = (
+    fields: Record<string, unknown>,
+    more: { sha?: string; state?: string } = {},
+  ) => ({
+    'pr:901': {
+      kind: 'pr' as const,
+      id: '901',
+      state: more.state ?? 'draft',
+      title: null,
+      role: null,
+      sha: more.sha ?? head,
+      since: '2026-12-19T08:00:00Z',
+      updated: '2026-12-19T08:00:00Z',
+      eta: null,
+      eta_by: null,
+      links: [],
+      notes: 0,
+      fields: { ci: 'success', labels: [], ...fields },
+    },
+  });
+  const review = (
+    status: ReviewActivity['status'],
+    more: Partial<ReviewActivity> = {},
+  ) =>
+    ({
+      repo: PRODUCT.repo,
+      number: 901,
+      reviewer: 'g5',
+      proofPlan: false,
+      head,
+      status,
+      ...more,
+    }) as ReviewActivity;
+  const noGitHub: Runner = () => {
+    throw new Error('no GitHub calls expected for product pull requests');
+  };
+
+  test.each<
+    [string, ReturnType<typeof subject>, ReviewActivity[], string | null]
+  >([
+    [
+      'checks queued or running on the head',
+      subject({ ci: 'pending' }),
+      [],
+      '#901 is running checks',
+    ],
+    [
+      'the queued label',
+      subject({ labels: ['queued'] }),
+      [],
+      '#901 is in the merge queue',
+    ],
+    [
+      'the queued state',
+      subject({}, { state: 'queued' }),
+      [],
+      '#901 is in the merge queue',
+    ],
+    [
+      'a final review queued',
+      subject({}),
+      [review('queued')],
+      '#901 is in review',
+    ],
+    [
+      'a final review starting',
+      subject({}),
+      [review('starting')],
+      '#901 is in review',
+    ],
+    [
+      'a final review running',
+      subject({}),
+      [review('active')],
+      '#901 is in review',
+    ],
+    ['green checks and nothing asked', subject({}), [], null],
+    ['red checks', subject({ ci: 'failure' }), [], null],
+    [
+      'checks pending on an older head',
+      subject({ ci: 'pending' }, { sha: older }),
+      [],
+      null,
+    ],
+    [
+      'the queued label on an older head',
+      subject({ labels: ['queued'] }, { sha: older }),
+      [],
+      null,
+    ],
+    [
+      'a review of an older head',
+      subject({}),
+      [review('active', { head: older })],
+      null,
+    ],
+    ['a finished review', subject({}), [review('finished')], null],
+    ['a stale review', subject({}), [review('stale')], null],
+    [
+      'a proof-plan review',
+      subject({}),
+      [review('active', { proofPlan: true })],
+      null,
+    ],
+    ['held but not queued', subject({ labels: [FACTORY.holdLabel] }), [], null],
+  ])('a product pull request with %s', (_, subjects, reviews, why) => {
+    expect(factoryWait({ run: noGitHub, subjects, reviews }, [pull()])).toBe(
+      why,
+    );
+  });
+
+  test('one waiting pull request is enough, and one with no head waits on nothing', () => {
+    const subjects = subject({ ci: 'pending' });
+    const other = pull({ number: 902 });
+    expect(
+      factoryWait({ run: noGitHub, subjects, reviews: [] }, [other, pull()]),
+    ).toBe('#901 is running checks');
+    expect(
+      factoryWait({ run: noGitHub, subjects, reviews: [] }, [
+        pull({ head: null }),
+      ]),
+    ).toBeNull();
+    expect(
+      factoryWait({ run: noGitHub, subjects: {}, reviews: [] }, [pull()]),
+    ).toBeNull();
+  });
+
+  // GitHub's view of a factory pull request: its head, labels and the required check's runs.
+  const github = (live: {
+    head?: string;
+    labels?: string[];
+    check?: { status: string; conclusion?: string | null } | null;
+    fails?: boolean;
+  }) => {
+    const calls: string[] = [];
+    const [required] = FACTORY.requiredChecks;
+    const run: Runner = (command, args) => {
+      const endpoint = args[1] ?? '';
+      calls.push(endpoint);
+      if (command !== 'gh' || args[0] !== 'api' || live.fails)
+        return { code: 1, stdout: '', stderr: 'rate limited' };
+      if (endpoint === `repos/${FACTORY.repo}/pulls/77`)
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            head: { sha: live.head ?? head },
+            labels: (live.labels ?? []).map((name) => ({ name })),
+            mergeable: true,
+          }),
+        };
+      if (
+        endpoint.startsWith(`repos/${FACTORY.repo}/commits/${head}/check-runs?`)
+      )
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            check_runs: live.check
+              ? [
+                  {
+                    id: 1,
+                    name: required!.name,
+                    head_sha: head,
+                    app: required!.app,
+                    conclusion: null,
+                    ...live.check,
+                  },
+                ]
+              : [],
+          }),
+        };
+      throw new Error(`unexpected call ${command} ${args.join(' ')}`);
+    };
+    return { run, calls };
+  };
+  const factoryPull = pull({ repo: FACTORY.repo, number: 77 });
+
+  test.each<[string, Parameters<typeof github>[0], string | null]>([
+    [
+      'in the merge queue',
+      {
+        labels: ['queued'],
+        check: { status: 'completed', conclusion: 'success' },
+      },
+      'factory #77 is in the merge queue',
+    ],
+    [
+      'with its check queued',
+      { check: { status: 'queued' } },
+      'factory #77 is running checks',
+    ],
+    [
+      'with its check running',
+      { check: { status: 'in_progress' } },
+      'factory #77 is running checks',
+    ],
+    [
+      'with its check not reported yet',
+      { check: null },
+      'factory #77 is running checks',
+    ],
+    [
+      'green with nothing asked',
+      { check: { status: 'completed', conclusion: 'success' } },
+      null,
+    ],
+    ['red', { check: { status: 'completed', conclusion: 'failure' } }, null],
+    ['moved to another head', { head: older, labels: ['queued'] }, null],
+    ['unreadable', { fails: true }, null],
+  ])('a factory pull request %s', (_, live, why) => {
+    const { run } = github(live);
+    expect(factoryWait({ run, subjects: {}, reviews: [] }, [factoryPull])).toBe(
+      why,
+    );
+  });
+
+  test('a factory review in progress answers without reading GitHub', () => {
+    const { run, calls } = github({ fails: true });
+    const reviews = [review('active', { repo: FACTORY.repo, number: 77 })];
+    expect(factoryWait({ run, subjects: {}, reviews }, [factoryPull])).toBe(
+      'factory #77 is in review',
+    );
+    expect(calls).toEqual([]);
+  });
+
+  test('a product wait answers before any factory pull request is read', () => {
+    const { run, calls } = github({ fails: true });
+    expect(
+      factoryWait({ run, subjects: subject({ ci: 'pending' }), reviews: [] }, [
+        factoryPull,
+        pull(),
+      ]),
+    ).toBe('#901 is running checks');
+    expect(calls).toEqual([]);
   });
 });

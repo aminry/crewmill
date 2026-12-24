@@ -1488,6 +1488,9 @@ The idle reminder takes priority when both are due, and the check-in waits durin
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
 The notice also says whether the session is in a turn, idle, closed or gone, and lists its open pull requests with their heads and when they last moved.
 A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
+A final review of a current head that the review runner gave up on after the check-in counts as such a change, since the factory then tells the builder to ask again.
+Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
+Such a wait holds the notice however long it lasts, since a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.

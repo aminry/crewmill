@@ -10,6 +10,7 @@ import { PRIORITY_SKIP_MS, raisePrioritySkips } from '../priority-skips.ts';
 import { factoryMerge } from '../factory-merge.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import { adoptPull } from '../task-adopt.ts';
+import { approvedWaitingLines } from '../approved-waiting.ts';
 import { issueFacts } from '../collectors/backlog.ts';
 import {
   chmodSync,
@@ -9738,6 +9739,199 @@ describe('the soft cost limit', () => {
       at(NOW);
       at('2026-12-10T10:10:00Z');
       expect(desk()).toHaveLength(1);
+    });
+
+    // The pull request as the collector last saw it, before the check-in.
+    const older = 'c'.repeat(40);
+    const onHead = (fields: Record<string, unknown>, sha = head): Event[] => [
+      {
+        subject: 'pr:4007',
+        state: 'draft',
+        sha,
+        ts: '2026-12-10T08:00:00Z',
+        fields: {
+          owner: OLD,
+          owner_role: 'backend-a',
+          branch: 'backend-a/issue-4099',
+          ci: 'success',
+          labels: [],
+          ...fields,
+        },
+      },
+    ];
+    // A final review of the pull request in the review runner's list.
+    const reviewRow = (status: string, reviewHead = head) => ({
+      id: 'ffffffff-1111-4222-8333-000000004007',
+      repo: PRODUCT_REPO,
+      number: 4007,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: reviewHead,
+      requestedAt: '2026-12-10T09:30:00Z',
+      status,
+      attempts: status === 'queued' ? 0 : 1,
+    });
+    const reviewing = (home: string, rows: object[]) =>
+      writeFileSync(join(home, 'review-sessions.json'), JSON.stringify(rows));
+
+    test.each<[string, Event[], object[], boolean]>([
+      [
+        'in the merge queue',
+        onHead({ draft: false, labels: ['queued'] }),
+        [],
+        false,
+      ],
+      ['running checks on its head', onHead({ ci: 'pending' }), [], true],
+      [
+        'in a review queued on its head',
+        onHead({}),
+        [reviewRow('queued')],
+        true,
+      ],
+      [
+        'in a review starting on its head',
+        onHead({}),
+        [reviewRow('starting')],
+        true,
+      ],
+      [
+        'in a review running on its head',
+        onHead({}),
+        [reviewRow('active')],
+        true,
+      ],
+    ])(
+      'a pull request %s holds the relay as long as it waits (issue 54)',
+      (_, events, rows, draft) => {
+        const { t, at, desk, pull } = moving(events);
+        pull.draft = draft;
+        reviewing(t.home, rows);
+        at(NOW);
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toEqual([]);
+        // Well past the hour a move holds it for: the wait still holds it.
+        at('2026-12-10T12:30:00Z');
+        expect(desk()).toEqual([]);
+        expect(kept(t.home).backstops?.[OLD]?.deskAt).toBeUndefined();
+      },
+    );
+
+    test.each<[string, Event[], object[]]>([
+      ['green checks and no review asked', onHead({}), []],
+      ['red checks', onHead({ ci: 'failure' }), []],
+      ['checks running on an older head', onHead({ ci: 'pending' }, older), []],
+      [
+        'the queued label on an older head',
+        onHead({ labels: ['queued'] }, older),
+        [],
+      ],
+      ['a review of an older head', onHead({}), [reviewRow('queued', older)]],
+      ['a finished review', onHead({}), [reviewRow('finished')]],
+    ])(
+      'a pull request with %s and no change since the check-in is relayed as blocked (issue 54)',
+      (_, events, rows) => {
+        const { t, at, desk } = moving(events);
+        reviewing(t.home, rows);
+        at(NOW);
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toEqual([
+          'BLOCKED: backend-a on issue 4099 has run for 3h 10m. Status: no handover reply yet. Session in a turn. Pull requests: #4007 (draft, head d69d133); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+        ]);
+      },
+    );
+
+    test("a wait does not hold the builder's own blocked answer (issue 54)", () => {
+      const { t, at, desk } = moving(onHead({ ci: 'pending' }));
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      writeFileSync(
+        join(t.program, 'handover', 'backend-a.md'),
+        `# Current\nTASK BACKSTOP ${OLD} blocked: waiting on a fixture\n## History\n`,
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('Status: blocked (details in the handover)');
+    });
+
+    test('a review lost past its limit is a move: its own notice tells the builder, and the relay waits an hour (issue 54)', () => {
+      const { t, at, desk } = moving(onHead({}));
+      reviewing(t.home, [reviewRow('active')]);
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      // The review runner gives up on the session (review-runner.ts), and
+      // lostReviewNotice tells the builder to ask again.
+      reviewing(t.home, [
+        {
+          ...reviewRow('failed'),
+          finishedAt: '2026-12-10T10:30:00.000Z',
+        },
+      ]);
+      at('2026-12-10T10:40:00Z');
+      at('2026-12-10T11:29:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T11:31:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('last moved 1h 1m ago');
+    });
+
+    test('a review lost before the check-in, or of an older head, is no move (issue 54)', () => {
+      const { t, at, desk } = moving(onHead({}));
+      reviewing(t.home, [
+        { ...reviewRow('failed'), finishedAt: '2026-12-10T09:50:00.000Z' },
+        {
+          ...reviewRow('failed', older),
+          id: 'ffffffff-1111-4222-8333-000000004008',
+          finishedAt: '2026-12-10T10:05:00.000Z',
+        },
+      ]);
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain(
+        'no push, review, check or queue change seen',
+      );
+    });
+
+    test('a queue wait past its own limit is reported by its own notice, not as blocked (issue 54)', () => {
+      const { t, at, desk, pull } = moving(
+        onHead({
+          draft: false,
+          labels: ['queued'],
+          queueDeadChecks: ['Pre-queue checks: cancelled'],
+          queueDeadSince: '2026-12-10T09:00:00Z',
+        }),
+      );
+      pull.draft = false;
+      at(NOW);
+      at('2026-12-10T12:30:00Z');
+      expect(desk()).toEqual([]);
+      expect(
+        approvedWaitingLines(
+          t.state,
+          new Date('2026-12-10T12:30:00Z'),
+          // The factory asked Mergify to queue the head at 09:00.
+          () => Date.parse('2026-12-10T09:00:00Z'),
+        ),
+      ).toEqual([
+        `ACTION approved-waiting pr:4007 ${head}:Pre-queue_checks=cancelled 210`,
+      ]);
+    });
+
+    test('a push to the pull request ends the wait on its old head (issue 54)', () => {
+      const { at, desk, pull } = moving(onHead({ ci: 'pending' }));
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      // The push is a move, held for its hour; the old head's checks are not a wait.
+      pull.head.sha = newer;
+      at('2026-12-10T10:20:00Z');
+      at('2026-12-10T11:19:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T11:21:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('last moved 1h 1m ago');
     });
 
     test.each([
