@@ -84,6 +84,7 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import { realRunner, type Runner } from './runner.ts';
+import { projectScope, scopedListing } from './session-listing.ts';
 import { handoffRefs, labelledTask, type SlotSession } from './task-runner.ts';
 import {
   ANSWER_KINDS,
@@ -283,11 +284,11 @@ function queueOutageWriteProblem(
 
 /** Only a current, top-level Paseo task session can take builder work. */
 function requireClaimSession(io: Io, role: string): void {
-  const { code, stdout, stderr } = (io.runner ?? realRunner)('paseo', [
-    'ls',
-    '--json',
-    '--background',
-  ]);
+  // A session Paseo created late counts as listed too (session-listing.ts).
+  const { code, stdout, stderr } = scopedListing(
+    io.runner ?? realRunner,
+    projectScope(),
+  );
   if (code !== 0) {
     if (
       stdout.includes('Cannot connect to daemon') ||
