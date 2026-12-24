@@ -310,11 +310,12 @@ describe('collect runs', () => {
     expect(watch()).toContain(
       'ACTION collector-stale collector:steady stale 14',
     );
-    expect(
-      watch(() => 30 * 60_000).some((line) =>
-        line.includes('collector-stale collector:steady'),
-      ),
-    ).toBe(false);
+    // A live tick below its ceiling holds the alert as a NOTE.
+    const held = watch(() => 30 * 60_000);
+    expect(held).toContain('NOTE collector-stale collector:steady held 14');
+    expect(held).not.toContain(
+      'ACTION collector-stale collector:steady stale 14',
+    );
     expect(watch(() => 14 * 60_000)).toContain(
       'ACTION collector-stale collector:steady stale 14',
     );

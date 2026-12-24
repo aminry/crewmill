@@ -1038,6 +1038,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 
 - `smoke-red`, `landing-health-red` (once per reason), `health-not-ok`, `app-product-checkout`, `collector-failing`, `collector-stale`, `agent-error` and `ci-host-unreachable` go to the desk once until the condition clears.
   A collector heartbeat older than ten minutes is deferred while both its own age and a measured live collect PID are younger than the periodic run ceiling.
+  The watch prints `NOTE collector-stale collector:<name> held <min>` for a deferred one, and that held line keeps the alert's send mark, so a collect tick that drifts between live and absent around the watch tick does not send the same `INCIDENT` again.
+  The mark clears only once the heartbeat is fresh, so a later stale episode alerts again.
   The shared collect launchd label comes from the installation root's reviewed product settings, including named or legacy installation prefixes, so all secondary projects probe the same job.
   An absent, overdue or unreadable tick, or a running retry after a failed exit, leaves stale heartbeats eligible for alerts.
   A collector whose heartbeat reached the ceiling still alerts during a live tick, as does the separate GitHub collector failure lasting thirty minutes.
