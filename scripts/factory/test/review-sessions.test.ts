@@ -68,6 +68,10 @@ import {
   type ReviewRequest,
 } from '../review-request.ts';
 import {
+  REVIEW_ARCHIVE_INDEX,
+  reviewArchiveMonthFile,
+} from '../review-archive.ts';
+import {
   pullUrgency,
   readDispatch,
   REVIEW_JOB_SECONDS,
@@ -4427,9 +4431,17 @@ test('dispatch passes compact retired rows past the retention bound into an appe
   expect(readAllReviews(f.paths).map((row) => row.number)).toEqual([
     42, 45, 46, 47, 48, 43, 44,
   ]);
-  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  // Rows go to the file of the month they retired in, kept private like its index.
+  const archivePath = join(
+    f.paths.root,
+    reviewArchiveMonthFile(archived[0]!.archivedAt!.slice(0, 7)),
+  );
   expect(statSync(archivePath).mode & 0o777).toBe(0o600);
   expect(readFileSync(archivePath, 'utf8').endsWith('\n')).toBe(true);
+  expect(statSync(join(f.paths.root, REVIEW_ARCHIVE_INDEX)).mode & 0o777).toBe(
+    0o600,
+  );
+  expect(existsSync(join(f.paths.root, REVIEW_ARCHIVE))).toBe(false);
 
   // Even past the retention bound, active, queued, and unarchived finished rows never compact.
   f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
@@ -4794,6 +4806,144 @@ test('out-of-order retirement preserves requestedAt order across live and archiv
   ).toBeUndefined();
 });
 
+test('the archive rotates by month, and crewmill review and a watch pass read only the files that may hold their pull requests, still seeing an earlier single archive file', () => {
+  const f = fixture();
+  const root = f.paths.root;
+  // An installation from before rotation: one retired row in the single file.
+  const legacyRow: ReviewRequest = {
+    id: '30303030-3030-4030-8030-303030303030',
+    repo: PRODUCT_REPO,
+    number: 30,
+    reviewer: 'g5',
+    proofPlan: false,
+    head: HEAD,
+    requestedAt: '2026-11-02T10:00:00.000Z',
+    status: 'finished',
+    attempts: 1,
+    verdict: { word: 'APPROVE', id: 301 },
+    finishedAt: '2026-11-02T11:00:00.000Z',
+    archivedAt: '2026-11-02T12:00:00.000Z',
+  };
+  writeFileSync(join(root, REVIEW_ARCHIVE), `${JSON.stringify(legacyRow)}\n`, {
+    mode: 0o600,
+  });
+  const retire = (number: number, word: 'APPROVE' | 'CHANGES') => {
+    expect(f.ask(PRODUCT_REPO, number, 'g5', false, HEAD)).toBe(0);
+    f.tick();
+    const agent = f.agents.at(-1)!;
+    expect(
+      f.verdict(agent.id, PRODUCT_REPO, number, 'g5', false, HEAD, word),
+    ).toBe(0);
+    agent.status = 'idle';
+    f.advance(2);
+    f.tick();
+    f.advance(REVIEW_COMPACT_AFTER_MS / 60_000 + 5);
+    f.tick();
+    return agent.id;
+  };
+  // December: #42 gets CHANGES; January: #50 is approved.
+  retire(42, 'CHANGES');
+  f.advance(14 * 24 * 60);
+  expect(f.now().toISOString().slice(0, 7)).toBe('2027-01');
+  const januaryAgent = retire(50, 'APPROVE');
+  expect(readReviews(f.paths)).toEqual([]);
+  const december = join(root, reviewArchiveMonthFile('2026-12'));
+  const january = join(root, reviewArchiveMonthFile('2027-01'));
+  expect(
+    readdirSync(root)
+      .filter((name) => name.startsWith('review-sessions-archive'))
+      .sort(),
+  ).toEqual([
+    reviewArchiveMonthFile('2026-12'),
+    reviewArchiveMonthFile('2027-01'),
+    REVIEW_ARCHIVE_INDEX,
+    REVIEW_ARCHIVE,
+  ]);
+  for (const file of [december, january])
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  expect(readAllReviews(f.paths).map((row) => row.number)).toEqual([
+    30, 42, 50,
+  ]);
+  expect(readFileSync(join(root, REVIEW_ARCHIVE), 'utf8')).toBe(
+    `${JSON.stringify(legacyRow)}\n`,
+  );
+
+  // With every file before January unreadable, the January pull request's
+  // readers still work, and still see its archived approval: they never open
+  // the earlier files. A reader of all history does open them.
+  chmodSync(join(root, REVIEW_ARCHIVE), 0o000);
+  chmodSync(december, 0o000);
+  try {
+    expect(() => readAllReviews(f.paths)).toThrow();
+    f.warnings.length = 0;
+    expect(f.ask(PRODUCT_REPO, 50, 'g5', false, HEAD)).toBe(0);
+    expect(readReviews(f.paths)).toEqual([]);
+    const state = emptyState();
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: f.now().toISOString(),
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:50',
+        state: 'open',
+        fields: { foreign_head: false, labels: [] },
+      }),
+    ]);
+    const errors: string[] = [];
+    queueOverdueReviews(
+      f.paths,
+      state,
+      [`ACTION review-waiting pr:50 g5:${HEAD} 10`],
+      f.now(),
+      (text) => errors.push(text),
+    );
+    expect(errors).toEqual([]);
+    expect(readReviews(f.paths)).toEqual([]);
+    expect(finalReviewHeads(f.paths, PRODUCT_REPO, 50)).toEqual(
+      new Set([`50 ${HEAD}`]),
+    );
+    expect(
+      costSnapshots(f.paths, '2027-01-01').map(
+        (one) => Object.keys(one.agents)[0],
+      ),
+    ).toEqual([januaryAgent]);
+  } finally {
+    chmodSync(join(root, REVIEW_ARCHIVE), 0o600);
+    chmodSync(december, 0o600);
+  }
+
+  // An older pull request's readers open the files from its first month on;
+  // the single file is read for the pull requests it holds.
+  const numbers = (from: number) =>
+    readAllReviews(f.paths, { pulls: { repo: PRODUCT_REPO, from } }).map(
+      (row) => row.number,
+    );
+  expect(numbers(42)).toEqual([42, 50]);
+  expect(numbers(30)).toEqual([30, 42, 50]);
+  expect(
+    readAllReviews(f.paths, { since: new Date('2026-12-01T00:00:00Z') }).map(
+      (row) => row.number,
+    ),
+  ).toEqual([42, 50]);
+
+  // A row an earlier version appends to the single file afterwards is read:
+  // the file outgrew what the index covers.
+  const appended: ReviewRequest = {
+    ...legacyRow,
+    id: '31313131-3131-4131-8131-313131313131',
+    number: 51,
+    archivedAt: f.now().toISOString(),
+  };
+  writeFileSync(join(root, REVIEW_ARCHIVE), `${JSON.stringify(appended)}\n`, {
+    flag: 'a',
+  });
+  expect(numbers(51)).toEqual([51]);
+  expect(finalReviewHeads(f.paths, PRODUCT_REPO, 51)).toEqual(
+    new Set([`51 ${HEAD}`]),
+  );
+});
+
 test('review archive deduplicates crashed writes, skips incomplete lines, handles concurrent compaction and save rollback, and throttles symlink warnings without blocking dispatch', () => {
   const f = fixture();
   expect(f.ask(PRODUCT_REPO, 42, 'g5', false, HEAD)).toBe(0);
@@ -4806,7 +4956,10 @@ test('review archive deduplicates crashed writes, skips incomplete lines, handle
   const row = readReviews(f.paths)[0]!;
 
   // Simulate a crash after archive append (with duplicate + partial trailing line) before live rewrite.
-  const archivePath = join(f.paths.root, REVIEW_ARCHIVE);
+  const archivePath = join(
+    f.paths.root,
+    reviewArchiveMonthFile(row.archivedAt!.slice(0, 7)),
+  );
   writeFileSync(
     archivePath,
     `${JSON.stringify(row)}\n${JSON.stringify(row)}\n{"id":"partial-without-newline`,

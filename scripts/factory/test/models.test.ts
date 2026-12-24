@@ -387,7 +387,20 @@ describe('attribution rules and metrics', () => {
       },
     ]);
 
-    // review-sessions-archive.jsonl + review-sessions.json (deduped by id; proofPlan excluded; other repo excluded).
+    // The earlier single archive file, a month file and review-sessions.json
+    // (deduped by id; proofPlan excluded; other repo excluded).
+    writeJsonl(join(home, 'review-sessions-archive-2026-12.jsonl'), [
+      {
+        id: 'rev-2',
+        repo: 'acme/shop',
+        number: 500,
+        reviewer: 'g5',
+        proofPlan: false,
+        status: 'finished',
+        verdict: { word: 'APPROVE' },
+        archivedAt: '2026-12-18T12:00:00.000Z',
+      },
+    ]);
     writeJsonl(join(home, 'review-sessions-archive.jsonl'), [
       {
         id: 'rev-1',
@@ -429,15 +442,6 @@ describe('attribution rules and metrics', () => {
           proofPlan: false,
           status: 'finished',
           verdict: { word: 'CHANGES' },
-        },
-        {
-          id: 'rev-2',
-          repo: 'acme/shop',
-          number: 500,
-          reviewer: 'g5',
-          proofPlan: false,
-          status: 'finished',
-          verdict: { word: 'APPROVE' },
         },
         {
           id: 'rev-3',
