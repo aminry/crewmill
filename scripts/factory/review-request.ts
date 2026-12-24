@@ -133,10 +133,18 @@ export interface ReviewRequest extends ReviewTarget {
   /**
    * Why a `failed` request was given up before any session took it: its pull
    * request is another project's, whose own review desk serves it
-   * (`otherProjectPull`), or its start failed `REVIEW_START_ATTEMPTS` times
-   * (review-runner.ts).
+   * (`otherProjectPull`), or it could not be started (review-runner.ts): its
+   * start kept failing (`startFailures`), or no session appeared for any of
+   * its launches (`attempts`).
    */
   unstarted?: 'other-project' | 'start-failed';
+  /**
+   * How many starts in a row failed before a session was asked for (a read,
+   * the scratch root), and since when: a start that gets as far as its launch
+   * (`starting`) clears both.
+   */
+  startFailures?: number;
+  failingSince?: string;
   archivedAt?: string;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
   retryAt?: string;
@@ -274,8 +282,15 @@ export function otherProjectPull(repo: string, pull: ReviewPull): boolean {
   return project !== null && !namesTeam(project, PROJECT.team);
 }
 
-/** How many times a request's start may fail before it is given up (`failed`, review-runner.ts). */
+/** How many launches a request gets whose session never appears (`failed`, review-runner.ts). */
 export const REVIEW_START_ATTEMPTS = 3;
+/**
+ * How long a request's start may keep failing before it is given up, with at
+ * least REVIEW_START_ATTEMPTS failures: longer than an hour, so that an outage
+ * every request shares, such as the account's GitHub quota running out until
+ * its hourly reset, only delays the queue.
+ */
+export const REVIEW_START_GIVE_UP_MS = 65 * 60_000;
 
 /** What `crewmill review` and the review runner say of another project's pull request. */
 export const OTHER_PROJECT_PULL =
@@ -328,13 +343,15 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||
     !Number.isFinite(Date.parse(row.requestedAt)) ||
-    [row.retryAt, row.settledAt, row.troubleLoggedAt].some(
+    [row.retryAt, row.settledAt, row.troubleLoggedAt, row.failingSince].some(
       (time) =>
         time !== undefined &&
         (typeof time !== 'string' || !Number.isFinite(Date.parse(time))),
     ) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
+    (row.startFailures !== undefined &&
+      (!Number.isSafeInteger(row.startFailures) || row.startFailures < 1)) ||
     !['queued', 'starting', 'active', 'finished', 'stale', 'failed'].includes(
       row.status,
     ) ||

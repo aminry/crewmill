@@ -66,6 +66,7 @@ import {
   REVIEW_LABEL,
   REVIEW_ROLLOUT,
   REVIEW_START_ATTEMPTS,
+  REVIEW_START_GIVE_UP_MS,
   standingRequest,
   withReviews,
   type Reviewer,
@@ -1600,6 +1601,14 @@ test('a start that never finds its session after its last attempt is lost when i
     unstarted: 'start-failed',
     finishedAt: f.now().toISOString(),
   });
+  // The log the notice points to says what happened to each launch.
+  expect(f.warnings).toContain(
+    `REVIEW ACTION: no session appeared for g6 ${FACTORY.repo}#42 at ${HEAD} within 15 min of launch 3 of 3; gave up`,
+  );
+  tellLost(f, readReviews(f.paths)[0]!);
+  expect(noticed(f)).toContain(
+    `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD}: no session appeared for any of its 3 launches, so the review was given up (the review job's log has each attempt).`,
+  );
 });
 
 test('a session that ends with no refusal is not asked to reword', () => {
@@ -3404,41 +3413,52 @@ const listLead = (f: ReturnType<typeof fixture>) =>
     name: 'lead',
   });
 
-test('a start that keeps failing is given up after its third attempt, and the lead is told when the pull request cannot be read', () => {
+test('a start that keeps failing waits out a shared outage of an hour, is then given up, and the lead is told when the pull request cannot be read', () => {
   const f = fixture();
   listLead(f);
   const lost = (review: ReviewRequest) => tellLost(f, review);
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  // The account's GitHub quota is spent until its hourly reset: every read fails.
   f.controls.broken.add(42);
   const failure = `REVIEW ACTION: could not start g6 ${FACTORY.repo}#42 at ${HEAD} (gh api repos/${FACTORY.repo}/pulls/42 failed: API rate limit exceeded)`;
+  const since = f.now().getTime() + REVIEW_JOB_SECONDS * 1000;
   f.jobPass({ lost });
   expect(readReviews(f.paths)[0]).toMatchObject({
     status: 'queued',
-    attempts: 1,
+    attempts: 0,
+    startFailures: 1,
+    failingSince: new Date(since).toISOString(),
   });
   expect(f.warnings.at(-1)).toBe(failure);
   // Each retry waits out START_RETRY; a pass before it reads nothing.
   f.controls.reads.length = 0;
   f.jobPass({ lost });
   expect(f.controls.reads).toEqual([]);
-  f.advance(5);
-  f.jobPass({ lost });
-  expect(readReviews(f.paths)[0]).toMatchObject({
-    status: 'queued',
-    attempts: 2,
-  });
-  expect(f.sends).toEqual([]);
-  f.advance(5);
-  f.jobPass({ lost });
-  expect(readReviews(f.paths)[0]).toMatchObject({
+  // A row that fails on every try for under an hour is still waiting, and
+  // nobody is told; the first failure past the hour gives it up.
+  const row = () => readReviews(f.paths)[0]!;
+  const elapsed = () => f.now().getTime() - since;
+  let lastQueued = 0;
+  while (row().status === 'queued') {
+    lastQueued = elapsed();
+    expect(lastQueued).toBeLessThan(REVIEW_START_GIVE_UP_MS);
+    expect(f.sends).toEqual([]);
+    f.advance(5);
+    f.jobPass({ lost });
+  }
+  expect(lastQueued).toBeGreaterThanOrEqual(60 * 60_000);
+  expect(elapsed()).toBeGreaterThanOrEqual(REVIEW_START_GIVE_UP_MS);
+  const failures = row().startFailures!;
+  expect(failures).toBeGreaterThan(REVIEW_START_ATTEMPTS);
+  expect(row()).toMatchObject({
     status: 'failed',
-    attempts: REVIEW_START_ATTEMPTS,
+    attempts: 0,
     unstarted: 'start-failed',
     finishedAt: f.now().toISOString(),
   });
-  expect(readReviews(f.paths)[0]?.retryAt).toBeUndefined();
+  expect(row().retryAt).toBeUndefined();
   expect(f.warnings.at(-1)).toBe(
-    `${failure}; gave up after ${REVIEW_START_ATTEMPTS} attempts`,
+    `${failure}; gave up after ${failures} failed starts since ${new Date(since).toISOString()}`,
   );
   const again = `\`crewmill review '${FACTORY.repo}#42' --as g6 --head ${HEAD}\``;
   // Whoever asked cannot be read from the pull request, so the lead is told.
@@ -3447,7 +3467,7 @@ test('a start that keeps failing is given up after its third attempt, and the le
       'send',
       'fixture-lead',
       expect.stringContaining(
-        `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD} after ${REVIEW_START_ATTEMPTS} attempts, so the review was given up (the review job's log has each error). Ask again with ${again}.`,
+        `REVIEW ACTION: G6 could not start for ${FACTORY.repo}#42 at ${HEAD}: its start failed ${failures} times over ${Math.round(elapsed() / 60_000)} min, so the review was given up (the review job's log has each attempt). Ask again with ${again}.`,
       ),
       '--behavior',
       'steer',
@@ -3481,19 +3501,20 @@ test('a start that fails after reading its pull request tells the builder that a
   expect(f.ask(FACTORY.repo, 42, 'g5')).toBe(0);
   // The head reads and is current; the verdicts so far do not.
   f.controls.commentsDown = true;
-  for (let attempt = 1; attempt <= REVIEW_START_ATTEMPTS; attempt += 1) {
+  while (readReviews(f.paths)[0]!.status === 'queued') {
     f.jobPass({ lost: (review) => tellLost(f, review) });
     f.advance(5);
   }
-  expect(readReviews(f.paths)[0]).toMatchObject({
-    status: 'failed',
-    unstarted: 'start-failed',
-  });
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({ status: 'failed', unstarted: 'start-failed' });
+  const minutes = Math.round(
+    (Date.parse(row!.finishedAt!) - Date.parse(row!.failingSince!)) / 60_000,
+  );
   expect(f.sends).toEqual([
     [
       'send',
       OWNER,
-      `REVIEW ACTION: G5 could not start for ${FACTORY.repo}#42 at ${HEAD} after ${REVIEW_START_ATTEMPTS} attempts, so the review was given up (the review job's log has each error). Ask again with \`crewmill review '${FACTORY.repo}#42' --as g5 --head ${HEAD}\`.`,
+      `REVIEW ACTION: G5 could not start for ${FACTORY.repo}#42 at ${HEAD}: its start failed ${row!.startFailures} times over ${minutes} min, so the review was given up (the review job's log has each attempt). Ask again with \`crewmill review '${FACTORY.repo}#42' --as g5 --head ${HEAD}\`.`,
       '--behavior',
       'steer',
       '--no-wait',
@@ -3502,26 +3523,50 @@ test('a start that fails after reading its pull request tells the builder that a
   expect(f.launches).toEqual([]);
 });
 
-test('a queued request whose head moved while its start kept failing is marked stale before any start, not given up', () => {
+test('a start that fails once it is starting counts its one launch, and a start that gets that far clears the failures before it', () => {
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
   f.controls.broken.add(42);
-  f.jobPass({ lost: (review) => tellLost(f, review) });
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  f.controls.broken.clear();
   f.advance(5);
-  f.jobPass({ lost: (review) => tellLost(f, review) });
+  f.controls.duringWorkspaceCreate = () => {
+    throw new Error('workspace refused');
+  };
+  f.jobPass();
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({ status: 'starting', attempts: 1 });
+  expect(row?.startFailures).toBeUndefined();
+  expect(row?.failingSince).toBeUndefined();
+  expect(row?.retryAt).toBeUndefined();
+  expect(f.launches).toEqual([]);
+});
+
+test('a queued request whose head moved while its start kept failing is marked stale before any start, not given up', () => {
+  const f = fixture();
+  const lost = (review: ReviewRequest) => tellLost(f, review);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  // Failing for most of an hour, well past the third failure.
+  for (let minutes = 0; minutes < 60; minutes += 5) {
+    f.jobPass({ lost });
+    f.advance(5);
+  }
   expect(readReviews(f.paths)[0]).toMatchObject({
     status: 'queued',
-    attempts: REVIEW_START_ATTEMPTS - 1,
+    startFailures: 12,
   });
-  // The builder pushed, and GitHub reads again.
+  // The builder pushed, and GitHub reads again as the hour passes.
   f.controls.broken.clear();
   f.heads.set(42, NEXT);
-  f.advance(5);
+  f.advance(10);
   f.controls.reads.length = 0;
-  f.jobPass({ lost: (review) => tellLost(f, review) });
+  f.jobPass({ lost });
   expect(readReviews(f.paths)[0]).toMatchObject({
     status: 'stale',
-    attempts: REVIEW_START_ATTEMPTS - 1,
+    attempts: 0,
+    startFailures: 12,
   });
   expect(readReviews(f.paths)[0]?.unstarted).toBeUndefined();
   // One read of the pull request, and nothing else: no comments, workspace,
@@ -3530,7 +3575,7 @@ test('a queued request whose head moved while its start kept failing is marked s
   expect(f.workspaces).toEqual([]);
   expect(f.launches).toEqual([]);
   expect(f.sends).toEqual([]);
-  f.jobPass({ lost: (review) => tellLost(f, review) });
+  f.jobPass({ lost });
   expect(readReviews(f.paths)[0]?.archivedAt).toBeDefined();
 });
 

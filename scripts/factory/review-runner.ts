@@ -57,6 +57,7 @@ import {
   readReviews,
   requestTier,
   REVIEW_START_ATTEMPTS,
+  REVIEW_START_GIVE_UP_MS,
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
@@ -443,6 +444,9 @@ function startReview(
     current.status = 'starting';
     current.attempts += 1;
     current.startedAt = deps.now().toISOString();
+    // It got past every read: the failures before it were not in a row.
+    delete current.startFailures;
+    delete current.failingSince;
     save();
   });
   const workspace = review.workspace ?? openWorkspace(deps, cwd, title);
@@ -876,8 +880,8 @@ export function tickReviews(deps: Deps) {
                     (one) =>
                       one.cwd === join(deps.scratch, `review-${review.id}`),
                   );
-                  retire = editReview(review, (current, save) => {
-                    if (current.status !== 'starting') return false;
+                  const putBack = editReview(review, (current, save) => {
+                    if (current.status !== 'starting') return undefined;
                     if (known && WORKSPACE.test(known.workspaceId))
                       current.workspace = known.workspaceId;
                     current.status =
@@ -887,8 +891,15 @@ export function tickReviews(deps: Deps) {
                       current.unstarted = 'start-failed';
                     }
                     save();
-                    return current.status === 'failed';
+                    return current.status;
                   });
+                  retire = putBack === 'failed';
+                  if (putBack)
+                    deps.out(
+                      `REVIEW ACTION: no session appeared for ${review.reviewer} ${reviewTarget(review)} at ${review.head} within ${TURN_GRACE / 60_000} min of launch ${review.attempts} of ${LAUNCH_ATTEMPTS}${
+                        retire ? '; gave up' : '; launching again'
+                      }`,
+                    );
                 }
               }
               const settled =
@@ -1150,30 +1161,39 @@ export function tickReviews(deps: Deps) {
           } catch (error) {
             if (deps.skipIfBusy && error instanceof LockBusyError) throw error;
             failed = true;
-            // Only a start that never began: a 'starting' row is reconciled
-            // above. It counts as an attempt, so a start that keeps failing
-            // ends after LAUNCH_ATTEMPTS, however it fails.
+            // Only a start that never began: a 'starting' row counted its
+            // launch and is reconciled above. A start that keeps failing is
+            // given up once it has failed LAUNCH_ATTEMPTS times over more
+            // than an hour, however it fails, so a shared outage only delays it.
+            const now = deps.now();
             const ended =
               review.status === 'queued' &&
               editReview(review, (current, save) => {
                 if (current.status !== 'queued') return false;
-                current.attempts += 1;
-                if (current.attempts < LAUNCH_ATTEMPTS) {
+                current.startFailures = (current.startFailures ?? 0) + 1;
+                current.failingSince ??= now.toISOString();
+                if (
+                  current.startFailures < LAUNCH_ATTEMPTS ||
+                  now.getTime() - Date.parse(current.failingSince) <
+                    REVIEW_START_GIVE_UP_MS
+                ) {
                   current.retryAt = new Date(
-                    deps.now().getTime() + START_RETRY,
+                    now.getTime() + START_RETRY,
                   ).toISOString();
                 } else {
                   delete current.retryAt;
                   current.status = 'failed';
                   current.unstarted = 'start-failed';
-                  current.finishedAt = deps.now().toISOString();
+                  current.finishedAt = now.toISOString();
                 }
                 save();
                 return current.status === 'failed';
               });
             deps.out(
               `REVIEW ACTION: could not start ${reviewer} ${reviewTarget(review)} at ${review.head} (${startError(error)})${
-                ended ? `; gave up after ${LAUNCH_ATTEMPTS} attempts` : ''
+                ended
+                  ? `; gave up after ${review.startFailures} failed starts since ${review.failingSince}`
+                  : ''
               }`,
             );
             if (ended) tellLost(review);

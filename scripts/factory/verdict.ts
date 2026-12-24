@@ -27,7 +27,6 @@ import {
   failedAsksAgain,
   OTHER_PROJECT_PULL,
   readReviewArchive,
-  REVIEW_START_ATTEMPTS,
   reviewTarget,
   reviewableHead,
   sameReview,
@@ -738,9 +737,17 @@ export function lostReviewNotice(
     'lead';
   if (pull && (pull.state !== 'open' || pull.head?.sha !== review.head)) return;
   if (review.unstarted === 'start-failed') {
+    const minutes = Math.round(
+      (Date.parse(review.finishedAt ?? '') -
+        Date.parse(review.failingSince ?? '')) /
+        60_000,
+    );
+    const why = review.startFailures
+      ? `its start failed ${review.startFailures} times${Number.isFinite(minutes) ? ` over ${minutes} min` : ''}`
+      : `no session appeared for any of its ${review.attempts} launches`;
     tell(
       role,
-      `REVIEW ACTION: ${gate} could not start ${where} after ${REVIEW_START_ATTEMPTS} attempts, so the review was given up (the review job's log has each error). Ask again with ${askAgain(review)}.`,
+      `REVIEW ACTION: ${gate} could not start ${where}: ${why}, so the review was given up (the review job's log has each attempt). Ask again with ${askAgain(review)}.`,
     );
     return;
   }
