@@ -292,13 +292,11 @@ function ghReads(args: readonly string[]) {
 
 /** `git` subcommands that only read, given no option that writes a file. */
 const GIT_READS = new Set([
-  'cat-file',
   'describe',
   'diff',
   'for-each-ref',
   'log',
   'ls-files',
-  'ls-remote',
   'merge-base',
   'rev-list',
   'rev-parse',
@@ -340,6 +338,24 @@ function gitReads(args: readonly string[]) {
   const only = (allowed: readonly string[]) =>
     options.every((option) => allowed.includes(option));
   switch (sub) {
+    // Both take any unambiguous abbreviation of a long option (`--upl=` for
+    // `--upload-pack`, `--textc` for `--textconv`), so only listed ones pass.
+    case 'ls-remote':
+      return only([
+        '--branches',
+        '--heads',
+        '--tags',
+        '--refs',
+        '-b',
+        '-h',
+        '-t',
+        '-q',
+        '--quiet',
+        '--symref',
+        '--exit-code',
+      ]);
+    case 'cat-file':
+      return only(['-t', '-s', '-e', '-p', '--batch-check']);
     case 'config':
       return (
         options.some((arg) =>
@@ -435,18 +451,15 @@ export function readsOnly(command: string, args: readonly string[]) {
 }
 
 /**
- * The environment a git read runs in: without its optional locks, and
- * without the variables that add configuration or an external diff, which
- * would let a read run a program as `-c` would.
+ * The environment a git read runs in: no `GIT_*` variable but its own lock
+ * switch. Many of them add configuration (`GIT_CONFIG_GLOBAL`,
+ * `GIT_CONFIG_COUNT`), name a program (`GIT_SSH_COMMAND`, `GIT_EXTERNAL_DIFF`,
+ * `GIT_EXEC_PATH`) or write a file (`GIT_TRACE`), any of which would let a read
+ * run a program or change something as `-c` would.
  */
 export function gitReadEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const kept = Object.fromEntries(
-    Object.entries(env).filter(
-      ([name]) =>
-        !/^(GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_EXTERNAL_DIFF)$/.test(
-          name,
-        ),
-    ),
+    Object.entries(env).filter(([name]) => !name.startsWith('GIT_')),
   );
   return { ...kept, GIT_OPTIONAL_LOCKS: '0' };
 }

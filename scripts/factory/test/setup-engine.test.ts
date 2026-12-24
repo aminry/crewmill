@@ -993,6 +993,12 @@ describe('the read-only phases and the change guards', () => {
     ['git', ['ls-remote', '-u', 'touch /tmp/x', '.'], false],
     ['git', ['ls-remote', 'origin', 'refs/heads/main'], true],
     ['git', ['cat-file', '--filters', 'HEAD:a'], false],
+    ['git', ['cat-file', '--textc', 'HEAD:a'], false],
+    ['git', ['cat-file', '-p', 'HEAD:a'], true],
+    ['git', ['ls-remote', '--upl=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--upload=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--exe=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '--heads', '--symref', 'origin'], true],
     ['gh', ['api', '-X', 'GET', '/graphql', '-f', 'query=x'], false],
     ['gh', ['api', 'https://api.github.com/graphql'], false],
     ['yarn', ['version'], false],
@@ -1025,6 +1031,10 @@ describe('the read-only phases and the change guards', () => {
         GIT_CONFIG_VALUE_0: 'touch /tmp/x',
         GIT_CONFIG_PARAMETERS: "'diff.external'='sh'",
         GIT_EXTERNAL_DIFF: 'sh',
+        GIT_CONFIG_GLOBAL: '/tmp/fsmonitor.gitconfig',
+        GIT_SSH_COMMAND: 'touch /tmp/x',
+        GIT_EXEC_PATH: '/tmp/helpers',
+        GIT_TRACE: '/tmp/trace',
       },
     });
     run('gh', ['api', 'repos/o/r'], { env: { PATH: '/bin' } });
