@@ -939,7 +939,8 @@ describe('the read-only phases and the change guards', () => {
     ['gh', ['repo', 'edit', '--enable-auto-merge'], false],
     ['gh', ['workflow', 'run', 'ci.yml'], false],
     ['git', ['rev-parse', 'HEAD'], true],
-    ['git', ['-C', '/tmp/x', '-c', 'a=b', 'status', '--porcelain'], true],
+    ['git', ['-C', '/tmp/x', 'status', '--porcelain'], true],
+    ['git', ['-C', '/tmp/x', '-c', 'a=b', 'status', '--porcelain'], false],
     ['git', ['fetch', 'origin'], false],
     ['git', ['push', 'origin', 'HEAD'], false],
     ['git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], false],
@@ -985,6 +986,16 @@ describe('the read-only phases and the change guards', () => {
     ['security', ['list-keychains', '-d', 'user'], true],
     ['security', ['list-keychains', '-d', 'user', '-s', 'x.keychain'], false],
     ['security', ['delete-generic-password', '-s', 'crewmill'], false],
+    ['git', ['-c', 'core.fsmonitor=touch /tmp/x', 'status'], false],
+    ['git', ['-C', '/tmp/x', '-c', 'diff.external=sh', 'diff'], false],
+    ['git', ['--config-env=core.pager=X', 'log'], false],
+    ['git', ['ls-remote', '--upload-pack=touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', '-u', 'touch /tmp/x', '.'], false],
+    ['git', ['ls-remote', 'origin', 'refs/heads/main'], true],
+    ['git', ['cat-file', '--filters', 'HEAD:a'], false],
+    ['gh', ['api', '-X', 'GET', '/graphql', '-f', 'query=x'], false],
+    ['gh', ['api', 'https://api.github.com/graphql'], false],
+    ['yarn', ['version'], false],
     ['node', ['--version'], true],
     ['node', ['-e', 'require("fs").rmSync("/x")'], false],
     ['curl', ['-X', 'POST', 'https://example.test'], false],
@@ -1006,7 +1017,16 @@ describe('the read-only phases and the change guards', () => {
       seen.push(runOptions?.env);
       return ok;
     }, 'state verify');
-    run('git', ['status', '--porcelain'], { env: { PATH: '/bin' } });
+    run('git', ['status', '--porcelain'], {
+      env: {
+        PATH: '/bin',
+        GIT_CONFIG_COUNT: '1',
+        GIT_CONFIG_KEY_0: 'core.fsmonitor',
+        GIT_CONFIG_VALUE_0: 'touch /tmp/x',
+        GIT_CONFIG_PARAMETERS: "'diff.external'='sh'",
+        GIT_EXTERNAL_DIFF: 'sh',
+      },
+    });
     run('gh', ['api', 'repos/o/r'], { env: { PATH: '/bin' } });
     expect(seen).toEqual([
       { PATH: '/bin', GIT_OPTIONAL_LOCKS: '0' },

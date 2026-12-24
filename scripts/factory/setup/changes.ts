@@ -277,7 +277,12 @@ function ghReads(args: readonly string[]) {
   const [group, verb] = args;
   if (group === 'api')
     // A GraphQL call can be a mutation whatever its method.
-    return !ghWrites(args) && !ghApiArgs(args).positional.includes('graphql');
+    return (
+      !ghWrites(args) &&
+      !ghApiArgs(args).positional.some((path) =>
+        /(^|\/)graphql\/?(\?|$)/.test(path),
+      )
+    );
   if (group === '--version' || group === 'version') return args.length === 1;
   // `auth status --show-token` prints the token.
   if (group === 'auth' && args.some((arg) => /^(-t|--show-token)/.test(arg)))
@@ -301,20 +306,33 @@ const GIT_READS = new Set([
   'status',
 ]);
 
-/** A git command line without its leading `-C <dir>` and `-c <key=value>`. */
+/**
+ * A git command line without its leading `-C <dir>`, or null when it sets
+ * configuration: `-c core.fsmonitor=<program>` or `-c diff.external=<program>`
+ * makes any read run a program.
+ */
 function gitSubcommand(args: readonly string[]) {
   let i = 0;
-  while (args[i] === '-C' || args[i] === '-c') i += 2;
+  while (args[i] === '-C') i += 2;
+  if (args.slice(0, i + 1).some((arg) => /^(-c|--config-env)/.test(arg)))
+    return null;
   return args.slice(i);
 }
 
 function gitReads(args: readonly string[]) {
-  const [sub, ...rest] = gitSubcommand(args);
-  if (sub === undefined) return false;
+  const command = gitSubcommand(args);
+  if (!command) return false;
+  const [sub, ...rest] = command;
+  if (sub === undefined || sub.startsWith('-c')) return false;
   if (sub === '--version' || sub === 'version') return rest.length === 0;
-  // `--output=<file>` writes the diff or log to a file; an external diff or
-  // text conversion runs a program.
-  if (rest.some((arg) => /^--(output|ext-diff|textconv)/.test(arg)))
+  // `--output=<file>` writes the diff or log to a file; an external diff, a
+  // text conversion, a filter driver or another upload-pack runs a program.
+  if (
+    rest.some((arg) =>
+      /^--(output|ext-diff|textconv|filters|upload-pack|exec)/.test(arg),
+    ) ||
+    (sub === 'ls-remote' && rest.some((arg) => /^-u/.test(arg)))
+  )
     return false;
   if (GIT_READS.has(sub)) return true;
   const options = rest.filter((arg) => arg.startsWith('-'));
@@ -411,10 +429,26 @@ export function readsOnly(command: string, args: readonly string[]) {
     default:
       return (
         REPORTERS.has(command) ||
-        (args.length === 1 &&
-          ['--version', '-v', '-V', 'version'].includes(args[0]!))
+        (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!))
       );
   }
+}
+
+/**
+ * The environment a git read runs in: without its optional locks, and
+ * without the variables that add configuration or an external diff, which
+ * would let a read run a program as `-c` would.
+ */
+export function gitReadEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const kept = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !/^(GIT_CONFIG_(COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)|GIT_EXTERNAL_DIFF)$/.test(
+          name,
+        ),
+    ),
+  );
+  return { ...kept, GIT_OPTIONAL_LOCKS: '0' };
 }
 
 /**
@@ -431,7 +465,7 @@ export function readOnlyRunner(run: Runner, phase: string): Runner {
     if (command !== 'git') return run(command, args, options);
     return run(command, args, {
       ...options,
-      env: { ...(options?.env ?? process.env), GIT_OPTIONAL_LOCKS: '0' },
+      env: gitReadEnv(options?.env ?? process.env),
     });
   };
 }
