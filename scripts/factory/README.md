@@ -238,6 +238,11 @@ The watch tick reads the product's `draft-checks.yml` workflow and the factory's
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
+In a project with `checks.request`, a `draft-checks.yml` run that lists a requested check (a job of that name, or the caller of a skipped called workflow) is green only when each requested check it lists passed in it.
+So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no green notice and leaves the head watched: the requested run's green or red result sends the notice, and only that green makes the head read green for the review-ready pass.
+A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
+With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
+Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
 When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
 The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).

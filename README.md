@@ -422,6 +422,7 @@ The factory reads how the requested checks stand from the check rollup it alread
 
 Until the head has a request and every check in `checks` passed, no review is queued for it: the factory queues none, and `crewmill review` refuses a builder's request, naming what the head waits on (the lead may still ask, and is told).
 A green ready head with no request is its owner's next step, not a wait on CI: `crewmill status` shows `checks not requested`, and the owner is nudged once per head after the hand-off wait for a CHANGES verdict (30 minutes, 15 for a priority pull request); a draft is not nudged while its builder works.
+The check notice of a head waits for the same result: on a workflow whose push run and requested run report through one gate job, the push run's green is not the head's green ([factory reference](scripts/factory/README.md#wait-for-the-pull-request-checks)).
 A requested head an `alsoRequired` or requested check never ran on past the grace is a stall: `crewmill status` shows `required checks missing on head` and the owner is told once.
 Neither notice goes to the lead, and one whose owner is not live waits until it is.
 

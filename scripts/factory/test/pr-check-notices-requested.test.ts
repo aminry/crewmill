@@ -1,0 +1,284 @@
+// Check notices under a check request (issue 34): a workflow whose push run
+// (the cheap stage) and requested run (the heavy jobs) report through one
+// gate job is green on a head only when the requested checks passed on it.
+import { join } from 'node:path';
+import { expect, test, vi } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { draftChecksGreen, prCheckNotices } from '../pr-check-notices.ts';
+import { FACTORY, PRODUCT } from '../project.ts';
+import type { CheckRequestSettings } from '../project-types.ts';
+import type { Runner } from '../runner.ts';
+
+const owner = '3c1f0a52-7d4e-4b8a-9e61-0f2d5c7a8b90';
+const head = 'c'.repeat(40);
+const branch = 'backend-a/issue-61-20261223-0900';
+const number = 61;
+const subject = `${PRODUCT.repo}#${number}`;
+const label: CheckRequestSettings = {
+  kind: 'label',
+  label: 'run-heavy',
+  checks: ['Heavy suite'],
+  alsoRequired: ['Draft checks'],
+};
+
+interface Job {
+  name: string;
+  status: string;
+  conclusion: string | null;
+}
+const job = (name: string, conclusion = 'success'): Job => ({
+  name,
+  status: 'completed',
+  conclusion,
+});
+
+interface Run {
+  id: number;
+  event?: 'pull_request' | 'workflow_dispatch';
+  status?: string;
+  conclusion: string | null;
+  jobs: Job[];
+}
+
+/** A push's run: the gate passed, the heavy jobs skipped. */
+const cheap = (id: number, heavy = 'Heavy suite'): Run => ({
+  id,
+  conclusion: 'success',
+  jobs: [job('Draft inputs'), job('Draft checks'), job(heavy, 'skipped')],
+});
+/** The requested run: the gate after the heavy jobs. */
+const requested = (
+  id: number,
+  conclusion = 'success',
+  event: Run['event'] = 'pull_request',
+): Run => ({
+  id,
+  event,
+  conclusion,
+  jobs: [
+    job('Draft inputs'),
+    job('Heavy suite', conclusion),
+    job('Draft checks', conclusion),
+  ],
+});
+
+function fixture(settings: CheckRequestSettings | null = label) {
+  const stateFile = join(testTempDir('pr-check-requested-'), 'notices.json');
+  const runs: Run[] = [];
+  const notices: string[] = [];
+  const run = vi.fn<Runner>((command, args) => {
+    expect(command).toBe('gh');
+    const path = args[1]!;
+    const answer = (value: unknown) => ({
+      stdout: JSON.stringify(value),
+      stderr: '',
+      code: 0,
+    });
+    if (path === 'rate_limit') return answer({ resources: {} });
+    if (path.startsWith(`repos/${FACTORY.repo}/pulls?state=open&`))
+      return answer([]);
+    const at = path.slice(`repos/${PRODUCT.repo}/`.length);
+    const pull = {
+      number,
+      state: 'open',
+      draft: true,
+      mergeable: true,
+      title: 'A draft',
+      body: `<!-- factory-owner: ${owner} -->`,
+      labels: [],
+      base: {
+        sha: 'b'.repeat(40),
+        ref: PRODUCT.base,
+        repo: { full_name: PRODUCT.repo },
+      },
+      head: { sha: head, ref: branch, repo: { full_name: PRODUCT.repo } },
+    };
+    if (at.startsWith('pulls?state=open&')) return answer([pull]);
+    if (at === `pulls/${number}`) return answer(pull);
+    if (at.startsWith(`commits/${head}/check-runs?`))
+      return answer({ check_runs: [] });
+    if (at.startsWith('actions/workflows/draft-checks.yml/runs?')) {
+      const query = Object.fromEntries(new URLSearchParams(at.split('?')[1]));
+      expect(query).toMatchObject({ branch, head_sha: head });
+      const listed = runs
+        .filter((one) => (one.event ?? 'pull_request') === query.event)
+        .map((one) => ({
+          id: one.id,
+          path: '.github/workflows/draft-checks.yml',
+          run_attempt: 1,
+          event: one.event ?? 'pull_request',
+          status: one.status ?? 'completed',
+          conclusion: one.status === 'in_progress' ? null : one.conclusion,
+          head_sha: head,
+          head_branch: branch,
+          head_repository: { full_name: PRODUCT.repo },
+          pull_requests:
+            (one.event ?? 'pull_request') === 'pull_request'
+              ? [{ number }]
+              : [],
+        }));
+      return answer({ workflow_runs: listed, total_count: listed.length });
+    }
+    const jobs = /^actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/.exec(
+      at,
+    );
+    const found = jobs && runs.find((one) => one.id === Number(jobs[1]));
+    if (found)
+      return answer({ jobs: found.jobs, total_count: found.jobs.length });
+    throw new Error(`unexpected call ${path}`);
+  });
+  const tick = () =>
+    prCheckNotices({
+      run,
+      stateFile,
+      owners: new Set([owner]),
+      notify: (to, text) => {
+        expect(to).toBe(owner);
+        notices.push(text);
+        return true;
+      },
+      out: () => {},
+      checkRequest: settings,
+    });
+  const green = (file = stateFile) =>
+    draftChecksGreen(
+      run,
+      file,
+      { number, headRefOid: head, headRefName: branch },
+      settings,
+    );
+  const jobReads = (id: number) =>
+    run.mock.calls.filter(([, args]) =>
+      args[1]?.endsWith(`/actions/runs/${id}/attempts/1/jobs?per_page=100`),
+    ).length;
+  const runsQueries = (event: string) =>
+    run.mock.calls.filter(
+      ([, args]) =>
+        args[1]?.includes('/actions/workflows/') &&
+        args[1].includes(`event=${event}`),
+    ).length;
+  const fresh = () => join(testTempDir('pr-check-requested-'), 'none.json');
+  return { runs, notices, tick, green, jobReads, runsQueries, fresh };
+}
+
+const notice = (result: 'green' | 'red', id: number, failed = '') =>
+  `Draft checks ${result} for ${subject} at ${head}.${failed} https://github.com/${PRODUCT.repo}/actions/runs/${id}`;
+
+test('a cheap run green with the requested run not yet there is not green, and the head stays watched', () => {
+  const { runs, notices, tick, green, jobReads, fresh } = fixture();
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  // The cheap run's jobs are read once, then remembered for this head.
+  expect(jobReads(100)).toBe(1);
+  expect(green()).toBe(false);
+  expect(green(fresh())).toBe(false);
+
+  // The requested run starts: still not green, still watched.
+  runs.push({ ...requested(101), status: 'in_progress' });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(green(fresh())).toBe(false);
+});
+
+test('the requested run green sends one green notice, and the head reads green', () => {
+  const { runs, notices, tick, green, fresh } = fixture();
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  runs.push(requested(101));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 101)]);
+  expect(green()).toBe(true);
+  expect(green(fresh())).toBe(true);
+
+  // A later label change's cheap run on the same head leaves it green.
+  runs.push(cheap(102));
+  expect(green(fresh())).toBe(true);
+});
+
+test('the requested run red sends a red notice', () => {
+  const { runs, notices, tick, green, fresh } = fixture();
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  runs.push(requested(101, 'failure'));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('red', 101, ' Failed in Draft checks.')]);
+  expect(green()).toBe(false);
+  expect(green(fresh())).toBe(false);
+});
+
+test('a cheap run red sends its red notice at once', () => {
+  const { runs, notices, tick } = fixture();
+  runs.push({
+    ...cheap(100),
+    conclusion: 'failure',
+    jobs: [job('Draft inputs', 'failure'), job('Heavy suite', 'skipped')],
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('red', 100, ' Failed in Draft inputs.')]);
+});
+
+test('a requested check from a called workflow skipped on the push run is not green', () => {
+  const { runs, notices, tick, green, fresh } = fixture({
+    ...label,
+    checks: ['Heavy / Heavy suite'],
+  });
+  runs.push(cheap(100, 'Heavy'));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  runs.push({
+    id: 101,
+    conclusion: 'success',
+    jobs: [
+      job('Draft inputs'),
+      job('Heavy / Heavy suite'),
+      job('Draft checks'),
+    ],
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 101)]);
+  expect(green(fresh())).toBe(true);
+});
+
+test('a request that dispatches the Draft workflow counts its dispatch run of the head', () => {
+  const { runs, notices, tick, green, fresh, runsQueries } = fixture({
+    kind: 'dispatch',
+    workflow: 'draft-checks.yml',
+    checks: ['Heavy suite'],
+  });
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  runs.push(requested(101, 'success', 'workflow_dispatch'));
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 101)]);
+  expect(green(fresh())).toBe(true);
+  expect(runsQueries('workflow_dispatch')).toBeGreaterThan(0);
+});
+
+test('a request whose checks another workflow runs leaves the Draft checks notice as before', () => {
+  const { runs, notices, tick, green, fresh, runsQueries } = fixture({
+    kind: 'dispatch',
+    workflow: 'heavy.yml',
+    checks: ['Heavy suite'],
+  });
+  runs.push({ id: 100, conclusion: 'success', jobs: [job('Draft checks')] });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 100)]);
+  expect(green(fresh())).toBe(true);
+  expect(runsQueries('workflow_dispatch')).toBe(0);
+});
+
+test('a project without a check request has the cheap run green at once', () => {
+  const { runs, notices, tick, green, fresh, runsQueries } = fixture(null);
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 100)]);
+  expect(green()).toBe(true);
+  expect(green(fresh())).toBe(true);
+  expect(runsQueries('workflow_dispatch')).toBe(0);
+});
