@@ -52,6 +52,8 @@ export function privateDetails(line: string, privateRepository?: string) {
           address,
         ) &&
         !/^noreply@github\.com$/i.test(address) &&
+        // The merge queue's own signing address, a service's, not a person's.
+        !/^commit-signer@mergify\.com$/i.test(address) &&
         !/^pw@web\.push\.apple\.com$/i.test(address),
     )
   ) {

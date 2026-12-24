@@ -7,6 +7,7 @@ The owner decided on 2026-12-23 that all development moves to the public reposit
 
 - The public history is the public repository's own: each release is one new commit on top of the public `main`, and the private history is never pushed.
 - No real address of the owner or a seat lands in a public commit: the export uses the owner's name and noreply address, and Factory CI fails a public pull request whose branch commits carry any other author or committer email (`scripts/ci/check-commit-identities.ts`).
+  The one exception is the committer Mergify signs its queue drafts' merge commits with, and only with Mergify's bot noreply address as author.
 - The commit that lands on the public `main` is the squash commit GitHub makes, whose author email comes from the pull request author's GitHub account settings, not from the branch: the owner's account keeps "Keep my email addresses private" and "Block command line pushes that expose my email" on, and an outside contributor's own public email on their landed commit is their choice.
 - No project's name, host, path or issue number appears in the public repository: not in files, commit messages, pull request text, issues or comments the factory or a reviewer posts.
 - Not even the name check spells a project's name: `scripts/ci/project-names-policy.json` keeps each name only as a salted SHA-256 of its normalised form, with its length and how it is matched (`scripts/ci/project-names.ts`), so a search of the repository finds no name and the public repository's CI, a fork's run included, refuses the names with no secret.
@@ -112,6 +113,13 @@ With the lead, one installation at a time, in one window straight after the publ
 5. Confirm with `crewmill status`, `crewmill config show` and one `crewmill review` dry run that the factory reads and writes only the public repository, with this project's operating settings in place.
 6. Confirm that the first public pull request's Factory CI log shows `Commit identities check passed.` from the commit email step, not a skip: the step runs only on a public repository, so no private run exercises it.
 7. Close the cutover pull request on the private repository: the public `main` holds it, and the private `main` never gets the flip.
+
+## Lessons from the first cutover
+
+- Switch an installation only once `Factory CI result` passed on the exported commit on the public `main`: until then `update.sh` installs the newest commit whose CI passed, which can be an older release that refuses the current project files.
+- Change this project's `repo` in the installation's `projects.json` to the public repository in the same switch: otherwise the public text guard reads the factory's own name as another project's and refuses every post on the public repository.
+- Give the merge queue app access to the public repository before the first pull request is pushed: Mergify queues only a head whose push it saw, and holds an earlier one at "Waiting to learn when the head commit was pushed" until it is dequeued and queued again.
+- Set the repository variable `FACTORY_CONTRACT_CI` to `off` on the public repository: the contract suites run on the installation, and a hosted run would put a project's names, paths and test output in public logs.
 
 ## Turn on pull requests from forks
 
