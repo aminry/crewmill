@@ -136,6 +136,12 @@ import {
 } from './session-caps.ts';
 export { projectCapsOf, type ProjectCaps };
 import { lostReviewNotice } from './verdict.ts';
+import {
+  fullPath,
+  LISTING,
+  scopedListing,
+  underRoots,
+} from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { readRoster, type Roster } from './product.ts';
 import { assignRoster, KEY, modelText, ROW } from './roster.ts';
@@ -432,6 +438,12 @@ export interface Deps {
   /** The product program folder for builder handovers and workspace roots. */
   program: string;
   roots: string[];
+  /**
+   * The installation's own worktrees, which a session only the global listing
+   * shows must be in to count (session-listing.ts): narrower than `roots`.
+   * When absent, `roots`.
+   */
+  listingRoots?: string[];
   /** The main checkout, which the standing roles share. */
   checkout: string;
   /** The local factory status report included in the desk prompt. */
@@ -459,6 +471,58 @@ export interface Deps {
   /** Lock options for `installation-launch.lock` (tests shorten the bounded wait). */
   launchLockOptions?: LockOptions;
   out: (line: string) => void;
+  /** Why this pass fails, one reason per failed step; recycle() fills it and prints it last. */
+  failures?: string[];
+  /** Steps this pass left waiting, with why (a launch that may still start late); printed last too. */
+  pending?: string[];
+  /** The roles this pass found still due: their late-start records live on, whatever held a launch back. */
+  lateLooked?: Set<string>;
+  /** The roles this pass found positively done with a late start (not due, woken), with why: their records end with the pass. */
+  lateEnd?: Map<string, string>;
+  /** Waits between the checks of an archive whose call failed; none when absent (tests). */
+  pause?: (ms: number) => void;
+  /** Set when an archive left pending by an earlier pass failed its retry too: the pass fails, whatever else it did. */
+  archiveFailed?: boolean;
+}
+
+/** Record why the pass fails, saying so in the log when `log` (the default), and fail. */
+function fail(deps: Deps, reason: string, log = true): 'failed' {
+  if (log) deps.out(`FAILED: ${reason}`);
+  deps.failures?.push(reason);
+  return 'failed';
+}
+
+/**
+ * The last line of a pass that failed or left a step waiting: every failed
+ * step's reason, then every waiting one's; for a failure that recorded no
+ * reason, the last step it logged. Null for a pass with neither.
+ */
+export function failureSummary(
+  failures: readonly string[],
+  lastLine: string | undefined,
+  failed = true,
+  pending: readonly string[] = [],
+): string | null {
+  const steps = [
+    ...new Set(failures),
+    ...[...new Set(pending)].map((one) => `pending: ${one}`),
+  ];
+  const head = failed ? 'recycle failed' : 'recycle unfinished';
+  if (!steps.length)
+    return failed
+      ? `${head}: ${lastLine ? `after "${lastLine.slice(0, 200)}"` : 'before any step was logged'} (no reason recorded)`
+      : null;
+  return `${head}: ${steps.length} step${steps.length === 1 ? '' : 's'}: ${steps.join('; ')}`;
+}
+
+/** The last line of a failed command's error output, short and on one line. */
+export function errorTail(result: { stderr: string; stdout: string }): string {
+  const line = (result.stderr.trim() || result.stdout.trim())
+    .split('\n')
+    .map((one) => one.trim())
+    .filter(Boolean)
+    .pop();
+  return line ? line.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 240) : '';
 }
 
 const MARK = 'RECYCLE-OK';
@@ -809,27 +873,7 @@ export function promptFor(
 }
 
 /** Real paths, so `..` and a symlink cannot walk out of a root (G6). */
-function underRoots(path: string, roots: string[]) {
-  let real: string;
-  try {
-    real = realpathSync(path);
-  } catch {
-    return false;
-  }
-  return roots.some((root) => {
-    let base: string;
-    try {
-      base = realpathSync(root);
-    } catch {
-      return false;
-    }
-    return real === base || real.startsWith(`${base}/`);
-  });
-}
-
-/** `paseo ls` shortens the home directory to `~`; paths are compared in full. */
-export const fullPath = (cwd: string, home = homedir()) =>
-  cwd === '~' || cwd.startsWith('~/') ? home + cwd.slice(1) : cwd;
+export { fullPath };
 
 /** A directory by its real path (one worktree has one, whatever its spelling); a path that cannot be resolved stands for itself. */
 export function canonicalPath(path: string): string {
@@ -1316,12 +1360,19 @@ function transferReplacedOwner(
     return true;
   const { role, claim } = transfer;
   const prefix = `recycle: ${role} (${entry.old.slice(0, 8)}) owner transfer`;
+  /** An unfinished transfer fails the pass, with why; the next tick retries it. */
+  const incomplete = (why: string) => {
+    deps.out(`${prefix} incomplete: ${why}; will retry`);
+    fail(
+      deps,
+      `${role} (${entry.old.slice(0, 8)}) owner transfer incomplete: ${why}`,
+      false,
+    );
+    return false;
+  };
   try {
     const pulls = readPulls.ownedBy(entry.old);
-    if (!pulls) {
-      deps.out(`${prefix} incomplete: PRs could not be listed; will retry`);
-      return false;
-    }
+    if (!pulls) return incomplete('PRs could not be listed');
     if (!pulls.length) return true;
     const state = current(deps.paths);
     const eligible = new Set(
@@ -1374,12 +1425,7 @@ function transferReplacedOwner(
       regenerateRoster(deps);
       recipient = currentSuccessor();
     }
-    if (!recipient) {
-      deps.out(
-        `${prefix} incomplete: successor is not in the roster; will retry`,
-      );
-      return false;
-    }
+    if (!recipient) return incomplete('successor is not in the roster');
     const target = claimWriter(role, recipient);
     if (
       claim &&
@@ -1392,6 +1438,7 @@ function transferReplacedOwner(
       return true;
     }
     let complete = true;
+    const errors: string[] = [];
     for (const pr of pulls) {
       const ref = `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
       if (!eligible.has(ref)) continue;
@@ -1407,7 +1454,10 @@ function transferReplacedOwner(
           expectedOwner: entry.old,
           expectedClaim: claim,
           out: deps.out,
-          err: (message) => deps.out(`${prefix}: ${message}`),
+          err: (message) => {
+            errors.push(message);
+            deps.out(`${prefix}: ${message}`);
+          },
         });
         if (result !== 0) complete = false;
         else {
@@ -1419,14 +1469,21 @@ function transferReplacedOwner(
         deps.out(
           `${prefix}: ${ref} transfer could not be confirmed; will retry`,
         );
+        errors.push(`${ref} transfer could not be confirmed`);
         complete = false;
       }
     }
-    if (!complete) deps.out(`${prefix} incomplete; will retry`);
+    if (!complete) {
+      deps.out(`${prefix} incomplete; will retry`);
+      fail(
+        deps,
+        `${role} (${entry.old.slice(0, 8)}) owner transfer incomplete: ${errors.join('; ') || 'a pull request was not adopted'}`,
+        false,
+      );
+    }
     return complete;
   } catch {
-    deps.out(`${prefix} incomplete: could not verify transfer; will retry`);
-    return false;
+    return incomplete('could not verify transfer');
   }
 }
 
@@ -1511,13 +1568,12 @@ function sweepReplaced(
       );
       continue;
     }
-    const archived = deps.run('paseo', ['archive', old.id]);
-    if (archived.code !== 0) {
-      deps.out(
-        `the replaced session ${old.id.slice(0, 8)} woke again and could NOT be archived: archive it by hand`,
-      );
-      continue;
-    }
+    const archived = archiveSession(
+      deps,
+      old.id,
+      `the replaced session ${old.id.slice(0, 8)}, which woke again,`,
+    );
+    if (archived.code !== 0) continue;
     gone.add(old.id);
     deps.out(
       `the replaced session ${old.id.slice(0, 8)} woke again: archived again (successor ${next.id.slice(0, 8)})`,
@@ -1563,8 +1619,7 @@ function archiveWorkspaceOf(
   );
   if ('stays' in stale)
     deps.out(`the workspace of ${old.id.slice(0, 8)} stays: ${stale.stays}`);
-  else if (deps.run('paseo', ['workspace', 'archive', stale.id]).code !== 0)
-    deps.out(`the workspace ${stale.id} was NOT archived: archive it by hand`);
+  else archiveWorkspace(deps, stale.id, `the workspace ${stale.id}`);
 }
 
 /**
@@ -1587,9 +1642,13 @@ function sweepDuplicates(
   const unsure = new Set<string>();
   const named = new Set(Object.values(roster));
   const roles = new Map<string, PaseoAgent[]>();
+  // A session a refused launch made late is the role's replacement, taken
+  // later in the pass (startSession): it makes no other session a duplicate.
+  const late = lateSessionIds(deps, listed);
   for (const agent of listed) {
     const role = agent.labels?.role;
     if (agent.labels?.team !== TEAM || !role || gone.has(agent.id)) continue;
+    if (late.has(agent.id)) continue;
     // A child session (a task worker, a helper) carries its parent's team and
     // role labels but is not a seat: it neither is archived nor makes a seat old.
     if (hasParent(agent.labels)) continue;
@@ -1642,7 +1701,9 @@ function sweepDuplicates(
         deps.out(
           `DRY: would archive ${name} (newest ${keep.agent.id.slice(0, 8)})`,
         );
-      } else if (deps.run('paseo', ['archive', old.id]).code !== 0) {
+      } else if (
+        archiveSession(deps, old.id, name, { defer: false }).code !== 0
+      ) {
         deps.out(`${name} could NOT be archived: archive it by hand`);
       } else {
         gone.add(old.id);
@@ -1756,7 +1817,15 @@ function listProjects(deps: Deps): { projectId?: unknown }[] | null {
 
 /** One `paseo ls`, or null when the command failed or did not answer with a list. Each caller spells its listing, so the background-agents audit sees it. */
 function listSessions(deps: Deps, args: string[]): PaseoAgent[] | null {
-  const listing = deps.run('paseo', args);
+  // The plain listing also takes this team's sessions in the installation's
+  // worktrees that only the global one shows (session-listing.ts).
+  const listing =
+    args.join(' ') === LISTING.join(' ')
+      ? scopedListing(deps.run, {
+          team: TEAM,
+          roots: deps.listingRoots ?? deps.roots,
+        })
+      : deps.run('paseo', args);
   if (listing.code !== 0) return null;
   try {
     const body = JSON.parse(listing.stdout) as unknown;
@@ -1784,10 +1853,482 @@ function inspect(deps: Deps, id: string): Inspected | null {
   }
 }
 
+/** How many times, and how far apart, a failed archive is checked again: Paseo can finish one after its call gave up (a timeout). */
+const ARCHIVE_RECHECKS = 6;
+const ARCHIVE_RECHECK_MS = 5_000;
+/** How long an archive may stay pending while its state cannot be read before it fails the pass. */
+const PENDING_ARCHIVE_MS = 30 * 60_000;
+const PENDING_ARCHIVES = 'recycle-pending-archives.json';
+
+/** What a replacement still owes once its old session is archived (finishReplacement). */
+export interface ReplacementOwed {
+  role: string;
+  /** The new session. */
+  next: string;
+  /** The new session's provider, for a review gate's roster row. */
+  provider: string;
+  /** The claim the new session takes over. */
+  claim?: string;
+  /** A quiet retry's claim, which must still be the one read. */
+  quietRetry?: { claimedAt: string; handover: string };
+  /** The old session's workspace, archived after it. */
+  workspace?: string;
+}
+
+/** An archive whose call failed and that was not done within the pass: the next pass checks it again, retries it once, and then finishes what was owed. */
+export interface PendingArchive {
+  kind: 'session' | 'workspace';
+  id: string;
+  /** What it is, for the log (`the old session 3c7d9fd3`). */
+  what: string;
+  /** The `paseo archive` flags of the first call (a session's `--force`). */
+  flags?: string[];
+  at: string;
+  /** What the first try said. */
+  said: string;
+  /** The replacement steps owed once it is archived. */
+  owed?: ReplacementOwed;
+}
+
+const pendingArchivesPath = (deps: Deps) =>
+  join(deps.paths.root, PENDING_ARCHIVES);
+
+const validOwed = (owed: Partial<ReplacementOwed> | null | undefined) =>
+  owed === undefined ||
+  (typeof owed === 'object' &&
+    owed !== null &&
+    typeof owed.role === 'string' &&
+    typeof owed.next === 'string' &&
+    SESSION.test(owed.next) &&
+    typeof owed.provider === 'string' &&
+    (owed.claim === undefined || typeof owed.claim === 'string') &&
+    (owed.quietRetry === undefined ||
+      (typeof owed.quietRetry?.claimedAt === 'string' &&
+        typeof owed.quietRetry.handover === 'string')) &&
+    (owed.workspace === undefined ||
+      (typeof owed.workspace === 'string' &&
+        WORKSPACE_ID.test(owed.workspace))));
+
+/** The archives left pending; an unreadable or malformed file reads as none, and a malformed entry is left out. */
+export function readPendingArchives(deps: Deps): PendingArchive[] {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(pendingArchivesPath(deps), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(body)) return [];
+  return body.filter(
+    (one: Partial<PendingArchive> | null): one is PendingArchive =>
+      ((one?.kind === 'session' &&
+        typeof one.id === 'string' &&
+        SESSION.test(one.id)) ||
+        (one?.kind === 'workspace' &&
+          typeof one.id === 'string' &&
+          WORKSPACE_ID.test(one.id))) &&
+      typeof one.what === 'string' &&
+      typeof one.at === 'string' &&
+      Number.isFinite(Date.parse(one.at)) &&
+      typeof one.said === 'string' &&
+      (one.flags === undefined ||
+        (Array.isArray(one.flags) &&
+          one.flags.every((flag) => flag === '--force'))) &&
+      validOwed(one.owed),
+  );
+}
+
+/** Through a temporary file and a rename, as the late-start record. */
+function writePendingArchives(deps: Deps, list: PendingArchive[]) {
+  const path = pendingArchivesPath(deps);
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(list) + '\n', { mode: 0o600 });
+  chmodSync(temp, 0o600);
+  renameSync(temp, path);
+}
+
+/** Leave an archive for the next pass, saying so as a pending step. */
+function rememberPendingArchive(deps: Deps, one: PendingArchive, why: string) {
+  writePendingArchives(deps, [
+    ...readPendingArchives(deps).filter(
+      (other) => other.kind !== one.kind || other.id !== one.id,
+    ),
+    one,
+  ]);
+  const reason = `${one.what} is not archived yet: ${why}; the next pass checks it again and retries once${owedText(one.owed)}`;
+  deps.out(`waiting: ${reason}`);
+  deps.pending?.push(reason);
+}
+
+/** The steps a pending archive owes, for its log lines. */
+function owedSteps(owed: ReplacementOwed): string[] {
+  return [
+    'the replacement record',
+    ...(owed.workspace ? [`the old workspace ${owed.workspace}`] : []),
+    ...(owed.claim ? [`the claim on ${owed.claim}`] : []),
+    ...(isBuilderRole(owed.role) ? ['the owner transfer'] : []),
+    'the roster',
+    ...(GATES.some((label) => label === owed.role) ? ['the gate row'] : []),
+  ];
+}
+
+function owedText(owed: ReplacementOwed | undefined): string {
+  return owed ? ` (then owed: ${owedSteps(owed).join(', ')})` : '';
+}
+
+/** Whether the session (`paseo inspect`) or workspace (gone from a readable `paseo workspace ls` of active ones) is archived; null when that cannot be read. */
+function isArchived(
+  deps: Deps,
+  kind: PendingArchive['kind'],
+  id: string,
+): boolean | null {
+  if (kind === 'session') {
+    const seen = inspect(deps, id);
+    return seen ? seen.Archived : null;
+  }
+  const active = workspaceFolders(deps);
+  return active ? !active.has(id) : null;
+}
+
+interface ArchiveOptions {
+  /** `paseo archive` flags (a session's `--force`). */
+  flags?: string[];
+  /**
+   * Leave an archive still not done after its checks pending for the next
+   * pass (the default); false where the step that needs it is redone anyway
+   * while the session stays listed, so its failure is reported at once.
+   */
+  defer?: boolean;
+  /** The replacement steps owed once it is archived, read only when it is left pending. */
+  owed?: () => ReplacementOwed;
+}
+
+/**
+ * One archive call; one that failed is checked again over about 30 seconds,
+ * and what is archived by then counts as archived, logged as archived late.
+ * Still not archived, it is left pending for the next pass (`defer`), which
+ * checks it again, retries it once and finishes what it owed: Paseo can take
+ * longer than that. Code 0 means archived.
+ */
+function archiveOnce(
+  deps: Deps,
+  kind: PendingArchive['kind'],
+  id: string,
+  what: string,
+  { flags = [], defer = true, owed }: ArchiveOptions = {},
+) {
+  const answer = deps.run(
+    'paseo',
+    kind === 'session'
+      ? ['archive', id, ...flags]
+      : ['workspace', 'archive', id],
+  );
+  if (answer.code === 0) return answer;
+  const said = errorTail(answer);
+  for (let check = 0; check < ARCHIVE_RECHECKS; check += 1) {
+    deps.pause?.(ARCHIVE_RECHECK_MS);
+    if (isArchived(deps, kind, id)) {
+      deps.out(`${what} was archived late: its archive call failed (${said})`);
+      return { ...answer, code: 0 };
+    }
+  }
+  if (!defer) return answer;
+  rememberPendingArchive(
+    deps,
+    {
+      kind,
+      id,
+      what,
+      ...(flags.length ? { flags } : {}),
+      at: deps.now().toISOString(),
+      said: `its archive call failed (${said})`,
+      ...(owed ? { owed: owed() } : {}),
+    },
+    `its archive call failed (${said})`,
+  );
+  return answer;
+}
+
+/** `paseo archive` of a session, checked again or left pending when its call fails (archiveOnce). */
+function archiveSession(
+  deps: Deps,
+  id: string,
+  what: string,
+  options?: ArchiveOptions,
+) {
+  return archiveOnce(deps, 'session', id, what, options);
+}
+
+/** `paseo workspace archive`, checked again or left pending when its call fails (archiveOnce). */
+function archiveWorkspace(
+  deps: Deps,
+  id: string,
+  what: string,
+  options?: ArchiveOptions,
+) {
+  return archiveOnce(deps, 'workspace', id, what, options);
+}
+
+/**
+ * What a replacement does once its old session is archived, in the pass that
+ * archived it or in a later one that found its pending archive done: the
+ * replacement record (with the owner transfer to authorize, for a builder),
+ * the old workspace, the claim, the roster, the owner transfer and a review
+ * gate's row. `complete` is false when the claim or the owner transfer did
+ * not finish; each step logs what it did.
+ */
+function finishReplacement(
+  deps: Deps,
+  old: string,
+  owed: ReplacementOwed,
+  now: Date,
+  roster: Roster,
+  last: Record<string, string>,
+  late = false,
+): { complete: boolean } {
+  const { role, next: created, quietRetry } = owed;
+  const slot = isBuilderRole(role);
+  rememberReplaced(
+    deps,
+    old,
+    created,
+    now,
+    slot
+      ? {
+          role,
+          authorized: !owed.claim,
+          ...(owed.claim ? { claim: owed.claim } : {}),
+        }
+      : undefined,
+  );
+  if (owed.workspace)
+    archiveWorkspace(
+      deps,
+      owed.workspace,
+      `the old workspace ${owed.workspace}`,
+    );
+  // The old session's task goes on in the new one, under its claim.
+  let claimHanded = true;
+  if (owed.claim) {
+    const subject = owed.claim;
+    // A later pass never hands a claim to a new session that has since gone.
+    const gone = late && isArchived(deps, 'session', created) === true;
+    const handed = gone
+      ? { written: false as const, reason: 'the new session is archived' }
+      : record(
+          deps.paths,
+          (live) => {
+            const held = live.subjects[subject];
+            if (
+              quietRetry &&
+              (held?.state !== 'open' ||
+                claimAlive(held, now, live) !== claimWriter(role, old) ||
+                held.fields.claimed_at !== quietRetry.claimedAt)
+            )
+              return { skip: 'the claim changed before the handover' };
+            // A later pass hands over only the old session's claim or a free one.
+            const holding =
+              held?.state === 'open' ? claimAlive(held, now, live) : null;
+            if (late && holding !== null && holding !== claimWriter(role, old))
+              return { skip: `the claim is now held by ${holding}` };
+            const holder = claimWriter(role, created);
+            const at = stamp(now);
+            return {
+              by: 'collector:recycle',
+              op: 'set',
+              subject,
+              fields: {
+                claimed_by: holder,
+                claimed_at: at,
+                claim_until: stamp(new Date(now.getTime() + CLAIM_TTL_MS)),
+                quiet_retry: quietRetry
+                  ? { holder, at, handover: quietRetry.handover }
+                  : null,
+              },
+            };
+          },
+          { now: deps.now },
+        );
+    deps.out(
+      handed.written
+        ? `${subject}: its claim goes to ${created.slice(0, 8)}`
+        : `${subject}: the claim was NOT handed over (${handed.reason})`,
+    );
+    claimHanded = handed.written;
+    if (claimHanded && slot) authorizeOwnerTransfer(deps, old);
+  }
+  // The brief must name the new agent, or a message to the archived one revives it (G5).
+  regenerateRoster(deps);
+  let transferComplete = true;
+  if (slot) {
+    const entry = readReplaced(deps).find(
+      (one) => one.old === old && one.transfer,
+    );
+    if (!claimHanded) {
+      finishOwnerTransfer(deps, old);
+      deps.out(
+        `recycle: ${role} owner transfer skipped: claim was not handed over`,
+      );
+    } else if (entry) {
+      transferComplete = transferReplacedOwner(
+        deps,
+        entry,
+        openTaskPulls(deps.run),
+      );
+      if (transferComplete) finishOwnerTransfer(deps, old);
+    }
+  }
+  const gate = GATES.find((label) => label === role);
+  if (gate) {
+    // Replaced: the watch must not ask the lead to do it too.
+    setReady(deps, current(deps.paths), STANDING[gate].role, null);
+    if (askRow(deps, roster, gate, created, owed.provider)) {
+      last[`row:${STANDING[gate].role}`] = now.toISOString();
+      writeFileSync(lastPath(deps), JSON.stringify(last), { mode: 0o600 });
+    }
+  }
+  return { complete: transferComplete };
+}
+
+/**
+ * Early in a pass, each archive an earlier pass left pending. Archived by
+ * now, it is logged as archived late and what it owed is finished; otherwise
+ * it is retried once, then what it owed is finished, and a retry that fails
+ * too fails the pass naming what it owed. One whose state cannot be read
+ * stays pending for up to 30 minutes, then fails the pass; one whose seat is
+ * stopped stays pending untouched; a workspace a listed session now runs in
+ * is kept, not archived. Returns the sessions it found or made archived.
+ */
+function settlePendingArchives(
+  deps: Deps,
+  stopped: ReadonlySet<string>,
+): Set<string> {
+  const archived = new Set<string>();
+  const list = readPendingArchives(deps);
+  if (!list.length) return archived;
+  const now = deps.now();
+  const left: PendingArchive[] = [];
+  let listed: PaseoAgent[] | null | undefined;
+  const failed = (one: PendingArchive, why: string) => {
+    fail(
+      deps,
+      `${one.what} could NOT be archived: ${why}: archive it by hand${one.owed ? `, then finish by hand: ${owedSteps(one.owed).join(', ')}` : ''}`,
+    );
+    deps.archiveFailed = true;
+  };
+  const wait = (one: PendingArchive, why: string) => {
+    if (now.getTime() - Date.parse(one.at) >= PENDING_ARCHIVE_MS) {
+      failed(one, `${one.said}, and for 30 minutes ${why}`);
+      return;
+    }
+    const reason = `${one.what} is not archived yet: ${why}; the next pass checks it again${owedText(one.owed)}`;
+    deps.out(`waiting: ${reason}`);
+    deps.pending?.push(reason);
+    left.push(one);
+  };
+  const finish = (one: PendingArchive) => {
+    if (one.kind === 'session') archived.add(one.id);
+    if (!one.owed) return;
+    const roster = readRoster(rosterPath(deps.paths.root));
+    if (!roster) {
+      fail(
+        deps,
+        `${one.what} is archived, but the roster could not be read to finish its replacement: finish by hand: ${owedSteps(one.owed).join(', ')}`,
+      );
+      deps.archiveFailed = true;
+      return;
+    }
+    deps.out(
+      `${one.what} is archived: finishing its replacement by ${one.owed.next.slice(0, 8)}`,
+    );
+    if (
+      !finishReplacement(
+        deps,
+        one.id,
+        one.owed,
+        now,
+        roster,
+        lastTimes(deps),
+        true,
+      ).complete
+    ) {
+      fail(
+        deps,
+        `${one.owed.role}: the replacement of ${one.id.slice(0, 8)} by ${one.owed.next.slice(0, 8)} did not finish after its late archive: the owner transfer is retried on the next pass`,
+      );
+      deps.archiveFailed = true;
+    }
+  };
+  for (const one of list) {
+    if (one.owed && stopped.has(one.owed.role)) {
+      // Untouched, with no age cap: the 30 minutes start again once the seat runs.
+      const reason = `${one.what} is not archived yet: its seat is stopped; the next pass checks it again${owedText(one.owed)}`;
+      deps.out(`waiting: ${reason}`);
+      deps.pending?.push(reason);
+      left.push({ ...one, at: now.toISOString() });
+      continue;
+    }
+    const done = isArchived(deps, one.kind, one.id);
+    if (done) {
+      deps.out(`${one.what} was archived late: ${one.said}`);
+      finish(one);
+      continue;
+    }
+    if (done === null) {
+      wait(one, 'its state could not be read');
+      continue;
+    }
+    if (one.kind === 'workspace') {
+      listed ??= listSessions(deps, [...LISTING]);
+      if (!listed) {
+        wait(one, 'the session list could not be read');
+        continue;
+      }
+      const user = listed.find((agent) => agent.workspaceId === one.id);
+      if (user) {
+        deps.out(
+          `${one.what} is kept: session ${user.id.slice(0, 8)} runs in it now`,
+        );
+        continue;
+      }
+    }
+    if (
+      archiveOnce(deps, one.kind, one.id, one.what, {
+        flags: one.flags ?? [],
+        defer: false,
+      }).code === 0
+    ) {
+      deps.out(`${one.what} is archived on its retry`);
+      finish(one);
+      continue;
+    }
+    failed(one, `${one.said}, and its retry on the next pass failed too`);
+  }
+  // A late finish can leave archives of its own pending (its old workspace): keep them.
+  const settled = new Set(list.map((one) => `${one.kind}:${one.id}`));
+  const added = readPendingArchives(deps).filter(
+    (one) => !settled.has(`${one.kind}:${one.id}`),
+  );
+  writePendingArchives(deps, [...left, ...added]);
+  return archived;
+}
+
 /** Start one session: its ID, false on a nonzero exit, null on an unconfirmed success. */
-function launch(deps: Deps, args: string[]): string | false | null {
+function launch(
+  deps: Deps,
+  args: string[],
+  /** Told what a nonzero exit said. */
+  failed: (why: string) => void = () => {},
+): string | false | null {
   const started = deps.run('paseo', [...args, '--json']);
-  if (started.code !== 0) return false;
+  if (started.code !== 0 || started.signal) {
+    // A run killed by a signal (its timeout included) may still have its
+    // create in flight in the daemon: it is waited on as a late start too.
+    const tail = errorTail(started);
+    failed(
+      `${started.signal ? `paseo run was stopped by ${started.signal}` : `paseo run exited ${started.code}`}${tail ? `: ${tail}` : ''}`,
+    );
+    return false;
+  }
   let created: unknown;
   try {
     const body = JSON.parse(started.stdout) as Record<string, unknown> | null;
@@ -1865,8 +2406,7 @@ function openTaskWorkspace(
   deps.out(
     `REFUSED: ${slot}: the new worktree ${path ? 'is outside the reviewed roots, or is the main checkout' : 'is not in the workspace list'}`,
   );
-  if (deps.run('paseo', ['workspace', 'archive', id]).code !== 0)
-    deps.out(`its new workspace ${id} was NOT archived: archive it by hand`);
+  archiveWorkspace(deps, id, `its new workspace ${id}`);
   return null;
 }
 
@@ -1899,6 +2439,8 @@ function startSession(
   open: () => string | null,
   argsFor: (workspace: string, scratch?: string) => string[] | null,
   capGuard?: LaunchCapGuard,
+  /** The session this launch replaces, if any. */
+  replaces?: string,
 ):
   | { created: string; workspace: string }
   | 'deferred'
@@ -1915,12 +2457,71 @@ function startSession(
     deps.out(
       `${role}: no scratch root for the new session (${deps.scratch}): ${made.refused}`,
     );
+  // Why no session started, for the pass's failure summary (recycle()).
+  const on = providerText(entry);
+  let why = NO_REASON;
+  const noStart = () =>
+    fail(
+      deps,
+      `${role}: the new session on ${on} did not start: ${why}`,
+      false,
+    );
+  const scratchRoot = 'root' in made ? made.root : undefined;
+  // A launch `paseo run` refused may still start late: its session is taken
+  // as this launch, and none is started beside it until the grace is over.
+  const late = liveLateStarts(deps).find((one) => one.role === role);
+  if (late) {
+    deps.lateLooked?.add(role);
+    const listed = listSessions(deps, [...LISTING]);
+    const found = listed ? lateSession(late, listed) : undefined;
+    if (found) {
+      const args = argsFor(found.workspaceId!, scratchRoot);
+      if (!args) {
+        const reason = `${role}: its late start ${found.id.slice(0, 8)} cannot be taken yet: the seat's launch is put off`;
+        deps.out(`waiting: ${reason}`);
+        deps.pending?.push(reason);
+        return 'deferred';
+      }
+      const task = launchLabels(args)[TASK_LABEL];
+      if (task !== late.task) {
+        // Refused once: the record ends, so the session is listed as any
+        // other again, and the duplicate checks see it.
+        const reason = `${role}: a late start ${found.id.slice(0, 8)} runs for ${late.task ? `issue ${late.task}` : 'no issue'}, not ${task ? `issue ${task}` : 'no issue'}: archive it or assign it by hand`;
+        deps.out(`REFUSED: ${reason}`);
+        deps.pending?.push(reason);
+        forgetLateStart(deps, role, found.workspaceId, listed);
+        return 'deferred';
+      }
+      forgetLateStart(deps, role, found.workspaceId, listed);
+      deps.out(
+        `recycled ${role}: late start ${found.id.slice(0, 8)} of its launch at ${late.at}`,
+      );
+      return { created: found.id, workspace: found.workspaceId! };
+    }
+    const until = Date.parse(late.at) + LATE_START_GRACE_MS;
+    if (!listed || deps.now().getTime() < until) {
+      const reason = listed
+        ? `its launch at ${late.at} may still start late; no new launch before ${new Date(until).toISOString()}`
+        : 'the session list could not be read to look for its late start';
+      deps.out(`waiting: ${role}: ${reason}`);
+      deps.pending?.push(`${role}: ${reason}`);
+      return 'deferred';
+    }
+    forgetLateStart(deps, role, undefined, listed);
+    deps.out(
+      `${role}: its launch at ${late.at} did not start late in ${LATE_START_GRACE_MS / 60_000} minutes: launching again`,
+    );
+  }
   const workspace = open();
   if (!workspace) {
     deps.out(`FAILED: ${role}: its workspace did not open`);
+    why = 'its workspace did not open';
+    noStart();
     return null;
   }
   let created: string | false | null = null;
+  let launchedArgs: string[] | undefined;
+  let launchedAt: Date | undefined;
   let deferred = false;
   let refused = false;
   let attempted = false;
@@ -1928,14 +2529,16 @@ function startSession(
     withLock(seatStateLockPath(deps.paths.root), () => {
       if (!readSeatState(deps.paths.root)) {
         deps.out(`not started: ${role}: private factory seat state is missing`);
+        why = 'private factory seat state is missing';
         return null;
       }
       const stopped = readStoppedRoles(deps.paths.root);
       if (stopped.has(role)) {
         deps.out(`not started: ${role}: factory seat state marks it stopped`);
+        why = 'factory seat state marks it stopped';
         return null;
       }
-      const args = argsFor(workspace, 'root' in made ? made.root : undefined);
+      const args = argsFor(workspace, scratchRoot);
       const excluded = accountExclusion(
         accountOf(entry.provider, entry.model),
         role,
@@ -1949,7 +2552,12 @@ function startSession(
       }
       if (args) {
         attempted = true;
-        return launch(deps, args);
+        launchedArgs = args;
+        launchedAt = deps.now();
+        return launch(deps, args, (error) => {
+          why = error;
+          deps.out(`${role}: ${error}`);
+        });
       }
       deferred = true;
       return null;
@@ -1977,6 +2585,7 @@ function startSession(
           deps.out(
             `FAILED: ${role}: could not check seat intent under the launch lock`,
           );
+          why = 'could not check seat intent under the launch lock';
           return null;
         }
         if (attempted) {
@@ -1999,6 +2608,7 @@ function startSession(
           deps.out(
             `FAILED: ${role}: could not take the installation launch lock`,
           );
+          why = 'could not take the installation launch lock';
           capGuard.onLockError();
         }
       } else {
@@ -2012,6 +2622,7 @@ function startSession(
       deps.out(
         `FAILED: ${role}: could not check seat intent under the launch lock`,
       );
+      why = 'could not check seat intent under the launch lock';
     }
   }
   if (!created) {
@@ -2019,34 +2630,329 @@ function startSession(
       created === false
         ? listSessions(deps, ['ls', '--json', '--background'])
         : null;
-    if (
-      attempted &&
-      (!fresh?.length ||
-        !fresh.every(
-          (one) =>
-            typeof one?.id === 'string' &&
-            one.workspaceId !== workspace &&
-            (one.workspaceId === undefined
-              ? Boolean(one.labels?.role && one.labels.role !== role)
-              : WORKSPACE_ID.test(one.workspaceId)),
-        ))
-    ) {
+    if (attempted && !launchedNothing(fresh, workspace, role)) {
       deps.out(
         `FAILED: ${role}: launch unconfirmed; keeping workspace ${workspace} for the next listing`,
       );
+      why = `launch unconfirmed${created === false ? ` after ${why}` : ''}; its workspace is kept for the next listing`;
+      noStart();
       return 'uncertain';
     }
-    const closed = deps.run('paseo', ['workspace', 'archive', workspace]);
-    if (closed.code !== 0)
-      deps.out(
-        `its new workspace ${workspace} was NOT archived: archive it by hand`,
-      );
-    if (closed.code !== 0) return null;
+    // A launch Paseo refused may still start late, in a workspace of its own:
+    // it is remembered with what its session will carry, and the seat waits
+    // for it (above) instead of failing the pass.
+    const cwd =
+      created === false && launchedArgs && launchedAt
+        ? workspaceFolders(deps)?.get(workspace)
+        : undefined;
+    if (cwd && launchedArgs && launchedAt) {
+      const labels = launchLabels(launchedArgs);
+      rememberLateStart(deps, {
+        role,
+        at: launchedAt.toISOString(),
+        team: labels.team ?? TEAM,
+        ...(labels[TASK_LABEL] ? { task: labels[TASK_LABEL] } : {}),
+        cwd: fullPath(cwd),
+        workspace,
+        ...(replaces ? { replaces } : {}),
+      });
+    }
+    // The workspace of a launch that may still start late is kept, so a fresh
+    // worktree stays for the late session; it is archived when the wait ends.
+    if (cwd) {
+      const reason = `${role}: the launch on ${on} was refused (${why}); it may still start late, so no new launch before ${new Date(launchedAt!.getTime() + LATE_START_GRACE_MS).toISOString()}`;
+      deps.out(`waiting: ${reason}`);
+      deps.pending?.push(reason);
+      return 'deferred';
+    }
+    archiveWorkspace(
+      deps,
+      workspace,
+      `${role}: its new workspace ${workspace}`,
+    );
     if (deferred) return 'deferred';
     if (refused) return 'refused';
+    noStart();
     return null;
   }
   return { created, workspace };
+}
+
+const NO_REASON = 'no reason was logged';
+
+/**
+ * How long a launch `paseo run` refused may still start late before its seat
+ * launches again. Paseo can give up on a create after about a minute and make
+ * the session minutes later, under a workspace of its own.
+ */
+export const LATE_START_GRACE_MS = 10 * 60_000;
+/**
+ * How long a late-start record lives at most: past it, its session is listed
+ * as any other again (a late session found after the grace is still taken
+ * until then).
+ */
+export const LATE_START_RECORD_MS = 30 * 60_000;
+const LATE_STARTS = 'recycle-late-starts.json';
+
+/** A refused launch that may still start late: what its session would carry. */
+export interface LateStart {
+  role: string;
+  /** When the launch ran; the late session is made at or after it. */
+  at: string;
+  team: string;
+  /** The `task` label the launch gave, when it gave one. */
+  task?: string;
+  /** The folder the session would run in. */
+  cwd: string;
+  /** The workspace the launch opened (the late session may be in another). */
+  workspace: string;
+  /** The session the launch was to replace, never evidence that the wait is over. */
+  replaces?: string;
+}
+
+const lateStartsPath = (deps: Deps) => join(deps.paths.root, LATE_STARTS);
+
+/** The refused launches still waiting; an unreadable or malformed file reads as none. */
+export function readLateStarts(deps: Deps): LateStart[] {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(lateStartsPath(deps), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(body)) return [];
+  return body.filter(
+    (one: Partial<LateStart> | null): one is LateStart =>
+      typeof one?.role === 'string' &&
+      typeof one.at === 'string' &&
+      Number.isFinite(Date.parse(one.at)) &&
+      typeof one.team === 'string' &&
+      (one.task === undefined || typeof one.task === 'string') &&
+      typeof one.cwd === 'string' &&
+      // Both IDs reach a `paseo` argument: only ones Paseo names.
+      typeof one.workspace === 'string' &&
+      WORKSPACE_ID.test(one.workspace) &&
+      (one.replaces === undefined ||
+        (typeof one.replaces === 'string' && SESSION.test(one.replaces))),
+  );
+}
+
+/** Through a temporary file and a rename, so a stop mid-write never leaves a torn record. */
+function writeLateStarts(deps: Deps, list: LateStart[]) {
+  const path = lateStartsPath(deps);
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(list) + '\n', { mode: 0o600 });
+  chmodSync(temp, 0o600);
+  renameSync(temp, path);
+}
+
+/** The records still in their lifetime. */
+export function liveLateStarts(deps: Deps): LateStart[] {
+  const now = deps.now().getTime();
+  return readLateStarts(deps).filter(
+    (one) => now - Date.parse(one.at) < LATE_START_RECORD_MS,
+  );
+}
+
+/** Keep one refused launch per role, replacing any older one. */
+function rememberLateStart(deps: Deps, late: LateStart) {
+  deps.lateLooked?.add(late.role);
+  writeLateStarts(deps, [
+    ...readLateStarts(deps).filter((one) => one.role !== late.role),
+    late,
+  ]);
+}
+
+/**
+ * End a role's record, and archive the workspace its refused launch kept,
+ * unless `keep` is that workspace (the late session runs in it), a listed
+ * session runs in it, or the session list cannot be read (left pending, for a
+ * hand). A workspace that cannot be archived fails the pass.
+ */
+function forgetLateStart(
+  deps: Deps,
+  role: string,
+  keep?: string,
+  listed: PaseoAgent[] | null = listSessions(deps, [...LISTING]),
+) {
+  const list = readLateStarts(deps);
+  const ended = list.filter((one) => one.role === role);
+  if (!ended.length) return;
+  writeLateStarts(
+    deps,
+    list.filter((one) => one.role !== role),
+  );
+  for (const one of ended) {
+    if (one.workspace === keep) continue;
+    if (!listed) {
+      // Left to the next pass, which archives it once no session runs in it.
+      const said =
+        'its archive was put off: the session list could not be read to see that no session runs in it';
+      rememberPendingArchive(
+        deps,
+        {
+          kind: 'workspace',
+          id: one.workspace,
+          what: `${role}: the workspace ${one.workspace} of its refused launch`,
+          at: deps.now().toISOString(),
+          said,
+        },
+        said,
+      );
+      continue;
+    }
+    const user = listed.find((agent) => agent.workspaceId === one.workspace);
+    if (user) {
+      deps.out(
+        `${role}: the workspace ${one.workspace} of its refused launch is kept: session ${user.id.slice(0, 8)} runs in it`,
+      );
+      continue;
+    }
+    archiveWorkspace(
+      deps,
+      one.workspace,
+      `${role}: the workspace ${one.workspace} of its refused launch`,
+    );
+  }
+}
+
+/**
+ * End, at the end of a pass, each record past its lifetime, and each one with
+ * positive evidence that its wait is over: it is stopped, or (a builder slot)
+ * a live session of the slot made since the launch is listed, which the task
+ * runner counts as the slot's own (never the session the launch replaces);
+ * past the grace, also its seat found not due, woken or working again. A seat
+ * this pass found still due keeps its record whatever held its launch back,
+ * and a record with no evidence lives until its lifetime ends; with the
+ * session list unreadable, nothing but an expired record ends.
+ */
+function endLateStarts(deps: Deps, stopped: ReadonlySet<string>) {
+  const records = readLateStarts(deps);
+  if (!records.length) return;
+  const listed = listSessions(deps, [...LISTING]);
+  const now = deps.now().getTime();
+  for (const one of records) {
+    const expired = now - Date.parse(one.at) >= LATE_START_RECORD_MS;
+    // A seat's state (not due, woken, working) can turn back within minutes,
+    // so it ends a record only once a new launch is allowed anyway.
+    const pastGrace = now - Date.parse(one.at) >= LATE_START_GRACE_MS;
+    const why = expired
+      ? `past ${LATE_START_RECORD_MS / 60_000} minutes`
+      : deps.lateLooked?.has(one.role) || !listed
+        ? undefined
+        : ((pastGrace ? deps.lateEnd?.get(one.role) : undefined) ??
+          (stopped.has(one.role)
+            ? 'the seat is stopped'
+            : isBuilderRole(one.role) &&
+                listed.some(
+                  (agent) =>
+                    agent.labels?.team === one.team &&
+                    agent.labels.role === one.role &&
+                    !hasParent(agent.labels) &&
+                    agent.status !== 'closed' &&
+                    agent.id !== one.replaces &&
+                    Date.parse(agent.createdAt ?? '') >= Date.parse(one.at),
+                )
+              ? 'a live session of the slot made since the launch is listed'
+              : undefined));
+    if (!why) continue;
+    deps.out(`${one.role}: its late-start wait from ${one.at} ends: ${why}`);
+    forgetLateStart(deps, one.role, undefined, listed);
+  }
+}
+
+/** Reserve, for every other slot, the issue of each record in its lifetime (its late session may still be taken). */
+function lateReservations(deps: Deps): Map<string, string> {
+  return new Map(
+    liveLateStarts(deps).flatMap((one) =>
+      one.task ? [[one.task, one.role] as const] : [],
+    ),
+  );
+}
+
+/** The `--label key=value` pairs of a `paseo run`. */
+function launchLabels(args: readonly string[]): Record<string, string> {
+  const labels: Record<string, string> = {};
+  args.forEach((arg, index) => {
+    if (arg !== '--label') return;
+    const pair = args[index + 1] ?? '';
+    const at = pair.indexOf('=');
+    if (at > 0) labels[pair.slice(0, at)] = pair.slice(at + 1);
+  });
+  return labels;
+}
+
+/**
+ * The session a refused launch made late: top-level, with the launch's team,
+ * role and task labels, in its folder, and made at or after the launch.
+ */
+export function lateSession(
+  late: LateStart,
+  sessions: readonly PaseoAgent[],
+): PaseoAgent | undefined {
+  const at = Date.parse(late.at);
+  return sessions.find(
+    (one) =>
+      typeof one?.id === 'string' &&
+      SESSION.test(one.id) &&
+      one.labels?.team === late.team &&
+      one.labels.role === late.role &&
+      one.labels[TASK_LABEL] === late.task &&
+      !hasParent(one.labels) &&
+      typeof one.cwd === 'string' &&
+      canonicalPath(fullPath(one.cwd)) === canonicalPath(late.cwd) &&
+      typeof one.workspaceId === 'string' &&
+      WORKSPACE_ID.test(one.workspaceId) &&
+      typeof one.createdAt === 'string' &&
+      Date.parse(one.createdAt) >= at,
+  );
+}
+
+/** Each listed session that a refused launch made late. */
+function lateSessionIds(deps: Deps, listed: readonly PaseoAgent[]) {
+  return new Set(
+    liveLateStarts(deps).flatMap((late) => {
+      const found = lateSession(late, listed);
+      return found ? [found.id] : [];
+    }),
+  );
+}
+
+/**
+ * The live sessions of a role, leaving out one a refused launch of the role
+ * made late: that one is the replacement waiting to be taken (startSession).
+ */
+function livePeers(
+  deps: Deps,
+  live: readonly PaseoAgent[],
+  role: string,
+): number {
+  const late = lateSessionIds(deps, live);
+  return live.filter((one) => one.labels?.role === role && !late.has(one.id))
+    .length;
+}
+
+/**
+ * Whether a fresh listing shows that a failed launch started nothing: it is
+ * readable and not empty, and no session is in the new workspace or, with no
+ * workspace, could be this role's.
+ */
+function launchedNothing(
+  fresh: PaseoAgent[] | null,
+  workspace: string,
+  role: string,
+): boolean {
+  return Boolean(
+    fresh?.length &&
+    fresh.every(
+      (one) =>
+        typeof one?.id === 'string' &&
+        one.workspaceId !== workspace &&
+        (one.workspaceId === undefined
+          ? Boolean(one.labels?.role && one.labels.role !== role)
+          : WORKSPACE_ID.test(one.workspaceId)),
+    ),
+  );
 }
 
 /**
@@ -3122,8 +4028,12 @@ function reconcileTaskSession(
         '--no-wait',
       ]).code !== 0
     )
-      return 'failed';
-    if (!saveDraftWake(deps, slot, draft.value)) return 'failed';
+      return fail(
+        deps,
+        `${slot}: the wake on its draft could not be sent to ${short}`,
+      );
+    if (!saveDraftWake(deps, slot, draft.value))
+      return fail(deps, `${slot}: its draft wake could not be recorded`);
     deps.out(`woke ${slot} (${short}) on its draft`);
     return null;
   }
@@ -3165,7 +4075,10 @@ function reconcileTaskSession(
       if (
         deps.run('paseo', ['send', agent.id, message, '--no-wait']).code !== 0
       )
-        return 'failed';
+        return fail(
+          deps,
+          `${slot}: the ${action.kind} message could not be sent to ${short}`,
+        );
       if (action.kind === 'wake')
         entry.wake = {
           at: deps.now().getTime(),
@@ -3178,7 +4091,8 @@ function reconcileTaskSession(
           messageHash: textHash(message),
         };
       else entry.dependencies = action.dependencies;
-      if (!saveIdle(deps, slot, entry)) return 'failed';
+      if (!saveIdle(deps, slot, entry))
+        return fail(deps, `${slot}: its idle record could not be written`);
       deps.out(`woke ${slot} (${short}) on issue ${entry.issue}`);
       return null;
     }
@@ -3193,7 +4107,10 @@ function reconcileTaskSession(
         action.reopenBundle,
       )
     )
-      return 'failed';
+      return fail(
+        deps,
+        `${slot}: the hand-off for issue ${entry.issue} could not be posted`,
+      );
     if (action.kind === 'desk')
       return tellTaskDesk(
         deps,
@@ -3205,7 +4122,10 @@ function reconcileTaskSession(
         action.why,
       )
         ? null
-        : 'failed';
+        : fail(
+            deps,
+            `${slot}: the desk could not be told about issue ${entry.issue}`,
+          );
   }
   // A session that left a pull request open may have left work in its
   // worktree that the next session needs: like a hard stop's, it stays.
@@ -3294,12 +4214,14 @@ function reconcileTaskSession(
       },
     );
   }
-  if (deps.run('paseo', ['archive', agent.id]).code !== 0) {
-    deps.out(
-      `FAILED: ${slot}: ${short} could NOT be archived: archive it by hand`,
+  if (
+    archiveSession(deps, agent.id, `${slot}: ${short}`, { defer: false })
+      .code !== 0
+  )
+    return fail(
+      deps,
+      `${slot}: ${short} could NOT be archived: archive it by hand`,
     );
-    return 'failed';
-  }
   deps.out(`archived ${slot} (${short}): its task is finished: ${why}`);
   if (action) {
     const release = releaseTaskClaim(deps, slot, action.entry);
@@ -3420,10 +4342,7 @@ function reconcileTaskSession(
   );
   if ('stays' in workspace)
     deps.out(`the workspace of ${short} stays: ${workspace.stays}`);
-  else if (deps.run('paseo', ['workspace', 'archive', workspace.id]).code !== 0)
-    deps.out(
-      `the workspace ${workspace.id} was NOT archived: archive it by hand`,
-    );
+  else archiveWorkspace(deps, workspace.id, `the workspace ${workspace.id}`);
   record(
     deps.paths,
     () => ({
@@ -3808,13 +4727,24 @@ function stopOverdueTasks(
         }
         // A normal archive refuses if an idle session starts another turn
         // during the grace period. After the deadline it may be interrupted.
-        const args = ['archive', id];
-        if (!idle) args.push('--force');
-        if (deps.run('paseo', args).code !== 0) {
+        if (
+          archiveSession(
+            deps,
+            id,
+            `${slot}: ${id.slice(0, 8)} at its task hard stop`,
+            { flags: idle ? [] : ['--force'], defer: false },
+          ).code !== 0
+        ) {
           deps.out(
             `could not archive ${slot} (${id.slice(0, 8)}) at its task hard stop: next tick`,
           );
-          results.push('failed');
+          results.push(
+            fail(
+              deps,
+              `${slot}: ${id.slice(0, 8)} could not be archived at its task hard stop`,
+              false,
+            ),
+          );
           continue;
         }
         deps.out(
@@ -4101,11 +5031,16 @@ function stillSlotHead(
   }
   if (requireUrgent && !(issueUrgency(updated.subjects[subject]!) > 0))
     return false;
+  const late = lateReservations(deps);
   return (
     resumed
-      ? resumableIssue(updated, issue, now)
-      : slotIssues(updated, slot, now).find(({ id }) => !reserved.has(id))
-          ?.id === issue
+      ? (late.get(issue) ?? slot) === slot &&
+        resumableIssue(updated, issue, now)
+      : slotIssues(updated, slot, now).find(
+          // An issue a refused launch of another slot may still take is not
+          // this slot's (runTasks).
+          ({ id }) => !reserved.has(id) && (late.get(id) ?? slot) === slot,
+        )?.id === issue
   )
     ? { bundle }
     : false;
@@ -4398,6 +5333,11 @@ function runTasks(
     }
   };
   reserveRecoveries(listed);
+  // A refused launch's issue, while its late session may still come, is no
+  // other slot's to start.
+  const lateIssues = lateReservations(deps);
+  const takenLate = (slot: string, id: string) =>
+    lateIssues.has(id) && lateIssues.get(id) !== slot;
   const tickCap = deps.startsPerTick ?? STARTS_PER_TICK;
   const upper = deps.maxBuilderSessions ?? TASK_PROJECT.maxBuilderSessions;
   // How many seats may run a second session beside one that only waits.
@@ -4591,10 +5531,14 @@ function runTasks(
     // A seat's second role starts only beside its first one's session.
     if (!others.length && seatOf(slot) !== slot && !resume) continue;
     const issues = [
-      ...(resume && !reserved.has(resume.issue)
+      ...(resume &&
+      !reserved.has(resume.issue) &&
+      !takenLate(slot, resume.issue)
         ? [state.subjects[`issue:${resume.issue}`]!]
         : []),
-      ...slotIssues(state, slot, now).filter(({ id }) => !leftIssues.has(id)),
+      ...slotIssues(state, slot, now).filter(
+        ({ id }) => !leftIssues.has(id) && !takenLate(slot, id),
+      ),
     ];
     if (resume && issues[0]?.id === resume.issue) resumes.set(slot, resume);
     if (!issues.some(({ id }) => !reserved.has(id))) {
@@ -5647,6 +6591,7 @@ function recycleDesk(
     ? `usage limit until ${incident.until}: switching to ${providerText(entry)}`
     : 'daily desk restart after at least 30 minutes idle';
   deps.out(`due: ${role} (${id.slice(0, 8)}): ${why}`);
+  deps.lateLooked?.add(role);
   if (deps.mode === 'dry') return 'dry';
 
   const listing = () => listSessions(deps, ['ls', '--json', '--background']);
@@ -5698,6 +6643,8 @@ function recycleDesk(
       },
     );
     if (started === 'deferred') return 'idle';
+    if (started === 'refused')
+      return fail(deps, `${role}: the launch cap refused its new session`);
     if (!started || typeof started === 'string') return 'failed';
     const next = listing();
     const busy = quiet(
@@ -5705,18 +6652,28 @@ function recycleDesk(
       current(deps.paths),
     );
     const discard = () => {
-      if (deps.run('paseo', ['archive', started.created]).code !== 0) {
-        deps.out(
-          `FAILED: ${role}: its unassigned successor could not be archived`,
-        );
+      if (
+        archiveSession(
+          deps,
+          started.created,
+          `${role}: its unassigned successor ${started.created.slice(0, 8)}`,
+          { defer: false },
+        ).code !== 0
+      ) {
+        fail(deps, `${role}: its unassigned successor could not be archived`);
         return false;
       }
       if (
-        deps.run('paseo', ['workspace', 'archive', started.workspace]).code !==
-        0
+        archiveWorkspace(
+          deps,
+          started.workspace,
+          `${role}: its unassigned successor's workspace ${started.workspace}`,
+          { defer: false },
+        ).code !== 0
       ) {
-        deps.out(
-          `FAILED: ${role}: its unassigned successor's workspace could not be archived`,
+        fail(
+          deps,
+          `${role}: its unassigned successor's workspace could not be archived`,
         );
         return false;
       }
@@ -5740,14 +6697,12 @@ function recycleDesk(
     } catch {
       deps.out(`REFUSED: ${role}: the successor could not be assigned`);
       discard();
-      return 'failed';
+      return fail(deps, `${role}: the successor could not be assigned`, false);
     }
     last[role] = now.toISOString();
     writeFileSync(lastPath(deps), JSON.stringify(last), { mode: 0o600 });
     rememberReplaced(deps, id, started.created, now);
-    const archived = deps.run('paseo', ['archive', id]);
-    if (archived.code !== 0)
-      deps.out(`FAILED: ${role}: its previous session could not be archived`);
+    archiveSession(deps, id, `${role}: its previous session ${id.slice(0, 8)}`);
     if (route) noteRoute(deps, router, role, route);
     record(
       deps.paths,
@@ -5773,7 +6728,8 @@ function recycleDesk(
     deps.out(
       `recycled ${role}: ${id.slice(0, 8)} to ${started.created.slice(0, 8)} (${why})`,
     );
-    return archived.code === 0 ? 'done' : 'failed';
+    // An old session not archived yet is left pending (archiveOnce).
+    return 'done';
   });
 }
 
@@ -5808,7 +6764,34 @@ function accountDown(
   return until ? new Date(until) : null;
 }
 
-export function recycle(deps: Deps, state: FactoryState): Result {
+export function recycle(given: Deps, state: FactoryState): Result {
+  // A failed pass ends its output with why, so the job's exit 1 is never silent.
+  let lastLine: string | undefined;
+  const deps: Deps = {
+    ...given,
+    failures: [],
+    pending: [],
+    lateLooked: new Set(),
+    lateEnd: new Map(),
+    archiveFailed: false,
+    out: (line) => {
+      lastLine = line;
+      given.out(line);
+    },
+  };
+  const passed = recycleLocked(deps, state);
+  const result = deps.archiveFailed ? 'failed' : passed;
+  const summary = failureSummary(
+    deps.failures!,
+    lastLine,
+    result === 'failed',
+    deps.pending,
+  );
+  if (summary) given.out(summary);
+  return result;
+}
+
+function recycleLocked(deps: Deps, state: FactoryState): Result {
   if (deps.mode !== 'on') return recyclePass(deps, state);
   // A manual pass can coincide with launchd. Keep their listing and launches
   // in one pass under the same lock so they cannot both spend the last slot.
@@ -5901,12 +6884,18 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // sighting, so a tick in doubt or stopped before task starts resets it.
   const before = readSightings(deps);
   writeSightings(deps, {});
+  // An archive an earlier pass left pending is settled first, before the
+  // session list is judged: a half-done replacement (the roster still naming
+  // the old session) is what its owed steps finish.
+  const settled =
+    deps.mode === 'on' ? settlePendingArchives(deps, stopped) : new Set();
   const found = discover(deps);
   if (typeof found === 'string') {
     deps.out(`DOUBT: ${found}: nothing is done this tick`);
     return 'refused';
   }
   const { roster, unread } = found;
+  found.listed = found.listed.filter((agent) => !settled.has(agent.id));
   const eligible = found.listed.filter((agent) => {
     if (agent.labels?.[REVIEW_LABEL]) return false;
     const role = agent.labels?.role ?? '';
@@ -5916,7 +6905,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   });
   const swept = sweepReplaced(deps, eligible, roster);
   noteDuplicates(deps, state, sweepDuplicates(deps, eligible, roster, swept));
-  const listed = eligible.filter((agent) => !swept.has(agent.id));
+  // A session a refused launch made late is not a seat of its own yet: the
+  // seat it was launched for takes it as its replacement (startSession), so
+  // that seat's claim and pull request move to it as in any recycle.
+  const lateIds = lateSessionIds(deps, eligible);
+  const listed = eligible.filter(
+    (agent) => !swept.has(agent.id) && !lateIds.has(agent.id),
+  );
   const live = listed.filter(
     (agent) => agent.labels?.team === TEAM && agent.status !== 'closed',
   );
@@ -6209,6 +7204,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       deps.out(
         `not due: ${role} (${agent.id.slice(0, 8)}): ${stuck ? 'it is stuck at its usage limit and has no handover to be replaced from' : heldWork.length > 0 ? 'it closed while holding work and has no handover to be revived from' : 'the handover has no RECYCLE-OK first line'}`,
       );
+      deps.lateEnd?.set(role, 'the seat is no longer due');
       continue;
     }
     const inspected = read(agent);
@@ -6461,7 +7457,10 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       wake.length > 0 &&
       holdsOpenPull;
     if (tryWake) {
-      if (live.filter((one) => one.labels?.role === role).length > 1) {
+      // The seat is woken rather than replaced: unless a check below holds
+      // the wake back, its late-start record ends with the pass.
+      deps.lateLooked?.add(role);
+      if (livePeers(deps, live, role) > 1) {
         deps.out(`REFUSED: ${role} has more than one live session`);
         continue;
       }
@@ -6579,6 +7578,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           pendingWakesDirty = true;
           savePendingWakes();
           wokenSessions.add(agent.id);
+          deps.lateLooked?.delete(role);
+          deps.lateEnd?.set(role, 'the seat was woken');
           deps.out(
             `woke ${role} (${agent.id.slice(0, 8)}): sent message for pull request activity`,
           );
@@ -6631,9 +7632,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         : baseVerdict!;
     if (!verdict.due) {
       deps.out(`not due: ${role} (${agent.id.slice(0, 8)}): ${verdict.why}`);
+      deps.lateEnd?.set(role, 'the seat is no longer due');
       continue;
     }
-    if (live.filter((one) => one.labels?.role === role).length > 1) {
+    // Still due: a late-start record of the seat lives on, even when a check
+    // below holds the launch back this pass.
+    deps.lateLooked?.add(role);
+    if (livePeers(deps, live, role) > 1) {
       deps.out(`REFUSED: ${role} has more than one live session`);
       continue;
     }
@@ -6665,11 +7670,14 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       doubted = true;
       continue;
     }
-    // Read the list again, now: a session started since the first read counts.
+    // Read the list again, now: a session started since the first read counts,
+    // but not one a refused launch of the role made late: that one is the
+    // replacement startSession takes.
     const fresh = listSessions(deps, ['ls', '--json', '--background']);
+    const late = fresh ? lateSessionIds(deps, fresh) : new Set<string>();
     const duplicate = fresh
       ? spawnRefusal(
-          fresh,
+          fresh.filter((one) => !late.has(one.id)),
           role,
           inspected.Cwd,
           agent.id,
@@ -6686,6 +7694,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     // be in the state it was read in.
     const freshStatus = fresh?.find((one) => one.id === agent.id)?.status;
     if (stuck && freshStatus !== 'error' && freshStatus !== agent.status) {
+      deps.lateLooked?.delete(role);
+      deps.lateEnd?.set(role, 'the seat works again');
       deps.out(
         `not due: ${role} (${agent.id.slice(0, 8)}): it is no longer ${agent.status === 'error' ? 'in error' : agent.status}`,
       );
@@ -6781,8 +7791,12 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       entry,
       () => openWorkspace(deps, role, inspected.Cwd),
       argsFor,
+      undefined,
+      agent.id,
     );
     if (started === 'deferred') continue;
+    if (started === 'refused')
+      fail(deps, `${role}: the launch cap refused its new session`, false);
     if (!started || typeof started === 'string') {
       deps.out(`FAILED: ${role}: the new session did not start`);
       results.push('failed');
@@ -6796,22 +7810,12 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     const { created } = started;
     clearPendingWake(agent.id);
     savePendingWakes();
-    const archived = deps.run('paseo', ['archive', agent.id]);
-    // Then its workspace, unless something else still needs it.
-    if (archived.code === 0) {
-      rememberReplaced(
-        deps,
-        agent.id,
-        created,
-        now,
-        slot
-          ? {
-              role,
-              authorized: !verdict.claim,
-              ...(verdict.claim ? { claim: verdict.claim } : {}),
-            }
-          : undefined,
-      );
+    // What the replacement owes once the old session is archived, read
+    // after its archive: if that is left pending, the pass that sees it
+    // archived finishes these.
+    let owed: ReplacementOwed | undefined;
+    const owe = (): ReplacementOwed => {
+      if (owed) return owed;
       const stale = staleWorkspace(
         agent,
         fresh ?? [],
@@ -6823,11 +7827,22 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         deps.out(
           `the old workspace of ${agent.id.slice(0, 8)} stays: ${stale.stays}`,
         );
-      else if (deps.run('paseo', ['workspace', 'archive', stale.id]).code !== 0)
-        deps.out(
-          `the old workspace ${stale.id} was NOT archived: archive it by hand`,
-        );
-    }
+      owed = {
+        role,
+        next: created,
+        provider: providerText(entry),
+        ...(verdict.claim ? { claim: verdict.claim } : {}),
+        ...(quietRetry ? { quietRetry } : {}),
+        ...('id' in stale ? { workspace: stale.id } : {}),
+      };
+      return owed;
+    };
+    const archived = archiveSession(
+      deps,
+      agent.id,
+      `${role}: the old session ${agent.id.slice(0, 8)}`,
+      { owed: owe },
+    );
     last[role] = now.toISOString();
     writeFileSync(lastPath(deps), JSON.stringify(last), { mode: 0o600 });
     noteRoute(deps, router, role, route);
@@ -6841,79 +7856,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       }),
       { now: deps.now },
     );
-    // The old session's task goes on in the new one, under its claim.
-    let claimHanded = true;
-    if (archived.code === 0 && verdict.claim) {
-      const subject = verdict.claim;
-      const handed = record(
-        deps.paths,
-        (live) => {
-          const held = live.subjects[subject];
-          if (
-            quietRetry &&
-            (held?.state !== 'open' ||
-              claimAlive(held, now, live) !== claimWriter(role, agent.id) ||
-              held.fields.claimed_at !== quietRetry.claimedAt)
-          )
-            return { skip: 'the claim changed before the handover' };
-          const holder = claimWriter(role, created);
-          const at = stamp(now);
-          return {
-            by: 'collector:recycle',
-            op: 'set',
-            subject,
-            fields: {
-              claimed_by: holder,
-              claimed_at: at,
-              claim_until: stamp(new Date(now.getTime() + CLAIM_TTL_MS)),
-              quiet_retry: quietRetry
-                ? { holder, at, handover: quietRetry.handover }
-                : null,
-            },
-          };
-        },
-        { now: deps.now },
-      );
-      deps.out(
-        handed.written
-          ? `${subject}: its claim goes to ${created.slice(0, 8)}`
-          : `${subject}: the claim was NOT handed over (${handed.reason})`,
-      );
-      claimHanded = handed.written;
-      if (claimHanded && slot) authorizeOwnerTransfer(deps, agent.id);
-    }
-    // The brief must name the new agent, or a message to the archived one revives it (G5).
-    if (archived.code === 0) regenerateRoster(deps);
-    let transferComplete = true;
-    if (archived.code === 0 && slot) {
-      const entry = readReplaced(deps).find(
-        (one) => one.old === agent.id && one.transfer,
-      );
-      if (!claimHanded) {
-        finishOwnerTransfer(deps, agent.id);
-        deps.out(
-          `recycle: ${role} owner transfer skipped: claim was not handed over`,
-        );
-      } else if (entry) {
-        transferComplete = transferReplacedOwner(
-          deps,
-          entry,
-          openTaskPulls(deps.run),
-        );
-        if (transferComplete) finishOwnerTransfer(deps, agent.id);
-      }
-    }
-    const gate = GATES.find((label) => label === role);
-    if (archived.code === 0 && gate) {
-      // Replaced: the watch must not ask the lead to do it too.
-      setReady(deps, current(deps.paths), STANDING[gate].role, null);
-      if (askRow(deps, roster, gate, created, providerText(entry))) {
-        last[`row:${STANDING[gate].role}`] = now.toISOString();
-        writeFileSync(lastPath(deps), JSON.stringify(last), { mode: 0o600 });
-      }
-    }
+    const transferComplete =
+      archived.code !== 0 ||
+      finishReplacement(deps, agent.id, owe(), now, roster, last).complete;
     deps.out(
-      `recycled ${role}: ${agent.id.slice(0, 8)} to ${created.slice(0, 8)}${archived.code === 0 ? '' : ' (archive of the old one FAILED: archive it by hand)'}`,
+      `recycled ${role}: ${agent.id.slice(0, 8)} to ${created.slice(0, 8)}${archived.code === 0 ? '' : ' (archive of the old one pending: the next pass checks it again)'}`,
     );
     if (slot) {
       replacedBuilders.set(role, created);
@@ -6932,7 +7879,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         },
       });
     }
-    results.push(archived.code === 0 && transferComplete ? 'done' : 'failed');
+    results.push(transferComplete ? 'done' : 'failed');
   }
   if (desk === 'dry') return settle(results);
   // Include fresh review sessions (stripped from `listed` for standing-seat
@@ -6975,6 +7922,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     wokenSessions,
   );
   if (ran) results.push(ran);
+  // Every seat had its turn: a record with evidence that its wait is over
+  // ends.
+  if (deps.mode === 'on') endLateStarts(deps, stopped);
   if (results.length)
     return settle(transferRetryFailed ? [...results, 'failed'] : results);
   if (unmeasured.length)

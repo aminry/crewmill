@@ -369,8 +369,10 @@ describe('installation-launch.lock ordering, fail-closed, and busy behavior', ()
       if (command === 'paseo' && args[0] === 'project' && args[1] === 'ls')
         return ok(JSON.stringify([{ projectId: PRODUCT.paseoProjectId }]));
       if (command === 'paseo' && args[0] === 'ls') {
-        lsCalls += 1;
-        if (lsCalls === 3) observed.lockedPreLaunchLs = snapshot();
+        // The global listing rides along with each plain one (session-listing.ts).
+        if (!args.includes('--global')) lsCalls += 1;
+        if (lsCalls === 3 && !args.includes('--global'))
+          observed.lockedPreLaunchLs = snapshot();
         return ok(
           JSON.stringify([
             {
@@ -630,7 +632,8 @@ describe('installation-launch.lock ordering, fail-closed, and busy behavior', ()
         if (command === 'paseo' && args[0] === 'project' && args[1] === 'ls')
           return ok(JSON.stringify([{ projectId: PRODUCT.paseoProjectId }]));
         if (command === 'paseo' && args[0] === 'ls') {
-          lsCalls += 1;
+          // The global listing rides along with each plain one (session-listing.ts).
+          if (!args.includes('--global')) lsCalls += 1;
           if (opts.failLockedList && lsCalls >= 3)
             return { code: 1, stdout: '', stderr: 'daemon unavailable' };
           return ok(JSON.stringify(opts.agents));

@@ -465,6 +465,9 @@ describe('actionable notices for an ownerless pull request', () => {
           .map(({ command, timeoutMs }) => [command, timeoutMs! <= 3_000]),
       ).toEqual([
         ['gh', true],
+        // The plain session listing and the global one beside it
+        // (session-listing.ts), each bounded.
+        ['paseo', true],
         ['paseo', true],
       ]);
     } finally {
