@@ -54,6 +54,8 @@ Give the turn first to the run that blocks a landing, and let a run that can wai
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.
 A test of `crewmill init` failed once on an unchanged tree and its cause could not be found: the fetch error carried no Git output, and a removal error in a `finally` block would have replaced the validation error (issue 376).
 Node's `rmSync` reports a tree it cannot empty as `ENOTEMPTY`, so give it retries for a child that may still be writing as it exits.
+Bound the request in such an error, not the child's reason, and log the reason where a pass catches the error.
+The check-notice pass logged only that it could not verify checks for several pull requests, and its long runs query had cut GitHub's 404 off the message, so the cause stayed hidden for days (issue 75).
 
 ## Rehearse on a copy of factory data
 
