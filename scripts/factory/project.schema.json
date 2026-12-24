@@ -1525,6 +1525,10 @@
         },
         "testAreas": {
           "$ref": "#/$defs/opsHook"
+        },
+        "fullRunReport": {
+          "description": "Prints a full run's per-test report for main health, given the run ID; the run's report artifact is the fallback.",
+          "$ref": "#/$defs/opsHook"
         }
       },
       "required": ["scheduled", "watchProbes"]

@@ -412,6 +412,7 @@ function checkProjectConfig(
       ...config.ops.watchProbes,
       ...(config.ops.queueGate ? [config.ops.queueGate] : []),
       ...(config.ops.testAreas ? [config.ops.testAreas] : []),
+      ...(config.ops.fullRunReport ? [config.ops.fullRunReport] : []),
     ].map((hook) => hook.id),
     'project.ops hook IDs',
   );

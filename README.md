@@ -387,6 +387,8 @@ The hook runner first checks that the checkout is on the reviewed history that s
 - `ops.queueGate`: an optional hook that runs, before queueing, the lanes that otherwise run only in the merge queue; see [Landing](#landing).
 - `ops.testAreas`: an optional `test-areas` hook that maps failing test files, unread jobs and issue labels to areas for main-health start pauses.
   See the [test areas contract](scripts/factory/contract/README.md#test-areas-v1).
+- `ops.fullRunReport`: an optional `full-run-report` hook that prints a full run's per-test report from the project's own storage, given the run ID; main health reads the run's artifact only when it fails, and says `report unreadable` when neither gives one.
+  See the [full run report contract](scripts/factory/contract/README.md#full-run-report-v1) and [main health](scripts/factory/README.md#main-health-stop-the-line).
 
 A change that requires a new project command or output lands in the project first, then in the factory.
 An optional output can be introduced by the factory before a project starts publishing it.
