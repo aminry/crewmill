@@ -333,6 +333,18 @@ A reading becomes the request's reason only once it has lasted 90 seconds over a
 The lead is told once per request and reason, and again when the settled reason changes; the line goes once the review starts, is superseded or ends, and the builder is not told.
 The watch reads only the factory home's `review-sessions.json`, `review-dispatch.json` and `review-queued.json`, and a queue or settled state it cannot read keeps the notices it already sent.
 
+#### A review that cannot start
+
+Each start reads the pull request first, before it opens a workspace or a session, and a request whose pull request is closed or whose head has moved is marked `stale` there: it uses no launch slot, and nobody is told, since the builder asks again for the new head.
+A start that fails before its session is asked for (reading the pull request, its comments or its change, or opening the scratch root) waits five minutes before its next try, and the job's log line `REVIEW ACTION: could not start <gate> <repo>#<number> at <head> (<error>)` says why.
+Failed starts in a row are counted on the request's row (`startFailures`, since `failingSince`), and the request is given up only once it has failed at least 3 times and its first failure is 65 minutes old, so an outage every request shares, such as the account's GitHub quota running out until its hourly reset, only delays the queue.
+A start that gets as far as its launch clears the count; a launch whose session never appears within 15 minutes is logged (`REVIEW ACTION: no session appeared ...`) and launched again, up to 3 launches.
+A request given up either way becomes `failed` with `unstarted: start-failed` on its row, its builder gets `REVIEW ACTION: <gate> could not start for <repo>#<number> at <head>: <why>`, with the `crewmill review` command that asks it again, and it is never tried again.
+When the pull request cannot be read, so whoever asked cannot be found, the lead gets the notice instead.
+A review desk serves its own project's repository and the factory's repository, where every project's seats open pull requests.
+On the desk of a project whose own repository is another, a factory pull request whose `factory-owner-project` line names another project is that project's, so `crewmill review` refuses it with `ask its review from that project's seat`, and a request already queued for one (its body changed after it was asked) is given up at its start, as `failed` with `unstarted: other-project`, with no session and no slot used, and only this project's lead is told, since the pull request's builders are another project's.
+The desk of the project whose repository the factory's is serves every factory pull request, since its watch asks their overdue reviews, and a fork's body or a body with no project line names no project.
+
 #### Findings
 
 The reviewer is asked for every finding it can see in one pass, ranked, each on a numbered or bulleted line that starts with `[new]`, `[repeat]` (raised before and still open) or `[miss]` (on unchanged code an earlier pass should have raised).

@@ -25,6 +25,7 @@ import { BUILDER_ROLES, sendToRole } from './send.ts';
 import { ONE_REVIEW_MODE } from './review-cap.ts';
 import {
   failedAsksAgain,
+  OTHER_PROJECT_PULL,
   readReviewArchive,
   reviewTarget,
   reviewableHead,
@@ -700,22 +701,61 @@ export function lostReviewNotice(
   // A proof plan gets no review of its own any more, so there is nothing to
   // ask again (review-cap.ts).
   if (review.proofPlan) return;
-  const pull = json<Pull>(deps.run, 'gh', [
-    'api',
-    `repos/${review.repo}/pulls/${review.number}`,
-  ]);
-  // No builder owner: the lead, as for a verdict notice (issue 505, item 2).
-  const role =
-    builderRoleOf(ownerReadable(pull, review.repo).body, deps.roster) ?? 'lead';
-  if (pull.state !== 'open' || pull.head?.sha !== review.head) return;
   const gate = review.reviewer.toUpperCase();
   const where = `for ${reviewTarget(review)} at ${review.head}`;
+  const tell = (role: string, message: string) => {
+    const result = sendToRole({ ...deps, joinTurn: true }, role, message);
+    if (result.code !== 0)
+      deps.out(
+        `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)} at ${review.head}`,
+      );
+  };
+  // Another project's pull request: its builders are not in this roster,
+  // which shares their role names, so only this project's lead is told.
+  if (review.unstarted === 'other-project') {
+    tell(
+      'lead',
+      `REVIEW ACTION: ${gate} was not started ${where}: ${OTHER_PROJECT_PULL}.`,
+    );
+    return;
+  }
+  let pull: Pull | undefined;
+  try {
+    pull = json<Pull>(deps.run, 'gh', [
+      'api',
+      `repos/${review.repo}/pulls/${review.number}`,
+    ]);
+  } catch (error) {
+    // A start that kept failing may have failed on this very read: whoever
+    // asked cannot be found, so the lead is told rather than nobody.
+    if (review.unstarted !== 'start-failed') throw error;
+  }
+  // No builder owner: the lead, as for a verdict notice (issue 505, item 2).
+  const role =
+    (pull &&
+      builderRoleOf(ownerReadable(pull, review.repo).body, deps.roster)) ??
+    'lead';
+  if (pull && (pull.state !== 'open' || pull.head?.sha !== review.head)) return;
+  if (review.unstarted === 'start-failed') {
+    const minutes = Math.round(
+      (Date.parse(review.finishedAt ?? '') -
+        Date.parse(review.failingSince ?? '')) /
+        60_000,
+    );
+    const why = review.startFailures
+      ? `its start failed ${review.startFailures} times${Number.isFinite(minutes) ? ` over ${minutes} min` : ''}`
+      : `no session appeared for any of its ${review.attempts} launches`;
+    tell(
+      role,
+      `REVIEW ACTION: ${gate} could not start ${where}: ${why}, so the review was given up (the review job's log has each attempt). Ask again with ${askAgain(review)}.`,
+    );
+    return;
+  }
   const { verdict } = review;
   // Only a product G6 approval is followed by a label, so only its notice
   // sends the builder to the labels and asks again (`failedAsksAgain`). Any
   // other posted comment already counts for the gate.
-  const result = sendToRole(
-    { ...deps, joinTurn: true },
+  tell(
     role,
     verdict?.id
       ? `${gate} posted ${verdict.word} ${where}: https://github.com/${review.repo}/pull/${review.number}#issuecomment-${verdict.id}, but its session did not finish. ${
@@ -725,8 +765,4 @@ export function lostReviewNotice(
         }`
       : `${gate} ended without a verdict ${where}. Ask again with ${askAgain(review)}.`,
   );
-  if (result.code !== 0)
-    deps.out(
-      `REVIEW ACTION: could not tell the builder about ${review.reviewer} ${reviewTarget(review)} at ${review.head}`,
-    );
 }
