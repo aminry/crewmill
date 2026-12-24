@@ -15,6 +15,10 @@ import process from 'node:process';
 const NOREPLY =
   /^(?:\d+\+)?[A-Za-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com$/;
 const GITHUB_WEB_FLOW = 'noreply@github.com';
+// Mergify signs the merge commits of its queue drafts with this committer, and
+// only when it is also their author, so the pair is a bot's, never a person's.
+const MERGIFY_AUTHOR = /^\d+\+mergify\[bot\]@users\.noreply\.github\.com$/;
+const MERGIFY_SIGNER = 'commit-signer@mergify.com';
 
 export function allowedEmail(email: string) {
   return email === GITHUB_WEB_FLOW || NOREPLY.test(email);
@@ -39,7 +43,9 @@ export function identityFindings(log: string, expected: number) {
     records += 1;
     if (!allowedEmail(author))
       findings.push(`${sha}: author email is not a GitHub noreply address`);
-    if (!allowedEmail(committer))
+    const queueSigned =
+      MERGIFY_AUTHOR.test(author) && committer === MERGIFY_SIGNER;
+    if (!queueSigned && !allowedEmail(committer))
       findings.push(`${sha}: committer email is not a GitHub noreply address`);
   }
   if (records !== expected)
