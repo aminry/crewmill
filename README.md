@@ -78,6 +78,7 @@ When an approval does not carry, the gate's next review is a delta review of onl
 The review is a full one when that change touches a path the policy puts in a risk tier for the gate (`risk` on a class, `defaultRisk` for paths no class matches), script-read Markdown or a `..` path, or when the approved head was rewritten or cannot be compared.
 For a product's G6, a path its `guarded-paths` hook guards (under the legacy rule or `guardedPathsFloor`) and a G6 label also give a full review.
 `review.policy.delta` turns delta reviews off per gate (for example `delta: { g6: false }`), and `crewmill status` shows each pending review as `delta from <sha>` or `full`.
+A request that stays queued past `notices.reviewQueuedMin` minutes (default 60) is reported to the lead with why it waits (its gate's slots, the installation's session cap or no account with room) and how long it has waited, once per reason ([a review that stays queued](scripts/factory/README.md#a-review-that-stays-queued)).
 
 ### Landing
 
@@ -285,6 +286,8 @@ Set an individual `queueGate` field to `null` to restore its default, or set `"q
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.
 Set an individual `mainSafety` field to `null` to restore its default, or set `"mainSafety": null` to restore all main safety-net defaults.
 A project can also supply defaults under `mainSafety` in `.factory/project.yml`.
+The patch also accepts `"notices"` for the lead-notice settings a project can also supply under `notices` in `.factory/project.yml`, such as `"reviewQueuedMin"`, the minutes a review request may stay queued before the lead is told why (an integer from 0 to 1440, default 60, where 0 turns the notice off).
+Set an individual `notices` field to `null` to restore its default, or set `"notices": null` to restore all notice defaults.
 The patch also accepts `"reviewSessions"` to override the per-role review session limit (default 6 per role), with `"maxPerRole"` for the shared limit and optional `"g5"` and `"g6"` overrides (each an integer from 1 to 99, for example `{"reviewSessions":{"g5":10,"g6":8}}`).
 A per-role limit (`g5` or `g6`) takes precedence over `maxPerRole`, whether it comes from `.factory/project.yml` or `crewmill config apply`.
 Set an individual `reviewSessions` field to `null` to restore its default, or set `"reviewSessions": null` to restore all review session defaults.

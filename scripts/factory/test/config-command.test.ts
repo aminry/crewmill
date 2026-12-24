@@ -1777,6 +1777,7 @@ test('notices settings default on, apply into next processes, reset, and reject 
     taskDigestMinutes: 60,
     skipBackstopOnProgress: true,
     measurementSelfPost: true,
+    reviewQueuedMin: 60,
   };
   expect(show()).toEqual(defaults);
   const allOff = {
@@ -1787,6 +1788,7 @@ test('notices settings default on, apply into next processes, reset, and reject 
     taskDigestMinutes: 0,
     skipBackstopOnProgress: false,
     measurementSelfPost: false,
+    reviewQueuedMin: 0,
   };
   expect(f.apply({ notices: allOff }).status).toBe(0);
   const projectUrl = pathToFileURL(
@@ -1801,11 +1803,16 @@ test('notices settings default on, apply into next processes, reset, and reject 
   expect(JSON.parse(loaded.stdout)).toEqual(allOff);
   expect(
     f.apply({
-      notices: { releaseRunnerWaitMin: null, taskDigestMinutes: null },
+      notices: {
+        releaseRunnerWaitMin: null,
+        taskDigestMinutes: null,
+        reviewQueuedMin: null,
+      },
     }).status,
   ).toBe(0);
   expect(show().releaseRunnerWaitMin).toBe(30);
   expect(show().taskDigestMinutes).toBe(60);
+  expect(show().reviewQueuedMin).toBe(60);
   expect(show().measurementSelfPost).toBe(false);
   expect(f.apply({ notices: null }).status).toBe(0);
   expect(show()).toEqual(defaults);
@@ -1815,6 +1822,8 @@ test('notices settings default on, apply into next processes, reset, and reject 
     { releaseRunnerWaitMin: -1 },
     { collectorStaleRestartHoldMin: 61 },
     { taskDigestMinutes: 241 },
+    { reviewQueuedMin: 1441 },
+    { reviewQueuedMin: -1 },
     { extra: true },
   ]) {
     expect(bad.apply({ notices: patch }).status).toBe(2);

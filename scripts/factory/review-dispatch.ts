@@ -9,9 +9,11 @@ import { PRODUCT, REVIEW_SESSION_LIMITS } from './project.ts';
 import type { ReviewSessionSettings } from './project-types.ts';
 import {
   occupiesSlot,
+  readReviews,
   type ReviewRequest,
   type Reviewer,
 } from './review-request.ts';
+import { reviewQueuedLine, type ReviewQueuedReason } from './review-queued.ts';
 import { scopeBrief } from './review-scope.ts';
 import { writePrivate } from './seat-state.ts';
 
@@ -92,6 +94,14 @@ export function writeDispatch(paths: Pick<Paths, 'root'>, value: Dispatch) {
 const clock = (time: number) =>
   `${new Date(time).toISOString().slice(11, 19)}Z`;
 
+/** Whether neither the review job nor the recycle pass has dispatched recently. */
+function dispatchStuck(dispatch: Dispatch, now: number): boolean {
+  return (
+    !(now - Date.parse(dispatch.job ?? '') <= JOB_DOWN_MS) &&
+    !(now - Date.parse(dispatch.recycle ?? '') <= RECYCLE_DOWN_MS)
+  );
+}
+
 function nextPass(dispatch: Dispatch, now: number): string {
   const job = Date.parse(dispatch.job ?? '');
   const recycle = Date.parse(dispatch.recycle ?? '');
@@ -104,6 +114,116 @@ function nextPass(dispatch: Dispatch, now: number): string {
     return `Next review dispatch: about ${clock(Math.max(now, recycle + RECYCLE_MS))} (recycle pass; ${down})`;
   const last = Math.max(job || 0, recycle || 0);
   return `Next review dispatch: STUCK, ${last ? `no pass since ${clock(last)}` : 'no pass recorded'}; tell the desk`;
+}
+
+/** Why a gate's queued reviews wait, from its rows and the last dispatch pass. */
+export type QueueWait =
+  | { reason: 'slots'; limit: number }
+  | { reason: 'cap'; running: number; limit: number }
+  | { reason: 'accounts' };
+
+/**
+ * Why the queued reviews of one gate wait: every slot is in use (read from
+ * the rows, as the pass reads it), else what the last pass recorded for the
+ * gate, the installation's session cap and then no account with room, in the
+ * order the pass checks them (review-runner.ts).
+ */
+export function queueWait(
+  reviewer: Reviewer,
+  rows: readonly ReviewRequest[],
+  dispatch: Dispatch,
+  limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+): QueueWait | undefined {
+  const limit = limits[reviewer];
+  const busy = rows.filter(
+    (row) => row.reviewer === reviewer && occupiesSlot(row),
+  ).length;
+  if (busy >= limit) return { reason: 'slots', limit };
+  if (
+    dispatch.atInstallationCap?.includes(reviewer) &&
+    dispatch.installationCap
+  )
+    return { reason: 'cap', ...dispatch.installationCap };
+  if (dispatch.noRoom?.includes(reviewer)) return { reason: 'accounts' };
+  return undefined;
+}
+
+/**
+ * The `review-queued` watch lines (review-queued.ts): one for each final
+ * review request queued for at least `thresholdMin` minutes since it was
+ * asked, with why it waits. A threshold of 0 turns the notice off. A
+ * proof-plan row is never started, only retired, so it is left out.
+ */
+export function reviewQueuedLines(
+  rows: readonly ReviewRequest[],
+  dispatch: Dispatch,
+  now: Date,
+  thresholdMin: number,
+  limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+): string[] {
+  if (!(thresholdMin > 0)) return [];
+  const at = now.getTime();
+  const live = rows.filter((row) => !row.archivedAt);
+  const stuck = dispatchStuck(dispatch, at);
+  const lines: string[] = [];
+  for (const row of live) {
+    if (row.status !== 'queued' || row.proofPlan) continue;
+    const minutes = Math.floor((at - Date.parse(row.requestedAt)) / 60_000);
+    if (!(minutes >= thresholdMin)) continue;
+    const wait = stuck
+      ? undefined
+      : queueWait(row.reviewer, live, dispatch, limits);
+    const reason: ReviewQueuedReason = stuck
+      ? 'dispatch'
+      : (wait?.reason ??
+        (Date.parse(row.retryAt ?? '') > at ? 'retry' : 'unknown'));
+    lines.push(
+      reviewQueuedLine({
+        id: row.id,
+        reason,
+        minutes,
+        reviewer: row.reviewer,
+        repo: row.repo,
+        number: row.number,
+        head: row.head,
+        ...(wait?.reason === 'slots'
+          ? { detail: String(wait.limit) }
+          : wait?.reason === 'cap'
+            ? { detail: `${wait.running}/${wait.limit}` }
+            : {}),
+      }),
+    );
+  }
+  return lines;
+}
+
+/**
+ * The watch's `review-queued` lines from the factory home; `incomplete` when
+ * the queue cannot be read, so the watch keeps what it already sent.
+ */
+export function reviewQueuedWatch(
+  paths: Paths,
+  now: Date,
+  thresholdMin: number,
+  limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+): { lines: string[]; incomplete: boolean } {
+  if (!(thresholdMin > 0)) return { lines: [], incomplete: false };
+  let rows: ReviewRequest[];
+  try {
+    rows = readReviews(paths);
+  } catch {
+    return { lines: [], incomplete: true };
+  }
+  return {
+    lines: reviewQueuedLines(
+      rows,
+      readDispatch(paths),
+      now,
+      thresholdMin,
+      limits,
+    ),
+    incomplete: false,
+  };
 }
 
 /**
@@ -143,15 +263,13 @@ export function reviewQueueLines(
       continue;
     }
     waiting = true;
-    const busy = role.filter(occupiesSlot).length;
-    const limit = limits[reviewer];
+    const wait = queueWait(reviewer, role, dispatch, limits);
     const why =
-      busy >= limit
-        ? ` (waiting: all ${limit} slots in use)`
-        : dispatch.atInstallationCap?.includes(reviewer) &&
-            dispatch.installationCap
-          ? ` (waiting: installation session cap ${dispatch.installationCap.running}/${dispatch.installationCap.limit} reached)`
-          : dispatch.noRoom?.includes(reviewer)
+      wait?.reason === 'slots'
+        ? ` (waiting: all ${wait.limit} slots in use)`
+        : wait?.reason === 'cap'
+          ? ` (waiting: installation session cap ${wait.running}/${wait.limit} reached)`
+          : wait?.reason === 'accounts'
             ? ' (waiting: no provider account has room)'
             : '';
     const places = queued.map((row, index) => {

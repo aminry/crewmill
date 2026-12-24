@@ -37,6 +37,8 @@ export default {
       await import('../fleet-readiness-watch.ts');
     const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
       await import('../queued-runner-watch.ts');
+    const { REVIEW_QUEUED_KIND } = await import('../review-queued.ts');
+    const { reviewQueuedWatch } = await import('../review-dispatch.ts');
     const { sessionOwner, tellLiveBuilder, tellLiveSession } =
       await import('../mergify-landed.ts');
     const { queueDraftAlerts } = await import('../mergify-hook.ts');
@@ -372,6 +374,21 @@ export default {
       });
       lines.push(...queued.lines);
       if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
+    }
+    // Final reviews queued past the project's notice threshold, from the
+    // review queue and its last dispatch pass: no GitHub call.
+    if (
+      !watchJobOnly &&
+      (!onlySet || onlySet.has(REVIEW_QUEUED_KIND)) &&
+      reviewsEnabled(paths)
+    ) {
+      const queued = reviewQueuedWatch(
+        paths,
+        now,
+        NOTICE_SETTINGS.reviewQueuedMin,
+      );
+      lines.push(...queued.lines);
+      if (queued.incomplete) preserveKinds.add(REVIEW_QUEUED_KIND);
     }
     if (
       MAIN_HEALTH &&

@@ -93,6 +93,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   },
   'job-failing': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
+  // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
+  // to the lead, since a review backlog is the factory's to clear, once per
+  // request and reason, and again when the reason changes.
+  'review-queued': { to: 'lead', everyMin: Infinity },
   // A cause a factory pass cannot handle (escalate.ts): to the lead once per
   // key, again only while it stays raised for four more hours.
   escalate: { to: 'lead', everyMin: 240 },
