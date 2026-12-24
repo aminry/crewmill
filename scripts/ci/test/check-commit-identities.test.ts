@@ -173,5 +173,13 @@ test('a merge queue draft commit Mergify signs passes, and the signer alone does
       `${sha}: committer email is not a GitHub noreply address`,
     ],
   );
+  for (const other of [
+    ['someone@mergify', 'com'].join('.'),
+    'Commit-Signer@mergify.com',
+  ])
+    assert.deepEqual(
+      identityFindings(`${sha}\x00${bot}\x00${other}\x00\n`, 1),
+      [`${sha}: committer email is not a GitHub noreply address`],
+    );
   assert.equal(allowedEmail(signer), false);
 });
