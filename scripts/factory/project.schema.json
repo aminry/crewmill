@@ -1019,6 +1019,35 @@
           },
           "required": ["bot", "branchPrefix", "variable", "value"]
         },
+        "gateCheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/text"
+            },
+            "app": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/positiveInteger"
+                },
+                "slug": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "required": ["id", "slug"]
+            },
+            "workflow": {
+              "$ref": "#/$defs/text"
+            },
+            "environment": {
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["name", "app", "workflow", "environment"]
+        },
         "landing": {
           "type": "object",
           "additionalProperties": false,

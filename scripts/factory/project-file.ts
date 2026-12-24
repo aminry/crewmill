@@ -313,6 +313,14 @@ function checkProjectConfig(
     throw new Error(
       'project.product.reviewGates.appId must not be GitHub Actions',
     );
+  // The same for the factory's own review-gates check, which Mergify's queue
+  // rules require from its app alone (review-gates-guard.ts).
+  const gateApp = config.factory.gateCheck?.app;
+  if (
+    gateApp &&
+    (gateApp.id === GITHUB_ACTIONS_APP_ID || gateApp.slug === 'github-actions')
+  )
+    throw new Error('project.factory.gateCheck.app must not be GitHub Actions');
   const { g5, g6 } = config.review.roles;
   for (const { endsAt } of Object.values(config.usage.accounts ?? {})) {
     const ms = Date.parse(endsAt);

@@ -622,7 +622,7 @@ It is not the product merge-queue variable `MERGE_QUEUE`, which would also start
 Where it would have merged an admitted head, it posts a bare `@mergifyio queue` comment instead, in the same pass for every admitted pull request.
 The head no longer has to contain the current `main`, so approvals stay valid while `main` moves, and only a real conflict needs the builder's merge of `main` and a review of it: the job reads GitHub's mergeability before admitting and tells the owner when the merge would conflict (or the desk when there is no live owner).
 Mergify (`.mergify.yml`) tests the head on top of `main` and the pull requests ahead of it in a draft pull request, runs Factory CI there and squash-merges it.
-A queue rule admits only a ready pull request into `main` without `hold` whose `Factory CI result` from GitHub Actions passed; it puts up to two pull requests in one draft, runs up to three drafts at once, gives a draft 60 minutes, and restarts the drafts when anything else lands on `main`.
+A queue rule admits only a ready pull request into `main` without `hold` whose `Factory CI result` from GitHub Actions and `Review gates` from the review-gates app passed ([The review-gates check](#the-review-gates-check-of-this-repository)); it puts up to two pull requests in one draft, runs up to three drafts at once, gives a draft 60 minutes, and restarts the drafts when anything else lands on `main`.
 A pull request that is first in the queue and already contains `main` merges on its own checks, with no second run.
 
 Each later pass follows every head it admitted:
@@ -639,8 +639,26 @@ Only the merge job queues this repository's pull requests.
 A pull request in the queue that the job did not admit (or whose head moved after admission) is judged by the same rules: one that meets them on its admitted head is adopted, and one that does not (no approval of its head, a head pushed after admission, or a verdict withdrawn while queued) is taken out with `@mergifyio dequeue`.
 For a head the job admitted whose verdict was withdrawn, the owner is told why; for one somebody else queued or whose head moved after admission, the lead gets an `INCIDENT`.
 Each pass also reads the 20 most recently updated closed pull requests, and a landing on `main` since the queue was switched on whose head the job did not admit, by Mergify or by hand, is an `INCIDENT` for the lead.
-That is detection, not prevention: every session has the owner's login, so it could post the queue command or merge by hand, as it could post a verdict; the rules forbid all three.
-A pull request already on `main` can land in place within seconds of a forged command, before any pass, so a check that no session can publish, required by the queue rule, is the follow-up that makes admission unforgeable.
+Every session has the owner's login, so it could post the queue command or merge by hand, as it could post a verdict; the rules forbid all three.
+A forged queue command waits outside the queue until `Review gates` passes, so it cannot land a head the gates, fold-in holds and fork rules refuse; merging by hand and forging a verdict stay detection only.
+
+### The review-gates check of this repository
+
+`Review gates` is a check that only the factory's review-gates app publishes (`factory.gateCheck` in `.factory/project.yml`), and Mergify's queue rules require it (design: [`docs/plans/review-gates-check.md`](docs/plans/review-gates-check.md), issue 5).
+The workflow `.github/workflows/review-gates.yml` publishes it, and only from `main`: the app's key is the secret `REVIEW_GATES_APP_KEY` of the `review-gates` environment, whose deployment branches are `main` alone and which administrators may not bypass, so no branch's workflow reaches it.
+The app has checks write and nothing else, no client secret, no device flow and no user authorization, so no user access token of it exists.
+
+A pull request's new head, a new title, body or base, a comment of the reviewers' login (a verdict, a withdrawal, a fold-in release or a fork link) and a dispatch from the merge job each start a run.
+Its `judge` job holds no secret and reads only: it checks out the tip of `main` (never the pull request's head and never the run's own commit, so a re-run judges with today's code), installs with no package scripts, and runs `scripts/factory/review-gates-check.ts`, which reads the pull request, its comments and its change afresh from the API.
+The check passes when the merge job's own rules hold on the head: every gate the committed review policy needs approves it or carries to it (`judgeGates`, which the merge job calls too), no approval's fold-ins are pending, a fork meets the fork rules, and the queue is on and not frozen.
+Its `publish` job holds the key, runs only the dependency-free `scripts/ci/review-gates-publish.ts` from a sparse checkout of `main`, refuses an answer judged by any commit but `main`'s tip, mints an installation token scoped to this repository and checks write, creates the check with the pull request's number as `external_id`, and revokes the token.
+The queue's own drafts are not judged, and the check is in no `merge_conditions`, which Mergify reads on the draft.
+
+While the queue is on, the merge job posts the queue command only on a head whose latest `Review gates` from the app passed, and dispatches the workflow for a head it would admit whose check is missing or failing, once per head every 15 minutes.
+The first pass that sees a freeze, or the queue switched off, dispatches the workflow for every open pull request whose check passed, so it fails until the queue is open again.
+Each pass with the queue on reads the `review-gates` environment and the rulesets of `main` (four requests), and queues nothing while the environment admits anything but exactly `main`, lets administrators bypass it, or no active ruleset on `main` keeps its pull-request rule and `Factory CI result` with no bypass actor; the lead gets an `INCIDENT` once per change, and the response is to put the setting back and rotate the app's key.
+
+What the check does not judge stays with the audit above: a hand merge, a forged verdict, the installation's contract runs (`Contract runs` is a commit status in `merge_conditions`), and the at most one pass between a freeze and the refresh of the checks.
 
 The `hold` label keeps a pull request out of the queue and takes a queued one out, also once its checks passed.
 While the merge queue is on (`FACTORY_MERGE_QUEUE=mergify`) and `FACTORY_MERGE_QUEUE_FREEZE` has any value, the job admits nothing and puts `hold` on every pull request that is queued or admitted; once it is unset, the job lifts only the holds it put there and admits those heads again, and a freeze's dequeue counts as nobody's failure.

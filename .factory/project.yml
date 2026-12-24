@@ -315,6 +315,20 @@ factory:
     variable: FACTORY_MERGE_QUEUE
     value: mergify
     freezeVariable: FACTORY_MERGE_QUEUE_FREEZE
+  # The review-gates check (issue 5, docs/plans/review-gates-check.md): only
+  # this app publishes it, from main's own workflow, whose environment holds the
+  # app's key and admits main alone. Mergify's queue rules require it
+  # (.mergify.yml), so a queue command nobody admitted waits outside the queue;
+  # while the queue is on, the merge job queues only a head it passed on, asks
+  # the workflow to judge a head again, and reads the environment and main's
+  # ruleset every pass (review-gates-guard.ts).
+  gateCheck:
+    name: Review gates
+    app:
+      id: 1
+      slug: crewmill-review-gates
+    workflow: review-gates.yml
+    environment: review-gates
   # After a merge, a line `Fixes: issue N` closes issue N of this repository
   # with a note. The line names no repository, so no pattern naming the private
   # repository survives the move to the public one; a branch carried over
