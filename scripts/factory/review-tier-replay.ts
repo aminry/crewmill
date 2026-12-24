@@ -17,12 +17,12 @@ import { labelsNeedG6 } from './review-facts.ts';
 import { guardedPathOf } from './review-tier-read.ts';
 import {
   changeFacts,
+  parseGitDiff,
   tierOfFacts,
   weakeningReasons,
   withLabelRule,
   type ChangeFacts,
   type ReviewTier,
-  type TierFile,
 } from './review-tier.ts';
 import { json, type Runner } from './runner.ts';
 
@@ -82,27 +82,6 @@ export function shares(rows: readonly ReplayRow[]): Record<ReviewTier, number> {
   const counts: Record<ReviewTier, number> = { 1: 0, 2: 0, 3: 0 };
   for (const row of rows) counts[tierOfRow(row)] += 1;
   return counts;
-}
-
-/** The files of a `git diff -M` as the pull request files API lists them. */
-export function parseGitDiff(text: string): TierFile[] {
-  const files: TierFile[] = [];
-  for (const chunk of text.split(/^diff --git /m).slice(1)) {
-    const names = /^a\/(.+) b\/(.+)$/.exec(chunk.split('\n', 1)[0] ?? '');
-    const renamedFrom = /^rename from (.+)$/m.exec(chunk)?.[1];
-    const lines = chunk.replace(/\n$/, '').split('\n');
-    const first = lines.findIndex((line) => line.startsWith('@@'));
-    const body = first < 0 ? [] : lines.slice(first);
-    const binary = /^(?:Binary files|GIT binary patch)/m.test(chunk);
-    files.push({
-      filename: names?.[2] ?? '',
-      ...(renamedFrom ? { previousFilename: renamedFrom } : {}),
-      additions: body.filter((line) => line.startsWith('+')).length,
-      deletions: body.filter((line) => line.startsWith('-')).length,
-      ...(binary ? {} : { patch: body.join('\n') }),
-    });
-  }
-  return files;
 }
 
 const REPLAY_LIMIT = 1000;
@@ -166,6 +145,7 @@ export function replayRows(
         guardedConfig,
         pull.baseRefName === PRODUCT.base,
       ),
+      REVIEW_POLICY.isDeclarationPath,
     );
     rows.push(
       rowOf(

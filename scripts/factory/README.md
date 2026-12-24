@@ -417,10 +417,18 @@ The tiers and their rules are in `review-tier.ts`:
 
 "Assertions weakened" is any of: more assertion lines removed than added in test files; 5 or more assertion lines removed; a `.skip`, `.only` or `.fixme` added to a test file; a line with `tolerance`, `threshold`, `retries`, `budget`, `cap` or `maxDiffPixels` added or removed in a file that is not Markdown (any changed line of a file named for budgets, thresholds, tolerances or caps).
 A file whose patch GitHub leaves out (binary or very large) counts for its size only.
+A project can set `review.policy.declarationPaths` to glob patterns (Node's `path.posix.matchesGlob`, relative, with no `.` or `..` part and none that matches every path) for paths whose files are per-change declarations: a file a pull request adds there as its own, such as a budget it declares for the project's own checks to police.
+A file there (and, when renamed, at its old name too) counts as a limit changed only by the lines it removes, so a new declaration file, or a declaration added to one, is not a weakened limit, while an edited or removed limit line, or a removed declaration file, still is.
+Without the setting no path is a declaration path and the rule is as above.
 The reasons list what made the tier, in words and counts, never in file names.
 
 A tier only goes up while a PR lives: a smaller later head keeps the earlier tier, with the reasons and the head that set it.
 The tier is read from the PR's own file list, so it needs only the head and its labels.
+
+A [delta review](#delta-reviews)'s tier is judged on the delta instead: the files and lines of its diff, the path rule over the delta's paths (with no head, so the single-file project-file shortcut never lowers it) and the labels (`tierOfDelta` in `review-tier-read.ts`).
+It is recorded with `from`, the approved head the delta starts at, and neither raises nor is raised by the whole PR's tier, so a later delta with no limit change is not deep because an earlier head changed a limit.
+`crewmill review` records it for a gate whose request is a delta review, and the session start, which decides the scope again, records the tier of the scope it gives: the delta's own for a delta review, and the whole PR's when the row held a delta's tier but the review is a full one or a delta from another head.
+A delta whose diff could not be read keeps the whole PR's tier.
 
 - The `review-tier` collector (`collectors/review-tier.ts`) records `reviewTier` (`tier`, `reasons`, `head`) on each open `pr:` subject.
   It reads a head's files once, at most 8 new heads a pass, keeps them in `review-tier-cache.json`, and applies the labels on every pass, so a label raises the tier with no further read.
@@ -428,7 +436,7 @@ The tier is read from the PR's own file list, so it needs only the head and its 
   A head it cannot read is tried again after 15 minutes and shows on every pass, retry wait included, in the collector's heartbeat as `review tier: N of M open heads have no tier (their reads failed)`; a G6 label alone still makes the PR deep.
   A head that moved is read again next pass, behind the heads never read.
   A PR in a train keeps its cache and is not read.
-- Every review row in `review-sessions.json` carries `tier`, the highest tier the PR had when the request was made (from its files, its labels, earlier rows and the ledger).
+- Every review row in `review-sessions.json` carries `tier`: for a full review the highest tier the PR had when the request was made (from its files, its labels, earlier full-review rows and the ledger), and for a delta review the delta's own.
   A request that makes no new row reads no tier, and one is never held back by a tier it could not read, and the overdue-review pass of `crewmill watch --notify` records the ledger's tier with no file read.
 - `crewmill cost reviews` ends with product PR review sessions (the factory repository's own are left out) and landed product PRs by tier.
 - `crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]` runs the rules over the PRs merged into main in those days, from the product checkout's history and one `gh pr list` read, and prints the shares.
@@ -436,6 +444,7 @@ The tier is read from the PR's own file list, so it needs only the head and its 
   A change to what counts as an assertion, a skip or a limit line needs the replay run again and the fixture rewritten; a change to a threshold or to how the facts combine only needs the test's shares checked.
 
 Bump `REVIEW_TIER_RULE` in `collectors/review-tier.ts` when a rule changes, so each open head is read again once.
+The cache is also keyed by the review policy, so a change to it, `declarationPaths` included, reads each open head again once with no bump.
 
 ### Escapes per landed pull request
 

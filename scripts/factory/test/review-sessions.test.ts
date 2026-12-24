@@ -1285,6 +1285,68 @@ test('a delta review whose merge of the base conflicted names the conflicted pat
   expect(evidence.diffMayBeIncomplete).toBe(true);
 });
 
+test('a delta review is tiered on its delta: a push with no limit change after an earlier head changed one is light, and a start that reviews the whole pull request again takes its tier', () => {
+  const f = approvedThenPushed('scripts/factory/status.ts');
+  // The whole pull request added a limit file's line at its first head, and
+  // the push since the approval edits only an ordinary line.
+  f.controls.tierFiles = [
+    {
+      filename: 'scripts/factory/test/budgets/caps.json',
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -0,0 +1 @@\n+  "aggregate": 98433,',
+    },
+    {
+      filename: 'scripts/factory/status.ts',
+      additions: 1,
+      deletions: 1,
+      patch: '@@ -1 +1 @@\n-b\n+the fix since the approval',
+    },
+  ];
+  const whole = {
+    tier: 3,
+    reasons: [
+      'assertions weakened: a tolerance, threshold, retries, budget or cap line changed in 1 file',
+    ],
+    head: NEXT,
+  };
+  const own = {
+    tier: 1,
+    reasons: ['2 changed lines in 1 files, nothing guarded'],
+    head: NEXT,
+    from: HEAD,
+  };
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  const asked = () => readReviews(f.paths).find((one) => one.head === NEXT)!;
+  expect(asked().scope?.kind).toBe('delta');
+  expect(asked().tier).toEqual(own);
+  // The whole pull request's tier is still the limit change's, and the
+  // delta's lower tier does not hold it down.
+  expect(requestTier(f.paths, f.run, FACTORY.repo, 42, NEXT, [], true)).toEqual(
+    whole,
+  );
+
+  f.jobPass();
+  expect(asked()).toMatchObject({ status: 'active', tier: own });
+
+  // Asked again, and the delta can no longer be read when the session
+  // starts: the review is a full one, so the row takes the whole pull
+  // request's tier, not the delta's it was asked with.
+  const g = approvedThenPushed('scripts/factory/status.ts');
+  g.controls.tierFiles = f.controls.tierFiles;
+  expect(g.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  expect(readReviews(g.paths).find((one) => one.head === NEXT)!.tier).toEqual(
+    own,
+  );
+  g.controls.deltas = {};
+  g.jobPass();
+  expect(readReviews(g.paths).find((one) => one.head === NEXT)).toMatchObject({
+    status: 'active',
+    scope: { kind: 'full', from: HEAD },
+    tier: whole,
+  });
+});
+
 test('a review row whose stored scope does not read keeps its place, and its start decides the scope again', () => {
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
