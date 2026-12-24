@@ -15,6 +15,21 @@
 //                   the owner once per head what is missing.
 // A ready (non-draft) pull request's review is still the review-ready pass's
 // (review-request.ts); this pass records its state and does not act on it.
+//
+// Build step 4 acts on an approved pull request once its state outlives its
+// limit (STATE_LIMIT_MIN), with the head unmoved:
+//   approved-dirty    approved and conflicting with the base, a conflict
+//                     dequeue included: its live builder owner gets "merge
+//                     the base" with the conflicting paths, once per head.
+//                     A gone owner's, or the lead's own, goes to a seat
+//                     through the hand-off passes (pr-recovery.ts,
+//                     seat-handoff.ts). After the merge, a clean one carries
+//                     the approvals, and otherwise the review passes move the
+//                     Self-check head line over the base merges (rule 1) and
+//                     ask the scoped re-review.
+//   approved-waiting  an approved draft with green checks whose owner
+//                     session is gone or is the lead: the factory marks it
+//                     ready, the owner's own landing step.
 // The other states are recorded with their clock for the later build steps.
 //
 // Facts first, records second: every action is recorded before it is taken,
@@ -24,13 +39,18 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checksWait } from './check-request.ts';
+import { pendingFoldIns } from './fold-in-hold.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
+import { inspectDraftMerge } from './pr-conflict-paths.ts';
+import { sessionGone } from './pr-recovery-state.ts';
+import { priorityPull } from './priority-labels.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
   isLandingBase,
+  PRODUCT,
   PRODUCT_REPO,
   REVIEW_POLICY,
   sharedRepository,
@@ -60,8 +80,10 @@ import {
   type ReviewActivity,
   type Reviewer,
 } from './review-request.ts';
-import type { Runner } from './runner.ts';
+import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
+import { pullHeldByDecision } from './task-idle.ts';
+import { issuesNamedBy } from './task-runner.ts';
 
 /** The states of the design's table, and `working` for a head that is its owner's with nothing due. */
 export const MOVER_STATES = [
@@ -90,6 +112,16 @@ export const ASK_RETRY_MS = 10 * 60_000;
 export const ASK_ATTEMPTS = 3;
 /** At most this many pull requests are read from GitHub in one pass. */
 export const MOVER_READS = 10;
+/**
+ * How long a state waits on an unmoved head before the factory acts, in
+ * minutes, for a normal and a priority pull request (the design's table).
+ */
+export const STATE_LIMIT_MIN = {
+  'approved-dirty': { normal: 15, priority: 10 },
+  'approved-waiting': { normal: 15, priority: 5 },
+} as const;
+/** At most this many conflicting paths are named in a `merge-base` line. */
+export const MERGE_BASE_PATHS = 10;
 /** The passes and the hours the file keeps, for the request measurement (rule 4). */
 const PASSES_KEPT = 100;
 const HOURS_KEPT = 48;
@@ -99,7 +131,14 @@ const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
 const DONE = new Set(['landed', 'closed']);
 
-export type ActionKind = 'ask' | 'head-line' | 'tell';
+export type ActionKind = 'ask' | 'head-line' | 'tell' | 'merge-base' | 'ready';
+const ACTION_KINDS: readonly ActionKind[] = [
+  'ask',
+  'head-line',
+  'tell',
+  'merge-base',
+  'ready',
+];
 export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed';
 
 export interface MoverAction {
@@ -109,7 +148,10 @@ export interface MoverAction {
   result?: ActionResult;
   /** The gates it was for. */
   gates?: Reviewer[];
-  /** A `tell`'s watch lines, sent again each pass while the head is blocked. */
+  /**
+   * A `tell`'s or `merge-base`'s watch lines, given to the routes again each
+   * pass while the state lasts on this head (the routes send each once).
+   */
   lines?: string[];
 }
 
@@ -130,6 +172,10 @@ export interface MoverRecord {
   bodyAt?: string;
   /** Why the factory leaves this head alone (its base, say). */
   skip?: string;
+  /** When a merge with the base's tip last found this head clean, which the facts had not caught up with ... */
+  mergedAt?: string;
+  /** ... and how many times on this head (at most ASK_ATTEMPTS). */
+  mergedClean?: number;
   actions: MoverAction[];
 }
 
@@ -162,12 +208,9 @@ const gateList = (value: unknown): Reviewer[] | undefined =>
 function readAction(raw: unknown): MoverAction | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const { kind, at, result, gates, lines } = raw as Record<string, unknown>;
-  if (
-    (kind !== 'ask' && kind !== 'head-line' && kind !== 'tell') ||
-    !isoTime(at)
-  )
+  if (!ACTION_KINDS.includes(kind as ActionKind) || !isoTime(at))
     return undefined;
-  const action: MoverAction = { kind, at };
+  const action: MoverAction = { kind: kind as ActionKind, at };
   if (
     result === 'done' ||
     result === 'refused' ||
@@ -180,7 +223,9 @@ function readAction(raw: unknown): MoverAction | undefined {
   if (
     Array.isArray(lines) &&
     lines.every(
-      (line) => typeof line === 'string' && SELF_CHECK_LINE.test(line),
+      (line) =>
+        typeof line === 'string' &&
+        (kind === 'merge-base' ? MERGE_BASE_LINE : SELF_CHECK_LINE).test(line),
     )
   )
     action.lines = lines as string[];
@@ -220,15 +265,22 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
   )
     record.checks = { result: checks.result, at: checks.at };
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
+  if (isoTime(entry.mergedAt)) record.mergedAt = entry.mergedAt;
+  if (
+    Number.isSafeInteger(entry.mergedClean) &&
+    (entry.mergedClean as number) > 0
+  )
+    record.mergedClean = entry.mergedClean as number;
   if (typeof entry.skip === 'string' && /^[a-z-]{1,40}$/.test(entry.skip))
     record.skip = entry.skip;
-  // A tell line names its own pull request and head, or it is dropped.
+  // A line names its own pull request and head, or it is dropped.
   for (const action of record.actions)
     if (action.lines)
-      action.lines = action.lines.filter(
-        (line) =>
-          line.startsWith(`ACTION review-self-check pr:${number} `) &&
-          line.includes(`:${head} `),
+      action.lines = action.lines.filter((line) =>
+        action.kind === 'merge-base'
+          ? line.startsWith(`ACTION merge-base pr:${number} ${head}:`)
+          : line.startsWith(`ACTION review-self-check pr:${number} `) &&
+            line.includes(`:${head} `),
       );
   return record;
 }
@@ -298,6 +350,9 @@ export function readMoverFile(paths: Pick<Paths, 'root'>): {
 
 const SELF_CHECK_LINE =
   /^ACTION review-self-check pr:[1-9]\d{0,9} (?:g5|g6):[0-9a-f]{40} [a-z0-9,-]+$/;
+/** `ACTION merge-base pr:<n> <head>:<path>,<path>,... <minutes>`; no paths when none could be listed. */
+export const MERGE_BASE_LINE =
+  /^ACTION merge-base pr:[1-9]\d{0,9} [0-9a-f]{40}:(?:[\w./-]{1,200}(?:,[\w./-]{1,200}){0,9})? \d{1,6}$/;
 
 /** The latest action of this kind. */
 const lastOf = (actions: readonly MoverAction[], kind: ActionKind) =>
@@ -349,6 +404,48 @@ export function owedGates(
   });
 }
 
+/**
+ * Whether the factory may promote this draft on its verdicts: at least one
+ * gate is needed (by the gates a pass read on the head, else by the collected
+ * facts, an unread need counting), and each one's latest verdict is an
+ * approval of this very head. A carried approval, or a head no gate needs,
+ * is not enough, as auto-queue holds for the same step: the owner did not
+ * ask a review of this head, so the factory does not finish it.
+ */
+export function approvedOnHead(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  gates: readonly Reviewer[] | undefined,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): boolean {
+  const needed =
+    gates ??
+    (['g5', 'g6'] as const).filter(
+      (gate) =>
+        (gate === 'g5'
+          ? g5Needed(subject, policy)
+          : g6Needed(subject, policy)) !== false,
+    );
+  if (!needed.length) return false;
+  const reviews = currentHeadReviews(subject);
+  return needed.every((gate) => {
+    if (!Array.isArray(subject.fields.headReviews))
+      // Facts from before the collector listed each verdict: G5's own
+      // fields, when they name this head and no carry.
+      return (
+        gate === 'g5' &&
+        subject.fields.g5Verdict === 'APPROVE' &&
+        subject.fields.g5Head === subject.sha &&
+        !carriedFrom(subject, 'g5')
+      );
+    return (
+      reviews
+        .filter(({ reviewer }) => reviewer === gate.toUpperCase())
+        .sort((a, b) => a.id - b.id)
+        .at(-1)?.word === 'APPROVE'
+    );
+  });
+}
+
 export type ChecksFact = 'green' | 'red' | 'not-green' | undefined;
 
 /**
@@ -369,11 +466,16 @@ export function deriveState(
   const labels = labelsOf(subject);
   const draft = subject.fields.draft === true;
   if (labels.includes('hold')) return { state: 'held', owed: [] };
+  // Mergify's `dequeued` label, with no `queued` one since, is out of the
+  // queue whatever train the facts still name: a conflict dequeue is
+  // `approved-dirty` below.
+  const dequeued = labels.includes('dequeued') && !labels.includes('queued');
   if (
-    subject.state === 'queued' ||
-    subject.state === 'in-train' ||
-    typeof subject.fields.train === 'string' ||
-    labels.includes('queued')
+    !dequeued &&
+    (subject.state === 'queued' ||
+      subject.state === 'in-train' ||
+      typeof subject.fields.train === 'string' ||
+      labels.includes('queued'))
   )
     return { state: 'queued', owed: [] };
   if (changesOnHead(subject)) return { state: 'changes', owed: [] };
@@ -412,6 +514,30 @@ function ownerOf(
   return 'none';
 }
 
+/** A state's limit on this pull request, by its labels (STATE_LIMIT_MIN). */
+export function stateLimitMs(
+  state: keyof typeof STATE_LIMIT_MIN,
+  subject: Pick<SubjectState, 'fields'>,
+): number {
+  const limit = STATE_LIMIT_MIN[state];
+  return (
+    (priorityPull(labelsOf(subject)) ? limit.priority : limit.normal) * 60_000
+  );
+}
+
+/** The pull request reads and writes of the pass: the review-ready pass's, and marking a draft ready. */
+export interface MoverPulls extends ReadyPulls {
+  /**
+   * Mark the draft ready, after a fresh read finds it open, still a draft on
+   * this head of the project's own repository and not held; whether GitHub
+   * then reports it ready on this head.
+   */
+  markReady(number: number, head: string): boolean;
+}
+
+/** What a merge of the head with the base's tip gives: inspectDraftMerge's answer. */
+export type ConflictRead = ReturnType<typeof inspectDraftMerge>;
+
 /** What asking the owed reviews returned: `crewmill review`'s code and output. */
 export interface AskResult {
   code: number;
@@ -426,7 +552,7 @@ export interface MoverDeps {
   /** The runner every GitHub read of the pass goes through, so they are counted. */
   run: Runner;
   /** The pull request reads and writes, through the counted runner. */
-  pulls: (run: Runner) => ReadyPulls;
+  pulls: (run: Runner) => MoverPulls;
   /** Ask every owed gate of this head, as `crewmill review <pr> --head <head>` does. */
   ask: (run: Runner, number: number, head: string) => AskResult;
   /** The review queue's rows, archived ones included. */
@@ -442,6 +568,31 @@ export interface MoverDeps {
     pull: { number: number; labels: string[]; base: string },
     head: string,
   ) => Reviewer[];
+  /**
+   * Paseo's listing of sessions, read at most once a pass and only when a
+   * state needs its owner's; null when unreadable. Absent, no owner is known
+   * gone.
+   */
+  sessions?: () => readonly { id: string; status: string }[] | null;
+  /** The roster's lead session. */
+  lead?: string;
+  /** Merge the head with the base's tip; the base's ref read and a scratch merge when absent. */
+  conflicts?: (run: Runner, number: number, head: string) => ConflictRead;
+}
+
+/** The base's tip, read now, merged with the head in a scratch repository. */
+function readConflicts(
+  run: Runner,
+  number: number,
+  head: string,
+): ConflictRead {
+  const tip = json<{ object?: { sha?: unknown } }>(run, 'gh', [
+    'api',
+    `repos/${PRODUCT_REPO}/git/ref/heads/${PRODUCT.base.split('/').map(encodeURIComponent).join('/')}`,
+  ]).object?.sha;
+  return typeof tip === 'string' && SHA.test(tip)
+    ? inspectDraftMerge(run, number, tip, head)
+    : { state: 'unavailable', paths: [] };
 }
 
 /**
@@ -503,6 +654,16 @@ function pass(deps: MoverDeps): string[] {
   let reads = 0;
   let actions = 0;
   const open = new Set<string>();
+  let listing: readonly { id: string; status: string }[] | null | undefined;
+  const sessions = () => {
+    if (listing === undefined)
+      try {
+        listing = deps.sessions?.() ?? null;
+      } catch {
+        listing = null;
+      }
+    return listing;
+  };
 
   const subjects = Object.entries(deps.state.subjects)
     .flatMap(([key, subject]) => {
@@ -690,14 +851,17 @@ function pass(deps: MoverDeps): string[] {
       if (!missing.length) return askGates(asking);
       const stated = statedHead(pull.body);
       // Rule 1: the head line only, on a Self-check whose items are filled
-      // in, naming no head or one whose own change is this head's (only base
-      // merges since: the approval-carry rule). One try per head: a write
-      // that failed is the owner's to make.
+      // in, naming no head, one whose own change is this head's (the
+      // approval-carry rule), or one since which only merges of the base came
+      // (a conflict resolution included, which the re-review then sees). One
+      // try per head: a write that failed is the owner's to make.
       if (
         missing.every(isHeadLineItem) &&
         !lastOf(record.actions, 'head-line') &&
         (stated === undefined ||
-          (stated !== null && pulls.samePatch(stated, head)))
+          (stated !== null &&
+            (pulls.samePatch(stated, head) ||
+              pulls.baseMergesOnly(stated, head))))
       ) {
         const repair = remember({ kind: 'head-line', at, gates: asking });
         const body = withHeadLine(pull.body, head);
@@ -736,6 +900,146 @@ function pass(deps: MoverDeps): string[] {
       );
     };
 
+    /**
+     * Whether the owner session is gone (closed, stopped or no longer
+     * listed) or is the lead's: undefined while the listing is unreadable,
+     * false for an owner that is live or no session marker at all.
+     */
+    const ownerAway = (): boolean | undefined => {
+      const owner = subject.fields.owner;
+      if (typeof owner !== 'string' || !SESSION.test(owner)) return false;
+      if (deps.lead !== undefined && owner === deps.lead) return true;
+      if (!deps.sessions) return false;
+      const listed = sessions();
+      if (!listed) return undefined;
+      const found = listed.find(({ id }) => id === owner);
+      return !found || sessionGone(found.status);
+    };
+    const due = (state: keyof typeof STATE_LIMIT_MIN) =>
+      record.state === state &&
+      now - Date.parse(record.since) >= stateLimitMs(state, subject);
+
+    /**
+     * Build step 4 on an approved head that conflicts with the base: past
+     * the limit, its live owner gets "merge the base" with the conflicting
+     * paths, once per head. A gone owner's, or the lead's own, is the
+     * hand-off passes' to give a seat (pr-recovery.ts, seat-handoff.ts).
+     */
+    const mergeBase = () => {
+      if (
+        !due('approved-dirty') ||
+        lastOf(record.actions, 'merge-base') ||
+        (record.mergedAt &&
+          now - Date.parse(record.mergedAt) < CHECKS_RECHECK_MS) ||
+        // GitHub and the scratch merge can disagree for good (rename
+        // detection, say): the owner had pr-conflict, so the pass stops.
+        (record.mergedClean ?? 0) >= ASK_ATTEMPTS ||
+        ownerAway() !== false ||
+        reads >= MOVER_READS
+      )
+        return;
+      reads += 1;
+      const pull = pulls.read(pr);
+      if (!pull || pull.head !== head) return;
+      // A release branch takes its own base, not the main one.
+      if (pull.base !== PRODUCT.base) {
+        record.skip = 'base';
+        return;
+      }
+      let merge: ConflictRead;
+      try {
+        merge = (deps.conflicts ?? readConflicts)(run, pr, head);
+      } catch {
+        merge = { state: 'unavailable', paths: [] };
+      }
+      // The facts lag GitHub: a head that now merges cleanly is tried again
+      // later, and leaves the state once the collector sees it.
+      if (merge.state === 'clean') {
+        record.mergedAt = at;
+        record.mergedClean = (record.mergedClean ?? 0) + 1;
+        return;
+      }
+      const files = [...new Set(merge.paths)]
+        .filter((path) => /^[\w./-]{1,200}$/.test(path))
+        .slice(0, MERGE_BASE_PATHS);
+      const minutes = Math.floor((now - Date.parse(record.since)) / 60_000);
+      remember({
+        kind: 'merge-base',
+        at,
+        result: 'done',
+        lines: [
+          `ACTION merge-base pr:${number} ${head}:${files.join(',')} ${minutes}`,
+        ],
+      });
+      deps.out(
+        `pr-mover: told the owner of ${PRODUCT_REPO}#${number} to merge ${PRODUCT.base} at ${head}${files.length ? ` (${files.join(', ')})` : ''}`,
+      );
+    };
+
+    /**
+     * Build step 4 on an approved draft with green checks: past the limit,
+     * with its owner gone or the lead, the factory takes the owner's landing
+     * step and marks it ready. A failure that may pass is tried again after
+     * ASK_RETRY_MS, at most ASK_ATTEMPTS times on a head.
+     */
+    const markReady = () => {
+      if (subject.fields.draft !== true || record.skip !== undefined) return;
+      // An approved draft whose checks this pass has not seen green: read
+      // them, only for one the factory would mark ready.
+      if (
+        record.state === 'working' &&
+        !owedGates(subject, record.gates, policy).length &&
+        approvedOnHead(subject, record.gates, policy) &&
+        now - Date.parse(record.headSince) >= SETTLE_MS &&
+        ownerAway() === true &&
+        green()
+      )
+        derive();
+      const tried = record.actions.filter((one) => one.kind === 'ready');
+      const last = tried.at(-1);
+      if (
+        !due('approved-waiting') ||
+        !approvedOnHead(subject, record.gates, policy) ||
+        (last &&
+          (last.result !== 'error' ||
+            tried.length >= ASK_ATTEMPTS ||
+            now - Date.parse(last.at) < ASK_RETRY_MS)) ||
+        // An approval that lists fold-in items waits for the owner's push,
+        // or a seat's (fold-in-hold.ts).
+        pendingFoldIns(currentHeadReviews(subject), head).length ||
+        ownerAway() !== true ||
+        pullHeldByDecision(
+          PRODUCT_REPO,
+          pr,
+          new Set(issuesNamedBy(subject)),
+          deps.state,
+        ) ||
+        reads >= MOVER_READS
+      )
+        return;
+      reads += 1;
+      const pull = pulls.read(pr);
+      if (!pull || pull.head !== head) return;
+      if (!isLandingBase(pull.base)) {
+        record.skip = 'base';
+        return;
+      }
+      const ready = remember({ kind: 'ready', at });
+      let marked = false;
+      try {
+        marked = pulls.markReady(pr, head);
+      } catch {
+        // A failed write is tried again later.
+      }
+      ready.result = marked ? 'done' : 'error';
+      save();
+      deps.out(
+        marked
+          ? `pr-mover: marked ${PRODUCT_REPO}#${number} ready at ${head}: approved and green, its owner gone or the lead`
+          : `pr-mover: could not mark ${PRODUCT_REPO}#${number} ready at ${head}`,
+      );
+    };
+
     derive();
     // Build step 1 acts only on a draft: a ready pull request's review is the
     // review-ready pass's (review-request.ts).
@@ -751,6 +1055,12 @@ function pass(deps: MoverDeps): string[] {
     }
     if (record.state === 'review-blocked')
       lines.push(...(tellAction()?.lines ?? []));
+    if (record.skip === undefined) {
+      mergeBase();
+      markReady();
+    }
+    if (record.state === 'approved-dirty')
+      lines.push(...(lastOf(record.actions, 'merge-base')?.lines ?? []));
   }
 
   for (const number of Object.keys(file.prs))

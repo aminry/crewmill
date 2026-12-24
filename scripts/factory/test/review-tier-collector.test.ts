@@ -436,11 +436,13 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
     {
       green = true,
       same = true,
+      merges = false,
       labels = [],
       age = 12,
     }: {
       green?: boolean;
       same?: boolean;
+      merges?: boolean;
       labels?: string[];
       age?: number;
     } = {},
@@ -466,6 +468,7 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
         },
         green: () => green,
         samePatch: () => same,
+        baseMergesOnly: () => merges,
       },
     );
     return { left, bodies, rows: readReviews(paths) };
@@ -582,6 +585,7 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
       write: () => false,
       green: () => green,
       samePatch: () => true,
+      baseMergesOnly: () => false,
     };
     const ask = (age: number) =>
       queueOverdueReviews(
@@ -616,6 +620,21 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
     expect(moved.left).toEqual([
       `ACTION review-self-check pr:5 g5:${sha('a')} head-line`,
     ]);
+  });
+
+  test('a stale head line with only base merges since is written, a conflict resolution included, then the review is asked', () => {
+    // Rule 1 of the pull request mover (issue 3): an approved head that
+    // conflicted with the base gets its scoped re-review asked by the
+    // factory once its owner merged the base, whatever the merge resolved.
+    const merged = run(complete(sha('b')), true, {
+      same: false,
+      merges: true,
+    });
+    expect(merged.bodies).toEqual([complete(sha('a'))]);
+    expect(merged.rows).toMatchObject([
+      { number: 5, reviewer: 'g5', head: sha('a') },
+    ]);
+    expect(merged.left).toEqual([]);
   });
 
   test('a head line naming no full head is not written', () => {
@@ -658,6 +677,7 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
           calls.same++;
           return true;
         },
+        baseMergesOnly: () => false,
       },
     );
     return { left, calls };
@@ -824,6 +844,7 @@ describe('a ready head the owner did not ask a review for (owner, 2026-12-22)', 
         },
         green: () => true,
         samePatch: () => true,
+        baseMergesOnly: () => false,
       },
     );
     expect(left).toEqual([]);

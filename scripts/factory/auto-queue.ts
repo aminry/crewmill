@@ -263,7 +263,11 @@ function latestDequeueLabel(run: Runner, number: number): number | undefined {
   }, undefined);
 }
 
-function markReady(
+/**
+ * Mark a draft ready for review, confirmed on this exact head. Auto-queue and
+ * the pull request mover (pr-mover.ts, `approved-waiting`) both take this step.
+ */
+export function markReady(
   run: Runner,
   pull: QueuePull,
   number: number,
