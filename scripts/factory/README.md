@@ -44,7 +44,7 @@ crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, wri
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill dependency-notices
-crewmill doctor                   list registered owner passkey fingerprints from origin/main, report unverified owner resolves in events.jsonl, and alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+crewmill doctor                   run every setup step's detect and verify, changing nothing: the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 crewmill fleet-install [off|dry|on]
 crewmill fleet-tick
@@ -90,6 +90,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -889,6 +890,30 @@ The owner can answer routine decisions in the desk session or with a passkey on 
 Approval-class decisions are answered in the desk session.
 The factory sends the resolution and optional note to the live session that opened the ask and tells the desk.
 The dashboard labels answers recorded by the desk as relayed and unverified.
+
+## Setup steps (`crewmill setup`) and the doctor (`crewmill doctor`)
+
+Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
+Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
+`detect`, `plan` and `verify` change nothing: the engine gives them a runner that refuses a GitHub, launchd or Git write, and a `perform` that refuses every change.
+A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments, or a `manual` change a person makes.
+The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
+After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.
+
+`crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
+It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
+`--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+`--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
+`--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
+Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
+A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
+A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
+
+`crewmill doctor` runs every step's `detect` and `verify` and nothing else, so any role may run it.
+The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
+It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
+
+To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
 
 ## Installing
 
