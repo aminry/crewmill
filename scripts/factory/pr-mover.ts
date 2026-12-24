@@ -1181,8 +1181,11 @@ function pass(deps: MoverDeps): string[] {
       }
       const what = fixWhat(cause);
       const url = `https://github.com/${PRODUCT_REPO}/pull/${number}`;
-      /** Hand the fix to a seat: from `from`, a live owner past its deadline. */
-      const hand = (from?: string) => {
+      /** Hand the fix to a seat: from `from`, a live owner past its deadline (`why`) or silent. */
+      const hand = (
+        from?: string,
+        why = 'its deadline passed with no push',
+      ) => {
         const tries = mine('handoff');
         const last = tries.at(-1);
         // A try that failed, or never finished (the pass stopped), is made
@@ -1245,7 +1248,7 @@ function pass(deps: MoverDeps): string[] {
           from &&
           !route.tellOwner(
             from,
-            `STOP: ${url} at ${head} goes to another builder seat to ${what}, since its deadline passed with no push. Do not push to ${branch} from now on: the factory releases your claim on its issue for that seat. End your turn.`,
+            `STOP: ${url} at ${head} goes to another builder seat to ${what}, since ${why}. Do not push to ${branch} from now on: the factory releases your claim on its issue for that seat. End your turn.`,
           )
         ) {
           action.result = 'error';
@@ -1294,8 +1297,13 @@ function pass(deps: MoverDeps): string[] {
       // A live owner: its time, a deadline, then a seat. A seat that took a
       // fix over on this head gets its deadline at once. An owner the
       // check-in found silent (woken and no reply) has had its chance: its
-      // fix goes on as at a passed deadline.
-      if (!silentOwners(route).has(owner!)) {
+      // fix goes on as at a passed deadline. One in a turn now is at work, as
+      // the check-in itself holds (it clears the mark on its next tick), so
+      // it gets the normal wait.
+      const silent =
+        silentOwners(route).has(owner!) &&
+        listed.find(({ id }) => id === owner)?.status !== 'running';
+      if (!silent) {
         const passed = deadlineDue(owner!, handed !== undefined);
         if (!passed) return;
       }
@@ -1303,7 +1311,7 @@ function pass(deps: MoverDeps): string[] {
       if (!issues.length) return toLead('no-issue');
       if (!idleSeats(deps.state, listed, issues).length)
         return toLead('no-seat');
-      hand(owner);
+      hand(owner, silent ? 'it stayed silent after its check-in' : undefined);
     };
 
     /**

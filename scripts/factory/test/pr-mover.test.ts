@@ -809,14 +809,25 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     expect(r.log).toEqual(['recover']);
   });
 
-  test('a live owner the check-in found silent is past its deadline already: its fix goes to a seat at once', () => {
+  test('a live owner the check-in found silent is past its deadline already, unless it is in a turn now: its fix goes to a seat at once', () => {
     const t = world();
     issue();
     pull();
-    const r = routed(t);
+    // In a turn (the verdict woke it): at work, whatever the check-in's
+    // mark says until its next tick, so the normal wait and deadline.
+    const r = routed(t, [listed(OWNER, 'platform', 'running')]);
     t.route = { ...t.route!, silent: () => new Set([OWNER]) };
     expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions).toEqual([]);
+    // Idle again with the mark: taken over at once, for that reason.
+    r.listing = [listed(OWNER, 'platform')];
+    clock += MINUTE;
+    expect(t.pass()).toEqual([]);
     expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(r.messages[0]).toContain(
+      'goes to another builder seat to fix the G5 CHANGES, since it stayed silent after its check-in. Do not push',
+    );
     expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
   });
 
@@ -1884,6 +1895,7 @@ describe('through the real watch tick on the example project', () => {
       shared = false,
       readChecks = false,
       issues = [],
+      status = 'running',
       replies: more = {},
       product: prepare,
     }: {
@@ -1891,6 +1903,8 @@ describe('through the real watch tick on the example project', () => {
       readChecks?: boolean;
       /** Open issues of the Platform area, as the backlog collector has them. */
       issues?: number[];
+      /** The Platform owner's status in Paseo's listing. */
+      status?: string;
       /** More of GitHub's answers, by path. */
       replies?: Record<string, unknown>;
       /** Prepare the product checkout, returning more of GitHub's answers. */
@@ -2091,7 +2105,7 @@ const args = process.argv.slice(2);
 if (args[0] === 'ls') {
   process.stdout.write(JSON.stringify([
     { id: ${JSON.stringify(LEAD)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)} } },
-    { id: ${JSON.stringify(PLATFORM)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
+    { id: ${JSON.stringify(PLATFORM)}, status: ${JSON.stringify(status)}, labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
   ]));
 } else if (args[0] === 'send') {
   fs.appendFileSync(${JSON.stringify(sends)}, args[1] + ' ' + args[2] + '\\n');
@@ -2236,7 +2250,8 @@ if (args[0] === 'ls') {
             },
           },
         ],
-        { issues: [5] },
+        // A silent owner is idle: one in a turn is at work.
+        { issues: [5], status: silent ? 'idle' : 'running' },
       );
       if (silent)
         // The check-in's record of its owner: woken, and silent since.
@@ -2264,7 +2279,7 @@ if (args[0] === 'ls') {
       const sends = t.read('paseo-sends.log').trim().split('\n');
       expect(sends).toHaveLength(1);
       expect(sends[0]).toContain(
-        `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES`,
+        `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES, since ${silent ? 'it stayed silent after its check-in' : 'its deadline passed with no push'}.`,
       );
       const issue = current(t.home).subjects['issue:5']!;
       expect(issue.fields.pr_recovery).toEqual({
