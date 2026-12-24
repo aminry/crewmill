@@ -2078,7 +2078,7 @@ release();`,
   test('a pulls run does not start while a queue run has the turn, and a later pass runs it', async () => {
     switchOn();
     world.pulls = [pull()];
-    const holder = await holdTurn('queue', 1000);
+    const holder = await holdTurn('queue', 3000);
     const first = pass();
     expect(testRuns()).toHaveLength(0);
     expect(running()).toHaveLength(0);
@@ -2109,16 +2109,29 @@ release();`,
     expect(testRuns()).toHaveLength(2);
   });
 
-  test('a queue run that waited its time for the turn runs nothing and waits for a later tick', () => {
+  test('a queue run that waited its time for the turn runs nothing and ends its pass for a later tick', () => {
     switchOn();
-    world.pulls = [queueDraft(), pull({ number: 7, headRefOid: sha('7') })];
+    world.pulls = [
+      queueDraft(),
+      pull({
+        number: 31,
+        headRefOid: sha('3'),
+        headRefName: 'mergify/merge-queue/def',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(8),
+      }),
+      pull({ number: 7, headRefOid: sha('7') }),
+      pull({ number: 8, headRefOid: sha('8') }),
+    ];
     const release = holdOther(TURN_LOCK);
     const { lines } = pass(true, targets, undefined, 'queue', 50);
     expect(testRuns()).toHaveLength(0);
     expect(running()).toHaveLength(0);
-    expect(lines).toContain(
+    // One wait: the later draft does not wait again, nor run before this one.
+    expect(lines.filter((line) => line.includes('has the turn'))).toEqual([
       `contract-runs: queue:30 at ${HEAD.slice(0, 8)}: Contract: project 1 waits, another contract run still has the turn`,
-    );
+    ]);
     // It let go of its claim: a queue run no longer waiting holds off no
     // pulls run.
     takeLock(join(root, QUEUE_NEXT_LOCK), { timeoutMs: 1 })();
@@ -2127,6 +2140,49 @@ release();`,
     pass(true, targets, undefined, 'queue');
     expect(testRuns()).toHaveLength(1);
   });
+
+  test('a queue run waiting for the turn keeps its claim on it, so no pulls run gets in first', async () => {
+    const release = holdOther(TURN_LOCK);
+    const got = join(root, 'queue-got-turn');
+    const waiter = spawn(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        `import { takeTurn } from ${JSON.stringify(contractModule)};
+import { writeFileSync } from 'node:fs';
+const release = takeTurn(${JSON.stringify(root)}, 'queue', { waitMs: 20000 });
+if (!release) process.exit(3);
+writeFileSync(${JSON.stringify(got)}, '');
+release();`,
+      ],
+      { stdio: 'ignore', env: process.env },
+    );
+    const done = new Promise<number | null>((resolve) =>
+      waiter.on('exit', (code) => resolve(code)),
+    );
+    const claim = join(root, QUEUE_NEXT_LOCK, 'owner');
+    const claimant = () => {
+      try {
+        return (JSON.parse(readFileSync(claim, 'utf8')) as { pid: number }).pid;
+      } catch {
+        return undefined;
+      }
+    };
+    const deadline = Date.now() + 15_000;
+    while (claimant() !== waiter.pid && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    // The claim names the waiting queue run, and a pulls run is refused.
+    expect(claimant()).toBe(waiter.pid);
+    expect(existsSync(got)).toBe(false);
+    expect(takeTurn(root, 'pulls')).toBeNull();
+    release();
+    expect(await done).toBe(0);
+    expect(existsSync(got)).toBe(true);
+    takeTurn(root, 'pulls')!();
+  }, 30_000);
 
   test('a pulls run never waits for the turn, and a queue run takes it once free', () => {
     const release = holdOther(TURN_LOCK);

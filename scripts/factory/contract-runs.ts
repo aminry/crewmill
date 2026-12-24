@@ -1075,21 +1075,25 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         stopped = true;
         return record;
       }
+      if (!release) {
+        // The pass ends: a later draft waiting again would run before this
+        // one, from a list read long before.
+        out(
+          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, another contract run still has the turn`,
+        );
+        save();
+        stopped = true;
+        return record;
+      }
       let outcome: Outcome;
-      if (!release)
-        outcome = {
-          state: 'waiting',
-          reason: 'another contract run still has the turn',
-        };
-      else
-        try {
-          startedHeads.add(item.head);
-          post(target.context, 'running');
-          save();
-          outcome = runOne(deps, item, target, pairs[target.context] ?? '');
-        } finally {
-          release();
-        }
+      try {
+        startedHeads.add(item.head);
+        post(target.context, 'running');
+        save();
+        outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+      } finally {
+        release();
+      }
       if (outcome.state === 'waiting') {
         out(
           `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, ${outcome.reason}`,
@@ -1605,7 +1609,7 @@ export function lockedPass(
  * - TURN_LOCK is held for the whole of one run (runOne).
  * - A queue run claims the next turn first (QUEUE_NEXT_LOCK) and keeps the
  *   claim while it waits for a run in flight to end, up to
- *   QUEUE_TURN_WAIT_MS; then it waits for a later tick.
+ *   QUEUE_TURN_WAIT_MS; then its pass ends and a later tick tries again.
  * - A pulls run starts only when it can take both at once, never waiting:
  *   while a queue run waits or runs, the pulls pass stops and the next pass
  *   goes on. So a queue draft waits for at most the one run in flight.
