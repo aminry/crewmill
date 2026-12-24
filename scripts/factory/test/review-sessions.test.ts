@@ -3523,6 +3523,26 @@ test('a start that fails after reading its pull request tells the builder that a
   expect(f.launches).toEqual([]);
 });
 
+test('a start that failed once over an hour ago is not given up on its next failure', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.controls.broken.add(42);
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  // It then waits behind a full gate for more than the give-up window.
+  for (let minutes = 0; minutes < 70; minutes += 5) {
+    f.advance(5);
+    f.jobPass({ reviewLimits: { g5: 1, g6: 0 } });
+  }
+  expect(readReviews(f.paths)[0]).toMatchObject({ startFailures: 1 });
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'queued',
+    startFailures: 2,
+  });
+  expect(readReviews(f.paths)[0]?.unstarted).toBeUndefined();
+});
+
 test('a start that fails once it is starting counts its one launch, and a start that gets that far clears the failures before it', () => {
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
