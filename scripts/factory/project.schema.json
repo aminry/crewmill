@@ -798,6 +798,20 @@
             "guardedPathsFloor": {
               "type": "boolean"
             },
+            "delta": {
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/slug" },
+              "additionalProperties": {
+                "type": "boolean"
+              }
+            },
+            "defaultRisk": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/slug"
+              }
+            },
             "classes": {
               "type": "array",
               "items": {
@@ -815,6 +829,13 @@
                     }
                   },
                   "gates": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/$defs/slug"
+                    }
+                  },
+                  "risk": {
                     "type": "array",
                     "uniqueItems": true,
                     "items": {

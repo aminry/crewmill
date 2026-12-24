@@ -1220,14 +1220,18 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     ],
   });
 
+  // Delta reviews: off for G5, and settings and unmatched paths a risk tier for G6.
   const crewmillPolicy = {
     maxRounds: 2,
     default: ['g6'],
+    delta: { g5: false },
+    defaultRisk: ['g6'],
     classes: [
       {
         name: 'settings',
         paths: [{ source: '^\\.factory/', flags: '' }],
         gates: [],
+        risk: ['g6'],
       },
       {
         name: 'docs',
@@ -1301,6 +1305,11 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
         g6Max: REVIEW_POLICY.maxRoundsFor('g6'),
         g5InDefault: FACTORY.reviewers[0].inDefault,
         g6InDefault: FACTORY.reviewers[1].inDefault,
+        g5Delta: REVIEW_POLICY.deltaReviews('g5'),
+        g6Delta: REVIEW_POLICY.deltaReviews('g6'),
+        settingsRisk: REVIEW_POLICY.riskFor('g6', '.factory/project.yml') !== undefined,
+        codeRisk: REVIEW_POLICY.riskFor('g6', 'scripts/factory/a.ts') !== undefined,
+        unmatchedRisk: REVIEW_POLICY.riskFor('g6', 'package.json') !== undefined,
       }));
     `,
   ]);
@@ -1317,6 +1326,11 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     g6Max: 2,
     g5InDefault: false,
     g6InDefault: true,
+    g5Delta: false,
+    g6Delta: true,
+    settingsRisk: true,
+    codeRisk: false,
+    unmatchedRisk: true,
   });
 
   // Reset single watch route kind, then reset all three overrides via null.
@@ -1374,6 +1388,30 @@ test.each([
     reviewPolicy: {
       maxRounds: 0,
       default: ['g6'],
+      classes: [],
+    },
+  },
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      delta: { g7: false },
+      classes: [],
+    },
+  },
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      delta: { g6: 'off' },
+      classes: [],
+    },
+  },
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      defaultRisk: ['g7'],
       classes: [],
     },
   },

@@ -30,7 +30,6 @@ TEST_POLICY = {
         entry("word", "zorkle"),
         entry("prefix", "ww"),
     ],
-    "retiredNames": {"flags": "i", "parts": ["soft", "ware[ _-]?factory"]},
 }
 
 
@@ -116,28 +115,19 @@ class ProjectNameCheck(unittest.TestCase):
             self.assertIn(f"caught.txt':{number}\n", result.stdout)
         self.assertNotIn("kept.txt", result.stdout)
 
-    def test_the_retired_product_name_fails_outside_its_data_file(self):
+    def test_the_phrase_software_factory_passes(self):
         spellings = [
-            b"soft" + b"ware-factory",
-            b"Soft" + b"ware Factory",
-            b"soft" + b"ware factory",
-            b"SOFT" + b"WARE_FACTORY_REPO",
-            b"io.github.acme.soft" + b"warefactory.",
+            b"Crewmill: an AI software factory for your repository",
+            b"software-factory",
+            b"Software Factory",
+            b"SOFTWARE_FACTORY_REPO",
         ]
         (self.repo / "names.txt").write_bytes(b"\n".join(spellings))
-        data = self.repo / "scripts/factory/retired-names.sh"
-        data.parent.mkdir(parents=True)
-        data.write_bytes(b"\n".join(spellings))
         self.commit()
-        result = self.scan()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        for number in range(1, len(spellings) + 1):
-            self.assertIn(f"names.txt':{number}\n", result.stdout)
-        self.assertNotIn("retired-names.sh", result.stdout)
-        (self.repo / "names.txt").write_bytes(b"a factory of software\n")
-        self.commit()
-        result = self.scan()
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for policy in [TEST_POLICY, json.loads(POLICY.read_text(encoding="utf-8"))]:
+            self.policy.write_text(json.dumps(policy), encoding="utf-8")
+            result = self.scan()
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
     def test_the_data_file_still_may_not_name_a_project(self):
         data = self.repo / "scripts/factory/retired-names.sh"
@@ -177,7 +167,7 @@ class ProjectNameCheck(unittest.TestCase):
 
     def test_the_shipped_policy_spells_out_no_name(self):
         shipped = json.loads(POLICY.read_text(encoding="utf-8"))
-        self.assertEqual(sorted(shipped), ["comment", "names", "retiredNames", "salt"])
+        self.assertEqual(sorted(shipped), ["comment", "names", "salt"])
         for item in shipped["names"]:
             self.assertEqual(sorted(item), ["hash", "kind", "length"])
         self.policy.write_text(POLICY.read_text(encoding="utf-8"), encoding="utf-8")

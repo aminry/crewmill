@@ -78,13 +78,18 @@ test('a short name is found only on its own, in its own case', () => {
     expect(matches(text), text).toEqual([]);
 });
 
-test('the retired product name is found as before', () => {
-  expect(matches('soft' + 'ware factory')).toHaveLength(1);
-  expect(matches('SOFT' + 'WARE_FACTORY_REPO')).toHaveLength(1);
-  expect(matches('a factory of software')).toEqual([]);
+test('the phrase software factory passes, in the test and the shipped policy', () => {
+  for (const text of [
+    'Crewmill: an AI software factory for your repository',
+    'software-factory',
+    'SOFTWARE_FACTORY_REPO',
+  ]) {
+    expect(matches(text), text).toEqual([]);
+    expect(policyMatches(text, SHIPPED_POLICY), text).toEqual([]);
+  }
 });
 
-test('a policy without a salt, names or retired names, or with a malformed entry, fails', () => {
+test('a policy without a salt or names, or with a malformed entry, fails', () => {
   const good = testPolicyFile();
   const broken: [Partial<NamePolicyFile>, string][] = [
     [{ ...good, salt: '' }, 'no salt'],
@@ -100,7 +105,6 @@ test('a policy without a salt, names or retired names, or with a malformed entry
       },
       'malformed entry',
     ],
-    [{ ...good, retiredNames: undefined }, 'no retired names'],
   ];
   for (const [file, message] of broken)
     expect(() => compileNamePolicy(file as NamePolicyFile)).toThrow(message);
@@ -111,12 +115,7 @@ test('a policy without a salt, names or retired names, or with a malformed entry
 
 test('the shipped policy keeps names only as hashes, one or more of each kind', () => {
   const file = JSON.parse(readFileSync(POLICY_FILE, 'utf8')) as NamePolicyFile;
-  expect(Object.keys(file).sort()).toEqual([
-    'comment',
-    'names',
-    'retiredNames',
-    'salt',
-  ]);
+  expect(Object.keys(file).sort()).toEqual(['comment', 'names', 'salt']);
   for (const entry of file.names)
     expect(Object.keys(entry).sort()).toEqual(['hash', 'kind', 'length']);
   expect([...SHIPPED_POLICY.kinds.keys()].sort()).toEqual([
@@ -177,7 +176,8 @@ test('check-project-names.py finds exactly the lines this module finds', () => {
     `${SHORT}\u00a0#1`,
     `\ufeff${SHORT}`,
     `\x1c${SHORT}`,
-    'soft' + 'ware-factory',
+    // The concept name passes both readers.
+    'software-factory',
     'Nothing here',
   ];
   const script = [
@@ -187,7 +187,7 @@ test('check-project-names.py finds exactly the lines this module finds', () => {
     'spec.loader.exec_module(names)',
     'policy = names.Policy(json.loads(sys.argv[2]))',
     'for line in json.loads(sys.argv[3]):',
-    '    print(int(policy.forbidden(b"x", line.encode())))',
+    '    print(int(policy.names(line.encode())))',
   ].join('\n');
   const printed = execFileSync(
     'python3',
@@ -205,6 +205,6 @@ test('check-project-names.py finds exactly the lines this module finds', () => {
     lines.map((line) => (matches(line).length ? 1 : 0)),
   );
   expect(printed.trim().split('\n').map(Number)).toEqual([
-    1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0,
+    1, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0,
   ]);
 });

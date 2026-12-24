@@ -74,6 +74,10 @@ A pull request requires the union of its changed paths' gates, and an empty set 
 When `review.policy` is absent, the default matches the legacy rule: G5 reviews every pull request in [one-review mode](scripts/factory/README.md#one-review-mode), and G6 reviews paths outside `review.exempt`.
 The factory starts a fresh reviewer session per request (`crewmill review`), and the reviewer posts a verdict comment for the exact head with `crewmill verdict`.
 A verdict covers one head; the factory carries an approval to a later head only when the pull request's own change is identical and a trusted verifier reproduces the merge.
+When an approval does not carry, the gate's next review is a delta review of only the change since the head it approved, with the earlier verdict as context, and its verdict approves the new head as any other does ([delta reviews](scripts/factory/README.md#delta-reviews)).
+The review is a full one when that change touches a path the policy puts in a risk tier for the gate (`risk` on a class, `defaultRisk` for paths no class matches), script-read Markdown or a `..` path, or when the approved head was rewritten or cannot be compared.
+For a product's G6, a path its `guarded-paths` hook guards (under the legacy rule or `guardedPathsFloor`) and a G6 label also give a full review.
+`review.policy.delta` turns delta reviews off per gate (for example `delta: { g6: false }`), and `crewmill status` shows each pending review as `delta from <sha>` or `full`.
 
 ### Landing
 
@@ -273,7 +277,7 @@ Set one of these task settings to `null` to resume using the repository default.
 `urgentFastStart` (default `true`, also configurable under `task.urgentFastStart` in `.factory/project.yml`) controls whether a free builder seat starts a ready urgent (`train-priority` or `release-critical`) issue in one tick instead of waiting for two-tick agreement.
 The patch also accepts `"watchRoutes"` to override the target (`to`: `lead`, `platform`, `log`, `owner`, `agent` or `reviewer`), repeat interval (`everyMin`: integer minutes from 1 to 525600, or `null` to never repeat while the state stays unchanged) and `once` flag for any of the factory's own watch kinds (also configurable under `watch.routes` in `.factory/project.yml`).
 Set an individual kind under `watchRoutes` to `null` to restore its default, or set `"watchRoutes": null` to restore all watch route defaults.
-The patch also accepts `"reviewPolicy"` to replace `review.policy` whole for the selected project: `maxRounds` (integer 1 to 99 rounds per gate on one PR, or `null` for no limit), `default` (strictest list of gate keys from `review.roles`), and ordered `classes` (`name`, `paths`, `gates`; first match wins).
+The patch also accepts `"reviewPolicy"` to replace `review.policy` whole for the selected project: `maxRounds` (integer 1 to 99 rounds per gate on one PR, or `null` for no limit), `default` (strictest list of gate keys from `review.roles`), ordered `classes` (`name`, `paths`, `gates` and optional `risk`; first match wins), and the optional `delta` switch per gate and `defaultRisk` list for delta reviews.
 `review.policy.guardedPathsFloor` can be set only in `.factory/project.yml`; `crewmill config apply` rejects it in `"reviewPolicy"` patches and preserves the repository setting when another `"reviewPolicy"` override is applied.
 Set `"reviewPolicy": null` to restore the repository's `review.policy` (or the legacy `review.exempt` default when absent).
 The patch also accepts `"queueGate": { "waitLimitMinutes": 60, "maxCapacityWaitMinutes": 90 }` to override the queue gate's wait limit or capacity-wait excuse bound for the selected project.
@@ -417,11 +421,15 @@ With `kind: label` the command removes the label if it is on and adds it again, 
 With `kind: dispatch` it dispatches the named workflow on the head branch with the inputs `sha` and `pr`.
 The command records the head it asked for in the factory's state and refuses a head already requested, unless a check never ran on it past the grace, when it asks again.
 It then waits up to `graceSeconds` for every `alsoRequired` and requested check to have a run on that head (a skipped or cancelled run does not count), and says which are missing if one never runs, or that it could not read them.
+A requested check with no run yet counts as running while the run holding the `alsoRequired` check (its newest run that counts) is still pending: on GitHub Actions a final gate job with `needs:` gets its check run only once its upstream jobs finish, so the command confirms such a request by the `alsoRequired` check.
+Once that run completed, a requested check that never appeared is missing, whatever other run on the head is still pending.
 
-The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, since a check run created or finished later moves no timestamp.
+The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, and any head while they are pending, since a check run created or finished later moves no timestamp.
 
 Until the head has a request and every check in `checks` passed, no review is queued for it: the factory queues none, and `crewmill review` refuses a builder's request, naming what the head waits on (the lead may still ask, and is told).
+A head on which every check in `checks` passed and no `alsoRequired` check is missing needs no request of its own: a clean merge of the base branch that reuses a green result is not sent back for one.
 A green ready head with no request is its owner's next step, not a wait on CI: `crewmill status` shows `checks not requested`, and the owner is nudged once per head after the hand-off wait for a CHANGES verdict (30 minutes, 15 for a priority pull request); a draft is not nudged while its builder works.
+The check notice of a head waits for the same result: on a workflow whose push run and requested run report through one gate job, the push run's green is not the head's green ([factory reference](scripts/factory/README.md#wait-for-the-pull-request-checks)).
 A requested head an `alsoRequired` or requested check never ran on past the grace is a stall: `crewmill status` shows `required checks missing on head` and the owner is told once.
 Neither notice goes to the lead, and one whose owner is not live waits until it is.
 

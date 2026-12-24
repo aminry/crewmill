@@ -34,6 +34,7 @@ import type { ReviewSessionSettings } from './project-types.ts';
 import { earlierVerdicts } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
+import { decideScope } from './review-scope.ts';
 import {
   pullUrgency,
   readDispatch,
@@ -45,6 +46,7 @@ import {
 } from './review-dispatch.ts';
 import {
   compactLoadedReviews,
+  forkHead,
   getReviewPull,
   occupiesSlot,
   readReviews,
@@ -321,12 +323,19 @@ function startReview(
   if (pull.state !== 'open' || head !== review.head)
     throw new Error('Unreadable review head');
 
-  const earlier = earlierVerdicts(
-    issueCommentsRest(deps.run, review.number, review.repo),
+  const comments = issueCommentsRest(deps.run, review.number, review.repo);
+  const earlier = earlierVerdicts(comments, review, reviewerLogin(review.repo));
+  // Decided again now, from the verdicts as they stand when the session
+  // starts: the scope recorded when it was asked may be missing or older.
+  const scope = decideScope(
+    deps.run,
     review,
+    pull,
+    comments,
     reviewerLogin(review.repo),
+    { fork: forkHead(review.repo, pull) },
   );
-  const prompt = reviewPrompt(deps.run, review, pull, earlier);
+  const prompt = reviewPrompt(deps.run, review, pull, earlier, scope);
   const round = earlier.length + 1;
   const root = ensureScratchRoot(deps.scratch, {
     uid: process.getuid!(),
@@ -340,6 +349,7 @@ function startReview(
   edit(review, (current, save) => {
     delete current.retryAt;
     current.round = round;
+    current.scope = scope;
     current.status = 'starting';
     current.attempts += 1;
     current.startedAt = deps.now().toISOString();
