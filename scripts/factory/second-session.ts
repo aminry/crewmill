@@ -241,8 +241,8 @@ export function sessionWait(
  * such pull request is enough and nothing else counts, since the long-task
  * check-in asks only whether the factory or CI holds the session's work
  * (issue 54). Each wait keeps its own limit and notice, so one past its limit
- * still counts here. A pull request whose facts cannot be read waits on
- * nothing. Product facts are the collected state's; a factory pull request is
+ * still counts here. A pull request whose facts cannot be read, or a factory
+ * head that conflicts with its base, waits on nothing. Product facts are the collected state's; a factory pull request is
  * read from GitHub only when no cheaper fact already answers.
  */
 export function factoryWait(
@@ -277,9 +277,12 @@ export function factoryWait(
     } catch {
       continue;
     }
-    if (facts?.labels.includes(QUEUED_LABEL))
+    // A conflicting head gets no CI run at all (GitHub runs no
+    // `pull_request` workflow on it), so a check not reported is no wait.
+    if (!facts || facts.mergeable === false) continue;
+    if (facts.labels.includes(QUEUED_LABEL))
       return named(pull, 'in the merge queue');
-    if (facts?.checks === 'pending') return named(pull, 'running checks');
+    if (facts.checks === 'pending') return named(pull, 'running checks');
   }
   return null;
 }

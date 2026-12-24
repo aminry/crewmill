@@ -398,6 +398,7 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
     head?: string;
     labels?: string[];
     check?: { status: string; conclusion?: string | null } | null;
+    mergeable?: boolean | null;
     fails?: boolean;
   }) => {
     const calls: string[] = [];
@@ -414,7 +415,7 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
           stdout: JSON.stringify({
             head: { sha: live.head ?? head },
             labels: (live.labels ?? []).map((name) => ({ name })),
-            mergeable: true,
+            mergeable: live.mergeable === undefined ? true : live.mergeable,
           }),
         };
       if (
@@ -476,6 +477,26 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
     ['red', { check: { status: 'completed', conclusion: 'failure' } }, null],
     ['moved to another head', { head: older, labels: ['queued'] }, null],
     ['unreadable', { fails: true }, null],
+    [
+      'conflicting with no check reported',
+      { mergeable: false, check: null },
+      null,
+    ],
+    [
+      'conflicting with its check running',
+      { mergeable: false, check: { status: 'in_progress' } },
+      null,
+    ],
+    [
+      'conflicting in the merge queue',
+      { mergeable: false, labels: ['queued'] },
+      null,
+    ],
+    [
+      'still computing mergeability with its check running',
+      { mergeable: null, check: { status: 'in_progress' } },
+      'factory #77 is running checks',
+    ],
   ])('a factory pull request %s', (_, live, why) => {
     const { run } = github(live);
     expect(factoryWait({ run, subjects: {}, reviews: [] }, [factoryPull])).toBe(
