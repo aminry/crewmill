@@ -661,6 +661,15 @@ export interface ReadyPulls {
    * stated head only merged the base. Unreadable counts as different.
    */
   samePatch(stated: string, head: string): boolean;
+  /**
+   * Whether every commit of the pull request's own since the stated head is
+   * a merge of the base, the stated head an ancestor of this one: design
+   * rule 1 of the pull request mover (issue 3), which also lets the head
+   * line move over a merge that resolved a conflict, whose resolution the
+   * re-review then sees. Unreadable, or more commits than GitHub lists,
+   * counts as no.
+   */
+  baseMergesOnly(stated: string, head: string): boolean;
 }
 
 /** At most this many pull requests are read for their Self-check in a pass. */
@@ -925,7 +934,7 @@ export function queueOverdueReviews(
     const stated = statedHead(pull.body);
     if (
       missing.every(isHeadLineItem) &&
-      (stated === undefined || (stated !== null && samePatch(stated, head)))
+      (stated === undefined || (stated !== null && headMoves(stated, head)))
     ) {
       const body = withHeadLine(pull.body, head);
       if (body !== null && pulls.write(number, body)) {
@@ -942,10 +951,18 @@ export function queueOverdueReviews(
     return false;
   }
 
-  /** samePatch once per pair of heads in a pass: each costs two compares. */
-  function samePatch(stated: string, head: string): boolean {
+  /**
+   * Whether the head line may move from the stated head to this one, once per
+   * pair of heads in a pass: the same change at both, or only base merges
+   * since (each costs the same two compares).
+   */
+  function headMoves(stated: string, head: string): boolean {
     const key = `${stated} ${head}`;
-    if (!same.has(key)) same.set(key, pulls!.samePatch(stated, head));
+    if (!same.has(key))
+      same.set(
+        key,
+        pulls!.samePatch(stated, head) || pulls!.baseMergesOnly(stated, head),
+      );
     return same.get(key)!;
   }
 }

@@ -98,6 +98,7 @@ export default {
     } = await import('../review-request.ts');
     const { prMoverPass } = await import('../pr-mover.ts');
     const { recordLeadMessage } = await import('../lead-messages.ts');
+    const { listedSessions } = await import('../task-adopt.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
@@ -557,6 +558,8 @@ export default {
                 return { code, out, err };
               },
               reviews: () => readAllReviews(paths),
+              sessions: () => listedSessions(realRunner),
+              lead: readRoster()?.lead,
               delivered: (number, head) =>
                 deliveredResult(
                   join(paths.root, 'pr-check-notices.json'),

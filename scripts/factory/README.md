@@ -1082,10 +1082,12 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `checks-not-requested` and `checks-missing` go to the live owning builder only, never to the lead, once per head, in a project with `checks.request`, and wait for an owner that is not live: the first when a ready head whose cheap checks passed has had no request for the hand-off wait of a CHANGES verdict (30 minutes, 15 for a priority pull request), the second when a requested head's grace passed with an `alsoRequired` or requested check that never ran on it.
 - `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved; with no builder role owning it (the lead's own pull request, or one with no owner markers) it goes to the lead, marked `priority:` when the PR has the train-priority label.
   Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
+- `merge-base` goes to the live owning builder only, once per head, when an approved pull request still conflicts with the base past the [pull request mover's](#the-pull-request-mover-pr-moverts) limit, a conflict dequeue included, and names up to ten conflicting files from a merge of the head with the base's tip; with no live builder owner it is not sent, and the hand-off passes give a gone owner's pull request, or the lead's own, to a builder seat.
   The GitHub collector refreshes these PRs in its batched rollup, so a change to the base alone can surface a conflict.
   `crewmill status` shows the blockers alongside approved PRs and queued PRs waiting for a draft.
   Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`; a draft's is the [pull request mover's](#the-pull-request-mover-pr-moverts)) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
-  The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (only base merges since, the approval-carry rule); then it asks.
+  The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (the approval-carry rule), or an earlier head of its own since which every commit of the pull request's own is a merge (the mover's rule 1, which covers a merge that resolved a conflict); then it asks.
+  The two compares of the base with each head that rule reads are read once per head in a pass.
   Otherwise `review-self-check` tells the owning builder, or the lead when no owner is live, exactly what the Self-check lacks, once per head and gate; at most ten pull request bodies are read in a pass.
   `review-ready.json` keeps each such head so it is not read again: one already told about waits for its owner to ask the review, and one whose Draft checks were not green is read again after five minutes.
   `review-waiting` goes to G5 after two hours waiting on the current ready head, and the review is then asked whatever the Self-check says.
@@ -1234,9 +1236,20 @@ A draft whose head has not moved for ten minutes, with no `hold` label, a gate o
 Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
 With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
-When only the `Head:` line is missing, on a Self-check that names no head or a head whose own change is this head's (only base merges since, the approval-carry rule), it writes the line, once per head, and asks.
+When only the `Head:` line is missing, on a Self-check that names no head, a head whose own change is this head's (the approval-carry rule), or a head since which only merges came (rule 1), it writes the line, once per head, and asks.
 Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
 An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head it reached the queue and is done; with none it is lost, and asked again as a failed request is, within the same three tries.
+
+Build step 4 acts on an approved head once its state has lasted its limit, counted from when a pass first saw the state on that head, so a push starts it again: 15 minutes for `approved-dirty` and for `approved-waiting`, or 10 and 5 for a pull request with the train-priority, queue priority or release-critical label.
+`approved-dirty` is an approved pull request whose only queue blocker is a conflict with the base; a `dequeued` label with no `queued` one counts it out of the queue whatever train the facts still name, so a conflict dequeue is one.
+Its live builder owner already had `pr-conflict` at once; past the limit, the pass reads the pull request and the base's tip, merges them in a scratch repository, and gives the owner `merge-base` once per head with up to ten of the conflicting files.
+A head that merges cleanly by then is merged again after five minutes, while the collected facts catch up, at most three times on a head, since GitHub and the scratch merge can disagree for good.
+A pull request on a release branch, or whose owner session is gone or is the lead (or the session listing is unreadable), gets no line: the hand-off passes give a gone owner's or the lead's own to a builder seat ([below](#the-factory-hands-a-stalled-pull-request-to-a-seat)).
+Once the base is merged, a clean merge carries the approvals; otherwise the review-ready pass moves the Self-check's `Head:` line over the merges (rule 1) and asks the re-review, which is the delta review of the merge when an approval of an earlier head stands.
+`approved-waiting` acts on an approved draft with green checks, where each gate the head needs (at least one) gave its latest verdict as an approval of this very head, whose owner session is gone (closed, stopped, or no longer listed by Paseo) or is the roster's lead: the factory takes the owner's landing step and marks it ready, through the same GraphQL mutation auto-queue uses, after a fresh read finds it open, still a draft on this head of the project's own repository and not held.
+It leaves a draft whose owner is a live builder or that has no owner marker, one that needs no gate or holds only an approval carried from an earlier head (auto-queue holds the same for promoting a draft), one whose approval lists fold-in items still to push, one held by a recorded decision, a lead handoff or an open ask on its issues, and one not on a landing branch.
+For an approved draft whose checks the pass has not seen green, it reads them only when it would mark that draft ready and its head has settled.
+A failed mark is tried again after ten minutes, at most three times on a head.
 The later build steps act on the other states.
 
 #### Stalled: the lead hears when the mover has nothing left to try
@@ -1244,10 +1257,16 @@ The later build steps act on the other states.
 Each state has a limit, for a normal and a priority pull request (`STATE_LIMIT_MIN`, the design's table): `draft-red` 60 and 20 minutes, `in-review` 45 and 20, `changes` 30 and 15, `approved-dirty` 15 and 10, `approved-waiting` 15 and 5.
 The two the table acts on at once are measured from the wait before their action: `review-owed` from the ten-minute settle time, `review-blocked` from the 30 (or 15) minutes an owner has for a fix.
 When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state.
-No action is left on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times; and on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again.
+No action is left:
+
+- on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again;
+- on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
+- on `approved-waiting` once the pass marked the draft ready, or its marks failed three times.
+
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
-The other states are not reported by this pass, since it took no action on them: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, and the later build steps add their own actions to `stalledTried`.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', and the pass has no action yet on `draft-red` or `changes`.
 
 #### Measuring the mover
 

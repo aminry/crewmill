@@ -315,6 +315,8 @@ const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
+const MERGE_BASE =
+  /^ACTION merge-base pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w./,-]*) (\d+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
 /**
  * An alert the watch observed but held back this pass (a stale collector
@@ -489,6 +491,15 @@ function addressees(
     return live_.length
       ? live_.map((role) => ({ role, hint }))
       : [{ ...noOwner, hint }];
+  }
+  if (kind === 'merge-base') {
+    const parsed = MERGE_BASE.exec(line);
+    if (!parsed) return [];
+    const [, number, head, files, minutes] = parsed;
+    const paths = files ? files.split(',') : [];
+    const hint = `#${number} was approved at ${head!.slice(0, 9)} and has conflicted with ${PRODUCT.base} for ${minutes} min. Merge ${PRODUCT.base} into its branch, resolve the conflicts without other changes, and push: a clean merge keeps the approvals, and otherwise the factory asks the re-review of the merge once its checks pass.${paths.length ? ` Conflicting files include ${paths.join(', ')}.` : ' Could not list the conflicting files.'}`;
+    // Only a live owner: a gone one's goes to a builder seat (seat-handoff.ts).
+    return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'approved-waiting') {
     const parsed = WAITING.exec(line);
