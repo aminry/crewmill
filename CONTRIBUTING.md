@@ -70,7 +70,8 @@ flowchart LR
 ```
 
 The review policy in [`.factory/project.yml`](.factory/project.yml) decides which review gates a change needs from the paths it touches: documentation and settings need none, code needs a security review, and the Markdown files agents read as instructions always need the strictest set.
-A gate's verdict binds to the exact head: a push that changes the pull request's own patch needs the gates again, and a clean merge of `main` keeps them.
+A gate's verdict binds to the exact head: a push that changes the pull request's own patch needs the gates again.
+A clean merge of `main` keeps an approval when the pull request's own patch is unchanged, and for G6 only once the factory's clean-merge verifier reproduces the merge; a fork's approval counts only on its exact head.
 Once the head is approved and green, mark the pull request ready; the factory's merge job admits it to the merge queue, which tests it on top of `main` and lands it.
 Do not push to a queued pull request or edit its description, since either takes it out of the queue.
 [Landing a factory pull request](docs/contributing/landing.md) describes every rule, including pull requests from forks.

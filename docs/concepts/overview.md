@@ -53,7 +53,8 @@ sequenceDiagram
 ## Design principles
 
 - **One fresh session per task.** A builder never carries a long context from task to task; a stalled or exhausted session is replaced from its handover file.
-- **Verdicts bind to an exact head.** A push that changes the pull request's own patch needs the gates again; a clean merge of the base keeps them.
+- **Verdicts bind to an exact head.** A push that changes the pull request's own patch needs the gates again.
+  An approval carries to a later head only when the pull request's own patch is unchanged, for G6 only once the clean-merge verifier reproduces the merge, and never for a fork.
 - **The project declares, the factory runs.** Roles, CI names, review policy, hooks and merge settings live in the project's file, never in the factory's code.
 - **Facts over messages.** Agents record workflow state in an append-only event log, and collectors and watchers read it, so a status message never has to wake a paid session.
 - **Fail closed.** Anything missing, invalid or unreadable stops the step that needs it and says why, rather than guessing.

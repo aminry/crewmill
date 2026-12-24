@@ -19,7 +19,7 @@ Each job writes its log in the installation home (`collect.log`, `watch.log`, `r
 
 ## Switches
 
-The jobs that change things install `off` or `dry` first, and a few files in a project's home pause or enable one part of the factory without touching the jobs.
+The task runner, resets and sweep jobs install `off` and take `dry` before `on`, and a few files in a project's home pause or enable one part of the factory without touching the jobs.
 Create a file with `touch` and remove it to undo.
 
 | Switch | Effect |

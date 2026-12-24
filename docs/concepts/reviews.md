@@ -15,7 +15,7 @@ flowchart TB
   verdict -->|"APPROVE"| land["Merge job may admit it"]
   verdict -->|"CHANGES"| fix["Builder fixes and asks again,<br/>up to maxRounds"]
   land --> carry{"New head?"}
-  carry -->|"same patch, clean merge of the base"| land
+  carry -->|"same patch; G6: verifier reproduces<br/>the clean merge; never a fork"| land
   carry -->|"patch changed"| verdict
 ```
 

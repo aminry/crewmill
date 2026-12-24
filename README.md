@@ -48,7 +48,7 @@ Read [How the factory works](docs/concepts/overview.md) for the full picture.
 ## Highlights
 
 - **One fresh session per task**, replaced from a handover file when it stalls, so context stays small and costs stay predictable.
-- **Verdicts bound to an exact head**, carried across a clean merge of the base and never across a changed patch.
+- **Verdicts bound to an exact head**, carried to a later head only when the pull request's own patch is unchanged (for G6, once a verifier reproduces the clean merge, and never for a fork).
 - **Per-path review policy** with a floor no path class can lower.
 - **Main health that stops the line** on a red base branch, routes failures and pauses new starts in the affected areas.
 - **Usage-aware routing** across provider accounts, with session and weekly limits.
@@ -91,9 +91,22 @@ The factory reads it from the reviewed default branch, validates it on every sta
 The factory is TypeScript run directly by Node, with its tests running against a bundled example project, so no real project is needed to develop it.
 [Contributing](CONTRIBUTING.md) covers the setup, the checks and how a change lands, and [Factory CI and the contract suites](docs/contributing/ci.md) covers what CI runs and how each project's contract suite guards a factory change.
 
+When a change alters what the factory reads from a project, also run that project's contract suite from a separate clone of the factory, with the project checked out as `product/`:
+
+```sh
+git clone <the project repository> product
+pnpm --dir product install --frozen-lockfile
+bash scripts/ci/stage-contract.sh product
+pnpm test:contract && pnpm typecheck:contract
+```
+
+[Tests and the example project](docs/contributing/ci.md#tests-and-the-example-project) explains the suite and its staging.
+
 ### Landing this repository
 
 The factory's own pull requests land through the factory itself: its merge job admits a head once the gates the review policy requires approved that exact head and `Factory CI result` passed on it, and Mergify's merge queue tests it on top of `main` and lands it.
+An approval of an earlier head counts only when the pull request's own patch is unchanged against `main`; for G6 the factory's clean-merge verifier must also reproduce the merge, and a fork's approval never carries.
+The merge job logs why it refuses a pull request (`factory-merge:` lines in `collect.log`), and `crewmill status` shows the latest.
 [Landing a factory pull request](docs/contributing/landing.md) describes every rule.
 
 ## Security and license
