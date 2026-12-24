@@ -1257,14 +1257,14 @@ ops:
     entrypoint: scripts/ops/full-run-report.mjs # prints the report of the run ID it is given
 ```
 
-Main health runs the reader with the run ID first, and reads the run's `full-run-test-report` artifact (`full-run-tests.json`) only when the reader fails or prints something that is not a report, so a report is read even when its artifact upload failed (for example on a full artifact storage quota).
+Main health runs the reader with the run ID first, and reads the run's `full-run-test-report` artifact (`full-run-tests.json`) only when the reader fails or prints something that is not this run's report (not a report, or one whose `runId`, `sha` or `attempt` is another run's or an earlier attempt's), so a report is read even when its artifact upload failed (for example on a full artifact storage quota).
 Without the reader the artifact is the only source, as before.
-The reader runs from the reviewed product checkout with the installation's environment and the run ID as its only argument, never with input from a pull request, for at most 30 seconds a run and 60 seconds a tick; after a timeout it is not run again in that tick.
+The reader runs from the reviewed product checkout with the installation's environment and the run ID as its only argument, never with input from a pull request, for at most 20 seconds a run and 40 seconds a tick, since the routed watch runs the declared probes and main health in one 2-minute tick; after a timeout it is not run again in that tick.
 Its output is checked against the same report format as the artifact's and the same 2 MB limit.
 With the reader declared every full run has a report, so a run that neither source gives one for is `report unreadable`, with the reason in fixed words (such as `reader exited 1; artifact absent`, never the reader's output).
 A failed run then counts as red with what its log and steps show, and its unread jobs are not a coverage gap, so it pauses no starts; a successful run neither clears nor extends a red.
 Either is read again on later ticks for a day.
-The standing issue lists such runs under "Unreadable reports", and `crewmill status` names the latest one.
+The standing issue lists the red ones under "Unreadable reports", and `crewmill status` names the latest run whatever its verdict.
 Main push runs and queue drafts read the artifact alone.
 The reader keeps the tests from available reports even when some jobs did not finish or their evidence is unreadable, and records their unexplained job names.
 Unit suite failures come from the `MAIN_SAFETY_SPECS` line of the evidence job's log, which also stands in for a run without the artifact.

@@ -260,6 +260,31 @@ export function reportListed(
   };
 }
 
+/**
+ * Whether a reader's report is of this run's latest attempt, by the same
+ * marks the record goes by: its run, commit and attempt when it carries
+ * them, else the attempt of a legacy report.
+ */
+function readerReportIsCurrent(
+  report: Pick<BrowserReport, 'attempt' | 'evidence'>,
+  full: FullRun,
+  latestAttempt: number,
+): boolean {
+  const { evidence } = report;
+  if (evidence === null) return false;
+  if (evidence)
+    return (
+      evidence.runId === full.id &&
+      evidence.sha === full.sha &&
+      evidence.attempt === latestAttempt
+    );
+  return !(
+    latestAttempt > 0 &&
+    (latestAttempt > 1 || report.attempt !== undefined) &&
+    report.attempt !== latestAttempt
+  );
+}
+
 export function quarantineList(text: string): Quarantined[] | null {
   let value: unknown;
   try {
@@ -416,17 +441,24 @@ export function healthGitHub(
    * A full run's report: from the project's reader when it declares one, else
    * or then from the artifact. With a reader declared every full run has a
    * report, so one that neither source gives is unreadable, with the reasons.
+   * A reader's report of another run or attempt, such as the first attempt's
+   * after a failed-jobs rerun, is not this run's: the artifact is read.
    */
   function fullReport(
-    id: number,
+    full: FullRun,
+    latestAttempt: number,
   ): { browser: BrowserReport | null | undefined } | { unreadable: string } {
+    const { id } = full;
     if (!readReport) return { browser: report(id) };
     const answer = readReport(id);
     let reader: string;
     if ('text' in answer) {
       const listed = reportListed(answer.text);
-      if (listed) return { browser: listed };
-      reader = 'output malformed';
+      if (listed && readerReportIsCurrent(listed, full, latestAttempt))
+        return { browser: listed };
+      reader = listed
+        ? 'report for another run or attempt'
+        : 'output malformed';
     } else reader = answer.reason;
     const artifact = artifactReport(id);
     if ('report' in artifact) return { browser: artifact.report };
@@ -469,7 +501,7 @@ export function healthGitHub(
     if (success && evidence?.conclusion !== 'success')
       return { ...empty, verdict: 'skip' };
     const age = now.getTime() - Date.parse(full.updated);
-    const read = fullReport(full.id);
+    const read = fullReport(full, latestAttempt);
     // No source gave the report the project keeps: a successful run neither
     // clears nor holds a red, and a failed one is judged on its log and steps
     // without counting its unread jobs as a coverage gap. Both are read again

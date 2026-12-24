@@ -5244,12 +5244,14 @@ describe('a full-run report the project keeps (issue 40)', () => {
     reader = true,
     jobs = failedJobs,
     run = full,
+    artifactFails,
   }: {
     stored?: string;
     artifact?: string;
     reader?: boolean;
     jobs?: object[];
     run?: FullRun;
+    artifactFails?: 'list' | 'download';
   }) {
     const store = testTempDir('full-run-reports-');
     if (stored !== undefined)
@@ -5259,19 +5261,23 @@ describe('a full-run report the project keeps (issue 40)', () => {
       (command, args) => {
         calls.push([command, ...args]);
         if (args[1]!.includes(`/runs/${run.id}/artifacts`))
-          return ok({
-            artifacts:
-              artifact === undefined
-                ? []
-                : [
-                    {
-                      name: 'full-run-test-report',
-                      expired: false,
-                      size_in_bytes: artifact.length,
-                    },
-                  ],
-          });
+          return artifactFails === 'list'
+            ? { code: 1, stdout: '', stderr: 'HTTP 502' }
+            : ok({
+                artifacts:
+                  artifact === undefined
+                    ? []
+                    : [
+                        {
+                          name: 'full-run-test-report',
+                          expired: false,
+                          size_in_bytes: artifact.length,
+                        },
+                      ],
+              });
         if (args[0] === 'run' && args[1] === 'download') {
+          if (artifactFails === 'download')
+            return { code: 1, stdout: '', stderr: 'HTTP 502' };
           writeFileSync(
             join(args[args.indexOf('-D') + 1]!, 'full-run-tests.json'),
             artifact!,
@@ -5407,6 +5413,127 @@ describe('a full-run report the project keeps (issue 40)', () => {
     ).toBe('reader output malformed; artifact malformed');
   });
 
+  test("a reader's report of another attempt or run gives way to the artifact", () => {
+    // A failed-jobs rerun: the store still holds attempt 1's report, and the
+    // artifact is attempt 2's.
+    const rerun: FullRun = { ...full, attempt: 2 };
+    const jobs = failedJobs.map((job) => ({ ...job, run_attempt: 2 }));
+    const current = JSON.stringify({
+      ...JSON.parse(report),
+      attempt: 2,
+      infraJobs: [{ job: lost.name, step: 'Upload reports', attempt: 2 }],
+    });
+    const { record, artifactReads } = recorded({
+      run: rerun,
+      jobs,
+      stored: report,
+      artifact: current,
+    });
+    expect(record).toMatchObject({
+      verdict: 'red',
+      tests: [boards],
+      whole: true,
+      unreadJobs: [],
+      infraJobs: [lost.name],
+    });
+    expect(record).not.toHaveProperty('reportUnreadable');
+    expect(artifactReads.length).toBe(2);
+    expect(
+      recorded({ run: rerun, jobs, stored: report }).record.reportUnreadable,
+    ).toBe('reader report for another run or attempt; artifact absent');
+    // Another run's report, or another commit's, is not this run's either.
+    for (const other of [{ runId: 8 }, { sha: sha(8) }])
+      expect(
+        recorded({
+          stored: JSON.stringify({ ...JSON.parse(report), ...other }),
+        }).record.reportUnreadable,
+      ).toBe('reader report for another run or attempt; artifact absent');
+    // A legacy report of an earlier attempt, or with malformed new fields.
+    expect(
+      recorded({
+        run: rerun,
+        jobs,
+        stored: JSON.stringify({ attempt: 1, tests: [] }),
+      }).record.reportUnreadable,
+    ).toBe('reader report for another run or attempt; artifact absent');
+    expect(
+      recorded({
+        stored: JSON.stringify({ ...JSON.parse(report), partial: 'yes' }),
+      }).record.reportUnreadable,
+    ).toBe('reader report for another run or attempt; artifact absent');
+  });
+
+  test('an artifact GitHub cannot list or download beside a failing reader is unreadable, read again', () => {
+    for (const [artifactFails, reason] of [
+      ['list', 'reader exited 1; artifact list unreadable'],
+      ['download', 'reader exited 1; artifact download failed'],
+    ] as const)
+      expect(
+        recorded({ artifact: report, artifactFails }).record,
+      ).toMatchObject({
+        verdict: 'red',
+        unread: true,
+        reportUnreadable: reason,
+      });
+  });
+
+  test('main push runs and queue drafts never run the reader', () => {
+    let reads = 0;
+    const source = healthGitHub(
+      (_command, args) => {
+        if (args[1]!.includes('/runs/7/artifacts'))
+          return ok({ artifacts: [] });
+        if (args[1]!.includes('/runs/7/jobs'))
+          return ok({ jobs: failedJobs, total_count: failedJobs.length });
+        if (args[1]!.endsWith('/jobs/70/logs')) return ok(marker);
+        return { code: 1, stdout: '', stderr: 'unexpected' };
+      },
+      project,
+      { ...config, sources: { push: { evidenceJob: evidence.name } } },
+      new Date(start + 13 * HOUR),
+      undefined,
+      () => {
+        reads++;
+        return { text: report };
+      },
+    );
+    expect(
+      source.signal!({
+        source: 'push',
+        id: 7,
+        attempt: 1,
+        sha: sha(7),
+        created: full.created,
+        updated: full.updated,
+        conclusion: 'failure',
+      }),
+    ).toMatchObject({ verdict: 'red', tests: [boards] });
+    expect(reads).toBe(0);
+  });
+
+  test('only the unreadable run of a streak leaves the coverage gaps', () => {
+    const h = harness();
+    h.run(1, 0);
+    h.red(2, 3, [], {
+      whole: false,
+      unreadJobs: ['shard 4'],
+    });
+    h.red(3, 5, [], {
+      whole: false,
+      unreadJobs: ['shard 5'],
+      reportUnreadable: 'reader exited 1; artifact absent',
+    });
+    const state = h.tick(6);
+    expect(state.reasons).toEqual([
+      'coverage gap: 1 unread job',
+      'report unreadable: 1 full run',
+    ]);
+    expect(state.pause?.unreadJobs).toBe(1);
+    expect(h.events().map((event) => event.fields.paused)).toContain(true);
+    expect(h.standing()?.body).toContain('`shard 4`');
+    expect(h.standing()?.body).not.toContain('`shard 5`');
+  });
+
   test('a successful run that neither source gives neither clears nor holds a red', () => {
     const success = { ...full, conclusion: 'success' };
     const { record } = recorded({ jobs: passedJobs, run: success });
@@ -5516,7 +5643,7 @@ describe('a full-run report the project keeps (issue 40)', () => {
         clock: () => at,
         run: (_hook, _checkout, _args, options) => {
           limits.push(options!.timeoutMs!);
-          at += 25_000;
+          at += 15_000;
           return answer({ stdout: '{}' });
         },
       });
@@ -5531,8 +5658,29 @@ describe('a full-run report the project keeps (issue 40)', () => {
       expect(limits).toEqual([
         READER_TIMEOUT_MS,
         READER_TIMEOUT_MS,
-        READER_TICK_MS - 50_000,
+        READER_TICK_MS - 30_000,
       ]);
+    });
+
+    test('a run the tick time cut short says so, not that the hook timed out', () => {
+      let at = 0;
+      const read = fullRunReader(hook, exampleCheckout, {
+        clock: () => at,
+        run: (_hook, _checkout, _args, options) => {
+          const cut = options!.timeoutMs! < READER_TIMEOUT_MS;
+          at += cut ? options!.timeoutMs! : 15_000;
+          return cut
+            ? answer({ code: 1, signal: 'SIGTERM', spawnError: 'ETIMEDOUT' })
+            : answer({ stdout: '{}' });
+        },
+      });
+      expect([read(1), read(2)]).toEqual([{ text: '{}' }, { text: '{}' }]);
+      expect(read(3)).toEqual({
+        reason: 'stopped: the tick reader time is spent',
+      });
+      expect(read(4)).toEqual({
+        reason: 'not run: the tick reader time is spent',
+      });
     });
   });
 });

@@ -138,7 +138,7 @@ ops:
 
 The factory runs the operation from the reviewed product checkout using the same entrypoint checks as its other hooks, with the installation's environment, no stdin and one argument: the run ID in decimal digits.
 It never passes input from a pull request.
-Each run has a 30-second command timeout, and all runs of one watch tick share 60 seconds; after a timeout the factory runs no more in that tick.
+Each run has a 20-second command timeout, and all runs of one watch tick share 40 seconds; after a timeout the factory runs no more in that tick.
 Exit zero and print the run's report to standard output, in the format of the `full-run-tests.json` file of the `full-run-test-report` artifact, at most 2 MB:
 
 ```json
@@ -168,7 +168,7 @@ Exit zero and print the run's report to standard output, in the format of the `f
   Print the report of the run's latest attempt.
 
 Exit nonzero when the report cannot be supplied, such as when the storage has none for the run.
-A nonzero exit, a timeout, a refused hook, or output that is not such a report makes the factory read the run's artifact instead.
+A nonzero exit, a timeout, a refused hook, output that is not such a report, or a report whose `runId`, `sha` or `attempt` is not the run's latest attempt makes the factory read the run's artifact instead.
 When neither gives a report, main health records the run as `report unreadable` with the reasons in fixed words; it never repeats the operation's output or standard error.
 
 The example project declares the hook, which reads a folder named by its environment, and `main-health.test.ts` exercises the reader, the artifact fallback, both failing, and malformed output.

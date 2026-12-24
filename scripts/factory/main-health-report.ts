@@ -12,9 +12,14 @@ export type ReaderAnswer = { text: string } | { reason: string };
 export type ReportReader = (runId: number) => ReaderAnswer;
 
 /** One reader run's limit. */
-export const READER_TIMEOUT_MS = 30_000;
-/** All reader runs of one tick, well inside the watch tick. */
-export const READER_TICK_MS = 60_000;
+export const READER_TIMEOUT_MS = 20_000;
+/**
+ * All reader runs of one tick. The routed watch runs its declared probes (60 s
+ * a pass) and then main health in one process every 2 minutes, so this keeps
+ * a slow store from pushing the tick far past that; a late tick is delayed,
+ * since launchd does not overlap runs.
+ */
+export const READER_TICK_MS = 40_000;
 /** The same limit as the artifact's file. */
 export const MAX_READER_BYTES = 2_000_000;
 
@@ -74,6 +79,11 @@ export function fullRunReader(
       spent += Math.max(0, clock() - began);
     }
     if (result.spawnError === 'ETIMEDOUT') {
+      // Cut short by what was left of the tick, the hook was not slow.
+      if (timeoutMs < READER_TIMEOUT_MS) {
+        stopped = 'not run: the tick reader time is spent';
+        return { reason: 'stopped: the tick reader time is spent' };
+      }
       stopped = 'not run: it timed out earlier this tick';
       return { reason: 'timed out' };
     }
