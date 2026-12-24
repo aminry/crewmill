@@ -48,7 +48,9 @@ interface World {
     name: string;
     status: string;
     conclusion: string | null;
+    check_suite?: { id: number };
   }[];
+  checkSuites: { id: number; status: string }[];
 }
 
 function fixture(world: Partial<World> = {}) {
@@ -70,6 +72,7 @@ function fixture(world: Partial<World> = {}) {
       { id: 2, name: 'Heavy suite', status: 'queued', conclusion: null },
       { id: 3, name: 'Browser suite', status: 'queued', conclusion: null },
     ],
+    checkSuites: [],
     ...world,
   };
   const calls: string[][] = [];
@@ -95,6 +98,8 @@ function fixture(world: Partial<World> = {}) {
       });
     if (path.includes('/check-runs'))
       return ok({ check_runs: state.checkRuns });
+    if (path.includes('/check-suites'))
+      return ok({ check_suites: state.checkSuites });
     if (path.includes('/status')) return ok({ statuses: [] });
     if (args.includes('DELETE')) {
       state.labels = state.labels.filter((one) => !path.endsWith(`/${one}`));
@@ -318,6 +323,54 @@ test('a required check missing after the grace is said, and the request still st
   );
 });
 
+test('a gate job not created yet while its run is pending confirms the request by the cheap check', () => {
+  // The label event's run: the cheap job finished, the heavy jobs the gate
+  // jobs need still run, and the gates have no check runs until they finish.
+  const pending = fixture({
+    checkRuns: [
+      {
+        id: 1,
+        name: 'Draft checks',
+        status: 'completed',
+        conclusion: 'success',
+        check_suite: { id: 10 },
+      },
+      {
+        id: 2,
+        name: 'Heavy unit tests',
+        status: 'in_progress',
+        conclusion: null,
+        check_suite: { id: 10 },
+      },
+    ],
+    checkSuites: [{ id: 10, status: 'in_progress' }],
+  });
+  expect(pending.ask()).toBe(0);
+  expect(pending.err).toEqual([]);
+  // The same checks with the run completed: the gates never came.
+  const completed = fixture({
+    checkRuns: pending.state.checkRuns.map((one) => ({
+      ...one,
+      status: 'completed',
+      conclusion: 'success',
+    })),
+    checkSuites: [{ id: 10, status: 'completed' }],
+  });
+  expect(completed.ask()).toBe(1);
+  expect(completed.err.at(-1)).toContain(
+    `required checks missing on head ${head}: Heavy suite, Browser suite`,
+  );
+  // With no cheap check named, a pending run does not stand in for the gates.
+  const unnamed = fixture({
+    checkRuns: pending.state.checkRuns,
+    checkSuites: pending.state.checkSuites,
+  });
+  expect(unnamed.ask({ ...label, alsoRequired: [] })).toBe(1);
+  expect(unnamed.err.at(-1)).toContain(
+    `required checks missing on head ${head}: Heavy suite, Browser suite`,
+  );
+});
+
 test('a GitHub write that fails records nothing', () => {
   const world = fixture();
   const { paths } = world;
@@ -399,6 +452,33 @@ test('requested checks stand by their newest run that ran', () => {
       label,
     ),
   ).toBe('failure');
+  // A requested check with no run yet is pending while a run on the head is
+  // pending and the cheap check ran, and absent once the run completed.
+  const inRun = (status: string) => [
+    { ...run('Draft checks', 'SUCCESS'), runStatus: status },
+    { ...run('Heavy unit tests', null, 2), runStatus: status },
+  ];
+  expect(requestedChecksOf(inRun('IN_PROGRESS'), label)).toBe('pending');
+  expect(requestedChecksOf(inRun('QUEUED'), label)).toBe('pending');
+  expect(requestedChecksOf(inRun('COMPLETED'), label)).toBe('absent');
+  expect(
+    requestedChecksOf(
+      [
+        { ...run('Draft checks', 'CANCELLED'), runStatus: 'IN_PROGRESS' },
+        { ...run('Heavy unit tests', null, 2), runStatus: 'IN_PROGRESS' },
+      ],
+      label,
+    ),
+  ).toBe('absent');
+  expect(
+    requestedChecksOf(
+      [
+        ...inRun('IN_PROGRESS'),
+        { ...run('Browser suite', 'FAILURE', 3), runStatus: 'IN_PROGRESS' },
+      ],
+      label,
+    ),
+  ).toBe('failure');
   expect(missingRequired([run('Draft checks', 'CANCELLED')], label)).toEqual([
     'Draft checks',
   ]);
@@ -421,6 +501,37 @@ test('what a pull request waits on under a check request', () => {
   expect(checksWait(pull({ checks_requested_head: next }), at, label)).toBe(
     'not-requested',
   );
+  // A head whose requested checks passed is satisfied, even with the request
+  // made for an earlier head (a clean merge of the base branch).
+  expect(
+    checksWait(
+      pull({ checks_requested_head: next, requestedChecks: 'success' }),
+      at,
+      label,
+    ),
+  ).toBeNull();
+  expect(checksWait(pull({ requestedChecks: 'success' }), at, label)).toBe(
+    null,
+  );
+  for (const requestedChecks of ['pending', 'failure', 'absent'])
+    expect(
+      checksWait(
+        pull({ checks_requested_head: next, requestedChecks }),
+        at,
+        label,
+      ),
+    ).toBe('not-requested');
+  expect(
+    checksWait(
+      pull({
+        checks_requested_head: next,
+        requestedChecks: 'success',
+        requiredChecksMissing: ['Draft checks'],
+      }),
+      at,
+      label,
+    ),
+  ).toBe('not-requested');
   const asked = {
     checks_requested_head: head,
     checks_requested_at: '2026-12-23T08:09:30.000Z',

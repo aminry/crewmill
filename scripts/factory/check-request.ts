@@ -35,6 +35,12 @@ export interface CheckItem {
   status?: string;
   conclusion?: string | null;
   state?: string;
+  /**
+   * The status of the run (check suite) a check run belongs to: an Actions
+   * job with `needs:` has no check run until its upstream jobs finish, and
+   * its run says whether one may still come.
+   */
+  runStatus?: string;
 }
 
 export type RequestedChecks = 'success' | 'failure' | 'pending' | 'absent';
@@ -70,14 +76,37 @@ function latestRun(items: readonly CheckItem[], name: string) {
   return latest;
 }
 
-/** How the checks a request starts stand on a head's rollup. */
+/**
+ * Whether a requested check with no run on the head may still get one: a
+ * run on the head is still pending, and a check named in `alsoRequired` ran
+ * on the head, so the request's run exists. A final gate job with `needs:`
+ * gets its check run only once its upstream jobs finish.
+ */
+function runPending(
+  items: readonly CheckItem[],
+  settings: CheckRequestSettings,
+): boolean {
+  return (
+    items.some(
+      (item) =>
+        item.runStatus !== undefined && upper(item.runStatus) !== 'COMPLETED',
+    ) && (settings.alsoRequired ?? []).some((name) => latestRun(items, name))
+  );
+}
+
+/**
+ * How the checks a request starts stand on a head's rollup. One with no run
+ * yet is pending while a run that may still create it is pending, and absent
+ * otherwise.
+ */
 export function requestedChecksOf(
   items: readonly CheckItem[] | null,
   settings: CheckRequestSettings,
 ): RequestedChecks {
+  const pending = runPending(items ?? [], settings);
   const each = settings.checks.map((name): RequestedChecks => {
     const item = latestRun(items ?? [], name);
-    if (!item) return 'absent';
+    if (!item) return pending ? 'pending' : 'absent';
     if (FAILED.has(outcomeOf(item))) return 'failure';
     if (
       (item.status !== undefined && upper(item.status) !== 'COMPLETED') ||
@@ -101,6 +130,24 @@ export function missingRequired(
   );
 }
 
+/**
+ * The checks that confirm a request on a head and have not run on it: every
+ * `alsoRequired` check, and every requested check that has no run and no
+ * pending run to create it.
+ */
+export function unconfirmedChecks(
+  items: readonly CheckItem[],
+  settings: CheckRequestSettings,
+): string[] {
+  const pending = runPending(items, settings);
+  return [
+    ...new Set([
+      ...missingRequired(items, settings),
+      ...settings.checks.filter((name) => !pending && !latestRun(items, name)),
+    ]),
+  ];
+}
+
 /** The facts the GitHub collector keeps for a head's requested checks. */
 export function checkRequestFacts(
   items: readonly CheckItem[] | null,
@@ -117,7 +164,9 @@ export function checkRequestFacts(
 /**
  * What a pull request waits on under a check request, or null when nothing
  * does (no setting, a fork, a train, or a head whose requested checks passed):
- * - `not-requested`: its owner has not asked for checks on this head;
+ * - `not-requested`: its owner has not asked for checks on this head, and
+ *   they have not passed on it either (a clean merge of the base branch can
+ *   pass them with no new request);
  * - `missing`: asked, and past the grace some `alsoRequired` check never ran,
  *   a stall rather than a wait;
  * - `running`: asked, and the requested checks have not passed yet.
@@ -138,7 +187,13 @@ export function checksWait(
     !/^[0-9a-f]{40}$/.test(subject.sha)
   )
     return null;
-  if (fields.checks_requested_head !== subject.sha) return 'not-requested';
+  const missingRequired =
+    Array.isArray(fields.requiredChecksMissing) &&
+    fields.requiredChecksMissing.length > 0;
+  if (fields.checks_requested_head !== subject.sha)
+    return fields.requestedChecks === 'success' && !missingRequired
+      ? null
+      : 'not-requested';
   const askedAt =
     typeof fields.checks_requested_at === 'string'
       ? Date.parse(fields.checks_requested_at)
@@ -146,11 +201,7 @@ export function checksWait(
   const grace = (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
   // A required check, or a requested one, that never ran on the head is a
   // stall once the grace is over: a cancelled or skipped run, or none.
-  if (
-    (Array.isArray(fields.requiredChecksMissing) &&
-      fields.requiredChecksMissing.length) ||
-    fields.requestedChecks === 'absent'
-  )
+  if (missingRequired || fields.requestedChecks === 'absent')
     return Number.isFinite(askedAt) && now - askedAt < grace
       ? 'running'
       : 'missing';
@@ -176,8 +227,10 @@ const SHA = /^[0-9a-f]{40}$/;
 /**
  * `crewmill-task request-checks pr:N`: ask for the heavy checks on the exact
  * pushed head of the session's own pull request, once per head, and record
- * the head. Then wait up to the grace for the `alsoRequired` checks: one that
- * never runs is said now, and the factory reports it as a stall.
+ * the head. Then wait up to the grace for the `alsoRequired` checks and the
+ * requested ones, a requested one counted while a run that may still create
+ * it is pending: one that never runs is said now, and the factory reports it
+ * as a stall.
  */
 export function requestChecks(options: RequestChecksOptions): number {
   const { run, pr } = options;
@@ -252,10 +305,9 @@ export function requestChecks(options: RequestChecksOptions): number {
   if (!result.written) return refuse(result.reason);
   options.out(`Requested checks for ${repo}#${pr} at ${head}`);
   // Both the cheap-stage checks and the requested ones must have a run on
-  // the head: a label event has left either cancelled or never created.
-  const required = [
-    ...new Set([...(settings.alsoRequired ?? []), ...settings.checks]),
-  ];
+  // the head: a label event has left either cancelled or never created. A
+  // requested gate job created late, once its upstream jobs finish, counts
+  // while its run is pending.
   const deadline =
     at.getTime() + (settings.graceSeconds ?? CHECKS_GRACE_SECONDS) * 1000;
   let missing: string[] | null = null;
@@ -263,8 +315,7 @@ export function requestChecks(options: RequestChecksOptions): number {
     const wait = Math.min(CHECKS_POLL_MS, deadline - options.now().getTime());
     if (wait > 0) options.sleep(wait);
     const items = headChecks(run, repo, head);
-    if (items)
-      missing = missingRequired(items, { ...settings, alsoRequired: required });
+    if (items) missing = unconfirmedChecks(items, settings);
     if (missing && !missing.length) return 0;
     if (options.now().getTime() >= deadline) break;
   }
@@ -346,7 +397,10 @@ function dispatch(
     : `GitHub did not dispatch ${workflow} for this head`;
 }
 
-/** The head's check runs and commit statuses, or null when unreadable. */
+/**
+ * The head's check runs, each with its run's status, and its commit
+ * statuses, or null when unreadable.
+ */
 function headChecks(
   run: Runner,
   repo: string,
@@ -367,18 +421,26 @@ function headChecks(
       name?: string;
       status?: string;
       conclusion?: string | null;
+      check_suite?: { id?: number } | null;
     }[];
   }>(`repos/${repo}/commits/${head}/check-runs?per_page=100`);
+  const suites = read<{ check_suites?: { id?: number; status?: string }[] }>(
+    `repos/${repo}/commits/${head}/check-suites?per_page=100`,
+  );
   const statuses = read<{ statuses?: { context?: string; state?: string }[] }>(
     `repos/${repo}/commits/${head}/status?per_page=100`,
   );
-  if (!runs || !statuses) return null;
+  if (!runs || !suites || !statuses) return null;
+  const runStatus = new Map(
+    (suites.check_suites ?? []).map((suite) => [suite.id, suite.status]),
+  );
   return [
     ...(runs.check_runs ?? []).map((one) => ({
       databaseId: one.id,
       name: one.name,
       status: one.status,
       conclusion: one.conclusion,
+      runStatus: runStatus.get(one.check_suite?.id),
     })),
     ...(statuses.statuses ?? []).map((one) => ({
       context: one.context,

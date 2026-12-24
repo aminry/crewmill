@@ -1,6 +1,7 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, test } from 'vitest';
+import { checksWait } from '../check-request.ts';
 import { claimAlive } from '../claims.ts';
 import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
@@ -107,6 +108,8 @@ interface FakePull {
     app?: string;
     databaseId?: number;
     completedAt?: string;
+    /** The status of the check run's suite (its workflow run). */
+    runStatus?: string;
   }[];
   state?: 'OPEN' | 'MERGED' | 'CLOSED';
   closedAt?: string;
@@ -212,6 +215,7 @@ function fakeGitHub(
                         startedAt: check.startedAt ?? null,
                         completedAt: check.completedAt ?? null,
                         checkSuite: {
+                          status: check.runStatus ?? null,
                           app: check.app ? { slug: check.app } : null,
                           workflowRun: check.workflowName
                             ? {
@@ -3949,6 +3953,142 @@ test('under a check request the collector keeps how the requested checks stand p
   expect(pass()).toBe(true);
   expect(fields().requestedChecks).toBe('success');
   expect(fields()).not.toHaveProperty('requiredChecksMissing');
+});
+
+test('a requested gate job created late counts as running while its run is pending, and as missing once its run completed without it', () => {
+  const settings = {
+    kind: 'label' as const,
+    label: 'run-heavy',
+    checks: ['Heavy gate'],
+    alsoRequired: ['Draft checks'],
+    graceSeconds: 60,
+  };
+  // The label event's run: the cheap job and the heavy jobs the gate needs.
+  const labelRun = (status: string) => [
+    { ...job('Draft checks'), databaseId: 1, runStatus: status },
+    { ...job('Heavy suite'), databaseId: 2, runStatus: status },
+  ];
+  const pull: FakePull = {
+    number: 603,
+    head: sha('a'),
+    draft: true,
+    checks: labelRun('IN_PROGRESS'),
+  };
+  const fake = fakeGitHub([pull]);
+  const pass = () =>
+    collect([githubCollector(undefined, undefined, undefined, settings)], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    })[0]?.ok;
+  const subject = () => current(paths).subjects['pr:603']!;
+  const wait = () => checksWait(subject(), clock, settings);
+  expect(pass()).toBe(true);
+  expect(
+    record(paths, () => ({
+      by: 'lead:88f005b3',
+      op: 'set',
+      subject: 'pr:603',
+      fields: {
+        checks_requested_head: sha('a'),
+        checks_requested_at: new Date(clock).toISOString(),
+      },
+    })).written,
+  ).toBe(true);
+  // Every job that exists finished; the gate has no check run yet while
+  // its run is pending, well past the grace.
+  clock += 10 * 60_000;
+  pull.updatedAt = '2026-12-01T10:10:00Z';
+  expect(pass()).toBe(true);
+  expect(subject().fields.ci).toBe('success');
+  expect(subject().fields.requestedChecks).toBe('pending');
+  expect(wait()).toBe('running');
+  // The gate is created and passes, moving no timestamp.
+  pull.checks = [
+    ...labelRun('COMPLETED'),
+    { ...job('Heavy gate'), databaseId: 3, runStatus: 'COMPLETED' },
+  ];
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('success');
+  expect(wait()).toBeNull();
+
+  // A run that completed and never created the gate: missing.
+  pull.head = sha('b');
+  pull.updatedAt = '2026-12-01T10:30:00Z';
+  pull.checks = labelRun('IN_PROGRESS');
+  expect(pass()).toBe(true);
+  expect(
+    record(paths, () => ({
+      by: 'lead:88f005b3',
+      op: 'set',
+      subject: 'pr:603',
+      fields: {
+        checks_requested_head: sha('b'),
+        checks_requested_at: new Date(clock).toISOString(),
+      },
+    })).written,
+  ).toBe(true);
+  clock += 10 * 60_000;
+  expect(pass()).toBe(true);
+  expect(wait()).toBe('running');
+  pull.checks = labelRun('COMPLETED');
+  expect(pass()).toBe(true);
+  expect(subject().fields.requestedChecks).toBe('absent');
+  expect(wait()).toBe('missing');
+});
+
+test('a head whose requested checks passed with no request of its own is satisfied, and one whose checks did not is not requested', () => {
+  const settings = {
+    kind: 'label' as const,
+    label: 'run-heavy',
+    checks: ['Heavy gate'],
+    alsoRequired: ['Draft checks'],
+  };
+  const pull: FakePull = {
+    number: 604,
+    head: sha('a'),
+    draft: true,
+    checks: [job('Draft checks'), { ...job('Heavy gate'), databaseId: 1 }],
+  };
+  const fake = fakeGitHub([pull]);
+  const pass = () =>
+    collect([githubCollector(undefined, undefined, undefined, settings)], {
+      paths,
+      run: fake.run,
+      env: {},
+      now: () => new Date((clock += 60_000)),
+    })[0]?.ok;
+  const wait = () =>
+    checksWait(current(paths).subjects['pr:604']!, clock, settings);
+  expect(pass()).toBe(true);
+  expect(
+    record(paths, () => ({
+      by: 'lead:88f005b3',
+      op: 'set',
+      subject: 'pr:604',
+      fields: { checks_requested_head: sha('a') },
+    })).written,
+  ).toBe(true);
+  expect(wait()).toBeNull();
+  // A clean merge of the base branch: the gate reuses the green result on
+  // the new head, and no new request is made.
+  pull.head = sha('b');
+  pull.updatedAt = '2026-12-01T10:10:00Z';
+  expect(pass()).toBe(true);
+  expect(current(paths).subjects['pr:604']!.fields.checks_requested_head).toBe(
+    sha('a'),
+  );
+  expect(wait()).toBeNull();
+  // A head whose gate is skipped, with no request: not requested.
+  pull.head = sha('c');
+  pull.updatedAt = '2026-12-01T10:20:00Z';
+  pull.checks = [
+    job('Draft checks'),
+    { ...job('Heavy gate', 'SKIPPED'), databaseId: 2 },
+  ];
+  expect(pass()).toBe(true);
+  expect(wait()).toBe('not-requested');
 });
 
 test('a requested head whose label read came before the heavy run is read again until its requested checks pass', () => {
