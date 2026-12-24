@@ -304,6 +304,8 @@ test('only the kinds in the table are ever sent', () => {
     'review-queued': 'lead',
     escalate: 'lead',
     'review-self-check': 'owner',
+    'pr-deadline': 'owner',
+    'pr-unrouted': 'lead',
     'train-green-unmerged': 'owner',
     'train-red': 'owner',
     'train-stalled': 'owner',
@@ -1391,6 +1393,60 @@ test('a green head the factory cannot ask a review for tells its owner, or the l
     `#1585 is green at aaaaaaaaa, but its G6 review cannot be asked: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
   );
   expect(t.sends[0]![2]).toContain(`--head ${head}`);
+});
+
+test("a routed fix's deadline goes to its live owner only, once per deadline", () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = (number: number, cause: string, due: string) =>
+    `ACTION pr-deadline pr:${number} ${cause}:${head} ${due}`;
+  t.send(
+    [
+      line(1585, 'g5', '2026-12-24T10:30Z'),
+      // No live owner: nobody is told; the mover routes it on.
+      line(7, 'g5', '2026-12-24T10:30Z'),
+    ],
+    0,
+  );
+  t.send([line(1585, 'g5', '2026-12-24T10:30Z')], 30);
+  expect(t.sends.map((send) => send[1])).toEqual([OWNER]);
+  expect(t.sends[0]![2]).toContain(
+    'G5 asked for changes on #1585 at aaaaaaaaa and no fix is pushed: push the fix by 10:30 UTC, or the factory hands it to another builder seat.',
+  );
+  // A new deadline on the same head (a seat that took it over) is told too.
+  t.send([line(1585, 'g5', '2026-12-24T11:30Z')], 60);
+  expect(t.sends).toHaveLength(2);
+  const stale = setup();
+  stale.send([line(1585, 'self-check', '2026-12-24T10:30Z')], 0);
+  expect(stale.sends[0]![2]).toContain(
+    `the Self-check of #1585 names another head than aaaaaaaaa: run crewmill review '${PRODUCT.repo}#1585' --checklist, update the Self-check for its head, then ask with --head ${head} by 10:30 UTC`,
+  );
+  // Only the exact shape is sent.
+  const odd = setup();
+  expect(
+    odd.send(
+      [
+        `ACTION pr-deadline pr:1585 g5:${head} 10:30`,
+        `ACTION pr-deadline pr:1585 g7:${head} 2026-12-24T10:30Z`,
+      ],
+      0,
+    ),
+  ).toEqual([]);
+});
+
+test('a routed fix no seat could take goes to the lead once per head, cause and reason', () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = `ACTION pr-unrouted pr:1585 g6:${head} no-seat`;
+  t.send([line], 0);
+  t.send([line], 30);
+  expect(t.sends.map((send) => send[1])).toEqual([LEAD]);
+  expect(t.sends[0]![2]).toContain(
+    'G6 asked for changes on #1585 at aaaaaaaaa and no fix is pushed; its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it.',
+  );
+  expect(t.send([`ACTION pr-unrouted pr:1585 g6:${head} other`], 31)).toEqual(
+    [],
+  );
 });
 
 test('a stale fleet readiness incident reaches the lead and is deduplicated', () => {

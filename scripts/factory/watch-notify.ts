@@ -17,6 +17,11 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
+import {
+  DEADLINE_LINE,
+  UNROUTED_LINE,
+  type LeadReason,
+} from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
@@ -312,6 +317,25 @@ const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
+/** What a routed fix is for, in a `pr-deadline` or `pr-unrouted` hint. */
+const fixText = (cause: string, number: string, head: string) =>
+  cause === 'self-check'
+    ? `the Self-check of #${number} names another head than ${head.slice(0, 9)}`
+    : `${cause.toUpperCase()} asked for changes on #${number} at ${head.slice(0, 9)} and no fix is pushed`;
+const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
+  'no-seat':
+    'its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it',
+  'not-taken':
+    'it was handed to a builder seat and no seat took it in time: free a seat, fix it, or hold it',
+  missed:
+    'the seat that took it over let its own deadline pass too: decide who fixes it, or hold it',
+  refused:
+    'the factory could not hand it to a seat (its owner markers, a decision, its owner or the session list changed): fix its markers, fix it, or hold it',
+  'round-limit':
+    'its review round limit is spent, so no seat gets it: decide whether a further round is allowed (crewmill review --extra-round) or hold it',
+  'no-issue':
+    'it links no open issue of a builder area, so no seat can take it: link one, fix it, or close it',
+};
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
 /**
  * An alert the watch observed but held back this pass (a stale collector
@@ -365,6 +389,17 @@ function addressees(
   if (to === 'lead' && kind === REVIEW_QUEUED_KIND) {
     const hint = reviewQueuedHint(line);
     return hint ? [{ role: 'lead', hint }] : [];
+  }
+  if (to === 'lead' && kind === 'pr-unrouted') {
+    const parsed = UNROUTED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, reason] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `${fixText(cause!, number!, head!)}; ${UNROUTED_HINT[reason as LeadReason]}.`,
+      },
+    ];
   }
   if (to === 'lead')
     return [
@@ -475,6 +510,17 @@ function addressees(
     return live_.length
       ? live_.map((role) => ({ role, hint }))
       : [{ ...noOwner, hint }];
+  }
+  if (kind === 'pr-deadline') {
+    const parsed = DEADLINE_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, due] = parsed;
+    const step =
+      cause === 'self-check'
+        ? `run crewmill review '${PRODUCT.repo}#${number}' --checklist, update the Self-check for its head, then ask with --head ${head}`
+        : 'push the fix';
+    const hint = `${fixText(cause!, number!, head!)}: ${step} by ${due!.slice(11, 16)} UTC, or the factory hands it to another builder seat.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'approved-waiting') {
     const parsed = WAITING.exec(line);

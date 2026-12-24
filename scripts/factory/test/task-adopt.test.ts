@@ -2595,3 +2595,67 @@ test("a builder adopts the lead's live pull request only through a recorded hand
   expect(t.pull.body).toContain(`<!-- factory-owner-role: ${seat.role} -->`);
   expect(t.pull.head.ref).toBe('lead/revert-x');
 });
+
+test("a builder adopts a live builder's pull request only through a recorded takeover of its exact head and owner (issue 3)", () => {
+  const owned = (recovery?: { takeover?: true; owner?: string }) => {
+    const t = fixture();
+    t.pull.head.ref = `${otherSeat.role}/issue-3839-20261224-1000`;
+    t.pull.body = [
+      `<!-- factory-owner: ${other} -->`,
+      `<!-- factory-owner-role: ${otherSeat.role} -->`,
+      `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->`,
+      '',
+      'Refs: issue 3839',
+    ].join('\n');
+    record(
+      t.paths,
+      () => ({
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:3854',
+        sha: t.pull.head.sha,
+        fields: {
+          owner: other,
+          owner_role: otherSeat.role,
+          branch: t.pull.head.ref,
+        },
+      }),
+      { now },
+    );
+    if (recovery) {
+      const { owner = other, ...rest } = recovery;
+      const recorded = {
+        repo: PRODUCT_REPO,
+        number: 3854,
+        head: t.pull.head.sha,
+        owner,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 7957000001 },
+        handoff: true,
+        ...rest,
+      };
+      for (const subject of ['issue:3839', 'pr:3854'])
+        record(
+          t.paths,
+          () => ({
+            by: 'collector:recycle',
+            op: 'set',
+            subject,
+            fields: { pr_recovery: recorded },
+          }),
+          { now },
+        );
+    }
+    rosterTask(t, seat, successor, 3839);
+    return t;
+  };
+  // The owner is live: a hand-off that is not a takeover leaves it its
+  // pull request, as does a takeover recorded from another owner.
+  for (const t of [owned({}), owned({ takeover: true, owner: prior })]) {
+    expect(t.task('adopt', 'pr:3854')).toBe(1);
+    expect(t.editedBodies).toEqual([]);
+  }
+  const t = owned({ takeover: true });
+  expect(t.task('adopt', 'pr:3854')).toBe(0);
+  expect(t.pull.body).toContain(`<!-- factory-owner: ${successor} -->`);
+  expect(t.pull.body).toContain(`<!-- factory-owner-role: ${seat.role} -->`);
+});
