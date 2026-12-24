@@ -146,8 +146,9 @@ export const isHeadLineItem = (item: string) =>
  * The body with its Self-check's `Head:` line set to this head: an existing
  * `Head:` line in the section is replaced, otherwise one is put after the
  * heading. Null when the body has no Self-check section. Only the factory's
- * review-ready pass calls it, when the head line is all that is missing
- * (owner, 2026-12-22: three ready pull requests waited two hours for it).
+ * review-ready pass and pull request mover (pr-mover.ts) call it, when the
+ * head line is all that is missing (owner, 2026-12-22: three ready pull
+ * requests waited two hours for it).
  */
 export function withHeadLine(body: string, head: string): string | null {
   const lines = body.split(/\r?\n/);

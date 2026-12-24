@@ -1379,7 +1379,7 @@ test('an escalation reaches the lead once per cause, and again only after four h
   expect(bare.sends).toEqual([]);
 });
 
-test('a ready head the factory cannot ask a review for tells its owner, or the lead, what is missing once per head', () => {
+test('a green head the factory cannot ask a review for tells its owner, or the lead, what is missing once per head', () => {
   const t = setup();
   const head = 'a'.repeat(40);
   const line = (number: number) =>
@@ -1388,7 +1388,7 @@ test('a ready head the factory cannot ask a review for tells its owner, or the l
   t.send([line(1585), line(7)], 30);
   expect(t.sends.map((send) => send[1])).toEqual([OWNER, LEAD]);
   expect(t.sends[0]![2]).toContain(
-    `its G6 review cannot be asked for aaaaaaaaa: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
+    `#1585 is green at aaaaaaaaa, but its G6 review cannot be asked: its Self-check is missing head-line, g6-tests. Run crewmill review '${PRODUCT.repo}#1585' --checklist`,
   );
   expect(t.sends[0]![2]).toContain(`--head ${head}`);
 });

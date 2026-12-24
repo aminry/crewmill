@@ -99,12 +99,13 @@ test('with no record or a damaged one, the head is green only on a green Draft r
   expect(draftChecksGreen(run, file, pull)).toBe(false);
 });
 
-test('readyPulls reads the head branch and asks the Draft checks with it', () => {
+test('readyPulls reads the head branch and base, and asks the Draft checks with the branch', () => {
   answers['/pulls/5'] = {
     number: 5,
     state: 'open',
     body: 'text',
     head: { sha: sha('a'), ref: 'feature' },
+    base: { ref: 'main' },
   };
   draftRun('success');
   const pulls = readyPulls(run, root);
@@ -112,6 +113,7 @@ test('readyPulls reads the head branch and asks the Draft checks with it', () =>
     body: 'text',
     head: sha('a'),
     branch: 'feature',
+    base: 'main',
   });
   expect(pulls.green(5, sha('a'), 'feature')).toBe(true);
   expect(calls).toContainEqual(expect.stringContaining('branch=feature'));
