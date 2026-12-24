@@ -352,14 +352,17 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
   const team = file.project?.team ?? repositorySlug(repoName);
   const roles = file.review?.roles ?? DEFAULT_REVIEW_ROLES;
   const policy = reviewPolicy(file.preset, file.review?.policy);
+  const rules = file.task?.rules ?? 'AGENTS.md';
+  const areas = file.task?.areas ?? 'docs/agents/README.md';
   const review: ProjectFile['review'] = {
     ...withoutPolicy(file.review),
     g6Approval: file.review?.g6Approval ?? 'g6-approved',
     roles,
     exempt: file.review?.exempt ?? DOCS_PATHS,
+    // Every session loads these as its rules, so a change to one needs the
+    // policy's default gates, whatever class its path is in.
     scriptReadMarkdown: file.review?.scriptReadMarkdown ?? [
-      'AGENTS.md',
-      'CLAUDE.md',
+      ...new Set(['AGENTS.md', 'CLAUDE.md', rules, areas]),
     ],
     ...(policy ? { policy } : {}),
   };
@@ -428,14 +431,14 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
       holdLabel: 'hold',
     },
     task: {
-      rules: 'AGENTS.md',
-      areas: 'docs/agents/README.md',
       startsPerTick: builderSeats.length,
       maxBuilderSessions: builderSeats.length,
       desk: 'lead',
       costSamples: 5,
       ...file.task,
       prefix: file.task?.prefix ?? team,
+      rules,
+      areas,
     },
     usage: {
       pollMs: 300_000,

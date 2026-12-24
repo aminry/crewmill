@@ -136,8 +136,19 @@ test('a solo starter file of a few lines loads and validates, with no placeholde
   const policy = compiledReviewPolicy(config.review);
   expect(policy.gatesForPaths(['docs/guide.md'])).toEqual([]);
   expect(policy.gatesForPaths(['src/app.ts', 'README.md'])).toEqual(['g5']);
-  // The rules every session loads are a floor no class lowers.
-  expect(policy.gatesForPaths(['AGENTS.md'])).toEqual(['g5']);
+  // The rules every session loads are a floor no class lowers, the area
+  // notes the builder prompt names included.
+  expect(config.review.scriptReadMarkdown).toEqual([
+    'AGENTS.md',
+    'CLAUDE.md',
+    'docs/agents/README.md',
+  ]);
+  for (const path of ['AGENTS.md', 'CLAUDE.md', 'docs/agents/README.md'])
+    expect(policy.gatesForPaths([path])).toEqual(['g5']);
+  expect(
+    load(SOLO + 'task:\n  areas: docs/notes/README.md\n').review
+      .scriptReadMarkdown,
+  ).toEqual(['AGENTS.md', 'CLAUDE.md', 'docs/notes/README.md']);
 });
 
 test('the commands load a solo starter file as they load any project', () => {

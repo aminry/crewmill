@@ -146,7 +146,7 @@ A seat's `row` defaults to the role's words capitalized (`platform-a`: `Platform
 | `review.g6Approval` | `g6-approved` |
 | `review.roles` | G5 as `reviewer` with the header `### G5 review of #{number} at {head}`, and G6 as `security` with the header `g6-{verdict} {head}` and the verdicts `approved`, `changes` and `withdrawn`. |
 | `review.exempt` | `docs/` and Markdown. |
-| `review.scriptReadMarkdown` | `AGENTS.md` and `CLAUDE.md`. |
+| `review.scriptReadMarkdown` | `AGENTS.md`, `CLAUDE.md`, `task.rules` and `task.areas`, which every session loads as its rules. |
 | `review.sessions` | 6 review sessions per role. |
 | `review.policy` | The preset's (see [Presets](#presets)); none for `custom`. |
 
