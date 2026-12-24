@@ -166,7 +166,7 @@ export function readFilesTier(
  * diff could not be read, or names a file the delta's paths do not, so the
  * caller keeps the whole pull request's tier. No head reaches the path rule,
  * as in the delta scope's own check (review-scope.ts): the single-file
- * project-file shortcut never lowers it.
+ * project-file shortcut never lowers it, and a hook error guards.
  */
 export function tierOfDelta(
   repo: string,
@@ -188,13 +188,17 @@ export function tierOfDelta(
     )
   )
     return undefined;
+  // A hook error guards, so it fails closed and never fails the request or
+  // the session start that asks.
+  let guarded: boolean;
+  try {
+    guarded = guardedPathOf(repo, files, undefined, policy, checkGuarded);
+  } catch {
+    guarded = true;
+  }
   return {
     ...withLabelRule(
-      classifyFiles(
-        files,
-        guardedPathOf(repo, files, undefined, policy, checkGuarded),
-        policy.isDeclarationPath,
-      ),
+      classifyFiles(files, guarded, policy.isDeclarationPath),
       labelsNeedG6(labels),
     ),
     head,

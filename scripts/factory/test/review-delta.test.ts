@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
-import { G6_APPROVAL } from '../project.ts';
+import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
 import { fetchedDeltaReader, type OwnChange } from '../review-delta.ts';
 import { decideScope } from '../review-scope.ts';
 import { tierOfDelta } from '../review-tier-read.ts';
@@ -414,5 +414,28 @@ describe('the tier of a delta review, from the change since the approved head', 
       head,
       from: p.approved,
     });
+    // A product's guarded-paths hook that fails guards too, under the legacy
+    // rule, rather than failing the request or the session start.
+    const legacy = compiledReviewPolicy({ ...review, policy: undefined });
+    const hook = (files: string[], at?: string) => {
+      expect(files).toEqual(['scripts/a.ts']);
+      expect(at).toBeUndefined();
+      throw new Error('Invalid project review-path verdict');
+    };
+    expect(
+      tierOfDelta(PRODUCT_REPO, delta, p.approved, head, [], legacy, hook)
+        ?.reasons,
+    ).toEqual(['guarded, protected, CI or migration path']);
+    expect(
+      tierOfDelta(
+        PRODUCT_REPO,
+        delta,
+        p.approved,
+        head,
+        [],
+        legacy,
+        () => false,
+      )?.tier,
+    ).toBe(1);
   });
 });
