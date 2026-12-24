@@ -35,23 +35,16 @@ export interface NameEntry {
   hash: string;
 }
 
-interface RegexEntry {
-  flags: string;
-  parts: string[];
-}
-
 export interface NamePolicyFile {
   comment?: string;
   salt: string;
   names: NameEntry[];
-  retiredNames: RegexEntry;
 }
 
 export interface NamePolicy {
   salt: string;
   /** Per kind, the lengths of its names and the set of their hashes. */
   kinds: ReadonlyMap<NameKind, { lengths: number[]; hashes: Set<string> }>;
-  retired: RegExp;
 }
 
 const KINDS: readonly NameKind[] = ['text', 'word', 'prefix', 'abbr'];
@@ -98,14 +91,7 @@ export function compileNamePolicy(file: NamePolicyFile): NamePolicy {
     one.hashes.add(entry.hash);
     kinds.set(entry.kind, one);
   }
-  const { parts, flags } = file.retiredNames ?? {};
-  if (!Array.isArray(parts) || typeof flags !== 'string')
-    throw new Error('the project-name policy has no retired names');
-  return {
-    salt: file.salt,
-    kinds,
-    retired: new RegExp(parts.join(''), `${flags}g`),
-  };
+  return { salt: file.salt, kinds };
 }
 
 export const POLICY_FILE = join(
@@ -193,8 +179,6 @@ function lineSpans(line: string, policy: NamePolicy): Span[] {
     )
       spans.push({ start, end });
   }
-  for (const match of line.matchAll(policy.retired))
-    spans.push({ start: match.index, end: match.index + match[0].length });
   return spans.sort((a, b) => a.start - b.start || b.end - a.end);
 }
 
