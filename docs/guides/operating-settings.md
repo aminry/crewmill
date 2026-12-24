@@ -40,6 +40,7 @@ The patch also accepts `"reviewPolicy"` to replace `review.policy` whole for the
 `review.policy.guardedPathsFloor` can be set only in `.factory/project.yml`; `crewmill config apply` rejects it in `"reviewPolicy"` patches and preserves the repository setting when another `"reviewPolicy"` override is applied.
 Set `"reviewPolicy": null` to restore the repository's `review.policy` (or the legacy `review.exempt` default when absent).
 The patch also accepts `"notices"` for the lead-notice settings a project can also supply under `notices` in `.factory/project.yml`, such as `"reviewQueuedMin"`, the minutes a review request may stay queued before the lead is told why (an integer from 0 to 1440, default 60, where 0 turns the notice off).
+The same goes for `"runnerPoolWaitMin"`, the minutes a pull request's CI job may wait for a runner of a full self-hosted pool before its owner is told (an integer from 0 to 1440, default 30, where 0 turns the line off), and `"runnerPoolWaitMinByLabel"`, a pool's own limit by one of its runner labels, such as `{ "ci-heavy": 90 }`, where the smallest limit that applies to a job wins.
 Set an individual `notices` field to `null` to restore its default, or set `"notices": null` to restore all notice defaults.
 The patch also accepts `"queueGate": { "waitLimitMinutes": 60, "maxCapacityWaitMinutes": 90 }` to override the queue gate's wait limit or capacity-wait excuse bound for the selected project.
 Set an individual `queueGate` field to `null` to restore its default, or set `"queueGate": null` to restore all queue gate defaults.

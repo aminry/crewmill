@@ -2180,90 +2180,118 @@ if (args[0] === 'ls') {
       actions: [{ kind: 'tell', gates: ['g5'] }],
     });
   }, 180_000);
-  test("a CHANGES fix past its live owner's deadline is taken from it for an idle seat: the owner is told to stop first, then the hand-off is recorded", () => {
-    const verdict = {
-      head: HEAD,
-      reviewer: 'G5',
-      word: 'CHANGES',
-      at: '2026-12-24T09:00:00Z',
-      id: 9001,
-    };
-    const body = [
-      `<!-- factory-owner: ${PLATFORM} -->`,
-      '<!-- factory-owner-role: platform -->',
-      'Refs: issue 5',
-    ].join('\n');
-    const long = new Date(Date.now() - 90 * MINUTE).toISOString();
-    const t = installation(
-      [
-        {
-          number: 5,
-          body,
-          fields: {
-            draft: false,
-            headReviews: [verdict],
-            refs: ['issue:5'],
+  test.each([
+    ['past its deadline', false],
+    ['the check-in found silent, at once', true],
+  ])(
+    'a CHANGES fix of a live owner %s is taken from it for an idle seat: the owner is told to stop first, then the hand-off is recorded',
+    (_, silent) => {
+      const verdict = {
+        head: HEAD,
+        reviewer: 'G5',
+        word: 'CHANGES',
+        at: '2026-12-24T09:00:00Z',
+        id: 9001,
+      };
+      const body = [
+        `<!-- factory-owner: ${PLATFORM} -->`,
+        '<!-- factory-owner-role: platform -->',
+        'Refs: issue 5',
+      ].join('\n');
+      const long = new Date(Date.now() - 90 * MINUTE).toISOString();
+      const t = installation(
+        [
+          {
+            number: 5,
+            body,
+            fields: {
+              draft: false,
+              headReviews: [verdict],
+              refs: ['issue:5'],
+            },
+            // Its owner had 30 minutes, then a deadline that has passed.
+            record: {
+              head: HEAD,
+              headSince: long,
+              state: 'changes',
+              since: long,
+              owner: PLATFORM,
+              ownerSince: long,
+              actions: silent
+                ? []
+                : [
+                    {
+                      kind: 'deadline',
+                      at: new Date(Date.now() - 60 * MINUTE).toISOString(),
+                      cause: 'g5',
+                      owner: PLATFORM,
+                      due: new Date(Date.now() - 30 * MINUTE)
+                        .toISOString()
+                        .slice(0, 16)
+                        .concat('Z'),
+                      result: 'done',
+                      lines: [],
+                    },
+                  ],
+            },
           },
-          // Its owner had 30 minutes, then a deadline that has passed.
-          record: {
-            head: HEAD,
-            headSince: long,
-            state: 'changes',
-            since: long,
-            owner: PLATFORM,
-            ownerSince: long,
-            actions: [
-              {
-                kind: 'deadline',
-                at: new Date(Date.now() - 60 * MINUTE).toISOString(),
-                cause: 'g5',
-                owner: PLATFORM,
-                due: new Date(Date.now() - 30 * MINUTE)
-                  .toISOString()
-                  .slice(0, 16)
-                  .concat('Z'),
-                result: 'done',
-                lines: [],
+        ],
+        { issues: [5] },
+      );
+      if (silent)
+        // The check-in's record of its owner: woken, and silent since.
+        writeFileSync(
+          join(t.home.root, 'task-costs.json'),
+          JSON.stringify({
+            finished: {},
+            told: {},
+            backstops: {
+              [PLATFORM]: {
+                slot: 'platform',
+                issue: '5',
+                startedAt: long,
+                checkedAt: long,
+                wokeAt: long,
+                silentAt: new Date(Date.now() - 5 * MINUTE).toISOString(),
               },
-            ],
-          },
-        },
-      ],
-      { issues: [5] },
-    );
-    const first = t.tick();
-    expect(first.stdout).toContain(
-      `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
-    );
-    const sends = t.read('paseo-sends.log').trim().split('\n');
-    expect(sends).toHaveLength(1);
-    expect(sends[0]).toContain(
-      `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES`,
-    );
-    const issue = current(t.home).subjects['issue:5']!;
-    expect(issue.fields.pr_recovery).toEqual({
-      repo: PRODUCT_REPO,
-      number: 5,
-      head: HEAD,
-      notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
-      owner: PLATFORM,
-      handoff: true,
-      takeover: true,
-    });
-    expect(
-      readMoverFile(t.home).file.prs['5']!.actions.map((one) => [
-        one.kind,
-        one.result,
-      ]),
-    ).toEqual([
-      ['deadline', 'done'],
-      ['handoff', 'done'],
-    ]);
-    // The next tick takes nothing again.
-    const second = t.tick();
-    expect(second.stdout).not.toContain('pr-mover: handed');
-    expect(t.read('paseo-sends.log').trim().split('\n')).toHaveLength(1);
-  }, 180_000);
+            },
+          }),
+        );
+      const first = t.tick();
+      expect(first.stdout).toContain(
+        `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
+      );
+      const sends = t.read('paseo-sends.log').trim().split('\n');
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toContain(
+        `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES`,
+      );
+      const issue = current(t.home).subjects['issue:5']!;
+      expect(issue.fields.pr_recovery).toEqual({
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+        owner: PLATFORM,
+        handoff: true,
+        takeover: true,
+      });
+      expect(
+        readMoverFile(t.home).file.prs['5']!.actions.map((one) => [
+          one.kind,
+          one.result,
+        ]),
+      ).toEqual([
+        ...(silent ? [] : [['deadline', 'done']]),
+        ['handoff', 'done'],
+      ]);
+      // The next tick takes nothing again.
+      const second = t.tick();
+      expect(second.stdout).not.toContain('pr-mover: handed');
+      expect(t.read('paseo-sends.log').trim().split('\n')).toHaveLength(1);
+    },
+    180_000,
+  );
 
   /**
    * Two commits on the product checkout's tip that write the same file

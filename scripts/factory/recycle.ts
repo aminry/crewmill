@@ -259,6 +259,13 @@ import { prPriority } from './pr-priority.ts';
 import type { OpenPull } from './task-idle.ts';
 import { handOffPulls } from './seat-handoff.ts';
 import {
+  diagnosePulls,
+  keptPools,
+  pullText,
+  wakeMessage,
+  type PullDiagnosis,
+} from './check-in-diagnosis.ts';
+import {
   adoptPull,
   claimReadsOpenPulls,
   listedSessions,
@@ -3611,23 +3618,36 @@ function lostReviews(
   });
 }
 
-/** What the desk notice found of the session and its pull requests, so the desk need not look. */
+/**
+ * What the desk notice found of the session and its pull requests, so the
+ * desk need not look (issue 3, rule 6): the session, whether a wake went
+ * unanswered, and each pull request's head, mover state and age, and the
+ * capacity wait of its jobs.
+ */
 function backstopDiagnosis(
   agent: PaseoAgent | undefined,
   pulls: readonly OpenPull[] | null,
+  facts: readonly PullDiagnosis[],
   lastMove: number,
   now: Date,
+  wokeAt?: string,
+  wakeUndelivered = false,
 ): string {
+  const woken =
+    wokeAt && Number.isFinite(Date.parse(wokeAt))
+      ? `, woken ${elapsedTime(now.getTime() - Date.parse(wokeAt))} ago with no answer`
+      : wakeUndelivered
+        ? ', and a wake could not be delivered'
+        : '';
   const session = agent
-    ? `Session ${agent.status === 'closed' ? 'closed' : agent.status === 'running' ? 'in a turn' : 'idle'}.`
+    ? `Session ${agent.status === 'closed' ? 'closed' : agent.status === 'running' ? 'in a turn' : 'idle'}${woken}.`
     : 'Session no longer listed.';
   if (!pulls) return `${session} Its pull requests could not be read.`;
   if (!pulls.length) return `${session} It has no open pull request.`;
   const list = pulls
     .slice(0, 5)
-    .map(
-      (pr) =>
-        `${pr.repo === FACTORY.repo ? 'factory ' : ''}#${pr.number} (${pr.draft ? 'draft' : 'ready'}${pr.head ? `, head ${pr.head.slice(0, 7)}` : ''})`,
+    .map((pr) =>
+      pullText(facts.find((one) => one.pull === pr) ?? { pull: pr }, now),
     )
     .join(', ');
   const moved =
@@ -3635,6 +3655,31 @@ function backstopDiagnosis(
       ? `last moved ${elapsedTime(now.getTime() - lastMove)} ago`
       : 'no push, review, check or queue change seen since the check-in';
   return `${session} Pull requests: ${list}; ${moved}.`;
+}
+
+/**
+ * Whether a session the check-in recorded silent has shown life since: its
+ * own answer in the handover, a turn, or a push to a pull request head the
+ * notice recorded (the collected state's head, with no read).
+ */
+function silenceEnded(
+  notice: { slot: string; heads?: Record<string, string> },
+  id: string,
+  listed: readonly PaseoAgent[],
+  state: FactoryState,
+  program: string,
+): boolean {
+  if (listed.some((one) => one.id === id && one.status === 'running'))
+    return true;
+  if (taskBackstopAnswer(join(program, HANDOVER_DIR, `${notice.slot}.md`), id))
+    return true;
+  return Object.entries(notice.heads ?? {}).some(([key, head]) => {
+    const number = key.startsWith(`${PRODUCT.repo}#`)
+      ? key.slice(PRODUCT.repo.length + 1)
+      : undefined;
+    const sha = number ? state.subjects[`pr:${number}`]?.sha : undefined;
+    return typeof sha === 'string' && sha !== head;
+  });
 }
 
 /** Retry pending desk deliveries even when the builder has since finished or been replaced. */
@@ -3651,6 +3696,17 @@ function tellDeskOfBackstops(
   let reviews: ReturnType<typeof readReviews> | undefined;
   const reviewRows = () => (reviews ??= backstopReviews(deps));
   for (const [id, notice] of Object.entries(book.backstops ?? {})) {
+    // Silence ends on a sign of life (issue 3, rule 6): the session's own
+    // answer, a turn, or a push to a head the notice recorded. Local facts
+    // only, so a notice the desk already has costs no read.
+    if (
+      notice.silentAt &&
+      deps.mode !== 'dry' &&
+      silenceEnded(notice, id, listed, state, deps.program)
+    ) {
+      delete notice.silentAt;
+      writeCosts(deps, book, now);
+    }
     if (notice.deskAt) continue;
     const { slot, issue, startedAt, checkedAt } = notice;
     const handover = join(deps.program, HANDOVER_DIR, `${slot}.md`);
@@ -3712,6 +3768,78 @@ function tellDeskOfBackstops(
       )
     )
       continue;
+    // Rule 6 (issue 3): a missing reply is diagnosed before anyone is told.
+    // A loaded session at rest is woken once with what each of its pull
+    // requests asks of it, and the desk hears only if it stays silent for
+    // another reply wait after that, in a turn or not.
+    if (
+      answerable &&
+      notice.wokeAt &&
+      now.getTime() - Date.parse(notice.wokeAt) < TASK_REPLY_MS
+    )
+      continue;
+    // The heads' runs are read once before the wake and once after it, so
+    // a retried delivery reads no more of GitHub.
+    const readRuns =
+      !notice.runsReadAt ||
+      (notice.wokeAt !== undefined &&
+        Date.parse(notice.runsReadAt) <= Date.parse(notice.wokeAt));
+    let diagnosed: PullDiagnosis[] | undefined;
+    const facts = (): PullDiagnosis[] => {
+      if (diagnosed) return diagnosed;
+      diagnosed = diagnosePulls(
+        {
+          paths: deps.paths,
+          run: deps.run,
+          limits: {
+            defaultMin: notices.runnerPoolWaitMin,
+            byLabel: notices.runnerPoolWaitMinByLabel,
+          },
+          readRuns,
+          ...(notice.pools ? { known: notice.pools } : {}),
+        },
+        pulls ?? [],
+        now,
+      );
+      // What the read found is kept, so a retried line still names it.
+      if (readRuns && deps.mode !== 'dry' && pulls?.length) {
+        notice.runsReadAt = now.toISOString();
+        const pools = keptPools(diagnosed, now);
+        if (Object.keys(pools).length) notice.pools = pools;
+        else delete notice.pools;
+        writeCosts(deps, book, now);
+      }
+      return diagnosed;
+    };
+    // A wake that is not delivered is tried for two reply waits, then the
+    // desk is told: a failure here must not silence the notice.
+    const wakeUndelivered =
+      notice.wakeTriedAt !== undefined &&
+      now.getTime() - Date.parse(notice.wakeTriedAt) >= 2 * TASK_REPLY_MS;
+    if (answerable && agent.status === 'idle' && !notice.wokeAt) {
+      if (!wakeUndelivered) {
+        const wake = wakeMessage(id, issue, pulls ? facts() : null, now);
+        if (deps.mode === 'dry') {
+          deps.out(`DRY: would wake ${slot} on issue ${issue}: ${wake}`);
+          continue;
+        }
+        const sent = sendToRole(
+          {
+            run: deps.run,
+            env: process.env,
+            out: deps.out,
+            skipUnloaded: true,
+            roster: { ...roster, [ROLE_NAMES[slot]!]: id },
+          },
+          slot,
+          wake,
+        );
+        if (sent.code === 0) notice.wokeAt = now.toISOString();
+        else notice.wakeTriedAt ??= now.toISOString();
+        writeCosts(deps, book, now);
+        continue;
+      }
+    }
     if (
       notices.skipBackstopOnProgress &&
       answer &&
@@ -3724,13 +3852,33 @@ function tellDeskOfBackstops(
       writeCosts(deps, book, now);
       continue;
     }
+    // The line is already in the digest: nothing to build or read.
+    if (
+      notices.taskDigestMinutes > 0 &&
+      book.digest?.pending.some((item) => item.key === `backstop:${id}`)
+    )
+      continue;
     const status =
       answer ??
       (task ? 'task finished before a reply' : 'no handover reply yet');
     const elapsed = elapsedTime(
       task?.elapsedMs ?? now.getTime() - Date.parse(startedAt),
     );
-    const message = `BLOCKED: ${slot} on issue ${issue} has run for ${elapsed}. Status: ${status}. ${backstopDiagnosis(agent, pulls, lastMove, now)} See handover/${slot}.md.`;
+    // A session that cannot answer, or stayed silent after its wake, is no
+    // live owner for the seat routing (rule 6's hand-off, `silentSessions`).
+    if (
+      !answer &&
+      !task &&
+      !notice.silentAt &&
+      deps.mode !== 'dry' &&
+      (!agent ||
+        sessionGone(agent.status) ||
+        (agent.status === 'idle' && (notice.wokeAt || wakeUndelivered)))
+    ) {
+      notice.silentAt = now.toISOString();
+      writeCosts(deps, book, now);
+    }
+    const message = `BLOCKED: ${slot} on issue ${issue} has run for ${elapsed}. Status: ${status}. ${backstopDiagnosis(agent, pulls, facts(), lastMove, now, notice.wokeAt, wakeUndelivered)} See handover/${slot}.md.`;
     if (deps.mode === 'dry') {
       deps.out(`DRY: would tell ${TASK_PROJECT.desk}: ${message}`);
       continue;

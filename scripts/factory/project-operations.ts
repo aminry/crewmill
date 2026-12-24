@@ -108,6 +108,7 @@ export const DEFAULT_TASK_DIGEST_MINUTES = 60;
 export const DEFAULT_SKIP_BACKSTOP_ON_PROGRESS = true;
 export const DEFAULT_MEASUREMENT_SELF_POST = true;
 export const DEFAULT_REVIEW_QUEUED_MIN = 60;
+export const DEFAULT_RUNNER_POOL_WAIT_MIN = 30;
 
 export const DEFAULT_MAX_REVIEWS_PER_ROLE = 6;
 
@@ -150,6 +151,13 @@ export function noticeSettings(config: ProjectFile): NoticeSettings {
       config.notices?.measurementSelfPost ?? DEFAULT_MEASUREMENT_SELF_POST,
     reviewQueuedMin:
       config.notices?.reviewQueuedMin ?? DEFAULT_REVIEW_QUEUED_MIN,
+    runnerPoolWaitMin:
+      config.notices?.runnerPoolWaitMin ?? DEFAULT_RUNNER_POOL_WAIT_MIN,
+    runnerPoolWaitMinByLabel: Object.fromEntries(
+      Object.entries(config.notices?.runnerPoolWaitMinByLabel ?? {}).map(
+        ([label, min]) => [label.toLowerCase(), min],
+      ),
+    ),
   };
 }
 
@@ -475,6 +483,8 @@ const noticesKeys = new Set([
   'skipBackstopOnProgress',
   'measurementSelfPost',
   'reviewQueuedMin',
+  'runnerPoolWaitMin',
+  'runnerPoolWaitMinByLabel',
 ]);
 
 function noticesPatch(value: unknown): Record<string, unknown> {

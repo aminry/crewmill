@@ -22,9 +22,9 @@
 // an idle builder seat takes the fix from it (rule 3: the owner hears to stop
 // before the hand-off is recorded), or the lead hears when none is idle. A
 // gone owner's fix goes to a seat at once (`routeFix` below). A live owner
-// the check-in found silent counts as past its deadline, once the watch
-// passes the check-in's reader (`RouteDeps.silent`, issue 79); until then no
-// owner is silent.
+// the check-in found silent (`RouteDeps.silent`, check-in-diagnosis.ts)
+// counts as past its deadline.
+//
 // Build step 4 acts on an approved pull request once its state outlives its
 // limit (STATE_LIMIT_MIN), with the head unmoved:
 //   approved-dirty    approved and conflicting with the base, a conflict

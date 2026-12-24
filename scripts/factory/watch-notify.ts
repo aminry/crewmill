@@ -315,6 +315,8 @@ const UNTIL_TOLD = new Set([
 ]);
 const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
+const POOL_WAIT =
+  /^ACTION runner-pool-wait pr:([1-9]\d{0,9}) ([0-9a-f]{40}):(\S+) (\d+) free:(\d+)\/(\d+) job:(\d+)( org-runners:unreadable)?$/;
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
 /** What a routed fix is for, in a `pr-deadline` or `pr-unrouted` hint. */
@@ -500,6 +502,14 @@ function addressees(
       kind === 'checks-not-requested'
         ? `#${number} is green at ${head!.slice(0, 9)} for ${minutes} min with no checks requested, so no review is asked. When this head is ready for review, run crewmill-task request-checks pr:${number} (once per review round).`
         : `required checks missing on head ${head!.slice(0, 9)} of #${number}, ${minutes} min after its checks were requested: a stall, not a wait. Rerun a cancelled cheap-stage job; for a requested check that was skipped or never created, run crewmill-task request-checks pr:${number} again.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
+  if (kind === 'runner-pool-wait') {
+    const parsed = POOL_WAIT.exec(line);
+    if (!parsed) return [];
+    const [, number, head, pool, minutes, free, total, job, orgUnreadable] =
+      parsed;
+    const hint = `#${number}'s CI job ${job} at ${head!.slice(0, 9)} has waited ${minutes} min for a runner of the shared pool ${pool}: ${free} of ${total} runner${total === '1' ? '' : 's'} free${orgUnreadable ? " (the organisation's runners could not be read)" : ''}. The wait is the pool's, not your change's: do not re-run or push to restart it; keep working, and the checks start when a runner frees.`;
     return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'review-self-check') {
