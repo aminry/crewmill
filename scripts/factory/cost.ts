@@ -168,11 +168,20 @@ export function readSnapshots(paths: Paths): Snapshot[] {
     });
 }
 
-// A short Claude review can start and finish between ordinary cost snapshots.
-export function costSnapshots(paths: Paths): Snapshot[] {
+/**
+ * The cost snapshots, with one for each review's recorded cost: a short
+ * Claude review can start and finish between ordinary cost snapshots. Given a
+ * day, the reviews retired before it are left out (their costs are recorded
+ * before they retire), so a report reads only the archive files of its days.
+ */
+export function costSnapshots(paths: Paths, fromDay?: string): Snapshot[] {
+  const since = fromDay ? new Date(`${fromDay}T00:00:00.000Z`) : undefined;
   return [
     ...readSnapshots(paths),
-    ...readAllReviews(paths).flatMap((review) => {
+    ...readAllReviews(
+      paths,
+      since && Number.isFinite(since.getTime()) ? { since } : {},
+    ).flatMap((review) => {
       const cost = review.cost;
       if (!cost || !review.agent) return [];
       return [
@@ -977,7 +986,7 @@ export function tick(
 ) {
   const snapshot = takeSnapshot(deps);
   const today = snapshot.ts.slice(0, 10);
-  const snapshots = costSnapshots(deps.paths);
+  const snapshots = costSnapshots(deps.paths, dayBefore(today, 1));
   const report = dayReport(snapshots, state, today);
   out(
     `snapshot: ${Object.keys(snapshot.agents).length} Paseo-priced sessions (${money(
@@ -1050,8 +1059,8 @@ export function weekReport(
     prPaths?: ReadonlyMap<string, readonly string[]>;
   } = {},
 ) {
-  const snapshots = costSnapshots(paths);
   const days = [7, 6, 5, 4, 3, 2, 1].map((back) => dayBefore(today, back));
+  const snapshots = costSnapshots(paths, days[0]);
   const live = {
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, project.team),
@@ -1104,7 +1113,7 @@ export function oneDayReport(
     tokenDays: [day],
     tokens: readSessionTokens(dirs, [day], project.team),
   };
-  const snapshots = costSnapshots(paths);
+  const snapshots = costSnapshots(paths, day);
   const roles = sessionRoles(snapshots, [live], dirs.agentsDir, project);
   return render(
     [dayReport(snapshots, state, day, live, { roles, project })],
@@ -1137,7 +1146,7 @@ export function reviewCostReport(
     throw new Error('Expected up to seven UTC days after 2026-12-11');
   const days = [BASELINE];
   for (let i = 0; i <= after / 86_400_000; i++) days.push(dayBefore(start, -i));
-  const snapshots = costSnapshots(paths);
+  const snapshots = costSnapshots(paths, BASELINE);
   const live = {
     tokenDays: days,
     tokens: readSessionTokens(dirs, days, PROJECT.team),

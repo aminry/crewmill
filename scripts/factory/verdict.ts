@@ -560,7 +560,12 @@ export function postVerdict(args: string[], deps: Deps): number {
         try {
           archivedOther = otherGateRow(
             finished.row,
-            readReviewArchive(sessions.paths),
+            readReviewArchive(sessions.paths, {
+              pulls: {
+                repo: finished.row.repo,
+                from: finished.row.number,
+              },
+            }),
           );
         } catch {
           // Keep the verdict notice going if the archive cannot be read.
