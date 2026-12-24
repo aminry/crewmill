@@ -286,6 +286,13 @@ export interface NoticeSettings {
   measurementSelfPost: boolean;
   /** Minutes a final review request may stay queued before the lead is told why (0: never). */
   reviewQueuedMin: number;
+  /**
+   * Minutes a pull request's CI job may wait for a runner of a full
+   * self-hosted pool before its owner gets a capacity line (0: never).
+   */
+  runnerPoolWaitMin: number;
+  /** A pool's own limit by one of its runner labels (lower case), in minutes (0: never). */
+  runnerPoolWaitMinByLabel: Record<string, number>;
 }
 
 /** Weekly routing preferences and gate reservations, editable by the lead. */

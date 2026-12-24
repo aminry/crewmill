@@ -78,6 +78,11 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // never ran on. Once per head, to its live owner only: the lead is not told.
   'checks-not-requested': { to: 'owner', everyMin: Infinity, once: true },
   'checks-missing': { to: 'owner', everyMin: Infinity, once: true },
+  // A pull request's CI job queued past its pool's limit while every runner
+  // of the shared self-hosted pool is busy (runner-pools.ts, issue 3 rule 7):
+  // once per head and pool, to its live owner, so a wait that is the pool's
+  // is not taken for a broken change. The lead is not told.
+  'runner-pool-wait': { to: 'owner', everyMin: Infinity, once: true },
   'gate-budget': { to: 'log', everyMin: Infinity },
   'reset-over-cap': { to: 'log', everyMin: Infinity },
   'train-red-unclassified': { to: 'log', everyMin: Infinity },
