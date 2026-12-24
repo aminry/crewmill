@@ -137,7 +137,7 @@ export function greenReleaseRuns(run: Runner, project: CIProject) {
   );
 }
 
-/** A job's lane: its name without a shard suffix (`checks-real-stack (2)`). */
+/** A job's lane: its name without a shard suffix (`unit (2)` is `unit`). */
 const lane = (name: string) => name.replace(/ \(\d+\)$/u, '');
 
 /** The lanes with a successful job in a run, or null when its whole job list cannot be read. */
@@ -159,9 +159,9 @@ function passedLanes(run: Runner, repo: string, id: number) {
 
 /**
  * Whether a release run passed every lane a green full run of the base
- * passed: a release dispatch can skip lanes the safety net runs (a release
- * Full CI skips `checks-real-stack`, which the safety net dispatches with
- * `real-stack=true`), and then it is no green full run. False when either job
+ * passed: a release dispatch can skip lanes the safety net runs (one the
+ * safety net turns on with an input of `product.ci.fullRunInputs`), and then
+ * it is no green full run. False when either job
  * list cannot be read whole, or the reference passed no lane. Two Actions reads.
  */
 export function coversFullRun(

@@ -144,9 +144,7 @@ const ci = config.product.ci ?? {};
 /**
  * The product's CI job and step names (`product.ci`), compiled. An unset
  * field is empty or undefined: the factory then knows no such job or step.
- * The CI readers (ci-jobs.ts, queue-runs.ts, main-safety-github.ts) do not
- * read it yet: a project lands its values first, and a later change switches
- * them over, so no installation reads a project without its values.
+ * The CI readers (ci-jobs.ts, queue-runs.ts, main-safety-github.ts) read it.
  */
 export const PRODUCT_CI = {
   rollUps: new Map<string, RegExp>(
