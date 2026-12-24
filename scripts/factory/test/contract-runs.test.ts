@@ -7,8 +7,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test } from 'vitest';
 import {
   CONTRACT_RUNS_LOGS,
@@ -31,7 +32,10 @@ import {
   contractTick,
   PULL_HEADS_PER_PASS,
   pairRefs,
+  QUEUE_NEXT_LOCK,
   readContractState,
+  TURN_LOCK,
+  takeTurn,
   unaffecting,
   workItems,
   type ContractTarget,
@@ -40,6 +44,7 @@ import {
 } from '../contract-runs.ts';
 import { targetsOf } from '../contract-targets.ts';
 import { forkReleaseBody } from '../fork-release.ts';
+import { takeLock } from '../lock.ts';
 import { FACTORY } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -138,6 +143,8 @@ interface World {
   memberViewDown?: boolean;
   /** `gh pr view`'s raw answer for a member, in place of `members`. */
   memberAnswer?: string;
+  /** When each `pnpm test:contract` started, by the clock. */
+  testedAt?: number[];
 }
 let world: World;
 let factoryRef = '';
@@ -247,12 +254,14 @@ const run: Runner = (command, args, options) => {
     return ok();
   }
   if (command === 'bash') return ok('Staged 2 contract files.');
-  if (command === 'pnpm' && args.includes('test:contract'))
+  if (command === 'pnpm' && args.includes('test:contract')) {
+    (world.testedAt ??= []).push(Date.now());
     return {
       code: world.testCode,
       stdout: `${SECRET_NAME} test output`,
       stderr: '',
     };
+  }
   if (command === 'pnpm') return ok();
   return { code: 1, stdout: '', stderr: `unexpected ${command}` };
 };
@@ -262,6 +271,7 @@ const pass = (
   against = targets,
   notifyLead?: (message: string) => boolean,
   lane: Lane = 'pulls',
+  turnWaitMs?: number,
 ) => {
   const lines: string[] = [];
   const ok = contractRuns({
@@ -278,6 +288,7 @@ const pass = (
     buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
     ...(notifyLead ? { notifyLead } : {}),
     lane,
+    ...(turnWaitMs === undefined ? {} : { turnWaitMs }),
   });
   return { ok, lines };
 };
@@ -1986,4 +1997,204 @@ test('the merge job condition: nothing run yet waits, no targets pass', () => {
       HEAD,
     ),
   ).toBeNull();
+});
+
+describe('one contract run at a time, a queue draft first', () => {
+  const contractModule = fileURLToPath(
+    new URL('../contract-runs.ts', import.meta.url),
+  );
+  /**
+   * Another process takes a turn as `lane` and keeps it for `ms`, as the
+   * other lane's run does, and writes when it lets go, just before it does.
+   */
+  async function holdTurn(lane: Lane, ms: number) {
+    const held = join(root, 'turn-held');
+    const released = join(root, 'turn-released');
+    const holder = spawn(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        `import { takeTurn } from ${JSON.stringify(contractModule)};
+import { writeFileSync } from 'node:fs';
+const release = takeTurn(${JSON.stringify(root)}, ${JSON.stringify(lane)});
+if (!release) process.exit(3);
+writeFileSync(${JSON.stringify(held)}, '');
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ms});
+writeFileSync(${JSON.stringify(released)}, String(Date.now()));
+release();`,
+      ],
+      { stdio: 'ignore', env: process.env },
+    );
+    const done = new Promise<number | null>((resolve) =>
+      holder.on('exit', (code) => resolve(code)),
+    );
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(held) && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(existsSync(held)).toBe(true);
+    return {
+      done,
+      releasedAt: () => Number(readFileSync(released, 'utf8')),
+    };
+  }
+  /** A lock another live process holds, without a process of its own. */
+  const holdOther = (name: string) =>
+    takeLock(join(root, name), { self: { pid: process.pid, start: '' } });
+  const queueDraft = () =>
+    pull({
+      number: 30,
+      headRefOid: HEAD,
+      headRefName: 'mergify/merge-queue/abc',
+      isDraft: true,
+      author: BOT,
+      title: DRAFT_TITLE(7),
+    });
+  const running = () =>
+    statuses().filter(
+      (call) =>
+        call.args.includes('context=Contract: project 1') &&
+        call.args.includes('description=running'),
+    );
+
+  test('the queue run of an overlapping pair waits for the pulls run in flight to end, then runs', async () => {
+    switchOn();
+    world.pulls = [queueDraft(), pull({ number: 7, headRefOid: sha('7') })];
+    const holder = await holdTurn('pulls', 1500);
+    const { ok, lines } = pass(true, targets, undefined, 'queue');
+    expect(ok).toBe(true);
+    expect(await holder.done).toBe(0);
+    expect(world.testedAt).toHaveLength(1);
+    expect(world.testedAt![0]).toBeGreaterThanOrEqual(holder.releasedAt());
+    expect(lines).toContain(
+      `contract-runs: queue:30 at ${HEAD.slice(0, 8)}: Contract: project 1 passed`,
+    );
+    // The turn is free again for the next run.
+    takeTurn(root, 'pulls')!();
+  }, 30_000);
+
+  test('a pulls run does not start while a queue run has the turn, and a later pass runs it', async () => {
+    switchOn();
+    world.pulls = [pull()];
+    const holder = await holdTurn('queue', 3000);
+    const first = pass();
+    expect(testRuns()).toHaveLength(0);
+    expect(running()).toHaveLength(0);
+    expect(first.ok).toBe(true);
+    expect(first.lines).toContain(
+      'contract-runs: a queue draft has the next turn; the next pass goes on',
+    );
+    expect(await holder.done).toBe(0);
+    world.calls = [];
+    pass();
+    // The base branch and the pull request.
+    expect(testRuns()).toHaveLength(2);
+  }, 30_000);
+
+  test('a pulls run does not start while a queue run waits for its turn', () => {
+    switchOn();
+    world.pulls = [pull()];
+    const release = holdOther(QUEUE_NEXT_LOCK);
+    const { lines } = pass();
+    expect(testRuns()).toHaveLength(0);
+    expect(running()).toHaveLength(0);
+    expect(lines).toContain(
+      'contract-runs: a queue draft has the next turn; the next pass goes on',
+    );
+    release();
+    world.calls = [];
+    pass();
+    expect(testRuns()).toHaveLength(2);
+  });
+
+  test('a queue run that waited its time for the turn runs nothing and ends its pass for a later tick', () => {
+    switchOn();
+    world.pulls = [
+      queueDraft(),
+      pull({
+        number: 31,
+        headRefOid: sha('3'),
+        headRefName: 'mergify/merge-queue/def',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(8),
+      }),
+      pull({ number: 7, headRefOid: sha('7') }),
+      pull({ number: 8, headRefOid: sha('8') }),
+    ];
+    const release = holdOther(TURN_LOCK);
+    const { lines } = pass(true, targets, undefined, 'queue', 50);
+    expect(testRuns()).toHaveLength(0);
+    expect(running()).toHaveLength(0);
+    // One wait: the later draft does not wait again, nor run before this one.
+    expect(lines.filter((line) => line.includes('has the turn'))).toEqual([
+      `contract-runs: queue:30 at ${HEAD.slice(0, 8)}: Contract: project 1 waits, another contract run still has the turn`,
+    ]);
+    // It let go of its claim: a queue run no longer waiting holds off no
+    // pulls run.
+    takeLock(join(root, QUEUE_NEXT_LOCK), { timeoutMs: 1 })();
+    release();
+    world.calls = [];
+    pass(true, targets, undefined, 'queue');
+    expect(testRuns()).toHaveLength(1);
+  });
+
+  test('a queue run waiting for the turn keeps its claim on it, so no pulls run gets in first', async () => {
+    const release = holdOther(TURN_LOCK);
+    const got = join(root, 'queue-got-turn');
+    const waiter = spawn(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        `import { takeTurn } from ${JSON.stringify(contractModule)};
+import { writeFileSync } from 'node:fs';
+const release = takeTurn(${JSON.stringify(root)}, 'queue', { waitMs: 20000 });
+if (!release) process.exit(3);
+writeFileSync(${JSON.stringify(got)}, '');
+release();`,
+      ],
+      { stdio: 'ignore', env: process.env },
+    );
+    const done = new Promise<number | null>((resolve) =>
+      waiter.on('exit', (code) => resolve(code)),
+    );
+    const claim = join(root, QUEUE_NEXT_LOCK, 'owner');
+    const claimant = () => {
+      try {
+        return (JSON.parse(readFileSync(claim, 'utf8')) as { pid: number }).pid;
+      } catch {
+        return undefined;
+      }
+    };
+    const deadline = Date.now() + 15_000;
+    while (claimant() !== waiter.pid && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    // The claim names the waiting queue run, and a pulls run is refused.
+    expect(claimant()).toBe(waiter.pid);
+    expect(existsSync(got)).toBe(false);
+    expect(takeTurn(root, 'pulls')).toBeNull();
+    release();
+    expect(await done).toBe(0);
+    expect(existsSync(got)).toBe(true);
+    takeTurn(root, 'pulls')!();
+  }, 30_000);
+
+  test('a pulls run never waits for the turn, and a queue run takes it once free', () => {
+    const release = holdOther(TURN_LOCK);
+    const started = Date.now();
+    expect(takeTurn(root, 'pulls')).toBeNull();
+    expect(takeTurn(root, 'queue', { waitMs: 50 })).toBeNull();
+    expect(Date.now() - started).toBeLessThan(5_000);
+    release();
+    const queue = takeTurn(root, 'queue');
+    expect(queue).not.toBeNull();
+    expect(takeTurn(root, 'pulls')).toBeNull();
+    queue!();
+    takeTurn(root, 'pulls')!();
+  });
 });
