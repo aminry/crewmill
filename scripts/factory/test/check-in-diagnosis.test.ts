@@ -213,5 +213,27 @@ describe('the waits kept for a retried line', () => {
       NOW,
     );
     expect(moved!.pool).toBeUndefined();
+    // A read that succeeds and finds no wait (the job started, a runner
+    // freed) drops the kept one: only a failed read keeps it.
+    const finished = (_: string, args: string[]) =>
+      args[1] ===
+      `repos/${PRODUCT_REPO}/actions/runs?head_sha=${HEAD}&per_page=100`
+        ? {
+            code: 0,
+            stdout: JSON.stringify({
+              total_count: 1,
+              workflow_runs: [
+                { id: 7001, head_sha: HEAD, status: 'completed' },
+              ],
+            }),
+            stderr: '',
+          }
+        : failing();
+    const [started] = diagnosePulls(
+      { paths, run: finished, limits, known },
+      [pull],
+      NOW,
+    );
+    expect(started!.pool).toBeUndefined();
   });
 });
