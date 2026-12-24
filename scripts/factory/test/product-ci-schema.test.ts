@@ -39,6 +39,7 @@ const block = () => ({
     lanes: ['fast', 'slow'],
     always: ['fast'],
   },
+  failureList: { job: 'Coverage', step: 'Collect failing specs' },
   fullRunInputs: ['slow-lane'],
 });
 
@@ -180,6 +181,11 @@ test.each([
     'mainSafetyNet in fullRunInputs',
     { fullRunInputs: ['mainSafetyNet'] },
     /fullRunInputs\[0\] must NOT be valid/,
+  ],
+  [
+    'a failure list without its step',
+    { failureList: { job: 'Coverage' } },
+    /failureList\.step is required|failureList must have required property 'step'/,
   ],
   ['an unknown field', { other: true }, /contains an unknown field/],
 ])('rejects product.ci with %s', (_, ci, message) => {

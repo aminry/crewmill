@@ -406,6 +406,16 @@
               },
               "required": ["step", "marker", "lanes", "always"]
             },
+            "failureList": {
+              "description": "Where a full run logs the failing specs the safety net replays: the job, and its step that must have succeeded for the list to be read (the job logs one `MAIN_SAFETY_SPECS [...]` line). Unset: the safety net reads no failure list, so it replays nothing and attributes no failure to a landing.",
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "job": { "$ref": "#/$defs/text" },
+                "step": { "$ref": "#/$defs/text" }
+              },
+              "required": ["job", "step"]
+            },
             "fullRunInputs": {
               "description": "Inputs of the CI workflow's dispatch that the safety net sets to `true` besides `mainSafetyNet`, which this list does not repeat; the workflow must declare each. Unset: only `mainSafetyNet`.",
               "type": "array",

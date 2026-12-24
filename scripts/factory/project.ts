@@ -174,6 +174,7 @@ export const PRODUCT_CI = {
   pathsJob: ci.pathsJob,
   equivalentCheckoutStep: ci.equivalentCheckoutStep,
   laneSelector: ci.laneSelector,
+  failureList: ci.failureList,
   fullRunInputs: ci.fullRunInputs ?? [],
 } as const;
 

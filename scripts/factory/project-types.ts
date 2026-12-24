@@ -149,6 +149,8 @@ export interface ProductCi {
     lanes: string[];
     always: string[];
   };
+  /** The job, and its step, whose log holds a full run's failing specs. */
+  failureList?: { job: string; step: string };
   fullRunInputs?: string[];
 }
 
