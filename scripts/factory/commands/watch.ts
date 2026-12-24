@@ -88,8 +88,14 @@ export default {
       await import('../scratch.ts');
     const { sendBehavior } = await import('../send.ts');
     const { escalationLines } = await import('../escalate.ts');
-    const { queueOverdueReviews, reviewsEnabled } =
-      await import('../review-request.ts');
+    const {
+      queueOverdueReviews,
+      readAllReviews,
+      requestReview,
+      reviewsEnabled,
+    } = await import('../review-request.ts');
+    const { prMoverPass } = await import('../pr-mover.ts');
+    const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
@@ -502,6 +508,49 @@ export default {
           (text) => process.stderr.write(text),
           readyPulls(realRunner, paths.root),
         );
+      // The pull request mover (pr-mover.ts): the routed job's, once a tick.
+      if (queuesReviews && !watchJobOnly && only === 'routed')
+        try {
+          lines.push(
+            ...prMoverPass({
+              paths,
+              state,
+              now,
+              run: realRunner,
+              pulls: (run) => readyPulls(run, paths.root),
+              ask: (run, number, head) => {
+                const out: string[] = [];
+                const err: string[] = [];
+                const code = requestReview(
+                  [`${PRODUCT.repo}#${number}`, '--head', head],
+                  {
+                    paths,
+                    run,
+                    now: () => new Date(),
+                    out: (line) => out.push(line),
+                    err: (line) => err.push(line),
+                    // The queue is on whenever this pass runs.
+                    legacy: () => 1,
+                  },
+                );
+                return { code, out, err };
+              },
+              reviews: () => readAllReviews(paths),
+              delivered: (number, head) =>
+                deliveredResult(
+                  join(paths.root, 'pr-check-notices.json'),
+                  number,
+                  head,
+                ),
+              out: (line) =>
+                process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+            }),
+          );
+        } catch (error) {
+          process.stderr.write(
+            `The pull request mover pass failed: ${String(error).split('\n')[0]}\n`,
+          );
+        }
       const sent = notifyRoutes(lines, {
         escalations: escalationTexts,
         labels: (subject) => {

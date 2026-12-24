@@ -459,7 +459,7 @@ function addressees(
     if (!parsed) return [];
     const [, number, gate, head, missing] = parsed;
     const ask = `crewmill review '${PRODUCT.repo}#${number}'`;
-    const hint = `#${number} is ready but its ${gate!.toUpperCase()} review cannot be asked for ${head!.slice(0, 9)}: its Self-check is missing ${missing!.split(',').join(', ')}. Run ${ask} --checklist, add them to the body, then ${ask} --head ${head}.`;
+    const hint = `#${number} is green at ${head!.slice(0, 9)}, but its ${gate!.toUpperCase()} review cannot be asked: its Self-check is missing ${missing!.split(',').join(', ')}. Run ${ask} --checklist, add them to the body, then ${ask} --head ${head}.`;
     const live_ = owners.filter(live);
     return live_.length
       ? live_.map((role) => ({ role, hint }))

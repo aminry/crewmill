@@ -611,8 +611,13 @@ export function withReviews<T>(
  */
 /** What the review-ready pass reads and writes of a product pull request. */
 export interface ReadyPulls {
-  /** The pull request's body, head and head branch, or null when unreadable. */
-  read(number: number): { body: string; head: string; branch: string } | null;
+  /**
+   * The pull request's body, head and head branch, and its base branch when
+   * GitHub gave one, or null when unreadable.
+   */
+  read(
+    number: number,
+  ): { body: string; head: string; branch: string; base?: string } | null;
   /** Write the body; whether GitHub then holds it. */
   write(number: number, body: string): boolean;
   /**
@@ -908,7 +913,7 @@ export function queueOverdueReviews(
 }
 
 /** A Self-check gap as one token for a notice line. */
-const missingId = (item: string) =>
+export const missingId = (item: string) =>
   isHeadLineItem(item) ? 'head-line' : item.startsWith('a ') ? 'section' : item;
 
 /**
@@ -1071,6 +1076,12 @@ export function getReviewPull(
     `repos/${target.repo}/pulls/${target.number}`,
   ]);
 }
+
+/** What a request that failed for a passing reason says: asking again may work. */
+export const REVIEW_QUEUE_BUSY =
+  'crewmill review: the review queue is busy; run the same command again';
+export const REVIEW_REQUEST_FAILED =
+  'crewmill review: could not read the pull request or record the request';
 
 interface RequestDeps {
   paths: Paths;
@@ -1507,14 +1518,10 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     return 0;
   } catch (error) {
     if (error instanceof LockBusyError) {
-      deps.err(
-        'crewmill review: the review queue is busy; run the same command again',
-      );
+      deps.err(REVIEW_QUEUE_BUSY);
       return 1;
     }
-    deps.err(
-      'crewmill review: could not read the pull request or record the request',
-    );
+    deps.err(REVIEW_REQUEST_FAILED);
     return 1;
   }
 }

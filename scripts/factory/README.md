@@ -1051,7 +1051,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
   The GitHub collector refreshes these PRs in its batched rollup, so a change to the base alone can surface a conflict.
   `crewmill status` shows the blockers alongside approved PRs and queued PRs waiting for a draft.
-  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
+  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`; a draft's is the [pull request mover's](#the-pull-request-mover-pr-moverts)) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
   The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (only base merges since, the approval-carry rule); then it asks.
   Otherwise `review-self-check` tells the owning builder, or the lead when no owner is live, exactly what the Self-check lacks, once per head and gate; at most ten pull request bodies are read in a pass.
   `review-ready.json` keeps each such head so it is not read again: one already told about waits for its owner to ask the review, and one whose Draft checks were not green is read again after five minutes.
@@ -1182,6 +1182,26 @@ A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no
 `release-runner-wait` reports release jobs queued without a runner for over ten minutes and lists the run and job IDs occupying the configured release pool.
 `queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
 It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
+
+### The pull request mover (`pr-mover.ts`)
+
+The routed watch job (`--only routed --notify`, with the review queue on) runs one pass over every open pull request of the project on each tick, so the factory owns each one's progress from draft to merged (issue 3).
+It derives a state for each from facts the factory already holds: the collected state, the review queue's rows and the check notice's record, with no GitHub read.
+The states are `draft-red`, `review-blocked`, `review-owed`, `in-review`, `changes`, `approved-dirty`, `approved-waiting` and `queued`, with `held` for a `hold` label and `working` for a head that is its owner's with nothing due.
+`pr-mover.json` in the factory home keeps, per pull request, its head and when a pass first saw it, the state and since when, who owns the next step, the gates read on the head and the actions taken on it.
+A new head starts a new record, so its clock starts again.
+Each action is recorded before it is taken, and each also leaves a fact behind (a queued review row, a body with its head line, a watch notice receipt), so a missing or damaged file starts again from the facts without repeating one.
+The pass runs under `pr-mover.lock`, writes the file whole, and logs the GitHub requests of each pass and each hour in it, so its share of the shared quota is measured.
+In the factory's own repository, which holds every project's pull requests, it handles only one whose body names this project's builder, as the recovery passes do.
+
+Build step 1 acts on a draft, which no other pass moves; a ready pull request's review stays the review-ready pass's (`review-ready`, above).
+A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: the check notice's record, or the head's own Draft checks runs (Factory CI in the factory's own repository), read again after five minutes while not green.
+Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
+With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
+A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
+When only the `Head:` line is missing, on a Self-check that names no head or a head whose own change is this head's (only base merges since, the approval-carry rule), it writes the line, once per head, and asks.
+Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
+The later build steps act on the other states.
 
 ## Main CI safety net
 

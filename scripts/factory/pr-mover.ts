@@ -1,0 +1,773 @@
+// pr-mover (issue 3): the watch tick's pass that owns each open pull request's
+// progress from draft to merged, so the lead is reached only for judgment.
+// It derives a state for every open pull request of the project from facts
+// the factory already holds (the collected state, the review queue, the check
+// notice's record), keeps per pull request `{state, since, owner, actions}`
+// in pr-mover.json, and acts when a state is due.
+//
+// Build step 1 acts on two states of a draft, since nothing else moves one:
+//   review-owed     gates are owed on a settled head (checks green, head
+//                   unmoved for SETTLE_MS, no hold) with a complete Self-check
+//                   and none of them asked: the factory asks them itself,
+//                   through the owner's own `crewmill review --head` path.
+//   review-blocked  the Self-check is not complete: the factory writes the
+//                   `Head:` line where rule 1 allows it and asks, else tells
+//                   the owner once per head what is missing.
+// A ready (non-draft) pull request's review is still the review-ready pass's
+// (review-request.ts); this pass records its state and does not act on it.
+// The other states are recorded with their clock for the later build steps.
+//
+// Facts first, records second: every action is recorded before it is taken,
+// and each also leaves a fact behind (a queued review row, a body with its
+// head line, a watch notice receipt), so a missing or damaged file rebuilds
+// from the facts without repeating one.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { checksWait } from './check-request.ts';
+import type { FactoryState, SubjectState } from './fold.ts';
+import { LockBusyError, withLock } from './lock.ts';
+import { ensureRoot, type Paths } from './log.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import {
+  CHECK_REQUEST,
+  isLandingBase,
+  PRODUCT_REPO,
+  REVIEW_POLICY,
+  sharedRepository,
+} from './project.ts';
+import {
+  isHeadLineItem,
+  selfCheckMissing,
+  statedHead,
+  withHeadLine,
+} from './review-checklist.ts';
+import {
+  carriedFrom,
+  currentHeadReviews,
+  g5Approved,
+  g5Needed,
+  g6Approved,
+  g6Needed,
+} from './review-facts.ts';
+import { requiredGates } from './review-gates-owed.ts';
+import type { CompiledReviewPolicy } from './review-policy.ts';
+import {
+  missingId,
+  pendingFinalReviews,
+  REVIEW_QUEUE_BUSY,
+  REVIEW_REQUEST_FAILED,
+  type ReadyPulls,
+  type ReviewActivity,
+  type Reviewer,
+} from './review-request.ts';
+import type { Runner } from './runner.ts';
+import { writePrivate } from './seat-state.ts';
+
+/** The states of the design's table, and `working` for a head that is its owner's with nothing due. */
+export const MOVER_STATES = [
+  'held',
+  'queued',
+  'changes',
+  'draft-red',
+  'in-review',
+  'review-blocked',
+  'review-owed',
+  'approved-dirty',
+  'approved-waiting',
+  'working',
+] as const;
+export type MoverState = (typeof MOVER_STATES)[number];
+
+/** A head is settled once it has not moved for this long (rule 2). */
+export const SETTLE_MS = 10 * 60_000;
+/** A head whose checks were not green is read again after this long. */
+export const CHECKS_RECHECK_MS = 5 * 60_000;
+/** A blocked head's body is read again after this long, for a Self-check fixed without a push. */
+export const BODY_RECHECK_MS = 10 * 60_000;
+/** A review request that failed for a passing reason is made again after this long ... */
+export const ASK_RETRY_MS = 10 * 60_000;
+/** ... at most this many times on one head. */
+export const ASK_ATTEMPTS = 3;
+/** At most this many pull requests are read from GitHub in one pass. */
+export const MOVER_READS = 10;
+/** The passes and the hours the file keeps, for the request measurement (rule 4). */
+const PASSES_KEPT = 100;
+const HOURS_KEPT = 48;
+
+const SHA = /^[0-9a-f]{40}$/;
+const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
+const DONE = new Set(['landed', 'closed']);
+
+export type ActionKind = 'ask' | 'head-line' | 'tell';
+export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed';
+
+export interface MoverAction {
+  kind: ActionKind;
+  at: string;
+  /** Unset while the action is under way: recorded before it is taken. */
+  result?: ActionResult;
+  /** The gates it was for. */
+  gates?: Reviewer[];
+  /** A `tell`'s watch lines, sent again each pass while the head is blocked. */
+  lines?: string[];
+}
+
+export interface MoverRecord {
+  head: string;
+  /** When a pass first saw this head: the clock a new head resets. */
+  headSince: string;
+  state: MoverState;
+  /** When the pull request entered its state on this head. */
+  since: string;
+  /** Who owns the next step: a session, a builder role, `factory`, a gate, `queue` or `lead`. */
+  owner: string;
+  /** The gates the policy requires on this head, once a pass has read them. */
+  gates?: Reviewer[];
+  /** This pass's own read of the head's checks. */
+  checks?: { result: 'green' | 'not-green'; at: string };
+  /** When the body was last read for the Self-check. */
+  bodyAt?: string;
+  /** Why the factory leaves this head alone (its base, say). */
+  skip?: string;
+  actions: MoverAction[];
+}
+
+export interface MoverPassLog {
+  at: string;
+  prs: number;
+  requests: number;
+  actions: number;
+}
+
+export interface MoverFile {
+  v: 1;
+  prs: Record<string, MoverRecord>;
+  passes: MoverPassLog[];
+  /** GitHub requests per UTC hour (`2026-12-24T18`), with the passes that made them. */
+  hours: Record<string, { passes: number; requests: number }>;
+}
+
+const moverFile = (paths: Pick<Paths, 'root'>) =>
+  join(paths.root, 'pr-mover.json');
+
+const isoTime = (value: unknown): value is string =>
+  typeof value === 'string' && Number.isFinite(Date.parse(value));
+
+const gateList = (value: unknown): Reviewer[] | undefined =>
+  Array.isArray(value) && value.every((gate) => gate === 'g5' || gate === 'g6')
+    ? [...new Set(value as Reviewer[])]
+    : undefined;
+
+function readAction(raw: unknown): MoverAction | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { kind, at, result, gates, lines } = raw as Record<string, unknown>;
+  if (
+    (kind !== 'ask' && kind !== 'head-line' && kind !== 'tell') ||
+    !isoTime(at)
+  )
+    return undefined;
+  const action: MoverAction = { kind, at };
+  if (
+    result === 'done' ||
+    result === 'refused' ||
+    result === 'error' ||
+    result === 'none-owed'
+  )
+    action.result = result;
+  const listed = gateList(gates);
+  if (listed) action.gates = listed;
+  if (
+    Array.isArray(lines) &&
+    lines.every(
+      (line) => typeof line === 'string' && SELF_CHECK_LINE.test(line),
+    )
+  )
+    action.lines = lines as string[];
+  return action;
+}
+
+function readRecord(number: string, raw: unknown): MoverRecord | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const entry = raw as Record<string, unknown>;
+  const { head, headSince, state, since, owner } = entry;
+  if (
+    typeof head !== 'string' ||
+    !SHA.test(head) ||
+    !isoTime(headSince) ||
+    !MOVER_STATES.includes(state as MoverState) ||
+    !isoTime(since) ||
+    typeof owner !== 'string'
+  )
+    return undefined;
+  const record: MoverRecord = {
+    head,
+    headSince,
+    state: state as MoverState,
+    since,
+    owner,
+    actions: Array.isArray(entry.actions)
+      ? entry.actions.flatMap((one) => readAction(one) ?? [])
+      : [],
+  };
+  const gates = gateList(entry.gates);
+  if (gates) record.gates = gates;
+  const checks = entry.checks as Record<string, unknown> | undefined;
+  if (
+    checks &&
+    (checks.result === 'green' || checks.result === 'not-green') &&
+    isoTime(checks.at)
+  )
+    record.checks = { result: checks.result, at: checks.at };
+  if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
+  if (typeof entry.skip === 'string' && /^[a-z-]{1,40}$/.test(entry.skip))
+    record.skip = entry.skip;
+  // A tell line names its own pull request and head, or it is dropped.
+  for (const action of record.actions)
+    if (action.lines)
+      action.lines = action.lines.filter(
+        (line) =>
+          line.startsWith(`ACTION review-self-check pr:${number} `) &&
+          line.includes(`:${head} `),
+      );
+  return record;
+}
+
+const emptyFile = (): MoverFile => ({ v: 1, prs: {}, passes: [], hours: {} });
+
+/**
+ * The file as the last pass left it. A missing or damaged file, or a damaged
+ * entry in it, starts again from the facts (rule 5): every action left a fact
+ * that stops it being taken twice.
+ */
+export function readMoverFile(paths: Pick<Paths, 'root'>): {
+  file: MoverFile;
+  damaged: boolean;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(moverFile(paths), 'utf8'));
+  } catch (error) {
+    return {
+      file: emptyFile(),
+      damaged: (error as NodeJS.ErrnoException).code !== 'ENOENT',
+    };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    return { file: emptyFile(), damaged: true };
+  const raw = parsed as Record<string, unknown>;
+  const file = emptyFile();
+  let damaged = raw.v !== 1;
+  const prs = raw.prs && typeof raw.prs === 'object' ? raw.prs : {};
+  for (const [number, entry] of Object.entries(prs)) {
+    const record = /^[1-9]\d{0,9}$/.test(number)
+      ? readRecord(number, entry)
+      : undefined;
+    if (record) file.prs[number] = record;
+    else damaged = true;
+  }
+  if (Array.isArray(raw.passes))
+    file.passes = raw.passes
+      .filter(
+        (pass): pass is MoverPassLog =>
+          !!pass &&
+          typeof pass === 'object' &&
+          isoTime((pass as MoverPassLog).at) &&
+          [
+            (pass as MoverPassLog).prs,
+            (pass as MoverPassLog).requests,
+            (pass as MoverPassLog).actions,
+          ].every((n) => Number.isSafeInteger(n) && n >= 0),
+      )
+      .slice(-PASSES_KEPT);
+  if (raw.hours && typeof raw.hours === 'object')
+    for (const [hour, value] of Object.entries(raw.hours)) {
+      const { passes, requests } = (value ?? {}) as Record<string, unknown>;
+      if (
+        /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(hour) &&
+        Number.isSafeInteger(passes) &&
+        Number.isSafeInteger(requests)
+      )
+        file.hours[hour] = {
+          passes: passes as number,
+          requests: requests as number,
+        };
+    }
+  return { file, damaged };
+}
+
+const SELF_CHECK_LINE =
+  /^ACTION review-self-check pr:[1-9]\d{0,9} (?:g5|g6):[0-9a-f]{40} [a-z0-9,-]+$/;
+
+/** The latest action of this kind. */
+const lastOf = (actions: readonly MoverAction[], kind: ActionKind) =>
+  actions.filter((one) => one.kind === kind).at(-1);
+
+const labelsOf = (subject: Pick<SubjectState, 'fields'>): unknown[] =>
+  Array.isArray(subject.fields.labels) ? subject.fields.labels : [];
+
+/** Whether a gate's latest verdict on this very head asks for changes. */
+export function changesOnHead(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): boolean {
+  if (Array.isArray(subject.fields.headReviews)) {
+    const reviews = currentHeadReviews(subject);
+    return (['G5', 'G6'] as const).some(
+      (gate) =>
+        reviews
+          .filter(({ reviewer }) => reviewer === gate)
+          .sort((a, b) => a.id - b.id)
+          .at(-1)?.word === 'CHANGES',
+    );
+  }
+  return (
+    subject.fields.g5Verdict === 'CHANGES' &&
+    subject.fields.g5Head === subject.sha
+  );
+}
+
+/**
+ * The gates that may still owe this head a verdict: needed by the gates a
+ * pass read on it, else by the collected facts, where an unread need counts
+ * (a read settles it), and not approved or carried.
+ */
+export function owedGates(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+  gates: readonly Reviewer[] | undefined,
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): Reviewer[] {
+  return (['g5', 'g6'] as const).filter((gate) => {
+    const need = gates
+      ? gates.includes(gate)
+      : gate === 'g5'
+        ? g5Needed(subject, policy)
+        : g6Needed(subject, policy);
+    if (need === false) return false;
+    return gate === 'g5'
+      ? !g5Approved(subject)
+      : !g6Approved(subject) && !carriedFrom(subject, 'g6');
+  });
+}
+
+export type ChecksFact = 'green' | 'red' | 'not-green' | undefined;
+
+/**
+ * A pull request's state from the facts: the collected subject, the gates a
+ * pass read on its head, the reviews in progress for its head, and its
+ * checks (this pass's read, else the check notice's record).
+ */
+export function deriveState(
+  subject: SubjectState,
+  facts: {
+    gates?: readonly Reviewer[];
+    pending: ReadonlySet<Reviewer>;
+    checks: ChecksFact;
+    told: boolean;
+  },
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+): { state: MoverState; owed: Reviewer[] } {
+  const labels = labelsOf(subject);
+  const draft = subject.fields.draft === true;
+  if (labels.includes('hold')) return { state: 'held', owed: [] };
+  if (
+    subject.state === 'queued' ||
+    subject.state === 'in-train' ||
+    typeof subject.fields.train === 'string' ||
+    labels.includes('queued')
+  )
+    return { state: 'queued', owed: [] };
+  if (changesOnHead(subject)) return { state: 'changes', owed: [] };
+  if (draft && facts.checks === 'red') return { state: 'draft-red', owed: [] };
+  const owed = owedGates(subject, facts.gates, policy);
+  if (owed.length) {
+    if (owed.every((gate) => facts.pending.has(gate)))
+      return { state: 'in-review', owed };
+    return { state: facts.told ? 'review-blocked' : 'review-owed', owed };
+  }
+  const blockers = subject.fields.queueBlockers;
+  if (
+    Array.isArray(blockers) &&
+    blockers.length === 1 &&
+    blockers[0] === 'conflict'
+  )
+    return { state: 'approved-dirty', owed };
+  if (!draft || facts.checks === 'green')
+    return { state: 'approved-waiting', owed };
+  return { state: 'working', owed };
+}
+
+/** Who owns a state's next step. */
+function ownerOf(
+  state: MoverState,
+  subject: SubjectState,
+  pending: ReadonlySet<Reviewer>,
+): string {
+  if (state === 'review-owed' || state === 'review-blocked') return 'factory';
+  if (state === 'in-review') return [...pending].sort().join(',') || 'factory';
+  if (state === 'queued') return 'queue';
+  if (state === 'held') return 'lead';
+  const { owner, owner_role: role } = subject.fields;
+  if (typeof owner === 'string' && SESSION.test(owner)) return owner;
+  if (typeof role === 'string' && ROLE.test(role)) return role;
+  return 'none';
+}
+
+/** What asking the owed reviews returned: `crewmill review`'s code and output. */
+export interface AskResult {
+  code: number;
+  out: string[];
+  err: string[];
+}
+
+export interface MoverDeps {
+  paths: Paths;
+  state: FactoryState;
+  now: Date;
+  /** The runner every GitHub read of the pass goes through, so they are counted. */
+  run: Runner;
+  /** The pull request reads and writes, through the counted runner. */
+  pulls: (run: Runner) => ReadyPulls;
+  /** Ask every owed gate of this head, as `crewmill review <pr> --head <head>` does. */
+  ask: (run: Runner, number: number, head: string) => AskResult;
+  /** The review queue's rows, archived ones included. */
+  reviews: () => readonly ReviewActivity[];
+  /** What the check notice last told of this head, with no read. */
+  delivered: (number: number, head: string) => 'green' | 'red' | undefined;
+  out: (line: string) => void;
+  policy?: CompiledReviewPolicy;
+  checkRequest?: CheckRequestSettings | null;
+  /** The gates the policy requires on a head; requiredGates when absent. */
+  gatesFor?: (
+    run: Runner,
+    pull: { number: number; labels: string[]; base: string },
+    head: string,
+  ) => Reviewer[];
+}
+
+/**
+ * One pass over every open pull request of the project. Returns the watch
+ * lines it leaves for the routes to send (a blocked head's `review-self-check`
+ * lines). Under its own lock: a pass that finds another running skips.
+ */
+export function prMoverPass(deps: MoverDeps): string[] {
+  ensureRoot(deps.paths);
+  try {
+    return withLock(join(deps.paths.root, 'pr-mover.lock'), () => pass(deps), {
+      timeoutMs: 1_000,
+    });
+  } catch (error) {
+    if (error instanceof LockBusyError) {
+      deps.out('pr-mover: another pass holds the lock; skipped');
+      return [];
+    }
+    throw error;
+  }
+}
+
+function pass(deps: MoverDeps): string[] {
+  const policy = deps.policy ?? REVIEW_POLICY;
+  const checkRequest =
+    deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+  const now = deps.now.getTime();
+  const at = deps.now.toISOString();
+  let requests = 0;
+  const run: Runner = (command, args, options) => {
+    if (command === 'gh') requests += 1;
+    return deps.run(command, args, options);
+  };
+  const pulls = deps.pulls(run);
+  const gatesFor =
+    deps.gatesFor ??
+    ((reader, pull, head) =>
+      requiredGates(
+        reader,
+        PRODUCT_REPO,
+        {
+          number: pull.number,
+          labels: pull.labels.map((name) => ({ name })),
+          base: { ref: pull.base },
+        },
+        head,
+        policy,
+      ));
+  const { file, damaged } = readMoverFile(deps.paths);
+  if (damaged)
+    deps.out(
+      'pr-mover: pr-mover.json was damaged; its pull requests start again from the collected facts',
+    );
+  const save = () =>
+    writePrivate(moverFile(deps.paths), JSON.stringify(file) + '\n');
+  const rows = deps.reviews();
+  const lines: string[] = [];
+  const shared = sharedRepository();
+  let reads = 0;
+  let actions = 0;
+  const open = new Set<string>();
+
+  const subjects = Object.entries(deps.state.subjects)
+    .flatMap(([key, subject]) => {
+      const number = /^pr:([1-9]\d{0,9})$/.exec(key)?.[1];
+      return number && subject ? [[number, subject] as const] : [];
+    })
+    .sort(([a], [b]) => Number(a) - Number(b));
+
+  for (const [number, subject] of subjects) {
+    if (
+      subject.kind !== 'pr' ||
+      DONE.has(subject.state ?? '') ||
+      typeof subject.sha !== 'string' ||
+      !SHA.test(subject.sha) ||
+      subject.fields.foreign_head !== false ||
+      // The factory's repository holds every project's pull requests: only
+      // one that names this project's builder is this project's (issue 342).
+      (shared && typeof subject.fields.owner_role !== 'string')
+    )
+      continue;
+    const head: string = subject.sha;
+    const pr = Number(number);
+    open.add(number);
+    const before = file.prs[number];
+    const record: MoverRecord =
+      before?.head === head
+        ? before
+        : {
+            head,
+            headSince: at,
+            state: 'working',
+            since: at,
+            owner: 'none',
+            actions: [],
+          };
+    file.prs[number] = record;
+    let pending = pendingFinalReviews(rows, PRODUCT_REPO, pr, head);
+    const checks = (): ChecksFact =>
+      record.checks?.result ?? deps.delivered(pr, head);
+    const tellAction = () => lastOf(record.actions, 'tell');
+    const lastAsk = () => lastOf(record.actions, 'ask');
+    const derive = () => {
+      const ask = lastAsk();
+      const { state } = deriveState(
+        subject,
+        {
+          gates: record.gates,
+          pending,
+          checks: checks(),
+          told:
+            tellAction() !== undefined &&
+            (ask === undefined || ask.result === 'error'),
+        },
+        policy,
+      );
+      if (state !== record.state) {
+        record.state = state;
+        record.since = at;
+      }
+      record.owner = ownerOf(state, subject, pending);
+    };
+    const remember = (action: MoverAction) => {
+      record.actions.push(action);
+      actions += 1;
+      save();
+      return action;
+    };
+
+    /** Whether a head's checks are green, reading them when due; undefined while a read waits. */
+    const green = (): boolean | undefined => {
+      if (checks() === 'green') return true;
+      if (
+        record.checks &&
+        now - Date.parse(record.checks.at) < CHECKS_RECHECK_MS
+      )
+        return undefined;
+      const branch = subject.fields.branch;
+      if (
+        typeof branch !== 'string' ||
+        branch === '[redacted]' ||
+        reads >= MOVER_READS
+      )
+        return undefined;
+      reads += 1;
+      record.checks = {
+        result: pulls.green(pr, head, branch) ? 'green' : 'not-green',
+        at,
+      };
+      return record.checks.result === 'green';
+    };
+
+    /** Ask the owed gates as the owner would, recorded before it is sent. */
+    const askGates = (asking: Reviewer[]) => {
+      const ask = remember({ kind: 'ask', at, gates: asking });
+      let answer: AskResult;
+      try {
+        answer = deps.ask(run, pr, head);
+      } catch {
+        answer = { code: 1, out: [], err: [REVIEW_REQUEST_FAILED] };
+      }
+      // The request is a row now: this pass sees it in review.
+      pending = pendingFinalReviews(deps.reviews(), PRODUCT_REPO, pr, head);
+      ask.result =
+        answer.code === 0
+          ? answer.out.some((line) =>
+              line.startsWith('No gate owes a verdict on '),
+            )
+            ? 'none-owed'
+            : 'done'
+          : answer.err.some(
+                (line) =>
+                  line === REVIEW_QUEUE_BUSY || line === REVIEW_REQUEST_FAILED,
+              )
+            ? 'error'
+            : 'refused';
+      deps.out(
+        `pr-mover: asked the owed review of ${PRODUCT_REPO}#${number} at ${head}: ${ask.result}${
+          answer.code === 0 ? '' : ` (${(answer.err[0] ?? '').slice(0, 200)})`
+        }`,
+      );
+    };
+
+    /** Build step 1 on a settled draft: ask its owed review, or say what blocks it. */
+    const act = () => {
+      if (!green()) return;
+      const asked = lastAsk();
+      if (
+        asked &&
+        (asked.result !== 'error' ||
+          record.actions.filter((one) => one.kind === 'ask').length >=
+            ASK_ATTEMPTS ||
+          now - Date.parse(asked.at) < ASK_RETRY_MS)
+      )
+        return;
+      const told = tellAction();
+      // A blocked head's body is read again now and then: its owner may
+      // complete the Self-check without a push.
+      if (
+        told &&
+        !asked &&
+        record.bodyAt &&
+        now - Date.parse(record.bodyAt) < BODY_RECHECK_MS
+      )
+        return;
+      if (reads >= MOVER_READS) return;
+      reads += 1;
+      const pull = pulls.read(pr);
+      record.bodyAt = at;
+      if (!pull || pull.head !== head) return;
+      if (!isLandingBase(pull.base)) {
+        record.skip = 'base';
+        deps.out(
+          `pr-mover: ${PRODUCT_REPO}#${number} is not based on a landing branch; left to its owner`,
+        );
+        return;
+      }
+      if (!record.gates) {
+        try {
+          record.gates = gatesFor(
+            run,
+            {
+              number: pr,
+              labels: labelsOf(subject).filter(
+                (label): label is string => typeof label === 'string',
+              ),
+              base: pull.base,
+            },
+            head,
+          );
+        } catch (error) {
+          deps.out(
+            `pr-mover: could not read the gates ${PRODUCT_REPO}#${number} needs at ${head}: ${String(error).split('\n')[0]!.slice(0, 200)}`,
+          );
+          return;
+        }
+      }
+      const asking = owedGates(subject, record.gates, policy).filter(
+        (gate) => !pending.has(gate),
+      );
+      if (!asking.length) return;
+      // The Self-check covers every gate the head needs, as the owner's own
+      // request checks it, not only those still to ask.
+      const needed = record.gates;
+      const missing = selfCheckMissing(pull.body, needed, head);
+      if (!missing.length) return askGates(asking);
+      const stated = statedHead(pull.body);
+      // Rule 1: the head line only, on a Self-check whose items are filled
+      // in, naming no head or one whose own change is this head's (only base
+      // merges since: the approval-carry rule). One try per head: a write
+      // that failed is the owner's to make.
+      if (
+        missing.every(isHeadLineItem) &&
+        !lastOf(record.actions, 'head-line') &&
+        (stated === undefined ||
+          (stated !== null && pulls.samePatch(stated, head)))
+      ) {
+        const repair = remember({ kind: 'head-line', at, gates: asking });
+        const body = withHeadLine(pull.body, head);
+        if (body !== null && pulls.write(pr, body)) {
+          repair.result = 'done';
+          deps.out(
+            `pr-mover: wrote the Self-check head line of ${PRODUCT_REPO}#${number} for ${head}`,
+          );
+          return askGates(asking);
+        }
+        repair.result = 'error';
+        save();
+        deps.out(
+          `pr-mover: could not write the Self-check head line of ${PRODUCT_REPO}#${number} for ${head}`,
+        );
+      }
+      // Any other gap is the owner's, told once per head. The later build
+      // steps hand it on when the owner does not answer.
+      if (told) return;
+      const gaps = needed.flatMap((gate) => {
+        const lacks = selfCheckMissing(pull.body, [gate], head);
+        return lacks.length ? [{ gate, lacks }] : [];
+      });
+      remember({
+        kind: 'tell',
+        at,
+        gates: gaps.map(({ gate }) => gate),
+        result: 'done',
+        lines: gaps.map(
+          ({ gate, lacks }) =>
+            `ACTION review-self-check pr:${number} ${gate}:${head} ${lacks.map(missingId).join(',')}`,
+        ),
+      });
+      deps.out(
+        `pr-mover: told the owner of ${PRODUCT_REPO}#${number} what its Self-check lacks at ${head}`,
+      );
+    };
+
+    derive();
+    // Build step 1 acts only on a draft: a ready pull request's review is the
+    // review-ready pass's (review-request.ts).
+    if (
+      subject.fields.draft === true &&
+      record.skip === undefined &&
+      (record.state === 'review-owed' || record.state === 'review-blocked') &&
+      now - Date.parse(record.headSince) >= SETTLE_MS &&
+      checksWait(subject, now, checkRequest) === null
+    ) {
+      act();
+      derive();
+    }
+    if (record.state === 'review-blocked')
+      lines.push(...(tellAction()?.lines ?? []));
+  }
+
+  for (const number of Object.keys(file.prs))
+    if (!open.has(number)) delete file.prs[number];
+  file.passes = [
+    ...file.passes,
+    { at, prs: open.size, requests, actions },
+  ].slice(-PASSES_KEPT);
+  const hour = at.slice(0, 13);
+  const bucket = (file.hours[hour] ??= { passes: 0, requests: 0 });
+  bucket.passes += 1;
+  bucket.requests += requests;
+  file.hours = Object.fromEntries(
+    Object.entries(file.hours)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .slice(-HOURS_KEPT),
+  );
+  save();
+  return lines;
+}

@@ -96,7 +96,8 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // A cause a factory pass cannot handle (escalate.ts): to the lead once per
   // key, again only while it stays raised for four more hours.
   escalate: { to: 'lead', everyMin: 240 },
-  // A ready head's owed review the factory cannot ask: its Self-check lacks
+  // A green head's owed review the factory cannot ask (the review-ready pass
+  // of a ready pull request, pr-mover.ts of a draft): its Self-check lacks
   // more than the head line. Once per head and gate, to its owner.
   'review-self-check': { to: 'owner', everyMin: Infinity, once: true },
   // Tell the builder when a landing stalled, went red or sits green.

@@ -7,8 +7,9 @@ import type { ReadyPulls } from './review-request.ts';
 import { json, type Runner } from './runner.ts';
 
 /**
- * The product pull requests as the watch tick's review-ready pass reads and
- * writes them (review-request.ts): the body and head from the pull request,
+ * The product pull requests as the watch tick's review-ready pass
+ * (review-request.ts) and pr-mover (pr-mover.ts) read and write them: the
+ * body, head and base from the pull request,
  * the Draft checks from the check notice's record or the head's own runs, and
  * the change at two heads from GitHub's compare against the base.
  */
@@ -21,7 +22,14 @@ export function readyPulls(run: Runner, root: string): ReadyPulls {
         typeof pull.body === 'string' &&
         typeof pull.head?.sha === 'string' &&
         typeof pull.head.ref === 'string'
-        ? { body: pull.body, head: pull.head.sha, branch: pull.head.ref }
+        ? {
+            body: pull.body,
+            head: pull.head.sha,
+            branch: pull.head.ref,
+            ...(typeof pull.base?.ref === 'string'
+              ? { base: pull.base.ref }
+              : {}),
+          }
         : null;
     },
     write: (number, body) =>
