@@ -37,8 +37,8 @@ The builder claims the issue with `crewmill-task claim <issue>`, builds it, open
 
 The runner picks the next issue by urgency, rank labels, the project's wave order and the slot's own label.
 It honours `Depends on:` lines, per-slot capabilities, a cap on concurrent sessions and each provider account's usage limits, and it replaces a session that stalls or runs out of context from its handover file.
-It skips an issue that an open pull request owned by another live session already holds, by the rule `crewmill-task claim` uses (its `Refs:`, `Fixes:` or `Part of` lines, its branch or a closing keyword name it), and gives the slot its next ready issue instead.
-An issue held only by a pull request with no live owner stays eligible, as the claim allows.
+It skips an issue that an open pull request holds by the rule `crewmill-task claim` uses (its `Refs:`, `Fixes:` or `Part of` lines, its branch, its proof block's criteria or a closing keyword name it): one owned by a session Paseo still lists, a fork's or another project's, one on hold, or one on a branch no builder slot names.
+A builder's pull request with no owner, or whose owner Paseo no longer lists, holds nothing: the runner starts the issue and the start prompt names the pull request to adopt.
 
 After three hours a live task session gets one check-in asking for a short status in its handover.
 A missing reply reaches the desk only when the work has stopped moving: a pushed head, a review, check, queue or landing change, or a pull request in the merge queue, with checks queued or running, or with a final review queued or running, all count as progress.
