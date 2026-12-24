@@ -147,7 +147,7 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // The nightly full run, which the Platform role reads (docs/OPERATIONS.md):
   // a red run once, and a daily reminder while none finishes or can be read.
   'nightly-red': { to: 'platform', everyMin: Infinity, once: true },
-  // An engine's spec or a Lighthouse job red for the first time, once per
+  // An engine's spec or a budget job red for the first time, once per
   // class, however many nights it stays red (nightly-classes.ts).
   'nightly-new-failure': { to: 'platform', everyMin: Infinity, once: true },
   'nightly-missing': { to: 'platform', everyMin: 24 * 60 },
