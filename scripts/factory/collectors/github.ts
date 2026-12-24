@@ -106,7 +106,8 @@ const REPO = PRODUCT.repo;
 // The repository's own owner and name, not `product.name`, which is the
 // product's display name and need not be the repository's.
 const [REPO_OWNER, REPO_NAME] = REPO.split('/') as [string, string];
-const MAX_OPEN_PAGES = 10;
+/** The most pages of 100 an open pull request list is read in before it fails closed. */
+export const MAX_OPEN_PAGES = 10;
 const MAX_COMMENT_PAGES = 20;
 const ROLLUP_BATCH_SIZE = 25;
 const MAX_ROLLUP_PAGES = 10;

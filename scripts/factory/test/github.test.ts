@@ -2949,6 +2949,7 @@ test.each([
           bodyIssues: [],
           foreign: false,
           ours: true,
+          body: '',
         },
       ],
       state,

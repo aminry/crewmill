@@ -6421,18 +6421,25 @@ describe('the capacity router (issue 3403)', () => {
             ]);
           if (command === 'gh') {
             const path = `repos/${PRODUCT.repo}/pulls/${pull.number}`;
-            if (
-              args[1] === `repos/${PRODUCT.repo}/pulls?state=open&per_page=100`
-            ) {
+            const page =
+              /^repos\/[^?]+\/pulls\?state=open&per_page=100(?:&page=(\d+))?$/.exec(
+                args[1] ?? '',
+              );
+            if (page && args[1]!.startsWith(`repos/${PRODUCT.repo}/pulls?`)) {
               if (scenario === 'list failure' && replaced && failTransfer)
                 return { code: 1, stdout: '', stderr: 'list unreadable' };
-              if (scenario === 'bounded list' && replaced && failTransfer)
+              // A list that does not fit the pages it is read in: every page
+              // comes back full.
+              if (scenario === 'bounded list' && replaced && failTransfer) {
+                const offset = (Number(page[1] ?? 1) - 1) * 100;
                 return reply(
                   Array.from({ length: 100 }, (_, i) => ({
                     ...pull,
-                    number: pull.number + i,
+                    number: pull.number + offset + i,
                   })),
                 );
+              }
+              if (page[1]) return reply([]);
               return reply([pull]);
             }
             if (args[1] === path) return reply(pull);
