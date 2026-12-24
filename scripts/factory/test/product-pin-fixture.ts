@@ -13,17 +13,13 @@ import {
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { expect, onTestFinished } from 'vitest';
+import { expect } from 'vitest';
 import { defaultProjectYaml, writeProjectYaml } from './project-fixture.ts';
 import { standIn } from '../../testing/stand-in.ts';
-import { removeTree, testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 
 export const scripts = fileURLToPath(new URL('../..', import.meta.url));
-export const folder = () => {
-  const made = realpathSync(testTempDir('shop-pin-'));
-  onTestFinished(() => removeTree(made));
-  return made;
-};
+export const folder = () => realpathSync(testTempDir('shop-pin-'));
 /** The tools the installers run, which a host must have. */
 export const HOST_TOOLS: ReadonlySet<string> = new Set([
   'node',
@@ -72,7 +68,7 @@ let cachedTemplate:
 
 /**
  * Build the read-only bare templates for `factory-source` and the default
- * `product-source` once per test file (cleaned up by `testTempDir` at file end).
+ * `product-source` once per test file (removed with the file, by `fileTempDir`).
  * Each `install()` call clones its own isolated bare repo and working tree from
  * these templates instead of copying `scripts/` and committing 200+ files per test.
  */
@@ -83,7 +79,7 @@ function pinTemplate() {
     existsSync(cachedTemplate.productBare)
   )
     return cachedTemplate;
-  const root = realpathSync(testTempDir('shop-pin-template-'));
+  const root = realpathSync(fileTempDir('shop-pin-template-'));
   const env = { ...process.env, ...BASE_GIT_ENV };
   const git = (cwd: string, ...args: string[]) =>
     execFileSync('git', args, { cwd, env, encoding: 'utf8' });

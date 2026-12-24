@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, test } from 'vitest';
 import { parse, stringify } from 'yaml';
-import { testTempDir } from '../../testing/temp-dir.ts';
+import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
 import { buildModel } from '../dashboard/src/model.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
@@ -34,7 +34,7 @@ function checkoutFor(projectYaml: string) {
   let checkout = checkouts.get(projectYaml);
   if (!checkout) {
     checkout = projectFixture(
-      testTempDir('factory-config-product-'),
+      fileTempDir('factory-config-product-'),
       projectYaml,
     );
     checkouts.set(projectYaml, checkout);
