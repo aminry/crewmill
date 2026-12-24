@@ -35,6 +35,19 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
+/** Whether the pass's private state writes fail, as on a read-only folder. */
+const writes = vi.hoisted(() => ({ fail: false }));
+vi.mock('../seat-state.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../seat-state.ts')>();
+  return {
+    ...actual,
+    writePrivate: (path: string, text: string) => {
+      if (writes.fail) throw new Error('EACCES: permission denied');
+      actual.writePrivate(path, text);
+    },
+  };
+});
+
 const owner = '7a0d3c2e-51b4-4f6a-8e2d-9c1b0a3f4e5d';
 const head = 'd'.repeat(40);
 // A long branch, as a builder's: the runs query then outgrew the error's cut.
@@ -73,7 +86,12 @@ function fixture() {
     listing: 'ok' as 'ok' | string,
     /** The open pull requests beside #64, each on its own branch and head. */
     others: [] as number[],
+    /** The pull requests whose runs query fails, when not every one. */
+    failingOnly: undefined as number[] | undefined,
+    /** Called as a pull request's runs are read. */
+    onRuns: (n: number): void => void n,
   };
+  writes.fail = false;
   const headOf = (n: number) =>
     n === number ? head : n.toString(16).padStart(40, 'e');
   const branchOf = (n: number) =>
@@ -124,10 +142,14 @@ function fixture() {
         code: 1,
       };
     if (at.startsWith(`actions/workflows/${FACTORY_CI}/runs?`)) {
-      if (github.runs !== 'ok')
-        return { stdout: '', stderr: github.runs, code: 1 };
       const query = new URLSearchParams(at.split('?')[1]);
       const n = numbers.find((one) => branchOf(one) === query.get('branch'))!;
+      github.onRuns(n);
+      if (
+        github.runs !== 'ok' &&
+        (!github.failingOnly || github.failingOnly.includes(n))
+      )
+        return { stdout: '', stderr: github.runs, code: 1 };
       const listed = [
         {
           id: runOf(n),
@@ -164,9 +186,9 @@ function fixture() {
       out: (line) => output.push(line),
       checkRequest: null,
     });
-  const saved = () =>
+  const saved = (key = subject) =>
     (JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, object>)[
-      subject
+      key
     ];
   const listingSaved = () =>
     JSON.parse(
@@ -260,7 +282,7 @@ test('a failed check logs its reason, and a streak is told to the lead once', ()
   );
   expect(
     told[1]!.startsWith(
-      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so these owners get no CI result notice: ${subject} at ${head} (${FAILED_TICKS + 1} ticks): gh api repos/`,
+      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so the owners of these get no CI result notice: ${subject} at ${head} (${FAILED_TICKS + 1} ticks): gh api repos/`,
     ),
   ).toBe(true);
   expect(told[1]!.endsWith('failed: gh: HTTP 502: Bad Gateway')).toBe(true);
@@ -305,7 +327,46 @@ test('the streaks of one tick reach the lead in one message', () => {
       `${FACTORY.repo}#${n} at ${headOf(n)} (${FAILED_TICKS} ticks): gh api repos/`,
     );
   expect(message!.split('failed: gh: HTTP 502: Bad Gateway')).toHaveLength(3);
-  expect(saved()).toMatchObject({ failureTold: true });
+  for (const n of [number, 65])
+    expect(saved(`${FACTORY.repo}#${n}`)).toMatchObject({ failureTold: true });
+});
+
+test('one message names at most ten streaks and counts the rest', () => {
+  const { github, saved, tick, told } = fixture();
+  github.others = Array.from({ length: 11 }, (_, at) => 65 + at);
+  github.runs = 'gh: HTTP 502: Bad Gateway';
+  for (let ticks = 0; ticks < FAILED_TICKS + 1; ticks++) tick();
+  expect(told).toHaveLength(1);
+  expect(told[0]!.match(/ ticks\): /g)).toHaveLength(10);
+  expect(told[0]!.endsWith('; and 2 more in the watch log')).toBe(true);
+  // Each one is told, named or counted, so none is told again.
+  for (const n of [number, ...github.others])
+    expect(saved(`${FACTORY.repo}#${n}`)).toMatchObject({ failureTold: true });
+});
+
+test("a failed write of one pull request's streak leaves the next one checked", () => {
+  const { github, headOf, notices, output, tick } = fixture();
+  github.others = [65];
+  github.runs = 'gh: HTTP 502: Bad Gateway';
+  github.failingOnly = [number];
+  // The state folder refuses writes from #64's check until #65's.
+  github.onRuns = (n) => {
+    writes.fail = n === number;
+  };
+  expect(tick()).toBe(false);
+  expect(output).toContain(
+    `pr-check-notices: ${subject}: could not record its failed checks: EACCES: permission denied`,
+  );
+  expect(output.filter((line) => line.includes('could not verify'))).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `^pr-check-notices: ${subject}: could not verify and report checks: gh api .* failed: gh: HTTP 502: Bad Gateway$`,
+      ),
+    ),
+  ]);
+  expect(notices).toEqual([
+    `Factory CI green for ${FACTORY.repo}#65 at ${headOf(65)}. https://github.com/${FACTORY.repo}/actions/runs/${runId + 1}`,
+  ]);
 });
 
 test('a repository whose open pull requests cannot be listed is told once', () => {
@@ -321,7 +382,7 @@ test('a repository whose open pull requests cannot be listed is told once', () =
   expect(told).toHaveLength(1);
   expect(told[0]).toMatch(
     new RegExp(
-      `so these owners get no CI result notice: ${FACTORY.repo}, listing its open pull requests \\(${FAILED_TICKS} ticks\\): gh api .* failed: gh: HTTP 503: Service Unavailable$`,
+      `so the owners of these get no CI result notice: ${FACTORY.repo}, listing its open pull requests \\(${FAILED_TICKS} ticks\\): gh api .* failed: gh: HTTP 503: Service Unavailable$`,
     ),
   );
   expect(listingSaved()).toEqual({

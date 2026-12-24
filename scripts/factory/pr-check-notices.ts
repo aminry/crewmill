@@ -896,6 +896,10 @@ export function prCheckNotices(deps: Deps): boolean {
   // in it without a notice, so it has a streak of its own.
   const listingFile = join(dirname(deps.stateFile), LISTING_FAILURES);
   const listings = readListingFailures(listingFile);
+  // A repository no longer watched keeps no streak.
+  const watched = new Set(watchedRepositories().map(({ repo }) => repo));
+  for (const repo of Object.keys(listings))
+    if (!watched.has(repo)) delete listings[repo];
   const trackListing = (repo: string, failure: string | undefined) => {
     const record = listings[repo];
     if (failure === undefined) {
@@ -924,7 +928,7 @@ export function prCheckNotices(deps: Deps): boolean {
         ? `; and ${due.length - MAX_TOLD} more in the watch log`
         : '';
     const told = deps.notifyLead?.(
-      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so these owners get no CI result notice: ${shown.join('; ')}${more}`,
+      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so the owners of these get no CI result notice: ${shown.join('; ')}${more}`,
     );
     if (!told) {
       deps.out(
@@ -947,16 +951,26 @@ export function prCheckNotices(deps: Deps): boolean {
     const requested = requestedOn(config, settings);
     try {
       let pulls: ReturnType<typeof openPullsRest>;
+      let listed: string | undefined;
       try {
         pulls = openPullsRest(read, config.repo);
       } catch (error) {
-        const failure = failureReason(error);
-        trackListing(config.repo, failure);
-        throw new Error(`could not list open pull requests: ${failure}`, {
+        listed = failureReason(error);
+        throw new Error(`could not list open pull requests: ${listed}`, {
           cause: error,
         });
+      } finally {
+        // A failed write of the listing's streak must not replace the
+        // listing's own error or end the repository's pass.
+        try {
+          trackListing(config.repo, listed);
+        } catch (error) {
+          ok = false;
+          deps.out(
+            `pr-check-notices: ${config.repo}: could not record its failed listings: ${failureReason(error)}`,
+          );
+        }
       }
-      trackListing(config.repo, undefined);
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
       );
