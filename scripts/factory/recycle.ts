@@ -251,7 +251,7 @@ import {
   taskReviewNotice,
   tellTaskDesk,
   textHash,
-  factoryPullStart,
+  openPullStart,
   type IdleRecord,
 } from './task-idle.ts';
 import { orphanedPulls } from './orphaned-pulls.ts';
@@ -5896,16 +5896,22 @@ function runTasks(
       );
       continue;
     }
-    // The collected state holds no factory pull request: GitHub shows one
-    // that names the issue, which holds it as it holds `claim`.
-    // The session adopts it when no product pull request comes first.
-    const factoryPull =
+    // GitHub's open pull requests hold the issue as they hold `claim`, by
+    // the same rule (issue 47): the collected state holds no factory pull
+    // request, and misses one opened since the last collect. The session
+    // adopts one no live session owns when the collected state names none.
+    const livePull =
       (deps.mode === 'dry' && !urgentFastStart) ||
       resume ||
       !factoryNamesIssues()
         ? {}
-        : factoryPullStart(
-            readPulls.factoryNaming(issue),
+        : openPullStart(
+            readPulls.naming(
+              state.subjects[`issue:${issue}`] ?? {
+                id: issue,
+                fields: {},
+              },
+            ),
             new Set(fresh.map(({ id }) => id)),
             task.recovery,
             new Set(
@@ -5914,22 +5920,21 @@ function runTasks(
                 .map(({ id }) => id),
             ),
           );
-    if (!factoryPull) {
+    if (!livePull) {
       deps.out(
-        `waiting: ${slot}: the open factory pull requests could not be read to check issue ${issue}; the next tick tries again`,
+        `waiting: ${slot}: the open pull requests could not be read to check issue ${issue}; the next tick tries again`,
       );
       continue;
     }
-    if ('held' in factoryPull) {
+    if ('held' in livePull) {
       deps.out(
-        `not started: ${slot}: issue ${issue} has an open pull request owned by another session (${factoryPull.held})`,
+        `not started: ${slot}: issue ${issue} has an open pull request owned by another session (${livePull.held})`,
       );
       reserved.add(issue);
       pending.set(slot, issues);
       continue;
     }
-    if (!task.unownedPull && factoryPull.adopt)
-      task.unownedPull = factoryPull.adopt;
+    if (!task.unownedPull && livePull.adopt) task.unownedPull = livePull.adopt;
     if (deps.mode === 'dry') {
       deps.out(
         resume

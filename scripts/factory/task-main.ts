@@ -55,7 +55,6 @@ import {
   issueWaits,
   liveClaim,
   mayRenewIssue,
-  namedBy,
   onlyAdoptablePulls,
   unownedPullsOf,
 } from './claims.ts';
@@ -85,7 +84,7 @@ import {
 } from './project.ts';
 import { realRunner, type Runner } from './runner.ts';
 import { projectScope, scopedListing } from './session-listing.ts';
-import { handoffRefs, labelledTask, type SlotSession } from './task-runner.ts';
+import { labelledTask, type SlotSession } from './task-runner.ts';
 import {
   ANSWER_KINDS,
   ASK_FOR,
@@ -125,21 +124,16 @@ import { withLock } from './lock.ts';
 import { join } from 'node:path';
 import {
   adoptPull,
+  anotherProjects,
   factoryNamesIssues,
-  factoryPullIssues,
   listedSessions,
+  openPullNames,
 } from './task-adopt.ts';
 import { builderPull } from './task-pr.ts';
 import { requestChecks } from './check-request.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import {
-  blockFacts,
-  openPullsRest,
-  refsOf,
-  type ListedPull,
-} from './collectors/github.ts';
+import { openPullsRest, type ListedPull } from './collectors/github.ts';
 import { ownerRoleOf } from './send.ts';
-import { fixedIssueLines, issuesClosedBy } from '../train/fixed-issues.ts';
 import { hasParent } from './session-caps.ts';
 
 export interface Io {
@@ -371,24 +365,24 @@ function pullClaim(
   const owns = (body: string) =>
     ownerOf(body) === io.env.PASEO_AGENT_ID && ownerRoleOf(body) === role;
   try {
-    const names = (pull: ReturnType<typeof openPullsRest>[number]) => {
-      const refs = namedBy({
-        fields: {
-          ...blockFacts(pull.body),
-          refs: refsOf(
-            pull.body,
-            pull.foreignHead ? undefined : pull.headRefName,
-          ),
-        },
-      });
-      return (
-        refs.has(`issue:${issue.id}`) ||
-        refs.has(`task:${String(issue.fields.plan_id)}`) ||
-        (pull.baseRefName === PRODUCT.base &&
-          issuesClosedBy(pull.body, PRODUCT.repo).includes(Number(issue.id)))
-      );
-    };
-    const named = openPulls(PRODUCT.repo).filter(names);
+    // The rule the task runner's fresh start reads GitHub by too (issue 47).
+    const names =
+      (repo: string, side: 'product' | 'factory') =>
+      (pull: ReturnType<typeof openPullsRest>[number]) =>
+        openPullNames(
+          {
+            repo,
+            body: pull.body,
+            branch: pull.headRefName,
+            base: pull.baseRefName ?? '',
+            foreignHead: pull.foreignHead,
+          },
+          issue,
+          side,
+        );
+    const named = openPulls(PRODUCT.repo).filter(
+      names(PRODUCT.repo, 'product'),
+    );
     const isQueueOrFork = (pull: (typeof named)[number]) =>
       pull.foreignHead ||
       pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix);
@@ -396,29 +390,21 @@ function pullClaim(
     // A fork's or a merge queue draft's pull request that names the issue
     // holds it as well, whoever else's pull request has no owner.
     const heldElsewhere = named.some(isQueueOrFork);
-    const landing = FACTORY.landing;
     const factory =
-      landing && factoryNamesIssues()
-        ? openPulls(FACTORY.repo).filter(
-            (pull) =>
-              !pull.foreignHead &&
-              pull.baseRefName === FACTORY.base &&
-              (fixedIssueLines(pull.body, landing.fixLine).includes(
-                Number(issue.id),
-              ) ||
-                handoffRefs(pull.body, landing.issueRepo).includes(issue.id) ||
-                factoryPullIssues(pull.body, pull.headRefName).includes(
-                  issue.id,
-                )),
-          )
+      FACTORY.landing && factoryNamesIssues()
+        ? openPulls(FACTORY.repo).filter(names(FACTORY.repo, 'factory'))
         : [];
     const linked = [...product, ...factory];
     if (linked.some((pull) => owns(pull.body)))
       return { ownership: 'owned', pulls: [] };
     if (!linked.length)
       return { ownership: heldElsewhere ? 'other' : 'none', pulls: [] };
+    // Another project's pull request is never this project's to adopt
+    // (adoptPull), so it holds the issue as the fresh start reads it.
     const shaped = (pull: (typeof linked)[number]) =>
-      !heldByLabel(pull.labels) && builderBranch(pull.headRefName);
+      !heldByLabel(pull.labels) &&
+      builderBranch(pull.headRefName) &&
+      !anotherProjects(pull.body);
     // A marker that names a session Paseo no longer lists (archived, as
     // recycle does when a session left its pull request open) answers for
     // nothing: the pull request is free to adopt (once the lead

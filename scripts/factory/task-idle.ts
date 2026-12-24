@@ -12,7 +12,7 @@ import {
 import { readBundleMembers, readIssue } from './collectors/backlog.ts';
 import { blockFacts, issueCommentsRest, refsOf } from './collectors/github.ts';
 import { verdicts } from './factory-merge.ts';
-import type { FactoryState } from './fold.ts';
+import type { FactoryState, SubjectState } from './fold.ts';
 import { issueDecisions } from './issue-decisions.ts';
 import type { Paths } from './log.ts';
 import {
@@ -40,7 +40,7 @@ import type { Runner } from './runner.ts';
 import { HANDOVER_DIR } from './seat-state.ts';
 import { ownerRoleOf, sendToRole } from './send.ts';
 import { current, record, recordBatch, type Draft } from './state.ts';
-import { factoryPullIssues } from './task-adopt.ts';
+import { factoryPullIssues, openPullNames } from './task-adopt.ts';
 import {
   handoffRefs,
   IDLE_WAKE_MS,
@@ -249,6 +249,8 @@ export interface OpenPull {
   bodyIssues: string[];
   /** Its `factory-owner-project` line names another project: nothing here is tied to it. */
   foreign: boolean;
+  /** Its body, which names the issues it holds (`openPullNames`). */
+  body: string;
   /**
    * Whether its role line and branch may tie it to this project's slot
    * (pullOfProject): in the factory repository, which every project's seats
@@ -275,11 +277,14 @@ export function isHeldPull(repo: string, labels: unknown): boolean {
 /**
  * One bounded read per repository per recycle pass, shared by sleeping claim
  * decisions: the pull requests of a session, its slot or its issue. Its
- * `factoryNaming` lists the factory pull requests into the factory's base that
- * name an issue.
+ * `naming` lists the open pull requests that hold an issue, by the rule
+ * `claim` reads them (`openPullNames`).
  */
 export function openTaskPulls(run: Runner) {
   const cache = new Map<string, OpenPull[] | null>();
+  // A fork's pull requests own nothing, but one that names an issue holds it,
+  // as `claim` reads it: kept apart from the list every other reader takes.
+  const forks = new Map<string, OpenPull[]>();
   const readRepo = (repo: string): OpenPull[] | null => {
     if (!cache.has(repo)) {
       const read = run('gh', [
@@ -290,9 +295,37 @@ export function openTaskPulls(run: Runner) {
         const rows = read.code === 0 ? JSON.parse(read.stdout) : null;
         if (!Array.isArray(rows) || rows.length >= 100) return null;
         const pulls: OpenPull[] = [];
+        const forked: OpenPull[] = [];
         for (const row of rows) {
           // Forks cannot establish ownership through a PR body or branch.
-          if (row?.head?.repo?.full_name !== repo) continue;
+          if (row?.head?.repo?.full_name !== repo) {
+            if (
+              !Number.isSafeInteger(row?.number) ||
+              row.number <= 0 ||
+              (row.body != null && typeof row.body !== 'string') ||
+              (row.base != null && typeof row.base?.ref !== 'string')
+            )
+              return null;
+            forked.push({
+              repo,
+              number: row.number,
+              head: null,
+              draft: row.draft === true,
+              updated: Date.parse(row.updated_at),
+              owner: null,
+              role: null,
+              branch: '',
+              base: row.base?.ref ?? '',
+              held: true,
+              refs: [],
+              issues: [],
+              bodyIssues: [],
+              foreign: false,
+              ours: false,
+              body: row.body ?? '',
+            });
+            continue;
+          }
           if (
             !Number.isSafeInteger(row?.number) ||
             row.number <= 0 ||
@@ -346,9 +379,11 @@ export function openTaskPulls(run: Runner) {
             bodyIssues: repo === FACTORY.repo ? factoryPullIssues(body) : [],
             foreign: project !== null && !namesTeam(project, PROJECT.team),
             ours,
+            body,
           });
         }
         cache.set(repo, pulls);
+        forks.set(repo, forked);
       } catch {
         return null;
       } finally {
@@ -381,14 +416,37 @@ export function openTaskPulls(run: Runner) {
     return result;
   };
   return Object.assign(read, {
-    factoryNaming: (issue: string): OpenPull[] | null =>
-      readRepo(FACTORY.repo)?.filter(
-        (pr) =>
-          pr.base === FACTORY.base &&
-          pr.issues.includes(issue) &&
-          // Another project's pull request names that project's issues.
-          !pr.foreign,
-      ) ?? null,
+    /**
+     * The open pull requests that hold the issue, a fork's as `held`, by the
+     * rule `claim` reads them (`openPullNames`, issue 47); null when one of
+     * the repositories could not be read.
+     */
+    naming: (issue: Pick<SubjectState, 'id' | 'fields'>): OpenPull[] | null => {
+      const result: OpenPull[] = [];
+      for (const repo of repos()) {
+        const pulls = readRepo(repo);
+        if (!pulls) return null;
+        for (const [list, foreignHead] of [
+          [pulls, false],
+          [forks.get(repo) ?? [], true],
+        ] as const)
+          result.push(
+            ...list.filter((pr) =>
+              openPullNames(
+                {
+                  repo,
+                  body: pr.body,
+                  branch: pr.branch,
+                  base: pr.base,
+                  foreignHead,
+                },
+                issue,
+              ),
+            ),
+          );
+      }
+      return result;
+    },
     ownedBy: (session: string): OpenPull[] | null => {
       const result: OpenPull[] = [];
       for (const repo of repos()) {
@@ -414,14 +472,14 @@ export function openTaskPulls(run: Runner) {
 
 /**
  * Whether the task runner may start a fresh session on an issue, given the
- * open factory pull requests that name it (`factoryNaming`), and the one the
- * session adopts. The same rule as `claim`: one on hold, in the
- * queue, on a branch no builder slot names, or whose owner marker names a
+ * open pull requests that name it (`naming`), and the one the session adopts.
+ * The same rule as `claim`: a fork's, one on hold, in the queue, on a branch
+ * no builder slot names, another project's, or one whose owner marker names a
  * session Paseo still lists (`listed`, closed ones included) holds the issue;
  * one with no marker or a marker of a session Paseo no longer lists is
  * adopted. Null when GitHub could not be read.
  */
-export function factoryPullStart(
+export function openPullStart(
   pulls: readonly OpenPull[] | null,
   listed: ReadonlySet<string>,
   recovery?: PullRecovery,
@@ -438,13 +496,16 @@ export function factoryPullStart(
   const holder = sorted.find(
     (pr) =>
       pr.held ||
+      pr.foreign ||
       (!builderBranch(pr.branch) && !handedOff(pr)) ||
       (pr.owner !== null &&
         listed.has(pr.owner) &&
         !(recovered(pr) && (!live.has(pr.owner) || handedOff(pr)))),
   );
-  if (holder) return { held: `factory-pr:${holder.number}` };
-  return sorted.length ? { adopt: `factory-pr:${sorted[0]!.number}` } : {};
+  const ref = (pr: OpenPull) =>
+    `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+  if (holder) return { held: ref(holder) };
+  return sorted.length ? { adopt: ref(sorted[0]!) } : {};
 }
 
 /**
