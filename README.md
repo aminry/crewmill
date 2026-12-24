@@ -14,6 +14,18 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
+## See it in three minutes
+
+<p align="center">
+  <a href="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/crewmill-explainer.mp4">
+    <img src="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/how-it-works.gif" alt="A loop of the explainer video: issues go to builder seats, a draft pull request pins its exact commit, review gates approve it, and the merge queue lands it on main" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/aminry/crewmill/releases/download/explainer-video-v1/crewmill-explainer.mp4"><strong>Watch the narrated explainer (3.5 minutes)</strong></a>: the problem Crewmill solves, an installation's internals, and how a change moves from issue to <code>main</code>.
+</p>
+
 ## What it is
 
 Crewmill is a software factory you run on a Mac against your own repository: a crew of AI agents that build, review and land changes the way a good engineering team does.
