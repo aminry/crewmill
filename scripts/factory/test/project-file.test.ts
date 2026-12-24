@@ -541,6 +541,18 @@ test.each([
     },
     'project.ops hook IDs',
   ],
+  [
+    'a full-run report reader that reuses another hook ID',
+    (yaml: string) => {
+      const project = parse(yaml) as ProjectFile;
+      project.ops.fullRunReport = {
+        ...project.ops.fullRunReport!,
+        id: 'test-areas',
+      };
+      return stringify(project);
+    },
+    'project.ops hook IDs',
+  ],
 ])('refuses %s before emitting shell settings', (_name, revise, message) => {
   const checkout = projectFixture(
     testTempDir('project-invalid-'),
@@ -808,9 +820,16 @@ test('the real product file supplies task policy, review gates, reset config and
 });
 
 test('every active operation resolves to a tracked product entrypoint', () => {
-  const { scheduled, watchProbes, operatorCommands, testAreas } = OPS_HOOKS;
+  const { scheduled, watchProbes, operatorCommands, testAreas, fullRunReport } =
+    OPS_HOOKS;
   expect(testAreas?.id).toBe('test-areas');
-  const declarations = [...scheduled, ...watchProbes, testAreas!];
+  expect(fullRunReport?.id).toBe('full-run-report');
+  const declarations = [
+    ...scheduled,
+    ...watchProbes,
+    testAreas!,
+    fullRunReport!,
+  ];
   expect(declarations.map(({ source }) => source)).toEqual(
     declarations.map(() => 'product'),
   );

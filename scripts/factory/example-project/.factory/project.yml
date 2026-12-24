@@ -460,6 +460,10 @@ ops:
     id: test-areas
     source: product
     entrypoint: scripts/ops/test-areas.mjs
+  fullRunReport:
+    id: full-run-report
+    source: product
+    entrypoint: scripts/ops/full-run-report.mjs
   operatorCommands:
     release: scripts/ops/release.sh
   scheduled: []

@@ -123,3 +123,52 @@ The factory limits every pause to two hours, regardless of the hook's result.
 
 The example project declares the hook and `main-health.test.ts` exercises the reviewed operation, file and label mapping and fallback.
 A publishing project can test its hook's output against `parseTestAreas` in its contract suite.
+
+## Full run report v1
+
+A project that enables `mainHealth` and keeps a full run's per-test report in its own storage can declare a read-only operation in `.factory/project.yml`:
+
+```yaml
+ops:
+  fullRunReport:
+    id: full-run-report
+    source: product
+    entrypoint: scripts/ops/full-run-report.mjs
+```
+
+The factory runs the operation from the reviewed product checkout using the same entrypoint checks as its other hooks, with the installation's environment, no stdin and one argument: the run ID in decimal digits.
+It never passes input from a pull request.
+Each run has a 20-second command timeout, and all runs of one watch tick share 40 seconds; after a timeout the factory runs no more in that tick.
+Exit zero and print the run's report to standard output, in the format of the `full-run-tests.json` file of the `full-run-test-report` artifact, at most 2 MB:
+
+```json
+{
+  "runId": 123,
+  "sha": "0123456789abcdef0123456789abcdef01234567",
+  "attempt": 1,
+  "tests": [
+    {
+      "file": "tests/checkout.spec.ts",
+      "project": "chromium",
+      "title": "checkout › pays",
+      "outcome": "failed"
+    }
+  ],
+  "partial": true,
+  "missingShards": ["Checkout shard (2)"],
+  "infraJobs": [
+    { "job": "Checkout shard (2)", "step": "Upload reports", "attempt": 1 }
+  ],
+  "retrying": false
+}
+```
+
+- `tests` lists the run's browser tests with their `outcome`; only `failed` counts, and a pass on retry is `flaky`.
+- `runId`, `sha`, `attempt`, `partial`, `missingShards`, `infraJobs` and `retrying` mean what they mean in the artifact ([main health](../README.md#main-health-stop-the-line)).
+  Print the report of the run's latest attempt.
+
+Exit nonzero when the report cannot be supplied, such as when the storage has none for the run.
+A nonzero exit, a timeout, a refused hook, output that is not such a report, or a report whose `runId`, `sha` or `attempt` is not the run's latest attempt makes the factory read the run's artifact instead.
+When neither gives a report, main health records the run as `report unreadable` with the reasons in fixed words; it never repeats the operation's output or standard error.
+
+The example project declares the hook, which reads a folder named by its environment, and `main-health.test.ts` exercises the reader, the artifact fallback, both failing, and malformed output.
