@@ -4,28 +4,26 @@
 // just approved, for what is often a small push.
 //
 // A delta review is asked when the gate's latest standing approval is of an
-// earlier head of the same pull request, that head is an ancestor of the new
-// one, and the change since touches no path the review policy puts in a risk
-// tier for the gate (review-policy.ts `riskFor`, which always counts the
-// floor: script-read Markdown and `..` segments). Anything the factory cannot
-// read or rule out makes it a full review.
-import { differingPaths, type ChangedFile } from './patch-comparison.ts';
+// earlier head of the same pull request, the pull request's own change since
+// that head can be read with git (review-delta.ts), and that change touches no
+// path the review policy puts in a risk tier for the gate (review-policy.ts
+// `riskFor`, which always counts the floor: script-read Markdown and `..`
+// segments). Anything the factory cannot read or rule out makes it a full
+// review.
 import { guardedPaths } from './project-input.ts';
 import { FACTORY, PRODUCT_REPO, REVIEW_POLICY } from './project.ts';
 import { labelsNeedG6, type ReviewComment } from './review-facts.ts';
+import type { OwnDeltaReader } from './review-delta.ts';
 import { gateVerdicts } from './review-findings.ts';
 import {
   checkGuardedPathsFailClosed,
   type CompiledReviewPolicy,
 } from './review-policy.ts';
 import type { ReviewTarget } from './review-request.ts';
-import { json, type Runner } from './runner.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
-/** GitHub's compare API lists at most this many files. */
-const COMPARE_FILE_LIMIT = 300;
-/** A stored scope keeps at most this many paths: a rename gives two per file. */
-const MAX_PATHS = 2 * COMPARE_FILE_LIMIT;
+/** A stored scope keeps at most this many paths. */
+const MAX_PATHS = 600;
 const MAX_PATH_LENGTH = 1_024;
 const MAX_REASON_BYTES = 500;
 
@@ -34,7 +32,7 @@ export type ReviewScope =
       kind: 'delta';
       /** The head the gate approved, which the delta is compared from. */
       from: string;
-      /** The pull request's own paths that changed since `from`, sorted. */
+      /** The paths of the pull request's own change since `from` (review-delta.ts), sorted. */
       paths: string[];
     }
   | {
@@ -125,18 +123,6 @@ export function approvedHead(
     : undefined;
 }
 
-export interface Compared {
-  status?: string;
-  files?: ChangedFile[];
-}
-
-const namesOf = (files: readonly ChangedFile[]) =>
-  files.flatMap((file) =>
-    file.previous_filename
-      ? [file.filename, file.previous_filename]
-      : [file.filename],
-  );
-
 export interface ScopePull {
   base?: { sha?: string };
   labels?: { name?: string }[];
@@ -144,14 +130,11 @@ export interface ScopePull {
 
 /**
  * The scope of a review of `target.head`, from the gate's verdicts in
- * `comments`. A delta review's paths are the pull request's own paths whose
- * change differs between the approved head and this one (the carry rule,
- * patch-comparison.ts), together with those of the compare between the two
- * heads that the pull request changes at either: a path only a merge of the
- * base brought in is the base's, not the builder's.
+ * `comments`. A delta review's paths are those of the pull request's own
+ * change since the approved head (review-delta.ts): what only a merge of the
+ * base brought in is the base's, not the builder's, and is left out.
  */
 export function decideScope(
-  run: Runner,
   target: Pick<ReviewTarget, 'repo' | 'number' | 'reviewer' | 'head'>,
   pull: ScopePull,
   comments: readonly ReviewComment[],
@@ -160,13 +143,14 @@ export function decideScope(
     fork?: boolean;
     policy?: CompiledReviewPolicy;
     /**
-     * Comparisons already read, by `<a>...<b>`, so that one request deciding
-     * the scope of two gates reads each comparison once.
+     * How the change since the approved head is read (review-delta.ts
+     * `fetchedDeltaReader`); a reader shared by one request deciding the
+     * scope of two gates reads each change once.
      */
-    reads?: Map<string, Compared | undefined>;
+    delta: OwnDeltaReader;
     /** The product's `guarded-paths` hook; the project's own when absent (tests). */
     checkGuarded?: (files: string[], head?: string) => boolean;
-  } = {},
+  },
 ): ReviewScope {
   const policy = options.policy ?? REVIEW_POLICY;
   const { repo, head, reviewer } = target;
@@ -194,55 +178,17 @@ export function decideScope(
   const base = pull.base?.sha;
   if (!base || !SHA.test(base) || !SHA.test(head))
     return full('the pull request base is unknown');
-  const reads = options.reads ?? new Map<string, Compared | undefined>();
-  const compare = (a: string, b: string): Compared | undefined => {
-    const key = `${a}...${b}`;
-    if (!reads.has(key))
-      try {
-        const read = json<Compared>(run, 'gh', [
-          'api',
-          `repos/${repo}/compare/${key}`,
-        ]);
-        reads.set(key, read && Array.isArray(read.files) ? read : undefined);
-      } catch {
-        reads.set(key, undefined);
-      }
-    return reads.get(key);
-  };
-  const delta = compare(from, head);
-  if (!delta)
-    return full(
-      `GitHub would not compare ${short(from)} with ${short(head)}, so the approved head may have been rewritten`,
-    );
-  if (delta.status !== 'ahead')
-    return full(
-      `${short(from)} is not an ancestor of ${short(head)}: the branch was rewritten since the approval`,
-    );
-  if (delta.files!.length >= COMPARE_FILE_LIMIT)
-    return full(
-      `GitHub may have cut the files changed since ${short(from)} short`,
-    );
-  const atFrom = compare(base, from);
-  const atHead = compare(base, head);
-  if (!atFrom || !atHead)
-    return full(
-      "could not read the pull request's own change at both heads to compare them",
-    );
-  const differing = differingPaths(atFrom.files!, atHead.files!);
-  if (differing === undefined)
-    return full(
-      "the pull request's own change lists too many files to compare at both heads",
-    );
-  const own = new Set([...namesOf(atFrom.files!), ...namesOf(atHead.files!)]);
-  const paths = [
-    ...new Set([
-      ...differing,
-      ...namesOf(delta.files!).filter((path) => own.has(path)),
-    ]),
-  ].sort();
+  const delta = options.delta(repo, { from, head, base });
+  if ('problem' in delta) return full(delta.problem);
+  const { paths } = delta;
   if (
     paths.length > MAX_PATHS ||
-    paths.some((path) => path.length > MAX_PATH_LENGTH || /[\r\n]/.test(path))
+    paths.some(
+      (path) =>
+        path.length === 0 ||
+        path.length > MAX_PATH_LENGTH ||
+        /[\r\n]/.test(path),
+    )
   )
     return full('the changed paths are too many or too long to keep');
   // A hook error or an unreadable verdict guards, so it fails closed. No head
@@ -266,7 +212,7 @@ export function decideScope(
         `the change since ${short(from)} touches a risk path: ${why}`,
       );
   }
-  return { kind: 'delta', from, paths };
+  return { kind: 'delta', from, paths: [...paths] };
 }
 
 /** The scope with its reason, for `crewmill review`. */

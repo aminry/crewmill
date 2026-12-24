@@ -34,6 +34,7 @@ import type { ReviewSessionSettings } from './project-types.ts';
 import { earlierVerdicts } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
+import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
 import { decideScope } from './review-scope.ts';
 import {
   pullUrgency,
@@ -119,6 +120,8 @@ interface Deps {
   projectCaps?: ProjectCaps;
   /** Lock options for `installation-launch.lock` (tests shorten the bounded wait). */
   launchLockOptions?: LockOptions;
+  /** How a delta review reads the change since the approved head; with git in the scratch root when absent. */
+  ownDelta?: OwnDeltaReader;
 }
 
 const TURN_GRACE = 15 * 60_000;
@@ -325,24 +328,43 @@ function startReview(
 
   const comments = issueCommentsRest(deps.run, review.number, review.repo);
   const earlier = earlierVerdicts(comments, review, reviewerLogin(review.repo));
-  // Decided again now, from the verdicts as they stand when the session
-  // starts: the scope recorded when it was asked may be missing or older.
-  const scope = decideScope(
-    deps.run,
-    review,
-    pull,
-    comments,
-    reviewerLogin(review.repo),
-    { fork: forkHead(review.repo, pull) },
-  );
-  const prompt = reviewPrompt(deps.run, review, pull, earlier, scope);
-  const round = earlier.length + 1;
   const root = ensureScratchRoot(deps.scratch, {
     uid: process.getuid!(),
     home: homedir(),
   });
   if ('refused' in root)
     throw new Error('The review scratch root could not be opened');
+  // One reader for the scope and the prompt, which reads its diff.
+  const delta = deps.ownDelta ?? fetchedDeltaReader({ scratch: root.root });
+  // Decided again now, from the verdicts as they stand when the session
+  // starts: the scope recorded when it was asked may be missing or older.
+  const scope = decideScope(
+    review,
+    pull,
+    comments,
+    reviewerLogin(review.repo),
+    {
+      fork: forkHead(review.repo, pull),
+      delta,
+    },
+  );
+  const change =
+    scope.kind === 'delta' && pull.base?.sha
+      ? delta(review.repo, {
+          from: scope.from,
+          head: review.head,
+          base: pull.base.sha,
+        })
+      : undefined;
+  const prompt = reviewPrompt(
+    deps.run,
+    review,
+    pull,
+    earlier,
+    scope,
+    change && !('problem' in change) ? change : undefined,
+  );
+  const round = earlier.length + 1;
   const cwd = join(root.root, `review-${review.id}`);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 

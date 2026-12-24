@@ -1,9 +1,10 @@
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import {
+  validRepository,
+  validScratch,
+  withScratchRepository,
+} from './scratch-git.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
-const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
 
 function unproven(reason: string): string {
   return `no clean-merge proof (${reason})`;
@@ -106,80 +107,26 @@ export function verifyCleanMerge(
   { scratch }: { scratch: string },
 ): string | undefined {
   if (
-    !REPOSITORY.test(repository) ||
-    repository.split('/').some((part) => part === '.' || part === '..') ||
+    !validRepository(repository) ||
     ![heads.approved, heads.head, heads.main].every((sha) => SHA.test(sha))
   )
     return unproven('invalid repository or commit ID');
-  if (!scratch || !isAbsolute(scratch) || scratch.includes('\0'))
-    return unproven('invalid scratch root');
-  let directory: string | undefined;
+  if (!validScratch(scratch)) return unproven('invalid scratch root');
   try {
-    directory = mkdtempSync(join(scratch, 'review-clean-merge-'));
-    const url = `https://github.com/${repository}.git`;
-    const env: NodeJS.ProcessEnv = {
-      ...(process.env.PATH !== undefined ? { PATH: process.env.PATH } : {}),
-      TMPDIR: scratch,
-      GIT_ATTR_NOSYSTEM: '1',
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_TERMINAL_PROMPT: '0',
-      ...(process.env.GH_TOKEN !== undefined
-        ? { GH_TOKEN: process.env.GH_TOKEN }
-        : {}),
-      ...(process.env.HOME !== undefined ? { HOME: process.env.HOME } : {}),
-      ...(process.env.XDG_CONFIG_HOME !== undefined
-        ? { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
-        : {}),
-      ...(process.env.GH_CONFIG_DIR !== undefined
-        ? { GH_CONFIG_DIR: process.env.GH_CONFIG_DIR }
-        : {}),
-    };
-    const deadline = Date.now() + 90_000;
-    const git: Git = (...args) => {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return undefined;
-      const result = spawnSync(
-        'git',
-        [
-          '--no-replace-objects',
-          '-c',
-          'core.hooksPath=/dev/null',
-          '-c',
-          'http.followRedirects=false',
-          '-c',
-          'credential.helper=!gh auth git-credential',
-          ...args,
-        ],
-        {
-          cwd: directory,
-          env,
-          encoding: 'utf8',
-          timeout: remaining,
-          maxBuffer: 4 * 1024 * 1024,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        },
-      );
-      return result.status === 0 && !result.signal ? result.stdout : undefined;
-    };
-    if (
-      git('init', '--bare', '--quiet', '--template=') === undefined ||
-      git('remote', 'add', 'origin', url) === undefined ||
-      git(
-        'fetch',
-        '--quiet',
-        '--no-tags',
-        '--no-recurse-submodules',
-        '--filter=blob:none',
-        'origin',
-        ...new Set([heads.approved, heads.head, heads.main]),
-      ) === undefined
-    )
-      return unproven('could not fetch the reviewed commits');
-    return cleanMergeProblem(git, heads);
+    return withScratchRepository(
+      repository,
+      { scratch, prefix: 'review-clean-merge-', timeoutMs: 90_000 },
+      (run, fetch) => {
+        if (!fetch(heads.approved, heads.head, heads.main))
+          return unproven('could not fetch the reviewed commits');
+        const git: Git = (...args) => {
+          const result = run(...args);
+          return result.code === 0 ? result.stdout : undefined;
+        };
+        return cleanMergeProblem(git, heads);
+      },
+    );
   } catch {
     return unproven('could not verify the reviewed commits');
-  } finally {
-    if (directory) rmSync(directory, { recursive: true, force: true });
   }
 }
