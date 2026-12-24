@@ -499,7 +499,13 @@ function reviewSessionsPatch(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-const reviewPolicyKeys = new Set(['maxRounds', 'default', 'classes']);
+const reviewPolicyKeys = new Set([
+  'maxRounds',
+  'default',
+  'classes',
+  'delta',
+  'defaultRisk',
+]);
 
 function reviewPolicyPatch(value: unknown): ProjectFile['review']['policy'] {
   if (!value || typeof value !== 'object' || Array.isArray(value))

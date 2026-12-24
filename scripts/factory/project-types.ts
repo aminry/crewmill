@@ -189,6 +189,12 @@ export interface ReviewPolicyClass {
   name: string;
   paths: RegexSpec[];
   gates: string[];
+  /**
+   * The gates for which these paths are a risk tier: when the change since a
+   * gate's approved head touches one, that gate's review is a full one, not a
+   * delta review (review-scope.ts).
+   */
+  risk?: string[];
 }
 
 /** Per-path review gate policy and per-gate round limit. */
@@ -205,6 +211,14 @@ export interface ReviewPolicy {
    * Settable only in `.factory/project.yml` (not via `crewmill config apply`).
    */
   guardedPathsFloor?: boolean;
+  /**
+   * Per gate, whether a review asked after the gate approved an earlier head
+   * covers only the change since that head (a delta review). A gate left out
+   * has delta reviews on.
+   */
+  delta?: Record<string, boolean>;
+  /** The gates for which a path no class matches is a risk tier (see `ReviewPolicyClass.risk`). */
+  defaultRisk?: string[];
 }
 
 /** Effective per-role review session limits, editable by the lead. */

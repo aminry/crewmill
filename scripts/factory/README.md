@@ -296,6 +296,19 @@ The refusal also names the same command without `--as`, which asks only the gate
 Any other gate the policy requires is added when it has neither a verdict on the head nor a carried approval (under the legacy default, asking G6 also asks G5 with it).
 The existing watch route can also enqueue an overdue review on a ready product PR.
 
+#### Delta reviews
+
+When a gate is asked for a head after it approved an earlier head of the same pull request, and that approval does not carry, the review covers only the change since the approved head (`review-scope.ts`).
+The approved head is the gate's latest `APPROVE` on the pull request; a later `CHANGES` leaves it standing as the delta's start, and a `WITHDRAWN` verdict drops it.
+The factory reads three comparisons from GitHub: the approved head to the new head, which must report `ahead` (the approved head is an ancestor), and the pull request's own change at each head against the base.
+The delta's paths are the pull request's own paths whose change differs between the two heads, by the carry rule (`patch-comparison.ts`), together with those of the compare between the heads that the pull request changes at either head.
+A path only a merge of the base brought in is the base's and is left out; a file the base changed under an unchanged file of the pull request is in.
+The review is a full one instead, with the reason on its row, when the delta touches a path the review policy puts in a risk tier for that gate, a script-read Markdown path or a path with a `..` segment, when the approved head is no longer an ancestor (a force push rewrote it) or GitHub will not compare it, when a list may be cut short, when a comparison cannot be read, for a fork's head, or when the policy turns delta reviews off for the gate.
+`crewmill review` prints the scope of each request it records, for example `(delta review of the change since <sha>, 2 paths)` or `(full review, not a delta from <sha>: <reason>)`, and the session start decides it again from the verdicts as they stand then.
+The reviewer's prompt names both heads, gives the delta's paths and its diff narrowed to them, lists the checklist items for those paths, points at the earlier approval as context, and gives the commands to read the whole compare and the whole pull request.
+A delta verdict is an ordinary verdict on the new head: the merge job, carry and the review gates read it as any other.
+The review policy sets risk tiers and the switch: `risk: [<gate>, ...]` on a class makes its paths a risk tier for those gates, `defaultRisk: [<gate>, ...]` does the same for paths no class matches, and `delta: { <gate>: false }` turns delta reviews off for a gate (a gate left out has them on).
+
 #### Self-check before a final review
 
 A final request is refused until the pull request body has a `## Self-check` section with the line `Head: <full-head-sha>` and one `- <item>: <what you checked>` line for every checklist item of the gates it asks.
@@ -356,7 +369,8 @@ Requests without a reason reuse the latest request, and repeated reasons or requ
 If a session ends without a verdict, repeat its request: a manual request replaces a failed one at once, before its workspace is archived, and keeps the reason of the re-review it replaces, even on a head whose approval is carried.
 A failed session that posted its comment is not replaced, because the verdict stands, except a product G6 approval, whose label may be missing.
 `--again` counts a failed session as a review only for a verdict it posted.
-`crewmill status` shows the active count against each role's limit, the queued count, each queued request's place and why it waits (per-role slots full, installation session cap reached, or no provider account room), and when the next dispatch pass is.
+`crewmill status` shows the active count against each role's limit, the queued count, each queued request's place and why it waits (per-role slots full, installation session cap reached, or no provider account room), the reviews each role's sessions are doing (`G6 reviewing: <repo>#<pr> (...)`), and when the next dispatch pass is.
+Each queued or running review says whether it is a delta review (`delta from <sha>`) or a full one (`full`); a request queued by a pass that reads nothing from GitHub shows `scope at start` until its session starts.
 `Next review dispatch: STUCK` means neither the review job nor the recycle pass has run.
 Queued reviews start in the order they were asked, except that a product pull request's labels move it ahead: release-critical first, then train-priority, as issue claims are ranked; `crewmill status` lists them in that start order, and an unreadable fold leaves them in asked order.
 

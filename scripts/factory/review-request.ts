@@ -50,6 +50,13 @@ import { issueCommentsRest } from './collectors/github.ts';
 import { earlierVerdicts, type Findings } from './review-findings.ts';
 import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';
+import {
+  decideScope,
+  readStoredScope,
+  type Compared,
+  scopeText,
+  type ReviewScope,
+} from './review-scope.ts';
 import { tierForHead } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
@@ -103,6 +110,13 @@ export interface ReviewTarget {
    * requests the same review.
    */
   tier?: StoredTier;
+  /**
+   * Whether the review covers the whole change or only the change since the
+   * gate's approved head (review-scope.ts), as last decided: when it was
+   * asked, where the asker could read it, and again when its session starts.
+   * It is not part of what makes two requests the same review.
+   */
+  scope?: ReviewScope;
 }
 
 export interface ReviewRequest extends ReviewTarget {
@@ -288,12 +302,16 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
       (typeof row.agent !== 'string' || !UUID.test(row.agent)))
   )
     return undefined;
-  const { tier, ...rest } = row;
+  const { tier, scope, ...rest } = row;
   const stored = readStoredTier(tier);
+  // A scope that does not read is left out, as a tier is: the session's
+  // start decides it again.
+  const kept = readStoredScope(scope);
   return {
     ...rest,
     repo,
     ...(stored ? { tier: stored } : {}),
+    ...(kept ? { scope: kept } : {}),
   };
 }
 
@@ -1210,11 +1228,33 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         (again !== undefined ||
           !standingRequest(readAllReviews(deps.paths), target, true));
       const stored = made ? tierOnce() : undefined;
-      return stored ? { ...target, tier: stored } : target;
+      const scope = made ? scopeOf(gate) : undefined;
+      return {
+        ...target,
+        ...(stored ? { tier: stored } : {}),
+        ...(scope ? { scope } : {}),
+      };
+    };
+    // Whether the gate reviews the whole change or only the change since the
+    // head it approved; unreadable comments leave it to the session's start.
+    const compared = new Map<string, Compared | undefined>();
+    const scopeOf = (gate: Reviewer): ReviewScope | undefined => {
+      try {
+        return decideScope(
+          deps.run,
+          { repo, number, reviewer: gate, head },
+          pull,
+          readComments(),
+          reviewerLogin(repo),
+          { fork: forkHead(repo, pull), reads: compared },
+        );
+      } catch {
+        return undefined;
+      }
     };
     const report = (row: ReviewRequest) =>
       deps.out(
-        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
+        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.scope?.from ? ` (${scopeText(row.scope)})` : ''}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
       );
     // A final review asks every gate the change needs under the review policy;
     // when no explicit policy is set, G5 reviews every change and asking G6
