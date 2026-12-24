@@ -2,6 +2,7 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { queueDraftMembers } from '../ci/queue-draft.ts';
 import type { Judgement } from './actions-budget.ts';
 import { ROLL_UPS, isNoVerdict, isRollUp } from './ci-jobs.ts';
 import { jobLog } from './job-log.ts';
@@ -19,8 +20,12 @@ import {
   type RecordContext,
   type RunKind,
   type RunRecord,
+  type SignalRecord,
+  type SignalRun,
 } from './main-health.ts';
+import type { MainHealthSources } from './project-types.ts';
 import {
+  actionData,
   coversFullRun,
   greenReleaseRuns,
   isId,
@@ -46,6 +51,11 @@ const MAX_PAYLOAD = 200_000;
 /** A log that cannot be read a day after the run is given up on. */
 const LOG_WAIT_MS = 24 * 3_600_000;
 const RED = new Set(['failure', 'timed_out', 'startup_failure']);
+/** The conclusions of a queue draft run that can carry a failure list. */
+const QUEUE_RED = ['failure', 'cancelled'] as const;
+/** A queue draft's changed paths are read whole up to this many, or not at all. */
+const DRAFT_FILES_LIMIT = 3000;
+const SHA = /^[a-f0-9]{40}$/;
 
 export interface HealthProject {
   repo: string;
@@ -58,6 +68,8 @@ export interface HealthProject {
   mainRedLabel: string;
   /** Labels for the standing issue, besides the main-red label. */
   standingLabels: string[];
+  /** Who opens the merge queue's drafts, and their branches. */
+  mergeQueue?: { bot: string; branchPrefix: string };
 }
 
 export interface HealthConfig {
@@ -72,6 +84,8 @@ export interface HealthConfig {
    */
   testSteps?: readonly string[];
   quarantineFile?: string;
+  /** Main push runs and queue drafts, each with the job that logs its failure list. */
+  sources?: MainHealthSources;
 }
 
 interface Job {
@@ -622,6 +636,220 @@ export function healthGitHub(
     };
   }
 
+  /**
+   * A main push run or queue draft's failure list: what the source's
+   * evidence job logs on the `MAIN_SAFETY_SPECS` line, with the browser
+   * tests of the run's report when it has one, as a full run's. The project
+   * names a test there only when it failed every try (a report's `flaky`, a
+   * pass on its retry, is not a failure). Only the latest attempt counts, and
+   * a report that says a retry of the run is coming is read again.
+   */
+  function failureList(
+    item: SignalRun,
+    evidenceJob: string,
+    listed: readonly Job[],
+  ): { tests: FailedTest[] } | 'unread' | 'none' {
+    const age = now.getTime() - Date.parse(item.updated);
+    const later = () => (age < LOG_WAIT_MS ? 'unread' : 'none');
+    const latest = Math.max(
+      0,
+      ...listed.map((job) => (isId(job.run_attempt) ? job.run_attempt : 0)),
+    );
+    const evidence = listed.find((job) => job.name === evidenceJob);
+    if (
+      !evidence ||
+      evidence.conclusion === null ||
+      evidence.conclusion === 'skipped' ||
+      evidence.conclusion === 'cancelled' ||
+      (latest > 0 && evidence.run_attempt !== latest) ||
+      (item.attempt !== undefined && latest > 0 && item.attempt !== latest)
+    )
+      return 'none';
+    const log = jobLog(run, repo, evidence.id);
+    if (log.code !== 0) return later();
+    const marker = markerTests(log.stdout);
+    if (!marker) return 'none';
+    const browser = report(item.id);
+    if (browser === null) return later();
+    const published = browser?.evidence;
+    if (
+      published?.retrying &&
+      published.runId === item.id &&
+      published.attempt === latest &&
+      age < RETRY_WAIT_MS
+    )
+      return 'unread';
+    // A report of another attempt, or of another run, says nothing of this one.
+    const current =
+      browser &&
+      browser.tests &&
+      (published
+        ? published.runId === item.id &&
+          published.sha === item.sha &&
+          published.attempt === latest
+        : published === undefined &&
+          (browser.attempt === undefined
+            ? latest <= 1
+            : browser.attempt === latest));
+    return {
+      tests: current
+        ? [...marker.tests.filter((test) => !test.project), ...browser.tests!]
+        : marker.tests,
+    };
+  }
+
+  /** The draft pull request a queue run tested, its members and its changed paths. */
+  function draftOf(item: SignalRun) {
+    const bot = project.mergeQueue?.bot;
+    let number = item.draft;
+    // A closed draft's run names no pull request, and GitHub lists none for
+    // its commit: its branch finds it.
+    if (number === undefined) {
+      if (!item.branch?.startsWith(project.mergeQueue!.branchPrefix))
+        return 'none';
+      const query = new URLSearchParams({
+        state: 'all',
+        head: `${repo.split('/')[0]}:${item.branch}`,
+      });
+      const pulls = api<{ number: number; head?: { sha?: string } }[]>([
+        `repos/${repo}/pulls?${query}`,
+      ]);
+      if (!Array.isArray(pulls)) return null;
+      number = pulls.find(
+        (pull) => isId(pull?.number) && pull.head?.sha === item.sha,
+      )?.number;
+      if (number === undefined) return 'none';
+    }
+    const pull = api<{
+      number: number;
+      title?: string;
+      body?: string | null;
+      user?: { login?: string };
+      head?: { ref?: string; sha?: string };
+      base?: { ref?: string };
+      changed_files?: number;
+    }>([`repos/${repo}/pulls/${number}`]);
+    if (!pull) return null;
+    if (
+      pull.number !== number ||
+      pull.user?.login !== bot ||
+      !pull.head?.ref?.startsWith(project.mergeQueue!.branchPrefix) ||
+      pull.base?.ref !== base
+    )
+      return 'none';
+    // Its title's checked and stacked pull requests, its build order and
+    // those queued ahead of its batch.
+    const pulls = queueDraftMembers(pull.title ?? '', pull.body ?? '')
+      .filter((one) => isId(one) && one !== number)
+      .sort((a, b) => a - b);
+    // The paths of the pull request the run tested, read whole or not at all.
+    let files: string[] | null = null;
+    if (
+      pull.head.sha === item.sha &&
+      typeof pull.changed_files === 'number' &&
+      pull.changed_files < DRAFT_FILES_LIMIT
+    ) {
+      const pages = api<
+        { filename?: unknown; previous_filename?: unknown }[][]
+      >([
+        `repos/${repo}/pulls/${number}/files?per_page=100`,
+        '--paginate',
+        '--slurp',
+      ]);
+      const flat = Array.isArray(pages) ? pages.flat() : null;
+      if (flat && flat.length === pull.changed_files) {
+        const paths = flat.flatMap((entry) => [
+          entry?.filename,
+          ...(entry?.previous_filename === undefined
+            ? []
+            : [entry.previous_filename]),
+        ]);
+        if (paths.every((path) => typeof path === 'string'))
+          files = [...new Set(paths as string[])].sort();
+      }
+    }
+    return {
+      draft: number,
+      pulls: pulls.map((one) => ({ number: one })),
+      files,
+    };
+  }
+
+  function signalOne(item: SignalRun): SignalRecord | null {
+    const empty: SignalRecord = { ...item, verdict: 'skip', tests: [] };
+    const source = config.sources?.[item.source];
+    if (!source) return empty;
+    const green = item.source === 'push' && item.conclusion === 'success';
+    if (
+      !green &&
+      !RED.has(item.conclusion) &&
+      !(item.source === 'queue' && item.conclusion === 'cancelled')
+    )
+      return empty;
+    const later = () =>
+      now.getTime() - Date.parse(item.updated) < LOG_WAIT_MS
+        ? { ...empty, unread: true }
+        : empty;
+    // The jobs say which lanes ran: a later push run that passed the jobs a
+    // test failed in clears it, and a green run that skipped them does not.
+    const listedJobs = jobs(item.id);
+    if (!listedJobs) return later();
+    const passedJobs = [
+      ...new Set(
+        listedJobs
+          .filter((job) => job.conclusion === 'success')
+          .map(({ name }) => name),
+      ),
+    ].sort();
+    const passed = item.source === 'push' ? { passedJobs } : {};
+    if (green) return { ...empty, verdict: 'green', ...passed };
+    const listed = failureList(item, source.evidenceJob, listedJobs);
+    if (listed === 'unread') return { ...empty, ...passed, unread: true };
+    // A run the Actions budget or artifact quota stopped names nothing. It is
+    // judged only once it names a test: most cancelled drafts name none.
+    if (
+      listed === 'none' ||
+      !listed.tests.length ||
+      budget?.(item.id)?.verdict === 'budget'
+    )
+      return { ...empty, ...passed };
+    // The jobs the tests failed in, without the ones that only report others.
+    const failedJobs = [
+      ...new Set(
+        listedJobs
+          .filter(
+            (job) =>
+              RED.has(job.conclusion ?? '') &&
+              job.name !== source.evidenceJob &&
+              !isRollUp(job.name) &&
+              !isNoVerdict(job.name),
+          )
+          .map(({ name }) => name),
+      ),
+    ].sort();
+    if (item.source === 'push')
+      return {
+        ...empty,
+        ...passed,
+        verdict: 'red',
+        tests: listed.tests,
+        failedJobs,
+      };
+    if (!project.mergeQueue) return empty;
+    const draft = draftOf(item);
+    if (draft === 'none') return empty;
+    if (!draft) return later();
+    return {
+      ...empty,
+      draft: draft.draft,
+      verdict: 'red',
+      tests: listed.tests,
+      failedJobs,
+      pulls: draft.pulls,
+      files: draft.files,
+    };
+  }
+
   function record(full: FullRun, context?: RecordContext): RunRecord | null {
     const result = recordOne(full, context);
     if (result) {
@@ -766,6 +994,94 @@ export function healthGitHub(
       return completed;
     },
     record,
+    signals: () => {
+      const sources = config.sources;
+      const listed: SignalRun[] = [];
+      const ci = { repo, base, workflow: project.workflow };
+      const valid = (item: CIRun) =>
+        item &&
+        isId(item.id) &&
+        item.path === `.github/workflows/${project.workflow}` &&
+        SHA.test(item.head_sha) &&
+        item.status === 'completed' &&
+        typeof item.conclusion === 'string' &&
+        Number.isFinite(Date.parse(item.created_at)) &&
+        Number.isFinite(Date.parse(item.updated_at));
+      const signal = (
+        source: SignalRun['source'],
+        item: CIRun,
+        draft?: number,
+      ): SignalRun => ({
+        source,
+        id: item.id,
+        ...(isId(item.run_attempt) ? { attempt: item.run_attempt } : {}),
+        sha: item.head_sha,
+        created: item.created_at,
+        updated: item.updated_at,
+        conclusion: item.conclusion!,
+        ...(source === 'queue' ? { branch: item.head_branch } : {}),
+        ...(draft === undefined ? {} : { draft }),
+      });
+      if (sources?.push) {
+        const pushed = mainCIRuns(run, ci, 'push');
+        if (!pushed) return null;
+        for (const item of pushed)
+          if (
+            valid(item) &&
+            (item.conclusion === 'success' || RED.has(item.conclusion!))
+          )
+            listed.push(signal('push', item));
+      }
+      const queue = project.mergeQueue;
+      if (sources?.queue && queue) {
+        // Only a red draft can name a test. A project's CI may cancel the
+        // rest of a draft once a job failed, so a cancelled draft is read too.
+        for (const status of QUEUE_RED) {
+          const query = new URLSearchParams({
+            event: 'pull_request',
+            status,
+            actor: queue.bot,
+            per_page: '100',
+          });
+          const runs = actionData<{
+            workflow_runs: (CIRun & {
+              head_repository?: { full_name?: string } | null;
+              pull_requests?: {
+                number?: number;
+                head?: { ref?: string };
+                base?: { ref?: string };
+              }[];
+            })[];
+          }>(
+            run,
+            repo,
+            `workflows/${project.workflow}/runs?${query}`,
+          )?.workflow_runs;
+          if (!Array.isArray(runs)) return null;
+          for (const item of runs) {
+            if (
+              !valid(item) ||
+              item.conclusion !== status ||
+              item.event !== 'pull_request' ||
+              typeof item.head_branch !== 'string' ||
+              !item.head_branch.startsWith(queue.branchPrefix) ||
+              item.head_repository?.full_name !== repo
+            )
+              continue;
+            // A closed draft's run no longer names it: draftOf looks it up.
+            const draft = (item.pull_requests ?? []).find(
+              (pull) =>
+                isId(pull?.number) &&
+                pull.head?.ref === item.head_branch &&
+                pull.base?.ref === base,
+            )?.number;
+            listed.push(signal('queue', item, draft));
+          }
+        }
+      }
+      return listed;
+    },
+    signal: signalOne,
     quarantine: () => {
       if (!config.quarantineFile) return [];
       const ref = `refs/remotes/origin/${base}`;

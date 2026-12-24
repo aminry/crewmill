@@ -1,9 +1,10 @@
-// Stop the line when full CI on main stays red.
+// Stop the line when CI on main stays red.
 // Every full run on main (nightly, safety net, release) feeds one state,
-// `main-health.json`: green, red or unknown. A severe red pauses affected
-// product task starts for at most two hours (task-runner.ts), one standing
-// issue records the streak, and the watch tells the lead. A project opts in with
-// `mainHealth` in its `.factory/project.yml`.
+// `main-health.json`: green, red or unknown. A project can add main push runs
+// and merge queue drafts as sources that name a failing test (issue 19). A
+// severe red pauses affected product task starts for at most two hours
+// (task-runner.ts), one standing issue records the streak, and the watch tells
+// the lead. A project opts in with `mainHealth` in its `.factory/project.yml`.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { withLock } from './lock.ts';
@@ -15,6 +16,10 @@ import {
   safeJobName,
   type PauseScope,
   type parseTestAreas,
+  areasForChangedFile,
+  areasForTestFile,
+  isIgnoredChangedPath,
+  type TestAreas,
 } from './main-health-areas.ts';
 
 export const HEALTH_SUBJECT = 'ref:main-health';
@@ -55,6 +60,16 @@ const UNREAD_WAIT_MS = 2 * HOUR;
  * completion (`FullRun.updated`) falls back to its attempt-1 verdict.
  */
 export const RETRY_WAIT_MS = HOUR;
+/**
+ * A main push run or queue draft names a failing test for this long: a
+ * failure that follows main fails again in later runs and drafts.
+ */
+export const SIGNAL_COUNT_MS = 24 * HOUR;
+/** Source runs are kept this long, and this many, so none is read twice. */
+const SIGNAL_KEEP_MS = SIGNAL_COUNT_MS + HOUR;
+const KEPT_SIGNALS = 400;
+/** Source runs read in one tick: each costs a few reads. */
+export const SIGNAL_READS_PER_TICK = 8;
 
 export type RunKind = 'safety net' | 'nightly' | 'release';
 
@@ -113,11 +128,67 @@ export interface Quarantined {
   owner?: string;
 }
 
+/** A main signal besides full runs (issue 19). */
+export type SignalSource = 'push' | 'queue';
+
+/** A completed run of a main signal: a push to the base, or a queue draft. */
+export interface SignalRun {
+  source: SignalSource;
+  id: number;
+  attempt?: number;
+  sha: string;
+  created: string;
+  updated: string;
+  conclusion: string;
+  /** The queue draft's branch, and its pull request when the run names it. */
+  branch?: string;
+  draft?: number;
+}
+
+/** A queue draft's member pull request. */
+export interface DraftPull {
+  number: number;
+}
+
+export interface SignalRecord extends SignalRun {
+  /**
+   * `green`: a push run that passed. `red`: its failure list named a test.
+   * `skip`: it names nothing.
+   */
+  verdict: 'green' | 'red' | 'skip';
+  /** What failed every try, as the project's failure list names it. */
+  tests: FailedTest[];
+  /** A queue draft's member pull requests. */
+  pulls?: DraftPull[];
+  /** A queue draft's changed paths, or null when they could not be read whole. */
+  files?: string[] | null;
+  /** The run's own jobs that failed: a later push run that passes them all clears its tests. */
+  failedJobs?: string[];
+  /** A push run's jobs that passed. */
+  passedJobs?: string[];
+  /** Read it again: its evidence is not readable yet. */
+  unread?: boolean;
+}
+
+/** Why a test counts as failing: one entry per run that named it. */
+export type Evidence =
+  | { source: 'full'; run: number; sha: string }
+  | { source: 'push'; run: number; attempt?: number; sha: string }
+  | {
+      source: 'queue';
+      run: number;
+      attempt?: number;
+      draft: number;
+      pulls: number[];
+    };
+
 export interface FailingTest extends FailedTest {
   runs: number[];
   /** When the last run it failed in started. */
   lastFailed: string;
   issues: number[];
+  /** The runs that named it, by source; absent on records from before issue 19. */
+  evidence?: Evidence[];
 }
 
 export interface OpenIssue {
@@ -135,6 +206,14 @@ export interface Health {
   lastGreen?: { id: number; sha: string; at: string };
   /** The last green run's end, or the oldest full run seen when none was green. */
   since?: string;
+  /** The full runs alone are red: only a green full run clears this. */
+  fullRed?: boolean;
+  /** The full runs' reasons, kept while their red holds without a new one. */
+  fullReasons?: string[];
+  /** The newest main push run that passed the jobs a push run or draft failed in. */
+  lastClearingPush?: { id: number; sha: string; at: string };
+  /** What ended the last red: a green full run, a push run, or neither (quarantine or age). */
+  clearedBy?: 'full' | 'push' | 'other';
   /** The red runs after the last green one, oldest first. */
   streak: RunRecord[];
   failing: FailingTest[];
@@ -165,6 +244,8 @@ interface Pause {
 export interface HealthState extends Health {
   checked: number;
   records: RunRecord[];
+  /** Main push runs and queue drafts read so far (issue 19). */
+  signals?: SignalRecord[];
   oldest?: string;
   /** What the events log last said about pausing starts. */
   recorded?: boolean;
@@ -193,6 +274,14 @@ export interface HealthGitHub {
   runs(): FullRun[] | null;
   /** One run's verdict and failures, or null to read it again later. */
   record(run: FullRun, context?: RecordContext): RunRecord | null;
+  /**
+   * The completed runs of the sources the project declares a failure list
+   * for (main push runs and failed queue drafts), or null when they cannot
+   * be listed. Absent, or empty, for a project that declares none.
+   */
+  signals?(): SignalRun[] | null;
+  /** One source run's failures, or null to read it again later. */
+  signal?(run: SignalRun): SignalRecord | null;
   quarantine(): Quarantined[] | null;
   /** The open issues that can track a red: flakes and bugs. */
   openIssues(): OpenIssue[] | null;
@@ -312,8 +401,10 @@ export const hoursSince = (since: string | undefined, now: Date) =>
     : Math.max(0, Math.floor((now.getTime() - Date.parse(since)) / HOUR));
 
 /** Oldest first; a dispatch's commit is main's head at its creation. */
-const byStart = (a: RunRecord, b: RunRecord) =>
-  Date.parse(a.created) - Date.parse(b.created) || a.id - b.id;
+const byStart = (
+  a: Pick<RunRecord, 'created' | 'id'>,
+  b: Pick<RunRecord, 'created' | 'id'>,
+) => Date.parse(a.created) - Date.parse(b.created) || a.id - b.id;
 
 /** The reader's unread jobs are unresolved coverage, even when the tests it
  * did read are quarantined. Older partial records may have no job names. */
@@ -326,6 +417,150 @@ function coverageGaps(streak: readonly RunRecord[]) {
   };
 }
 
+/**
+ * Whether a queue draft's changed path can bear on the test: a path in one of
+ * its areas (the test file's own among them), or a path the area map cannot
+ * place (fail closed). A path the map ignores bears on nothing.
+ */
+function touchesTest(
+  map: TestAreas,
+  testAreas: readonly string[],
+  path: string,
+): boolean {
+  const areas = areasForChangedFile(map, path, { unionTestFiles: true });
+  if (!areas) return true;
+  if (!areas.length) return !isIgnoredChangedPath(map, path);
+  return areas.some((area) => testAreas.includes(area));
+}
+
+/**
+ * Two failed queue drafts say a test fails on main, not on a change, when
+ * their pull requests are different, share no changed path with each other,
+ * and none touches the test's own area. Unreadable paths, or no area map,
+ * prove nothing.
+ */
+export function unrelatedDrafts(
+  a: SignalRecord,
+  b: SignalRecord,
+  test: FailedTest,
+  map: TestAreas | null,
+): boolean {
+  if (!map || a.draft === undefined || b.draft === undefined) return false;
+  if (!a.pulls?.length || !b.pulls?.length || !a.files || !b.files)
+    return false;
+  if (
+    a.pulls.some(({ number }) => b.pulls!.some((one) => one.number === number))
+  )
+    return false;
+  const paths = new Set(a.files);
+  if (b.files.some((path) => paths.has(path))) return false;
+  const testAreas = areasForTestFile(map, test.file);
+  if (!testAreas) return false;
+  return ![...a.files, ...b.files].some((path) =>
+    touchesTest(map, testAreas, path),
+  );
+}
+
+/** Keep the source runs that can still count, and enough to not read one twice. */
+function trimmedSignals(
+  signals: readonly SignalRecord[],
+  now: Date,
+): SignalRecord[] {
+  return [...signals]
+    .filter(
+      ({ created }) => now.getTime() - Date.parse(created) <= SIGNAL_KEEP_MS,
+    )
+    .sort(byStart)
+    .slice(-KEPT_SIGNALS);
+}
+
+/**
+ * The later main push run that passed every job a run failed in, so its
+ * tests passed there. A green run alone proves nothing: a push run can skip
+ * most of its jobs (a tree the queue already tested, or lanes its change
+ * does not touch).
+ */
+function clearingPush(
+  run: SignalRecord,
+  signals: readonly SignalRecord[],
+): SignalRecord | undefined {
+  const failed = run.failedJobs ?? [];
+  if (!failed.length) return undefined;
+  return signals
+    .filter(
+      (later) =>
+        later.source === 'push' &&
+        !later.unread &&
+        byStart(run, later) < 0 &&
+        failed.every((job) => later.passedJobs?.includes(job)),
+    )
+    .sort(byStart)[0];
+}
+
+const plural = (count: number, one: string, many = one + 's') =>
+  `${count} ${count === 1 ? one : many}`;
+
+/**
+ * The tests main push runs and queue drafts name as main red (issue 19): a
+ * test that failed every try on a main push run, or failed in the drafts of
+ * two unrelated pull requests, in the last day. A green full run that started
+ * after a run, or a later push run that passed the jobs it failed in, clears
+ * what it named.
+ */
+function sourcedFailures(
+  signals: readonly SignalRecord[],
+  greenFullAt: number,
+  quarantine: readonly Quarantined[],
+  now: Date,
+  areas: () => TestAreas | null,
+): {
+  push: Map<string, { test: FailedTest; runs: SignalRecord[] }>;
+  queue: Map<string, { test: FailedTest; runs: SignalRecord[] }>;
+  cleared?: SignalRecord;
+} {
+  let cleared: SignalRecord | undefined;
+  const live = signals
+    .filter((run) => {
+      if (run.verdict !== 'red' || run.unread) return false;
+      const at = Date.parse(run.created);
+      if (at <= greenFullAt || now.getTime() - at > SIGNAL_COUNT_MS)
+        return false;
+      const push = clearingPush(run, signals);
+      if (push && (!cleared || byStart(cleared, push) < 0)) cleared = push;
+      return !push;
+    })
+    .sort(byStart);
+  const named = (source: SignalSource) => {
+    const found = new Map<string, { test: FailedTest; runs: SignalRecord[] }>();
+    for (const run of live.filter((one) => one.source === source))
+      for (const test of run.tests) {
+        if (quarantinedTest(test, quarantine, now)) continue;
+        const key = testKey(test);
+        const entry = found.get(key) ?? { test, runs: [] };
+        if (!entry.runs.includes(run)) entry.runs.push(run);
+        found.set(key, entry);
+      }
+    return found;
+  };
+  const push = named('push');
+  const queue = new Map<string, { test: FailedTest; runs: SignalRecord[] }>();
+  let map: TestAreas | null | undefined;
+  for (const [key, { test, runs }] of named('queue')) {
+    // One draft proves nothing: do not read the area map for it.
+    if (runs.length < 2) continue;
+    map ??= areas();
+    const pairs = new Set<SignalRecord>();
+    for (const [i, a] of runs.entries())
+      for (const b of runs.slice(i + 1))
+        if (unrelatedDrafts(a, b, test, map)) {
+          pairs.add(a);
+          pairs.add(b);
+        }
+    if (pairs.size) queue.set(key, { test, runs: [...pairs].sort(byStart) });
+  }
+  return { push, queue, ...(cleared ? { cleared } : {}) };
+}
+
 /** The health the recorded runs show. Red holds until a later green full run. */
 export function evaluate(
   records: readonly RunRecord[],
@@ -334,8 +569,17 @@ export function evaluate(
   now: Date,
   previous: Pick<
     Health,
-    'status' | 'reasons' | 'redSince' | 'lastGreen' | 'streak'
+    | 'status'
+    | 'reasons'
+    | 'redSince'
+    | 'lastGreen'
+    | 'streak'
+    | 'fullRed'
+    | 'fullReasons'
+    | 'clearedBy'
   >,
+  signals: readonly SignalRecord[] = [],
+  areas: () => TestAreas | null = () => null,
 ): Health {
   const mainRed = activeMainRedQuarantine(quarantine, now);
   // A red run whose every failure was read, is quarantined and left no check
@@ -363,7 +607,9 @@ export function evaluate(
     green !== undefined &&
     green.id !== previous.lastGreen?.id &&
     previous.streak.every((run) => byStart(run, green) <= 0);
-  const latched = previous.status === 'red' && !cleared;
+  // Only the full runs' red latches: a red the other sources named clears
+  // with the tests that made it. A state from before them latches as before.
+  const latched = (previous.fullRed ?? previous.status === 'red') && !cleared;
   // A late green that did not clear is not the last green: the age and the
   // alert go on from the run before.
   const lastGreen =
@@ -372,24 +618,40 @@ export function evaluate(
       : previous.lastGreen;
   const since = lastGreen?.at ?? oldest ?? ordered[0]?.created;
 
-  const failing = new Map<string, FailingTest & { shas: Set<string> }>();
+  const failing = new Map<
+    string,
+    FailingTest & { shas: Set<string>; evidence: Evidence[] }
+  >();
   const checks = new Map<string, FailedCheck & { runs: number[] }>();
+  const failed = (
+    test: FailedTest,
+    run: { id: number; created: string },
+    evidence: Evidence,
+  ) => {
+    const key = testKey(test);
+    const entry = failing.get(key) ?? {
+      ...test,
+      runs: [],
+      lastFailed: run.created,
+      issues: [],
+      shas: new Set<string>(),
+      evidence: [],
+    };
+    if (run.created > entry.lastFailed) entry.lastFailed = run.created;
+    if (!entry.runs.includes(run.id)) entry.runs.push(run.id);
+    if (evidence.source === 'full') entry.shas.add(evidence.sha);
+    if (
+      !entry.evidence.some(
+        (one) => one.source === evidence.source && one.run === evidence.run,
+      )
+    )
+      entry.evidence.push(evidence);
+    failing.set(key, entry);
+  };
   for (const run of streak) {
     for (const test of run.tests) {
       if (quarantinedTest(test, quarantine, now)) continue;
-      const key = testKey(test);
-      const entry = failing.get(key) ?? {
-        ...test,
-        runs: [],
-        lastFailed: run.created,
-        issues: [],
-        shas: new Set<string>(),
-      };
-      // The streak is oldest first.
-      entry.lastFailed = run.created;
-      if (!entry.runs.includes(run.id)) entry.runs.push(run.id);
-      entry.shas.add(run.sha);
-      failing.set(key, entry);
+      failed(test, run, { source: 'full', run: run.id, sha: run.sha });
     }
     for (const check of run.checks) {
       const key = JSON.stringify([check.job, check.step]);
@@ -399,6 +661,38 @@ export function evaluate(
     }
   }
 
+  // What the other sources named since the last green full run.
+  const sourced = sourcedFailures(
+    signals,
+    green ? Date.parse(green.created) : -Infinity,
+    quarantine,
+    now,
+    areas,
+  );
+  const evidenceOf = (run: SignalRecord): Evidence =>
+    run.source === 'push'
+      ? {
+          source: 'push',
+          run: run.id,
+          ...(run.attempt === undefined ? {} : { attempt: run.attempt }),
+          sha: run.sha,
+        }
+      : {
+          source: 'queue',
+          run: run.id,
+          ...(run.attempt === undefined ? {} : { attempt: run.attempt }),
+          draft: run.draft!,
+          pulls: (run.pulls ?? []).map(({ number }) => number),
+        };
+  for (const { test, runs } of [
+    ...sourced.push.values(),
+    ...sourced.queue.values(),
+  ])
+    for (const run of runs) failed(test, run, evidenceOf(run));
+  const sourceRuns = [...sourced.push.values(), ...sourced.queue.values()]
+    .flatMap(({ runs }) => runs)
+    .sort(byStart);
+
   const reasons: string[] = [];
   const repeated = [...failing.values()].filter(
     ({ shas }) => shas.size >= REPEAT_COMMITS,
@@ -407,12 +701,18 @@ export function evaluate(
     reasons.push(
       `${repeated} test${repeated === 1 ? '' : 's'} failed in full runs on ${REPEAT_COMMITS} or more commits`,
     );
-  const total = failing.size + mainRed.length;
+  // The full runs' containment counts only what full runs named: a red the
+  // other sources made must not latch (its reason is among theirs, below).
+  const fullFailing = [...failing.values()].filter(
+    ({ evidence }) =>
+      !evidence.length || evidence.some(({ source }) => source === 'full'),
+  ).length;
+  const total = fullFailing + mainRed.length;
   if (total > CONTAINMENT_LIMIT)
     reasons.push(
       mainRed.length
-        ? `${total} distinct failures (${failing.size} unquarantined tests and ${mainRed.length} active main-red quarantines)`
-        : `${failing.size} distinct tests failed outside quarantine`,
+        ? `${total} distinct failures (${fullFailing} unquarantined tests and ${mainRed.length} active main-red quarantines)`
+        : `${fullFailing} distinct tests failed outside quarantine`,
     );
   if (checks.size)
     reasons.push(
@@ -429,30 +729,95 @@ export function evaluate(
   if (hours !== null && hours >= RED_AFTER_H)
     reasons.push(`no green full run for ${RED_AFTER_H} h or more`);
 
-  const red = reasons.length > 0 || latched;
+  const fullRed = reasons.length > 0 || latched;
+  const fullReasons =
+    fullRed && !reasons.length
+      ? (previous.fullReasons ?? previous.reasons)
+      : reasons;
+  const sourceReasons = [
+    ...(sourced.push.size
+      ? [
+          `${plural(sourced.push.size, 'test')} failed every try on a main push run`,
+        ]
+      : []),
+    ...(sourced.queue.size
+      ? [
+          `${plural(sourced.queue.size, 'test')} failed in the queue drafts of unrelated pull requests`,
+        ]
+      : []),
+  ];
+  // Beyond containment with what the other sources named, the pause still
+  // applies (updatePause counts every failing test), but the red does not latch.
+  const allTotal = failing.size + mainRed.length;
+  if (total <= CONTAINMENT_LIMIT && allTotal > CONTAINMENT_LIMIT)
+    sourceReasons.push(
+      `${allTotal} distinct failures with those of main push runs and queue drafts (${failing.size} unquarantined tests${mainRed.length ? ` and ${mainRed.length} active main-red quarantines` : ''})`,
+    );
+  const red = fullRed || sourceReasons.length > 0;
+  // A red that goes on keeps its start, so its pause cannot renew.
+  const began = [
+    ...(fullRed && streak[0] ? [streak[0].created] : []),
+    ...(sourceRuns[0] ? [sourceRuns[0].created] : []),
+  ].sort()[0];
+  const clearedBy = red
+    ? undefined
+    : previous.status !== 'red'
+      ? previous.clearedBy
+      : green && green.id !== previous.lastGreen?.id
+        ? 'full'
+        : sourced.cleared
+          ? 'push'
+          : 'other';
   return {
     status: red ? 'red' : lastGreen ? 'green' : 'unknown',
-    reasons: red && !reasons.length ? previous.reasons : reasons,
+    reasons: red ? [...(fullRed ? fullReasons : []), ...sourceReasons] : [],
+    ...(clearedBy ? { clearedBy } : {}),
     redSince: red
-      ? ((latched ? previous.redSince : undefined) ??
+      ? ((previous.status === 'red' && !cleared
+          ? previous.redSince
+          : undefined) ??
+        began ??
         streak[0]?.created ??
         now.toISOString())
       : undefined,
     lastGreen,
     since,
+    fullRed,
+    ...(fullRed ? { fullReasons } : {}),
+    ...(sourced.cleared
+      ? {
+          lastClearingPush: {
+            id: sourced.cleared.id,
+            sha: sourced.cleared.sha,
+            at: sourced.cleared.updated,
+          },
+        }
+      : {}),
     streak,
     // The latest failure first.
     failing: [...failing.values()]
       .sort((a, b) => b.lastFailed.localeCompare(a.lastFailed))
-      .map(({ suite, file, project, title, runs, lastFailed, issues }) => ({
-        suite,
-        file,
-        project,
-        title,
-        runs,
-        lastFailed,
-        issues,
-      })),
+      .map(
+        ({
+          suite,
+          file,
+          project,
+          title,
+          runs,
+          lastFailed,
+          issues,
+          evidence,
+        }) => ({
+          suite,
+          file,
+          project,
+          title,
+          runs,
+          lastFailed,
+          issues,
+          evidence,
+        }),
+      ),
     checks: [...checks.values()],
   };
 }
@@ -551,9 +916,49 @@ export function standingBody(
       : []),
   ];
   const gaps = coverageGaps(health.streak);
+  /** Why a test counts: its full runs, push runs and queue drafts. */
+  const why = (test: FailingTest) => {
+    const evidence = test.evidence ?? [];
+    const full = evidence.length
+      ? evidence.filter(({ source }) => source === 'full').map(({ run }) => run)
+      : test.runs;
+    const push = evidence.flatMap((one) =>
+      one.source === 'push' ? [one] : [],
+    );
+    const queue = evidence.flatMap((one) =>
+      one.source === 'queue' ? [one] : [],
+    );
+    // A test only full runs named reads as before.
+    if (!push.length && !queue.length) return links(full);
+    const tried = (attempt?: number) =>
+      attempt && attempt > 1 ? ` (attempt ${attempt})` : '';
+    return [
+      ...(full.length ? [`full ${links(full)}`] : []),
+      ...(push.length
+        ? [
+            `push ${push
+              .slice(-LINKS)
+              .map((one) => link(one.run) + tried(one.attempt))
+              .join(', ')}`,
+          ]
+        : []),
+      ...(queue.length
+        ? [
+            `queue ${queue
+              .slice(-LINKS)
+              .map(
+                (one) =>
+                  `${link(one.run)}${tried(one.attempt)} draft #${one.draft} of ${one.pulls.map((n) => '#' + n).join(', ')}`,
+              )
+              .join('; ')}`,
+          ]
+        : []),
+    ].join('; ');
+  };
   return [
     STANDING_MARKER,
-    'The factory keeps this issue: it records the current red streak of full CI on main, and a green full run clears it once active main-red quarantines are within containment.',
+    'The factory keeps this issue: it records the current red streak of CI on main, and a green full run clears it once active main-red quarantines are within containment.',
+    'A test counts from full runs, from a main push run it failed every try on, or from the queue drafts of two unrelated pull requests it failed in; those two count for 24 hours, until a later green full run, or a later push run that passed the jobs the test failed in.',
     'A budget or coverage failure, including unaccounted-for jobs, or more than five distinct failures counting unquarantined tests and active main-red quarantines pauses affected new product task starts for at most two hours. Fix, flake, test and CI tasks still start, and merges are not frozen.',
     '',
     `- Red since: ${health.redSince}`,
@@ -571,7 +976,7 @@ export function standingBody(
           ...rows(
             health.failing,
             (test) =>
-              `| ${engineOf(test)} | ${code(test.title ? `${test.file} › ${test.title}` : test.file)} | ${links(test.runs)} | ${issueCell(test.issues)} |`,
+              `| ${engineOf(test)} | ${code(test.title ? `${test.file} › ${test.title}` : test.file)} | ${why(test)} | ${issueCell(test.issues)} |`,
           ),
         ]
       : ['No failing test was read from these runs.']),
@@ -694,13 +1099,17 @@ function syncIssues(
     }
     state.standing = standing ?? undefined;
     if (standing?.open && state.status === 'green') {
-      const green = state.lastGreen!;
+      const full = state.lastGreen!;
+      const push = state.lastClearingPush;
+      const note =
+        state.clearedBy === 'push' && push
+          ? `Cleared: main push run [${push.id}](${github.runUrl(push.id)}) passed the jobs the failing tests failed in, at ${push.sha.slice(0, 8)}.`
+          : state.clearedBy === 'other'
+            ? 'Cleared: no run names an unquarantined failing test any more (a main push run or queue draft counts for 24 h).'
+            : `Cleared: full run [${full.id}](${github.runUrl(full.id)}) passed at ${full.sha.slice(0, 8)}.`;
       if (
         github.editStanding(standing.number, standing.body, false) &&
-        github.comment(
-          standing.number,
-          `Cleared: full run [${green.id}](${github.runUrl(green.id)}) passed at ${green.sha.slice(0, 8)}.`,
-        )
+        github.comment(standing.number, note)
       )
         standing.open = false;
       else done = false;
@@ -989,6 +1398,7 @@ export function mainHealthTick({
         .sort()[0];
       state.oldest = first;
     }
+    readSignals(state, github, now);
     // A green run may be among the unread ones, and red holds once said: judge
     // on the next tick, which goes on reading.
     if (partial) {
@@ -1007,9 +1417,26 @@ export function mainHealthTick({
     const before = state.status;
     const redSince = state.redSince;
     const infra = latestInfra(state.records);
+    let areas: TestAreas | null | undefined;
     Object.assign(
       state,
-      evaluate(state.records, state.oldest, state.quarantine ?? [], now, state),
+      evaluate(
+        state.records,
+        state.oldest,
+        state.quarantine ?? [],
+        now,
+        state,
+        state.signals ?? [],
+        () => {
+          if (areas === undefined)
+            try {
+              areas = readAreas?.() ?? null;
+            } catch {
+              areas = null;
+            }
+          return areas;
+        },
+      ),
     );
     if (redSince !== state.redSince) delete state.pause;
     if (before !== state.status || (infra && infra !== beforeInfra))
@@ -1020,6 +1447,52 @@ export function mainHealthTick({
     save();
     syncIssues(state, github, labels, now, save, out);
   });
+}
+
+/**
+ * Read the main push runs and queue drafts the project declares a failure
+ * list for. They only add evidence: one that cannot be read holds nothing
+ * and is read again on a later tick.
+ */
+function readSignals(state: HealthState, github: HealthGitHub, now: Date) {
+  const listed = github.signals?.();
+  if (!listed || !github.signal) {
+    if (state.signals) state.signals = trimmedSignals(state.signals, now);
+    return;
+  }
+  const key = (run: Pick<SignalRun, 'source' | 'id'>) =>
+    `${run.source}:${run.id}`;
+  const known = new Map(
+    (state.signals ?? []).map((record) => [key(record), record]),
+  );
+  let reads = SIGNAL_READS_PER_TICK;
+  // Nothing that started before the newest green full run, or a day ago,
+  // can count or clear what counts.
+  const greenFull = state.records
+    .filter(({ verdict }) => verdict === 'green')
+    .map(({ created }) => Date.parse(created));
+  const floor = Math.max(now.getTime() - SIGNAL_COUNT_MS, ...greenFull);
+  const newest = [...listed]
+    .filter(({ created }) => Date.parse(created) > floor)
+    .sort(
+      (a, b) => Date.parse(b.created) - Date.parse(a.created) || b.id - a.id,
+    );
+  // New or changed runs first; a run still unread takes what reads are left,
+  // so a few runs that stay unreadable cannot hold back new ones.
+  const changed = (run: SignalRun) => {
+    const had = known.get(key(run));
+    return had?.updated !== run.updated || had?.attempt !== run.attempt;
+  };
+  for (const run of [
+    ...newest.filter(changed),
+    ...newest.filter((run) => !changed(run) && known.get(key(run))?.unread),
+  ]) {
+    if (reads <= 0) break;
+    reads--;
+    const record = github.signal(run);
+    if (record) known.set(key(run), record);
+  }
+  state.signals = trimmedSignals([...known.values()], now);
 }
 
 /** The latest observed full run, even when its verdict was skip. */

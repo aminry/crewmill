@@ -639,6 +639,7 @@ export default {
                   bugLabel: PRODUCT.labels.bug,
                   mainRedLabel: MAIN_RED_LABEL,
                   standingLabels: MAIN_HEALTH.standingLabels ?? [],
+                  mergeQueue: PRODUCT.mergeQueue,
                 },
                 MAIN_HEALTH,
                 new Date(),

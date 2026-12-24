@@ -558,6 +558,11 @@ export interface ProjectFile {
     quarantineFile?: string;
     /** Labels for the standing issue, besides `main-red`. */
     standingLabels?: string[];
+    /**
+     * Main signals besides full runs, each read only when the project
+     * declares the job that logs its failure list (main-health-github.ts).
+     */
+    sources?: MainHealthSources;
   };
   /** Heavy pre-review checks that run only when the builder asks (`crewmill-task request-checks`); absent runs them as today. */
   checks?: {
@@ -580,6 +585,19 @@ export interface ProjectFile {
     /** Maps failing test files and issue labels to areas for main-health pauses. */
     testAreas?: OpsHook;
   };
+}
+
+/** A main signal's failure list: the job whose log carries the `MAIN_SAFETY_SPECS` line. */
+export interface MainHealthSource {
+  evidenceJob: string;
+}
+
+/** The main signals besides full runs that can name a main-red test. */
+export interface MainHealthSources {
+  /** CI runs of a push to the base branch. */
+  push?: MainHealthSource;
+  /** CI runs of merge queue drafts. */
+  queue?: MainHealthSource;
 }
 
 /** How a builder asks for a pull request's heavy pre-review checks on one head. */
