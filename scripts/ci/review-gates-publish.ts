@@ -1,14 +1,15 @@
 // The publishing job of the review-gates workflow (.github/workflows/
 // review-gates.yml, docs/plans/review-gates-check.md): the one step that holds
 // the review-gates app's private key. It runs from a sparse checkout of main's
-// tip and imports nothing but Node's own modules, so no dependency shares a
+// tip and imports nothing but Node's own modules and the entry-point helper,
+// which imports only Node's own, so no dependency shares a
 // process with the key. It trusts the judging job's answer only after checking
 // its shape and that the commit which judged is still main's tip, then mints
 // an installation token scoped to this repository and checks write, creates
 // the `Review gates` check run on the judged head, and revokes the token.
 import { createSign } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+// The one repository module it loads, which imports only Node's own.
+import { isEntryPoint } from '../factory/entry-point.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
 const NUMBER = /^[1-9]\d{0,8}$/;
@@ -196,21 +197,7 @@ export async function publish(
   }
 }
 
-// As scripts/factory/entry-point.ts, which this file may not import: whether
-// node was started with this script, by real path.
-const started = (() => {
-  try {
-    return (
-      process.argv[1] !== undefined &&
-      realpathSync(process.argv[1]) ===
-        realpathSync(fileURLToPath(import.meta.url))
-    );
-  } catch {
-    return false;
-  }
-})();
-
-if (started) {
+if (isEntryPoint(import.meta.url)) {
   const env = process.env;
   publish(
     {

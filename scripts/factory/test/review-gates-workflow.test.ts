@@ -152,6 +152,7 @@ describe('the review-gates workflow', () => {
     expect(String(checkout['sparse-checkout']).trim().split('\n')).toEqual([
       '.nvmrc',
       'scripts/ci/review-gates-publish.ts',
+      'scripts/factory/entry-point.ts',
     ]);
     expect(checkout['sparse-checkout-cone-mode']).toBe(false);
   });

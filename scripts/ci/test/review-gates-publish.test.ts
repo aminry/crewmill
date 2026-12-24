@@ -214,16 +214,21 @@ describe('publish', () => {
   });
 });
 
-test("imports only Node's own modules, so no dependency shares a process with the key", () => {
-  const text = readFileSync(
-    join(import.meta.dirname, '..', 'review-gates-publish.ts'),
-    'utf8',
-  );
-  const sources = [...text.matchAll(/^import[^;]*?from '([^']+)';/gms)].map(
-    (match) => match[1],
-  );
-  expect(sources.length).toBeGreaterThan(0);
-  for (const source of sources) expect(source).toMatch(/^node:/);
-  expect(text).not.toMatch(/\bimport\(/);
-  expect(text).not.toMatch(/\brequire\(/);
+test("imports only Node's own modules and the entry-point helper, which imports only Node's own", () => {
+  const importsOf = (path: string) => {
+    const text = readFileSync(join(import.meta.dirname, path), 'utf8');
+    expect(text).not.toMatch(/\bimport\(/);
+    expect(text).not.toMatch(/\brequire\(/);
+    return [...text.matchAll(/^import[^;]*?from '([^']+)';/gms)].map(
+      (match) => match[1],
+    );
+  };
+  expect(
+    importsOf('../review-gates-publish.ts').filter(
+      (source) => !source!.startsWith('node:'),
+    ),
+  ).toEqual(['../factory/entry-point.ts']);
+  const helper = importsOf('../../factory/entry-point.ts');
+  expect(helper.length).toBeGreaterThan(0);
+  for (const source of helper) expect(source).toMatch(/^node:/);
 });
