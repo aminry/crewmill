@@ -74,7 +74,7 @@ import {
   SEATS,
   type BuilderRole,
 } from './builders.ts';
-import { sessionWait } from './second-session.ts';
+import { factoryWait, sessionWait } from './second-session.ts';
 import { queueGateFailures } from './auto-queue.ts';
 import {
   GATES,
@@ -3575,6 +3575,42 @@ export function pullHeads(
   return heads;
 }
 
+/** The review list for the check-in, or none when it cannot be read: the queue and the checks still answer. */
+function backstopReviews(deps: Deps): ReturnType<typeof readReviews> {
+  try {
+    return readReviews(deps.paths);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * When final reviews of the pull requests' current heads were lost after the
+ * check-in: a review past its limit ends `failed` and the factory tells the
+ * builder to ask again (verdict.ts `lostReviewNotice`), so the check-in counts
+ * that as a move rather than reporting the builder blocked (issue 54).
+ */
+function lostReviews(
+  rows: ReturnType<typeof readReviews>,
+  pulls: readonly OpenPull[] | null,
+  since: number,
+): number[] {
+  return rows.flatMap((row) => {
+    const at = Date.parse(row.finishedAt ?? '');
+    return row.status === 'failed' &&
+      !row.proofPlan &&
+      at > since &&
+      (pulls ?? []).some(
+        (pr) =>
+          pr.repo === row.repo &&
+          pr.number === row.number &&
+          pr.head === row.head,
+      )
+      ? [at]
+      : [];
+  });
+}
+
 /** What the desk notice found of the session and its pull requests, so the desk need not look. */
 function backstopDiagnosis(
   agent: PaseoAgent | undefined,
@@ -3612,6 +3648,8 @@ function tellDeskOfBackstops(
   readPulls: ReturnType<typeof openTaskPulls>,
 ) {
   const notices = noticesOf(deps);
+  let reviews: ReturnType<typeof readReviews> | undefined;
+  const reviewRows = () => (reviews ??= backstopReviews(deps));
   for (const [id, notice] of Object.entries(book.backstops ?? {})) {
     if (notice.deskAt) continue;
     const { slot, issue, startedAt, checkedAt } = notice;
@@ -3640,6 +3678,7 @@ function tellDeskOfBackstops(
         )
         .map((pr) => Date.parse(pr.prActivity?.at ?? '') || 0)
         .filter((at) => at > Date.parse(checkedAt)),
+      ...lostReviews(reviewRows(), pulls, Date.parse(checkedAt)),
     );
     if (
       deps.mode !== 'dry' &&
@@ -3653,13 +3692,24 @@ function tellDeskOfBackstops(
     // Only the builder's own "blocked" answer reaches the desk while its work
     // moves, and only a listed, loaded session can still answer: a closed or
     // gone one is relayed whatever its pull requests do.
+    const answerable =
+      !answer && !task && agent !== undefined && agent.status !== 'closed';
     if (
-      !answer &&
-      !task &&
-      agent !== undefined &&
-      agent.status !== 'closed' &&
+      answerable &&
       lastMove > 0 &&
       now.getTime() - lastMove < BACKSTOP_MOVING_MS
+    )
+      continue;
+    // Nor while the factory or CI holds its work: the merge queue, checks on
+    // a current head or a review of one. A wait past its own limit is that
+    // wait's notice to send, not a blocked builder (issue 54).
+    if (
+      answerable &&
+      pulls?.length &&
+      factoryWait(
+        { run: deps.run, subjects: state.subjects, reviews: reviewRows() },
+        pulls,
+      )
     )
       continue;
     if (

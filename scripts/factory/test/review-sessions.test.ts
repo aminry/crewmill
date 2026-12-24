@@ -1483,6 +1483,30 @@ test('a session that ends after a refused verdict is asked once to reword before
   );
 });
 
+test('a start that never finds its session after its last attempt is lost when it gives up (issue 54)', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  const [asked] = readReviews(f.paths);
+  // The last launch attempt's session never appeared.
+  writeFileSync(
+    join(f.paths.root, 'review-sessions.json'),
+    JSON.stringify([
+      {
+        ...asked,
+        status: 'starting',
+        attempts: 3,
+        startedAt: f.now().toISOString(),
+      },
+    ]),
+  );
+  f.advance(16);
+  f.tick();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'failed',
+    finishedAt: f.now().toISOString(),
+  });
+});
+
 test('a session that ends with no refusal is not asked to reword', () => {
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
@@ -2220,6 +2244,8 @@ function lostWithArchiveDown(f: ReturnType<typeof fixture>, gate: Reviewer) {
   const [failed] = readReviews(f.paths);
   expect(failed?.status).toBe('failed');
   expect(failed?.archivedAt).toBeUndefined();
+  // When it was lost, which the long-task check-in counts as a move (issue 54).
+  expect(failed?.finishedAt).toBe(f.now().toISOString());
   return tick;
 }
 

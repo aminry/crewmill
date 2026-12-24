@@ -804,6 +804,8 @@ export function tickReviews(deps: Deps) {
                       current.workspace = known.workspaceId;
                     current.status =
                       current.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
+                    if (current.status === 'failed')
+                      current.finishedAt = deps.now().toISOString();
                     save();
                     return current.status === 'failed';
                   });
@@ -878,6 +880,7 @@ export function tickReviews(deps: Deps) {
                 const markedFailed = editReview(review, (current, save) => {
                   if (current.status !== 'active') return false;
                   current.status = 'failed';
+                  current.finishedAt = deps.now().toISOString();
                   save();
                   return true;
                 });

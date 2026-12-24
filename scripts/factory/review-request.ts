@@ -129,6 +129,7 @@ export interface ReviewRequest extends ReviewTarget {
   startedAt?: string;
   /** This reviewer's verdict number on the pull request, set when the session is prompted. */
   round?: number;
+  /** When the review ended: its verdict, superseded, or lost (`failed`). */
   finishedAt?: string;
   archivedAt?: string;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
