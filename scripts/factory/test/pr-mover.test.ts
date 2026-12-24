@@ -10,7 +10,7 @@ import { parse, stringify } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { collect, type Collector } from '../collect.ts';
 import { factoryPaths, type Paths } from '../log.ts';
-import { PRODUCT_REPO } from '../project.ts';
+import { PRODUCT, PRODUCT_REPO } from '../project.ts';
 import {
   ASK_ATTEMPTS,
   ASK_RETRY_MS,
@@ -21,15 +21,17 @@ import {
   prMoverPass,
   readMoverFile,
   SETTLE_MS,
+  STATE_LIMIT_MIN,
   type AskResult,
+  type ConflictRead,
   type MoverDeps,
+  type MoverPulls,
 } from '../pr-mover.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import {
   readReviews,
   REVIEW_QUEUE_BUSY,
   REVIEW_ROLLOUT,
-  type ReadyPulls,
   type ReviewActivity,
   type Reviewer,
 } from '../review-request.ts';
@@ -119,6 +121,17 @@ function world() {
     rows,
     green: true,
     samePatch: false,
+    baseMerges: false,
+    /** Whether marking a draft ready succeeds. */
+    marks: true,
+    /** Paseo's listing: the owner live by default; null is unreadable. */
+    sessions: [{ id: OWNER, status: 'running' }] as
+      { id: string; status: string }[] | null,
+    lead: undefined as string | undefined,
+    conflict: {
+      state: 'conflicts',
+      paths: ['src/app.ts', 'docs/guide.md'],
+    } as ConflictRead,
     gates: ['g5'] as Reviewer[],
     delivered: undefined as 'green' | 'red' | undefined,
     gh: 0,
@@ -135,7 +148,7 @@ function world() {
       return { code: 0, out: ['queued: G5'], err: [] };
     },
   };
-  const pulls = (run: Runner): ReadyPulls => ({
+  const pulls = (run: Runner): MoverPulls => ({
     read: (number) => {
       run('gh', ['api', `pulls/${number}`]);
       reads.push(`read ${number}`);
@@ -161,6 +174,12 @@ function world() {
       return w.green;
     },
     samePatch: () => w.samePatch,
+    baseMergesOnly: () => w.baseMerges,
+    markReady: (number, head) => {
+      run('gh', ['api', 'graphql']);
+      writes.push(`ready ${number} ${head.slice(0, 1)}`);
+      return w.marks;
+    },
   });
   const deps = (): MoverDeps => ({
     paths,
@@ -181,6 +200,13 @@ function world() {
     out: (line) => out.push(line),
     gatesFor: () => w.gates,
     checkRequest: null,
+    sessions: () => w.sessions,
+    ...(w.lead ? { lead: w.lead } : {}),
+    conflicts: (run, number, head) => {
+      run('gh', ['api', 'git/ref/heads/main']);
+      reads.push(`conflicts ${number} ${head.slice(0, 1)}`);
+      return w.conflict;
+    },
   });
   const t = Object.assign(w, { pulls, pass: () => prMoverPass(deps()) });
   return t;
@@ -582,6 +608,358 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
   });
 });
 
+/** The collected facts of a head G5 approved, which needs G5 alone. */
+const approved = (head = HEAD) => ({
+  g5Head: head,
+  g5Verdict: 'APPROVE',
+  reviewGates: ['g5'],
+  reviewGuarded: false,
+  headReviews: [
+    {
+      head,
+      reviewer: 'G5',
+      word: 'APPROVE',
+      at: '2026-12-24T09:00:00Z',
+      id: 1,
+    },
+  ],
+});
+const PRIORITY_LABELS: [string, () => string][] = [
+  ['train-priority', () => PRODUCT.labels.trainPriority],
+  ['release-critical', () => PRODUCT.labels.releaseCritical],
+];
+
+describe('approved-dirty: an approved head that conflicts with the base', () => {
+  const conflicting = (labels: string[] = [], fields = {}) =>
+    seed({
+      number: 5,
+      draft: false,
+      labels,
+      fields: { ...approved(), queueBlockers: ['conflict'], ...fields },
+    });
+  const told = (minutes: number, files = 'src/app.ts,docs/guide.md') =>
+    `ACTION merge-base pr:5 ${HEAD}:${files} ${minutes}`;
+
+  test.each([
+    ['a normal', [] as string[], STATE_LIMIT_MIN['approved-dirty'].normal],
+    ...PRIORITY_LABELS.map(
+      ([name, label]) =>
+        [
+          `a ${name}`,
+          [label()],
+          STATE_LIMIT_MIN['approved-dirty'].priority,
+        ] as [string, string[], number],
+    ),
+  ])(
+    '%s pull request tells its live owner to merge the base, with the conflicting paths, once its limit passed',
+    (_case, labels, limit) => {
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      conflicting(labels);
+      expect(t.pass()).toEqual([]);
+      expect(record(5)).toMatchObject({
+        state: 'approved-dirty',
+        owner: OWNER,
+      });
+      clock += (limit - 1) * MINUTE;
+      expect(t.pass()).toEqual([]);
+      expect(t.reads).toEqual([]);
+      clock += MINUTE;
+      expect(t.pass()).toEqual([told(limit)]);
+      expect(t.reads).toEqual(['read 5', 'conflicts 5 a']);
+      expect(record(5)!.actions).toMatchObject([
+        { kind: 'merge-base', result: 'done', lines: [told(limit)] },
+      ]);
+      // The routes send it once; the pass gives it to them while it lasts,
+      // and merges no more.
+      clock += 30 * MINUTE;
+      expect(t.pass()).toEqual([told(limit)]);
+      expect(t.reads).toHaveLength(2);
+      expect(t.writes).toEqual([]);
+      expect(t.asks).toEqual([]);
+    },
+  );
+
+  test('a conflict dequeue is approved-dirty, whatever train the facts still name', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    conflicting(['dequeued'], { train: 'q12' });
+    t.pass();
+    expect(record(5)!.state).toBe('approved-dirty');
+    clock += 15 * MINUTE;
+    expect(t.pass()).toEqual([told(15)]);
+    // Back in the queue, it is the queue's.
+    conflicting(['dequeued', 'queued'], { train: 'q12' });
+    expect(t.pass()).toEqual([]);
+    expect(record(5)!.state).toBe('queued');
+  });
+
+  test.each([
+    ['gone', () => [{ id: OWNER, status: 'closed' }]],
+    ['no longer listed', () => []],
+    ['the lead', () => [{ id: OWNER, status: 'running' }], true],
+    ['unreadable', () => null],
+  ] as [string, () => { id: string; status: string }[] | null, boolean?][])(
+    'an owner %s gets no line: a seat takes it through the hand-off passes',
+    (_case, sessions, lead) => {
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      t.sessions = sessions();
+      if (lead) t.lead = OWNER;
+      conflicting();
+      t.pass();
+      clock += 60 * MINUTE;
+      expect(t.pass()).toEqual([]);
+      expect(t.reads).toEqual([]);
+      expect(record(5)!.actions).toEqual([]);
+    },
+  );
+
+  test('a head that merges cleanly now waits for the facts, and is merged again only after a while', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.conflict = { state: 'clean', paths: [] };
+    conflicting();
+    t.pass();
+    clock += 15 * MINUTE;
+    expect(t.pass()).toEqual([]);
+    expect(record(5)!.actions).toEqual([]);
+    t.pass();
+    expect(t.reads).toEqual(['read 5', 'conflicts 5 a']);
+    clock += CHECKS_RECHECK_MS;
+    t.conflict = { state: 'conflicts', paths: ['src/app.ts'] };
+    expect(t.pass()).toEqual([told(20, 'src/app.ts')]);
+  });
+
+  test('paths it cannot list are said as such', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.conflict = { state: 'unavailable', paths: [] };
+    conflicting();
+    t.pass();
+    clock += 15 * MINUTE;
+    expect(t.pass()).toEqual([told(15, '')]);
+  });
+
+  test('a path the line cannot carry is left out, and each is named once', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.conflict = {
+      state: 'conflicts',
+      paths: ['a b.ts', 'src/app.ts', 'src/app.ts', 'x,y.ts'],
+    };
+    conflicting();
+    t.pass();
+    clock += 15 * MINUTE;
+    expect(t.pass()).toEqual([told(15, 'src/app.ts')]);
+  });
+
+  test('a new head starts the clock again', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    conflicting();
+    t.pass();
+    clock += 10 * MINUTE;
+    seed({
+      number: 5,
+      draft: false,
+      head: sha('b'),
+      fields: { ...approved(sha('b')), queueBlockers: ['conflict'] },
+    });
+    t.heads.set(5, sha('b'));
+    t.pass();
+    clock += 10 * MINUTE;
+    expect(t.pass()).toEqual([]);
+    clock += 5 * MINUTE;
+    expect(t.pass()).toEqual([
+      `ACTION merge-base pr:5 ${sha('b')}:src/app.ts,docs/guide.md 15`,
+    ]);
+  });
+
+  test('a pull request on a release branch is left to its owner', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.bases.set(5, 'release/1.2');
+    conflicting();
+    t.pass();
+    clock += 15 * MINUTE;
+    expect(t.pass()).toEqual([]);
+    t.pass();
+    expect(record(5)).toMatchObject({ skip: 'base', actions: [] });
+    expect(t.reads).toEqual(['read 5']);
+  });
+});
+
+describe('approved-waiting: an approved draft with green checks', () => {
+  const GONE = [{ id: OWNER, status: 'closed' }];
+  const waiting = (labels: string[] = [], fields = {}) =>
+    seed({ number: 5, labels, fields: { ...approved(), ...fields } });
+
+  test.each([
+    ['a normal', [] as string[], STATE_LIMIT_MIN['approved-waiting'].normal],
+    ...PRIORITY_LABELS.map(
+      ([name, label]) =>
+        [
+          `a ${name}`,
+          [label()],
+          STATE_LIMIT_MIN['approved-waiting'].priority,
+        ] as [string, string[], number],
+    ),
+  ])(
+    '%s draft whose owner is gone is marked ready once its limit passed, once',
+    (_case, labels, limit) => {
+      const t = world();
+      t.bodies.set(5, complete(['g5']));
+      t.delivered = 'green';
+      t.sessions = GONE;
+      waiting(labels);
+      t.pass();
+      expect(record(5)).toMatchObject({ state: 'approved-waiting' });
+      clock += (limit - 1) * MINUTE;
+      t.pass();
+      expect(t.writes).toEqual([]);
+      clock += MINUTE;
+      t.pass();
+      expect(t.writes).toEqual(['ready 5 a']);
+      expect(record(5)!.actions).toMatchObject([
+        { kind: 'ready', result: 'done' },
+      ]);
+      expect(t.out).toContain(
+        `pr-mover: marked ${PRODUCT_REPO}#5 ready at ${HEAD}: approved and green, its owner gone or the lead`,
+      );
+      clock += 30 * MINUTE;
+      t.pass();
+      expect(t.writes).toEqual(['ready 5 a']);
+    },
+  );
+
+  test("the lead's own draft is marked ready, a live builder's is not", () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.lead = OWNER;
+    waiting();
+    t.pass();
+    clock += 15 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual(['ready 5 a']);
+    const u = world();
+    u.bodies.set(5, complete(['g5']));
+    u.delivered = 'green';
+    seed({ number: 5, head: sha('b'), fields: approved(sha('b')) });
+    u.pass();
+    clock += 120 * MINUTE;
+    u.pass();
+    expect(u.writes).toEqual([]);
+    expect(u.reads).toEqual([]);
+  });
+
+  test.each([
+    ['its owner listing is unreadable', { sessions: null }],
+    ['it has no owner marker', { fields: { owner: null } }],
+    [
+      'its approval lists fold-in items',
+      {
+        fields: {
+          headReviews: [
+            {
+              head: HEAD,
+              reviewer: 'G5',
+              word: 'APPROVE',
+              at: '2026-12-24T09:00:00Z',
+              id: 1,
+              foldIns: 2,
+            },
+          ],
+        },
+      },
+    ],
+    ['it is ready already', { fields: { draft: false } }],
+    ['it is on hold', { labels: ['hold'] }],
+  ] as [
+    string,
+    {
+      sessions?: null;
+      fields?: Record<string, unknown>;
+      labels?: string[];
+    },
+  ][])('a draft is not marked ready when %s', (_case, setup) => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = setup.sessions === null ? null : GONE;
+    waiting(setup.labels, setup.fields);
+    t.pass();
+    clock += 60 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual([]);
+  });
+
+  test('a draft held by a decision on its issue is not marked ready', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = GONE;
+    waiting([], { closes: [4] });
+    // The desk records a lead handoff on the issue the draft closes.
+    recordEvent(paths, () => ({
+      by: 'collector:desk-issues',
+      op: 'set',
+      subject: 'issue:4',
+      fields: { desk_handoff: 'needs the lead to land it' },
+    }));
+    expect(current(paths).subjects['issue:4']?.fields.desk_handoff).toBe(
+      'needs the lead to land it',
+    );
+    t.pass();
+    clock += 60 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual([]);
+  });
+
+  test('a failed mark is tried again later, a few times', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = GONE;
+    t.marks = false;
+    waiting();
+    t.pass();
+    clock += 15 * MINUTE;
+    t.pass();
+    t.pass();
+    expect(t.writes).toEqual(['ready 5 a']);
+    expect(record(5)!.actions).toMatchObject([
+      { kind: 'ready', result: 'error' },
+    ]);
+    for (let i = 0; i < ASK_ATTEMPTS + 2; i++) {
+      clock += ASK_RETRY_MS;
+      t.pass();
+    }
+    expect(t.writes).toHaveLength(ASK_ATTEMPTS);
+  });
+
+  test('with no check record, its checks are read, only for a draft the factory would mark ready', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    waiting();
+    // A live owner: nothing is read.
+    t.pass();
+    clock += SETTLE_MS;
+    t.pass();
+    expect(t.reads).toEqual([]);
+    expect(record(5)!.state).toBe('working');
+    // Gone: the checks are read once the head settled.
+    t.sessions = GONE;
+    t.pass();
+    expect(t.reads).toEqual(['green 5']);
+    expect(record(5)!.state).toBe('approved-waiting');
+    clock += 15 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual(['ready 5 a']);
+  });
+});
+
 describe('what the pass leaves alone', () => {
   test('a held, ready, foreign or other-based pull request, and one past the read budget this pass', () => {
     const t = world();
@@ -746,6 +1124,16 @@ describe('through the real watch tick on the example project', () => {
     body: string;
     /** The builder role its body names: none for another project's pull request. */
     role?: string | null;
+    /** Its head, HEAD unless given. */
+    head?: string;
+    /** Its owner session, the live Platform one unless given. */
+    owner?: string;
+    /** More of what the collector saw: a ready pull request's, say. */
+    fields?: Record<string, unknown>;
+    /** The record a pass left, review-owed for 20 minutes unless given. */
+    record?: Record<string, unknown>;
+    /** More of GitHub's pull request. */
+    pull?: Record<string, unknown>;
   }
 
   /**
@@ -758,7 +1146,19 @@ describe('through the real watch tick on the example project', () => {
    */
   function installation(
     drafts: Draft[],
-    { shared = false, readChecks = false } = {},
+    {
+      shared = false,
+      readChecks = false,
+      replies: more = {},
+      product: prepare,
+    }: {
+      shared?: boolean;
+      readChecks?: boolean;
+      /** More of GitHub's answers, by path. */
+      replies?: Record<string, unknown>;
+      /** Prepare the product checkout, returning more of GitHub's answers. */
+      product?: (product: string) => Record<string, unknown>;
+    } = {},
   ) {
     const root = testTempDir('pr-mover-cli-');
     const product = join(root, 'product');
@@ -791,54 +1191,62 @@ describe('through the real watch tick on the example project', () => {
     const home = factoryPaths({ FACTORY_HOME: root });
     const at = Date.now();
     const since = new Date(at - 20 * MINUTE).toISOString();
-    const replies: Record<string, unknown> = {};
+    const replies: Record<string, unknown> = {
+      ...more,
+      ...prepare?.(product),
+    };
     const records: Record<string, unknown> = {};
     const delivered: Record<string, unknown> = {};
     const branchOf = ({ number, role = 'platform' }: Draft) =>
       `${role ?? 'other'}/issue-${number}`;
     for (const draft of drafts) {
-      const { number, body, role = 'platform' } = draft;
-      // What the GitHub collector saw: a draft of a builder's.
+      const { number, body, role = 'platform', owner = PLATFORM } = draft;
+      const head = draft.head ?? HEAD;
+      const fields = {
+        labels: [],
+        draft: true,
+        foreign_head: false,
+        branch: branchOf(draft),
+        owner,
+        owner_role: role,
+        ...draft.fields,
+      };
+      // What the GitHub collector saw: a draft of a builder's, unless told.
       recordEvent(
         home,
         () => ({
           by: 'collector:github',
           op: 'set',
           subject: `pr:${number}`,
-          state: 'draft',
-          sha: HEAD,
-          fields: {
-            labels: [],
-            draft: true,
-            foreign_head: false,
-            branch: branchOf(draft),
-            owner: PLATFORM,
-            owner_role: role,
-          },
+          state: fields.draft === false ? 'review' : 'draft',
+          sha: head,
+          fields,
         }),
         { now: () => new Date(at - 30 * MINUTE) },
       );
       records[number] = {
-        head: HEAD,
+        head,
         headSince: since,
         state: 'review-owed',
         since,
         owner: 'factory',
         actions: [],
+        ...draft.record,
       };
       delivered[`${repo}#${number}`] = {
-        head: HEAD,
+        head,
         owner: PLATFORM,
         result: 'green',
       };
       replies[`repos/${repo}/pulls/${number}`] = {
         number,
         state: 'open',
-        draft: true,
+        draft: fields.draft,
         body,
         labels: [],
-        head: { sha: HEAD, ref: branchOf(draft), repo: { full_name: repo } },
+        head: { sha: head, ref: branchOf(draft), repo: { full_name: repo } },
         base: { ref: 'main', sha: sha('0'), repo: { full_name: repo } },
+        ...draft.pull,
       };
       replies[`repos/${repo}/pulls/${number}/files`] = [
         {
@@ -925,8 +1333,8 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 if (args[0] === 'ls') {
   process.stdout.write(JSON.stringify([
-    { id: ${JSON.stringify(LEAD)}, labels: { team: ${JSON.stringify(config.project.team)} } },
-    { id: ${JSON.stringify(PLATFORM)}, labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
+    { id: ${JSON.stringify(LEAD)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)} } },
+    { id: ${JSON.stringify(PLATFORM)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
   ]));
 } else if (args[0] === 'send') {
   fs.appendFileSync(${JSON.stringify(sends)}, args[1] + ' ' + args[2] + '\\n');
@@ -1015,6 +1423,145 @@ if (args[0] === 'ls') {
       actions: [{ kind: 'tell', gates: ['g5'] }],
     });
   }, 180_000);
+  /**
+   * Two commits on the product checkout's tip that write the same file
+   * differently, made with plumbing alone (no ref moves): the base's tip, and
+   * a head that conflicts with it.
+   */
+  function conflictingCommits(product: string) {
+    const index = join(testTempDir('pr-mover-index-'), 'index');
+    const git = (args: string[], input?: string) => {
+      const done = spawnSync('git', ['-C', product, ...args], {
+        encoding: 'utf8',
+        input,
+        env: {
+          ...process.env,
+          GIT_INDEX_FILE: index,
+          GIT_AUTHOR_NAME: 'Test',
+          GIT_AUTHOR_EMAIL: 'test@example.com',
+          GIT_COMMITTER_NAME: 'Test',
+          GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+      });
+      expect(done.status, done.stderr).toBe(0);
+      return done.stdout.trim();
+    };
+    const commit = (text: string) => {
+      const blob = git(['hash-object', '-w', '--stdin'], text);
+      git(['read-tree', 'HEAD']);
+      git([
+        'update-index',
+        '--add',
+        '--cacheinfo',
+        `100644,${blob},src/app.ts`,
+      ]);
+      return git([
+        'commit-tree',
+        git(['write-tree']),
+        '-p',
+        'HEAD',
+        '-m',
+        text,
+      ]);
+    };
+    return { base: commit('the base\n'), head: commit('the head\n') };
+  }
+
+  test('an approved ready pull request conflicting past its limit tells its live owner to merge the base, with the paths from a real merge, once', () => {
+    let heads: { base: string; head: string } | undefined;
+    const draft = (head: string): Draft => ({
+      number: 5,
+      body: `Refs: issue 4\n\n${complete(['g5'], head)}`,
+      head,
+      fields: {
+        draft: false,
+        ...approved(head),
+        queueBlockers: ['conflict'],
+      },
+      record: { state: 'approved-dirty', owner: PLATFORM, gates: ['g5'] },
+    });
+    // The head is known only once the product checkout is made.
+    const drafts: Draft[] = [];
+    const t = installation(drafts, {
+      product: (product) => {
+        heads = conflictingCommits(product);
+        drafts.push(draft(heads.head));
+        return {
+          [`repos/${PRODUCT_REPO}/git/ref/heads/main`]: {
+            object: { sha: heads.base },
+          },
+        };
+      },
+    });
+    const { head } = heads!;
+    const first = t.tick();
+    expect(first.stdout).toContain(
+      `pr-mover: told the owner of ${PRODUCT_REPO}#5 to merge main at ${head} (src/app.ts)`,
+    );
+    const sent = () =>
+      t
+        .read('paseo-sends.log')
+        .split('\n')
+        .filter((line) => line.includes('ACTION merge-base'));
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]).toContain(PLATFORM);
+    expect(sent()[0]).toContain(
+      `#5 was approved at ${head.slice(0, 9)} and has conflicted with main for 20 min. Merge main into its branch`,
+    );
+    expect(sent()[0]).toContain('Conflicting files include src/app.ts.');
+    t.tick();
+    expect(sent()).toHaveLength(1);
+    expect(readMoverFile(t.home).file.prs['5']).toMatchObject({
+      state: 'approved-dirty',
+      actions: [{ kind: 'merge-base', result: 'done' }],
+    });
+  }, 180_000);
+
+  test('an approved green draft whose owner session is gone is marked ready by the factory, once', () => {
+    const GONE = 'c0ffee00-0000-4000-8000-00000000dead';
+    const node = 'PR_kwDOexample5';
+    const t = installation(
+      [
+        {
+          number: 5,
+          body: `Refs: issue 4\n\n${complete(['g5'])}`,
+          owner: GONE,
+          fields: approved(),
+          record: { state: 'approved-waiting', owner: GONE, gates: ['g5'] },
+          pull: { node_id: node },
+        },
+      ],
+      {
+        replies: {
+          graphql: {
+            data: {
+              markPullRequestReadyForReview: {
+                pullRequest: { number: 5, isDraft: false, headRefOid: HEAD },
+              },
+            },
+          },
+        },
+      },
+    );
+    const first = t.tick();
+    expect(first.stdout).toContain(
+      `pr-mover: marked ${PRODUCT_REPO}#5 ready at ${HEAD}: approved and green, its owner gone or the lead`,
+    );
+    const marks = () =>
+      t
+        .read('gh-calls.log')
+        .split('\n')
+        .filter((line) => line.includes('markPullRequestReadyForReview'));
+    expect(marks()).toHaveLength(1);
+    expect(marks()[0]).toContain(`id=${node}`);
+    t.tick();
+    expect(marks()).toHaveLength(1);
+    expect(readMoverFile(t.home).file.prs['5']!.actions).toMatchObject([
+      { kind: 'ready', result: 'done' },
+    ]);
+    expect(t.read('paseo-sends.log')).toBe('');
+  }, 180_000);
+
   test("in the factory's own repository it reads Factory CI, and leaves another project's pull request alone", () => {
     // The factory's repository owes both gates on this change.
     const body = `Refs: issue 4\n\n${complete(['g5', 'g6'])}`;
