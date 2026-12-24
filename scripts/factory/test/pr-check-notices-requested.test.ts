@@ -38,6 +38,9 @@ interface Run {
   status?: string;
   conclusion: string | null;
   jobs: Job[];
+  /** The run's head repository and branch, when not the pull request's own. */
+  repo?: string;
+  branch?: string;
 }
 
 /** A push's run: the gate passed, the heavy jobs skipped. */
@@ -110,8 +113,8 @@ function fixture(settings: CheckRequestSettings | null = label) {
           status: one.status ?? 'completed',
           conclusion: one.status === 'in_progress' ? null : one.conclusion,
           head_sha: head,
-          head_branch: branch,
-          head_repository: { full_name: PRODUCT.repo },
+          head_branch: one.branch ?? branch,
+          head_repository: { full_name: one.repo ?? PRODUCT.repo },
           pull_requests:
             (one.event ?? 'pull_request') === 'pull_request'
               ? [{ number }]
@@ -252,6 +255,15 @@ test('a request that dispatches the Draft workflow counts its dispatch run of th
   runs.push(cheap(100));
   expect(tick()).toBe(true);
   expect(notices).toEqual([]);
+  // A dispatch run of another repository's head or another branch is not
+  // this pull request's.
+  runs.push(
+    { ...requested(98, 'success', 'workflow_dispatch'), repo: 'other/fork' },
+    { ...requested(99, 'success', 'workflow_dispatch'), branch: 'other' },
+  );
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(green(fresh())).toBe(false);
   runs.push(requested(101, 'success', 'workflow_dispatch'));
   expect(tick()).toBe(true);
   expect(notices).toEqual([notice('green', 101)]);
