@@ -14,8 +14,12 @@ import { repositoryAfterRename } from './legacy-installation.ts';
 import {
   CHECK_REQUEST,
   FACTORY,
+  namesTeam,
+  ownerProjectOf,
   PRODUCT_REPO,
+  PROJECT,
   REVIEW_POLICY,
+  sharedRepository,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { checksWait } from './check-request.ts';
@@ -126,6 +130,21 @@ export interface ReviewRequest extends ReviewTarget {
   round?: number;
   /** When the review ended: its verdict, superseded, or lost (`failed`). */
   finishedAt?: string;
+  /**
+   * Why a `failed` request was given up before any session took it: its pull
+   * request is another project's, whose own review desk serves it
+   * (`otherProjectPull`), or it could not be started (review-runner.ts): its
+   * start kept failing (`startFailures`), or no session appeared for any of
+   * its launches (`attempts`).
+   */
+  unstarted?: 'other-project' | 'start-failed';
+  /**
+   * How many starts in a row failed before a session was asked for (a read,
+   * the scratch root), and since when: a start that gets as far as its launch
+   * (`starting`) clears both.
+   */
+  startFailures?: number;
+  failingSince?: string;
   archivedAt?: string;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
   retryAt?: string;
@@ -241,6 +260,42 @@ export const reviewableHead = (
     forkHead(repo, pull) &&
     repo.toLowerCase() === factory.repo.toLowerCase());
 
+/**
+ * Whether this review desk does not serve a pull request of the factory's
+ * repository, where every project's seats open pull requests: one whose body
+ * names another project as its owner (`factory-owner-project`), on the desk of
+ * a project whose own repository is another. That project's desk serves it,
+ * with its own gates and sessions, and the desk of the project whose
+ * repository the factory's is serves all of them (its overdue pass asks their
+ * reviews). Only a branch of the repository itself is read for it, since
+ * anyone can write a fork's body (pr-owner-markers.ts `ownerReadable`), and a
+ * body with no project line is served by the desk it was asked of.
+ */
+export function otherProjectPull(repo: string, pull: ReviewPull): boolean {
+  if (
+    sharedRepository() ||
+    repo.toLowerCase() !== FACTORY.repo.toLowerCase() ||
+    !sameHeadRepo(repo, pull)
+  )
+    return false;
+  const project = ownerProjectOf(pull.body);
+  return project !== null && !namesTeam(project, PROJECT.team);
+}
+
+/** How many launches a request gets whose session never appears (`failed`, review-runner.ts). */
+export const REVIEW_START_ATTEMPTS = 3;
+/**
+ * How long a request's start may keep failing before it is given up, with at
+ * least REVIEW_START_ATTEMPTS failures: longer than an hour, so that an outage
+ * every request shares, such as the account's GitHub quota running out until
+ * its hourly reset, only delays the queue.
+ */
+export const REVIEW_START_GIVE_UP_MS = 65 * 60_000;
+
+/** What `crewmill review` and the review runner say of another project's pull request. */
+export const OTHER_PROJECT_PULL =
+  "its factory-owner-project line names another project, whose own review desk serves it: ask its review from that project's seat";
+
 export const reviewTarget = (review: Pick<ReviewTarget, 'repo' | 'number'>) =>
   `${review.repo}#${review.number}`;
 
@@ -281,17 +336,22 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
     (row.rereviewReason !== undefined &&
       !validRereviewReason(row.rereviewReason)) ||
     (row.extraRound !== undefined && row.extraRound !== true) ||
+    (row.unstarted !== undefined &&
+      row.unstarted !== 'other-project' &&
+      row.unstarted !== 'start-failed') ||
     typeof row.head !== 'string' ||
     !SHA.test(row.head) ||
     typeof row.requestedAt !== 'string' ||
     !Number.isFinite(Date.parse(row.requestedAt)) ||
-    [row.retryAt, row.settledAt, row.troubleLoggedAt].some(
+    [row.retryAt, row.settledAt, row.troubleLoggedAt, row.failingSince].some(
       (time) =>
         time !== undefined &&
         (typeof time !== 'string' || !Number.isFinite(Date.parse(time))),
     ) ||
     !Number.isSafeInteger(row.attempts) ||
     row.attempts < 0 ||
+    (row.startFailures !== undefined &&
+      (!Number.isSafeInteger(row.startFailures) || row.startFailures < 1)) ||
     !['queued', 'starting', 'active', 'finished', 'stale', 'failed'].includes(
       row.status,
     ) ||
@@ -1172,6 +1232,13 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     ) {
       deps.err(
         'crewmill review: the pull request is closed or the requested head has moved',
+      );
+      return 1;
+    }
+    // This desk's gates, policy and sessions are not that project's.
+    if (otherProjectPull(repo, pull)) {
+      deps.err(
+        `crewmill review: ${repo}#${number} is not reviewed here: ${OTHER_PROJECT_PULL}`,
       );
       return 1;
     }
