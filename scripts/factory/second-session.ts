@@ -242,8 +242,9 @@ export function sessionWait(
  * check-in asks only whether the factory or CI holds the session's work
  * (issue 54). Each wait keeps its own limit and notice, so one past its limit
  * still counts here. A pull request whose facts cannot be read, or a factory
- * head that conflicts with its base, waits on nothing. Product facts are the collected state's; a factory pull request is
- * read from GitHub only when no cheaper fact already answers.
+ * head that conflicts with its base, waits on nothing. Product facts are the
+ * collected state's; a factory pull request is read from GitHub only when no
+ * cheaper fact already answers.
  */
 export function factoryWait(
   input: Pick<WaitInput, 'run' | 'subjects' | 'reviews'>,

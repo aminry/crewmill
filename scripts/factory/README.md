@@ -1492,7 +1492,7 @@ A final review of a current head that the review runner gave up on after the che
 Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
 A factory pull request that conflicts with its base waits on nothing, since GitHub runs no checks on it.
 Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
-A review that stays queued has no limit or notice of its own, so a review backlog holds the notice as long as it lasts.
+A review that stays queued has no limit or notice of its own, so a review backlog holds the notice as long as it lasts (Refs: issue 56).
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.
