@@ -1285,32 +1285,34 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     }
     // Under a check request a product head is reviewed only once its
     // requested checks passed (check-request.ts), whoever asks; the lead may
-    // still ask, and is told what the head waits on.
-    const checkRequest =
-      deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
-    if (checkRequest && repo === PRODUCT_REPO) {
-      const subject = current(deps.paths).subjects[`pr:${number}`];
-      const wait = !subject
-        ? 'unseen'
-        : subject.sha !== head
+    // still ask, and is told what the head waits on. It comes after the round
+    // cap: a refusal past the limit is final and needs no collected state.
+    const checksRefusal = (): string | undefined => {
+      const checkRequest =
+        deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+      if (checkRequest && repo === PRODUCT_REPO) {
+        const subject = current(deps.paths).subjects[`pr:${number}`];
+        const wait = !subject
           ? 'unseen'
-          : checksWait(subject, deps.now().getTime(), checkRequest);
-      const why =
-        wait === 'unseen'
-          ? `the factory has not collected ${head} yet; ask again in a few minutes`
-          : wait === 'not-requested'
-            ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
-            : wait === 'running'
-              ? `the requested checks have not passed on ${head} yet; ask again once they have`
-              : wait === 'missing'
-                ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
-                : null;
-      if (why && !deps.lead) {
-        deps.err(`crewmill review: ${why}`);
-        return 1;
+          : subject.sha !== head
+            ? 'unseen'
+            : checksWait(subject, deps.now().getTime(), checkRequest);
+        const why =
+          wait === 'unseen'
+            ? `the factory has not collected ${head} yet; ask again in a few minutes`
+            : wait === 'not-requested'
+              ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
+              : wait === 'running'
+                ? `the requested checks have not passed on ${head} yet; ask again once they have`
+                : wait === 'missing'
+                  ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
+                  : null;
+        if (why && !deps.lead) return `crewmill review: ${why}`;
+        if (why)
+          deps.err(`crewmill review: asking as the lead, although ${why}`);
       }
-      if (why) deps.err(`crewmill review: asking as the lead, although ${why}`);
-    }
+      return undefined;
+    };
     // Round cap: a new round past the gate's limit is refused unless the lead
     // allowed it, and only such a round is marked as the lead's. A request
     // already standing for this head is no new round, and makes no new row.
@@ -1362,6 +1364,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         deps.err(refusal);
         return 1;
       }
+      const waiting = checksRefusal();
+      if (waiting) {
+        deps.err(waiting);
+        return 1;
+      }
       return deps.legacy(review(reviewer!));
     }
 
@@ -1384,6 +1391,20 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     // A refused requested gate needs no self-check first.
     if (reviewer && capped.has(reviewer)) {
       deps.err(capped.get(reviewer)!);
+      return 1;
+    }
+    // The wait on the head's checks applies only to a gate that would be
+    // asked; a request that only meets refusals or verdicts gets those.
+    const toAsk = needed.filter(
+      (gate) =>
+        !capped.has(gate) &&
+        (gate === reviewer || !(answered.has(gate) || carried.has(gate))),
+    );
+    const waiting = toAsk.length ? checksRefusal() : undefined;
+    if (waiting) {
+      for (const gate of needed)
+        if (capped.has(gate)) deps.err(capped.get(gate)!);
+      deps.err(waiting);
       return 1;
     }
     // The self-check covers the gates that will be asked: not a refused gate.
