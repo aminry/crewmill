@@ -358,30 +358,34 @@ function requestedOn(
  * skipped job also stands for the checks its matrix would have expanded to,
  * since GitHub lists it once, unexpanded: under its bare name for the default
  * `name (values)` checks, or under its name template, whose `${{ ... }}`
- * parts match any text.
+ * parts match any text, possibly none. Either form may be the caller of a
+ * called workflow, so each also matches the part of the check before a
+ * ` / `.
  */
 function standsFor(job: Job, check: string) {
   const { name } = job;
-  if (name === check || check.startsWith(`${name} / `)) return true;
-  if (job.conclusion !== 'skipped') return false;
-  if (check.startsWith(`${name} (`) && check.endsWith(')')) return true;
-  const parts = name.split(/\$\{\{[^}]*\}\}/);
-  if (parts.length < 2) return false;
-  if (fillsTemplate(parts, check)) return true;
+  const skipped = job.conclusion === 'skipped';
+  const parts = skipped ? name.split(/\$\{\{.*?\}\}/) : [];
+  const stands = (text: string) =>
+    name === text ||
+    (skipped &&
+      ((text.startsWith(`${name} (`) && text.endsWith(')')) ||
+        (parts.length > 1 && fillsTemplate(parts, text))));
+  if (stands(check)) return true;
   for (
     let at = check.indexOf(' / ');
     at >= 0;
     at = check.indexOf(' / ', at + 1)
   )
-    if (fillsTemplate(parts, check.slice(0, at))) return true;
+    if (stands(check.slice(0, at))) return true;
   return false;
 }
 
 /**
- * Whether text is a name template's literal parts with some text in place of
- * each expression between them, matched left to right in linear time: the
- * job name comes from the pull request's own workflow, so no pattern is built
- * from it.
+ * Whether text is a name template's literal parts with any text, possibly
+ * none, in place of each expression between them, matched left to right in
+ * linear time: the job name comes from the pull request's own workflow, so no
+ * pattern is built from it.
  */
 function fillsTemplate(parts: readonly string[], text: string) {
   const first = parts[0]!;
@@ -389,11 +393,11 @@ function fillsTemplate(parts: readonly string[], text: string) {
   if (!text.startsWith(first)) return false;
   let at = first.length;
   for (const part of parts.slice(1, -1)) {
-    const found = text.indexOf(part, at + 1);
+    const found = text.indexOf(part, at);
     if (found < 0) return false;
     at = found + part.length;
   }
-  return text.length - last.length > at && text.endsWith(last);
+  return text.length - last.length >= at && text.endsWith(last);
 }
 
 /**

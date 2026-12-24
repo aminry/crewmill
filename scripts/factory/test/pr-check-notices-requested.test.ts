@@ -346,6 +346,26 @@ test.each([
     'Heavy suite ${{ matrix.shard }} of ${{ matrix.total }}',
     ['Heavy suite 1 of 2', 'Heavy suite 2 of 2'],
   ],
+  [
+    'an expression with braces in it',
+    "Heavy suite ${{ format('{0}', matrix.shard) }}",
+    ['Heavy suite 1', 'Heavy suite 2'],
+  ],
+  [
+    'a template whose expression may be empty',
+    'Heavy suite${{ matrix.suffix }}',
+    ['Heavy suite'],
+  ],
+  [
+    'the bare name of a called workflow caller',
+    'Heavy',
+    ['Heavy (1) / suite', 'Heavy (2) / suite'],
+  ],
+  [
+    'the name template of a called workflow caller',
+    'Heavy (${{ matrix.shard }})',
+    ['Heavy (1) / suite', 'Heavy (2) / suite'],
+  ],
 ])(
   'a skipped matrix job listed under %s on the push run is not green',
   (_, skipped, checks) => {
