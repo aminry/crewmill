@@ -79,6 +79,12 @@ When building a test fixture, pass `factoryPaths({ FACTORY_HOME: testTempDir('fa
 An argument of the wrong type once bypassed test isolation and wrote into the live event log.
 Daily backups of the two authoritative files were added after the incident.
 
+## Make a fixture later tests reuse with fileTempDir
+
+A folder from `testTempDir` goes when the test that made it ends, so a cache that keeps a folder for later tests of the file makes it with `fileTempDir`, which keeps it until the file ends.
+One removal at the end of a file of many tests, each with its own clones, once passed the 10 s hook limit on a busy host with every test passing (issue 63).
+A folder made outside a test, at module scope or in `beforeAll`, or in a concurrent test, also waits for the file's end.
+
 ## Use the latest Actions job per workflow and check
 
 Order jobs on the same head by workflow run ID, then by job ID for attempts of that run.
