@@ -36,6 +36,7 @@
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
 //   crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 //   crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+//   crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
 //   crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 //   crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 //   crewmill offboard --new --name <name> [--dry-run] [--yes]

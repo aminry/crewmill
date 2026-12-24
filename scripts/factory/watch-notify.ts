@@ -18,6 +18,7 @@ import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
+import { STALLED_LINE } from './pr-mover-lines.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -295,6 +296,8 @@ export interface NotifyDeps {
    * a transient API failure does not clear and duplicate an active alert.
    */
   preserveKinds?: ReadonlySet<string>;
+  /** Count a message delivered to the lead, with its lines' kinds (lead-messages.ts). */
+  leadMessage?: (kinds: string[]) => void;
   out: (line: string) => void;
 }
 
@@ -365,6 +368,17 @@ function addressees(
   if (to === 'lead' && kind === REVIEW_QUEUED_KIND) {
     const hint = reviewQueuedHint(line);
     return hint ? [{ role: 'lead', hint }] : [];
+  }
+  if (kind === 'pr-stalled') {
+    const parsed = STALLED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, state, head, minutes, tried] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `https://github.com/${PRODUCT.repo}/pull/${number} has been ${state} for ${minutes} min at ${head!.slice(0, 9)}, and the factory has no action left on it (tried ${tried!.split(',').join(', ')}): hand it to a seat, rule on it, or hold it.`,
+      },
+    ];
   }
   if (to === 'lead')
     return [
@@ -717,6 +731,8 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       refuse(batch);
       continue;
     }
+    if (role === 'lead')
+      deps.leadMessage?.(batch.map((item) => item.key.split(' ')[0]!));
     for (const item of batch) {
       for (const key of item.deferredKeys ?? []) deferred.delete(key);
       if (!item.deferredKeys || lineKey(item.line))

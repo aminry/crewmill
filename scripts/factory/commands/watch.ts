@@ -97,6 +97,7 @@ export default {
       reviewsEnabled,
     } = await import('../review-request.ts');
     const { prMoverPass } = await import('../pr-mover.ts');
+    const { recordLeadMessage } = await import('../lead-messages.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
@@ -596,6 +597,10 @@ export default {
         roster: readRoster(),
         stopped: readStoppedRoles(paths.root),
         preserveKinds,
+        leadMessage: (kinds) =>
+          recordLeadMessage(paths.root, 'watch', kinds, new Date(), (line) =>
+            process.stderr.write(`${line}\n`),
+          ),
         out: (line) =>
           process.stdout.write(`${new Date().toISOString()} ${line}\n`),
       });

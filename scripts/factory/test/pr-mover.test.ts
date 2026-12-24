@@ -21,7 +21,10 @@ import {
   prMoverPass,
   readMoverFile,
   SETTLE_MS,
+  stalledTried,
+  type ActionResult,
   type AskResult,
+  type MoverAction,
   type MoverDeps,
 } from '../pr-mover.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
@@ -402,9 +405,10 @@ describe('review-owed: a settled draft with a complete Self-check', () => {
       clock += ASK_RETRY_MS;
     }
     expect(t.asks).toHaveLength(ASK_ATTEMPTS);
-    expect(record(5)!.actions.map((one) => one.result)).toEqual(
-      Array(ASK_ATTEMPTS).fill('error'),
-    );
+    // Its retries spent, the pass has no action left: the lead is told once.
+    expect(
+      record(5)!.actions.map((one) => `${one.kind}:${one.result}`),
+    ).toEqual([...Array(ASK_ATTEMPTS).fill('ask:error'), 'stalled:done']);
 
     const refused = world();
     refused.bodies.set(6, complete(['g5']));
@@ -419,8 +423,10 @@ describe('review-owed: a settled draft with a complete Self-check', () => {
     clock += ASK_RETRY_MS;
     refused.pass();
     expect(refused.asks).toEqual(['6 a']);
+    // A refusal is no action left either: the lead hears once it has lasted.
     expect(record(6)!.actions).toMatchObject([
       { kind: 'ask', result: 'refused' },
+      { kind: 'stalled', state: 'review-owed' },
     ]);
   });
 });
@@ -582,6 +588,328 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
   });
 });
 
+describe('stalled: a state the pass has no action left on', () => {
+  const refuse = (): AskResult => ({
+    code: 1,
+    out: [],
+    err: ['crewmill review: G5 has had its re-review on #5'],
+  });
+  const stalledLines = (lines: string[]) =>
+    lines.filter((line) => line.startsWith('ACTION pr-stalled '));
+
+  test('a refused ask tells the lead once, past twice the limit and one limit after the ask, with what was tried', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.answer = refuse;
+    seed({ number: 5 });
+    // The head's clock starts at 10:00, and the ask is refused at 10:10.
+    settle(t);
+    expect(stalledLines(t.pass())).toEqual([]);
+    expect(record(5)!.state).toBe('review-owed');
+    clock += 9 * MINUTE;
+    expect(stalledLines(t.pass())).toEqual([]);
+    clock += MINUTE;
+    const line = `ACTION pr-stalled pr:5 review-owed:${HEAD} 20 ask:refused`;
+    expect(t.pass()).toEqual([line]);
+    expect(t.out).toContain(
+      `pr-mover: ${PRODUCT_REPO}#5 has been review-owed for 20 min at ${HEAD} with no action left (ask:refused); the lead is told`,
+    );
+    // The line stays for the route's receipt, and is recorded once.
+    clock += 60 * MINUTE;
+    expect(t.pass()).toEqual([line]);
+    expect(record(5)!.actions).toEqual([
+      expect.objectContaining({ kind: 'ask', result: 'refused' }),
+      {
+        kind: 'stalled',
+        at: '2026-12-24T10:20:00.000Z',
+        state: 'review-owed',
+        result: 'done',
+        lines: [line],
+      },
+    ]);
+    expect(t.asks).toEqual(['5 a']);
+    expect(readMoverFile(paths).file.hours).toEqual({
+      '2026-12-24T10': {
+        passes: 4,
+        requests: 3,
+        actions: { ask: 1, stalled: 1 },
+      },
+      '2026-12-24T11': { passes: 1, requests: 0 },
+    });
+  });
+
+  test('the last action gets a whole limit before the lead hears', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.answer = refuse;
+    t.green = false;
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    // The checks turn green late: the ask is refused at 10:30, when the
+    // state is already 30 minutes old.
+    clock += 20 * MINUTE;
+    t.green = true;
+    expect(t.pass()).toEqual([]);
+    expect(t.asks).toEqual(['5 a']);
+    clock += 9 * MINUTE;
+    expect(t.pass()).toEqual([]);
+    clock += MINUTE;
+    expect(t.pass()).toEqual([
+      `ACTION pr-stalled pr:5 review-owed:${HEAD} 40 ask:refused`,
+    ]);
+  });
+
+  test('failed asks are reported once their retries are spent, and a lost one is retried first', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.answer = () => ({ code: 1, out: [], err: [REVIEW_QUEUE_BUSY] });
+    seed({ number: 5 });
+    settle(t);
+    const seen: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      seen.push(...stalledLines(t.pass()));
+      // The second ask is cut off by a stopped pass.
+      if (i === 1) {
+        const file = readMoverFile(paths).file;
+        delete file.prs['5']!.actions.at(-1)!.result;
+        writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+      }
+      clock += ASK_RETRY_MS;
+    }
+    expect(t.asks).toHaveLength(ASK_ATTEMPTS);
+    expect(
+      record(5)!.actions.map((one) => `${one.kind}:${one.result}`),
+    ).toEqual(['ask:error', 'ask:lost', 'ask:error', 'stalled:done']);
+    expect(new Set(seen)).toEqual(
+      new Set([
+        `ACTION pr-stalled pr:5 review-owed:${HEAD} 40 ask:error(2),ask:lost`,
+      ]),
+    );
+  });
+
+  test("a blocked Self-check is reported at twice its owner's time, sooner for a priority pull request", () => {
+    const t = world();
+    t.bodies.set(5, 'No self-check yet.');
+    t.bodies.set(6, 'No self-check yet.');
+    seed({ number: 5 }, { number: 6, labels: ['train-priority'] });
+    // Both owners are told at 10:10.
+    settle(t);
+    t.pass();
+    expect(record(5)!.state).toBe('review-blocked');
+    clock += 29 * MINUTE;
+    expect(stalledLines(t.pass())).toEqual([]);
+    clock += MINUTE;
+    expect(stalledLines(t.pass())).toEqual([
+      `ACTION pr-stalled pr:6 review-blocked:${HEAD} 30 tell:done`,
+    ]);
+    clock += 29 * MINUTE;
+    expect(stalledLines(t.pass())).toHaveLength(1);
+    clock += MINUTE;
+    const lines = t.pass();
+    // The owner's line stays beside the lead's.
+    expect(lines).toEqual([
+      `ACTION review-self-check pr:5 g5:${HEAD} section`,
+      `ACTION pr-stalled pr:5 review-blocked:${HEAD} 60 tell:done`,
+      `ACTION review-self-check pr:6 g5:${HEAD} section`,
+      `ACTION pr-stalled pr:6 review-blocked:${HEAD} 30 tell:done`,
+    ]);
+  });
+
+  test('a new head starts the clock again, and a report is once per head and state', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.answer = refuse;
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    clock += 10 * MINUTE;
+    expect(stalledLines(t.pass())).toHaveLength(1);
+    seed({ number: 5, head: sha('b') });
+    t.heads.set(5, sha('b'));
+    t.bodies.set(5, complete(['g5'], sha('b')));
+    t.pass();
+    expect(record(5)!.actions).toEqual([]);
+    clock += 19 * MINUTE;
+    expect(stalledLines(t.pass())).toEqual([]);
+    clock += 10 * MINUTE;
+    expect(stalledLines(t.pass())).toEqual([
+      `ACTION pr-stalled pr:5 review-owed:${sha('b')} 29 ask:refused`,
+    ]);
+  });
+
+  test('a recorded lead hand-off on its issue holds the report', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.answer = refuse;
+    seed({ number: 5, fields: { fixedIssues: [4] } });
+    collect(
+      [
+        {
+          // Only the desk writes a lead hand-off on an issue.
+          name: 'desk-issues',
+          collect: () => ({
+            observations: [
+              {
+                subject: 'issue:4',
+                state: 'open',
+                fields: { desk_handoff: 'the lead holds it' },
+              },
+            ],
+          }),
+        },
+      ],
+      {
+        paths,
+        run: () => ({ code: 1, stdout: '', stderr: 'no tool in tests' }),
+        env: {},
+        now: () => new Date(clock),
+      },
+    );
+    settle(t);
+    t.pass();
+    clock += 3 * 60 * MINUTE;
+    expect(t.pass()).toEqual([]);
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual(['ask']);
+  });
+
+  test('a state another pass acts on, or with an action still left, is never reported', () => {
+    const t = world();
+    for (const number of [5, 6, 7, 8, 9])
+      t.bodies.set(number, complete(['g5']));
+    t.answer = refuse;
+    t.green = false;
+    seed(
+      // A ready pull request's review is the review-ready pass's.
+      { number: 5, draft: false },
+      // Its checks never turn green, so nothing was asked.
+      { number: 6 },
+      // CHANGES, and a review in progress, have no action of this pass's.
+      {
+        number: 7,
+        fields: {
+          headReviews: [
+            {
+              head: HEAD,
+              reviewer: 'G5',
+              word: 'CHANGES',
+              at: '2026-12-24T09:00:00Z',
+              id: 1,
+            },
+          ],
+        },
+      },
+      { number: 8 },
+      { number: 9, labels: ['hold'] },
+    );
+    for (const reviewer of ['g5', 'g6'] as const)
+      t.rows.push({
+        repo: PRODUCT_REPO,
+        number: 8,
+        reviewer,
+        head: HEAD,
+        proofPlan: false,
+        status: 'active',
+      });
+    settle(t);
+    for (let i = 0; i < 18; i++) {
+      expect(stalledLines(t.pass())).toEqual([]);
+      clock += 10 * MINUTE;
+    }
+    const states = Object.fromEntries(
+      Object.entries(readMoverFile(paths).file.prs).map(([n, r]) => [
+        n,
+        r.state,
+      ]),
+    );
+    expect(states).toEqual({
+      5: 'review-owed',
+      6: 'review-owed',
+      7: 'changes',
+      8: 'in-review',
+      9: 'held',
+    });
+    expect(t.asks).toEqual([]);
+  });
+
+  test('what was tried, once no action is left', () => {
+    const at = '2026-12-24T10:00:00.000Z';
+    const ask = (result?: ActionResult): MoverAction => ({
+      kind: 'ask',
+      at,
+      ...(result ? { result } : {}),
+    });
+    const tell: MoverAction = { kind: 'tell', at, result: 'done' };
+    const owed = (actions: MoverAction[], extra = {}) =>
+      stalledTried({ state: 'review-owed', actions, ...extra }, true);
+    expect(owed([])).toBeUndefined();
+    expect(owed([ask()])).toBeUndefined();
+    expect(owed([ask('error')])).toBeUndefined();
+    expect(owed([ask('lost'), ask('error')])).toBeUndefined();
+    expect(owed([ask('error'), ask('lost'), ask('error')])).toBe(
+      'ask:error(2),ask:lost',
+    );
+    expect(owed([ask('none-owed')])).toBe('ask:none-owed');
+    expect(owed([ask('done')])).toBe('ask:done');
+    expect(owed([ask('refused')], { skip: 'base' })).toBeUndefined();
+    expect(
+      stalledTried({ state: 'review-owed', actions: [ask('refused')] }, false),
+    ).toBeUndefined();
+    const blocked = (actions: MoverAction[]) =>
+      stalledTried({ state: 'review-blocked', actions }, true);
+    expect(blocked([])).toBeUndefined();
+    expect(blocked([tell])).toBe('tell:done');
+    expect(blocked([tell, ask('error')])).toBeUndefined();
+    expect(blocked([{ kind: 'head-line', at, result: 'error' }, tell])).toBe(
+      'head-line:error,tell:done',
+    );
+    for (const state of [
+      'draft-red',
+      'in-review',
+      'changes',
+      'approved-dirty',
+      'approved-waiting',
+    ] as const)
+      expect(
+        stalledTried({ state, actions: [ask('refused'), tell] }, true),
+      ).toBeUndefined();
+  });
+
+  test('a stalled record read back keeps only its own line', () => {
+    const t = world();
+    seed({ number: 5 });
+    t.pass();
+    const file = readMoverFile(paths).file;
+    const own = `ACTION pr-stalled pr:5 review-owed:${HEAD} 20 ask:refused`;
+    file.prs['5']!.actions = [
+      {
+        kind: 'stalled',
+        at: new Date(clock).toISOString(),
+        state: 'review-owed',
+        lines: [
+          own,
+          `ACTION pr-stalled pr:6 review-owed:${HEAD} 20 ask:refused`,
+          `ACTION pr-stalled pr:5 review-blocked:${HEAD} 20 tell:done`,
+          `ACTION pr-stalled pr:5 review-owed:${sha('b')} 20 ask:refused`,
+          `ACTION pr-stalled pr:5 review-owed:${HEAD} 20 ask:refused; rm -rf`,
+        ],
+      },
+      // A report that names no state is no report.
+      { kind: 'stalled', at: new Date(clock).toISOString() },
+    ];
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    const back = readMoverFile(paths);
+    expect(back.file.prs['5']!.actions).toEqual([
+      {
+        kind: 'stalled',
+        at: new Date(clock).toISOString(),
+        state: 'review-owed',
+        // One bad line drops the action's lines; the action itself stays.
+      },
+    ]);
+  });
+});
+
 describe('what the pass leaves alone', () => {
   test('a held, ready, foreign or other-based pull request, and one past the read budget this pass', () => {
     const t = world();
@@ -642,7 +970,9 @@ describe('pr-mover.json', () => {
       [0, 0],
       [3, 1],
     ]);
-    expect(Object.values(file.hours)).toEqual([{ passes: 2, requests: 3 }]);
+    expect(Object.values(file.hours)).toEqual([
+      { passes: 2, requests: 3, actions: { ask: 1 } },
+    ]);
   });
 
   test('a pass that finds another holding the lock skips, and changes nothing', async () => {
@@ -704,11 +1034,12 @@ withLock(${JSON.stringify(join(paths.root, 'pr-mover.lock'))}, () => {
     expect(record(5)!.state).toBe('in-review');
   });
 
-  test('an action is recorded before it is taken, and one that never finished is not taken again', () => {
+  test('an action is recorded before it is taken, and an ask cut off with no review row is lost and asked again', () => {
     const t = world();
     t.bodies.set(5, complete(['g5']));
     seed({ number: 5 });
     settle(t);
+    const queue = t.answer;
     let recorded: unknown[] = [];
     t.answer = () => {
       recorded = (
@@ -726,14 +1057,42 @@ withLock(${JSON.stringify(join(paths.root, 'pr-mover.lock'))}, () => {
     expect(record(5)!.actions).toMatchObject([
       { kind: 'ask', result: 'error' },
     ]);
-    // A pass that stopped mid-ask left no result: never asked again.
+    // A pass that stopped mid-ask left no result, and the ask left no
+    // review row: it is lost, and asked again as a failed one is.
     const file = readMoverFile(paths).file;
     delete file.prs['5']!.actions[0]!.result;
     writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
-    t.answer = () => ({ code: 0, out: [], err: [] });
+    t.answer = queue;
+    clock += ASK_RETRY_MS;
+    t.pass();
+    expect(t.asks).toEqual(['5 a', '5 a']);
+    expect(record(5)!.actions).toMatchObject([
+      { kind: 'ask', result: 'lost' },
+      { kind: 'ask', result: 'done' },
+    ]);
+    expect(t.out).toContain(
+      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off with no review row; it is lost and asked again`,
+    );
+  });
+
+  test('an ask cut off after its review row was made reached the queue: it is done, and not asked again', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    expect(t.asks).toEqual(['5 a']);
+    // The row is queued, and then done with no verdict on the head.
+    t.rows[0]!.status = 'finished';
+    const file = readMoverFile(paths).file;
+    delete file.prs['5']!.actions[0]!.result;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
     clock += ASK_RETRY_MS;
     t.pass();
     expect(t.asks).toEqual(['5 a']);
+    expect(record(5)!.actions).toEqual([
+      expect.objectContaining({ kind: 'ask', result: 'done' }),
+    ]);
   });
 });
 
@@ -746,6 +1105,8 @@ describe('through the real watch tick on the example project', () => {
     body: string;
     /** The builder role its body names: none for another project's pull request. */
     role?: string | null;
+    /** What an earlier pass left in its pr-mover.json record. */
+    record?: (at: number) => Record<string, unknown>;
   }
 
   /**
@@ -825,6 +1186,7 @@ describe('through the real watch tick on the example project', () => {
         since,
         owner: 'factory',
         actions: [],
+        ...draft.record?.(at),
       };
       delivered[`${repo}#${number}`] = {
         head: HEAD,
@@ -1015,6 +1377,94 @@ if (args[0] === 'ls') {
       actions: [{ kind: 'tell', gates: ['g5'] }],
     });
   }, 180_000);
+  test('a draft whose owed review was refused, with no action left, tells the lead once as a decision', () => {
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const t = installation([
+      {
+        number: 5,
+        body: `Refs: issue 4\n\n${complete(['g5'])}`,
+        record: (at) => ({
+          headSince: iso(at - 60 * MINUTE),
+          since: iso(at - 60 * MINUTE),
+          actions: [
+            {
+              kind: 'ask',
+              at: iso(at - 30 * MINUTE),
+              gates: ['g5'],
+              result: 'refused',
+            },
+          ],
+        }),
+      },
+    ]);
+    const first = t.tick();
+    expect(first.stdout).toMatch(
+      new RegExp(
+        `pr-mover: ${PRODUCT_REPO}#5 has been review-owed for 6\\d min at ${HEAD} with no action left \\(ask:refused\\); the lead is told`,
+      ),
+    );
+    t.tick();
+    const sends = t.read('paseo-sends.log').trim().split('\n');
+    expect(sends).toHaveLength(1);
+    expect(sends[0]).toMatch(
+      new RegExp(
+        `^${LEAD} WATCH: DECISION pr-stalled pr:5 review-owed:${HEAD} 6\\d ask:refused \\| https://github.com/${PRODUCT_REPO}/pull/5 has been review-owed for 6\\d min at ${HEAD.slice(0, 9)}, and the factory has no action left on it \\(tried ask:refused\\): hand it to a seat, rule on it, or hold it\\.`,
+      ),
+    );
+    // No second ask, and the lead's message is counted in the ledger.
+    expect(readReviews(t.home)).toEqual([]);
+    const month = new Date().toISOString().slice(0, 7);
+    expect(
+      t
+        .read(`lead-messages-${month}.jsonl`)
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as unknown),
+    ).toEqual([
+      { at: expect.any(String), via: 'watch', kinds: ['pr-stalled'] },
+    ]);
+    expect(readMoverFile(t.home).file.prs['5']!.actions).toMatchObject([
+      { kind: 'ask', result: 'refused' },
+      { kind: 'stalled', state: 'review-owed', result: 'done' },
+    ]);
+  }, 180_000);
+
+  test('an ask a stopped pass cut off with no review row is lost, and asked again', () => {
+    const t = installation([
+      {
+        number: 5,
+        body: `Refs: issue 4\n\n${complete(['g5'])}`,
+        record: (at) => ({
+          actions: [
+            {
+              kind: 'ask',
+              at: new Date(at - 15 * MINUTE).toISOString(),
+              gates: ['g5'],
+            },
+          ],
+        }),
+      },
+    ]);
+    const tick = t.tick();
+    expect(tick.stdout).toContain(
+      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off with no review row; it is lost and asked again`,
+    );
+    expect(tick.stdout).toContain(
+      `pr-mover: asked the owed review of ${PRODUCT_REPO}#5 at ${HEAD}: done`,
+    );
+    expect(
+      readReviews(t.home).map((row) => [row.number, row.reviewer, row.status]),
+    ).toEqual([[5, 'g5', 'queued']]);
+    expect(readMoverFile(t.home).file.prs['5']).toMatchObject({
+      state: 'in-review',
+      actions: [
+        { kind: 'ask', result: 'lost' },
+        { kind: 'ask', result: 'done' },
+      ],
+    });
+    expect(t.read('paseo-sends.log')).toBe('');
+  }, 180_000);
+
   test("in the factory's own repository it reads Factory CI, and leaves another project's pull request alone", () => {
     // The factory's repository owes both gates on this change.
     const body = `Refs: issue 4\n\n${complete(['g5', 'g6'])}`;

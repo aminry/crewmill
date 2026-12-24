@@ -104,6 +104,14 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // of a ready pull request, pr-mover.ts of a draft): its Self-check lacks
   // more than the head line. Once per head and gate, to its owner.
   'review-self-check': { to: 'owner', everyMin: Infinity, once: true },
+  // A pull request state the mover has no action left on, past twice its
+  // limit (pr-mover.ts): once per head and state, to the lead to decide.
+  'pr-stalled': {
+    to: 'lead',
+    everyMin: Infinity,
+    once: true,
+    prefix: 'DECISION',
+  },
   // Tell the builder when a landing stalled, went red or sits green.
   'train-green-unmerged': { to: 'owner', everyMin: 10 },
   'train-red': { to: 'owner', everyMin: 30 },

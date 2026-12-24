@@ -16,6 +16,13 @@
 // A ready (non-draft) pull request's review is still the review-ready pass's
 // (review-request.ts); this pass records its state and does not act on it.
 // The other states are recorded with their clock for the later build steps.
+// An ask a stopped pass left with no result and no review row is lost, and
+// is made again as a failed one is.
+//
+// stalled: a state the pass acted on, with no action of its own left, that
+// outlives twice its limit (STATE_LIMIT_MIN) and one limit after its last
+// action tells the lead once per head and state, naming the pull request,
+// the state, its age and what was tried (`pr-stalled`, stalledTried below).
 //
 // Facts first, records second: every action is recorded before it is taken,
 // and each also leaves a fact behind (a queued review row, a body with its
@@ -27,6 +34,8 @@ import { checksWait } from './check-request.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
+import { STALLED_LINE } from './pr-mover-lines.ts';
+import { priorityPull } from './priority-labels.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
@@ -62,6 +71,8 @@ import {
 } from './review-request.ts';
 import type { Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
+import { pullHeldByDecision } from './task-idle.ts';
+import { issuesNamedBy } from './task-runner.ts';
 
 /** The states of the design's table, and `working` for a head that is its owner's with nothing due. */
 export const MOVER_STATES = [
@@ -90,17 +101,50 @@ export const ASK_RETRY_MS = 10 * 60_000;
 export const ASK_ATTEMPTS = 3;
 /** At most this many pull requests are read from GitHub in one pass. */
 export const MOVER_READS = 10;
-/** The passes and the hours the file keeps, for the request measurement (rule 4). */
+/**
+ * How long a state may last on a head before its action is due, in minutes,
+ * for a normal and a priority pull request (the design's table). The two the
+ * table gives no wait act at once, and are measured for the stalled report
+ * from the wait before the action: `review-owed` from the settle time (rule
+ * 2), `review-blocked` from the time its owner has for a fix, as `changes`.
+ * A state with no limit (held, queued, working) never stalls here.
+ */
+export const STATE_LIMIT_MIN = {
+  'draft-red': { normal: 60, priority: 20 },
+  'review-owed': { normal: SETTLE_MS / 60_000, priority: SETTLE_MS / 60_000 },
+  'review-blocked': { normal: 30, priority: 15 },
+  'in-review': { normal: 45, priority: 20 },
+  changes: { normal: 30, priority: 15 },
+  'approved-dirty': { normal: 15, priority: 10 },
+  'approved-waiting': { normal: 15, priority: 5 },
+} as const satisfies Partial<
+  Record<MoverState, { normal: number; priority: number }>
+>;
+/** The passes, and the hours (a week and a day) the file keeps, for the request measurement (rule 4). */
 const PASSES_KEPT = 100;
-const HOURS_KEPT = 48;
+export const HOURS_KEPT = 8 * 24;
 
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
 const DONE = new Set(['landed', 'closed']);
 
-export type ActionKind = 'ask' | 'head-line' | 'tell';
-export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed';
+export type ActionKind = 'ask' | 'head-line' | 'tell' | 'stalled';
+export const ACTION_KINDS: readonly ActionKind[] = [
+  'ask',
+  'head-line',
+  'tell',
+  'stalled',
+];
+/** `lost`: an ask a stopped pass left with no result and no review row. */
+export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed' | 'lost';
+const ACTION_RESULTS: readonly ActionResult[] = [
+  'done',
+  'refused',
+  'error',
+  'none-owed',
+  'lost',
+];
 
 export interface MoverAction {
   kind: ActionKind;
@@ -109,8 +153,13 @@ export interface MoverAction {
   result?: ActionResult;
   /** The gates it was for. */
   gates?: Reviewer[];
-  /** A `tell`'s watch lines, sent again each pass while the head is blocked. */
+  /**
+   * A `tell`'s or `stalled`'s watch lines, given to the routes again each
+   * pass while the state lasts on this head (the routes send each once).
+   */
   lines?: string[];
+  /** The state a `stalled` report was for. */
+  state?: MoverState;
 }
 
 export interface MoverRecord {
@@ -140,12 +189,19 @@ export interface MoverPassLog {
   actions: number;
 }
 
+/** One UTC hour of passes: their GitHub requests, and their actions by kind. */
+export interface MoverHour {
+  passes: number;
+  requests: number;
+  actions?: Partial<Record<ActionKind, number>>;
+}
+
 export interface MoverFile {
   v: 1;
   prs: Record<string, MoverRecord>;
   passes: MoverPassLog[];
-  /** GitHub requests per UTC hour (`2026-12-24T18`), with the passes that made them. */
-  hours: Record<string, { passes: number; requests: number }>;
+  /** The passes per UTC hour (`2026-12-24T18`), for a week and a day. */
+  hours: Record<string, MoverHour>;
 }
 
 const moverFile = (paths: Pick<Paths, 'root'>) =>
@@ -161,27 +217,26 @@ const gateList = (value: unknown): Reviewer[] | undefined =>
 
 function readAction(raw: unknown): MoverAction | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
-  const { kind, at, result, gates, lines } = raw as Record<string, unknown>;
-  if (
-    (kind !== 'ask' && kind !== 'head-line' && kind !== 'tell') ||
-    !isoTime(at)
-  )
+  const { kind, at, result, gates, lines, state } = raw as Record<
+    string,
+    unknown
+  >;
+  if (!ACTION_KINDS.includes(kind as ActionKind) || !isoTime(at))
     return undefined;
-  const action: MoverAction = { kind, at };
-  if (
-    result === 'done' ||
-    result === 'refused' ||
-    result === 'error' ||
-    result === 'none-owed'
-  )
-    action.result = result;
+  const action: MoverAction = { kind: kind as ActionKind, at };
+  if (ACTION_RESULTS.includes(result as ActionResult))
+    action.result = result as ActionResult;
   const listed = gateList(gates);
   if (listed) action.gates = listed;
+  if (kind === 'stalled') {
+    // A stalled report names the state it was for, or it is no report.
+    if (!MOVER_STATES.includes(state as MoverState)) return undefined;
+    action.state = state as MoverState;
+  }
+  const pattern = kind === 'stalled' ? STALLED_LINE : SELF_CHECK_LINE;
   if (
     Array.isArray(lines) &&
-    lines.every(
-      (line) => typeof line === 'string' && SELF_CHECK_LINE.test(line),
-    )
+    lines.every((line) => typeof line === 'string' && pattern.test(line))
   )
     action.lines = lines as string[];
   return action;
@@ -222,14 +277,19 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
   if (typeof entry.skip === 'string' && /^[a-z-]{1,40}$/.test(entry.skip))
     record.skip = entry.skip;
-  // A tell line names its own pull request and head, or it is dropped.
+  // A line names its own pull request and head (and a stalled report its
+  // own state), or it is dropped.
   for (const action of record.actions)
     if (action.lines)
-      action.lines = action.lines.filter(
-        (line) =>
-          line.startsWith(`ACTION review-self-check pr:${number} `) &&
-          line.includes(`:${head} `),
-      );
+      action.lines = action.lines.filter((line) => {
+        const [, kind, subject, tag] = line.split(' ');
+        return (
+          subject === `pr:${number}` &&
+          (kind === 'pr-stalled'
+            ? tag === `${action.state}:${head}`
+            : tag?.endsWith(`:${head}`))
+        );
+      });
   return record;
 }
 
@@ -282,16 +342,30 @@ export function readMoverFile(paths: Pick<Paths, 'root'>): {
       .slice(-PASSES_KEPT);
   if (raw.hours && typeof raw.hours === 'object')
     for (const [hour, value] of Object.entries(raw.hours)) {
-      const { passes, requests } = (value ?? {}) as Record<string, unknown>;
+      const { passes, requests, actions } = (value ?? {}) as Record<
+        string,
+        unknown
+      >;
       if (
         /^\d{4}-\d{2}-\d{2}T\d{2}$/.test(hour) &&
         Number.isSafeInteger(passes) &&
         Number.isSafeInteger(requests)
-      )
-        file.hours[hour] = {
+      ) {
+        const bucket: MoverHour = {
           passes: passes as number,
           requests: requests as number,
         };
+        if (actions && typeof actions === 'object') {
+          const kinds = Object.entries(actions).filter(
+            ([kind, count]) =>
+              ACTION_KINDS.includes(kind as ActionKind) &&
+              Number.isSafeInteger(count) &&
+              (count as number) > 0,
+          );
+          if (kinds.length) bucket.actions = Object.fromEntries(kinds);
+        }
+        file.hours[hour] = bucket;
+      }
     }
   return { file, damaged };
 }
@@ -412,6 +486,71 @@ function ownerOf(
   return 'none';
 }
 
+/** A state's limit on this pull request, by its labels (STATE_LIMIT_MIN); undefined for a state with none. */
+export function stateLimitMs(
+  state: MoverState,
+  subject: Pick<SubjectState, 'fields'>,
+): number | undefined {
+  const limit = (
+    STATE_LIMIT_MIN as Partial<
+      Record<MoverState, { normal: number; priority: number }>
+    >
+  )[state];
+  if (!limit) return undefined;
+  return (
+    (priorityPull(labelsOf(subject)) ? limit.priority : limit.normal) * 60_000
+  );
+}
+
+/** Whether a failed or lost ask may be made again: fewer than ASK_ATTEMPTS asks on the head. */
+const retryable = (ask: MoverAction | undefined, actions: MoverAction[]) =>
+  (ask?.result === 'error' || ask?.result === 'lost') &&
+  actions.filter((one) => one.kind === 'ask').length < ASK_ATTEMPTS;
+
+/**
+ * What the pass tried on this head in this state, as the stalled line names
+ * it, once it has no action of its own left; undefined while one is left, or
+ * when the state is not the pass's to act on.
+ *
+ * - `review-owed` (a draft): the last ask was refused, none was owed, it was
+ *   made and its review ended with no verdict, or it failed or was lost
+ *   ASK_ATTEMPTS times.
+ * - `review-blocked` (a draft): the owner was told what the Self-check lacks,
+ *   and no ask is left to make again; the pass only reads the body after
+ *   that.
+ *
+ * Every other state's action is another pass's or a later build step's: the
+ * review-ready pass asks a ready pull request's review, the review-queued
+ * notice tells the lead of a stuck review (`in-review`), and the pass has no
+ * action yet on `draft-red`, `changes` or the approved states, so it tried
+ * nothing and has nothing to report.
+ */
+export function stalledTried(
+  record: Pick<MoverRecord, 'state' | 'actions' | 'skip'>,
+  draft: boolean,
+): string | undefined {
+  if (!draft || record.skip !== undefined) return undefined;
+  const { actions } = record;
+  const ask = lastOf(actions, 'ask');
+  // An ask under way, or one to be made again, is an action left.
+  if (ask && (!ask.result || retryable(ask, actions))) return undefined;
+  if (record.state === 'review-owed') {
+    if (!ask) return undefined;
+  } else if (record.state === 'review-blocked') {
+    if (!lastOf(actions, 'tell')) return undefined;
+  } else return undefined;
+  const counts = new Map<string, number>();
+  for (const one of actions)
+    if (one.kind !== 'stalled') {
+      const key = `${one.kind}:${one.result ?? 'none'}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  return [...counts]
+    .slice(0, 8)
+    .map(([key, count]) => (count > 1 ? `${key}(${count})` : key))
+    .join(',');
+}
+
 /** What asking the owed reviews returned: `crewmill review`'s code and output. */
 export interface AskResult {
   code: number;
@@ -502,6 +641,7 @@ function pass(deps: MoverDeps): string[] {
   const shared = sharedRepository();
   let reads = 0;
   let actions = 0;
+  const kinds: Partial<Record<ActionKind, number>> = {};
   const open = new Set<string>();
 
   const subjects = Object.entries(deps.state.subjects)
@@ -554,7 +694,9 @@ function pass(deps: MoverDeps): string[] {
           checks: checks(),
           told:
             tellAction() !== undefined &&
-            (ask === undefined || ask.result === 'error'),
+            (ask === undefined ||
+              ask.result === 'error' ||
+              ask.result === 'lost'),
         },
         policy,
       );
@@ -567,6 +709,7 @@ function pass(deps: MoverDeps): string[] {
     const remember = (action: MoverAction) => {
       record.actions.push(action);
       actions += 1;
+      kinds[action.kind] = (kinds[action.kind] ?? 0) + 1;
       save();
       return action;
     };
@@ -629,11 +772,29 @@ function pass(deps: MoverDeps): string[] {
     const act = () => {
       if (!green()) return;
       const asked = lastAsk();
+      // An ask with no result was cut off by a stopped pass (this one holds
+      // the lock). With a review row for its head it reached the queue;
+      // with none it is lost, and made again as a failed one is.
+      if (asked && asked.result === undefined) {
+        const queued = rows.some(
+          (row) =>
+            row.repo === PRODUCT_REPO &&
+            row.number === pr &&
+            row.head === head &&
+            !row.proofPlan &&
+            (asked.gates ?? []).includes(row.reviewer),
+        );
+        asked.result = queued ? 'done' : 'lost';
+        save();
+        deps.out(
+          queued
+            ? `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off after its review row was queued; it is done`
+            : `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off with no review row; it is lost and asked again`,
+        );
+      }
       if (
         asked &&
-        (asked.result !== 'error' ||
-          record.actions.filter((one) => one.kind === 'ask').length >=
-            ASK_ATTEMPTS ||
+        (!retryable(asked, record.actions) ||
           now - Date.parse(asked.at) < ASK_RETRY_MS)
       )
         return;
@@ -736,6 +897,53 @@ function pass(deps: MoverDeps): string[] {
       );
     };
 
+    /**
+     * The stalled report: a state the pass has no action left on, past
+     * twice its limit and one limit after the last action, tells the lead
+     * once per head and state. A pull request a recorded decision or a lead
+     * hand-off holds is the lead's already.
+     */
+    const stall = () => {
+      const reported = record.actions.find(
+        (one) => one.kind === 'stalled' && one.state === record.state,
+      );
+      if (reported) {
+        lines.push(...(reported.lines ?? []));
+        return;
+      }
+      const limit = stateLimitMs(record.state, subject);
+      if (limit === undefined) return;
+      const age = now - Date.parse(record.since);
+      const last = record.actions.at(-1);
+      if (
+        age < 2 * limit ||
+        (last !== undefined && now - Date.parse(last.at) < limit)
+      )
+        return;
+      const tried = stalledTried(record, subject.fields.draft === true);
+      if (tried === undefined) return;
+      const issues = new Set(
+        issuesNamedBy(subject).filter(
+          (id) => deps.state.subjects[`issue:${id}`]?.state === 'open',
+        ),
+      );
+      if (pullHeldByDecision(PRODUCT_REPO, pr, issues, deps.state)) return;
+      const minutes = Math.floor(age / 60_000);
+      const line = `ACTION pr-stalled pr:${number} ${record.state}:${head} ${minutes} ${tried}`;
+      if (!STALLED_LINE.test(line)) return;
+      remember({
+        kind: 'stalled',
+        at,
+        state: record.state,
+        result: 'done',
+        lines: [line],
+      });
+      lines.push(line);
+      deps.out(
+        `pr-mover: ${PRODUCT_REPO}#${number} has been ${record.state} for ${minutes} min at ${head} with no action left (${tried}); the lead is told`,
+      );
+    };
+
     derive();
     // Build step 1 acts only on a draft: a ready pull request's review is the
     // review-ready pass's (review-request.ts).
@@ -751,6 +959,7 @@ function pass(deps: MoverDeps): string[] {
     }
     if (record.state === 'review-blocked')
       lines.push(...(tellAction()?.lines ?? []));
+    stall();
   }
 
   for (const number of Object.keys(file.prs))
@@ -763,6 +972,8 @@ function pass(deps: MoverDeps): string[] {
   const bucket = (file.hours[hour] ??= { passes: 0, requests: 0 });
   bucket.passes += 1;
   bucket.requests += requests;
+  for (const [kind, count] of Object.entries(kinds) as [ActionKind, number][])
+    (bucket.actions ??= {})[kind] = (bucket.actions[kind] ?? 0) + count;
   file.hours = Object.fromEntries(
     Object.entries(file.hours)
       .sort(([a], [b]) => a.localeCompare(b))
