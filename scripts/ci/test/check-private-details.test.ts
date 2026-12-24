@@ -60,12 +60,14 @@ test('flags synthetic representatives for private details and accepts public exa
     'aminry@users.noreply.github.com',
     '41898282+github-actions[bot]@users.noreply.github.com',
     'Committer <noreply@github.com>',
+    'Mergify <commit-signer@mergify.com>',
   ])
     assert.deepEqual(privateDetails(value), [], value);
   for (const value of [
     ['person@users', 'noreply', 'github', 'com', 'evil', 'org'].join('.'),
     ['other@github', 'com'].join('.'),
     ['a.b@users', 'noreply', 'github', 'com'].join('.'),
+    ['someone@mergify', 'com'].join('.'),
   ])
     assert.deepEqual(privateDetails(value), ['personal email'], value);
   assert.deepEqual(
