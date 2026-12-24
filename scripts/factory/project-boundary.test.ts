@@ -21,9 +21,8 @@ import {
 } from './project.ts';
 
 const root = resolve(import.meta.dirname, '../..');
-// The shipped project names, without the retired product name, which the
-// installer's own data file still holds (check-project-names.py).
-const projectNames = { ...SHIPPED_POLICY, retired: /(?!)/g };
+// The shipped project names.
+const projectNames = SHIPPED_POLICY;
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(

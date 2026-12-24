@@ -19,7 +19,7 @@ The file declares:
 - **Usage limits and runner hosts**: the session and weekly percentages and account windows, and the CI hosts and pool labels the watchers know.
 - **Staging reset recipes**: the database, the counters the factory may reset and the keys it must never touch.
 - **CI job and step names** (`product.ci`): the jobs that only report others, the jobs whose end says nothing, the steps of a cancelled merge-queue attempt that only propagate their producers, the jobs and steps the safety net reads a queue run's lanes from, the job and step whose log lists a full run's failing specs, and the extra inputs of its full-run dispatch.
-  Each field is optional, and its description in the schema says what the factory does without it; the factory's CI readers switch to these settings in a later change, so a project lands its values first.
+  The factory's code names no job or step of a project's CI; each field is optional, and its description in the schema says what the factory does without it.
 - **Operations hooks**: the project's own commands, below.
 
 Projects without deployments can omit `product.health`, `product.databases`, `product.workflows.staging`, `product.workflows.productionSmoke` and `resetRecipes`.
@@ -57,6 +57,8 @@ The hook runner first checks that the checkout is on the reviewed history that s
 - `ops.queueGate`: an optional hook that runs, before queueing, the lanes that otherwise run only in the merge queue; see [Landing](../concepts/landing.md#the-queue-gate).
 - `ops.testAreas`: an optional `test-areas` hook that maps failing test files, unread jobs and issue labels to areas for main-health start pauses.
   See the [test areas contract](../../scripts/factory/contract/README.md#test-areas-v1).
+- `ops.fullRunReport`: an optional `full-run-report` hook that prints a full run's per-test report from the project's own storage, given the run ID; main health reads the run's artifact only when the hook fails, and says `report unreadable` when neither gives one.
+  See the [full run report contract](../../scripts/factory/contract/README.md#full-run-report-v1).
 
 A change that requires a new project command or output lands in the project first, then in the factory.
 An optional output can be introduced by the factory before a project starts publishing it.
@@ -92,7 +94,11 @@ With `kind: dispatch` it dispatches the named workflow on the head branch with t
 The command records the head it asked for in the factory's state and refuses a head already requested, unless a check never ran on it past the grace, when it asks again.
 It then waits up to `graceSeconds` for every `alsoRequired` and requested check to have a run on that head (a skipped or cancelled run does not count), and says which are missing if one never runs, or that it could not read them.
 
-The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, since a check run created or finished later moves no timestamp.
+The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, and any head while they are pending, since a check run created or finished later moves no timestamp.
+A requested check with no run yet counts as running while the run holding the `alsoRequired` check is still pending, since on GitHub Actions a final gate job with `needs:` gets its check run only once its upstream jobs finish.
+Once that run completed, a requested check that never appeared is missing.
+A head on which every check in `checks` passed and no `alsoRequired` check is missing needs no request of its own, so a clean merge of the base branch that reuses a green result is not sent back for one.
+The head's check notice waits for the same result: on a workflow whose push run and requested run report through one gate job, the push run's green is not the head's green.
 
 Until the head has a request and every check in `checks` passed, no review is queued for it: the factory queues none, and `crewmill review` refuses a builder's request, naming what the head waits on (the lead may still ask, and is told).
 A green ready head with no request is its owner's next step, not a wait on CI: `crewmill status` shows `checks not requested`, and the owner is nudged once per head after the hand-off wait for a CHANGES verdict (30 minutes, 15 for a priority pull request); a draft is not nudged while its builder works.

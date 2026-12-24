@@ -1,6 +1,8 @@
 // Reading what a pull request changed, for its review tier (review-tier.ts).
-// The tier is computed from GitHub's file list of the head, so the collector,
-// the review request and the replay all see the same patches.
+// A whole pull request's tier is computed from GitHub's file list of the
+// head, so the collector, the review request and the replay all see the same
+// patches. A delta review's tier is computed from the delta's own diff, read
+// with git (review-delta.ts), so it judges only the change since the approval.
 import { guardedConfig, guardedPaths } from './project-input.ts';
 import { FACTORY, PRODUCT, PRODUCT_REPO, REVIEW_POLICY } from './project.ts';
 import {
@@ -8,9 +10,11 @@ import {
   REVIEW_GATE_FILE_LIMIT,
   type CompiledReviewPolicy,
 } from './review-policy.ts';
+import type { OwnChange } from './review-delta.ts';
 import { labelsNeedG6 } from './review-facts.ts';
 import {
   classifyFiles,
+  parseGitDiff,
   raiseTier,
   tierOfLabels,
   withLabelRule,
@@ -73,12 +77,13 @@ export function readTierFiles(
 /**
  * Whether the repository's own path rule guards one of the paths: the active
  * `review.policy` when explicitly configured, otherwise the product's
- * `guardedPaths` command or the factory's non-exempt files.
+ * `guardedPaths` command or the factory's non-exempt files. Without a head,
+ * the product's single-file project-file shortcut cannot lower the answer.
  */
 export function guardedPathOf(
   repo: string,
   files: readonly TierFile[],
-  head: string,
+  head: string | undefined,
   policy: CompiledReviewPolicy = REVIEW_POLICY,
   checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
   checkGuardedConfig: (head?: string) => boolean = guardedConfig,
@@ -150,13 +155,62 @@ export function readFilesTier(
       guardedConfig,
       defaultBase,
     ),
+    policy.isDeclarationPath,
   );
+}
+
+/**
+ * A delta review's tier: the tier of the change since the approved head
+ * `from` (review-delta.ts), judged on its own files and lines and the labels,
+ * and never raised by the whole pull request's. Undefined when the delta's
+ * diff could not be read, or names a file the delta's paths do not, so the
+ * caller keeps the whole pull request's tier. No head reaches the path rule,
+ * as in the delta scope's own check (review-scope.ts): the single-file
+ * project-file shortcut never lowers it, and a hook error guards.
+ */
+export function tierOfDelta(
+  repo: string,
+  change: OwnChange,
+  from: string,
+  head: string,
+  labels: readonly string[],
+  policy: CompiledReviewPolicy = REVIEW_POLICY,
+  checkGuarded: (files: string[], head?: string) => boolean = guardedPaths,
+): StoredTier | undefined {
+  if (change.diff === undefined) return undefined;
+  const files = parseGitDiff(change.diff);
+  const paths = new Set(change.paths);
+  if (
+    files.some(
+      ({ filename, previousFilename }) =>
+        !paths.has(filename) ||
+        (previousFilename !== undefined && !paths.has(previousFilename)),
+    )
+  )
+    return undefined;
+  // A hook error guards, so it fails closed and never fails the request or
+  // the session start that asks.
+  let guarded: boolean;
+  try {
+    guarded = guardedPathOf(repo, files, undefined, policy, checkGuarded);
+  } catch {
+    guarded = true;
+  }
+  return {
+    ...withLabelRule(
+      classifyFiles(files, guarded, policy.isDeclarationPath),
+      labelsNeedG6(labels),
+    ),
+    head,
+    from,
+  };
 }
 
 /**
  * The tier of a head, never below an earlier tier of the same pull request.
  * When the head cannot be read, or `readFiles` is false, the earlier tier
- * stands, or there is none; a label that asks for G6 is deep either way.
+ * stands, or there is none; a label that asks for G6 is deep either way. An
+ * earlier delta review's tier judged only its delta, so it is left out.
  */
 export function tierForHead(
   run: Runner,
@@ -170,7 +224,8 @@ export function tierForHead(
 ): StoredTier | undefined {
   let highest: StoredTier | undefined;
   for (const one of earlier)
-    if (one && (!highest || one.tier > highest.tier)) highest = one;
+    if (one && one.from === undefined && (!highest || one.tier > highest.tier))
+      highest = one;
   if (readFiles)
     try {
       return raiseTier(highest, {

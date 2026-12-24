@@ -228,7 +228,7 @@ When upgrading from a head-only merge-failure receipt, the current exact owner r
 
 In a project with `checks.request` ([Requested checks](../../docs/guides/project-file.md#requested-checks)), run `crewmill-task request-checks pr:<number>` from the session that owns the pull request (its owner marker), whatever its role, once per review round, after the local checks.
 It refuses uncommitted work, a local `HEAD` that is not the pull request's head, a pull request this session does not own, and a head it already asked for, unless a check never ran on that head past the grace.
-Otherwise it asks for the checks on the exact head (the label removed if on and added again, or the workflow dispatched), records the head and the time on `pr:<number>`, and then waits up to the grace for the `alsoRequired` and requested checks: it exits 1 naming any that never ran (`required checks missing on head <sha>`), and the factory reports that pull request as stalled to its owner; it says so instead when it could not read the checks.
+Otherwise it asks for the checks on the exact head (the label removed if on and added again, or the workflow dispatched), records the head and the time on `pr:<number>`, and then waits up to the grace for the `alsoRequired` and requested checks, a requested one with no run yet counted while the run holding the `alsoRequired` check is pending: it exits 1 naming any that never ran (`required checks missing on head <sha>`), and the factory reports that pull request as stalled to its owner; it says so instead when it could not read the checks.
 Until the requested checks passed, `crewmill review` refuses a builder's request for that head.
 
 ### Wait for the pull request checks
@@ -238,6 +238,11 @@ The watch tick reads the product's `draft-checks.yml` workflow and the factory's
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
 The notice follows a fresh read of the PR and a check that the workflow ran on that head.
+In a project with `checks.request`, a `draft-checks.yml` run that lists a requested check (a job of that name, the caller of a skipped called workflow, or a skipped matrix job under its bare name or name template) is green only when each requested check it lists passed in it.
+So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no green notice and leaves the head watched: the requested run's green or red result sends the notice, and only that green makes the head read green for the review-ready pass.
+A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
+With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
+Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
 When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
 The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
@@ -295,6 +300,21 @@ For a product pull request targeting the default base branch under an explicit `
 The refusal also names the same command without `--as`, which asks only the gates that still owe a verdict on the head: the next step when the named gate is carried and another one owes.
 Any other gate the policy requires is added when it has neither a verdict on the head nor a carried approval (under the legacy default, asking G6 also asks G5 with it).
 The existing watch route can also enqueue an overdue review on a ready product PR.
+
+#### Delta reviews
+
+When a gate is asked for a head after it approved an earlier head of the same pull request, and that approval does not carry, the review covers only the change since the approved head (`review-scope.ts`).
+The approved head is the gate's latest `APPROVE` on the pull request; a later `CHANGES` leaves it standing as the delta's start, and a `WITHDRAWN` verdict drops it.
+The delta is the pull request's own change since the approved head, read with git from the commits themselves, not through GitHub's compare API (`review-delta.ts`).
+The factory fetches the approved head, the new head and the base, without their blobs, into a disposable bare repository in the scratch root, merges the approved head with the new head's merge base with the base as `git merge` would (`git merge-tree`), and takes what the new head changes against that merge.
+That is the comparison `git range-diff` draws between two versions of a branch, made on trees: a merge of the base that changes nothing of the pull request's own reproduces the new head and gives an empty delta however many files the base brought in, and so does a rebase onto a newer base.
+A path the merge conflicted on is in the delta with how the builder resolved it, even when the resolution kept one side whole.
+The review is a full one instead, with the reason on its row, when the delta touches a path the review policy puts in a risk tier for that gate, a script-read Markdown path or a path with a `..` segment, when the change cannot be read locally (the approved head can no longer be fetched after a force push, a commit or the merge cannot be read, or the paths are too many or too long to keep), for a fork's head, or when the policy turns delta reviews off for the gate.
+`crewmill review` prints the scope of each request it records, for example `(delta review of the change since <sha>, 2 paths)` or `(full review, not a delta from <sha>: <reason>)`, and the session start decides it again from the verdicts as they stand then.
+The reviewer's prompt names both heads and the merge base, gives the delta's paths, its conflicted paths and its diff, lists the checklist items for those paths, points at the earlier approval as context, and gives the commands to read the delta again in a scratch clone and to read the whole pull request.
+A delta verdict is an ordinary verdict on the new head: the merge job, carry and the review gates read it as any other.
+For a product's G6 the paths its `guarded-paths` hook guards are a risk tier too, under the legacy rule and under `review.policy.guardedPathsFloor`, since those are what make G6 owed there: a delta the hook guards, or a hook error, gives a full G6 review, and so does a pull request labelled for G6.
+The review policy sets risk tiers and the switch: `risk: [<gate>, ...]` on a class makes its paths a risk tier for those gates, `defaultRisk: [<gate>, ...]` does the same for paths no class matches, and `delta: { <gate>: false }` turns delta reviews off for a gate (a gate left out has them on).
 
 #### Self-check before a final review
 
@@ -356,7 +376,8 @@ Requests without a reason reuse the latest request, and repeated reasons or requ
 If a session ends without a verdict, repeat its request: a manual request replaces a failed one at once, before its workspace is archived, and keeps the reason of the re-review it replaces, even on a head whose approval is carried.
 A failed session that posted its comment is not replaced, because the verdict stands, except a product G6 approval, whose label may be missing.
 `--again` counts a failed session as a review only for a verdict it posted.
-`crewmill status` shows the active count against each role's limit, the queued count, each queued request's place and why it waits (per-role slots full, installation session cap reached, or no provider account room), and when the next dispatch pass is.
+`crewmill status` shows the active count against each role's limit, the queued count, each queued request's place and why it waits (per-role slots full, installation session cap reached, or no provider account room), the reviews each role's sessions are doing (`G6 reviewing: <repo>#<pr> (...)`), and when the next dispatch pass is.
+Each queued or running review says whether it is a delta review (`delta from <sha>`) or a full one (`full`); a request queued by a pass that reads nothing from GitHub shows `scope at start` until its session starts.
 `Next review dispatch: STUCK` means neither the review job nor the recycle pass has run.
 Queued reviews start in the order they were asked, except that a product pull request's labels move it ahead: release-critical first, then train-priority, as issue claims are ranked; `crewmill status` lists them in that start order, and an unreadable fold leaves them in asked order.
 
@@ -385,10 +406,18 @@ The tiers and their rules are in `review-tier.ts`:
 
 "Assertions weakened" is any of: more assertion lines removed than added in test files; 5 or more assertion lines removed; a `.skip`, `.only` or `.fixme` added to a test file; a line with `tolerance`, `threshold`, `retries`, `budget`, `cap` or `maxDiffPixels` added or removed in a file that is not Markdown (any changed line of a file named for budgets, thresholds, tolerances or caps).
 A file whose patch GitHub leaves out (binary or very large) counts for its size only.
+A project can set `review.policy.declarationPaths` to glob patterns (Node's `path.posix.matchesGlob`, relative, with no `.` or `..` part and none that matches every path) for paths whose files are per-change declarations: a file a pull request adds there as its own, such as a budget it declares for the project's own checks to police.
+A file there (and, when renamed, at its old name too) counts as a limit changed only by the lines it removes, so a new declaration file, or a declaration added to one, is not a weakened limit, while an edited or removed limit line, or a removed declaration file, still is.
+Without the setting no path is a declaration path and the rule is as above.
 The reasons list what made the tier, in words and counts, never in file names.
 
 A tier only goes up while a PR lives: a smaller later head keeps the earlier tier, with the reasons and the head that set it.
 The tier is read from the PR's own file list, so it needs only the head and its labels.
+
+A [delta review](#delta-reviews)'s tier is judged on the delta instead: the files and lines of its diff, the path rule over the delta's paths (with no head, so the single-file project-file shortcut never lowers it) and the labels (`tierOfDelta` in `review-tier-read.ts`).
+It is recorded with `from`, the approved head the delta starts at, and neither raises nor is raised by the whole PR's tier, so a later delta with no limit change is not deep because an earlier head changed a limit.
+`crewmill review` records it for a gate whose request is a delta review, and the session start, which decides the scope again, records the tier of the scope it gives: the delta's own for a delta review, and the whole PR's when the row held a delta's tier but the review is a full one or a delta from another head.
+A delta whose diff could not be read keeps the whole PR's tier.
 
 - The `review-tier` collector (`collectors/review-tier.ts`) records `reviewTier` (`tier`, `reasons`, `head`) on each open `pr:` subject.
   It reads a head's files once, at most 8 new heads a pass, keeps them in `review-tier-cache.json`, and applies the labels on every pass, so a label raises the tier with no further read.
@@ -396,7 +425,7 @@ The tier is read from the PR's own file list, so it needs only the head and its 
   A head it cannot read is tried again after 15 minutes and shows on every pass, retry wait included, in the collector's heartbeat as `review tier: N of M open heads have no tier (their reads failed)`; a G6 label alone still makes the PR deep.
   A head that moved is read again next pass, behind the heads never read.
   A PR in a train keeps its cache and is not read.
-- Every review row in `review-sessions.json` carries `tier`, the highest tier the PR had when the request was made (from its files, its labels, earlier rows and the ledger).
+- Every review row in `review-sessions.json` carries `tier`: for a full review the highest tier the PR had when the request was made (from its files, its labels, earlier full-review rows and the ledger), and for a delta review the delta's own.
   A request that makes no new row reads no tier, and one is never held back by a tier it could not read, and the overdue-review pass of `crewmill watch --notify` records the ledger's tier with no file read.
 - `crewmill cost reviews` ends with product PR review sessions (the factory repository's own are left out) and landed product PRs by tier.
 - `crewmill review-tier replay <first UTC day> <last UTC day> [--write <file>]` runs the rules over the PRs merged into main in those days, from the product checkout's history and one `gh pr list` read, and prints the shares.
@@ -404,6 +433,7 @@ The tier is read from the PR's own file list, so it needs only the head and its 
   A change to what counts as an assertion, a skip or a limit line needs the replay run again and the fixture rewritten; a change to a threshold or to how the facts combine only needs the test's shares checked.
 
 Bump `REVIEW_TIER_RULE` in `collectors/review-tier.ts` when a rule changes, so each open head is read again once.
+The cache is also keyed by the review policy, so a change to it, `declarationPaths` included, reads each open head again once with no bump.
 
 ### Escapes per landed pull request
 
@@ -547,7 +577,9 @@ An issue with a live claim stays with its claimant.
 The task runner's start prompt for a fresh session on such an issue says the same, so the session adopts the pull request and continues it instead of opening another.
 The collector never folds in a factory pull request, so while the factory repository's pull requests name the product's issues (`landing.issueRepo`), `claim` and `next` read its open pull requests for every builder claim, not only when the collected state gives a reason: once a claim was released, `claim` used to take the issue silently past its open factory pull request.
 A factory pull request that names the issue is then either refused (its owner is listed, it is on `hold`, or its branch names no builder slot) or named for adoption; `claim` refuses an issue whose pull requests it cannot read, and `next` passes over it.
-The task runner reads the same list, once per pass, before it starts a fresh session: it does not start an issue such a pull request holds (`not started: <slot>: issue <n> has an open pull request owned by another session`), waits a tick when it cannot read the list, and otherwise names the one to adopt in the start prompt as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
+The task runner reads the same lists, the product's and the factory's open pull requests once each per pass, before it starts a fresh session, and judges them by the one rule `claim` uses (`openPullNames`), so a start never goes to an issue its claim would refuse.
+Under that rule a pull request holds an issue that its `Refs:`, `Fixes:` or `Part of` lines, its branch, its proof block's criteria or a closing keyword into the product's base (`Closes #<n>`) name, whatever issue its own session works under, and a fork's or another project's pull request that names it always holds it.
+The task runner does not start an issue such a pull request holds (`not started: <slot>: issue <n> has an open pull request owned by another session`) and gives the slot its next ready issue, waits a tick when it cannot read a list, and otherwise names the one to adopt in the start prompt (`crewmill-task adopt pr:<n>` or `factory-pr:<n>`).
 A pull request whose marker names a session Paseo no longer lists (archived) counts as having no owner at claim time: `claim` takes its issue and prints `pr:<n> names an archived session as its owner: run crewmill-task adopt pr:<n>`.
 A closed session Paseo still lists usually keeps its pull request, since recycle may revive it for the pull request's activity (`adopt` alone may still take it over).
 `CHANGES` or a Mergify dequeue for a gone owner records a pending adoption on the verified pull request head, and releases any claim on its linked open issues held by that exact session (issue 469).
@@ -1157,11 +1189,11 @@ The routed watch starts full CI on the normal pool once `mainSafety.dueMinutes` 
 With no landing after the latest full run, no new run is dispatched.
 A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag can stand as the latest full run for its commit, so the safety net does not test that commit again, only when all of these hold (process review 2026-12-22 pm, recommendation 3):
 its commit is in the base's first-parent history at or after the newest commit a safety net tested, so an older commit that passes late outranks nothing;
-and it passed every lane the newest green safety net passed (job names without their shard suffix, from both whole job lists), since a release dispatch can skip a lane the safety net runs, such as `checks-real-stack` without `real-stack=true`.
+and it passed every lane the newest green safety net passed (job names without their shard suffix, from both whole job lists), since a release dispatch can skip a lane the safety net runs, such as a lane that runs only with an input of `product.ci.fullRunInputs`.
 A red, cancelled or running release run counts nothing, an unreadable list or job list counts nothing, and a release run never cancels a running safety net.
 A due safety net waits while a release window is open (above), a release run (with a merge-freeze probe configured) or a nightly (`Nightly full CI`, dispatched or scheduled) is active on the configured CI workflow; a replay does not wait for a nightly.
 It also waits while a run of that workflow on the base, from a push or a dispatch, is queued or in progress for the commit it would test, so it never starts a second full run of the same commit.
-A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` and `real-stack` inputs has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
+A project whose CI workflow on the base branch declares no `workflow_dispatch` trigger with the `mainSafetyNet` input and every input of `product.ci.fullRunInputs` has no safety net: its push CI is taken to run the whole suite, and the job makes no GitHub call.
 A project can set `mainSafety` (`dueMinutes`, `dueLandings`, `revert`) in `.factory/project.yml`, and the lead or owner can override those knobs through `crewmill config apply`.
 A project can also declare `mainSafety.suiteRoots`: for each known suite (`worker`, `web`, `shared`, `program`, `helpers`, `smoke`, `stack`, `browser`, `e2e`), a list of repository-relative folders ending in `/` that its test files must sit under. A declared suite replaces that suite's default roots, and only `.factory/project.yml` sets them, not `config apply`.
 Any other name (lower case letters, digits and `-`, up to 40 characters, at most 30 suites in all) adds a suite of the project's own, such as the same tests replayed in a second environment, with roots checked the same way.
@@ -1226,7 +1258,26 @@ A run is green only when it succeeded and its evidence job did, so a skipped dup
 A green release `Full CI` dispatch on a `release/*` branch or a `release-*` tag is also read, as a `release` run for its commit, by the same rule as the safety net's: its commit in the base's first-parent history (`git rev-list --first-parent`) at or after the newest commit any other listed full run tested, and every lane the newest green safety net passed.
 That costs one more Actions read a tick, one git call, and two job-list reads per candidate.
 A red, cancelled or running release run is not read, so it neither turns main red nor clears it, and anything unreadable counts nothing.
-Failed browser tests come from the run's `full-run-test-report` artifact (`full-run-tests.json`), test by test; a pass on retry is not a failure.
+Failed browser tests come from the run's per-test report, test by test; a pass on retry is not a failure.
+A project that keeps the report in its own storage declares a reader for it, the [`full-run-report` hook](contract/README.md#full-run-report-v1):
+
+```yaml
+ops:
+  fullRunReport:
+    id: full-run-report
+    source: product
+    entrypoint: scripts/ops/full-run-report.mjs # prints the report of the run ID it is given
+```
+
+Main health runs the reader with the run ID first, and reads the run's `full-run-test-report` artifact (`full-run-tests.json`) only when the reader fails or prints something that is not this run's report (not a report, or one whose `runId`, `sha` or `attempt` is another run's or an earlier attempt's), so a report is read even when its artifact upload failed (for example on a full artifact storage quota).
+Without the reader the artifact is the only source, as before.
+The reader runs from the reviewed product checkout with the installation's environment and the run ID as its only argument, never with input from a pull request, for at most 20 seconds a run and 40 seconds a tick, since the routed watch runs the declared probes and main health in one 2-minute tick; after a timeout it is not run again in that tick.
+Its output is checked against the same report format as the artifact's and the same 2 MB limit.
+With the reader declared every full run has a report, so a run that neither source gives one for is `report unreadable`, with the reason in fixed words (such as `reader exited 1; artifact absent`, never the reader's output).
+A failed run then counts as red with what its log and steps show, and its unread jobs are not a coverage gap, so it pauses no starts; a successful run neither clears nor extends a red.
+Either is read again on later ticks for a day.
+The standing issue lists the red ones under "Unreadable reports", and `crewmill status` names the latest run whatever its verdict.
+Main push runs and queue drafts read the artifact alone.
 The reader keeps the tests from available reports even when some jobs did not finish or their evidence is unreadable, and records their unexplained job names.
 Unit suite failures come from the `MAIN_SAFETY_SPECS` line of the evidence job's log, which also stands in for a run without the artifact.
 
@@ -1236,6 +1287,7 @@ Health turns red when any of these holds:
 - more than five distinct unquarantined failed tests since the last green run plus distinct active `main-red` quarantine entries;
 - a budget or coverage step failed;
 - a full run has unexplained job coverage, including an older partial record still missing its job list;
+- a red full run's report is unreadable from the project's reader and the artifact (`report unreadable`);
 - there has been no green full run for 24 hours;
 - a test failed every try on a main push run (`sources.push`);
 - a test failed in the queue drafts of two unrelated pull requests (`sources.queue`).
@@ -1290,6 +1342,7 @@ While red:
 
 The start pause applies only when a budget or coverage check fails, a job's test evidence remains unexplained, or the count of distinct unquarantined failing tests plus distinct active `main-red` quarantine entries exceeds five.
 Unexplained jobs are a coverage gap even when every recorded test failure is quarantined.
+A run whose report is unreadable adds no coverage gap: its budget and coverage steps and the tests its log names still count.
 The optional [`test-areas` hook](contract/README.md#test-areas-v1) maps failing and active `main-red` quarantined test files and unread job names to areas and maps their issue labels to starts, including via path patterns.
 Only tasks whose known areas overlap the affected areas, and tasks with unknown areas, are paused.
 A failed explicit check, an unmapped failing test, an unread job without a complete area mapping, or an absent or unreadable hook gives a whole-project pause.
@@ -1444,6 +1497,11 @@ The idle reminder takes priority when both are due, and the check-in waits durin
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
 The notice also says whether the session is in a turn, idle, closed or gone, and lists its open pull requests with their heads and when they last moved.
 A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
+A final review of a current head that the review runner gave up on after the check-in counts as such a change, since the factory then tells the builder to ask again.
+Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
+A factory pull request that conflicts with its base waits on nothing, since GitHub runs no checks on it.
+Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
+A review that stays queued has no limit or notice of its own, so a review backlog holds the notice as long as it lasts (Refs: issue 56).
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.
 The check-in leaves the session running.

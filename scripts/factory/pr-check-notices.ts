@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import {
   issueCommentsRest,
   openPullsRest,
@@ -11,7 +11,9 @@ import {
 } from './fleet-watchdog.ts';
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
+import type { CheckRequestSettings } from './project-types.ts';
 import {
+  CHECK_REQUEST,
   FACTORY,
   FACTORY_CI,
   PRODUCT,
@@ -167,6 +169,11 @@ interface Delivery {
   reviewWake?: boolean;
   reviewCheckedAt?: number;
   conflictHeads?: string[];
+  /**
+   * The finished runs of this head (`<run id>/<attempt>`) that are green but
+   * for the requested checks they list, so their jobs are not read again.
+   */
+  unrequested?: string[];
   retry?: {
     runId: number;
     waitUntil: number;
@@ -199,6 +206,8 @@ interface Deps {
   ) => boolean | 'absent';
   out: (line: string) => void;
   conflictPaths?: typeof draftConflictPaths;
+  /** The project's `checks.request`, or null for none (default: project.yml). */
+  checkRequest?: CheckRequestSettings | null;
 }
 
 function readDeliveries(file: string): Record<string, Delivery> {
@@ -316,38 +325,140 @@ export function sameWorkflow(
   }
 }
 
+/**
+ * A check request whose runs a watched workflow holds (issue 34): the
+ * requested checks, which a run of that workflow listing one of them must
+ * also pass to be green, and whether the request dispatches this workflow, so
+ * its dispatch runs of the head count beside its pull request runs.
+ */
+interface Requested {
+  checks: readonly string[];
+  dispatched: boolean;
+}
+
+/** The check request that applies to a watched workflow, if any. */
+function requestedOn(
+  config: Repository,
+  settings: CheckRequestSettings | null,
+): Requested | undefined {
+  if (config.repo !== PRODUCT.repo || config.workflow !== draftWorkflow)
+    return undefined;
+  if (!settings?.checks.length) return undefined;
+  return {
+    checks: settings.checks,
+    dispatched:
+      settings.kind === 'dispatch' &&
+      basename(settings.workflow ?? '') === config.workflow,
+  };
+}
+
+/**
+ * Whether a job of a run stands for a requested check: it has the check's
+ * name, or it is the caller of a called workflow (`caller / callee`). A
+ * skipped job also stands for the checks its matrix would have expanded to,
+ * since GitHub lists it once, unexpanded: under its bare name for the default
+ * `name (values)` checks, or under its name template, whose `${{ ... }}`
+ * parts match any text, possibly none. Either form may be the caller of a
+ * called workflow, so each also matches the part of the check before a
+ * ` / `.
+ */
+function standsFor(job: Job, check: string) {
+  const { name } = job;
+  const skipped = job.conclusion === 'skipped';
+  const parts = skipped ? name.split(/\$\{\{.*?\}\}/) : [];
+  const stands = (text: string) =>
+    name === text ||
+    (skipped &&
+      ((text.startsWith(`${name} (`) && text.endsWith(')')) ||
+        (parts.length > 1 && fillsTemplate(parts, text))));
+  if (stands(check)) return true;
+  for (
+    let at = check.indexOf(' / ');
+    at >= 0;
+    at = check.indexOf(' / ', at + 1)
+  )
+    if (stands(check.slice(0, at))) return true;
+  return false;
+}
+
+/**
+ * Whether text is a name template's literal parts with any text, possibly
+ * none, in place of each expression between them, matched left to right in
+ * linear time: the job name comes from the pull request's own workflow, so no
+ * pattern is built from it.
+ */
+function fillsTemplate(parts: readonly string[], text: string) {
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  if (!text.startsWith(first)) return false;
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = text.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return text.length - last.length >= at && text.endsWith(last);
+}
+
+/**
+ * Whether a run's jobs passed each requested check they list. A run that
+ * lists none of them leaves the requested checks to another workflow. A
+ * push's cheap run lists them as skipped jobs (`standsFor`).
+ */
+function requestedPassed(jobs: readonly Job[], checks: readonly string[]) {
+  return checks.every((check) => {
+    if (!jobs.some((job) => standsFor(job, check))) return true;
+    const named = jobs.filter(({ name }) => name === check);
+    return (
+      named.length > 0 && named.every((job) => job.conclusion === 'success')
+    );
+  });
+}
+
 function pullWorkflowRuns(
   api: Api,
   config: Repository,
   pull: { number: number; headRefOid: string; headRefName: string },
   sharedBranch: boolean,
   perPage: number,
+  dispatched = false,
 ) {
-  const query = new URLSearchParams({
-    event: 'pull_request',
-    branch: pull.headRefName,
-    head_sha: pull.headRefOid,
-    per_page: String(perPage),
-  });
-  const { workflow_runs: runs, total_count: total } = api<{
-    workflow_runs: WorkflowRun[];
-    total_count?: number;
-  }>(`actions/workflows/${config.workflow}/runs?${query}`);
+  const read = (event: 'pull_request' | 'workflow_dispatch') => {
+    const query = new URLSearchParams({
+      event,
+      branch: pull.headRefName,
+      head_sha: pull.headRefOid,
+      per_page: String(perPage),
+    });
+    const { workflow_runs: runs, total_count: total } = api<{
+      workflow_runs: WorkflowRun[];
+      total_count?: number;
+    }>(`actions/workflows/${config.workflow}/runs?${query}`);
+    return { runs, complete: total === runs.length, none: total === 0 };
+  };
+  const pulls = read('pull_request');
+  const dispatches = dispatched ? read('workflow_dispatch') : undefined;
   return {
-    complete: total === runs.length,
-    noRuns: total === 0 && runs.length === 0,
-    runs: runs
+    complete: pulls.complete && (dispatches?.complete ?? true),
+    // GitHub creates no pull request run for a head that conflicts with its
+    // base, whatever was dispatched on it.
+    noRuns: pulls.none && pulls.runs.length === 0,
+    runs: [...pulls.runs, ...(dispatches?.runs ?? [])]
       .filter(
         (run) =>
           validId(run.id) &&
           validId(run.run_attempt) &&
-          run.event === 'pull_request' &&
           run.head_sha === pull.headRefOid &&
           run.head_branch === pull.headRefName &&
           run.head_repository?.full_name === config.repo &&
-          (run.pull_requests?.length
-            ? run.pull_requests.some(({ number }) => number === pull.number)
-            : !sharedBranch),
+          (run.event === 'pull_request'
+            ? run.pull_requests?.length
+              ? run.pull_requests.some(({ number }) => number === pull.number)
+              : !sharedBranch
+            : // A dispatch run checks the branch head itself, not a merge
+              // with one pull request's base, so it counts for each pull
+              // request of the branch.
+              dispatched && run.event === 'workflow_dispatch'),
       )
       .sort((a, b) => b.id - a.id),
   };
@@ -451,12 +562,23 @@ function cancelledByGitHub(
   return atLimit ? null : 'it was cancelled by a person or the API';
 }
 
+/**
+ * The newest decisive result of a head's runs, newest first. Under a check
+ * request, a run green but for the requested checks it lists is passed over
+ * (a push's cheap run, whose gate passed with the heavy jobs skipped), and
+ * its `<run id>/<attempt>` is added to `unrequested`, which also spares a
+ * second read of its jobs. The requested run must be among the runs read
+ * (the newest 10 of each event on the head): behind 10 newer cheap runs, as
+ * from many label or body edits, the head reads not green, a stall rather
+ * than a false green.
+ */
 function checkResult(
   api: Api,
   config: Repository,
   runs: WorkflowRun[],
   previous?: Result,
   pendingCancels?: ReadonlySet<number>,
+  request?: Requested & { unrequested: Set<string> },
 ): Notice | null {
   for (const run of runs) {
     if (run.status !== 'completed') return null;
@@ -468,6 +590,8 @@ function checkResult(
           ? 'red'
           : null;
     if (!result) continue;
+    const key = `${run.id}/${run.run_attempt}`;
+    if (result === 'green' && request?.unrequested.has(key)) continue;
     if (result === previous) return null;
 
     const { jobs, total_count: count } = api<{
@@ -480,6 +604,14 @@ function checkResult(
       jobs.some((job) => job.name === name && job.conclusion === 'success'),
     );
     if (result === 'green' && !hasRequiredJobs) continue;
+    if (
+      result === 'green' &&
+      request &&
+      !requestedPassed(jobs, request.checks)
+    ) {
+      request.unrequested.add(key);
+      continue;
+    }
     const matrix = 'matrixJobs' in config ? config.matrixJobs : undefined;
     const matrixJobs = [
       ...new Set(
@@ -625,9 +757,12 @@ export function prCheckNotices(deps: Deps): boolean {
     deps.paths &&
     ownerRecovery(deps.paths, deps.run, () => new Date(), deps.out);
   let ok = true;
+  const settings =
+    deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
   for (const config of repositories) {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
+    const requested = requestedOn(config, settings);
     try {
       const pulls = openPullsRest(read, config.repo);
       const open = new Set(
@@ -698,6 +833,7 @@ export function prCheckNotices(deps: Deps): boolean {
           retry,
           reviewWake: priorOwner?.reviewWake,
           reviewCheckedAt: priorOwner?.reviewCheckedAt,
+          unrequested: priorHead?.unrequested,
         };
         const remember = (patch: Partial<Delivery>) => {
           deliveries[subject] = { ...check, ...patch };
@@ -726,14 +862,25 @@ export function prCheckNotices(deps: Deps): boolean {
             pull,
             sharedBranch,
             10,
+            requested?.dispatched,
           );
+          const unrequested = new Set(check.unrequested);
           const notice = checkResult(
             api,
             config,
             workflowRuns.runs,
             checkReviews && previous === 'green' ? undefined : previous,
             config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
+            requested && { ...requested, unrequested },
           );
+          // Keep only this head's listed runs, so the record stays bounded.
+          const listed = workflowRuns.runs
+            .map((run) => `${run.id}/${run.run_attempt}`)
+            .filter((key) => unrequested.has(key));
+          if (listed.join() !== (check.unrequested ?? []).join()) {
+            check.unrequested = listed.length ? listed : undefined;
+            remember({});
+          }
           const checkConflict =
             config.repo === PRODUCT.repo &&
             pull.isDraft &&
@@ -904,7 +1051,14 @@ export function prCheckNotices(deps: Deps): boolean {
               retryCancelled &&
               !cancelledOnly(
                 config,
-                pullWorkflowRuns(api, config, pull, sharedBranch, 10),
+                pullWorkflowRuns(
+                  api,
+                  config,
+                  pull,
+                  sharedBranch,
+                  10,
+                  requested?.dispatched,
+                ),
                 notice,
               )
             )
@@ -993,12 +1147,15 @@ export function prCheckNotices(deps: Deps): boolean {
  * only for a pull request with a live owner it told; any other head is read:
  * its Draft runs, then the jobs of the newest finished one (two requests). A
  * run with no pull request named counts only for its own pull request, as on
- * a shared branch, and anything unreadable is not green.
+ * a shared branch, and anything unreadable is not green. Under a check
+ * request, a run that lists a requested check is green only when the
+ * requested checks it lists passed in it.
  */
 export function draftChecksGreen(
   run: Runner,
   stateFile: string,
   pull: { number: number; headRefOid: string; headRefName: string },
+  settings: CheckRequestSettings | null = CHECK_REQUEST,
 ): boolean {
   const config = repositories[0]!;
   let delivery: Delivery | undefined;
@@ -1012,8 +1169,25 @@ export function draftChecksGreen(
   try {
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
-    const { runs } = pullWorkflowRuns(api, config, pull, true, 10);
-    return checkResult(api, config, runs)?.result === 'green';
+    const requested = requestedOn(config, settings);
+    const { runs } = pullWorkflowRuns(
+      api,
+      config,
+      pull,
+      true,
+      10,
+      requested?.dispatched,
+    );
+    return (
+      checkResult(
+        api,
+        config,
+        runs,
+        undefined,
+        undefined,
+        requested && { ...requested, unrequested: new Set() },
+      )?.result === 'green'
+    );
   } catch {
     return false;
   }

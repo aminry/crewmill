@@ -55,6 +55,7 @@ Removing the file turns the gate on again, and the waits from before the factory
 
 After landings, the factory starts the project's full CI on the base branch once enough time or enough landings have passed since the last full run (`mainSafety` in `.factory/project.yml`).
 Main health (`mainHealth`) reads the finished full runs, and the main push runs and merge queue drafts the project declares as sources.
+A full run's failed tests come from its per-test report, read from the project's `full-run-report` hook when it declares one and from the run's artifact otherwise; a run neither gives a report for is `report unreadable`, counts as red with what its log shows, and pauses no starts.
 It turns red when the same test fails on two commits, a test fails every try on a main push run, a test fails in the queue drafts of two unrelated pull requests, more than five tests fail, a budget or coverage step fails, or no full run has been green for 24 hours.
 While it is red, the issues that name a failing test get the `main-red` and priority labels, one standing issue records the streak, and, when the failures are not contained, new starts pause in the affected areas for up to two hours (bug, flaky, `main-red` and exempt-wave tasks still start).
 A landing that turns the base branch red reaches its builder, and gets a reviewed revert after 15 minutes when nobody has fixed it.

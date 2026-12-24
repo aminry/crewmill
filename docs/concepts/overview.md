@@ -1,6 +1,6 @@
 # How the factory works
 
-Crewmill runs a software team of AI coding agents on your GitHub repository.
+Crewmill is a software factory: it runs a team of AI coding agents on your GitHub repository.
 It turns issues into reviewed, landed and installed changes, and asks a human only for decisions.
 This page is the map: the moving parts, how one task flows through them, and where each part is described in depth.
 

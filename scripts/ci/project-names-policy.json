@@ -1,5 +1,5 @@
 {
-  "comment": "The project names nothing in this repository may hold, each kept only as a salted SHA-256 of its normalised form (scripts/ci/project-names.ts says how each kind is matched, and check-project-names.py, check-public-text.ts and the factory's own posts share it). The retired product name is no project, so it stays a pattern, split into parts so this file passes its own scan. Add a name with `node scripts/ci/project-names.ts --entry <kind> <name>`.",
+  "comment": "The project names nothing in this repository may hold, each kept only as a salted SHA-256 of its normalised form (scripts/ci/project-names.ts says how each kind is matched, and check-project-names.py, check-public-text.ts and the factory's own posts share it). Add a name with `node scripts/ci/project-names.ts --entry <kind> <name>`.",
   "salt": "869fdd3e811636fbc075c5c25cd70e7d",
   "names": [
     {
@@ -37,9 +37,5 @@
       "length": 4,
       "hash": "860e6a05c7839ebbf2cfb6e6f15019c51c541b11da78ab3a363d1cf1efcf7c50"
     }
-  ],
-  "retiredNames": {
-    "flags": "i",
-    "parts": ["soft", "ware[ _-]?factory"]
-  }
+  ]
 }

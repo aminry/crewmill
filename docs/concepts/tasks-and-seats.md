@@ -37,6 +37,11 @@ The builder claims the issue with `crewmill-task claim <issue>`, builds it, open
 
 The runner picks the next issue by urgency, rank labels, the project's wave order and the slot's own label.
 It honours `Depends on:` lines, per-slot capabilities, a cap on concurrent sessions and each provider account's usage limits, and it replaces a session that stalls or runs out of context from its handover file.
+It skips an issue that an open pull request already holds by the rule `crewmill-task claim` uses (its `Refs:`, `Fixes:` or `Part of` lines, its branch or a closing keyword name it), and gives the slot its next ready issue instead.
+
+After three hours a live task session gets one check-in asking for a short status in its handover.
+A missing reply reaches the desk only when the work has stopped moving: a pushed head, a review, check, queue or landing change, or a pull request in the merge queue, with checks queued or running, or with a final review queued or running, all count as progress.
+The builder's own `blocked` answer reaches the desk at once.
 
 A builder whose pull requests are all with the checks, the reviewers or the merge queue has nothing to do until a notice arrives, so its seat may start the next issue in a second session.
 The second session is its own role, `<seat>-2`, with its own roster row, claim, pull request and handover, so notices, owner markers and costs reach the right session, and the cost report counts it in its seat's row.

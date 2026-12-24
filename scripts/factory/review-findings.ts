@@ -72,7 +72,23 @@ export function earlierVerdicts(
   target: Pick<ReviewTarget, 'number' | 'reviewer' | 'proofPlan'>,
   login: string,
 ): EarlierVerdict[] {
-  return comments.flatMap((comment) => {
+  return gateVerdicts(comments, target, login).filter(
+    (verdict): verdict is EarlierVerdict => verdict.word !== 'WITHDRAWN',
+  );
+}
+
+/** A verdict of any word, a withdrawal included. */
+export interface GateVerdict extends Omit<EarlierVerdict, 'word'> {
+  word: EarlierVerdict['word'] | 'WITHDRAWN';
+}
+
+/** This reviewer's verdicts in the same phase, withdrawals included, oldest first. */
+export function gateVerdicts(
+  comments: readonly ReviewComment[],
+  target: Pick<ReviewTarget, 'number' | 'reviewer' | 'proofPlan'>,
+  login: string,
+): GateVerdict[] {
+  return comments.flatMap((comment): GateVerdict[] => {
     if (comment.author !== login) return [];
     const { body, id, createdAt } = comment;
     let head: string | undefined;
@@ -99,7 +115,11 @@ export function earlierVerdicts(
         word = groups.negative?.toUpperCase() ?? 'APPROVE';
       }
     }
-    if (!head || (word !== 'APPROVE' && word !== 'CHANGES')) return [];
+    if (
+      !head ||
+      (word !== 'APPROVE' && word !== 'CHANGES' && word !== 'WITHDRAWN')
+    )
+      return [];
     return [
       {
         head,

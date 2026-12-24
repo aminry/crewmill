@@ -16,7 +16,8 @@ flowchart TB
   verdict -->|"CHANGES"| fix["Builder fixes and asks again,<br/>up to maxRounds"]
   land --> carry{"New head?"}
   carry -->|"same patch; G6: verifier reproduces<br/>the clean merge; never a fork"| land
-  carry -->|"patch changed"| verdict
+  carry -->|"patch changed"| delta["Delta review of the change<br/>since the approved head"]
+  delta --> verdict
 ```
 
 The policy above is an example; each project sets its own classes and gates.
@@ -31,6 +32,28 @@ When `review.policy` is absent, the default matches the legacy rule: G5 reviews 
 The factory starts a fresh reviewer session per request (`crewmill review`), and the reviewer posts a verdict comment for the exact head with `crewmill verdict`.
 A verdict covers one head; the factory carries an approval to a later head only when the pull request's own change is identical and a trusted verifier reproduces the merge.
 
+## Delta reviews
+
+When an approval does not carry, the gate's next review is a delta review of only the change since the head it approved, with the earlier verdict as context, and its verdict approves the new head as any other does.
+The delta is the pull request's own change since the approved head, read with git from the commits themselves, not through GitHub's compare API.
+The factory fetches both heads and the base into a disposable bare repository, merges the approved head with the new head's merge base as `git merge` would, and takes what the new head changes against that merge.
+So a merge of the base that changes nothing of the pull request's own gives an empty delta however many files the base brought in, and so does a rebase onto a newer base.
+A path the merge conflicted on is in the delta with how the builder resolved it.
+
+The review is a full one instead, with the reason on its row, when:
+
+- the delta touches a path the policy puts in a risk tier for the gate (`risk` on a class, `defaultRisk` for paths no class matches), script-read Markdown or a `..` path;
+- for a product's G6, a path its `guarded-paths` hook guards or a G6 label applies;
+- the change cannot be read locally (for example the approved head is gone after a force push), or the head is a fork's;
+- the policy turns delta reviews off for the gate (`review.policy.delta`, for example `delta: { g6: false }`).
+
+`crewmill status` shows each pending review as `delta from <sha>` or `full`.
+
+Each review row also records a review tier in shadow mode.
+A full review's tier is judged on the whole pull request, and a delta review's on the delta's own files and lines, so a pull request that changed a limit once keeps no deep tier on every later delta.
+A project whose pull requests each add their own declaration file (for example a per-change budget its own checks police) can name those paths with `review.policy.declarationPaths` (globs such as `budgets/changes/*.json`).
+The tier's limit rule then counts a file there only by the lines it removes, so a new declaration is not a weakened limit, while editing or removing an existing limit line still is.
+
 ## The review-gate check
 
 The project publishes a required check (the review gates) that passes only when the exact head has the G5 verdict and, when its paths need it, the G6 verdict.
@@ -44,6 +67,7 @@ The factory retains the regular path rule if the comparison fails, the check run
 
 ## Go deeper
 
+- [Delta reviews](../../scripts/factory/README.md#delta-reviews) and [review tiers](../../scripts/factory/README.md#review-tiers-shadow-mode) in the factory reference.
 - [Request a fresh review](../../scripts/factory/README.md#request-a-fresh-review) and [post a review verdict](../../scripts/factory/README.md#post-a-review-verdict) in the factory reference.
 - [Messaging and reviews](../notes/messaging.md) in the operating notes.
 - [Change a project's operating settings](../guides/operating-settings.md) to override `review.policy` on one installation.

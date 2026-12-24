@@ -24,6 +24,7 @@ import {
   FACTORY,
   PRODUCT,
   PRODUCT_REPO,
+  REVIEW_POLICY,
   REVIEW_ROLES,
   TASK_PROJECT,
   USAGE_POLICY,
@@ -37,6 +38,7 @@ import {
   spentRereview,
 } from '../review-cap.ts';
 import { REFUSED, type PublicTextGuard } from '../public-text.ts';
+import type { OwnDelta, OwnDeltaReader } from '../review-delta.ts';
 import { proofPlan, PUBLIC_VERDICT_RULE } from '../review-prompt.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { reviewFacts, reviewsOnHead } from '../review-facts.ts';
@@ -194,6 +196,10 @@ function fixture() {
     duringPullRead: (): void => undefined,
     duringCommentPost: (): void => undefined,
     owner: { id: OWNER, role: 'platform', key: 'platform', status: 'idle' },
+    /** The change since an approved head (review-delta.ts), by `<from>...<head>`; unset pairs are not served. */
+    deltas: {} as Record<string, OwnDelta>,
+    /** A compare's diff, by `<a>...<b>`, where it is not the base's. */
+    diffs: {} as Record<string, string>,
     /** Whether `crewmill review` runs as the lead or the owner. */
     lead: false,
     commentsDown: false,
@@ -259,6 +265,15 @@ function fixture() {
             { id: 1, head_sha: HEAD, output: { summary: controls.summary } },
           ],
         });
+      const compared = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(
+        path,
+      )?.[1];
+      if (
+        compared &&
+        args.includes('Accept: application/vnd.github.diff') &&
+        compared in controls.diffs
+      )
+        return { code: 0, stdout: controls.diffs[compared]!, stderr: '' };
       if (path.includes(`/compare/${BASE}...`))
         return { code: 0, stdout: controls.diff, stderr: '' };
       if (path.endsWith('/issues/3821'))
@@ -421,10 +436,15 @@ function fixture() {
     );
   };
 
+  const ownDelta: OwnDeltaReader = (_repo, { from, head }) =>
+    controls.deltas[`${from}...${head}`] ?? {
+      problem: 'the change since the approved head is not served',
+    };
   const request = (args: string[], lockOptions?: LockOptions) =>
     requestReview(args, {
       paths,
       run,
+      ownDelta,
       now,
       out: (line) => printed.push(line),
       err: (line) => warnings.push(line),
@@ -475,6 +495,7 @@ function fixture() {
     tickReviews({
       paths,
       run,
+      ownDelta,
       now,
       scratch,
       mode,
@@ -496,6 +517,7 @@ function fixture() {
     dispatchReviews({
       paths,
       run,
+      ownDelta,
       now,
       scratch,
       routes: ROUTES,
@@ -1121,6 +1143,265 @@ test('a verdict on the factory repository that names a project is refused with i
   expect(f.comments).toHaveLength(1);
 });
 
+/**
+ * G6 approved HEAD of factory #42; the builder then merged the base, which
+ * brought in a docs file the pull request does not change, and pushed NEXT,
+ * which changes `touched` again. GitHub's compare of the two heads holds both;
+ * the change since the approval holds only `touched`.
+ */
+function approvedThenPushed(touched: string, rewritten = false) {
+  const f = fixture();
+  f.controls.changed = ['scripts/factory/send.ts', touched];
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.jobPass();
+  expect(f.verdict(f.agents[0]!.id, FACTORY.repo, 42, 'g6')).toBe(0);
+  f.heads.set(42, NEXT);
+  const own = [
+    `diff --git a/${touched} b/${touched}`,
+    `--- a/${touched}`,
+    `+++ b/${touched}`,
+    '@@ -1 +1 @@',
+    '-b',
+    '+the fix since the approval',
+    '',
+  ].join('\n');
+  f.controls.deltas[`${HEAD}...${NEXT}`] = rewritten
+    ? {
+        problem: `the approved head ${HEAD.slice(0, 8)} could not be fetched, so the branch may have been rewritten`,
+      }
+    : { onto: BASE, paths: [touched], conflicts: [], diff: own };
+  f.controls.diffs[`${HEAD}...${NEXT}`] = [
+    own,
+    'diff --git a/docs/base-only.md b/docs/base-only.md',
+    '--- a/docs/base-only.md',
+    '+++ b/docs/base-only.md',
+    '@@ -1 +1 @@',
+    '-x',
+    '+text the base brought in',
+    '',
+  ].join('\n');
+  return f;
+}
+
+const commentsOf = (f: ReturnType<typeof fixture>) =>
+  f.comments.map((comment) => ({
+    body: comment.body,
+    author: comment.user.login,
+    id: comment.id,
+    ...(comment.created_at ? { createdAt: comment.created_at } : {}),
+  }));
+
+test('a push after an approval gets a delta review: the request, status and prompt name its own change and paths, and its APPROVE stands on the new head', () => {
+  const f = approvedThenPushed('scripts/factory/send-more.ts');
+  const factory = FACTORY.repo.split('/')[1]!;
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  expect(
+    f.printed.find(
+      (line) => line.startsWith('queued: G6') && line.includes(NEXT),
+    ),
+  ).toBe(
+    `queued: G6 ${FACTORY.repo}#42 at ${NEXT} (delta review of the change since ${HEAD.slice(0, 8)}: scripts/factory/send-more.ts)`,
+  );
+  expect(f.status()[0]).toBe(
+    `  G6 queue: 1. ${factory}#42 (0 min, delta from ${HEAD.slice(0, 8)})`,
+  );
+
+  f.jobPass();
+  const row = readReviews(f.paths).find((one) => one.head === NEXT)!;
+  expect(row.status).toBe('active');
+  expect(row.scope).toEqual({
+    kind: 'delta',
+    from: HEAD,
+    paths: ['scripts/factory/send-more.ts'],
+  });
+  expect(f.status()).toEqual([
+    `  G6 reviewing: ${factory}#42 (delta from ${HEAD.slice(0, 8)})`,
+  ]);
+  const prompt = f.launches.at(-1)!.at(-1)!;
+  expect(prompt).toContain(
+    `This is a delta review. G6 approved ${HEAD} of this pull request, and that approval does not carry to ${NEXT}`,
+  );
+  expect(prompt).toContain(
+    `git diff "$(git merge-tree --write-tree ${HEAD} ${BASE} | head -n 1)" ${NEXT}`,
+  );
+  expect(prompt).not.toContain(`compare/${HEAD}...${NEXT}`);
+  expect(prompt).toContain('Check every item for the changed paths:');
+  const evidence = JSON.parse(prompt.split('\n').at(-1)!);
+  expect(evidence.delta).toEqual({
+    from: HEAD,
+    onto: BASE,
+    paths: ['scripts/factory/send-more.ts'],
+  });
+  expect(evidence.diff).toContain('+the fix since the approval');
+  expect(evidence.diff).not.toContain('text the base brought in');
+  expect(evidence.diffMayBeIncomplete).toBe(false);
+  expect(evidence.earlierVerdicts).toMatchObject([
+    { head: HEAD, word: 'APPROVE' },
+  ]);
+
+  // The delta verdict is an ordinary verdict on the new head, which the merge
+  // job and the review gates read as they read any other.
+  expect(
+    f.verdict(f.agents.at(-1)!.id, FACTORY.repo, 42, 'g6', false, NEXT),
+  ).toBe(0);
+  expect(f.comments.at(-1)!.body.split('\n')[0]).toBe(`g6-approved ${NEXT}`);
+  expect(reviewFacts(42, commentsOf(f)).g6Head).toBe(NEXT);
+  expect(
+    reviewsOnHead(42, NEXT, FACTORY.reviewerLogin, commentsOf(f)),
+  ).toMatchObject([{ reviewer: 'G6', word: 'APPROVE', head: NEXT }]);
+});
+
+test('a delta review whose merge of the base conflicted names the conflicted paths, and one whose diff could not be read says it may be incomplete', () => {
+  const f = approvedThenPushed('scripts/factory/send-more.ts');
+  f.controls.deltas[`${HEAD}...${NEXT}`] = {
+    onto: BASE,
+    paths: ['scripts/factory/send-more.ts', 'scripts/factory/send.ts'],
+    conflicts: ['scripts/factory/send.ts'],
+  };
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  f.jobPass();
+  const prompt = f.launches.at(-1)!.at(-1)!;
+  expect(prompt).toContain(
+    'a path in evidence.delta.conflicts did not merge cleanly, so the diff there shows how the builder resolved the conflict',
+  );
+  const evidence = JSON.parse(prompt.split('\n').at(-1)!);
+  expect(evidence.delta).toEqual({
+    from: HEAD,
+    onto: BASE,
+    paths: ['scripts/factory/send-more.ts', 'scripts/factory/send.ts'],
+    conflicts: ['scripts/factory/send.ts'],
+  });
+  expect(evidence.diff).toBe('');
+  expect(evidence.diffMayBeIncomplete).toBe(true);
+});
+
+test('a delta review is tiered on its delta: a push with no limit change after an earlier head changed one is light, and a start that reviews the whole pull request again takes its tier', () => {
+  const f = approvedThenPushed('scripts/factory/status.ts');
+  // The whole pull request added a limit file's line at its first head, and
+  // the push since the approval edits only an ordinary line.
+  f.controls.tierFiles = [
+    {
+      filename: 'scripts/factory/test/budgets/caps.json',
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -0,0 +1 @@\n+  "aggregate": 98433,',
+    },
+    {
+      filename: 'scripts/factory/status.ts',
+      additions: 1,
+      deletions: 1,
+      patch: '@@ -1 +1 @@\n-b\n+the fix since the approval',
+    },
+  ];
+  const whole = {
+    tier: 3,
+    reasons: [
+      'assertions weakened: a tolerance, threshold, retries, budget or cap line changed in 1 file',
+    ],
+    head: NEXT,
+  };
+  const own = {
+    tier: 1,
+    reasons: ['2 changed lines in 1 files, nothing guarded'],
+    head: NEXT,
+    from: HEAD,
+  };
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  const asked = () => readReviews(f.paths).find((one) => one.head === NEXT)!;
+  expect(asked().scope?.kind).toBe('delta');
+  expect(asked().tier).toEqual(own);
+  // The whole pull request's tier is still the limit change's, and the
+  // delta's lower tier does not hold it down.
+  expect(requestTier(f.paths, f.run, FACTORY.repo, 42, NEXT, [], true)).toEqual(
+    whole,
+  );
+
+  f.jobPass();
+  expect(asked()).toMatchObject({ status: 'active', tier: own });
+
+  // Asked again, and the delta can no longer be read when the session
+  // starts: the review is a full one, so the row takes the whole pull
+  // request's tier, not the delta's it was asked with.
+  const g = approvedThenPushed('scripts/factory/status.ts');
+  g.controls.tierFiles = f.controls.tierFiles;
+  expect(g.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  expect(readReviews(g.paths).find((one) => one.head === NEXT)!.tier).toEqual(
+    own,
+  );
+  g.controls.deltas = {};
+  g.jobPass();
+  expect(readReviews(g.paths).find((one) => one.head === NEXT)).toMatchObject({
+    status: 'active',
+    scope: { kind: 'full', from: HEAD },
+    tier: whole,
+  });
+});
+
+test('a review row whose stored scope does not read keeps its place, and its start decides the scope again', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  withReviews(f.paths, (rows, save) => {
+    (rows[0] as unknown as { scope: unknown }).scope = { kind: 'partial' };
+    save();
+  });
+  expect(readReviews(f.paths)).toHaveLength(1);
+  expect(readReviews(f.paths)[0]!.scope).toBeUndefined();
+  expect(f.status()[0]).toMatch(/\(0 min, scope at start\)$/);
+  f.jobPass();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'active',
+    scope: { kind: 'full' },
+  });
+});
+
+test.each([
+  [
+    'touches script-read Markdown',
+    'docs/program/team.md',
+    false,
+    'the change since aaaaaaaa touches a risk path: docs/program/team.md is script-read Markdown',
+  ],
+  [
+    'rewrote the approved head so that it cannot be fetched',
+    'scripts/factory/send-more.ts',
+    true,
+    'the approved head aaaaaaaa could not be fetched, so the branch may have been rewritten',
+  ],
+])(
+  'a push after an approval that %s gets a full review, and says why',
+  (_, touched, rewritten, reason) => {
+    const f = approvedThenPushed(touched, rewritten);
+    const factory = FACTORY.repo.split('/')[1]!;
+    expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+    expect(
+      f.printed.find(
+        (line) => line.startsWith('queued: G6') && line.includes(NEXT),
+      ),
+    ).toBe(
+      `queued: G6 ${FACTORY.repo}#42 at ${NEXT} (full review, not a delta from aaaaaaaa: ${reason})`,
+    );
+    expect(f.status()[0]).toBe(`  G6 queue: 1. ${factory}#42 (0 min, full)`);
+    f.jobPass();
+    const row = readReviews(f.paths).find((one) => one.head === NEXT)!;
+    expect(row.scope).toEqual({ kind: 'full', from: HEAD, reason });
+    expect(f.status()).toEqual([`  G6 reviewing: ${factory}#42 (full)`]);
+    const prompt = f.launches.at(-1)!.at(-1)!;
+    expect(prompt).toContain(
+      `G6 approved ${HEAD} of this pull request, but this is a full review, not a delta review of the change since then (evidence.fullReviewReason says why). Review the whole change.`,
+    );
+    // The reason can name a changed path: it reaches the reviewer only as evidence.
+    expect(prompt.split('\n').slice(0, -1).join('\n')).not.toContain(reason);
+    expect(prompt).not.toContain('This is a delta review');
+    const evidence = JSON.parse(prompt.split('\n').at(-1)!);
+    expect(evidence.delta).toBeUndefined();
+    expect(evidence).toMatchObject({
+      fullReviewReason: reason,
+      approvedHead: HEAD,
+      diff: DIFF,
+    });
+  },
+);
+
 test('a factory review prompt says the verdict names no project, a project one does not', () => {
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
@@ -1262,6 +1543,30 @@ test('a session that ends after a refused verdict is asked once to reword before
   expect(f.warnings.at(-1)).toBe(
     `REVIEW ACTION: g6 ${FACTORY.repo}#42 ended without a verdict; request it again`,
   );
+});
+
+test('a start that never finds its session after its last attempt is lost when it gives up (issue 54)', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  const [asked] = readReviews(f.paths);
+  // The last launch attempt's session never appeared.
+  writeFileSync(
+    join(f.paths.root, 'review-sessions.json'),
+    JSON.stringify([
+      {
+        ...asked,
+        status: 'starting',
+        attempts: 3,
+        startedAt: f.now().toISOString(),
+      },
+    ]),
+  );
+  f.advance(16);
+  f.tick();
+  expect(readReviews(f.paths)[0]).toMatchObject({
+    status: 'failed',
+    finishedAt: f.now().toISOString(),
+  });
 });
 
 test('a session that ends with no refusal is not asked to reword', () => {
@@ -2001,6 +2306,8 @@ function lostWithArchiveDown(f: ReturnType<typeof fixture>, gate: Reviewer) {
   const [failed] = readReviews(f.paths);
   expect(failed?.status).toBe('failed');
   expect(failed?.archivedAt).toBeUndefined();
+  // When it was lost, which the long-task check-in counts as a move (issue 54).
+  expect(failed?.finishedAt).toBe(f.now().toISOString());
   return tick;
 }
 
@@ -3067,7 +3374,11 @@ test("status gives each waiting request's place, why it waits and the next pass"
   f.tick();
   f.advance(2);
   expect(f.status()).toEqual([
-    `  G5 queue (waiting: all ${MAX_REVIEWS_PER_ROLE} slots in use): 1. ${name}#${lastOver} (2 min), 2. ${factory}#${lastOver + 1} (2 min)`,
+    `  G5 queue (waiting: all ${MAX_REVIEWS_PER_ROLE} slots in use): 1. ${name}#${lastOver} (2 min, full), 2. ${factory}#${lastOver + 1} (2 min, full)`,
+    `  G5 reviewing: ${overSlots
+      .slice(0, MAX_REVIEWS_PER_ROLE)
+      .map((number) => `${name}#${number} (full)`)
+      .join(', ')}`,
     '  Next review dispatch: about 00:15:00Z (recycle pass; the review job has never run)',
   ]);
   f.jobPass();
@@ -3103,7 +3414,7 @@ test('status says when no provider account has room, and when a failed start ret
   f.controls.broken.add(42);
   f.jobPass();
   expect(f.status()[0]).toMatch(
-    /G6 queue: 1\. \S+#42 \(0 min, start failed, retries 00:10:20Z\)$/,
+    /G6 queue: 1\. \S+#42 \(0 min, full, start failed, retries 00:10:20Z\)$/,
   );
 });
 
@@ -4293,7 +4604,7 @@ test('the most urgent pull request starts its review first, the rest keep their 
       state,
     )[0],
   ).toContain(
-    '1. shop#103 (0 min), 2. shop#102 (0 min), 3. shop#100 (0 min), 4. shop#101 (0 min), 5. crewmill#102',
+    '1. shop#103 (0 min, full), 2. shop#102 (0 min, full), 3. shop#100 (0 min, full), 4. shop#101 (0 min, full), 5. crewmill#102',
   );
   const active = () =>
     readReviews(f.paths)
@@ -4374,8 +4685,14 @@ test('supports a raised per-role review limit and independent G5/G6 overrides', 
     ),
   ).toHaveLength(8);
   expect(f.status(perRole)).toEqual([
-    '  G5 queue (waiting: all 10 slots in use): 1. shop#110 (0 min)',
-    '  G6 queue (waiting: all 8 slots in use): 1. shop#208 (0 min)',
+    '  G5 queue (waiting: all 10 slots in use): 1. shop#110 (0 min, full)',
+    expect.stringMatching(
+      /^ {2}G5 reviewing: (?:shop#1\d\d \(full\)(?:, |$)){10}/,
+    ),
+    '  G6 queue (waiting: all 8 slots in use): 1. shop#208 (0 min, full)',
+    expect.stringMatching(
+      /^ {2}G6 reviewing: (?:shop#2\d\d \(full\)(?:, |$)){8}/,
+    ),
     expect.stringContaining('Next review dispatch: by'),
   ]);
 });
@@ -4443,8 +4760,9 @@ test('installation session cap counts own builders, own reviews and sibling buil
     readReviews(f.paths).filter((row) => row.status === 'active'),
   ).toHaveLength(2);
   expect(f.status(perRole)).toEqual([
-    '  G5 queue (waiting: installation session cap 6/6 reached): 1. shop#303 (0 min)',
-    '  G6 queue (waiting: installation session cap 6/6 reached): 1. shop#304 (0 min)',
+    '  G5 queue (waiting: installation session cap 6/6 reached): 1. shop#303 (0 min, full)',
+    '  G5 reviewing: shop#301 (full), shop#302 (full)',
+    '  G6 queue (waiting: installation session cap 6/6 reached): 1. shop#304 (0 min, full)',
     expect.stringContaining('Next review dispatch: by'),
   ]);
 
@@ -4454,7 +4772,11 @@ test('installation session cap counts own builders, own reviews and sibling buil
   expect(
     readReviews(f.paths).filter((row) => row.status === 'active'),
   ).toHaveLength(4);
-  expect(f.status(perRole)).toEqual([]);
+  // Nothing waits, so no queue line and no next pass: only the running reviews.
+  expect(f.status(perRole)).toEqual([
+    '  G5 reviewing: shop#301 (full), shop#302 (full), shop#303 (full)',
+    '  G6 reviewing: shop#304 (full)',
+  ]);
   expect(readDispatch(f.paths).atInstallationCap).toBeUndefined();
 });
 
@@ -4481,7 +4803,8 @@ test('when builders alone fill the installation cap with zero reviews running, o
     readReviews(f.paths).filter((row) => row.status === 'active'),
   ).toHaveLength(1);
   expect(f.status(perRole)).toEqual([
-    '  G5 queue (waiting: installation session cap 7/6 reached): 1. shop#402 (0 min)',
+    '  G5 queue (waiting: installation session cap 7/6 reached): 1. shop#402 (0 min, full)',
+    '  G5 reviewing: shop#401 (full)',
     expect.stringContaining('Next review dispatch: by'),
   ]);
 });
@@ -4538,7 +4861,8 @@ test('refreshes Paseo listing before each capped launch so mid-pass builder star
   ]);
   expect(f.launches).toHaveLength(1);
   expect(f.status(perRole)).toEqual([
-    '  G5 queue (waiting: installation session cap 4/4 reached): 1. shop#502 (0 min)',
+    '  G5 queue (waiting: installation session cap 4/4 reached): 1. shop#502 (0 min, full)',
+    '  G5 reviewing: shop#501 (full)',
     expect.stringContaining('Next review dispatch: by'),
   ]);
 
@@ -4631,6 +4955,80 @@ test("under a check request a builder asks a review only once the head's request
   expect(ask()).toBe(0);
   expect(readReviews(f.paths)).toMatchObject([{ head: HEAD, reviewer: 'g5' }]);
 });
+
+for (const gate of ['g5', 'g6'] as const)
+  test(`under a check request a third ${gate} CHANGES round is refused by the round limit before any wait on the head's checks`, () => {
+    // Both gates get two rounds, so G6's limit is the policy's, not a default.
+    vi.spyOn(REVIEW_POLICY, 'maxRoundsFor').mockReturnValue(2);
+    const f = fixture();
+    const THIRD = 'e'.repeat(40);
+    const answer = (head: string) => {
+      expect(
+        f.verdict(
+          session(f, gate),
+          PRODUCT_REPO,
+          4130,
+          gate,
+          false,
+          head,
+          'CHANGES',
+        ),
+      ).toBe(0);
+      f.agents.find(({ id }) => id === session(f, gate))!.status = 'idle';
+      f.tick();
+    };
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, HEAD)).toBe(0);
+    f.tick();
+    answer(HEAD);
+    f.heads.set(4130, NEXT);
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, NEXT)).toBe(0);
+    f.tick();
+    answer(NEXT);
+    // The project now requests its checks, and the factory has not collected
+    // the third head: the round limit still answers, since it is final.
+    f.controls.checkRequest = {
+      kind: 'label',
+      label: 'run-heavy',
+      checks: ['Heavy suite'],
+    };
+    f.heads.set(4130, THIRD);
+    f.warnings.length = 0;
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, THIRD)).toBe(1);
+    expect(f.warnings).toHaveLength(1);
+    expect(f.warnings[0]).toContain(`${gate.toUpperCase()} asked for changes`);
+    expect(f.warnings[0]).toContain(
+      `so ${gate.toUpperCase()} is not asked again`,
+    );
+    expect(f.warnings[0]).not.toContain('has not collected');
+    const capRefusal = f.warnings[0]!;
+    const before = readReviews(f.paths).length;
+    if (gate === 'g5') {
+      // With every gate, when no other gate would be asked, the refusal is
+      // all the requester gets: no wait on checks for a gate nobody asks.
+      f.warnings.length = 0;
+      expect(f.request([`${PRODUCT_REPO}#4130`, '--head', THIRD])).toBe(1);
+      expect(f.warnings).toEqual([capRefusal]);
+      // Asking G6, which needs G5 too: G5's refusal comes first, then G6,
+      // which would be asked, waits on the checks, and nothing is queued.
+      f.warnings.length = 0;
+      expect(f.ask(PRODUCT_REPO, 4130, 'g6', false, THIRD)).toBe(1);
+      expect(f.warnings).toEqual([
+        capRefusal,
+        `crewmill review: the factory has not collected ${THIRD} yet; ask again in a few minutes`,
+      ]);
+    }
+    expect(readReviews(f.paths)).toHaveLength(before);
+    // A round the lead allows is past the cap, so it then meets the wait,
+    // which the lead may still pass and is told about.
+    f.controls.lead = true;
+    f.warnings.length = 0;
+    expect(
+      f.ask(PRODUCT_REPO, 4130, gate, false, THIRD, ['--extra-round']),
+    ).toBe(0);
+    expect(f.warnings.join('\n')).toContain(
+      `asking as the lead, although the factory has not collected ${THIRD} yet`,
+    );
+  });
 
 test('the lead may still ask a review of a head whose requested checks have not passed, and is told', () => {
   const f = fixture();

@@ -798,6 +798,30 @@
             "guardedPathsFloor": {
               "type": "boolean"
             },
+            "delta": {
+              "type": "object",
+              "propertyNames": { "$ref": "#/$defs/slug" },
+              "additionalProperties": {
+                "type": "boolean"
+              }
+            },
+            "defaultRisk": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "$ref": "#/$defs/slug"
+              }
+            },
+            "declarationPaths": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 50,
+              "items": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.@*?-]+(?:/[A-Za-z0-9_.@*?-]+)*$(?![\\s\\S])"
+              }
+            },
             "classes": {
               "type": "array",
               "items": {
@@ -815,6 +839,13 @@
                     }
                   },
                   "gates": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": {
+                      "$ref": "#/$defs/slug"
+                    }
+                  },
+                  "risk": {
                     "type": "array",
                     "uniqueItems": true,
                     "items": {
@@ -1503,6 +1534,10 @@
           "$ref": "#/$defs/opsHook"
         },
         "testAreas": {
+          "$ref": "#/$defs/opsHook"
+        },
+        "fullRunReport": {
+          "description": "Prints a full run's per-test report for main health, given the run ID; the run's report artifact is the fallback.",
           "$ref": "#/$defs/opsHook"
         }
       },

@@ -34,6 +34,10 @@ import type { ReviewSessionSettings } from './project-types.ts';
 import { earlierVerdicts } from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
+import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
+import { decideScope, type ReviewScope } from './review-scope.ts';
+import { tierOfDelta } from './review-tier-read.ts';
+import type { StoredTier } from './review-tier.ts';
 import {
   pullUrgency,
   readDispatch,
@@ -45,9 +49,11 @@ import {
 } from './review-dispatch.ts';
 import {
   compactLoadedReviews,
+  forkHead,
   getReviewPull,
   occupiesSlot,
   readReviews,
+  requestTier,
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
@@ -117,6 +123,8 @@ interface Deps {
   projectCaps?: ProjectCaps;
   /** Lock options for `installation-launch.lock` (tests shorten the bounded wait). */
   launchLockOptions?: LockOptions;
+  /** How a delta review reads the change since the approved head; with git in the scratch root when absent. */
+  ownDelta?: OwnDeltaReader;
 }
 
 const TURN_GRACE = 15 * 60_000;
@@ -287,6 +295,43 @@ type EditReview = <T>(
   action: (current: ReviewRequest, save: () => void) => T,
 ) => T;
 
+/**
+ * The tier a review records as its session starts, matching the scope it was
+ * just given: a delta review's is its delta's own (`tierOfDelta`), and a full
+ * review's the whole pull request's. Otherwise the tier recorded when it was
+ * asked stands (or its absence: a start reads no files for a row the overdue
+ * pass made without a tier), unless it was judged on a delta this review does
+ * not review, which is replaced by the whole pull request's.
+ */
+function startTier(
+  deps: Deps,
+  review: ReviewRequest,
+  pull: ReturnType<typeof getReviewPull>,
+  scope: ReviewScope,
+  change: Parameters<typeof tierOfDelta>[1] | undefined,
+): StoredTier | undefined {
+  const labels = (pull.labels ?? []).flatMap(({ name }) =>
+    name ? [name] : [],
+  );
+  const asked = review.tier;
+  if (scope.kind === 'delta') {
+    const own = change
+      ? tierOfDelta(review.repo, change, scope.from, review.head, labels)
+      : undefined;
+    if (own) return own;
+    if (!asked || asked.from === undefined || asked.from === scope.from)
+      return asked;
+  } else if (!asked || asked.from === undefined) return asked;
+  return requestTier(
+    deps.paths,
+    deps.run,
+    review.repo,
+    review.number,
+    review.head,
+    labels,
+  );
+}
+
 function startReview(
   deps: Deps,
   review: ReviewRequest,
@@ -321,25 +366,49 @@ function startReview(
   if (pull.state !== 'open' || head !== review.head)
     throw new Error('Unreadable review head');
 
-  const earlier = earlierVerdicts(
-    issueCommentsRest(deps.run, review.number, review.repo),
-    review,
-    reviewerLogin(review.repo),
-  );
-  const prompt = reviewPrompt(deps.run, review, pull, earlier);
-  const round = earlier.length + 1;
+  const comments = issueCommentsRest(deps.run, review.number, review.repo);
+  const earlier = earlierVerdicts(comments, review, reviewerLogin(review.repo));
   const root = ensureScratchRoot(deps.scratch, {
     uid: process.getuid!(),
     home: homedir(),
   });
   if ('refused' in root)
     throw new Error('The review scratch root could not be opened');
+  // One reader for the scope and the prompt, which reads its diff.
+  const delta = deps.ownDelta ?? fetchedDeltaReader({ scratch: root.root });
+  // Decided again now, from the verdicts as they stand when the session
+  // starts: the scope recorded when it was asked may be missing or older.
+  const scope = decideScope(
+    review,
+    pull,
+    comments,
+    reviewerLogin(review.repo),
+    {
+      fork: forkHead(review.repo, pull),
+      delta,
+    },
+  );
+  const change =
+    scope.kind === 'delta' && pull.base?.sha
+      ? delta(review.repo, {
+          from: scope.from,
+          head: review.head,
+          base: pull.base.sha,
+        })
+      : undefined;
+  const own = change && !('problem' in change) ? change : undefined;
+  const prompt = reviewPrompt(deps.run, review, pull, earlier, scope, own);
+  const tier = startTier(deps, review, pull, scope, own);
+  const round = earlier.length + 1;
   const cwd = join(root.root, `review-${review.id}`);
   const title = `${TASK_PROJECT.prefix.toUpperCase()} ${review.reviewer.toUpperCase()} ${reviewTarget(review)}`;
 
   edit(review, (current, save) => {
     delete current.retryAt;
     current.round = round;
+    current.scope = scope;
+    if (tier) current.tier = tier;
+    else delete current.tier;
     current.status = 'starting';
     current.attempts += 1;
     current.startedAt = deps.now().toISOString();
@@ -772,6 +841,8 @@ export function tickReviews(deps: Deps) {
                       current.workspace = known.workspaceId;
                     current.status =
                       current.attempts < LAUNCH_ATTEMPTS ? 'queued' : 'failed';
+                    if (current.status === 'failed')
+                      current.finishedAt = deps.now().toISOString();
                     save();
                     return current.status === 'failed';
                   });
@@ -846,6 +917,7 @@ export function tickReviews(deps: Deps) {
                 const markedFailed = editReview(review, (current, save) => {
                   if (current.status !== 'active') return false;
                   current.status = 'failed';
+                  current.finishedAt = deps.now().toISOString();
                   save();
                   return true;
                 });

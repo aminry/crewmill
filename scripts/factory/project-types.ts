@@ -221,6 +221,12 @@ export interface ReviewPolicyClass {
   name: string;
   paths: RegexSpec[];
   gates: string[];
+  /**
+   * The gates for which these paths are a risk tier: when the change since a
+   * gate's approved head touches one, that gate's review is a full one, not a
+   * delta review (review-scope.ts).
+   */
+  risk?: string[];
 }
 
 /** Per-path review gate policy and per-gate round limit. */
@@ -237,6 +243,22 @@ export interface ReviewPolicy {
    * Settable only in `.factory/project.yml` (not via `crewmill config apply`).
    */
   guardedPathsFloor?: boolean;
+  /**
+   * Per gate, whether a review asked after the gate approved an earlier head
+   * covers only the change since that head (a delta review). A gate left out
+   * has delta reviews on.
+   */
+  delta?: Record<string, boolean>;
+  /** The gates for which a path no class matches is a risk tier (see `ReviewPolicyClass.risk`). */
+  defaultRisk?: string[];
+  /**
+   * Glob patterns of paths whose files are per-change declarations, which a
+   * pull request adds as its own (for example a budget it declares for the
+   * project's own checks to police). The review tier's limit rule judges such
+   * a file by what it changes in existing limits: a new declaration is not a
+   * weakened limit, while an edited or removed limit line still is.
+   */
+  declarationPaths?: string[];
 }
 
 /** Effective per-role review session limits, editable by the lead. */
@@ -584,6 +606,8 @@ export interface ProjectFile {
     queueGate?: OpsHook;
     /** Maps failing test files and issue labels to areas for main-health pauses. */
     testAreas?: OpsHook;
+    /** Prints a full run's per-test report for main health, before the artifact. */
+    fullRunReport?: OpsHook;
   };
 }
 

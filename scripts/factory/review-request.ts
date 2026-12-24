@@ -50,7 +50,14 @@ import { issueCommentsRest } from './collectors/github.ts';
 import { earlierVerdicts, type Findings } from './review-findings.ts';
 import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';
-import { tierForHead } from './review-tier-read.ts';
+import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
+import {
+  decideScope,
+  readStoredScope,
+  scopeText,
+  type ReviewScope,
+} from './review-scope.ts';
+import { tierForHead, tierOfDelta } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
@@ -103,6 +110,13 @@ export interface ReviewTarget {
    * requests the same review.
    */
   tier?: StoredTier;
+  /**
+   * Whether the review covers the whole change or only the change since the
+   * gate's approved head (review-scope.ts), as last decided: when it was
+   * asked, where the asker could read it, and again when its session starts.
+   * It is not part of what makes two requests the same review.
+   */
+  scope?: ReviewScope;
 }
 
 export interface ReviewRequest extends ReviewTarget {
@@ -115,6 +129,7 @@ export interface ReviewRequest extends ReviewTarget {
   startedAt?: string;
   /** This reviewer's verdict number on the pull request, set when the session is prompted. */
   round?: number;
+  /** When the review ended: its verdict, superseded, or lost (`failed`). */
   finishedAt?: string;
   archivedAt?: string;
   /** A failed start waits until here, so frequent passes do not repeat its calls. */
@@ -288,12 +303,16 @@ function parseReviewRow(raw: unknown): ReviewRequest | undefined {
       (typeof row.agent !== 'string' || !UUID.test(row.agent)))
   )
     return undefined;
-  const { tier, ...rest } = row;
+  const { tier, scope, ...rest } = row;
   const stored = readStoredTier(tier);
+  // A scope that does not read is left out, as a tier is: the session's
+  // start decides it again.
+  const kept = readStoredScope(scope);
   return {
     ...rest,
     repo,
     ...(stored ? { tier: stored } : {}),
+    ...(kept ? { scope: kept } : {}),
   };
 }
 
@@ -1066,6 +1085,8 @@ interface RequestDeps {
   lockOptions?: LockOptions;
   /** The project's check request; CHECK_REQUEST when absent (tests). */
   checkRequest?: CheckRequestSettings | null;
+  /** How a delta review reads the change since the approved head; with git in the scratch root when absent. */
+  ownDelta?: OwnDeltaReader;
 }
 
 export function requestReview(args: string[], deps: RequestDeps): number {
@@ -1209,12 +1230,53 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         enabled &&
         (again !== undefined ||
           !standingRequest(readAllReviews(deps.paths), target, true));
-      const stored = made ? tierOnce() : undefined;
-      return stored ? { ...target, tier: stored } : target;
+      const scope = made ? scopeOf(gate) : undefined;
+      // A delta review's tier is its delta's; a full review's, or a delta's
+      // whose diff could not be read, is the whole pull request's.
+      const stored = made ? (deltaTier(scope) ?? tierOnce()) : undefined;
+      return {
+        ...target,
+        ...(stored ? { tier: stored } : {}),
+        ...(scope ? { scope } : {}),
+      };
+    };
+    // Whether the gate reviews the whole change or only the change since the
+    // head it approved; unreadable comments leave it to the session's start.
+    const delta = deps.ownDelta ?? fetchedDeltaReader();
+    const scopeOf = (gate: Reviewer): ReviewScope | undefined => {
+      try {
+        return decideScope(
+          { repo, number, reviewer: gate, head },
+          pull,
+          readComments(),
+          reviewerLogin(repo),
+          { fork: forkHead(repo, pull), delta },
+        );
+      } catch {
+        return undefined;
+      }
+    };
+    const deltaTier = (scope: ReviewScope | undefined) => {
+      const base = pull.base?.sha;
+      if (scope?.kind !== 'delta' || !base) return undefined;
+      try {
+        const change = delta(repo, { from: scope.from, head, base });
+        return 'problem' in change
+          ? undefined
+          : tierOfDelta(
+              repo,
+              change,
+              scope.from,
+              head,
+              (pull.labels ?? []).flatMap(({ name }) => (name ? [name] : [])),
+            );
+      } catch {
+        return undefined;
+      }
     };
     const report = (row: ReviewRequest) =>
       deps.out(
-        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
+        `${row.status}: ${row.reviewer.toUpperCase()} ${reviewTarget(row)} at ${head}${row.scope?.from ? ` (${scopeText(row.scope)})` : ''}${row.extraRound ? ' (extra round the lead allowed)' : ''}`,
       );
     // A final review asks every gate the change needs under the review policy;
     // when no explicit policy is set, G5 reviews every change and asking G6
@@ -1245,32 +1307,34 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     }
     // Under a check request a product head is reviewed only once its
     // requested checks passed (check-request.ts), whoever asks; the lead may
-    // still ask, and is told what the head waits on.
-    const checkRequest =
-      deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
-    if (checkRequest && repo === PRODUCT_REPO) {
-      const subject = current(deps.paths).subjects[`pr:${number}`];
-      const wait = !subject
-        ? 'unseen'
-        : subject.sha !== head
+    // still ask, and is told what the head waits on. It comes after the round
+    // cap: a refusal past the limit is final and needs no collected state.
+    const checksRefusal = (): string | undefined => {
+      const checkRequest =
+        deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+      if (checkRequest && repo === PRODUCT_REPO) {
+        const subject = current(deps.paths).subjects[`pr:${number}`];
+        const wait = !subject
           ? 'unseen'
-          : checksWait(subject, deps.now().getTime(), checkRequest);
-      const why =
-        wait === 'unseen'
-          ? `the factory has not collected ${head} yet; ask again in a few minutes`
-          : wait === 'not-requested'
-            ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
-            : wait === 'running'
-              ? `the requested checks have not passed on ${head} yet; ask again once they have`
-              : wait === 'missing'
-                ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
-                : null;
-      if (why && !deps.lead) {
-        deps.err(`crewmill review: ${why}`);
-        return 1;
+          : subject.sha !== head
+            ? 'unseen'
+            : checksWait(subject, deps.now().getTime(), checkRequest);
+        const why =
+          wait === 'unseen'
+            ? `the factory has not collected ${head} yet; ask again in a few minutes`
+            : wait === 'not-requested'
+              ? `no checks are requested for ${head}: run crewmill-task request-checks pr:${number} first`
+              : wait === 'running'
+                ? `the requested checks have not passed on ${head} yet; ask again once they have`
+                : wait === 'missing'
+                  ? `required checks missing on head ${head}: rerun them, or run crewmill-task request-checks pr:${number} again`
+                  : null;
+        if (why && !deps.lead) return `crewmill review: ${why}`;
+        if (why)
+          deps.err(`crewmill review: asking as the lead, although ${why}`);
       }
-      if (why) deps.err(`crewmill review: asking as the lead, although ${why}`);
-    }
+      return undefined;
+    };
     // Round cap: a new round past the gate's limit is refused unless the lead
     // allowed it, and only such a round is marked as the lead's. A request
     // already standing for this head is no new round, and makes no new row.
@@ -1322,6 +1386,11 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         deps.err(refusal);
         return 1;
       }
+      const waiting = checksRefusal();
+      if (waiting) {
+        deps.err(waiting);
+        return 1;
+      }
       return deps.legacy(review(reviewer!));
     }
 
@@ -1344,6 +1413,20 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     // A refused requested gate needs no self-check first.
     if (reviewer && capped.has(reviewer)) {
       deps.err(capped.get(reviewer)!);
+      return 1;
+    }
+    // The wait on the head's checks applies only to a gate that would be
+    // asked; a request that only meets refusals or verdicts gets those.
+    const toAsk = needed.filter(
+      (gate) =>
+        !capped.has(gate) &&
+        (gate === reviewer || !(answered.has(gate) || carried.has(gate))),
+    );
+    const waiting = toAsk.length ? checksRefusal() : undefined;
+    if (waiting) {
+      for (const gate of needed)
+        if (capped.has(gate)) deps.err(capped.get(gate)!);
+      deps.err(waiting);
       return 1;
     }
     // The self-check covers the gates that will be asked: not a refused gate.

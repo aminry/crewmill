@@ -10,6 +10,7 @@ import { PRIORITY_SKIP_MS, raisePrioritySkips } from '../priority-skips.ts';
 import { factoryMerge } from '../factory-merge.ts';
 import { prCheckNotices } from '../pr-check-notices.ts';
 import { adoptPull } from '../task-adopt.ts';
+import { approvedWaitingLines } from '../approved-waiting.ts';
 import { issueFacts } from '../collectors/backlog.ts';
 import {
   chmodSync,
@@ -59,6 +60,7 @@ import {
   clearArchivedOwnerPulls,
   currentHandover,
   isHeldPull,
+  openPullStart,
   openTaskPulls,
   releaseTaskClaim,
 } from '../task-idle.ts';
@@ -233,6 +235,8 @@ interface Options {
     body?: string;
     draft?: boolean;
     labels?: string[];
+    /** Its head is a fork's. */
+    fork?: boolean;
   }[];
   /** PATCH calls on a pull request path that GitHub fails. */
   pullPatchFails?: RegExp;
@@ -409,7 +413,7 @@ function setup(options: Options = {}) {
         head: {
           ref: pull.branch,
           sha: HEAD,
-          repo: { full_name: repo },
+          repo: { full_name: pull.fork ? 'someone/fork' : repo },
         },
         base: {
           ref: repo === FACTORY.repo ? FACTORY.base : PRODUCT.base,
@@ -433,8 +437,17 @@ function setup(options: Options = {}) {
           return ok(JSON.stringify(pullPayload(own)));
         }
       }
-      if (args[1]?.includes('/pulls?'))
-        return ok(JSON.stringify(open.map(pullPayload)));
+      if (args[1]?.includes('/pulls?')) {
+        // GitHub's pages of `per_page` (30 by default), from `page` 1.
+        const query = new URLSearchParams(args[1].split('?')[1]);
+        const size = Number(query.get('per_page') ?? 30);
+        const page = Number(query.get('page') ?? 1);
+        return ok(
+          JSON.stringify(
+            open.slice((page - 1) * size, page * size).map(pullPayload),
+          ),
+        );
+      }
       if (
         options.dequeueEvidence &&
         /\/issues\/[1-9]\d*\/comments\?per_page=100$/.test(args[1]!)
@@ -724,11 +737,14 @@ const archives = (calls: string[][]) =>
 const issueReads = (calls: string[][]) =>
   calls.filter((call) => call[0] === 'gh' && call[1] === 'api');
 const text = (out: string[]) => out.join('\n');
-/** A fresh start's read of the factory pull requests that may name its issue (issue 4987). */
-const FACTORY_PULLS_READ = [
-  'gh',
-  'api',
-  `repos/${FACTORY.repo}/pulls?state=open&per_page=100`,
+/**
+ * A fresh start's reads of the open pull requests that may name its issue:
+ * the factory's (issue 4987), and the product's opened since the last collect
+ * (issue 47), one list each per pass.
+ */
+const OPEN_PULLS_READS = [
+  ['gh', 'api', `repos/${PRODUCT_REPO}/pulls?state=open&per_page=100`],
+  ['gh', 'api', `repos/${FACTORY.repo}/pulls?state=open&per_page=100`],
 ];
 /** The value after a flag in a `paseo` call. */
 const flag = (call: string[], name: string) => call[call.indexOf(name) + 1];
@@ -1260,7 +1276,7 @@ describe('the task runner starts a session', () => {
     expect(recycle(t.deps, t.state)).toBe('done');
     expect(issueReads(t.calls)).toEqual([
       ['gh', 'api', `repos/${PRODUCT_REPO}/issues/4102`],
-      FACTORY_PULLS_READ,
+      ...OPEN_PULLS_READS,
     ]);
     expect(runs(t.calls)).toHaveLength(1);
     expect(runs(t.calls)[0]).toContain('task=4102');
@@ -1378,7 +1394,7 @@ describe('the task runner starts a session', () => {
     expect(recycle(t.deps, t.state)).toBe('done');
     expect(issueReads(t.calls)).toEqual([
       ['gh', 'api', `repos/${PRODUCT_REPO}/issues/4100`],
-      FACTORY_PULLS_READ,
+      ...OPEN_PULLS_READS,
     ]);
     const create = t.calls.find(
       (call) => call[1] === 'workspace' && call[2] === 'create',
@@ -1699,7 +1715,7 @@ describe('the task runner starts a session', () => {
     expect(recycle(t.deps, t.state)).toBe('done');
     expect(issueReads(t.calls)).toEqual([
       ['gh', 'api', `repos/${PRODUCT_REPO}/issues/4100`],
-      FACTORY_PULLS_READ,
+      ...OPEN_PULLS_READS,
     ]);
     expect(runs(t.calls)).toHaveLength(1);
     expect(runs(t.calls)[0]).toEqual(
@@ -2654,7 +2670,7 @@ describe('the task runner starts a session', () => {
       recycle(t.deps, t.state);
       expect(runs(t.calls)).toEqual([]);
       expect(text(t.out)).toContain(
-        'the open factory pull requests could not be read to check issue 4099; the next tick tries again',
+        'the open pull requests could not be read to check issue 4099; the next tick tries again',
       );
     });
 
@@ -2867,6 +2883,350 @@ describe('the task runner starts a session', () => {
       'not started: frontend-a: 2 sessions were started this tick, the most one tick starts',
     );
   });
+});
+
+// Issue 47: an open pull request that closes an issue holds it whatever issue
+// its own session works under, as `claim` reads it, so the task runner starts
+// no session whose claim would be refused and gives the slot the next issue.
+describe('an open pull request that closes another session’s issue (issue 47)', () => {
+  const BRANCH = 'backend-b/issue-4098-20261217-0800';
+  /** Its session, which works issue 4098, as Paseo lists it. */
+  const owners = {
+    live: {
+      owner: OLD,
+      sessions: [
+        { id: OLD, role: 'backend-b', status: 'running', task: '4098' },
+      ],
+    },
+    closed: {
+      owner: OLD,
+      sessions: [
+        { id: OLD, role: 'backend-b', status: 'closed', task: '4098' },
+      ],
+    },
+    gone: { owner: OLD, sessions: [] },
+    none: { owner: '', sessions: [] },
+  } as const;
+  type Owner = keyof typeof owners;
+  interface Shape {
+    /** The factory repository's (`factory-pr:251`), not the product's (`pr:300`). */
+    factory?: boolean;
+    /** A fork's. */
+    fork?: boolean;
+    /** The project its `factory-owner-project` line names; this one's by default. */
+    project?: string;
+    labels?: string[];
+    /** Open pull requests of the product repository listed before it, which name no issue. */
+    before?: number;
+  }
+  const pullOf = (owner: Owner, line: string, shape: Shape) => {
+    const marker = owners[owner].owner;
+    return {
+      factory: shape.factory,
+      fork: shape.fork,
+      number: shape.factory ? 251 : 300,
+      branch: BRANCH,
+      owner: marker,
+      labels: shape.labels,
+      body: [
+        ...(marker
+          ? [
+              `<!-- factory-owner: ${marker} -->`,
+              '<!-- factory-owner-role: backend-b -->',
+              `<!-- factory-owner-project: ${shape.project ?? projectMarkerValue(PROJECT.team)} -->`,
+            ]
+          : []),
+        line,
+      ].join('\n'),
+    };
+  };
+  const pullsOf = (owner: Owner, line: string, shape: Shape) => [
+    ...Array.from({ length: shape.before ?? 0 }, (_, i) => ({
+      number: 1000 + i,
+      branch: `lead/chore-${i}`,
+      owner: '',
+      body: '',
+    })),
+    pullOf(owner, line, shape),
+  ];
+  const dispatch = (
+    owner: Owner,
+    line: string,
+    { collected = false, ...shape }: Shape & { collected?: boolean } = {},
+  ) => {
+    const t = setup({
+      events: [
+        ready(4099),
+        ready(4100),
+        ...(collected
+          ? [
+              {
+                subject: 'pr:300',
+                state: 'draft',
+                by: 'collector:github',
+                fields: {
+                  refs: ['issue:4098'],
+                  closes: [4099],
+                  branch: BRANCH,
+                  owner: owners[owner].owner || null,
+                  owner_role: 'backend-b',
+                },
+              },
+            ]
+          : []),
+      ],
+      sessions: [...owners[owner].sessions],
+      pulls: pullsOf(owner, line, shape),
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    return t;
+  };
+  const startedOn = (t: ReturnType<typeof setup>) =>
+    runs(t.calls).map((call) => call.find((arg) => arg.startsWith('task='))!);
+  /** The setup's GitHub and Paseo, where Paseo also lists the claimant: a fresh backend-a session on issue 4099. */
+  const claimRunner =
+    (t: ReturnType<typeof setup>): Runner =>
+    (command, args, opts) => {
+      const result = t.deps.run(command, args, opts);
+      if (command !== 'paseo' || args[0] !== 'ls') return result;
+      const claimant = {
+        id: NEW,
+        status: 'running',
+        labels: { team: TASK_PROJECT.team, role: 'backend-a', task: '4099' },
+      };
+      return {
+        ...result,
+        stdout: JSON.stringify([...JSON.parse(result.stdout), claimant]),
+      };
+    };
+  /** `crewmill-task claim 4099` of a fresh backend-a session, against the same GitHub and Paseo. */
+  const claim = (owner: Owner, line: string, shape: Shape = {}) => {
+    const t = setup({
+      events: [ready(4099), ready(4100)],
+      sessions: [...owners[owner].sessions],
+      pulls: pullsOf(owner, line, shape),
+    });
+    appendLines(t.deps.paths, t.lines);
+    const err: string[] = [];
+    const code = drTask(['claim', '4099'], {
+      ...t.deps,
+      env: { FACTORY_AGENT_ROLE: 'backend-a', PASEO_AGENT_ID: NEW },
+      runner: claimRunner(t),
+      out: () => {},
+      err: (one) => err.push(one),
+    });
+    return { code, err: text(err) };
+  };
+
+  test.each([
+    ['Closes #4099', false],
+    ['Fixes #4099', false],
+    ['Closes #4099', true],
+  ])(
+    'a live session’s pull request with “%s” holds the issue, and the slot starts the next one (collected: %s)',
+    (line, collected) => {
+      const t = dispatch('live', line, { collected });
+      expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+      expect(text(t.out)).toContain(
+        'not started: backend-a: issue 4099 has an open pull request owned by another session (pr:300)',
+      );
+    },
+  );
+
+  test.each(['gone', 'none'] as const)(
+    'one whose owner is %s is adopted by a fresh session on the issue',
+    (owner) => {
+      const t = dispatch(owner, 'Closes #4099');
+      expect(startedOn(t), text(t.out)).toEqual(['task=4099']);
+      expect(
+        runs(t.calls)[0]!.find((arg) => arg.startsWith('You are')),
+      ).toContain('run `crewmill-task adopt pr:300`');
+    },
+  );
+
+  // G6 on #48: the fresh start reads every page of a list, as `claim` does,
+  // so a repository with 100 or more open pull requests is no stall.
+  test('past a hundred open product pull requests the dispatch and the claim still agree', () => {
+    const shape = { before: 150 };
+    const t = dispatch('live', 'Closes #4099', shape);
+    expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+    expect(text(t.out)).toContain(
+      'not started: backend-a: issue 4099 has an open pull request owned by another session (pr:300)',
+    );
+    expect(issueReads(t.calls)).toEqual(
+      expect.arrayContaining([
+        ['gh', 'api', `repos/${PRODUCT_REPO}/pulls?state=open&per_page=100`],
+        [
+          'gh',
+          'api',
+          `repos/${PRODUCT_REPO}/pulls?state=open&per_page=100&page=2`,
+        ],
+      ]),
+    );
+    expect(claim('live', 'Closes #4099', shape).err).toContain(
+      'has an open pull request owned by another session',
+    );
+    const free = dispatch('gone', 'Closes #4099', shape);
+    expect(startedOn(free), text(free.out)).toEqual(['task=4099']);
+    expect(claim('gone', 'Closes #4099', shape).code).toBe(0);
+  });
+
+  // G6 on #48: the factory's configured hold label holds a pull request for
+  // the claim as it does for the fresh start (`isHeldPull`).
+  test('a factory pull request on the factory’s hold label holds the issue for both', () => {
+    vi.spyOn(FACTORY, 'holdLabel', 'get').mockReturnValue('factory-hold');
+    const shape = { factory: true, labels: ['factory-hold'] };
+    for (const owner of ['gone', 'none'] as const) {
+      const t = dispatch(owner, 'Fixes: shop#4099', shape);
+      expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+      expect(text(t.out)).toContain(
+        'issue 4099 has an open pull request owned by another session (factory-pr:251)',
+      );
+      expect(claim(owner, 'Fixes: shop#4099', shape).err).toContain(
+        'has an open pull request owned by another session',
+      );
+    }
+  });
+
+  // G6 on #48: while the factory's pull requests name no product issue, the
+  // claim still reads GitHub for an issue the collected state shows an
+  // unowned pull request on, and so does the fresh start.
+  test('without factory issue names, an issue with a collected unowned pull request is read live by both', () => {
+    vi.spyOn(FACTORY, 'landing', 'get').mockReturnValue(undefined);
+    const options = {
+      events: [
+        ready(4099),
+        ready(4100),
+        {
+          subject: 'pr:301',
+          state: 'draft',
+          by: 'collector:github',
+          fields: {
+            refs: ['issue:4099'],
+            branch: 'backend-a/issue-4099-20261217-0700',
+            owner: null,
+            owner_role: 'backend-a',
+          },
+        },
+      ],
+      sessions: [...owners.live.sessions],
+      pulls: [
+        {
+          number: 301,
+          branch: 'backend-a/issue-4099-20261217-0700',
+          owner: '',
+          body: 'Refs: issue 4099',
+        },
+        pullOf('live', 'Closes #4099', {}),
+      ],
+    };
+    const t = setup({
+      ...options,
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    appendLines(t.deps.paths, t.lines);
+    recycle(t.deps, t.state);
+    expect(startedOn(t), text(t.out)).toEqual(['task=4100']);
+    expect(text(t.out)).toContain(
+      'issue 4099 has an open pull request owned by another session (pr:300)',
+    );
+    const c = setup(options);
+    appendLines(c.deps.paths, c.lines);
+    const err: string[] = [];
+    const code = drTask(['claim', '4099'], {
+      ...c.deps,
+      env: { FACTORY_AGENT_ROLE: 'backend-a', PASEO_AGENT_ID: NEW },
+      runner: claimRunner(c),
+      out: () => {},
+      err: (one) => err.push(one),
+    });
+    expect(code).toBe(1);
+    expect(text(err)).toContain(
+      'has an open pull request owned by another session',
+    );
+  });
+
+  test('a fork’s pull request holds the issue it names, and one of an odd shape fails no list', () => {
+    const own = {
+      number: 300,
+      draft: true,
+      updated_at: '2026-12-10T09:30:00Z',
+      head: { ref: BRANCH, sha: HEAD, repo: { full_name: PRODUCT_REPO } },
+      base: { ref: PRODUCT.base },
+      labels: [],
+      body: `<!-- factory-owner: ${OLD} -->\nRefs: issue 4098`,
+    };
+    const fork = (number: unknown, body: unknown) => ({
+      number,
+      head: { ref: 'main', repo: { full_name: 'someone/fork' } },
+      base: { ref: PRODUCT.base },
+      body,
+    });
+    const listed = [own, fork(301, 'Closes #4099'), fork('x', 7), fork(302, 7)];
+    const pulls = openTaskPulls((_command, args) => ({
+      code: 0,
+      stdout: JSON.stringify(
+        args[1]!.startsWith(`repos/${PRODUCT_REPO}/`) ? listed : [],
+      ),
+      stderr: '',
+    }));
+    expect(pulls.ownedBy(OLD)?.map(({ number }) => number)).toEqual([300]);
+    const issue = (id: string) => ({ id, fields: {} });
+    expect(
+      pulls.naming(issue('4099'))?.map(({ number, held }) => [number, held]),
+    ).toEqual([[301, true]]);
+    expect(openPullStart(pulls.naming(issue('4099')), new Set())).toEqual({
+      held: 'pr:301',
+    });
+    expect(pulls.naming(issue('4098'))?.map(({ number }) => number)).toEqual([
+      300,
+    ]);
+  });
+
+  // The dispatch and the claim read GitHub through one predicate
+  // (`openPullNames`): a start goes to an issue exactly when its claim
+  // would take it, and each row also says which way that is.
+  const held = (owner: Owner) => owner === 'live' || owner === 'closed';
+  test.each([
+    ...(['live', 'closed', 'gone', 'none'] as const).flatMap(
+      (owner): [Owner, string, Shape, boolean][] => [
+        [owner, 'Closes #4099', {}, held(owner)],
+        [owner, 'Resolves #4099', {}, held(owner)],
+        [owner, 'Refs: issue 4099', {}, held(owner)],
+        // Names another issue only (its branch names 4098).
+        [owner, 'Closes #4097', {}, false],
+        [owner, 'Fixes: shop#4099', { factory: true }, held(owner)],
+        // A factory pull request's closing keyword closes the factory's issue.
+        [owner, 'Closes #4099', { factory: true }, false],
+        // A fork's holds the issue whoever its body names.
+        [owner, 'Closes #4099', { fork: true }, true],
+      ],
+    ),
+    // Another project's is never this project's to adopt: in the product
+    // repository it holds the issue; in the factory repository it names
+    // that project's issues, not this one's.
+    ['gone', 'Refs: issue 4099', { project: 'other' }, true],
+    ['gone', 'Refs: issue 4099', { project: 'other', factory: true }, false],
+  ] as [Owner, string, Shape, boolean][])(
+    'with a %s owner and “%s” (%o), the dispatch starts the issue exactly when its claim takes it',
+    (owner, line, shape, holds) => {
+      const t = dispatch(owner, line, shape);
+      const started = startedOn(t).includes('task=4099');
+      const claimed = claim(owner, line, shape);
+      expect(started, text(t.out)).toBe(!holds);
+      expect(claimed.code === 0, claimed.err).toBe(!holds);
+      if (holds) {
+        expect(text(t.out)).toContain(
+          'issue 4099 has an open pull request owned by another session',
+        );
+        expect(claimed.err).toContain(
+          'has an open pull request owned by another session',
+        );
+      }
+    },
+  );
 });
 
 describe('the session caps of an installation with several projects', () => {
@@ -9379,6 +9739,199 @@ describe('the soft cost limit', () => {
       at(NOW);
       at('2026-12-10T10:10:00Z');
       expect(desk()).toHaveLength(1);
+    });
+
+    // The pull request as the collector last saw it, before the check-in.
+    const older = 'c'.repeat(40);
+    const onHead = (fields: Record<string, unknown>, sha = head): Event[] => [
+      {
+        subject: 'pr:4007',
+        state: 'draft',
+        sha,
+        ts: '2026-12-10T08:00:00Z',
+        fields: {
+          owner: OLD,
+          owner_role: 'backend-a',
+          branch: 'backend-a/issue-4099',
+          ci: 'success',
+          labels: [],
+          ...fields,
+        },
+      },
+    ];
+    // A final review of the pull request in the review runner's list.
+    const reviewRow = (status: string, reviewHead = head) => ({
+      id: 'ffffffff-1111-4222-8333-000000004007',
+      repo: PRODUCT_REPO,
+      number: 4007,
+      reviewer: 'g5',
+      proofPlan: false,
+      head: reviewHead,
+      requestedAt: '2026-12-10T09:30:00Z',
+      status,
+      attempts: status === 'queued' ? 0 : 1,
+    });
+    const reviewing = (home: string, rows: object[]) =>
+      writeFileSync(join(home, 'review-sessions.json'), JSON.stringify(rows));
+
+    test.each<[string, Event[], object[], boolean]>([
+      [
+        'in the merge queue',
+        onHead({ draft: false, labels: ['queued'] }),
+        [],
+        false,
+      ],
+      ['running checks on its head', onHead({ ci: 'pending' }), [], true],
+      [
+        'in a review queued on its head',
+        onHead({}),
+        [reviewRow('queued')],
+        true,
+      ],
+      [
+        'in a review starting on its head',
+        onHead({}),
+        [reviewRow('starting')],
+        true,
+      ],
+      [
+        'in a review running on its head',
+        onHead({}),
+        [reviewRow('active')],
+        true,
+      ],
+    ])(
+      'a pull request %s holds the relay as long as it waits (issue 54)',
+      (_, events, rows, draft) => {
+        const { t, at, desk, pull } = moving(events);
+        pull.draft = draft;
+        reviewing(t.home, rows);
+        at(NOW);
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toEqual([]);
+        // Well past the hour a move holds it for: the wait still holds it.
+        at('2026-12-10T12:30:00Z');
+        expect(desk()).toEqual([]);
+        expect(kept(t.home).backstops?.[OLD]?.deskAt).toBeUndefined();
+      },
+    );
+
+    test.each<[string, Event[], object[]]>([
+      ['green checks and no review asked', onHead({}), []],
+      ['red checks', onHead({ ci: 'failure' }), []],
+      ['checks running on an older head', onHead({ ci: 'pending' }, older), []],
+      [
+        'the queued label on an older head',
+        onHead({ labels: ['queued'] }, older),
+        [],
+      ],
+      ['a review of an older head', onHead({}), [reviewRow('queued', older)]],
+      ['a finished review', onHead({}), [reviewRow('finished')]],
+    ])(
+      'a pull request with %s and no change since the check-in is relayed as blocked (issue 54)',
+      (_, events, rows) => {
+        const { t, at, desk } = moving(events);
+        reviewing(t.home, rows);
+        at(NOW);
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toEqual([
+          'BLOCKED: backend-a on issue 4099 has run for 3h 10m. Status: no handover reply yet. Session in a turn. Pull requests: #4007 (draft, head d69d133); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+        ]);
+      },
+    );
+
+    test("a wait does not hold the builder's own blocked answer (issue 54)", () => {
+      const { t, at, desk } = moving(onHead({ ci: 'pending' }));
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      writeFileSync(
+        join(t.program, 'handover', 'backend-a.md'),
+        `# Current\nTASK BACKSTOP ${OLD} blocked: waiting on a fixture\n## History\n`,
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('Status: blocked (details in the handover)');
+    });
+
+    test('a review lost past its limit is a move: its own notice tells the builder, and the relay waits an hour (issue 54)', () => {
+      const { t, at, desk } = moving(onHead({}));
+      reviewing(t.home, [reviewRow('active')]);
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      // The review runner gives up on the session (review-runner.ts), and
+      // lostReviewNotice tells the builder to ask again.
+      reviewing(t.home, [
+        {
+          ...reviewRow('failed'),
+          finishedAt: '2026-12-10T10:30:00.000Z',
+        },
+      ]);
+      at('2026-12-10T10:40:00Z');
+      at('2026-12-10T11:29:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T11:31:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('last moved 1h 1m ago');
+    });
+
+    test('a review lost before the check-in, or of an older head, is no move (issue 54)', () => {
+      const { t, at, desk } = moving(onHead({}));
+      reviewing(t.home, [
+        { ...reviewRow('failed'), finishedAt: '2026-12-10T09:50:00.000Z' },
+        {
+          ...reviewRow('failed', older),
+          id: 'ffffffff-1111-4222-8333-000000004008',
+          finishedAt: '2026-12-10T10:05:00.000Z',
+        },
+      ]);
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain(
+        'no push, review, check or queue change seen',
+      );
+    });
+
+    test('a queue wait past its own limit is reported by its own notice, not as blocked (issue 54)', () => {
+      const { t, at, desk, pull } = moving(
+        onHead({
+          draft: false,
+          labels: ['queued'],
+          queueDeadChecks: ['Pre-queue checks: cancelled'],
+          queueDeadSince: '2026-12-10T09:00:00Z',
+        }),
+      );
+      pull.draft = false;
+      at(NOW);
+      at('2026-12-10T12:30:00Z');
+      expect(desk()).toEqual([]);
+      expect(
+        approvedWaitingLines(
+          t.state,
+          new Date('2026-12-10T12:30:00Z'),
+          // The factory asked Mergify to queue the head at 09:00.
+          () => Date.parse('2026-12-10T09:00:00Z'),
+        ),
+      ).toEqual([
+        `ACTION approved-waiting pr:4007 ${head}:Pre-queue_checks=cancelled 210`,
+      ]);
+    });
+
+    test('a push to the pull request ends the wait on its old head (issue 54)', () => {
+      const { at, desk, pull } = moving(onHead({ ci: 'pending' }));
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      // The push is a move, held for its hour; the old head's checks are not a wait.
+      pull.head.sha = newer;
+      at('2026-12-10T10:20:00Z');
+      at('2026-12-10T11:19:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T11:21:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain('last moved 1h 1m ago');
     });
 
     test.each([

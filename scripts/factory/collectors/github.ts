@@ -106,7 +106,8 @@ const REPO = PRODUCT.repo;
 // The repository's own owner and name, not `product.name`, which is the
 // product's display name and need not be the repository's.
 const [REPO_OWNER, REPO_NAME] = REPO.split('/') as [string, string];
-const MAX_OPEN_PAGES = 10;
+/** The most pages of 100 an open pull request list is read in before it fails closed. */
+export const MAX_OPEN_PAGES = 10;
 const MAX_COMMENT_PAGES = 20;
 const ROLLUP_BATCH_SIZE = 25;
 const MAX_ROLLUP_PAGES = 10;
@@ -140,6 +141,8 @@ interface RollupItem {
   workflowName?: string;
   workflowId?: number;
   workflowRunId?: number;
+  /** The status of the check run's suite (its workflow run, for Actions). */
+  runStatus?: string;
   startedAt?: string;
   completedAt?: string;
 }
@@ -176,6 +179,7 @@ interface GraphqlContextNode {
   startedAt?: string | null;
   completedAt?: string | null;
   checkSuite?: {
+    status?: string | null;
     app?: { slug?: string | null } | null;
     workflowRun?: {
       databaseId?: number | null;
@@ -272,7 +276,7 @@ interface GraphqlCursorResponse {
 }
 
 const ROLLUP_CONTEXT_FIELDS =
-  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
+  'pageInfo { hasNextPage endCursor } nodes { __typename ... on CheckRun { databaseId name status conclusion detailsUrl startedAt completedAt checkSuite { status app { slug } workflowRun { databaseId workflow { databaseId name } } } } ... on StatusContext { context state targetUrl } }';
 
 const GATE_RUN_FIELDS = 'databaseId externalId conclusion status summary';
 const CARRY_FIELDS = PRODUCT.reviewGates.carryName
@@ -629,6 +633,7 @@ function normalizeRollupNode(node: GraphqlContextNode): RollupItem {
     item.workflowId = workflowRun!.workflow!.databaseId!;
   if (Number.isSafeInteger(workflowRun?.databaseId))
     item.workflowRunId = workflowRun!.databaseId!;
+  if (node.checkSuite?.status) item.runStatus = node.checkSuite.status;
   return item;
 }
 
@@ -1758,10 +1763,12 @@ function collectGithub(
       // moving updatedAt (check-request.ts).
       Boolean(cached.facts.requiredChecksMissing?.length) ||
       // A requested head whose requested checks have not passed: their runs
-      // may be created, and finish, after the label event's read.
+      // may be created, and finish, after the label event's read. So may
+      // those of a head with none, whose run is still pending.
       (state.subjects[`pr:${pull.number}`]?.fields.checks_requested_head ===
         cached.head &&
         cached.facts.requestedChecks !== 'success') ||
+      cached.facts.requestedChecks === 'pending' ||
       watchQueue(
         pull,
         cached.facts,
