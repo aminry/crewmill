@@ -313,6 +313,12 @@ const CHECKS =
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
+/**
+ * An alert the watch observed but held back this pass (a stale collector
+ * during a live collect tick): it sends nothing and keeps the send marks of
+ * its kind and subject, so the alert does not repeat when the hold lapses.
+ */
+const HELD = /^NOTE ([a-z][a-z-]*) (\S+) held \d+$/;
 
 /** A line's identity across ticks: kind, subject and state word, plus count when the route opts in, never elapsed minutes/seconds. */
 export function lineKey(line: string): string | null {
@@ -523,6 +529,13 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
             (deps.now.getTime() - Date.parse(at)) / 60_000 <= ONCE_KEPT_MIN)))
     )
       next[key] = at;
+  }
+  for (const line of lines) {
+    const [, kind, subject] = HELD.exec(line) ?? [];
+    if (!kind || !Object.hasOwn(ROUTES, kind)) continue;
+    const held = `${kind} ${subject}`;
+    for (const [key, at] of Object.entries(before))
+      if (key === held || key.startsWith(`${held} `)) next[key] = at;
   }
   let sessions: unknown;
   const sleeping = new Map<keyof Roster, string>();

@@ -18,6 +18,8 @@ import {
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PRODUCT, PROJECT, RUNNER_CONFIG } from '../project.ts';
 import { hardwareOutput } from '../hardware-hook.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import { watchLines } from '../resets/watch.ts';
 import {
   DEFAULT_FACTORY_ROUTES,
   effectiveWatchRoutes,
@@ -1171,6 +1173,81 @@ test.each([
   t.send([], 301);
   t.send([line], 302);
   expect(t.sends.map((send) => send[1])).toEqual([LEAD, LEAD]);
+});
+
+test('a stale collector held by a live collect tick keeps its send mark, so the lead hears once per episode', () => {
+  const t = setup();
+  const beat = (minute: number) =>
+    JSON.stringify({
+      v: 1,
+      ts: at(minute)
+        .toISOString()
+        .replace(/\.\d{3}Z$/, 'Z'),
+      by: 'collector:actions',
+      op: 'collect',
+      subject: 'collector:actions',
+      fields: { ok: true },
+    });
+  const state = emptyState();
+  foldLines(state, [beat(0)]);
+  // A pass of the routed watch at a minute, with the collect tick live
+  // (below its 30-minute ceiling) or absent between runs.
+  const pass = (minute: number, live: boolean) =>
+    t.send(
+      watchLines(state, at(minute), new Set(), new Set(), false, null, () =>
+        live ? 30 * 60_000 : undefined,
+      ),
+      minute,
+    );
+  const incidents = () =>
+    t.sends.filter((send) =>
+      send[2]?.includes('INCIDENT collector-stale collector:actions stale'),
+    ).length;
+  // Held by a live tick from the first stale sample: nothing is sent yet.
+  expect(pass(11, true)).toEqual([]);
+  expect(incidents()).toBe(0);
+  // The first eligible sample sends; the ticks then drift for the same
+  // stale heartbeat, and the lead is not woken again.
+  for (let minute = 12; minute < 30; minute++) pass(minute, minute % 2 === 1);
+  expect(incidents()).toBe(1);
+  // Past the ceiling a live tick no longer holds it: still the same episode.
+  expect(pass(31, true)).toEqual([]);
+  expect(pass(32, false)).toEqual([]);
+  expect(incidents()).toBe(1);
+  // The heartbeat recovers: the mark clears, so a later episode sends again.
+  foldLines(state, [beat(33)]);
+  pass(34, false);
+  pass(45, true);
+  expect(incidents()).toBe(1);
+  expect(pass(46, false)).toEqual([
+    'INCIDENT collector-stale collector:actions stale 13',
+  ]);
+  expect(incidents()).toBe(2);
+  for (let minute = 47; minute < 60; minute++) pass(minute, minute % 2 === 1);
+  expect(incidents()).toBe(2);
+  expect(t.sends.every((send) => send[1] === LEAD)).toBe(true);
+});
+
+test('a held line keeps the send mark of its own kind and subject only', () => {
+  const t = setup();
+  const actions = 'ACTION collector-stale collector:actions stale 20';
+  const history = 'ACTION collector-stale collector:history stale 20';
+  expect(t.send([actions, history], 0)).toHaveLength(2);
+  // Held: actions keeps its mark; history, absent and not held, loses it,
+  // and a held line of a kind no route knows keeps nothing.
+  t.send(
+    [
+      'NOTE collector-stale collector:actions held 21',
+      'NOTE constructor collector:history held 21',
+    ],
+    1,
+  );
+  expect(Object.keys(JSON.parse(readFileSync(t.stateFile, 'utf8')))).toEqual([
+    'collector-stale collector:actions stale',
+  ]);
+  expect(t.send([actions, history], 2)).toEqual([
+    'INCIDENT collector-stale collector:history stale 20',
+  ]);
 });
 
 test('landing-health-red goes to the lead once per reason until the hook reports ok', () => {
