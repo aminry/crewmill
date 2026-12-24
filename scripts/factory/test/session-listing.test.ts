@@ -6,9 +6,12 @@ import {
   GLOBAL_LISTING,
   LISTING,
   inScope,
+  installationRoots,
+  projectWorktrees,
   scopedListing,
   scopedRunner,
 } from '../session-listing.ts';
+import { PRODUCT } from '../project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 const ok = (body: unknown): RunResult => ({
@@ -106,5 +109,60 @@ describe('the scoped session listing (a session Paseo created late)', () => {
       ['paseo', ...GLOBAL_LISTING],
       ['paseo', 'inspect', 'x'],
     ]);
+  });
+
+  test('a same-team session in another project’s folder under the shared Paseo worktree root is not added', () => {
+    const home = testTempDir('listing-home-');
+    const own = projectWorktrees(paseo(ok([]), ok([])).run, home);
+    expect(own).toBe(join(home, PRODUCT.paseoWorktrees));
+    const sibling = join(home, PRODUCT.paseoWorktreeRoot, 'f0e1d2c3', 'seat');
+    const mine = join(own!, 'seat');
+    mkdirSync(sibling, { recursive: true });
+    mkdirSync(mine, { recursive: true });
+    const roots = installationRoots({}, paseo(ok([]), ok([])).run, home);
+    expect(roots).not.toContain(join(home, PRODUCT.paseoWorktreeRoot));
+    const scope = { team: 'shop', roots };
+    const { run } = paseo(
+      ok([]),
+      ok([
+        session('other-install', 'shop', sibling),
+        session('late', 'shop', mine),
+      ]),
+    );
+    expect(ids(scopedListing(run, scope))).toEqual(['late']);
+  });
+
+  test('the project’s Paseo worktree folder: configured, else as Paseo lists it, else none (no shared root)', () => {
+    const home = '/home/someone';
+    const root = join(home, PRODUCT.paseoWorktreeRoot);
+    const workspaces =
+      (...cwds: string[]): Runner =>
+      (_, args) =>
+        args[0] === 'workspace'
+          ? ok(
+              cwds.map((cwd) => ({
+                project: PRODUCT.paseoProject,
+                isolation: 'worktree',
+                cwd,
+              })),
+            )
+          : ok([]);
+    expect(projectWorktrees(workspaces(), home, 'custom/place')).toBe(
+      join(home, 'custom/place'),
+    );
+    expect(
+      projectWorktrees(workspaces(join(root, 'abcd', 'seat')), home, ''),
+    ).toBe(join(root, 'abcd'));
+    // Unplaced (none listed, or the listed ones disagree): no Paseo folder at all.
+    expect(projectWorktrees(workspaces(), home, '')).toBeNull();
+    expect(
+      projectWorktrees(
+        workspaces(join(root, 'abcd', 'a'), join(root, 'efgh', 'b')),
+        home,
+        '',
+      ),
+    ).toBeNull();
+    const failing: Runner = () => ({ code: 1, stdout: '', stderr: 'no' });
+    expect(projectWorktrees(failing, home, '')).toBeNull();
   });
 });

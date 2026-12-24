@@ -39,6 +39,7 @@ import {
   failureSummary,
   promptFor,
   ROUTES,
+  readLateStarts,
   recycle,
   PLACEHOLDER_PASEO_PROJECT_ID,
   PROJECT,
@@ -2921,6 +2922,33 @@ describe('a launch Paseo refused that may still start late', () => {
     ]);
   });
 
+  test('a record whose workspace or replaced session is not an ID Paseo names is dropped, never passed to paseo', () => {
+    const { t, later } = refused();
+    const file = join(t.paths.root, 'recycle-late-starts.json');
+    const [good] = JSON.parse(readFileSync(file, 'utf8'));
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { ...good, role: 'security', workspace: '--force' },
+        { ...good, role: 'g5', workspace: '' },
+        { ...good, role: 'lead', replaces: '-x' },
+        good,
+      ]),
+    );
+    expect(readLateStarts(t.deps)).toEqual([good]);
+    // Past every record's lifetime, the ended records' workspaces are archived.
+    const { calls } = later(minutes(45));
+    expect(
+      calls.filter(
+        (call) =>
+          call[0] === 'paseo' &&
+          (call.includes('--force') ||
+            call.includes('') ||
+            call.includes('-x')),
+      ),
+    ).toEqual([]);
+  });
+
   test('takes the late session as the replacement, as a normal recycle does', () => {
     const { t, later } = refused();
     const { result, calls } = later(minutes(5), [late(t)]);
@@ -3489,6 +3517,41 @@ describe('an older session of a role that has a newer one', () => {
     expect(t.out.join('\n')).toContain(
       `the older alpha-designer session ${C1.slice(0, 8)} is archived: the role has a newer session ${C2.slice(0, 8)}`,
     );
+  });
+
+  test('a same-team session that only the global listing shows, in a folder outside the installation’s own worktrees, is never swept', () => {
+    const t = alpha({ others: [{ id: C2, role: 'alpha-designer' }] });
+    // Another installation's worktree, under the shared Paseo worktree root
+    // (in `roots`) but outside this installation's own folder.
+    const sibling = join(t.program, 'other-project', 'seat');
+    mkdirSync(sibling, { recursive: true });
+    const own = join(t.program, 'own-project');
+    mkdirSync(own, { recursive: true });
+    t.deps.listingRoots = [own, t.deps.checkout];
+    const run = t.deps.run;
+    t.deps.run = (command, args, options) => {
+      const answer = run(command, args, options);
+      return command === 'paseo' &&
+        args[0] === 'ls' &&
+        args.includes('--global')
+        ? {
+            ...answer,
+            stdout: JSON.stringify([
+              ...JSON.parse(answer.stdout),
+              {
+                id: C1,
+                name: 'other',
+                status: 'idle',
+                cwd: sibling,
+                labels: { team: PROJECT_CONFIG.team, role: 'alpha-designer' },
+              },
+            ]),
+          }
+        : answer;
+    };
+    recycle(t.deps, t.state);
+    expect(archives(t.calls)).not.toContain(C1);
+    expect(t.out.join('\n')).not.toContain(C1.slice(0, 8));
   });
 
   test('the order of the listing does not decide which is older', () => {
@@ -6055,6 +6118,7 @@ describe('the capacity router (issue 3403)', () => {
       ['lands by itself before the next pass', 'late'],
       ["is archived by the next pass's retry", 'retry'],
       ['lands after another slot took its claim', 'taken'],
+      ['lands after its new session went away', 'gone'],
     ] as const)(
       'a builder whose old-session archive %s gets its claim, PR owner and roster then',
       (_, lands) => {
@@ -6105,6 +6169,24 @@ describe('the capacity router (issue 3403)', () => {
             return pass === 2 && lands === 'retry'
               ? reply('')
               : { code: 1, stdout: '', stderr: 'The operation timed out' };
+          }
+          if (
+            lands === 'gone' &&
+            pass === 2 &&
+            command === 'paseo' &&
+            args[0] === 'inspect' &&
+            args[1] === NEW
+          ) {
+            const answer = runner(command, args, options);
+            return {
+              ...answer,
+              code: 0,
+              stdout: JSON.stringify({
+                ...(answer.code === 0 ? JSON.parse(answer.stdout) : {}),
+                Id: NEW,
+                Archived: true,
+              }),
+            };
           }
           if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
             const answer = runner(command, args, options);
@@ -6192,6 +6274,16 @@ describe('the capacity router (issue 3403)', () => {
         expect(recycle(t.deps, current(t.paths)), t.out.join('\n')).not.toBe(
           'failed',
         );
+        if (lands === 'gone') {
+          expect(t.out).toContain(
+            'issue:2656: the claim was NOT handed over (the new session is archived)',
+          );
+          expect(
+            current(t.paths).subjects['issue:2656'].fields.claimed_by,
+          ).toBe('backend-a:3c7d9fd3');
+          expect(edits).toBe(0);
+          return;
+        }
         if (lands === 'taken') {
           expect(t.out).toContain(
             'issue:2656: the claim was NOT handed over (the claim is now held by backend-b:bbbbbbbb)',

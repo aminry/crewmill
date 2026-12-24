@@ -3,15 +3,18 @@
 // a session Paseo created late, after `paseo run` had already given up on it:
 // Paseo records such a session under a workspace of its own that the plain
 // listing does not show. This listing adds those sessions back, but only this
-// team's and only in this installation's worktrees, so a session of another
-// team, or one that runs elsewhere, still never counts.
+// team's and only in this installation's worktrees (the project's own Paseo
+// worktree folder and the product checkout), so a session of another team, of
+// another installation of the same project, or one that runs elsewhere, still
+// never counts.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+import { paseoWorktreesIn } from './local-settings.ts';
 import { programDirectory } from './product.ts';
 import { PRODUCT, TASK_PROJECT } from './project.ts';
-import type { RunResult, Runner } from './runner.ts';
+import { realRunner, type RunResult, type Runner } from './runner.ts';
 
 /** The plain listing every caller read before (`paseo ls --json --background`). */
 export const LISTING = ['ls', '--json', '--background'] as const;
@@ -21,7 +24,7 @@ export const GLOBAL_LISTING = [...LISTING, '--global'] as const;
 /** Which sessions of the global listing count: this team's, in these folders. */
 export interface ListingScope {
   team: string;
-  /** The installation's worktree roots: the Paseo worktree root and the checkout. */
+  /** The installation's worktrees: the project's Paseo worktree folder (when known) and the checkout. */
   roots: readonly string[];
 }
 
@@ -48,24 +51,57 @@ export function underRoots(path: string, roots: readonly string[]): boolean {
   });
 }
 
+/**
+ * The project's own Paseo worktree folder, in full: the configured one, else
+ * the one Paseo lists the project's worktrees in (local-settings.ts), else
+ * null. Never the shared Paseo worktree root, which holds every Paseo
+ * project's worktrees on the machine, another installation's included.
+ */
+export function projectWorktrees(
+  run: Runner,
+  home = homedir(),
+  configured = PRODUCT.paseoWorktrees,
+): string | null {
+  if (configured) return join(home, configured);
+  let listed: unknown;
+  try {
+    const listing = run('paseo', ['workspace', 'ls', '--json', '--background']);
+    listed = listing.code === 0 ? JSON.parse(listing.stdout) : undefined;
+  } catch {
+    listed = undefined;
+  }
+  const folder = paseoWorktreesIn(
+    listed,
+    PRODUCT.paseoProject,
+    home,
+    PRODUCT.paseoWorktreeRoot,
+  );
+  return folder ? join(home, folder) : null;
+}
+
 const rootsByProgram = new Map<string, string[]>();
 
 /**
- * The installation's worktree roots, as the recycle job reads them: the Paseo
- * worktree root and the product checkout (commands/recycle.ts).
+ * The installation's worktrees the global listing's additions must be in:
+ * the project's Paseo worktree folder, when it can be placed, and the product
+ * checkout. One that cannot be placed adds no Paseo worktree (fails closed).
  */
 export function installationRoots(
   env: NodeJS.ProcessEnv = process.env,
+  run: Runner = realRunner,
+  home = homedir(),
 ): string[] {
-  const key = `${env.FACTORY_PROGRAM_DIR ?? ''}\0${process.cwd()}`;
+  const key = `${env.FACTORY_PROGRAM_DIR ?? ''}\0${process.cwd()}\0${home}`;
   let roots = rootsByProgram.get(key);
   if (!roots) {
     const program = programDirectory(env);
+    const worktrees = projectWorktrees(run, home);
     roots = [
-      join(homedir(), PRODUCT.paseoWorktreeRoot),
+      ...(worktrees ? [worktrees] : []),
       ...(program ? [join(program, PRODUCT.checkoutFromProgram)] : []),
     ];
-    rootsByProgram.set(key, roots);
+    // An unplaced folder is asked again next time, since Paseo may list it by then.
+    if (worktrees) rootsByProgram.set(key, roots);
   }
   return roots;
 }

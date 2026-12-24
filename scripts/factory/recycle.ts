@@ -438,6 +438,12 @@ export interface Deps {
   /** The product program folder for builder handovers and workspace roots. */
   program: string;
   roots: string[];
+  /**
+   * The installation's own worktrees, which a session only the global listing
+   * shows must be in to count (session-listing.ts): narrower than `roots`.
+   * When absent, `roots`.
+   */
+  listingRoots?: string[];
   /** The main checkout, which the standing roles share. */
   checkout: string;
   /** The local factory status report included in the desk prompt. */
@@ -1815,7 +1821,10 @@ function listSessions(deps: Deps, args: string[]): PaseoAgent[] | null {
   // worktrees that only the global one shows (session-listing.ts).
   const listing =
     args.join(' ') === LISTING.join(' ')
-      ? scopedListing(deps.run, { team: TEAM, roots: deps.roots })
+      ? scopedListing(deps.run, {
+          team: TEAM,
+          roots: deps.listingRoots ?? deps.roots,
+        })
       : deps.run('paseo', args);
   if (listing.code !== 0) return null;
   try {
@@ -2101,40 +2110,44 @@ function finishReplacement(
   let claimHanded = true;
   if (owed.claim) {
     const subject = owed.claim;
-    const handed = record(
-      deps.paths,
-      (live) => {
-        const held = live.subjects[subject];
-        if (
-          quietRetry &&
-          (held?.state !== 'open' ||
-            claimAlive(held, now, live) !== claimWriter(role, old) ||
-            held.fields.claimed_at !== quietRetry.claimedAt)
-        )
-          return { skip: 'the claim changed before the handover' };
-        // A later pass hands over only the old session's claim or a free one.
-        const holding =
-          held?.state === 'open' ? claimAlive(held, now, live) : null;
-        if (late && holding !== null && holding !== claimWriter(role, old))
-          return { skip: `the claim is now held by ${holding}` };
-        const holder = claimWriter(role, created);
-        const at = stamp(now);
-        return {
-          by: 'collector:recycle',
-          op: 'set',
-          subject,
-          fields: {
-            claimed_by: holder,
-            claimed_at: at,
-            claim_until: stamp(new Date(now.getTime() + CLAIM_TTL_MS)),
-            quiet_retry: quietRetry
-              ? { holder, at, handover: quietRetry.handover }
-              : null,
+    // A later pass never hands a claim to a new session that has since gone.
+    const gone = late && isArchived(deps, 'session', created) === true;
+    const handed = gone
+      ? { written: false as const, reason: 'the new session is archived' }
+      : record(
+          deps.paths,
+          (live) => {
+            const held = live.subjects[subject];
+            if (
+              quietRetry &&
+              (held?.state !== 'open' ||
+                claimAlive(held, now, live) !== claimWriter(role, old) ||
+                held.fields.claimed_at !== quietRetry.claimedAt)
+            )
+              return { skip: 'the claim changed before the handover' };
+            // A later pass hands over only the old session's claim or a free one.
+            const holding =
+              held?.state === 'open' ? claimAlive(held, now, live) : null;
+            if (late && holding !== null && holding !== claimWriter(role, old))
+              return { skip: `the claim is now held by ${holding}` };
+            const holder = claimWriter(role, created);
+            const at = stamp(now);
+            return {
+              by: 'collector:recycle',
+              op: 'set',
+              subject,
+              fields: {
+                claimed_by: holder,
+                claimed_at: at,
+                claim_until: stamp(new Date(now.getTime() + CLAIM_TTL_MS)),
+                quiet_retry: quietRetry
+                  ? { holder, at, handover: quietRetry.handover }
+                  : null,
+              },
+            };
           },
-        };
-      },
-      { now: deps.now },
-    );
+          { now: deps.now },
+        );
     deps.out(
       handed.written
         ? `${subject}: its claim goes to ${created.slice(0, 8)}`
@@ -2716,8 +2729,11 @@ export function readLateStarts(deps: Deps): LateStart[] {
       typeof one.team === 'string' &&
       (one.task === undefined || typeof one.task === 'string') &&
       typeof one.cwd === 'string' &&
+      // Both IDs reach a `paseo` argument: only ones Paseo names.
       typeof one.workspace === 'string' &&
-      (one.replaces === undefined || typeof one.replaces === 'string'),
+      WORKSPACE_ID.test(one.workspace) &&
+      (one.replaces === undefined ||
+        (typeof one.replaces === 'string' && SESSION.test(one.replaces))),
   );
 }
 
