@@ -1,7 +1,6 @@
 import { expect, test } from 'vitest';
-import { differingPaths, type ChangedFile } from '../patch-comparison.ts';
 import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
-import { diffForPaths } from '../review-prompt.ts';
+import type { DeltaHeads, OwnDelta, OwnDeltaReader } from '../review-delta.ts';
 import { parse } from 'yaml';
 import { validateProjectConfig } from '../project-file.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
@@ -14,7 +13,6 @@ import {
   scopeText,
 } from '../review-scope.ts';
 import type { ReviewComment } from '../review-facts.ts';
-import type { Runner } from '../runner.ts';
 import { defaultProjectYaml } from './project-fixture.ts';
 
 const REPO = 'acme/crewmill';
@@ -65,18 +63,6 @@ const RISKY: ReviewPolicy = {
   ],
 };
 
-const file = (
-  filename: string,
-  patch = `@@ -1,1 +1,1 @@\n-old\n+${filename}`,
-  status = 'modified',
-): ChangedFile => ({
-  filename,
-  status,
-  additions: (patch.match(/^\+/gm) ?? []).length,
-  deletions: (patch.match(/^-/gm) ?? []).length,
-  patch,
-});
-
 const g6 = (
   word: 'approved' | 'changes' | 'withdrawn',
   head: string,
@@ -99,23 +85,25 @@ const g5 = (
   createdAt: '2026-12-23T00:00:00Z',
 });
 
-/** A runner that answers GitHub's compare API from a table, and counts reads. */
-function compares(
-  table: Record<string, { status?: string; files?: ChangedFile[] } | 'missing'>,
-): Runner & { reads: string[] } {
-  const reads: string[] = [];
-  const run = ((command: string, args: string[]) => {
-    const path = args[1] ?? '';
-    reads.push(path);
-    const key = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(path)?.[1];
-    const answer = command === 'gh' && key ? table[key] : undefined;
-    if (!answer || answer === 'missing')
-      return { code: 1, stdout: '', stderr: 'HTTP 404: Not Found' };
-    return { code: 0, stdout: JSON.stringify(answer), stderr: '' };
-  }) as Runner & { reads: string[] };
-  run.reads = reads;
-  return run;
+/** A reader that gives one change since the approved head, and records what it was asked. */
+function changes(
+  answer: OwnDelta,
+): OwnDeltaReader & { reads: [string, DeltaHeads][] } {
+  const reads: [string, DeltaHeads][] = [];
+  const read = ((repo: string, heads: DeltaHeads) => {
+    reads.push([repo, heads]);
+    return answer;
+  }) as OwnDeltaReader & { reads: [string, DeltaHeads][] };
+  read.reads = reads;
+  return read;
 }
+
+const own = (paths: string[], conflicts: string[] = []): OwnDelta => ({
+  onto: BASE,
+  paths,
+  conflicts,
+  diff: '',
+});
 
 const target = (reviewer: 'g5' | 'g6' = 'g6') => ({
   repo: REPO,
@@ -125,31 +113,9 @@ const target = (reviewer: 'g5' | 'g6' = 'g6') => ({
 });
 const pull = { base: { sha: BASE } };
 
-/** The pull request changed `scripts/a.ts` at the approved head, and changes it again. */
-function pushAfterApproval(
-  extra: { delta?: ChangedFile[]; atHead?: ChangedFile[] } = {},
-) {
-  return compares({
-    [`${APPROVED}...${HEAD}`]: {
-      status: 'ahead',
-      files: [
-        file('scripts/a.ts', '@@ -2,1 +2,1 @@\n-x\n+y'),
-        ...(extra.delta ?? []),
-      ],
-    },
-    [`${BASE}...${APPROVED}`]: {
-      status: 'ahead',
-      files: [file('scripts/a.ts', '@@ -1,1 +1,1 @@\n-old\n+x')],
-    },
-    [`${BASE}...${HEAD}`]: {
-      status: 'ahead',
-      files: [
-        file('scripts/a.ts', '@@ -1,1 +1,1 @@\n-old\n+y'),
-        ...(extra.atHead ?? []),
-      ],
-    },
-  });
-}
+/** The pull request changed `scripts/a.ts` again since the approved head. */
+const pushAfterApproval = (extra: string[] = []) =>
+  changes(own(['scripts/a.ts', ...extra].sort()));
 
 test('the review policy turns delta reviews off per gate and names risk tiers per class and for unmatched paths', () => {
   const legacy = policyOf();
@@ -235,52 +201,6 @@ test('the example project file accepts the delta switch and risk tiers, and refu
   }
 });
 
-test('differingPaths lists the files whose own change differs between two heads, line numbers left out', () => {
-  const same = file('scripts/same.ts', '@@ -1,1 +1,1 @@\n-a\n+b');
-  const moved = file('scripts/same.ts', '@@ -9,1 +9,1 @@\n-a\n+b');
-  expect(
-    differingPaths(
-      [
-        same,
-        file('scripts/changed.ts', '@@ -1 +1 @@\n-a\n+b'),
-        file('scripts/dropped.ts'),
-      ],
-      [
-        moved,
-        file('scripts/changed.ts', '@@ -1 +1 @@\n-a\n+c'),
-        file('scripts/added.ts'),
-      ],
-    ),
-  ).toEqual(['scripts/added.ts', 'scripts/changed.ts', 'scripts/dropped.ts']);
-  // A file without a patch at either side cannot be ruled out.
-  expect(
-    differingPaths(
-      [{ ...same, patch: undefined }],
-      [{ ...same, patch: undefined }],
-    ),
-  ).toEqual(['scripts/same.ts']);
-  // A rename gives both names.
-  expect(
-    differingPaths(
-      [],
-      [
-        {
-          ...file('scripts/new.ts'),
-          previous_filename: 'scripts/old.ts',
-          status: 'renamed',
-        },
-      ],
-    ),
-  ).toEqual(['scripts/new.ts', 'scripts/old.ts']);
-  // A list GitHub may have cut short rules nothing out.
-  expect(
-    differingPaths(
-      Array.from({ length: 300 }, (_, i) => file(`f${i}`)),
-      [],
-    ),
-  ).toBeUndefined();
-});
-
 test('the approved head is the latest approval, kept by a later CHANGES and dropped by a withdrawal', () => {
   expect(approvedHead([], target(), LOGIN)).toBeUndefined();
   expect(approvedHead([g6('approved', APPROVED, 1)], target(), LOGIN)).toBe(
@@ -327,30 +247,22 @@ test('the approved head is the latest approval, kept by a later CHANGES and drop
   ).toBeUndefined();
 });
 
-test('a push after an approval that touches no risk path gets a delta review of the pull request paths changed since', () => {
-  const run = pushAfterApproval({
-    // A merge of the base brought this in; the pull request does not change it.
-    delta: [file('.github/workflows/ci.yml')],
-  });
+test('a push after an approval that touches no risk path gets a delta review of the paths of its own change since', () => {
+  const read = pushAfterApproval();
   const scope = decideScope(
-    run,
     target(),
     pull,
     [g6('approved', APPROVED, 1)],
     LOGIN,
-    {
-      policy: policyOf(RISKY),
-    },
+    { policy: policyOf(RISKY), delta: read },
   );
   expect(scope).toEqual({
     kind: 'delta',
     from: APPROVED,
     paths: ['scripts/a.ts'],
   });
-  expect(run.reads).toEqual([
-    `repos/${REPO}/compare/${APPROVED}...${HEAD}`,
-    `repos/${REPO}/compare/${BASE}...${APPROVED}`,
-    `repos/${REPO}/compare/${BASE}...${HEAD}`,
+  expect(read.reads).toEqual([
+    [REPO, { from: APPROVED, head: HEAD, base: BASE }],
   ]);
   expect(scopeText(scope)).toBe(
     'delta review of the change since aaaaaaaa: scripts/a.ts',
@@ -358,90 +270,63 @@ test('a push after an approval that touches no risk path gets a delta review of 
   expect(scopeBrief(scope)).toBe('delta from aaaaaaaa');
 });
 
-test('a file whose own change differs only because the base moved under it is in the delta, though the compare between the heads skips it', () => {
-  // `scripts/kept.ts` is the same file at both heads, but the base changed it,
-  // so the pull request now undoes that change: the reviewer must see it.
-  const run = compares({
-    [`${APPROVED}...${HEAD}`]: {
-      status: 'ahead',
-      files: [file('scripts/a.ts')],
-    },
-    [`${BASE}...${APPROVED}`]: {
-      status: 'ahead',
-      files: [
-        file('scripts/a.ts', '@@ -1 +1 @@\n-x\n+y'),
-        file('scripts/kept.ts', '@@ -1 +1 @@\n-old\n+mine'),
-      ],
-    },
-    [`${BASE}...${HEAD}`]: {
-      status: 'ahead',
-      files: [
-        file('scripts/a.ts', '@@ -1 +1 @@\n-x\n+z'),
-        file('scripts/kept.ts', '@@ -1 +1 @@\n-new\n+mine'),
-      ],
-    },
-  });
-  expect(
-    decideScope(run, target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
-      policy: policyOf(RISKY),
-    }),
-  ).toEqual({
-    kind: 'delta',
-    from: APPROVED,
-    paths: ['scripts/a.ts', 'scripts/kept.ts'],
-  });
+test('a base merge with no change of the pull request own is an empty delta review, whatever the base brought in', () => {
+  const scope = decideScope(
+    target(),
+    pull,
+    [g6('approved', APPROVED, 1)],
+    LOGIN,
+    { policy: policyOf(RISKY), delta: changes(own([])) },
+  );
+  expect(scope).toEqual({ kind: 'delta', from: APPROVED, paths: [] });
+  expect(scopeText(scope)).toBe(
+    'delta review of the change since aaaaaaaa, which only merges the base',
+  );
 });
 
 test.each([
   [
     'a class the policy puts in a risk tier for the gate',
-    {
-      delta: [file('.github/workflows/ci.yml')],
-      atHead: [file('.github/workflows/ci.yml')],
-    },
+    '.github/workflows/ci.yml',
     'the change since aaaaaaaa touches a risk path: .github/workflows/ci.yml is in the ci class, a risk tier for G6',
   ],
   [
     'a path no class matches, with unmatched paths a risk tier',
-    { delta: [file('package.json')], atHead: [file('package.json')] },
+    'package.json',
     'the change since aaaaaaaa touches a risk path: package.json matches no class, and unmatched paths are a risk tier for G6',
   ],
   [
     'script-read Markdown',
-    { delta: [file('AGENTS.md')], atHead: [file('AGENTS.md')] },
+    'AGENTS.md',
     'the change since aaaaaaaa touches a risk path: AGENTS.md is script-read Markdown',
   ],
-])('a delta that touches %s gets a full review', (_, extra, reason) => {
+])('a delta that touches %s gets a full review', (_, path, reason) => {
   expect(
-    decideScope(
-      pushAfterApproval(extra),
-      target(),
-      pull,
-      [g6('approved', APPROVED, 1)],
-      LOGIN,
-      {
-        policy: policyOf(RISKY),
-      },
-    ),
+    decideScope(target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+      policy: policyOf(RISKY),
+      delta: pushAfterApproval([path]),
+    }),
   ).toEqual({ kind: 'full', from: APPROVED, reason });
 });
 
-test('the same delta is a delta review for a gate it is no risk for', () => {
-  const extra = {
-    delta: [file('.github/workflows/ci.yml')],
-    atHead: [file('.github/workflows/ci.yml')],
-  };
+test('a path that only conflicted is a risk like any other in the delta', () => {
   expect(
-    decideScope(
-      pushAfterApproval(extra),
-      target('g5'),
-      pull,
-      [g5('APPROVE', APPROVED, 1)],
-      LOGIN,
-      {
-        policy: policyOf(RISKY),
-      },
-    ),
+    decideScope(target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+      policy: policyOf(RISKY),
+      delta: changes(own(['package.json'], ['package.json'])),
+    }),
+  ).toMatchObject({
+    kind: 'full',
+    reason: expect.stringContaining('package.json matches no class'),
+  });
+});
+
+test('the same delta is a delta review for a gate it is no risk for', () => {
+  expect(
+    decideScope(target('g5'), pull, [g5('APPROVE', APPROVED, 1)], LOGIN, {
+      policy: policyOf(RISKY),
+      delta: pushAfterApproval(['.github/workflows/ci.yml']),
+    }),
   ).toEqual({
     kind: 'delta',
     from: APPROVED,
@@ -449,63 +334,56 @@ test('the same delta is a delta review for a gate it is no risk for', () => {
   });
 });
 
-test.each([
-  [
-    'rewritten by a force push (no longer an ancestor)',
-    { status: 'diverged', files: [file('scripts/a.ts')] },
-    'aaaaaaaa is not an ancestor of cccccccc: the branch was rewritten since the approval',
-  ],
-  [
-    'gone from GitHub',
-    'missing' as const,
-    'GitHub would not compare aaaaaaaa with cccccccc, so the approved head may have been rewritten',
-  ],
-  [
-    'too far behind to list every file',
-    {
-      status: 'ahead',
-      files: Array.from({ length: 300 }, (_, i) => file(`scripts/f${i}.ts`)),
-    },
-    'GitHub may have cut the files changed since aaaaaaaa short',
-  ],
-])('an approved head %s falls back to a full review', (_, delta, reason) => {
-  const run = compares({ [`${APPROVED}...${HEAD}`]: delta });
+test('a change since the approved head that cannot be read falls back to a full review with the reason', () => {
+  const reason =
+    'the approved head aaaaaaaa could not be fetched, so the branch may have been rewritten';
   expect(
-    decideScope(run, target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+    decideScope(target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
       policy: policyOf(RISKY),
+      delta: changes({ problem: reason }),
     }),
   ).toEqual({ kind: 'full', from: APPROVED, reason });
+  // A reason is kept on one line and bounded, as a review row keeps it.
+  const long = decideScope(
+    target(),
+    pull,
+    [g6('approved', APPROVED, 1)],
+    LOGIN,
+    { delta: changes({ problem: `first\nsecond ${'x'.repeat(600)}` }) },
+  );
+  expect(long).toMatchObject({ kind: 'full', from: APPROVED });
+  expect(readStoredScope(long)).toEqual(long);
+  expect((long as { reason: string }).reason.startsWith('first second')).toBe(
+    true,
+  );
 });
 
-test('an unreadable own change, a fork, delta reviews turned off or no earlier approval each give a full review', () => {
+test('an unknown base, a fork, delta reviews turned off or no earlier approval each give a full review without reading the change', () => {
   const comments = [g6('approved', APPROVED, 1)];
-  const unreadable = compares({
-    [`${APPROVED}...${HEAD}`]: { status: 'ahead', files: [] },
-  });
-  expect(decideScope(unreadable, target(), pull, comments, LOGIN)).toEqual({
+  const none = changes(own(['scripts/a.ts']));
+  expect(decideScope(target(), {}, comments, LOGIN, { delta: none })).toEqual({
     kind: 'full',
     from: APPROVED,
-    reason:
-      "could not read the pull request's own change at both heads to compare them",
+    reason: 'the pull request base is unknown',
   });
-  const none = compares({});
   expect(
-    decideScope(none, target(), pull, comments, LOGIN, { fork: true }),
+    decideScope(target(), pull, comments, LOGIN, { fork: true, delta: none }),
   ).toEqual({
     kind: 'full',
     from: APPROVED,
     reason: "a fork's head is reviewed whole",
   });
   expect(
-    decideScope(none, target(), pull, comments, LOGIN, {
+    decideScope(target(), pull, comments, LOGIN, {
       policy: policyOf({ ...RISKY, delta: { g6: false } }),
+      delta: none,
     }),
   ).toEqual({
     kind: 'full',
     from: APPROVED,
     reason: 'delta reviews are off for G6 in the review policy',
   });
-  expect(decideScope(none, target(), pull, [], LOGIN)).toEqual({
+  expect(decideScope(target(), pull, [], LOGIN, { delta: none })).toEqual({
     kind: 'full',
   });
   expect(none.reads).toEqual([]);
@@ -517,9 +395,6 @@ test('an unreadable own change, a fork, delta reviews turned off or no earlier a
       paths: ['a', 'b', 'c', 'd', 'e', 'f', 'g'],
     }),
   ).toBe('delta review of the change since aaaaaaaa: a, b, c, d, e and 2 more');
-  expect(scopeText({ kind: 'delta', from: APPROVED, paths: [] })).toBe(
-    'delta review of the change since aaaaaaaa, which only merges the base',
-  );
   expect(scopeBrief({ kind: 'full', from: APPROVED, reason: 'x' })).toBe(
     'full',
   );
@@ -556,41 +431,21 @@ test('a stored scope reads back only when it is well formed', () => {
     expect(readStoredScope(bad)).toBeUndefined();
 });
 
-test('two gates deciding their scope in one request read each comparison once', () => {
-  const run = pushAfterApproval();
-  const reads = new Map();
-  const comments = [g6('approved', APPROVED, 1), g5('APPROVE', APPROVED, 2)];
-  for (const gate of ['g5', 'g6'] as const)
+test('a delta with more paths than a review row keeps, or a path it cannot keep, is a full review', () => {
+  for (const paths of [
+    Array.from({ length: 601 }, (_, i) => `scripts/a${i}.ts`),
+    ['scripts/a\nb.ts'],
+    [`scripts/${'a'.repeat(1_100)}.ts`],
+  ])
     expect(
-      decideScope(run, target(gate), pull, comments, LOGIN, { reads }),
-    ).toEqual({ kind: 'delta', from: APPROVED, paths: ['scripts/a.ts'] });
-  expect(run.reads).toHaveLength(3);
-});
-
-test('a delta with more paths than a review row keeps is a full review', () => {
-  // 299 files dropped and 299 renamed since the approval: 897 paths.
-  const run = compares({
-    [`${APPROVED}...${HEAD}`]: { status: 'ahead', files: [] },
-    [`${BASE}...${APPROVED}`]: {
-      status: 'ahead',
-      files: Array.from({ length: 299 }, (_, i) => file(`scripts/a${i}.ts`)),
-    },
-    [`${BASE}...${HEAD}`]: {
-      status: 'ahead',
-      files: Array.from({ length: 299 }, (_, i) => ({
-        ...file(`scripts/b${i}.ts`),
-        previous_filename: `scripts/c${i}.ts`,
-        status: 'renamed',
-      })),
-    },
-  });
-  expect(
-    decideScope(run, target(), pull, [g6('approved', APPROVED, 1)], LOGIN),
-  ).toEqual({
-    kind: 'full',
-    from: APPROVED,
-    reason: 'the changed paths are too many or too long to keep',
-  });
+      decideScope(target(), pull, [g6('approved', APPROVED, 1)], LOGIN, {
+        delta: changes(own(paths)),
+      }),
+    ).toEqual({
+      kind: 'full',
+      from: APPROVED,
+      reason: 'the changed paths are too many or too long to keep',
+    });
 });
 
 /** The same push after an approval, on a product pull request. */
@@ -626,7 +481,8 @@ test.each([
     };
     const comments = [g6('approved', APPROVED, 1)];
     expect(
-      decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+      decideScope(productTarget(), pull, comments, LOGIN, {
+        delta: pushAfterApproval(),
         policy,
         checkGuarded: guarded,
       }),
@@ -638,7 +494,8 @@ test.each([
     });
     expect(asked).toEqual([['scripts/a.ts']]);
     expect(
-      decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+      decideScope(productTarget(), pull, comments, LOGIN, {
+        delta: pushAfterApproval(),
         policy,
         checkGuarded: () => false,
       }),
@@ -646,12 +503,11 @@ test.each([
     // The hook makes G6 owed, not G5: a G5 delta is not widened by it.
     expect(
       decideScope(
-        pushAfterApproval(),
         productTarget('g5'),
         pull,
         [g5('APPROVE', APPROVED, 1)],
         LOGIN,
-        { policy, checkGuarded: guarded },
+        { policy, checkGuarded: guarded, delta: pushAfterApproval() },
       ),
     ).toMatchObject({ kind: 'delta' });
   },
@@ -660,7 +516,8 @@ test.each([
 test('a guarded-paths hook error gives a product a full G6 review, and an explicit policy without the floor does not ask the hook', () => {
   const comments = [g6('approved', APPROVED, 1)];
   expect(
-    decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+    decideScope(productTarget(), pull, comments, LOGIN, {
+      delta: pushAfterApproval(),
       policy: policyOf(),
       checkGuarded: () => {
         throw new Error('Invalid project review-path verdict');
@@ -671,7 +528,8 @@ test('a guarded-paths hook error gives a product a full G6 review, and an explic
     reason: expect.stringContaining('guarded-paths'),
   });
   expect(
-    decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+    decideScope(productTarget(), pull, comments, LOGIN, {
+      delta: pushAfterApproval(),
       policy: policyOf({ ...FLOOR, guardedPathsFloor: false }),
       checkGuarded: () => {
         throw new Error('not asked');
@@ -680,7 +538,8 @@ test('a guarded-paths hook error gives a product a full G6 review, and an explic
   ).toMatchObject({ kind: 'delta' });
   // The factory's own pull requests are governed by its policy alone.
   expect(
-    decideScope(pushAfterApproval(), target(), pull, comments, LOGIN, {
+    decideScope(target(), pull, comments, LOGIN, {
+      delta: pushAfterApproval(),
       policy: policyOf(),
       checkGuarded: () => true,
     }),
@@ -689,15 +548,14 @@ test('a guarded-paths hook error gives a product a full G6 review, and an explic
 
 test('a product pull request labelled for G6 gets a full G6 review, with nothing read', () => {
   for (const name of ['needs-g6', 'risk:auth']) {
-    const none = compares({});
+    const none = pushAfterApproval();
     expect(
       decideScope(
-        none,
         productTarget(),
         { ...pull, labels: [{ name }] },
         [g6('approved', APPROVED, 1)],
         LOGIN,
-        { policy: policyOf(), checkGuarded: () => false },
+        { policy: policyOf(), checkGuarded: () => false, delta: none },
       ),
     ).toEqual({
       kind: 'full',
@@ -706,58 +564,4 @@ test('a product pull request labelled for G6 gets a full G6 review, with nothing
     });
     expect(none.reads).toEqual([]);
   }
-});
-
-test('diffForPaths keeps the sections of the wanted paths, and every section whose paths it cannot read', () => {
-  const section = (...lines: string[]) => [...lines, ''].join('\n');
-  const quoted = section(
-    'diff --git "a/\\303\\244.ts" "b/\\303\\244.ts"',
-    '--- "a/\\303\\244.ts"',
-    '+++ "b/\\303\\244.ts"',
-    '@@ -1 +1 @@',
-    '-x',
-    '+y',
-  );
-  const renamed = section(
-    'diff --git a/scripts/old.ts b/scripts/new.ts',
-    'similarity index 100%',
-    'rename from scripts/old.ts',
-    'rename to scripts/new.ts',
-  );
-  const binary = section(
-    'diff --git a/icon.png b/icon.png',
-    'index 1111111..2222222 100644',
-    'Binary files a/icon.png and b/icon.png differ',
-  );
-  const mode = section(
-    'diff --git a/run.sh b/run.sh',
-    'old mode 100644',
-    'new mode 100755',
-  );
-  const spaced = (name: string) =>
-    section(
-      `diff --git a/${name} b/${name}`,
-      `--- a/${name}\t`,
-      `+++ b/${name}\t`,
-      '@@ -1 +1 @@',
-      '-x',
-      '+y',
-    );
-  const diff = [
-    quoted,
-    renamed,
-    binary,
-    mode,
-    spaced('my file.ts'),
-    spaced('other file.ts'),
-  ].join('');
-  expect(diffForPaths(diff, ['scripts/old.ts'])).toBe(quoted + renamed);
-  expect(diffForPaths(diff, ['scripts/new.ts'])).toBe(quoted + renamed);
-  expect(diffForPaths(diff, ['icon.png', 'run.sh'])).toBe(
-    quoted + binary + mode,
-  );
-  expect(diffForPaths(diff, ['my file.ts'])).toBe(
-    quoted + spaced('my file.ts'),
-  );
-  expect(diffForPaths(diff, [])).toBe(quoted);
 });

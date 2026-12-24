@@ -38,6 +38,7 @@ import {
   spentRereview,
 } from '../review-cap.ts';
 import { REFUSED, type PublicTextGuard } from '../public-text.ts';
+import type { OwnDelta, OwnDeltaReader } from '../review-delta.ts';
 import { proofPlan, PUBLIC_VERDICT_RULE } from '../review-prompt.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { reviewFacts, reviewsOnHead } from '../review-facts.ts';
@@ -195,8 +196,8 @@ function fixture() {
     duringPullRead: (): void => undefined,
     duringCommentPost: (): void => undefined,
     owner: { id: OWNER, role: 'platform', key: 'platform', status: 'idle' },
-    /** GitHub's compare API as JSON, by `<a>...<b>`; unset pairs are not served. */
-    compares: {} as Record<string, unknown>,
+    /** The change since an approved head (review-delta.ts), by `<from>...<head>`; unset pairs are not served. */
+    deltas: {} as Record<string, OwnDelta>,
     /** A compare's diff, by `<a>...<b>`, where it is not the base's. */
     diffs: {} as Record<string, string>,
     /** Whether `crewmill review` runs as the lead or the owner. */
@@ -267,13 +268,12 @@ function fixture() {
       const compared = /\/compare\/([0-9a-f]{40}\.\.\.[0-9a-f]{40})$/.exec(
         path,
       )?.[1];
-      if (compared) {
-        const asDiff = args.includes('Accept: application/vnd.github.diff');
-        if (!asDiff && compared in controls.compares)
-          return okay(controls.compares[compared]);
-        if (asDiff && compared in controls.diffs)
-          return { code: 0, stdout: controls.diffs[compared]!, stderr: '' };
-      }
+      if (
+        compared &&
+        args.includes('Accept: application/vnd.github.diff') &&
+        compared in controls.diffs
+      )
+        return { code: 0, stdout: controls.diffs[compared]!, stderr: '' };
       if (path.includes(`/compare/${BASE}...`))
         return { code: 0, stdout: controls.diff, stderr: '' };
       if (path.endsWith('/issues/3821'))
@@ -436,10 +436,15 @@ function fixture() {
     );
   };
 
+  const ownDelta: OwnDeltaReader = (_repo, { from, head }) =>
+    controls.deltas[`${from}...${head}`] ?? {
+      problem: 'the change since the approved head is not served',
+    };
   const request = (args: string[], lockOptions?: LockOptions) =>
     requestReview(args, {
       paths,
       run,
+      ownDelta,
       now,
       out: (line) => printed.push(line),
       err: (line) => warnings.push(line),
@@ -490,6 +495,7 @@ function fixture() {
     tickReviews({
       paths,
       run,
+      ownDelta,
       now,
       scratch,
       mode,
@@ -511,6 +517,7 @@ function fixture() {
     dispatchReviews({
       paths,
       run,
+      ownDelta,
       now,
       scratch,
       routes: ROUTES,
@@ -1136,18 +1143,11 @@ test('a verdict on the factory repository that names a project is refused with i
   expect(f.comments).toHaveLength(1);
 });
 
-const changedFile = (filename: string, patch: string) => ({
-  filename,
-  status: 'modified',
-  additions: (patch.match(/^\+/gm) ?? []).length,
-  deletions: (patch.match(/^-/gm) ?? []).length,
-  patch,
-});
-
 /**
- * G6 approved HEAD of factory #42; the builder then pushed NEXT, which changes
- * `touched` again, and a merge of the base brought in a docs file the pull
- * request does not change.
+ * G6 approved HEAD of factory #42; the builder then merged the base, which
+ * brought in a docs file the pull request does not change, and pushed NEXT,
+ * which changes `touched` again. GitHub's compare of the two heads holds both;
+ * the change since the approval holds only `touched`.
  */
 function approvedThenPushed(touched: string, rewritten = false) {
   const f = fixture();
@@ -1156,34 +1156,22 @@ function approvedThenPushed(touched: string, rewritten = false) {
   f.jobPass();
   expect(f.verdict(f.agents[0]!.id, FACTORY.repo, 42, 'g6')).toBe(0);
   f.heads.set(42, NEXT);
-  const unchanged = changedFile(
-    'scripts/factory/send.ts',
-    '@@ -1 +1 @@\n-a\n+b',
-  );
-  f.controls.compares = {
-    [`${HEAD}...${NEXT}`]: {
-      status: rewritten ? 'diverged' : 'ahead',
-      files: [
-        changedFile(touched, '@@ -1 +1 @@\n-b\n+c'),
-        changedFile('docs/base-only.md', '@@ -1 +1 @@\n-x\n+y'),
-      ],
-    },
-    [`${BASE}...${HEAD}`]: {
-      status: 'ahead',
-      files: [unchanged, changedFile(touched, '@@ -1 +1 @@\n-a\n+b')],
-    },
-    [`${BASE}...${NEXT}`]: {
-      status: 'ahead',
-      files: [unchanged, changedFile(touched, '@@ -1 +1 @@\n-a\n+c')],
-    },
-  };
-  f.controls.diffs[`${HEAD}...${NEXT}`] = [
+  const own = [
     `diff --git a/${touched} b/${touched}`,
     `--- a/${touched}`,
     `+++ b/${touched}`,
     '@@ -1 +1 @@',
     '-b',
     '+the fix since the approval',
+    '',
+  ].join('\n');
+  f.controls.deltas[`${HEAD}...${NEXT}`] = rewritten
+    ? {
+        problem: `the approved head ${HEAD.slice(0, 8)} could not be fetched, so the branch may have been rewritten`,
+      }
+    : { onto: BASE, paths: [touched], conflicts: [], diff: own };
+  f.controls.diffs[`${HEAD}...${NEXT}`] = [
+    own,
     'diff --git a/docs/base-only.md b/docs/base-only.md',
     '--- a/docs/base-only.md',
     '+++ b/docs/base-only.md',
@@ -1203,7 +1191,7 @@ const commentsOf = (f: ReturnType<typeof fixture>) =>
     ...(comment.created_at ? { createdAt: comment.created_at } : {}),
   }));
 
-test('a push after an approval gets a delta review: the request, status and prompt name the compare and its paths, and its APPROVE stands on the new head', () => {
+test('a push after an approval gets a delta review: the request, status and prompt name its own change and paths, and its APPROVE stands on the new head', () => {
   const f = approvedThenPushed('scripts/factory/send-more.ts');
   const factory = FACTORY.repo.split('/')[1]!;
   expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
@@ -1233,11 +1221,15 @@ test('a push after an approval gets a delta review: the request, status and prom
   expect(prompt).toContain(
     `This is a delta review. G6 approved ${HEAD} of this pull request, and that approval does not carry to ${NEXT}`,
   );
-  expect(prompt).toContain(`'repos/${FACTORY.repo}/compare/${HEAD}...${NEXT}'`);
+  expect(prompt).toContain(
+    `git diff "$(git merge-tree --write-tree ${HEAD} ${BASE} | head -n 1)" ${NEXT}`,
+  );
+  expect(prompt).not.toContain(`compare/${HEAD}...${NEXT}`);
   expect(prompt).toContain('Check every item for the changed paths:');
   const evidence = JSON.parse(prompt.split('\n').at(-1)!);
   expect(evidence.delta).toEqual({
     from: HEAD,
+    onto: BASE,
     paths: ['scripts/factory/send-more.ts'],
   });
   expect(evidence.diff).toContain('+the fix since the approval');
@@ -1257,6 +1249,30 @@ test('a push after an approval gets a delta review: the request, status and prom
   expect(
     reviewsOnHead(42, NEXT, FACTORY.reviewerLogin, commentsOf(f)),
   ).toMatchObject([{ reviewer: 'G6', word: 'APPROVE', head: NEXT }]);
+});
+
+test('a delta review whose merge of the base conflicted names the conflicted paths, and one whose diff could not be read says it may be incomplete', () => {
+  const f = approvedThenPushed('scripts/factory/send-more.ts');
+  f.controls.deltas[`${HEAD}...${NEXT}`] = {
+    onto: BASE,
+    paths: ['scripts/factory/send-more.ts', 'scripts/factory/send.ts'],
+    conflicts: ['scripts/factory/send.ts'],
+  };
+  expect(f.ask(FACTORY.repo, 42, 'g6', false, NEXT)).toBe(0);
+  f.jobPass();
+  const prompt = f.launches.at(-1)!.at(-1)!;
+  expect(prompt).toContain(
+    'a path in evidence.delta.conflicts did not merge cleanly, so the diff there shows how the builder resolved the conflict',
+  );
+  const evidence = JSON.parse(prompt.split('\n').at(-1)!);
+  expect(evidence.delta).toEqual({
+    from: HEAD,
+    onto: BASE,
+    paths: ['scripts/factory/send-more.ts', 'scripts/factory/send.ts'],
+    conflicts: ['scripts/factory/send.ts'],
+  });
+  expect(evidence.diff).toBe('');
+  expect(evidence.diffMayBeIncomplete).toBe(true);
 });
 
 test('a review row whose stored scope does not read keeps its place, and its start decides the scope again', () => {
@@ -1284,10 +1300,10 @@ test.each([
     'the change since aaaaaaaa touches a risk path: docs/program/team.md is script-read Markdown',
   ],
   [
-    'rewrote the approved head',
+    'rewrote the approved head so that it cannot be fetched',
     'scripts/factory/send-more.ts',
     true,
-    'aaaaaaaa is not an ancestor of cccccccc: the branch was rewritten since the approval',
+    'the approved head aaaaaaaa could not be fetched, so the branch may have been rewritten',
   ],
 ])(
   'a push after an approval that %s gets a full review, and says why',

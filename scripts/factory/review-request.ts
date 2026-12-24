@@ -50,10 +50,10 @@ import { issueCommentsRest } from './collectors/github.ts';
 import { earlierVerdicts, type Findings } from './review-findings.ts';
 import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';
+import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
 import {
   decideScope,
   readStoredScope,
-  type Compared,
   scopeText,
   type ReviewScope,
 } from './review-scope.ts';
@@ -1084,6 +1084,8 @@ interface RequestDeps {
   lockOptions?: LockOptions;
   /** The project's check request; CHECK_REQUEST when absent (tests). */
   checkRequest?: CheckRequestSettings | null;
+  /** How a delta review reads the change since the approved head; with git in the scratch root when absent. */
+  ownDelta?: OwnDeltaReader;
 }
 
 export function requestReview(args: string[], deps: RequestDeps): number {
@@ -1237,16 +1239,15 @@ export function requestReview(args: string[], deps: RequestDeps): number {
     };
     // Whether the gate reviews the whole change or only the change since the
     // head it approved; unreadable comments leave it to the session's start.
-    const compared = new Map<string, Compared | undefined>();
+    const delta = deps.ownDelta ?? fetchedDeltaReader();
     const scopeOf = (gate: Reviewer): ReviewScope | undefined => {
       try {
         return decideScope(
-          deps.run,
           { repo, number, reviewer: gate, head },
           pull,
           readComments(),
           reviewerLogin(repo),
-          { fork: forkHead(repo, pull), reads: compared },
+          { fork: forkHead(repo, pull), delta },
         );
       } catch {
         return undefined;
