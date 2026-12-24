@@ -353,17 +353,57 @@ function requestedOn(
 }
 
 /**
+ * Whether a job of a run stands for a requested check: it has the check's
+ * name, or it is the caller of a called workflow (`caller / callee`). A
+ * skipped job also stands for the checks its matrix would have expanded to,
+ * since GitHub lists it once, unexpanded: under its bare name for the default
+ * `name (values)` checks, or under its name template, whose `${{ ... }}`
+ * parts match any text.
+ */
+function standsFor(job: Job, check: string) {
+  const { name } = job;
+  if (name === check || check.startsWith(`${name} / `)) return true;
+  if (job.conclusion !== 'skipped') return false;
+  if (check.startsWith(`${name} (`) && check.endsWith(')')) return true;
+  const parts = name.split(/\$\{\{[^}]*\}\}/);
+  if (parts.length < 2) return false;
+  if (fillsTemplate(parts, check)) return true;
+  for (
+    let at = check.indexOf(' / ');
+    at >= 0;
+    at = check.indexOf(' / ', at + 1)
+  )
+    if (fillsTemplate(parts, check.slice(0, at))) return true;
+  return false;
+}
+
+/**
+ * Whether text is a name template's literal parts with some text in place of
+ * each expression between them, matched left to right in linear time: the
+ * job name comes from the pull request's own workflow, so no pattern is built
+ * from it.
+ */
+function fillsTemplate(parts: readonly string[], text: string) {
+  const first = parts[0]!;
+  const last = parts[parts.length - 1]!;
+  if (!text.startsWith(first)) return false;
+  let at = first.length;
+  for (const part of parts.slice(1, -1)) {
+    const found = text.indexOf(part, at + 1);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return text.length - last.length > at && text.endsWith(last);
+}
+
+/**
  * Whether a run's jobs passed each requested check they list. A run that
  * lists none of them leaves the requested checks to another workflow. A
- * requested check from a called workflow (`caller / callee`) is listed by its
- * caller alone when the call was skipped, as on a push's cheap run.
+ * push's cheap run lists them as skipped jobs (`standsFor`).
  */
 function requestedPassed(jobs: readonly Job[], checks: readonly string[]) {
   return checks.every((check) => {
-    if (
-      !jobs.some(({ name }) => name === check || check.startsWith(`${name} / `))
-    )
-      return true;
+    if (!jobs.some((job) => standsFor(job, check))) return true;
     const named = jobs.filter(({ name }) => name === check);
     return (
       named.length > 0 && named.every((job) => job.conclusion === 'success')
@@ -523,7 +563,10 @@ function cancelledByGitHub(
  * request, a run green but for the requested checks it lists is passed over
  * (a push's cheap run, whose gate passed with the heavy jobs skipped), and
  * its `<run id>/<attempt>` is added to `unrequested`, which also spares a
- * second read of its jobs.
+ * second read of its jobs. The requested run must be among the runs read
+ * (the newest 10 of each event on the head): behind 10 newer cheap runs, as
+ * from many label or body edits, the head reads not green, a stall rather
+ * than a false green.
  */
 function checkResult(
   api: Api,

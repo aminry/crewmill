@@ -1,6 +1,7 @@
 // Check notices under a check request (issue 34): a workflow whose push run
 // (the cheap stage) and requested run (the heavy jobs) report through one
 // gate job is green on a head only when the requested checks passed on it.
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -34,6 +35,7 @@ const job = (name: string, conclusion = 'success'): Job => ({
 
 interface Run {
   id: number;
+  attempt?: number;
   event?: 'pull_request' | 'workflow_dispatch';
   status?: string;
   conclusion: string | null;
@@ -108,7 +110,7 @@ function fixture(settings: CheckRequestSettings | null = label) {
         .map((one) => ({
           id: one.id,
           path: '.github/workflows/draft-checks.yml',
-          run_attempt: 1,
+          run_attempt: one.attempt ?? 1,
           event: one.event ?? 'pull_request',
           status: one.status ?? 'completed',
           conclusion: one.status === 'in_progress' ? null : one.conclusion,
@@ -122,10 +124,14 @@ function fixture(settings: CheckRequestSettings | null = label) {
         }));
       return answer({ workflow_runs: listed, total_count: listed.length });
     }
-    const jobs = /^actions\/runs\/(\d+)\/attempts\/1\/jobs\?per_page=100$/.exec(
-      at,
-    );
-    const found = jobs && runs.find((one) => one.id === Number(jobs[1]));
+    const jobs =
+      /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?per_page=100$/.exec(at);
+    const found =
+      jobs &&
+      runs.find(
+        (one) =>
+          one.id === Number(jobs[1]) && (one.attempt ?? 1) === Number(jobs[2]),
+      );
     if (found)
       return answer({ jobs: found.jobs, total_count: found.jobs.length });
     throw new Error(`unexpected call ${path}`);
@@ -150,10 +156,19 @@ function fixture(settings: CheckRequestSettings | null = label) {
       { number, headRefOid: head, headRefName: branch },
       settings,
     );
-  const jobReads = (id: number) =>
+  const jobReads = (id: number, attempt = 1) =>
     run.mock.calls.filter(([, args]) =>
-      args[1]?.endsWith(`/actions/runs/${id}/attempts/1/jobs?per_page=100`),
+      args[1]?.endsWith(
+        `/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
+      ),
     ).length;
+  const recorded = () =>
+    (
+      JSON.parse(readFileSync(stateFile, 'utf8')) as Record<
+        string,
+        { unrequested?: string[] }
+      >
+    )[subject]?.unrequested;
   const runsQueries = (event: string) =>
     run.mock.calls.filter(
       ([, args]) =>
@@ -161,7 +176,16 @@ function fixture(settings: CheckRequestSettings | null = label) {
         args[1].includes(`event=${event}`),
     ).length;
   const fresh = () => join(testTempDir('pr-check-requested-'), 'none.json');
-  return { runs, notices, tick, green, jobReads, runsQueries, fresh };
+  return {
+    runs,
+    notices,
+    tick,
+    green,
+    jobReads,
+    runsQueries,
+    fresh,
+    recorded,
+  };
 }
 
 const notice = (result: 'green' | 'red', id: number, failed = '') =>
@@ -293,4 +317,74 @@ test('a project without a check request has the cheap run green at once', () => 
   expect(green()).toBe(true);
   expect(green(fresh())).toBe(true);
   expect(runsQueries('workflow_dispatch')).toBe(0);
+});
+
+test('a rerun of a passed-over run is read again, and the record keeps only the listed runs', () => {
+  const { runs, notices, tick, jobReads, recorded } = fixture();
+  runs.push(cheap(100));
+  expect(tick()).toBe(true);
+  expect(recorded()).toEqual(['100/1']);
+
+  // A rerun is a new attempt of the same run: its jobs are read once more.
+  runs.splice(0, 1, { ...cheap(100), attempt: 2 });
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(jobReads(100, 2)).toBe(1);
+  expect(recorded()).toEqual(['100/2']);
+
+  // A run no longer listed for the head leaves the record.
+  runs.splice(0, 1, { ...requested(101), status: 'in_progress' });
+  expect(tick()).toBe(true);
+  expect(recorded()).toBeUndefined();
+  expect(notices).toEqual([]);
+});
+
+test.each([
+  ['the bare name', 'Heavy suite', ['Heavy suite (1)', 'Heavy suite (2)']],
+  [
+    'its name template',
+    'Heavy suite ${{ matrix.shard }} of ${{ matrix.total }}',
+    ['Heavy suite 1 of 2', 'Heavy suite 2 of 2'],
+  ],
+])(
+  'a skipped matrix job listed under %s on the push run is not green',
+  (_, skipped, checks) => {
+    const { runs, notices, tick, green, fresh } = fixture({ ...label, checks });
+    runs.push(cheap(100, skipped));
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([]);
+    expect(green(fresh())).toBe(false);
+    runs.push({
+      id: 101,
+      conclusion: 'success',
+      jobs: [
+        job('Draft inputs'),
+        ...checks.map((name) => job(name)),
+        job('Draft checks'),
+      ],
+    });
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([notice('green', 101)]);
+    expect(green(fresh())).toBe(true);
+  },
+);
+
+test('a job that only resembles a requested check leaves it to another workflow', () => {
+  // Not skipped, or a template whose literal parts differ: neither stands for
+  // the requested check, so the push run's gate is the head's green.
+  const { runs, notices, tick } = fixture({
+    ...label,
+    checks: ['Heavy suite (1)', 'Heavy suite 1 of 2'],
+  });
+  runs.push({
+    id: 100,
+    conclusion: 'success',
+    jobs: [
+      job('Heavy suite'),
+      job('Heavy run ${{ matrix.shard }} of ${{ matrix.total }}', 'skipped'),
+      job('Draft checks'),
+    ],
+  });
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([notice('green', 100)]);
 });
