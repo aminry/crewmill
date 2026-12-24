@@ -2,6 +2,7 @@
 
 Design for issue 5, for G6 to rule on before it is built.
 Round 2 answers G6's round 1 (`issuecomment-8040401070`); "Changes from round 1" at the end maps each finding to its section.
+G6 approved round 2 (`issuecomment-8040570010`) with two fold-ins, taken up with one of its optional findings in "Changes from round 2".
 
 ## The gap
 
@@ -33,6 +34,7 @@ A GitHub App of the owner's, `Crewmill review gates`, installed on this reposito
 Its permissions are checks write and the mandatory metadata read, nothing else: the judging job reads through its own `GITHUB_TOKEN`, so the app reads nothing.
 It has no webhook, no client secret, device flow off, and no user authorization on install, so no user access token of the app exists or can be made from the public client ID with the owner's login.
 Its private key lives only in the secret `REVIEW_GATES_APP_KEY` of a repository environment `review-gates` whose deployment branches are limited to `main`, with no required reviewers and no other secret.
+Administrators may not bypass its protection rules (`can_admins_bypass: false`), since every session holds an administrator login and GitHub lets administrators bypass an environment's rules by default.
 The app's ID is the environment's variable `REVIEW_GATES_APP_ID`.
 The owner makes the key on the app's settings page, stores it with `gh secret set --env review-gates`, and deletes the downloaded file, so no copy is left on a disk any session can read.
 The environment exists, with its branch policy, before any workflow names it: GitHub creates an environment a job names with no policy at all.
@@ -75,7 +77,7 @@ The check is exactly as trustworthy as the merge job's own run of the same code 
 - every gate the review policy requires for the head's changed paths approves that exact head, or approves an earlier head whose approval carries by the merge job's rules (the same change against the merge base, and for G6 the clean-merge proof);
 - no approval of the head lists fold-in items still to push, unless the lead released the head (`pendingFoldIns`);
 - for a fork: forks are on (`factory.forks`), the repository is public, the body has no owner-marker line, the title and body pass `forkTextProblem`, and every issue GitHub would close is one the lead linked (`forkClosingProblem` with the `fork-fixes` comments);
-- the freeze variable (`FACTORY_MERGE_QUEUE_FREEZE`) is unset, read from the workflow's `vars`.
+- the merge queue is on (`FACTORY_MERGE_QUEUE` is `mergify`) and the freeze variable (`FACTORY_MERGE_QUEUE_FREEZE`) is unset, both read from the workflow's `vars`: while the queue is off the merge job posts no queue command, so every one is forged.
 
 Otherwise it fails, and its summary is the merge job's own refusal text (`G6 has not approved ...`), at most ten lines.
 A pull request whose paths need no gate gets a success saying so.
@@ -99,9 +101,12 @@ The factory's own check is a separate setting, `factory.gateCheck` (its name, ap
 
 - `.mergify.yml`: `check-success = @<app-slug>/Review gates` in the `queue_conditions` of both rules, so a forged command waits outside the queue, and a verdict withdrawn while queued takes the pull request out.
   Not in `merge_conditions`, which Mergify evaluates on the queue draft, where no check is published.
-- The merge job requires the check from the app on the exact head before it posts the command, so it never posts one Mergify would hold, and its status line says which side is missing.
+- While the queue is on, the merge job requires the check from the app on the exact head before it posts the command, so it never posts one Mergify would hold, and its status line says which side is missing.
+  While the queue is off it merges by its own rules, as today, since the check then fails by design.
   When its own rules admit a head whose `Review gates` is missing, failing or older than the head's last comment, it dispatches the publisher once for that head, and again at most every 15 minutes.
-- Each pass reads the `review-gates` environment's branch policy and the `main` ruleset (two requests), and admits nothing while the policy is not exactly `main`, or the ruleset has lost its pull-request rule, its required `Factory CI result` check, or gained a bypass actor; it tells the lead with an `INCIDENT` once per change.
+- Setting a variable starts no run, so a success published before a freeze, or before the queue is switched off, would stand.
+  The first pass that sees the freeze set or the queue off dispatches the publisher for every open pull request whose latest `Review gates` is a success, which turns them to failing; the end of a freeze, or the queue back on, goes through the fallback above.
+- Each pass reads the `review-gates` environment's branch policy and bypass setting and the `main` ruleset (three requests), and admits nothing while the policy is not exactly `main`, administrators may bypass it, or the ruleset has lost its pull-request rule, its required `Factory CI result` check, or gained a bypass actor; it tells the lead with an `INCIDENT` once per change.
   The response to that alert is rotating the app's key (a new key on the settings page, the secret replaced, the old key deleted), since a key read while the guard was down keeps minting tokens after the setting is put back.
 - Optional, after a rehearsal: the `main` ruleset requires `Review gates` from the app as it requires `Factory CI result` from GitHub Actions, which also stops a hand merge.
   It waits on how Mergify injects ruleset checks into a queue draft's conditions, the same draft question as `merge_conditions` above.
@@ -110,11 +115,12 @@ The factory's own check is a separate setting, `factory.gateCheck` (its name, ap
 
 A forged queue command waits until the check passes and then enters the queue, so what the check does not judge stays as open as it is today, held only by the merge job's audit on its next pass:
 
-- The merge job's fresh-review requirement after its own branch update.
-  The job updates branches only while the merge queue is off; and an update whose patch changed does not carry an approval by `judgeGates` anyway, so this covers only a change of file modes under a G5-only approval.
+- The window between a freeze (or the queue switched off) and the pass that refreshes the checks: at most one pass, about 5 minutes, in which a forged command on an approved head that already contains `main` can still land.
 - The installation's contract runs: `Contract runs` is a commit status, which a session's login can post, and sits in `merge_conditions` beside Factory CI's `Contract projects` job.
   That is a test-coverage gap, not a review gap, and is unchanged by this design.
-- The administrator boundary: a session's login could widen the environment's branch policy, or edit the `main` ruleset and push a workflow to `main`, and reach the key.
+- A carried G6 approval needs the clean-merge proof, which `judge` runs in a scratch root under the runner's temporary folder, fetching the same-repository heads with its read-only token.
+  Should that fail on the runner, a carried G6 approval fails closed: the check stays red until G6 approves the exact head.
+- The administrator boundary: a session's login could widen the environment's branch policy, allow administrators to bypass it, or edit the `main` ruleset and push a workflow to `main`, and reach the key.
   Either takes settings changes through the API, never a single comment, and the per-pass read refuses admission and reports it.
 - Verdicts are comments of the owner's login, which every session has, so a forged verdict still passes the check as it passes the merge job today.
   The check closes the queue-command bypass, not verdict forgery, which stays detection only; a reviewer identity of its own per gate would be a separate change.
@@ -127,7 +133,7 @@ A forged queue command waits until the check passes and then enters the queue, s
 4. The pull request lands; Mergify queues it on `main`'s rules, which do not name the check yet.
    The merge job's fallback dispatches the publisher for every open pull request it would admit, which backfills them.
 5. With the lead's OK for the one queue command the rules otherwise forbid: a throwaway pull request with no review gets `@mergifyio queue`, and its Mergify check lists the missing `Review gates` while it stays out of the queue; the record goes on issue 5 and the pull request is closed.
-6. With the lead: a freeze rehearsal of `FACTORY_MERGE_QUEUE_FREEZE` on a queued pull request, recorded on issue 5 (it admits nothing, holds what is queued, fails every new check, and its end lifts only the job's own holds).
+6. With the lead: a freeze rehearsal of `FACTORY_MERGE_QUEUE_FREEZE` on a queued pull request, recorded on issue 5 (it admits nothing, holds what is queued, turns every existing success to failing within a pass, and its end lifts only the job's own holds).
 
 Batching and parallel checks sized to CI capacity stay as they are: the condition (batches of two landing without a bisect) is the lead's to judge, and a size change is one line of `.mergify.yml` for a later pull request.
 
@@ -143,3 +149,10 @@ Batching and parallel checks sized to CI capacity stay as they are: the conditio
 8. The shared-head sentence: "What the check says".
 9. Comments by the reviewers' login only: "The publisher".
 10. Every way a waiting request is cancelled: "Facts the design stands on".
+
+## Changes from round 2
+
+1. The first pass that sees a freeze, or the queue off, refreshes every successful check: "Where it is required", "What it does not close".
+2. The environment refuses administrators' bypass, and the per-pass read checks it: "The identity", "Where it is required".
+3. (Optional, taken) The check fails while the queue is off, which removes the fresh-review residual: "What the check says", "Where it is required".
+4. (Optional, taken) How `judge` runs the clean-merge proof, and that it fails closed: "What it does not close"; the build proves it on a real carried approval.
