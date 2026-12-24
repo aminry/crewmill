@@ -228,7 +228,7 @@ When upgrading from a head-only merge-failure receipt, the current exact owner r
 
 In a project with `checks.request` (README, "Requested checks"), run `crewmill-task request-checks pr:<number>` from the session that owns the pull request (its owner marker), whatever its role, once per review round, after the local checks.
 It refuses uncommitted work, a local `HEAD` that is not the pull request's head, a pull request this session does not own, and a head it already asked for, unless a check never ran on that head past the grace.
-Otherwise it asks for the checks on the exact head (the label removed if on and added again, or the workflow dispatched), records the head and the time on `pr:<number>`, and then waits up to the grace for the `alsoRequired` and requested checks: it exits 1 naming any that never ran (`required checks missing on head <sha>`), and the factory reports that pull request as stalled to its owner; it says so instead when it could not read the checks.
+Otherwise it asks for the checks on the exact head (the label removed if on and added again, or the workflow dispatched), records the head and the time on `pr:<number>`, and then waits up to the grace for the `alsoRequired` and requested checks, a requested one with no run yet counted while the run holding the `alsoRequired` check is pending: it exits 1 naming any that never ran (`required checks missing on head <sha>`), and the factory reports that pull request as stalled to its owner; it says so instead when it could not read the checks.
 Until the requested checks passed, `crewmill review` refuses a builder's request for that head.
 
 ### Wait for the pull request checks
