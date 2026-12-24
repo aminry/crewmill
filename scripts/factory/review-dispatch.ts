@@ -10,6 +10,7 @@ import type { ReviewSessionSettings } from './project-types.ts';
 import {
   occupiesSlot,
   readReviews,
+  UUID,
   type ReviewRequest,
   type Reviewer,
 } from './review-request.ts';
@@ -38,6 +39,8 @@ export interface Dispatch {
   job?: string;
   recycle?: string;
   noRoom?: Reviewer[];
+  /** The roles whose queued reviews the pass left waiting because every slot was in use. */
+  full?: Reviewer[];
   atInstallationCap?: Reviewer[];
   installationCap?: InstallationCapWait;
   /** When a pass last logged that the review archive could not be compacted. */
@@ -75,11 +78,13 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
       ? { limit: capRaw.limit as number, running: capRaw.running as number }
       : undefined;
   const atInstallationCap = roles(body.atInstallationCap);
+  const full = roles(body.full);
   const compactTroubleLoggedAt = time(body.compactTroubleLoggedAt);
   return {
     job: time(body.job),
     recycle: time(body.recycle),
     noRoom: roles(body.noRoom),
+    ...(full.length ? { full } : {}),
     ...(atInstallationCap.length && installationCap
       ? { atInstallationCap, installationCap }
       : {}),
@@ -116,29 +121,27 @@ function nextPass(dispatch: Dispatch, now: number): string {
   return `Next review dispatch: STUCK, ${last ? `no pass since ${clock(last)}` : 'no pass recorded'}; tell the desk`;
 }
 
-/** Why a gate's queued reviews wait, from its rows and the last dispatch pass. */
+/** Why a gate's queued reviews wait. */
 export type QueueWait =
   | { reason: 'slots'; limit: number }
   | { reason: 'cap'; running: number; limit: number }
   | { reason: 'accounts' };
 
 /**
- * Why the queued reviews of one gate wait: every slot is in use (read from
- * the rows, as the pass reads it), else what the last pass recorded for the
- * gate, the installation's session cap and then no account with room, in the
- * order the pass checks them (review-runner.ts).
+ * Why the queued reviews of one gate wait: every slot is in use, else what the
+ * last pass recorded for the gate, the installation's session cap and then no
+ * account with room, in the order the pass checks them (review-runner.ts).
+ * `crewmill status` passes `full` from the rows as they stand; by default it
+ * is what the last pass found, so a slot a verdict frees between two passes
+ * is not read as a new reason before a pass has acted on it.
  */
 export function queueWait(
   reviewer: Reviewer,
-  rows: readonly ReviewRequest[],
   dispatch: Dispatch,
   limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+  full = dispatch.full?.includes(reviewer) ?? false,
 ): QueueWait | undefined {
-  const limit = limits[reviewer];
-  const busy = rows.filter(
-    (row) => row.reviewer === reviewer && occupiesSlot(row),
-  ).length;
-  if (busy >= limit) return { reason: 'slots', limit };
+  if (full) return { reason: 'slots', limit: limits[reviewer] };
   if (
     dispatch.atInstallationCap?.includes(reviewer) &&
     dispatch.installationCap
@@ -148,63 +151,197 @@ export function queueWait(
   return undefined;
 }
 
+/** What one watch pass reads of a queued request's wait. */
+export interface QueuedReading {
+  reason: ReviewQueuedReason;
+  /** The slot limit for `slots`, `<running>/<limit>` for `cap`. */
+  detail?: string;
+}
+
 /**
- * The `review-queued` watch lines (review-queued.ts): one for each final
- * review request queued for at least `thresholdMin` minutes since it was
- * asked, with why it waits. A threshold of 0 turns the notice off. A
- * proof-plan row is never started, only retired, so it is left out.
+ * Why each queued final review request waits, as the last dispatch pass saw
+ * it: no pass recently (`dispatch`), its gate's recorded wait, a start that
+ * failed and was waiting for its retry at that pass (`retry`), else no reason
+ * (`unknown`). A proof-plan row is never started, only retired, so it is left
+ * out.
  */
-export function reviewQueuedLines(
+export function queuedReadings(
   rows: readonly ReviewRequest[],
   dispatch: Dispatch,
   now: Date,
-  thresholdMin: number,
   limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
+): { row: ReviewRequest; reading: QueuedReading }[] {
+  const at = now.getTime();
+  const stuck = dispatchStuck(dispatch, at);
+  const pass = Math.max(
+    Date.parse(dispatch.job ?? '') || 0,
+    Date.parse(dispatch.recycle ?? '') || 0,
+  );
+  return rows
+    .filter(
+      (row) => !row.archivedAt && row.status === 'queued' && !row.proofPlan,
+    )
+    .map((row) => {
+      if (stuck) return { row, reading: { reason: 'dispatch' as const } };
+      const wait = queueWait(row.reviewer, dispatch, limits);
+      if (wait?.reason === 'slots')
+        return {
+          row,
+          reading: { reason: 'slots', detail: String(wait.limit) },
+        };
+      if (wait?.reason === 'cap')
+        return {
+          row,
+          reading: { reason: 'cap', detail: `${wait.running}/${wait.limit}` },
+        };
+      if (wait) return { row, reading: { reason: wait.reason } };
+      return {
+        row,
+        reading: {
+          reason: Date.parse(row.retryAt ?? '') > pass ? 'retry' : 'unknown',
+        },
+      };
+    });
+}
+
+/**
+ * How long a new reading must last, over at least two watch passes (every
+ * 2 minutes), before it is a request's reason. A reading that lasts one pass
+ * is a moment between dispatch passes (a pass skipped on a busy lock, a Mac
+ * waking before the review job), not a change to tell the lead about.
+ */
+export const REASON_SETTLE_MS = 90_000;
+
+/** A request's reading since when, and the reason it settled on. */
+export interface Settled extends QueuedReading {
+  since: string;
+  settled?: QueuedReading;
+}
+
+/**
+ * The next settled state from this pass's readings: a reading that has lasted
+ * REASON_SETTLE_MS becomes the request's reason, and until then the reason it
+ * settled on before stands. A request no longer queued drops out.
+ */
+export function settleReadings(
+  previous: Readonly<Record<string, Settled>>,
+  readings: readonly { row: ReviewRequest; reading: QueuedReading }[],
+  now: Date,
+): Record<string, Settled> {
+  const next: Record<string, Settled> = {};
+  for (const { row, reading } of readings) {
+    const before = Object.hasOwn(previous, row.id)
+      ? previous[row.id]
+      : undefined;
+    const since =
+      before?.reason === reading.reason ? before.since : now.toISOString();
+    const settled =
+      now.getTime() - Date.parse(since) >= REASON_SETTLE_MS
+        ? reading
+        : before?.settled?.reason === reading.reason
+          ? reading
+          : before?.settled;
+    next[row.id] = { ...reading, since, ...(settled ? { settled } : {}) };
+  }
+  return next;
+}
+
+/**
+ * The `review-queued` watch lines (review-queued.ts): one for each final
+ * review request queued for at least `thresholdMin` minutes since it was
+ * asked, with the reason it settled on. A threshold of 0 turns the notice off.
+ */
+export function reviewQueuedLines(
+  rows: readonly ReviewRequest[],
+  settled: Readonly<Record<string, Settled>>,
+  now: Date,
+  thresholdMin: number,
 ): string[] {
   if (!(thresholdMin > 0)) return [];
-  const at = now.getTime();
-  const live = rows.filter((row) => !row.archivedAt);
-  const stuck = dispatchStuck(dispatch, at);
-  const lines: string[] = [];
-  for (const row of live) {
-    if (row.status !== 'queued' || row.proofPlan) continue;
-    const minutes = Math.floor((at - Date.parse(row.requestedAt)) / 60_000);
-    if (!(minutes >= thresholdMin)) continue;
-    const wait = stuck
-      ? undefined
-      : queueWait(row.reviewer, live, dispatch, limits);
-    const reason: ReviewQueuedReason = stuck
-      ? 'dispatch'
-      : (wait?.reason ??
-        (Date.parse(row.retryAt ?? '') > at ? 'retry' : 'unknown'));
-    lines.push(
+  return rows.flatMap((row) => {
+    const reason = Object.hasOwn(settled, row.id)
+      ? settled[row.id]!.settled
+      : undefined;
+    const minutes = Math.floor(
+      (now.getTime() - Date.parse(row.requestedAt)) / 60_000,
+    );
+    if (!reason || row.status !== 'queued' || !(minutes >= thresholdMin))
+      return [];
+    return [
       reviewQueuedLine({
         id: row.id,
-        reason,
+        ...reason,
         minutes,
         reviewer: row.reviewer,
         repo: row.repo,
         number: row.number,
         head: row.head,
-        ...(wait?.reason === 'slots'
-          ? { detail: String(wait.limit) }
-          : wait?.reason === 'cap'
-            ? { detail: `${wait.running}/${wait.limit}` }
-            : {}),
       }),
-    );
+    ];
+  });
+}
+
+const settledFile = (paths: Pick<Paths, 'root'>) =>
+  join(paths.root, 'review-queued.json');
+
+const READING = /^(?:slots|cap|accounts|retry|dispatch|unknown)$/;
+const DETAIL = /^\d{1,4}(?:\/\d{1,4})?$/;
+
+function readReading(value: unknown): QueuedReading | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return undefined;
+  const { reason, detail } = value as Record<string, unknown>;
+  if (typeof reason !== 'string' || !READING.test(reason)) return undefined;
+  if (
+    detail !== undefined &&
+    (typeof detail !== 'string' || !DETAIL.test(detail))
+  )
+    return undefined;
+  return {
+    reason: reason as ReviewQueuedReason,
+    ...(detail ? { detail } : {}),
+  };
+}
+
+/** The settled state the last watch pass kept; null when it cannot be read. */
+function readSettled(
+  paths: Pick<Paths, 'root'>,
+): Record<string, Settled> | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(settledFile(paths), 'utf8'));
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : null;
   }
-  return lines;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  const kept: Record<string, Settled> = {};
+  for (const [id, raw] of Object.entries(body)) {
+    const reading = readReading(raw);
+    const { since, settled } = (raw ?? {}) as Record<string, unknown>;
+    if (
+      !UUID.test(id) ||
+      !reading ||
+      typeof since !== 'string' ||
+      !Number.isFinite(Date.parse(since))
+    )
+      continue;
+    const before = settled === undefined ? undefined : readReading(settled);
+    kept[id] = { ...reading, since, ...(before ? { settled: before } : {}) };
+  }
+  return kept;
 }
 
 /**
- * The watch's `review-queued` lines from the factory home; `incomplete` when
- * the queue cannot be read, so the watch keeps what it already sent.
+ * The watch's `review-queued` lines from the factory home, with the readings
+ * settled across passes in `review-queued.json` (kept only when `persist`,
+ * the routed job's pass). `incomplete` when the queue or the settled state
+ * cannot be read, so the watch keeps what it already sent.
  */
 export function reviewQueuedWatch(
   paths: Paths,
   now: Date,
   thresholdMin: number,
+  persist: boolean,
   limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
 ): { lines: string[]; incomplete: boolean } {
   if (!(thresholdMin > 0)) return { lines: [], incomplete: false };
@@ -214,15 +351,16 @@ export function reviewQueuedWatch(
   } catch {
     return { lines: [], incomplete: true };
   }
+  const previous = readSettled(paths);
+  const settled = settleReadings(
+    previous ?? {},
+    queuedReadings(rows, readDispatch(paths), now, limits),
+    now,
+  );
+  if (persist) writePrivate(settledFile(paths), JSON.stringify(settled) + '\n');
   return {
-    lines: reviewQueuedLines(
-      rows,
-      readDispatch(paths),
-      now,
-      thresholdMin,
-      limits,
-    ),
-    incomplete: false,
+    lines: reviewQueuedLines(rows, settled, now, thresholdMin),
+    incomplete: previous === null,
   };
 }
 
@@ -263,7 +401,12 @@ export function reviewQueueLines(
       continue;
     }
     waiting = true;
-    const wait = queueWait(reviewer, role, dispatch, limits);
+    const wait = queueWait(
+      reviewer,
+      dispatch,
+      limits,
+      role.filter(occupiesSlot).length >= limits[reviewer],
+    );
     const why =
       wait?.reason === 'slots'
         ? ` (waiting: all ${wait.limit} slots in use)`

@@ -71,9 +71,12 @@ import {
   pullUrgency,
   readDispatch,
   REVIEW_JOB_SECONDS,
+  queuedReadings,
+  REASON_SETTLE_MS,
   reviewQueuedLines,
   reviewQueuedWatch,
   reviewQueueLines,
+  settleReadings,
   startOrder,
 } from '../review-dispatch.ts';
 import { reviewQueuedHint } from '../review-queued.ts';
@@ -3366,12 +3369,14 @@ test('status says when no provider account has room, and when a failed start ret
 const LEAD_SESSION = 'e0000000-0000-4000-8000-00000000000e';
 
 /**
- * The watch job's `review-queued` pass as `crewmill watch --notify` runs it
- * (commands/watch.ts): the lines from the factory home, sent by the watch's
- * own router to a live lead session.
+ * The routed watch job's `review-queued` pass as `crewmill watch --push
+ * --only routed --notify` runs it every 2 minutes (commands/watch.ts): the
+ * lines from the factory home, settled across passes, sent by the watch's own
+ * router to a live lead session.
  */
 function leadWatch(f: ReturnType<typeof fixture>, threshold = 60) {
   const sends: string[] = [];
+  const sent: string[] = [];
   const run: Runner = (cmd, args) => {
     expect(cmd).toBe('paseo');
     if (args[0] === 'ls')
@@ -3387,21 +3392,24 @@ function leadWatch(f: ReturnType<typeof fixture>, threshold = 60) {
       f.paths,
       f.now(),
       threshold,
+      true,
     );
     expect(incomplete).toBe(false);
-    notifyRoutes(lines, {
-      run,
-      now: f.now(),
-      stateFile: join(f.paths.root, 'watch-notified.json'),
-      jobFile: join(f.paths.root, 'watch-job.json'),
-      roster: { lead: LEAD_SESSION } as Roster,
-      behavior: 'queue',
-      env: {},
-      out: () => undefined,
-    });
+    sent.push(
+      ...notifyRoutes(lines, {
+        run,
+        now: f.now(),
+        stateFile: join(f.paths.root, 'watch-notified.json'),
+        jobFile: join(f.paths.root, 'watch-job.json'),
+        roster: { lead: LEAD_SESSION } as Roster,
+        behavior: 'queue',
+        env: {},
+        out: () => undefined,
+      }),
+    );
     return lines;
   };
-  return { watch, sends };
+  return { watch, sends, sent };
 }
 
 const allLimited = () => {
@@ -3425,40 +3433,49 @@ test('a review queued past the notice threshold tells the lead once with why it 
   f.jobPass();
   const waiting = readReviews(f.paths).find((row) => row.number === lastOver)!;
   expect(waiting.status).toBe('queued');
+  expect(readDispatch(f.paths).full).toEqual(['g6']);
   const factory = FACTORY.repo.split('/')[1]!;
   const line = (reason: string, minutes: number, detail = '') =>
     `ACTION review-queued review:${waiting.id} ${reason} ${minutes} g6 ${FACTORY.repo}#${lastOver} ${HEAD}${detail}`;
+  const slots = ` ${MAX_REVIEWS_PER_ROLE}`;
 
   // Under the threshold: nothing yet.
-  f.advance(59);
+  f.advance(57);
   f.jobPass();
   expect(lead.watch()).toEqual([]);
 
-  // Past it (the job's pass is 20 s on), every slot still in use: one
+  // Past it (the job's passes are 20 s apart), every slot still in use: one
   // notice, with the reason and the wait.
+  f.advance(2);
   f.jobPass();
-  expect(lead.watch()).toEqual([line('slots', 60, ` ${MAX_REVIEWS_PER_ROLE}`)]);
+  expect(lead.watch()).toEqual([line('slots', 60, slots)]);
   expect(lead.sends).toEqual([
-    `WATCH: ${line('slots', 60, ` ${MAX_REVIEWS_PER_ROLE}`)} | the G6 review of ${factory}#${lastOver} at ${HEAD.slice(0, 9)} has waited 60 min in the review queue: all ${MAX_REVIEWS_PER_ROLE} G6 review slots are in use (reviewSessions in crewmill config sets the limit). The builder is not told; crewmill status shows the queue`,
+    `WATCH: ${line('slots', 60, slots)} | the G6 review of ${factory}#${lastOver} at ${HEAD.slice(0, 9)} has waited 60 min in the review queue: all ${MAX_REVIEWS_PER_ROLE} G6 review slots are in use (reviewSessions in crewmill config sets the limit). The builder is not told; crewmill status shows the queue`,
   ]);
 
   // The same reason a pass later is not told again.
   f.advance(10);
   f.jobPass();
-  expect(lead.watch()).toEqual([line('slots', 70, ` ${MAX_REVIEWS_PER_ROLE}`)]);
+  expect(lead.watch()).toEqual([line('slots', 70, slots)]);
   expect(lead.sends).toHaveLength(1);
 
-  // A verdict frees a slot, but no account has room now: a second notice.
+  // A verdict frees a slot, but no account has room now: told once that
+  // reading has held for two watch passes.
   expect(f.verdict(f.agents[0]!.id, FACTORY.repo, 42, 'g6')).toBe(0);
   f.advance(1);
   f.tick(allLimited());
   expect(
     readReviews(f.paths).find((row) => row.id === waiting.id)?.status,
   ).toBe('queued');
-  expect(lead.watch()).toEqual([line('accounts', 71)]);
+  expect(readDispatch(f.paths).noRoom).toEqual(['g6']);
+  expect(lead.watch()).toEqual([line('slots', 71, slots)]);
+  expect(lead.sends).toHaveLength(1);
+  f.advance(2);
+  f.tick(allLimited());
+  expect(lead.watch()).toEqual([line('accounts', 73)]);
   expect(lead.sends).toHaveLength(2);
   expect(lead.sends[1]).toContain(
-    'has waited 71 min in the review queue: no provider account has room for G6',
+    'has waited 73 min in the review queue: no provider account has room for G6',
   );
 
   // Once it starts, the line is gone and nothing more is sent.
@@ -3469,6 +3486,103 @@ test('a review queued past the notice threshold tells the lead once with why it 
   ).toBe('active');
   expect(lead.watch()).toEqual([]);
   expect(lead.sends).toHaveLength(2);
+});
+
+test('a slot a verdict frees between two dispatch passes is not a new reason for the rows still waiting', () => {
+  const f = fixture();
+  const lead = leadWatch(f);
+  const numbers = [...overSlots, lastOver + 1];
+  for (const number of numbers)
+    expect(f.ask(FACTORY.repo, number, 'g6')).toBe(0);
+  f.jobPass();
+  f.advance(57);
+  f.jobPass();
+  lead.watch();
+  f.advance(2);
+  f.jobPass();
+  expect(lead.watch()).toHaveLength(2);
+  expect(lead.sent).toHaveLength(2);
+  expect(lead.sent.every((one) => one.includes(' slots 60 g6 '))).toBe(true);
+
+  // The verdict lands and the watch runs before the review job's next pass.
+  expect(f.verdict(f.agents[0]!.id, FACTORY.repo, 42, 'g6')).toBe(0);
+  expect(lead.watch().map((one) => one.split(' ')[3])).toEqual([
+    'slots',
+    'slots',
+  ]);
+  // The pass fills the freed slot; the last row still waits on full slots.
+  f.jobPass();
+  expect(
+    readReviews(f.paths).find((row) => row.number === lastOver)?.status,
+  ).toBe('active');
+  expect(lead.watch()).toEqual([
+    expect.stringContaining(` slots 60 g6 ${FACTORY.repo}#${lastOver + 1} `),
+  ]);
+  f.advance(2);
+  f.jobPass();
+  lead.watch();
+  expect(lead.sent).toHaveLength(2);
+
+  // With the review job down, the recycle pass dispatches every 10 minutes:
+  // a slot freed after it waits minutes for the next one, and the row still
+  // waits on the slots that pass found full.
+  f.tick();
+  const next = readReviews(f.paths).find((row) => row.number === 43)!;
+  expect(f.verdict(next.agent!, FACTORY.repo, 43, 'g6')).toBe(0);
+  for (const minutes of [2, 2, 2]) {
+    f.advance(minutes);
+    expect(lead.watch()).toEqual([
+      expect.stringContaining(
+        ` slots ${Math.floor((f.now().getTime() - Date.parse(next.requestedAt)) / 60_000)} g6 ${FACTORY.repo}#${lastOver + 1} `,
+      ),
+    ]);
+  }
+  f.tick();
+  expect(lead.watch()).toEqual([]);
+  expect(lead.sent).toHaveLength(2);
+});
+
+test('a moment with no dispatch pass, or an expired retry the next pass has not tried, is not a new reason', () => {
+  // A Mac waking before the review job: the watch reads no recent pass once.
+  const f = fixture();
+  const lead = leadWatch(f);
+  for (const number of overSlots)
+    expect(f.ask(FACTORY.repo, number, 'g6')).toBe(0);
+  f.jobPass();
+  f.advance(57);
+  f.jobPass();
+  lead.watch();
+  f.advance(2);
+  f.jobPass();
+  expect(lead.watch()).toEqual([expect.stringContaining(' slots 60 ')]);
+  f.advance(30);
+  expect(lead.watch()).toEqual([expect.stringContaining(' slots 90 ')]);
+  f.jobPass();
+  f.advance(2);
+  f.jobPass();
+  expect(lead.watch()).toEqual([expect.stringContaining(' slots 92 ')]);
+  expect(lead.sends).toHaveLength(1);
+
+  // A start that keeps failing: its retry time passes before the next pass.
+  const g = fixture();
+  const retries = leadWatch(g, 1);
+  expect(g.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  g.controls.broken.add(42);
+  g.jobPass();
+  retries.watch();
+  g.advance(2);
+  expect(retries.watch()).toEqual([
+    expect.stringMatching(/ retry 2 g6 \S+#42 [0-9a-f]{40}$/),
+  ]);
+  g.advance(4);
+  expect(
+    Date.parse(readReviews(g.paths)[0]!.retryAt!) < g.now().getTime(),
+  ).toBe(true);
+  expect(retries.watch()).toEqual([expect.stringContaining(' retry 6 ')]);
+  g.jobPass();
+  g.advance(2);
+  expect(retries.watch()).toEqual([expect.stringContaining(' retry 8 ')]);
+  expect(retries.sends).toHaveLength(1);
 });
 
 test('a review that starts before the notice threshold never tells the lead', () => {
@@ -3494,27 +3608,22 @@ test('a review that starts before the notice threshold never tells the lead', ()
   expect(lead.sends).toEqual([]);
 });
 
-test('a queued review says when no pass dispatches it or its start waits to be retried', () => {
-  const stuck = fixture();
-  expect(stuck.ask(FACTORY.repo, 42, 'g6')).toBe(0);
-  stuck.advance(60);
-  const [row] = readReviews(stuck.paths);
-  const lines = reviewQueuedWatch(stuck.paths, stuck.now(), 60).lines;
+test('a queued review says when no pass dispatches it', () => {
+  const f = fixture();
+  const lead = leadWatch(f);
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  f.advance(58);
+  lead.watch();
+  f.advance(2);
+  const [row] = readReviews(f.paths);
+  const lines = lead.watch();
   expect(lines).toEqual([
     `ACTION review-queued review:${row!.id} dispatch 60 g6 ${FACTORY.repo}#42 ${HEAD}`,
   ]);
   expect(reviewQueuedHint(lines[0]!)).toContain(
     'no review dispatch pass ran recently: the review job and the recycle pass look down',
   );
-
-  const retry = fixture();
-  expect(retry.ask(FACTORY.repo, 42, 'g6')).toBe(0);
-  retry.controls.broken.add(42);
-  retry.advance(1);
-  retry.jobPass();
-  expect(reviewQueuedWatch(retry.paths, retry.now(), 1).lines).toEqual([
-    expect.stringMatching(/ retry 1 g6 \S+#42 [0-9a-f]{40}$/),
-  ]);
+  expect(lead.sends).toHaveLength(1);
 });
 
 test('a queued review at the installation session cap names the cap and its count', () => {
@@ -3522,17 +3631,26 @@ test('a queued review at the installation session cap names the cap and its coun
   expect(f.ask(PRODUCT_REPO, 42, 'g5')).toBe(0);
   f.advance(90);
   const rows = readReviews(f.paths);
-  const lines = reviewQueuedLines(
-    rows,
-    {
-      job: f.now().toISOString(),
-      noRoom: ['g5'],
-      atInstallationCap: ['g5'],
-      installationCap: { limit: 6, running: 7 },
-    },
-    f.now(),
-    60,
+  const dispatch = {
+    job: f.now().toISOString(),
+    noRoom: ['g5' as const],
+    atInstallationCap: ['g5' as const],
+    installationCap: { limit: 6, running: 7 },
+  };
+  expect(queuedReadings(rows, dispatch, f.now())).toEqual([
+    { row: rows[0], reading: { reason: 'cap', detail: '7/6' } },
+  ]);
+  const earlier = settleReadings(
+    {},
+    queuedReadings(rows, dispatch, new Date(f.now().getTime() - 120_000)),
+    new Date(f.now().getTime() - 120_000),
   );
+  const settled = settleReadings(
+    earlier,
+    queuedReadings(rows, dispatch, f.now()),
+    f.now(),
+  );
+  const lines = reviewQueuedLines(rows, settled, f.now(), 60);
   expect(lines).toEqual([
     `ACTION review-queued review:${rows[0]!.id} cap 90 g5 ${PRODUCT_REPO}#42 ${HEAD} 7/6`,
   ]);
@@ -3541,21 +3659,55 @@ test('a queued review at the installation session cap names the cap and its coun
   );
 });
 
+test('a reading settles over two watch passes, and a changed count keeps its reason', () => {
+  const row = { id: 'e0000000-0000-4000-8000-000000000001' } as ReviewRequest;
+  const at = (seconds: number) =>
+    new Date(Date.UTC(2026, 11, 19, 1, 0, seconds));
+  const one = settleReadings(
+    {},
+    [{ row, reading: { reason: 'cap', detail: '6/6' } }],
+    at(0),
+  );
+  expect(one[row.id]?.settled).toBeUndefined();
+  const two = settleReadings(
+    one,
+    [{ row, reading: { reason: 'cap', detail: '7/6' } }],
+    at(REASON_SETTLE_MS / 1000),
+  );
+  expect(two[row.id]?.settled).toEqual({ reason: 'cap', detail: '7/6' });
+  // One pass of another reading leaves the settled reason, with its count.
+  const three = settleReadings(
+    two,
+    [{ row, reading: { reason: 'unknown' } }],
+    at(200),
+  );
+  expect(three[row.id]).toMatchObject({
+    reason: 'unknown',
+    settled: { reason: 'cap', detail: '7/6' },
+  });
+  expect(settleReadings(three, [], at(300))).toEqual({});
+});
+
 test('the review-queued notice follows notices.reviewQueuedMin: 60 minutes by default, and 0 turns it off', () => {
   expect(NOTICE_SETTINGS.reviewQueuedMin).toBe(60);
   const f = fixture();
   expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
-  f.advance(30);
-  expect(reviewQueuedWatch(f.paths, f.now(), 30).lines).toHaveLength(1);
-  expect(reviewQueuedWatch(f.paths, f.now(), 31).lines).toEqual([]);
+  f.advance(28);
+  expect(reviewQueuedWatch(f.paths, f.now(), 30, true).lines).toEqual([]);
+  f.advance(2);
+  expect(reviewQueuedWatch(f.paths, f.now(), 30, true).lines).toHaveLength(1);
+  expect(reviewQueuedWatch(f.paths, f.now(), 31, false).lines).toEqual([]);
   f.advance(24 * 60);
-  expect(reviewQueuedWatch(f.paths, f.now(), 0)).toEqual({
+  expect(reviewQueuedWatch(f.paths, f.now(), 0, true)).toEqual({
     lines: [],
     incomplete: false,
   });
-  // An unreadable queue keeps what the watch already sent.
+  // An unreadable settled state or queue keeps what the watch already sent.
+  writeFileSync(join(f.paths.root, 'review-queued.json'), '{not json');
+  expect(reviewQueuedWatch(f.paths, f.now(), 60, true).incomplete).toBe(true);
+  expect(reviewQueuedWatch(f.paths, f.now(), 60, true).incomplete).toBe(false);
   writeFileSync(join(f.paths.root, 'review-sessions.json'), '{not json');
-  expect(reviewQueuedWatch(f.paths, f.now(), 60)).toEqual({
+  expect(reviewQueuedWatch(f.paths, f.now(), 60, true)).toEqual({
     lines: [],
     incomplete: true,
   });

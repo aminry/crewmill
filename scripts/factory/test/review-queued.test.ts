@@ -148,7 +148,27 @@ if (args[0] === 'ls') {
     expect(result.status, result.stderr).toBe(0);
   };
 
+  // The routed job runs every 2 minutes; these runs are seconds apart, so a
+  // run "two minutes later" ages the reading the last one recorded.
+  const settledFile = join(home, 'review-queued.json');
+  const twoMinutesLater = () => {
+    const kept = JSON.parse(readFileSync(settledFile, 'utf8')) as Record<
+      string,
+      { since: string }
+    >;
+    for (const one of Object.values(kept))
+      one.since = new Date(Date.parse(one.since) - 120_000).toISOString();
+    writeFileSync(settledFile, JSON.stringify(kept));
+  };
+
+  // A first reading is not yet a reason: nothing is sent.
   dispatch({ noRoom: ['g5'] });
+  watch();
+  expect(sends()).toEqual([]);
+  expect(JSON.parse(readFileSync(settledFile, 'utf8'))).toEqual({
+    [ID]: { reason: 'accounts', since: expect.any(String) },
+  });
+  twoMinutesLater();
   watch();
   expect(sends()).toEqual([
     expect.stringMatching(
@@ -159,6 +179,7 @@ if (args[0] === 'ls') {
   ]);
 
   // The same reason on the next tick: not told again.
+  twoMinutesLater();
   watch();
   expect(sends()).toHaveLength(1);
 
@@ -168,6 +189,9 @@ if (args[0] === 'ls') {
     atInstallationCap: ['g5'],
     installationCap: { limit: 8, running: 8 },
   });
+  watch();
+  expect(sends()).toHaveLength(1);
+  twoMinutesLater();
   watch();
   expect(sends()).toHaveLength(2);
   expect(sends()[1]).toMatch(

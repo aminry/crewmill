@@ -376,9 +376,11 @@ export default {
       if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
     }
     // Final reviews queued past the project's notice threshold, from the
-    // review queue and its last dispatch pass: no GitHub call.
+    // review queue and its last dispatch pass: no GitHub call. Only the
+    // routed job's pass keeps the readings it settles across passes.
     if (
       !watchJobOnly &&
+      (all || rest.includes('--push')) &&
       (!onlySet || onlySet.has(REVIEW_QUEUED_KIND)) &&
       reviewsEnabled(paths)
     ) {
@@ -386,6 +388,7 @@ export default {
         paths,
         now,
         NOTICE_SETTINGS.reviewQueuedMin,
+        notify,
       );
       lines.push(...queued.lines);
       if (queued.incomplete) preserveKinds.add(REVIEW_QUEUED_KIND);
