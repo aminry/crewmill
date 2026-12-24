@@ -67,6 +67,7 @@ Use explicit scoped commands, and rehearse installers separately from the schedu
 The launchd run counter and log mtime can stand still during a healthy multi-project pass.
 Use the running PID's elapsed time, with a bounded ceiling, to judge a periodic run while it is in progress.
 Apply the same ceiling to stale collector-heartbeat alerts during a live multi-project collect tick and keep the separate collector-failure alarm.
+Keep a deferred alert's send mark while its condition lasts: the notifier forgets the mark of any alert absent from a pass, so a deferral that comes and goes with the tick sent the lead one `INCIDENT` per lapse (issue 6).
 Resolve the shared launchd label from the installation root's reviewed product settings, and bound both the tick age and each individual heartbeat age so closely scheduled passes cannot defer stale heartbeats indefinitely.
 A truth comparison can race the collector even after requesting a refresh, because the source can change between the collect and the comparison.
 Defer when the refresh cannot complete and confirm a discrepancy on a later successful refresh before raising a job-failing incident.

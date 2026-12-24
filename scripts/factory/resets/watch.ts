@@ -615,7 +615,7 @@ export function watchLines(
       `NOTE state-stale collector:github since ${since.toISOString().slice(11, 16).replace(':', '')}Z`,
     );
   }
-  const staleCollectors: { line: string; ageMs: number }[] = [];
+  const staleCollectors: { name: string; age: number; ageMs: number }[] = [];
   for (const [name, beat] of Object.entries(state.collectors)) {
     const age = minutes(beat.ts, at);
     if (
@@ -628,15 +628,19 @@ export function watchLines(
           beat.ok ? collectSchedule : undefined,
         )
     )
-      staleCollectors.push({
-        line: `ACTION collector-stale collector:${name} stale ${age}`,
-        ageMs: at - Date.parse(beat.ts),
-      });
+      staleCollectors.push({ name, age, ageMs: at - Date.parse(beat.ts) });
   }
+  // A live collect tick below its ceiling holds a stale heartbeat's alert.
+  // The held NOTE keeps the alert's send mark (watch-notify.ts), so a tick
+  // that drifts between live and absent cannot send it again (issue 6).
   if (staleCollectors.length) {
     const ceiling = collectTickCeilingMs();
-    for (const { line, ageMs } of staleCollectors)
-      if (ceiling === undefined || ageMs >= ceiling) lines.push(line);
+    for (const { name, age, ageMs } of staleCollectors)
+      lines.push(
+        ceiling === undefined || ageMs >= ceiling
+          ? `ACTION collector-stale collector:${name} stale ${age}`
+          : `NOTE collector-stale collector:${name} held ${age}`,
+      );
   }
   if (failing && minutes(began!, at) >= COLLECTOR_FAILING_MIN)
     lines.push(
