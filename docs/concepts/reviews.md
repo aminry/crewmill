@@ -32,6 +32,8 @@ When `review.policy` is absent, the default matches the legacy rule: G5 reviews 
 The factory starts a fresh reviewer session per request (`crewmill review`), and the reviewer posts a verdict comment for the exact head with `crewmill verdict`.
 A verdict covers one head; the factory carries an approval to a later head only when the pull request's own change is identical and a trusted verifier reproduces the merge.
 
+A request that stays queued past `notices.reviewQueuedMin` minutes (default 60) is reported to the lead with why it waits (its gate's slots, the installation's session cap or no account with room) and how long it has waited, once per reason ([a review that stays queued](../../scripts/factory/README.md#a-review-that-stays-queued)).
+
 ## Delta reviews
 
 When an approval does not carry, the gate's next review is a delta review of only the change since the head it approved, with the earlier verdict as context, and its verdict approves the new head as any other does.
