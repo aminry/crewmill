@@ -2,9 +2,9 @@
 // repository may have no self-hosted runner registered, since a fork's pull
 // request runs the workflow file from its own branch and can name any label,
 // and GitHub must ask a person before it runs any outside contributor's
-// workflow (README, "Working on the factory"). Neither is in a file the factory
-// can test, so `crewmill doctor` reads both from GitHub for each repository
-// the installation serves.
+// workflow (docs/contributing/ci.md, "What CI runs"). Neither is in a file the
+// factory can test, so `crewmill doctor` reads both from GitHub for each
+// repository the installation serves.
 import { json, type Runner } from './runner.ts';
 
 /** The fork-PR approval policy that asks before every outside contributor's run. */

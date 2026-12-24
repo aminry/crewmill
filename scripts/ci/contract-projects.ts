@@ -1,5 +1,5 @@
 // Which projects' contract suites a factory pull request's CI runs, and which
-// revision of each (.github/workflows/ci.yml, README "Working on the factory").
+// revision of each (.github/workflows/ci.yml, docs/contributing/ci.md).
 //
 // The repository variable FACTORY_CONTRACT_PROJECTS lists the projects as JSON,
 // `[{"repo": "<owner>/<name>", "key": "<secret name>"}]`, where the secret holds

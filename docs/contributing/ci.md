@@ -1,0 +1,163 @@
+# Factory CI and the contract suites
+
+This page is for contributors: what the factory's own CI runs, how the tests see a project, and how each project's contract suite guards a factory change.
+
+```mermaid
+flowchart TB
+  subgraph hosted["GitHub-hosted CI (public, no secrets)"]
+    tlt["Typecheck, lint and tests<br/>against the example project"]
+    pt["Public text"]
+    fcr["Factory CI result"]
+    tlt --> fcr
+  end
+  subgraph inst["The installation (private logs)"]
+    cr["crewmill contract-runs"]
+    p1["Contract: project 1"]
+    p2["Contract: project n"]
+    cr --> p1
+    cr --> p2
+    p1 --> crs["Contract runs"]
+    p2 --> crs
+  end
+  pr["Factory pull request<br/>or queue draft"] --> hosted
+  pr --> inst
+  fcr --> q{"Merge queue rule"}
+  pt --> q
+  crs --> q
+```
+
+## What CI runs
+
+Only `pull_request` and `push` start the factory's CI workflow, with a read-only token, and every action is pinned to a full commit.
+Where `Typecheck, lint and tests`, `Contract projects` and `Factory CI result` run depends on the repository's visibility.
+In a public repository they run on GitHub-hosted `ubuntu-24.04` runners, which cost a public repository nothing, with no secret.
+In a private repository, which no outsider can fork and which pays for hosted minutes, they run on the label `crewmill`, the dedicated run-once factory slots.
+On a slot each job first verifies that its slot started with fresh writable mounts and fails if not, and it reports the slot's resource use.
+No job uploads an artifact; `scripts/factory/test/ci-workflow.test.ts` holds all of this.
+Factory CI installs dependencies into a fresh pnpm store for each job and disables Actions cache restoration.
+`Typecheck, lint and tests` stops after 30 minutes, and each `Contract of ...` job after 20.
+
+The project contract suites (`Contract of ...`) always run on the factory slots, because each needs a project's deploy key.
+Their listing fails for a merge-queue draft that holds a fork's pull request, or a member GitHub does not place in this repository, so no `Contract of ...` job runs a fork's code.
+They run only for a pull request from a branch of this repository, since a fork's pull request gets no secret, and only while the repository variable `FACTORY_CONTRACT_CI` is not `off`; otherwise `Factory CI result` needs the checks alone.
+Those conditions do not keep a fork off the slots: a fork's pull request runs the workflow file from its own branch, so it can drop them or name `crewmill` on any job.
+What keeps forks off is that no factory slot is registered to a public repository, and that GitHub asks a person before it runs any outside contributor's workflow (the fork pull request approval policy `all_external_contributors`).
+`crewmill doctor` reads both from GitHub for the factory's and the project's repository and alerts when a public one has a self-hosted runner or another approval policy.
+So the contract suites must leave the workflow, or `FACTORY_CONTRACT_CI` be `off`, before the factory's repository is public.
+If the factory slots are offline, a pull request's required check waits until a slot returns; setting `FACTORY_CONTRACT_CI` to `off` does not release a run whose `Contract of ...` job is already waiting, so cancel that run and start a new one.
+
+## Tests and the example project
+
+The factory starts without importing code from a project checkout.
+Its tests and typecheck need no project either: `pnpm test` runs against the example project in [`scripts/factory/example-project/`](../../scripts/factory/example-project/), a small project that declares every piece the factory reads (settings, a plan, an input command and an operator command).
+Before a test run, `scripts/testing/example-project.ts` copies it into the run's temp folder as a Git checkout and names it with `FACTORY_PRODUCT_DIR`, as a real installation names its project checkout.
+To change what a test sees of a project, change the example, not the test.
+
+```
+pnpm install --frozen-lockfile
+pnpm typecheck && pnpm lint && pnpm test
+```
+
+The tests that run a real project's own hook code through the factory are the contract suite in [`scripts/factory/contract/`](../../scripts/factory/contract/README.md).
+A project keeps its suite in its own `.factory/contract/`, and a run stages those TypeScript files into the factory checkout.
+It needs a project checkout at `product/` (ignored by git), either a clone or a link to one, with its packages installed.
+The project pins the files, commands and test dependencies the factory relies on in its own contract test.
+
+```
+git clone <the project repository> product
+pnpm --dir product install --frozen-lockfile
+bash scripts/ci/stage-contract.sh product
+pnpm test:contract && pnpm typecheck:contract
+```
+
+The loader resolves the project checkout's `origin/HEAD` and reads the config from that commit, including when the checkout is detached.
+Run `git -C product remote set-head origin --auto` to repair a clone with a missing or stale default-branch pointer.
+Project CI runs the contract suite against its own candidate tree and the factory's main branch.
+
+Factory CI runs the hermetic tests without a project checkout, and on a pull request it also runs each listed project's contract suite and contract typecheck against the pull request's merge tree.
+So a factory change that breaks a project's suite fails `Factory CI result` before it merges, instead of failing every project pull request after it.
+The repository variable `FACTORY_CONTRACT_PROJECTS` lists those projects as JSON, `[{"repo": "<owner>/<name>", "key": "<secret name>"}]`, since the factory's code names no project.
+Each `key` names an Actions secret holding a read-only deploy key of that project's repository; only the project's checkout step receives it, keeps it only until it exits, and runs before any step that could run code from the factory's merge tree or the project.
+That step uses SSH on GitHub's port 443 (`ssh.github.com`) with GitHub's host keys pinned, since the factory CI slots let out only HTTP, HTTPS and DNS; update the pinned keys if GitHub rotates them.
+An unset or malformed variable fails the check, and exactly `[]` skips the contract jobs, so no project's suite runs; any other spelling of an empty list fails the check.
+`main` does not run the suites: `update.sh` installs a commit of `main` once its CI passed, and a project's own change must not hold the factory's update.
+
+When a factory change needs a matching project change on purpose, name the project's pull request on a line of its own in the factory pull request's body:
+
+```
+Contract pair: <owner>/<name>#<number>
+```
+
+That project's suite then runs at the paired pull request's merge tree (its head merged into the default branch, what would land) instead of the default branch.
+A merge-queue draft runs with the pair lines of every pull request it holds, so a paired change passes the queue too: those its title checks and is stacked on, those its build order lists, and those under its "Queued ahead of this batch" heading.
+Two of them pairing one project with different pull requests fail the check, and so does one closed without merging.
+In this job, a member that has merged by the time it runs, a re-run included, is on main and pairs nothing, and a member it cannot read fails the job.
+GitHub keeps that merge ref only while the pull request is open, so a closed or merged pull request fails the check.
+GitHub refreshes the ref lazily: it can be merged onto an older commit of the default branch, and a conflicting pull request keeps its last one, so the job warns when the merge is not onto the current default branch.
+The `Contract projects` job reads the body when it runs and hands each suite its revision, so after adding or changing the line, re-run all jobs (re-running only the failed ones reuses the old list).
+Land the factory pull request first and the paired one right after it: until then, the project's own contract check runs against the new factory and fails.
+A line that names an unlisted repository, pairs one project twice, or almost has this form fails the check rather than testing the default branch.
+A pairing can only move where a break shows, not hide it: whatever the paired head holds, every later pull request of the project and its default branch run the project's own contract check against the factory's main.
+
+To list a project, the owner runs `bash scripts/factory/contract-key-setup.sh <owner>/<project repository>`.
+It adds a new read-only deploy key to the project's repository, stores its private half as the Actions secret `CONTRACT_KEY_<OWNER>_<NAME>` of this repository without printing it, and adds the project to the variable.
+The variable refuses one secret for two projects.
+Run it again to rotate the key: it removes the project's earlier key of the same title once the secret holds the new one.
+The installer and collect tick provision the YAML parser and schema validator from the lockfile, and the update bootstrap can fetch the checkouts after a bad configuration lands, so a fix on the project's default branch recovers the installation.
+The factory tests reject project literals outside the bootstrap and check that the workflow publishes the configured merge check.
+Never make a `product` inside the factory home's `app`: the collect tick stops while one exists.
+
+## Contract runs on the installation
+
+A public factory repository cannot hand its CI a project's deploy key, and anyone can read its logs, so an installation can run the contract suites itself instead.
+`crewmill contract-runs --write`, every minute from `scripts/factory/contract-runs/install.sh on`, does so for the factory's own project only, and only while `contract-runs.on` is in that project's home.
+It works in two lanes, each a process with a lock and a state file of its own, so a queue draft never waits behind a pass of pull requests:
+
+- the queue lane runs the merge queue's drafts, and runs in every tick, so a new draft starts within a minute;
+- the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, with the base branch first until it has a result, so steady pushes cannot hold off its incident.
+
+The two lanes' runs take turns, one suite at a time on the installation (`takeTurn` in `scripts/factory/contract-runs.ts`), since two suites at once on a loaded host took a contract test past its time limit, and a failed run on a queue draft takes it out of the queue.
+A queue run claims the next turn and waits for the run in flight to end, for up to 30 minutes; otherwise its pass ends and a later tick tries again.
+So a run of a pull request in flight holds a draft for as long as it takes: a hung one could outlast the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`), though measured runs take 2 to 5 minutes.
+A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
+So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
+
+Each lane runs each other enabled project of the installation, in the registry's order, once per head:
+
+- in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
+- in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, ready ones first, and against the base branch.
+
+A fork's pull request, whose code would run with the owner's login, runs only once G6 has approved its exact head and the lead has released that head with `crewmill fork-release <repo>#<pr> --head <sha>`, which posts a `fork-released <sha>` comment with the factory's reviewer login.
+Until then, and again after a later `CHANGES` on that head, the head is held: its `Contract runs` status stays pending, nothing of it runs, and the merge job waits on it rather than skipping it.
+A new head of a fork needs a release of its own.
+A queue draft holds its members' commits, so it runs only when each fork among them is released at its current head; a member outside the open list is read by itself, and the draft is held while one is open and is, or may be, a fork's (a merged member is on the base branch already).
+A draft holding a fork's open pull request that is not released runs nothing: the draft is held, and a second guard fails `Contract runs` with "the batch holds a fork's pull request".
+Before a draft holding a released fork runs, its own commits are read: each fork's `Merge of PR <N>` commit must have the released head as its second parent, not a commit built on it, or the draft waits and runs nothing.
+Each pass lists every open pull request, page by page, so no number of fork pull requests pushes the factory's own out of the list.
+It tracks only the 20 newest forks by creation (`FORK_TRACK_LIMIT`), reading the comments of at most ten a pass and only of one that moved; the rest run nothing, are not read and get no status.
+The queue lane keeps instead the forks a listed merge-queue draft holds, which are already in the queue, and reads no other fork; it lists nothing while `git ls-remote` finds no `mergify/merge-queue/` branch.
+`crewmill status` shows how many forks are held for G6 and the lead's release and how many wait past the 20 newest.
+Each run fetches the factory tree and the project into a fresh folder in the scratch root, stages the suite with `stage-contract.sh`, and runs `pnpm install`, `pnpm test:contract` and `pnpm typecheck:contract` with only `PATH`, the locale and a home and temp folder of their own.
+Each step runs in a process group of its own, which is killed whole when the step exits or times out, so no test worker or install script outlives it.
+That environment only stops the steps from using the owner's login or the live installation by accident; it is no sandbox.
+The steps run as the owner's user and can read whatever the owner can by absolute path, such as SSH keys, `gh`'s login and every factory home.
+So the trust boundary is who can push a branch to the factory repository, or to a project whose pull request a `Contract pair:` line names.
+A paired pull request must be open and from a branch of the project's own repository, and its merge ref must hold the head GitHub reports for it.
+A head that changes only `docs/`, `.github/`, `LICENSE`, `NOTICE`, `.mergify.yml` or Markdown that no script reads (not `AGENTS.md`, `CLAUDE.md`, `README.md` or Markdown under `scripts/`) is not affected and runs nothing, if GitHub lists all of its files.
+A `Contract pair:` line works as above, and may name the project as `project-<n>` so a public body need not name it.
+A paired pull request is held to the same checks wherever it is named: open, from the project's own repository, and its merge ref at its reported head.
+A queue draft's member that merged while the draft is still open keeps its pair lines for the runs planned while it was open, so a finished draft does not run again against a project whose side has not landed yet; for a draft first seen after the member merged, it is on main and pairs nothing.
+When GitHub cannot say what became of a member (a rate limit, the network, an answer that is no pull request), that draft gets no run and no status in that pass, the other heads run, and the pass exits non-zero as a failed list does, so a lasting failure shows as a failing job; one GitHub does not know fails the draft.
+Land the project's side right after the factory pull request, as above: until then the project's own contract check runs against a factory without the change.
+
+Each project gets a commit status `Contract: project <n>`, its place in the registry, with one word: running, passed, failed or not affected.
+No status carries a project's name, its output or a link.
+A further status, `Contract runs`, is passed once every project passed or was not affected (at once when the installation has no other project), failed once one failed, and running until then.
+The merge queue requires it on the draft it tests (`.mergify.yml`), so a pull request lands only once the suites passed on top of main and its batch, as the CI job's run on a queue draft did.
+Unlike `Factory CI result`, it is a bare commit status that no app pins, so anything that runs with the owner's login could post it: the same trust boundary as the runs themselves.
+A red run on the base branch also sends the lead one `INCIDENT contract-red` line with the log's name, once per commit, since it means a landed factory change breaks a project.
+The full output stays in `contract-runs/` in the factory project's home, readable only by the owner, with the results in `contract-runs.json` (pull requests and the base branch) and `contract-runs-queue.json` (queue drafts).
+While `contract-runs.on` is there, the merge job also requires every project to have passed, or not been affected, on the exact head, so a failed run holds the pull request as a failed `Contract of ...` job does, and only for the installation's current projects and the pull request's current pair lines.
+Until the CI job is switched off, the queue also accepts its `Contract projects` success in place of `Contract runs`, since `Factory CI result` then requires the CI's own suites.
+Switch it off once the installation runs the suites, by setting `FACTORY_CONTRACT_CI` to `off` or `FACTORY_CONTRACT_PROJECTS` to exactly `[]`: either skips `Contract projects`, so only `Contract runs` lets a draft land.
+The job sends the lead's incident with `paseo`, so `contract-runs/install.sh on` puts it on the job's `PATH`.

@@ -81,11 +81,12 @@ queue_rules:
       - check-success = @github-actions/Factory CI result
       # The projects' contract suites on the queue draft itself, the pull
       # request on top of main and the rest of its batch: the installation's
-      # `Contract runs` status (README, "Contract runs on the installation"),
-      # or, while Factory CI still runs the suites, its `Contract projects`
-      # job, whose suites `Factory CI result` already requires. Switching the
-      # CI job off must skip `Contract projects`, never pass it empty, or this
-      # second line lets a draft land untested; drop it once the job is gone.
+      # `Contract runs` status (docs/contributing/ci.md, "Contract runs on the
+      # installation"), or, while Factory CI still runs the suites, its
+      # `Contract projects` job, whose suites `Factory CI result` already
+      # requires. Switching the CI job off must skip `Contract projects`, never
+      # pass it empty, or this second line lets a draft land untested; drop it
+      # once the job is gone.
       - or:
           - check-success = Contract runs
           - check-success = @github-actions/Contract projects

@@ -45,7 +45,8 @@ import { repositoryAfterRename } from './legacy-installation.ts';
 //
 // Dry unless `--write` and `factory-merge.on` in the factory home; a writing
 // pass runs at most every PASS_EVERY_MS and prints a pull request's line only
-// when it changed. Requests: see README.md, "Landing".
+// when it changed. Requests: see docs/contributing/landing.md, "Passes, branch
+// updates and retries".
 import {
   installedGuard,
   projectNamesIn,
