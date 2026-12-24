@@ -103,7 +103,7 @@ The factory's own check is a separate setting, `factory.gateCheck` (its name, ap
   Not in `merge_conditions`, which Mergify evaluates on the queue draft, where no check is published.
 - While the queue is on, the merge job requires the check from the app on the exact head before it posts the command, so it never posts one Mergify would hold, and its status line says which side is missing.
   While the queue is off it merges by its own rules, as today, since the check then fails by design.
-  When its own rules admit a head whose `Review gates` is missing, failing or older than the head's last comment, it dispatches the publisher once for that head, and again at most every 15 minutes.
+  When its own rules admit a head whose `Review gates` is missing or failing, it dispatches the publisher once for that head, and again at most every 15 minutes.
 - Setting a variable starts no run, so a success published before a freeze, or before the queue is switched off, would stand.
   The first pass that sees the freeze set or the queue off dispatches the publisher for every open pull request whose latest `Review gates` is a success, which turns them to failing; the end of a freeze, or the queue back on, goes through the fallback above.
 - Each pass reads the `review-gates` environment's branch policy and bypass setting and the rulesets of `main` (four requests: the environment, its branch policies, the ruleset list and the one ruleset), and admits nothing while the policy is not exactly `main`, administrators may bypass it, or the ruleset has lost its pull-request rule, its required `Factory CI result` check, or gained a bypass actor; it tells the lead with an `INCIDENT` once per change.
