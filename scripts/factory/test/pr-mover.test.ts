@@ -928,6 +928,84 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
       'tell a1b2c3d4 STOP',
       'recover takeover',
     ]);
+
+    // Tries that keep failing end with the lead, a few tries on a head.
+    const stuck = world();
+    seed({
+      number: 8,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const k = routed(stuck);
+    k.told = false;
+    stuck.pass();
+    clock += LIMIT;
+    stuck.pass();
+    clock += LIMIT;
+    for (let i = 0; i < ASK_ATTEMPTS; i += 1) {
+      stuck.pass();
+      clock += ASK_RETRY_MS;
+    }
+    expect(k.log).toHaveLength(ASK_ATTEMPTS);
+    expect(
+      stuck.pass().filter((one) => one.startsWith('ACTION pr-unrouted pr:8 ')),
+    ).toEqual([`ACTION pr-unrouted pr:8 g5:${HEAD} refused`]);
+    expect(k.log).toHaveLength(ASK_ATTEMPTS);
+  });
+
+  test('a take-over a stopped pass recorded is confirmed from the recovery, and the owner is not told again', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    // The pass stopped after the recovery was recorded, before its result.
+    t.route = {
+      ...t.route!,
+      recover: () => {
+        throw new Error('the pass stopped');
+      },
+    };
+    t.pass();
+    const file = readMoverFile(paths).file;
+    delete file.prs['5']!.actions.at(-1)!.result;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    pull({
+      pr_recovery: {
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        owner: OWNER,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+        handoff: true,
+        takeover: true,
+      },
+    });
+    clock += ASK_RETRY_MS;
+    const told = r.log.length;
+    t.pass();
+    expect(r.log).toHaveLength(told);
+    expect(record(5)!.actions.at(-1)).toMatchObject({
+      kind: 'handoff',
+      result: 'done',
+    });
+  });
+
+  test('a branch name that is not plain is never put in a message, so its fix is not routed', () => {
+    const t = world();
+    issue();
+    pull({ branch: "platform/it's-done" });
+    const r = routed(t);
+    t.pass();
+    clock += 3 * LIMIT;
+    t.pass();
+    clock += LIMIT;
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
   });
 
   test("the lead's own pull request and one off a builder branch are the seat hand-off's, and an unread listing waits", () => {

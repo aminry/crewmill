@@ -37,6 +37,7 @@ import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import type { RecoverPull } from './pr-recovery.ts';
 import {
+  handoffBranch,
   pullRecovery,
   sessionGone,
   type RecoveryNotice,
@@ -934,9 +935,11 @@ function pass(deps: MoverDeps): string[] {
           ? subject.fields.owner
           : undefined;
       // The lead's own pull request, and one on a branch no builder slot
-      // names, are the seat hand-off's (seat-handoff.ts).
+      // names, are the seat hand-off's (seat-handoff.ts). The branch goes
+      // into the owner's message, so only a plain one is routed.
       if (
         !builderBranch(branch) ||
+        !handoffBranch(branch) ||
         subject.fields.owner_role === 'lead' ||
         (owner !== undefined && owner === route.lead)
       )
@@ -1022,15 +1025,18 @@ function pass(deps: MoverDeps): string[] {
       const hand = (from?: string) => {
         const tries = mine('handoff');
         const last = tries.at(-1);
-        if (
-          last?.result === 'error' &&
-          now - Date.parse(last.at) < ASK_RETRY_MS
-        )
-          return;
+        // A try that failed, or never finished (the pass stopped), is made
+        // again later, a few times.
+        if (last && now - Date.parse(last.at) < ASK_RETRY_MS) return;
         if (tries.length >= ASK_ATTEMPTS) return toLead('refused');
-        // The verdict's own recovery of a gone owner (verdict.ts), or the
-        // recycle pass's repair of a missed one, recorded it already.
-        if (!from && pullRecovery(subject)?.notice.kind === fix.notice.kind) {
+        // The verdict's own recovery of a gone owner (verdict.ts), the
+        // recycle pass's repair of a missed one, or a takeover a stopped pass
+        // recorded, is there already.
+        const recorded = pullRecovery(subject);
+        if (
+          recorded?.notice.kind === fix.notice.kind &&
+          (from ? recorded.takeover === true : true)
+        ) {
           remember({
             kind: 'handoff',
             at,
@@ -1052,7 +1058,7 @@ function pass(deps: MoverDeps): string[] {
           from &&
           !route.tellOwner(
             from,
-            `STOP: ${url} at ${head} goes to another builder seat to ${what}, since its deadline passed with no push. Do not push to ${branch as string} from now on: the factory releases your claim on its issue for that seat. End your turn.`,
+            `STOP: ${url} at ${head} goes to another builder seat to ${what}, since its deadline passed with no push. Do not push to ${branch} from now on: the factory releases your claim on its issue for that seat. End your turn.`,
           )
         ) {
           action.result = 'error';
