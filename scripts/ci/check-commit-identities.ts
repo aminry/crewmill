@@ -1,7 +1,9 @@
 // Fails a pull request whose commits carry an author or committer email that is
 // not a GitHub noreply address, so a real address never lands in a public
-// commit (docs/notes/going-public.md). GitHub's own web-flow committer and the
-// bots that land pull requests use noreply addresses too.
+// commit (docs/notes/going-public.md). GitHub's own web-flow committer and
+// bots use noreply addresses too. The one other address allowed is the service
+// committer Mergify signs its queue drafts' merge commits with, and only with
+// Mergify's bot noreply address as author.
 //
 //   node scripts/ci/check-commit-identities.ts <base> <head>
 //
@@ -15,6 +17,11 @@ import process from 'node:process';
 const NOREPLY =
   /^(?:\d+\+)?[A-Za-z0-9-]+(?:\[bot\])?@users\.noreply\.github\.com$/;
 const GITHUB_WEB_FLOW = 'noreply@github.com';
+// Mergify signs the merge commits of its queue drafts with this committer. It
+// passes only with Mergify's bot noreply address as author, and matches
+// exactly (case included): anything else fails closed.
+const MERGIFY_AUTHOR = /^\d+\+mergify\[bot\]@users\.noreply\.github\.com$/;
+const MERGIFY_SIGNER = 'commit-signer@mergify.com';
 
 export function allowedEmail(email: string) {
   return email === GITHUB_WEB_FLOW || NOREPLY.test(email);
@@ -39,7 +46,9 @@ export function identityFindings(log: string, expected: number) {
     records += 1;
     if (!allowedEmail(author))
       findings.push(`${sha}: author email is not a GitHub noreply address`);
-    if (!allowedEmail(committer))
+    const queueSigned =
+      MERGIFY_AUTHOR.test(author) && committer === MERGIFY_SIGNER;
+    if (!queueSigned && !allowedEmail(committer))
       findings.push(`${sha}: committer email is not a GitHub noreply address`);
   }
   if (records !== expected)
