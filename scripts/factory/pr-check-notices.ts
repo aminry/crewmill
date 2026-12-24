@@ -69,6 +69,26 @@ export const draftWorkflow = 'draft-checks.yml';
 const REVIEW_RECHECK_MS = 10 * 60_000;
 /** The ticks in a row a pull request's check fails before the lead is told. */
 export const FAILED_TICKS = 3;
+/** At most this many failing subjects are named in one message to the lead. */
+const MAX_TOLD = 10;
+/** The repositories whose open pull requests could not be listed, beside the deliveries. */
+export const LISTING_FAILURES = 'pr-check-listing-failures.json';
+
+interface ListingFailure {
+  failedTicks: number;
+  failureTold?: boolean;
+}
+
+function readListingFailures(file: string): Record<string, ListingFailure> {
+  try {
+    const read: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return read && typeof read === 'object' && !Array.isArray(read)
+      ? (read as Record<string, ListingFailure>)
+      : {};
+  } catch {
+    return {};
+  }
+}
 const RETRY_START_MS = 5 * 60_000;
 const factoryContractJob = 'Factory contract / Factory contract tests';
 const productJobs = [
@@ -833,10 +853,20 @@ export function prCheckNotices(deps: Deps): boolean {
     ownerRecovery(deps.paths, deps.run, () => new Date(), deps.out);
   let ok = true;
   /**
-   * Count the ticks in a row on which a pull request's check failed, and tell
-   * the lead once a streak reaches FAILED_TICKS, since its owner hears nothing
-   * meanwhile (issue 75). A check that ends without an error ends the streak,
-   * so a later one is told again.
+   * The streaks that reached FAILED_TICKS this tick and are not yet told: the
+   * lead hears them in one message at the end of the pass, so an Actions
+   * outage that fails every pull request at once wakes it once (issue 75).
+   */
+  const due: {
+    subject: string;
+    head?: string;
+    ticks: number;
+    reason: string;
+  }[] = [];
+  /**
+   * Count the ticks in a row on which a pull request's check failed, since its
+   * owner hears nothing meanwhile. A check that ends without an error ends the
+   * streak, so a later one is told again.
    */
   const trackFailure = (
     subject: string,
@@ -858,17 +888,56 @@ export function prCheckNotices(deps: Deps): boolean {
       failedTicks: ticks,
     };
     deliveries[subject] = next;
-    if (ticks >= FAILED_TICKS && !next.failureTold) {
-      const told = deps.notifyLead?.(
-        `ACTION check-notices-failing ${subject} at ${head}: the check notice pass failed on ${ticks} ticks in a row, so its owner gets no CI result notice. Reason: ${failure}`,
+    save();
+    if (ticks >= FAILED_TICKS && !next.failureTold)
+      due.push({ subject, head, ticks, reason: failure });
+  };
+  // A repository whose open pull requests cannot be listed leaves every owner
+  // in it without a notice, so it has a streak of its own.
+  const listingFile = join(dirname(deps.stateFile), LISTING_FAILURES);
+  const listings = readListingFailures(listingFile);
+  const trackListing = (repo: string, failure: string | undefined) => {
+    const record = listings[repo];
+    if (failure === undefined) {
+      if (!record) return;
+      delete listings[repo];
+    } else {
+      const ticks = (record?.failedTicks ?? 0) + 1;
+      listings[repo] = { failedTicks: ticks, failureTold: record?.failureTold };
+      if (ticks >= FAILED_TICKS && !record?.failureTold)
+        due.push({ subject: repo, ticks, reason: failure });
+    }
+    writePrivate(listingFile, JSON.stringify(listings));
+  };
+  /** Tell the lead of every streak due this tick, in one message. */
+  const tellDue = () => {
+    if (!due.length) return;
+    const shown = due
+      .slice(0, MAX_TOLD)
+      .map(({ subject, head, ticks, reason }) =>
+        head
+          ? `${subject} at ${head} (${ticks} ticks): ${reason}`
+          : `${subject}, listing its open pull requests (${ticks} ticks): ${reason}`,
       );
-      if (told) next.failureTold = true;
-      else
-        deps.out(
-          `pr-check-notices: ${subject}: the lead could not be told of the repeated failure`,
-        );
+    const more =
+      due.length > MAX_TOLD
+        ? `; and ${due.length - MAX_TOLD} more in the watch log`
+        : '';
+    const told = deps.notifyLead?.(
+      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so these owners get no CI result notice: ${shown.join('; ')}${more}`,
+    );
+    if (!told) {
+      deps.out(
+        `pr-check-notices: the lead could not be told of ${due.length} repeated failures`,
+      );
+      return;
+    }
+    for (const { subject, head } of due) {
+      const record = head ? deliveries[subject] : listings[subject];
+      if (record) record.failureTold = true;
     }
     save();
+    writePrivate(listingFile, JSON.stringify(listings));
   };
   const settings =
     deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
@@ -877,7 +946,17 @@ export function prCheckNotices(deps: Deps): boolean {
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const requested = requestedOn(config, settings);
     try {
-      const pulls = openPullsRest(read, config.repo);
+      let pulls: ReturnType<typeof openPullsRest>;
+      try {
+        pulls = openPullsRest(read, config.repo);
+      } catch (error) {
+        const failure = failureReason(error);
+        trackListing(config.repo, failure);
+        throw new Error(`could not list open pull requests: ${failure}`, {
+          cause: error,
+        });
+      }
+      trackListing(config.repo, undefined);
       const open = new Set(
         pulls.map((pull) => `${config.repo}#${pull.number}`),
       );
@@ -1283,16 +1362,30 @@ export function prCheckNotices(deps: Deps): boolean {
           );
         } finally {
           // Every exit of the check above, a `continue` too, ends a tick's
-          // check of this pull request.
-          trackFailure(subject, head, owner, failure);
+          // check of this pull request. A failed write of its streak must not
+          // replace that check's error or end the repository's pass.
+          try {
+            trackFailure(subject, head, owner, failure);
+          } catch (error) {
+            ok = false;
+            deps.out(
+              `pr-check-notices: ${subject}: could not record its failed checks: ${failureReason(error)}`,
+            );
+          }
         }
       }
     } catch (error) {
       ok = false;
-      deps.out(
-        `pr-check-notices: ${config.repo}: could not list open pull requests: ${failureReason(error)}`,
-      );
+      deps.out(`pr-check-notices: ${config.repo}: ${failureReason(error)}`);
     }
+  }
+  try {
+    tellDue();
+  } catch (error) {
+    ok = false;
+    deps.out(
+      `pr-check-notices: could not record the lead's notice of repeated failures: ${failureReason(error)}`,
+    );
   }
   return ok;
 }

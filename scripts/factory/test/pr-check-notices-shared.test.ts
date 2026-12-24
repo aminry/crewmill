@@ -4,12 +4,13 @@
 // the other workflow's check, so no owner heard of a result. A check that keeps
 // failing is logged with its reason and told to the lead once.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
   FAILED_TICKS,
+  LISTING_FAILURES,
   failureReason,
   prCheckNotices,
 } from '../pr-check-notices.ts';
@@ -68,7 +69,16 @@ function fixture() {
       job('Factory CI result'),
     ],
     leadAnswers: true,
+    /** GitHub's answer to the open pull requests listing, or its error output. */
+    listing: 'ok' as 'ok' | string,
+    /** The open pull requests beside #64, each on its own branch and head. */
+    others: [] as number[],
   };
+  const headOf = (n: number) =>
+    n === number ? head : n.toString(16).padStart(40, 'e');
+  const branchOf = (n: number) =>
+    n === number ? branch : `backend-a/issue-${n}`;
+  const runOf = (n: number) => runId + n - number;
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -79,8 +89,8 @@ function fixture() {
     });
     if (path === 'rate_limit') return answer({ resources: {} });
     const at = path.slice(`repos/${FACTORY.repo}/`.length);
-    const pull = {
-      number,
+    const pullOf = (n: number) => ({
+      number: n,
       state: 'open',
       draft: true,
       mergeable: true,
@@ -92,12 +102,20 @@ function fixture() {
         ref: FACTORY.base,
         repo: { full_name: FACTORY.repo },
       },
-      head: { sha: head, ref: branch, repo: { full_name: FACTORY.repo } },
-    };
-    if (at.startsWith('pulls?state=open&')) return answer([pull]);
-    if (at === `pulls/${number}`) return answer(pull);
-    if (at.startsWith(`commits/${head}/check-runs?`))
-      return answer({ check_runs: [] });
+      head: {
+        sha: headOf(n),
+        ref: branchOf(n),
+        repo: { full_name: FACTORY.repo },
+      },
+    });
+    const numbers = [number, ...github.others];
+    if (at.startsWith('pulls?state=open&'))
+      return github.listing === 'ok'
+        ? answer(numbers.map(pullOf))
+        : { stdout: '', stderr: github.listing, code: 1 };
+    const one = numbers.find((n) => at === `pulls/${n}`);
+    if (one) return answer(pullOf(one));
+    if (at.includes('/check-runs?')) return answer({ check_runs: [] });
     // The factory's repository has no Draft workflow.
     if (at.startsWith('actions/workflows/draft-checks.yml/'))
       return {
@@ -108,23 +126,25 @@ function fixture() {
     if (at.startsWith(`actions/workflows/${FACTORY_CI}/runs?`)) {
       if (github.runs !== 'ok')
         return { stdout: '', stderr: github.runs, code: 1 };
+      const query = new URLSearchParams(at.split('?')[1]);
+      const n = numbers.find((one) => branchOf(one) === query.get('branch'))!;
       const listed = [
         {
-          id: runId,
+          id: runOf(n),
           path: `.github/workflows/${FACTORY_CI}`,
           run_attempt: 1,
           event: 'pull_request',
           status: 'completed',
           conclusion: 'success',
-          head_sha: head,
-          head_branch: branch,
+          head_sha: headOf(n),
+          head_branch: branchOf(n),
           head_repository: { full_name: FACTORY.repo },
-          pull_requests: [{ number }],
+          pull_requests: [{ number: n }],
         },
       ];
       return answer({ workflow_runs: listed, total_count: 1 });
     }
-    if (at === `actions/runs/${runId}/attempts/1/jobs?per_page=100`)
+    if (/^actions\/runs\/\d+\/attempts\/1\/jobs\?per_page=100$/.test(at))
       return answer({ jobs: github.jobs, total_count: github.jobs.length });
     throw new Error(`unexpected call ${path}`);
   });
@@ -148,7 +168,21 @@ function fixture() {
     (JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, object>)[
       subject
     ];
-  return { github, notices, output, run, saved, tick, told };
+  const listingSaved = () =>
+    JSON.parse(
+      readFileSync(join(dirname(stateFile), LISTING_FAILURES), 'utf8'),
+    ) as Record<string, object>;
+  return {
+    github,
+    headOf,
+    listingSaved,
+    notices,
+    output,
+    run,
+    saved,
+    tick,
+    told,
+  };
 }
 
 const green = `Factory CI green for ${subject} at ${head}. https://github.com/${FACTORY.repo}/actions/runs/${runId}`;
@@ -215,7 +249,7 @@ test('a failed check logs its reason, and a streak is told to the lead once', ()
   github.leadAnswers = false;
   expect(tick()).toBe(false);
   expect(output.at(-1)).toBe(
-    `pr-check-notices: ${subject}: the lead could not be told of the repeated failure`,
+    'pr-check-notices: the lead could not be told of 1 repeated failures',
   );
   github.leadAnswers = true;
   expect(tick()).toBe(false);
@@ -226,7 +260,7 @@ test('a failed check logs its reason, and a streak is told to the lead once', ()
   );
   expect(
     told[1]!.startsWith(
-      `ACTION check-notices-failing ${subject} at ${head}: the check notice pass failed on ${FAILED_TICKS + 1} ticks in a row, so its owner gets no CI result notice. Reason: gh api repos/`,
+      `ACTION check-notices-failing: the check notice pass failed on ${FAILED_TICKS} or more ticks in a row, so these owners get no CI result notice: ${subject} at ${head} (${FAILED_TICKS + 1} ticks): gh api repos/`,
     ),
   ).toBe(true);
   expect(told[1]!.endsWith('failed: gh: HTTP 502: Bad Gateway')).toBe(true);
@@ -257,6 +291,47 @@ test('a new streak after a clean check is told again', () => {
   github.runs = 'gh: HTTP 502: Bad Gateway';
   for (let ticks = 0; ticks < FAILED_TICKS; ticks++) tick();
   expect(told).toHaveLength(2);
+});
+
+test('the streaks of one tick reach the lead in one message', () => {
+  const { github, headOf, saved, tick, told } = fixture();
+  github.others = [65];
+  github.runs = 'gh: HTTP 502: Bad Gateway';
+  for (let ticks = 0; ticks < FAILED_TICKS + 1; ticks++) tick();
+  expect(told).toHaveLength(1);
+  const [message] = told;
+  for (const n of [number, 65])
+    expect(message).toContain(
+      `${FACTORY.repo}#${n} at ${headOf(n)} (${FAILED_TICKS} ticks): gh api repos/`,
+    );
+  expect(message!.split('failed: gh: HTTP 502: Bad Gateway')).toHaveLength(3);
+  expect(saved()).toMatchObject({ failureTold: true });
+});
+
+test('a repository whose open pull requests cannot be listed is told once', () => {
+  const { github, listingSaved, output, tick, told } = fixture();
+  github.listing = 'gh: HTTP 503: Service Unavailable';
+  for (let ticks = 0; ticks < FAILED_TICKS + 1; ticks++)
+    expect(tick()).toBe(false);
+  expect(output.at(-1)).toMatch(
+    new RegExp(
+      `^pr-check-notices: ${FACTORY.repo}: could not list open pull requests: gh api .* failed: gh: HTTP 503: Service Unavailable$`,
+    ),
+  );
+  expect(told).toHaveLength(1);
+  expect(told[0]).toMatch(
+    new RegExp(
+      `so these owners get no CI result notice: ${FACTORY.repo}, listing its open pull requests \\(${FAILED_TICKS} ticks\\): gh api .* failed: gh: HTTP 503: Service Unavailable$`,
+    ),
+  );
+  expect(listingSaved()).toEqual({
+    [FACTORY.repo]: { failedTicks: FAILED_TICKS + 1, failureTold: true },
+  });
+
+  // A listing that works again ends the streak.
+  github.listing = 'ok';
+  expect(tick()).toBe(true);
+  expect(listingSaved()).toEqual({});
 });
 
 test('a reason is one bounded printable line, withheld when it looks like a secret', () => {
