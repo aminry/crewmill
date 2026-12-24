@@ -898,20 +898,32 @@ export function prCheckNotices(deps: Deps): boolean {
   const listings = readListingFailures(listingFile);
   // A repository no longer watched keeps no streak.
   const watched = new Set(watchedRepositories().map(({ repo }) => repo));
-  for (const repo of Object.keys(listings))
-    if (!watched.has(repo)) delete listings[repo];
+  const unwatched = Object.keys(listings).filter((repo) => !watched.has(repo));
+  for (const repo of unwatched) delete listings[repo];
+  if (unwatched.length)
+    try {
+      writePrivate(listingFile, JSON.stringify(listings));
+    } catch (error) {
+      ok = false;
+      deps.out(
+        `pr-check-notices: could not drop the listing streaks of unwatched repositories: ${failureReason(error)}`,
+      );
+    }
   const trackListing = (repo: string, failure: string | undefined) => {
     const record = listings[repo];
     if (failure === undefined) {
       if (!record) return;
       delete listings[repo];
-    } else {
-      const ticks = (record?.failedTicks ?? 0) + 1;
-      listings[repo] = { failedTicks: ticks, failureTold: record?.failureTold };
-      if (ticks >= FAILED_TICKS && !record?.failureTold)
-        due.push({ subject: repo, ticks, reason: failure });
+      writePrivate(listingFile, JSON.stringify(listings));
+      return;
     }
+    const ticks = (record?.failedTicks ?? 0) + 1;
+    listings[repo] = { failedTicks: ticks, failureTold: record?.failureTold };
+    // Saved first, as a pull request's streak is, so a streak the file
+    // cannot hold is not told.
     writePrivate(listingFile, JSON.stringify(listings));
+    if (ticks >= FAILED_TICKS && !record?.failureTold)
+      due.push({ subject: repo, ticks, reason: failure });
   };
   /** Tell the lead of every streak due this tick, in one message. */
   const tellDue = () => {

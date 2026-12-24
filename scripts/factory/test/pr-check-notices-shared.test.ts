@@ -3,7 +3,7 @@
 // workflow the repository does not have, and its Factory CI runs never held
 // the other workflow's check, so no owner heard of a result. A check that keeps
 // failing is logged with its reason and told to the lead once.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { parse } from 'yaml';
@@ -88,6 +88,8 @@ function fixture() {
     others: [] as number[],
     /** The pull requests whose runs query fails, when not every one. */
     failingOnly: undefined as number[] | undefined,
+    /** Called as the open pull requests are listed. */
+    onList: (): void => undefined,
     /** Called as a pull request's runs are read. */
     onRuns: (n: number): void => void n,
   };
@@ -127,6 +129,7 @@ function fixture() {
       },
     });
     const numbers = [number, ...github.others];
+    if (at.startsWith('pulls?state=open&')) github.onList();
     if (at.startsWith('pulls?state=open&'))
       return github.listing === 'ok'
         ? answer(numbers.map(pullOf))
@@ -196,6 +199,7 @@ function fixture() {
     ) as Record<string, object>;
   return {
     github,
+    stateFile,
     headOf,
     listingSaved,
     notices,
@@ -391,6 +395,50 @@ test('a repository whose open pull requests cannot be listed is told once', () =
 
   // A listing that works again ends the streak.
   github.listing = 'ok';
+  expect(tick()).toBe(true);
+  expect(listingSaved()).toEqual({});
+});
+
+test("a failed write of a listing's streak keeps the listing's reason", () => {
+  const { github, output, tick } = fixture();
+  github.listing = 'gh: HTTP 503: Service Unavailable';
+  writes.fail = true;
+  expect(tick()).toBe(false);
+  expect(output).toEqual([
+    `pr-check-notices: ${FACTORY.repo}: could not record its failed listings: EACCES: permission denied`,
+    expect.stringMatching(
+      new RegExp(
+        `^pr-check-notices: ${FACTORY.repo}: could not list open pull requests: gh api .* failed: gh: HTTP 503: Service Unavailable$`,
+      ),
+    ),
+  ]);
+});
+
+test("a failed write that clears a listing's streak leaves its pull requests checked", () => {
+  const { github, listingSaved, notices, output, tick } = fixture();
+  github.listing = 'gh: HTTP 503: Service Unavailable';
+  expect(tick()).toBe(false);
+  expect(listingSaved()).toEqual({ [FACTORY.repo]: { failedTicks: 1 } });
+
+  // The listing works again, but its streak cannot be cleared from the file.
+  github.listing = 'ok';
+  github.onList = () => {
+    writes.fail = true;
+  };
+  github.onRuns = () => {
+    writes.fail = false;
+  };
+  expect(tick()).toBe(false);
+  expect(output.at(-1)).toBe(
+    `pr-check-notices: ${FACTORY.repo}: could not record its failed listings: EACCES: permission denied`,
+  );
+  expect(notices).toEqual([green]);
+});
+
+test('a repository no longer watched loses its listing streak', () => {
+  const { listingSaved, stateFile, tick } = fixture();
+  const file = join(dirname(stateFile), LISTING_FAILURES);
+  writeFileSync(file, JSON.stringify({ 'other/repo': { failedTicks: 2 } }));
   expect(tick()).toBe(true);
   expect(listingSaved()).toEqual({});
 });
