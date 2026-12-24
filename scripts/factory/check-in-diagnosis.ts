@@ -19,6 +19,7 @@ import {
 } from './runner-pools.ts';
 import type { Runner } from './runner.ts';
 import {
+  backstopHeadKey,
   elapsedTime,
   readTaskCosts,
   type BackstopPool,
@@ -104,21 +105,25 @@ export function diagnosePulls(
         owner: record.owner,
       };
     const kept = deps.known?.[`${pull.repo}#${pull.number}`];
+    // The wait an earlier read found, for this very head, counted to now.
+    const keptWait = (): PoolWait | undefined => {
+      if (!kept || !pull.head || kept.head !== pull.head) return undefined;
+      const waitedMs = now.getTime() - Date.parse(kept.since);
+      if (!Number.isFinite(waitedMs) || waitedMs < 0) return undefined;
+      return {
+        runId: 0,
+        jobId: 0,
+        job: null,
+        labels: kept.labels,
+        waitedMs,
+        total: kept.total,
+        free: kept.free,
+        ...(kept.orgUnreadable ? { orgUnreadable: true as const } : {}),
+      };
+    };
     if (deps.readRuns === false) {
-      if (kept && pull.head && kept.head === pull.head) {
-        const waitedMs = now.getTime() - Date.parse(kept.since);
-        if (Number.isFinite(waitedMs) && waitedMs >= 0)
-          found.pool = {
-            runId: 0,
-            jobId: 0,
-            job: null,
-            labels: kept.labels,
-            waitedMs,
-            total: kept.total,
-            free: kept.free,
-            ...(kept.orgUnreadable ? { orgUnreadable: true as const } : {}),
-          };
-      }
+      const wait = keptWait();
+      if (wait) found.pool = wait;
     } else if (pull.head && index < DIAGNOSED_PULLS) {
       let waits: PoolWait[] | null;
       try {
@@ -126,7 +131,9 @@ export function diagnosePulls(
       } catch {
         waits = null;
       }
-      if (waits?.length) found.pool = waits[0];
+      // A read that failed keeps what the earlier one found.
+      const wait = waits ? waits[0] : keptWait();
+      if (wait) found.pool = wait;
     }
     return found;
   });
@@ -179,29 +186,39 @@ export function wakeMessage(
   return `CHECK-IN: your elapsed-time check-in on issue ${issue} has no answer in your handover yet. ${work} ${reply(session)}`;
 }
 
-/** The waits a read found, to keep on the check-in record for its retries. */
+/**
+ * The waits a read found, to keep on the check-in record for its retries.
+ * Only keys the record's reader accepts (`backstopHeadKey`), at most 20, as
+ * `pullHeads` keeps them: one it rejects would void the whole cost book.
+ */
 export function keptPools(
   facts: readonly PullDiagnosis[],
   now: Date,
 ): Record<string, BackstopPool> {
   return Object.fromEntries(
-    facts.flatMap(({ pull, pool }) =>
-      pool && pull.head
-        ? [
-            [
-              `${pull.repo}#${pull.number}`,
-              {
-                head: pull.head,
-                since: new Date(now.getTime() - pool.waitedMs).toISOString(),
-                labels: pool.labels.slice(0, 20).map((one) => one.slice(0, 64)),
-                total: pool.total,
-                free: pool.free,
-                ...(pool.orgUnreadable ? { orgUnreadable: true as const } : {}),
-              },
-            ],
-          ]
-        : [],
-    ),
+    facts
+      .flatMap(({ pull, pool }) =>
+        pool && pull.head && backstopHeadKey(`${pull.repo}#${pull.number}`)
+          ? [
+              [
+                `${pull.repo}#${pull.number}`,
+                {
+                  head: pull.head,
+                  since: new Date(now.getTime() - pool.waitedMs).toISOString(),
+                  labels: pool.labels
+                    .slice(0, 20)
+                    .map((one) => one.slice(0, 64)),
+                  total: pool.total,
+                  free: pool.free,
+                  ...(pool.orgUnreadable
+                    ? { orgUnreadable: true as const }
+                    : {}),
+                },
+              ],
+            ]
+          : [],
+      )
+      .slice(0, 20),
   );
 }
 

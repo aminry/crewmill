@@ -2,11 +2,17 @@
 // gets names each pull request's mover state and the step it asks of it.
 import { describe, expect, test } from 'vitest';
 import {
+  diagnosePulls,
+  keptPools,
   ownerStep,
   pullText,
   wakeMessage,
   type PullDiagnosis,
 } from '../check-in-diagnosis.ts';
+import { factoryPaths } from '../log.ts';
+import type { PoolWait } from '../runner-pools.ts';
+import { parseCostBook } from '../task-runner.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
 import { MOVER_STATES } from '../pr-mover.ts';
 import { FACTORY, PRODUCT_REPO } from '../project.ts';
 
@@ -110,5 +116,102 @@ describe('the wake', () => {
     ).toContain(
       '#4007 (draft, head d69d133, in-review for 1m). In the current',
     );
+  });
+});
+
+describe('the waits kept for a retried line', () => {
+  const wait: PoolWait = {
+    runId: 7001,
+    jobId: 9002,
+    job: 'checks-web',
+    labels: ['self-hosted', 'ci-light'],
+    waitedMs: 43 * 60_000,
+    total: 2,
+    free: 0,
+  };
+  const book = (pools: unknown) => ({
+    finished: {},
+    told: {},
+    backstops: {
+      [SESSION]: {
+        slot: 'backend-a',
+        issue: '4099',
+        startedAt: '2026-12-24T06:00:00Z',
+        checkedAt: '2026-12-24T09:00:00Z',
+        pools,
+      },
+    },
+  });
+
+  test("keep only keys the record's reader accepts, so the cost book stays readable", () => {
+    const kept = keptPools(
+      [
+        { pull, pool: wait },
+        // A repository name the registry allows but the record's key does not.
+        { pull: { ...pull, repo: 'acme/.hidden', number: 5 }, pool: wait },
+        { pull: { ...pull, repo: 'acme/a..b', number: 6 }, pool: wait },
+        { pull: { ...pull, number: 7 } },
+      ],
+      NOW,
+    );
+    expect(kept).toEqual({
+      [`${PRODUCT_REPO}#4007`]: {
+        head: HEAD,
+        since: '2026-12-24T09:17:00.000Z',
+        labels: ['self-hosted', 'ci-light'],
+        total: 2,
+        free: 0,
+      },
+    });
+    expect(
+      parseCostBook(JSON.parse(JSON.stringify(book(kept)))),
+    ).not.toBeNull();
+    // What the guard prevents: one rejected key voids the whole book.
+    expect(
+      parseCostBook(
+        book({ ...kept, 'acme/.hidden#5': kept[`${PRODUCT_REPO}#4007`] }),
+      ),
+    ).toBeNull();
+    const many = keptPools(
+      Array.from({ length: 25 }, (_, i) => ({
+        pull: { ...pull, number: i + 1 },
+        pool: wait,
+      })),
+      NOW,
+    );
+    expect(Object.keys(many)).toHaveLength(20);
+    expect(parseCostBook(book(many))).not.toBeNull();
+  });
+
+  test('a read that fails keeps the wait the earlier one found, for the same head only', () => {
+    const paths = factoryPaths({
+      FACTORY_HOME: testTempDir('check-in-diagnosis-'),
+    });
+    const known = keptPools(
+      [{ pull, pool: wait }],
+      new Date('2026-12-24T09:50:00Z'),
+    );
+    const failing = () => ({
+      code: 1,
+      stdout: '',
+      stderr: 'gh: Bad gateway (HTTP 502)',
+    });
+    const limits = { defaultMin: 30, byLabel: {} };
+    const [found] = diagnosePulls(
+      { paths, run: failing, limits, known },
+      [pull],
+      NOW,
+    );
+    expect(found!.pool).toMatchObject({
+      waitedMs: 53 * 60_000,
+      total: 2,
+      free: 0,
+    });
+    const [moved] = diagnosePulls(
+      { paths, run: failing, limits, known },
+      [{ ...pull, head: 'e'.repeat(40) }],
+      NOW,
+    );
+    expect(moved!.pool).toBeUndefined();
   });
 });
