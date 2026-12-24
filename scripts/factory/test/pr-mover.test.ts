@@ -639,6 +639,9 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     t: ReturnType<typeof world>,
     live: ListedSession[] = [listed(OWNER, 'platform')],
   ) {
+    // The pull request's body, as the fresh read before a hand-off sees it.
+    for (const number of [5, 6, 7, 8])
+      if (!t.bodies.has(number)) t.bodies.set(number, 'Refs: issue 40');
     const r = {
       listing: live as ListedSession[] | null,
       told: true,
@@ -761,6 +764,104 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     expect(t.pass()).toEqual([]);
     expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
     expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
+  });
+
+  test('a fresh read before the hand-off leaves a moved head, another base or a fixed Self-check to a later pass, with no owner told', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    // The owner pushed just now; the collector has not seen it yet.
+    t.heads.set(5, sha('c'));
+    t.pass();
+    // A base the recovery would refuse.
+    t.heads.delete(5);
+    t.bases.set(5, 'release/1');
+    clock += MINUTE;
+    t.pass();
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual(['deadline']);
+    expect(t.out).toContain(
+      `pr-mover: ${PRODUCT_REPO}#5 at ${HEAD} changed since it was read; its g5 fix is not handed off this pass`,
+    );
+    // Back as the collector saw it: the next pass hands it off.
+    t.bases.delete(5);
+    clock += MINUTE;
+    t.pass();
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+
+    // A stale Self-check its owner fixed since the last body read.
+    const fixed = world();
+    fixed.bodies.set(
+      6,
+      complete(['g5']).replace(`Head: ${HEAD}`, `Head: ${sha('b')}`),
+    );
+    seed({ number: 6, fields: { refs: ['issue:40'] } });
+    const f = routed(fixed);
+    settle(fixed);
+    fixed.pass();
+    clock += STALE_WAIT_MS;
+    fixed.pass();
+    fixed.bodies.set(6, complete(['g5']));
+    clock += LIMIT;
+    // Read before the body recheck is due: the Self-check is complete now.
+    fixed.answer = () => ({ code: 1, out: [], err: [REVIEW_QUEUE_BUSY] });
+    fixed.pass();
+    expect(f.log).toEqual([]);
+    expect(fixed.out).toContain(
+      `pr-mover: ${PRODUCT_REPO}#6 at ${HEAD} changed since it was read; its self-check fix is not handed off this pass`,
+    );
+  });
+
+  test('a routing action or line the file cannot vouch for is dropped, and no decision uses it', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    const file = readMoverFile(paths).file;
+    const past = new Date(clock - 10 * MINUTE).toISOString();
+    file.prs['5']!.actions = [
+      // A deadline with no owner, or with no end, would let a hand-off start.
+      { kind: 'deadline', at: past, cause: 'g5', due: past },
+      { kind: 'deadline', at: past, cause: 'g5', owner: OWNER },
+      // A lead line with no reason would silence the routing.
+      { kind: 'lead', at: past, cause: 'g5' },
+      { kind: 'handoff', at: past, result: 'done' },
+      {
+        kind: 'deadline',
+        at: past,
+        cause: 'g5',
+        owner: OWNER,
+        due: '2026-12-24T09:00Z',
+        result: 'done',
+        lines: [
+          `ACTION pr-deadline pr:6 g5:${HEAD} 2026-12-24T09:00Z`,
+          `ACTION pr-deadline pr:5 g5:${sha('c')} 2026-12-24T09:00Z`,
+        ],
+      },
+    ] as never;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    const read = readMoverFile(paths);
+    expect(read.file.prs['5']!.actions).toEqual([
+      {
+        kind: 'deadline',
+        at: past,
+        cause: 'g5',
+        owner: OWNER,
+        due: '2026-12-24T09:00Z',
+        result: 'done',
+        lines: [],
+      },
+    ]);
+    // Only the vouched deadline counts: it has passed, so the next pass
+    // hands the fix on, sending none of the dropped lines.
+    expect(t.pass().filter((one) => one.includes('pr:6'))).toEqual([]);
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
   });
 
   test("a gone owner's fix the verdict already recorded is not recorded again", () => {

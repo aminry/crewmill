@@ -21,7 +21,10 @@
 // live owner gets a deadline once its time is up; when the deadline passes
 // an idle builder seat takes the fix from it (rule 3: the owner hears to stop
 // before the hand-off is recorded), or the lead hears when none is idle. A
-// gone owner's fix goes to a seat at once (`routeFix` below).
+// gone owner's fix goes to a seat at once (`routeFix` below). A live owner
+// the check-in found silent counts as past its deadline, once the watch
+// passes the check-in's reader (`RouteDeps.silent`, issue 79); until then no
+// owner is silent.
 // The other states are recorded with their clock for the later build steps.
 //
 // Facts first, records second: every action is recorded before it is taken,
@@ -56,6 +59,7 @@ import {
   CHECK_REQUEST,
   isLandingBase,
   pairedRole,
+  PRODUCT,
   PRODUCT_REPO,
   PROJECT,
   REVIEW_POLICY,
@@ -1048,6 +1052,30 @@ function pass(deps: MoverDeps): string[] {
             ...(owner ? { owner } : {}),
             result: 'done',
           });
+          return;
+        }
+        // One fresh read first, so nothing is handed off (and no owner told
+        // to stop) on facts the recovery would refuse: a head pushed since
+        // the collector's read, another base, or a stale Self-check fixed
+        // since the last body read. Any of them leaves it to a later pass.
+        if (reads >= MOVER_READS) return;
+        reads += 1;
+        const fresh = pulls.read(pr);
+        if (fresh) record.bodyAt = at;
+        const lacks =
+          fresh && cause === 'self-check'
+            ? selfCheckMissing(fresh.body, record.gates ?? [], head)
+            : [];
+        if (
+          !fresh ||
+          fresh.head !== head ||
+          fresh.base !== PRODUCT.base ||
+          (cause === 'self-check' &&
+            (!record.gates || !lacks.length || !lacks.every(isHeadLineItem)))
+        ) {
+          deps.out(
+            `pr-mover: ${PRODUCT_REPO}#${number} at ${head} changed since it was read; its ${cause} fix is not handed off this pass`,
+          );
           return;
         }
         const action = remember({
