@@ -10,10 +10,14 @@
 // floor: script-read Markdown and `..` segments). Anything the factory cannot
 // read or rule out makes it a full review.
 import { differingPaths, type ChangedFile } from './patch-comparison.ts';
-import { REVIEW_POLICY } from './project.ts';
-import type { ReviewComment } from './review-facts.ts';
+import { guardedPaths } from './project-input.ts';
+import { FACTORY, PRODUCT_REPO, REVIEW_POLICY } from './project.ts';
+import { labelsNeedG6, type ReviewComment } from './review-facts.ts';
 import { gateVerdicts } from './review-findings.ts';
-import type { CompiledReviewPolicy } from './review-policy.ts';
+import {
+  checkGuardedPathsFailClosed,
+  type CompiledReviewPolicy,
+} from './review-policy.ts';
 import type { ReviewTarget } from './review-request.ts';
 import { json, type Runner } from './runner.ts';
 
@@ -135,6 +139,7 @@ const namesOf = (files: readonly ChangedFile[]) =>
 
 export interface ScopePull {
   base?: { sha?: string };
+  labels?: { name?: string }[];
 }
 
 /**
@@ -159,6 +164,8 @@ export function decideScope(
      * the scope of two gates reads each comparison once.
      */
     reads?: Map<string, Compared | undefined>;
+    /** The product's `guarded-paths` hook; the project's own when absent (tests). */
+    checkGuarded?: (files: string[], head?: string) => boolean;
   } = {},
 ): ReviewScope {
   const policy = options.policy ?? REVIEW_POLICY;
@@ -174,6 +181,16 @@ export function decideScope(
   if (!policy.deltaReviews(reviewer))
     return full(`delta reviews are off for ${gate} in the review policy`);
   if (options.fork) return full("a fork's head is reviewed whole");
+  // A product's G6 is owed by its labels and, under the legacy rule or the
+  // guarded-paths floor, by the paths its `guarded-paths` hook guards
+  // (review-gates-owed.ts), which the policy's classes do not name: those are
+  // its risk tier for G6.
+  const productG6 =
+    reviewer === 'g6' &&
+    repo.toLowerCase() === PRODUCT_REPO.toLowerCase() &&
+    repo.toLowerCase() !== FACTORY.repo.toLowerCase();
+  if (productG6 && labelsNeedG6((pull.labels ?? []).map(({ name }) => name)))
+    return full('the pull request is labelled for G6');
   const base = pull.base?.sha;
   if (!base || !SHA.test(base) || !SHA.test(head))
     return full('the pull request base is unknown');
@@ -228,6 +245,20 @@ export function decideScope(
     paths.some((path) => path.length > MAX_PATH_LENGTH || /[\r\n]/.test(path))
   )
     return full('the changed paths are too many or too long to keep');
+  // A hook error or an unreadable verdict guards, so it fails closed. No head
+  // is passed: the single-file project-file shortcut never lowers a risk.
+  if (
+    productG6 &&
+    (!policy.hasExplicitPolicy || policy.guardedPathsFloor) &&
+    checkGuardedPathsFailClosed(
+      paths,
+      undefined,
+      options.checkGuarded ?? guardedPaths,
+    )
+  )
+    return full(
+      `the change since ${short(from)} touches a path the project's guarded-paths rule guards, a risk tier for G6`,
+    );
   for (const path of paths) {
     const why = policy.riskFor(reviewer, path);
     if (why)

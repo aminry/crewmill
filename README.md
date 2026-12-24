@@ -76,6 +76,7 @@ The factory starts a fresh reviewer session per request (`crewmill review`), and
 A verdict covers one head; the factory carries an approval to a later head only when the pull request's own change is identical and a trusted verifier reproduces the merge.
 When an approval does not carry, the gate's next review is a delta review of only the change since the head it approved, with the earlier verdict as context, and its verdict approves the new head as any other does ([delta reviews](scripts/factory/README.md#delta-reviews)).
 The review is a full one when that change touches a path the policy puts in a risk tier for the gate (`risk` on a class, `defaultRisk` for paths no class matches), script-read Markdown or a `..` path, or when the approved head was rewritten or cannot be compared.
+For a product's G6, a path its `guarded-paths` hook guards (under the legacy rule or `guardedPathsFloor`) and a G6 label also give a full review.
 `review.policy.delta` turns delta reviews off per gate (for example `delta: { g6: false }`), and `crewmill status` shows each pending review as `delta from <sha>` or `full`.
 
 ### Landing

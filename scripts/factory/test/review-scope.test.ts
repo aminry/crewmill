@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import { differingPaths, type ChangedFile } from '../patch-comparison.ts';
-import { G6_APPROVAL } from '../project.ts';
+import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
+import { diffForPaths } from '../review-prompt.ts';
 import { parse } from 'yaml';
 import { validateProjectConfig } from '../project-file.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
@@ -590,4 +591,173 @@ test('a delta with more paths than a review row keeps is a full review', () => {
     from: APPROVED,
     reason: 'the changed paths are too many or too long to keep',
   });
+});
+
+/** The same push after an approval, on a product pull request. */
+const productTarget = (reviewer: 'g5' | 'g6' = 'g6') => ({
+  ...target(reviewer),
+  repo: PRODUCT_REPO,
+});
+const FLOOR: ReviewPolicy = {
+  maxRounds: null,
+  default: ['g5', 'g6'],
+  guardedPathsFloor: true,
+  classes: [
+    {
+      name: 'code',
+      paths: [{ source: '^scripts/', flags: '' }],
+      gates: ['g5'],
+    },
+  ],
+};
+
+test.each([
+  ['the legacy rule', undefined],
+  ['the guarded-paths floor', FLOOR],
+] as const)(
+  'a product delta on a path its guarded-paths hook guards gets a full G6 review under %s, and an unguarded one a delta',
+  (_, explicit) => {
+    const policy = policyOf(explicit);
+    const asked: string[][] = [];
+    const guarded = (files: string[], head?: string) => {
+      asked.push(files);
+      expect(head).toBeUndefined();
+      return files.includes('scripts/a.ts');
+    };
+    const comments = [g6('approved', APPROVED, 1)];
+    expect(
+      decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+        policy,
+        checkGuarded: guarded,
+      }),
+    ).toEqual({
+      kind: 'full',
+      from: APPROVED,
+      reason:
+        "the change since aaaaaaaa touches a path the project's guarded-paths rule guards, a risk tier for G6",
+    });
+    expect(asked).toEqual([['scripts/a.ts']]);
+    expect(
+      decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+        policy,
+        checkGuarded: () => false,
+      }),
+    ).toEqual({ kind: 'delta', from: APPROVED, paths: ['scripts/a.ts'] });
+    // The hook makes G6 owed, not G5: a G5 delta is not widened by it.
+    expect(
+      decideScope(
+        pushAfterApproval(),
+        productTarget('g5'),
+        pull,
+        [g5('APPROVE', APPROVED, 1)],
+        LOGIN,
+        { policy, checkGuarded: guarded },
+      ),
+    ).toMatchObject({ kind: 'delta' });
+  },
+);
+
+test('a guarded-paths hook error gives a product a full G6 review, and an explicit policy without the floor does not ask the hook', () => {
+  const comments = [g6('approved', APPROVED, 1)];
+  expect(
+    decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+      policy: policyOf(),
+      checkGuarded: () => {
+        throw new Error('Invalid project review-path verdict');
+      },
+    }),
+  ).toMatchObject({
+    kind: 'full',
+    reason: expect.stringContaining('guarded-paths'),
+  });
+  expect(
+    decideScope(pushAfterApproval(), productTarget(), pull, comments, LOGIN, {
+      policy: policyOf({ ...FLOOR, guardedPathsFloor: false }),
+      checkGuarded: () => {
+        throw new Error('not asked');
+      },
+    }),
+  ).toMatchObject({ kind: 'delta' });
+  // The factory's own pull requests are governed by its policy alone.
+  expect(
+    decideScope(pushAfterApproval(), target(), pull, comments, LOGIN, {
+      policy: policyOf(),
+      checkGuarded: () => true,
+    }),
+  ).toMatchObject({ kind: 'delta' });
+});
+
+test('a product pull request labelled for G6 gets a full G6 review, with nothing read', () => {
+  for (const name of ['needs-g6', 'risk:auth']) {
+    const none = compares({});
+    expect(
+      decideScope(
+        none,
+        productTarget(),
+        { ...pull, labels: [{ name }] },
+        [g6('approved', APPROVED, 1)],
+        LOGIN,
+        { policy: policyOf(), checkGuarded: () => false },
+      ),
+    ).toEqual({
+      kind: 'full',
+      from: APPROVED,
+      reason: 'the pull request is labelled for G6',
+    });
+    expect(none.reads).toEqual([]);
+  }
+});
+
+test('diffForPaths keeps the sections of the wanted paths, and every section whose paths it cannot read', () => {
+  const section = (...lines: string[]) => [...lines, ''].join('\n');
+  const quoted = section(
+    'diff --git "a/\\303\\244.ts" "b/\\303\\244.ts"',
+    '--- "a/\\303\\244.ts"',
+    '+++ "b/\\303\\244.ts"',
+    '@@ -1 +1 @@',
+    '-x',
+    '+y',
+  );
+  const renamed = section(
+    'diff --git a/scripts/old.ts b/scripts/new.ts',
+    'similarity index 100%',
+    'rename from scripts/old.ts',
+    'rename to scripts/new.ts',
+  );
+  const binary = section(
+    'diff --git a/icon.png b/icon.png',
+    'index 1111111..2222222 100644',
+    'Binary files a/icon.png and b/icon.png differ',
+  );
+  const mode = section(
+    'diff --git a/run.sh b/run.sh',
+    'old mode 100644',
+    'new mode 100755',
+  );
+  const spaced = (name: string) =>
+    section(
+      `diff --git a/${name} b/${name}`,
+      `--- a/${name}\t`,
+      `+++ b/${name}\t`,
+      '@@ -1 +1 @@',
+      '-x',
+      '+y',
+    );
+  const diff = [
+    quoted,
+    renamed,
+    binary,
+    mode,
+    spaced('my file.ts'),
+    spaced('other file.ts'),
+  ].join('');
+  expect(diffForPaths(diff, ['scripts/old.ts'])).toBe(quoted + renamed);
+  expect(diffForPaths(diff, ['scripts/new.ts'])).toBe(quoted + renamed);
+  expect(diffForPaths(diff, ['icon.png', 'run.sh'])).toBe(
+    quoted + binary + mode,
+  );
+  expect(diffForPaths(diff, ['my file.ts'])).toBe(
+    quoted + spaced('my file.ts'),
+  );
+  expect(diffForPaths(diff, [])).toBe(quoted);
 });

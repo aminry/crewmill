@@ -108,7 +108,8 @@ interface Check {
 /** The paths a unified diff's file headers name. */
 const diffPaths = (diff: string) =>
   diff.split('\n').flatMap((line) => {
-    const path = /^(?:---|\+\+\+) [ab]\/(.+)$/.exec(line)?.[1];
+    // Git ends the name with a tab when it holds whitespace.
+    const path = /^(?:---|\+\+\+) [ab]\/(.+?)\t?$/.exec(line)?.[1];
     return path ? [path] : [];
   });
 
@@ -349,7 +350,7 @@ export function reviewPrompt(
         : []),
     reviewer === 'g5'
       ? delta
-        ? `Review the change since ${delta.from} against the proof plan at the top of the pull request body (evidence.proofPlan) and the completion criteria it bears on, in one verdict with all your findings. Check every item for the changed paths:`
+        ? `Review the change since ${delta.from} against the proof plan at the top of the pull request body (evidence.proofPlan) and the completion criteria it bears on, in one verdict with all your findings. The body may have changed since your approval, and a proof plan has no review of its own: judge whether it still covers each criterion. Check every item for the changed paths:`
         : `Review the patch at ${head} against the proof plan at the top of the pull request body (evidence.proofPlan) and the completion criteria, in one verdict with all your findings. The proof plan has had no review of its own: judge whether it covers each criterion as part of this review. Check every item:`
       : delta
         ? 'Check every item for the changed paths:'
