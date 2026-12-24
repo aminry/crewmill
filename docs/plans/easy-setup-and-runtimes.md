@@ -517,10 +517,12 @@ flowchart LR
 - **Provider CLIs change their flags or output**: each adapter has a contract test against the installed CLI, and the doctor reports a version it does not know.
 - **GitHub's merge queue behaves differently from Mergify** (no batching control, its own draft branches and merge commits): the engine has its own tests, and the commit identity check learns its merge commits.
 
-## Open questions
+## Decisions
 
-1. Distribution: should the first install stay `git clone` plus the bootstrap script, or should Crewmill publish an npm package or a Homebrew tap?
-2. Approval in lead-led setup: is a recorded owner yes enough, or should approval steps require the owner's dashboard passkey?
-3. Usage limits without Paseo: is a provider's rate-limit error a good enough quota signal for routing, where a provider has no usage output?
-4. The default preset's review: should `solo` require G5 on every change, or allow documentation-only changes to land on green CI?
-5. The standalone owner view: is `crewmill chat` in a terminal enough until the dashboard view exists?
+The owner settled the open questions on 2026-12-24.
+
+1. Distribution: the first install stays `git clone` plus the bootstrap script; an npm package follows once the wizard works.
+2. Approval in lead-led setup: a recorded owner yes is enough at first; a dashboard passkey step for the riskiest steps (rulesets and secrets) can come later.
+3. Usage limits without Paseo: where a provider has no usage output, its rate-limit error counts as a full account for routing.
+4. The `solo` preset's review: G5 on every code change, and documentation-only changes land on green CI.
+5. The standalone owner view: `crewmill chat` in a terminal is enough until the dashboard view exists.
