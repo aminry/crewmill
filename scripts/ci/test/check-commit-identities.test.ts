@@ -152,3 +152,34 @@ test('fails closed on an ident byte that could split a record', () => {
     ['a commit record could not be read'],
   );
 });
+
+test('a merge queue draft commit Mergify signs passes, and the signer alone does not', () => {
+  const sha = 'b'.repeat(40);
+  const bot = '37929162+mergify[bot]@users.noreply.github.com';
+  const signer = 'commit-signer@mergify.com';
+  const person = '6414758+someone@users.noreply.github.com';
+  assert.deepEqual(
+    identityFindings(`${sha}\x00${bot}\x00${signer}\x00\n`, 1),
+    [],
+  );
+  assert.deepEqual(
+    identityFindings(`${sha}\x00${person}\x00${signer}\x00\n`, 1),
+    [`${sha}: committer email is not a GitHub noreply address`],
+  );
+  assert.deepEqual(
+    identityFindings(`${sha}\x00${signer}\x00${signer}\x00\n`, 1),
+    [
+      `${sha}: author email is not a GitHub noreply address`,
+      `${sha}: committer email is not a GitHub noreply address`,
+    ],
+  );
+  for (const other of [
+    ['someone@mergify', 'com'].join('.'),
+    'Commit-Signer@mergify.com',
+  ])
+    assert.deepEqual(
+      identityFindings(`${sha}\x00${bot}\x00${other}\x00\n`, 1),
+      [`${sha}: committer email is not a GitHub noreply address`],
+    );
+  assert.equal(allowedEmail(signer), false);
+});
