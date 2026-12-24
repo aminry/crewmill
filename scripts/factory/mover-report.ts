@@ -10,7 +10,7 @@ import { HOURS_KEPT, readMoverFile, type MoverHour } from './pr-mover.ts';
 /** The GitHub REST requests one account has an hour, shared by every session. */
 export const HOURLY_QUOTA = 5000;
 /** The most days a report covers: the hours pr-mover.json keeps. */
-export const REPORT_DAYS_MAX = HOURS_KEPT / 24;
+export const REPORT_DAYS_MAX = Math.floor(HOURS_KEPT / 24);
 
 const HOUR_MS = 60 * 60_000;
 const hourKey = (ms: number) => new Date(ms).toISOString().slice(0, 13);
@@ -54,8 +54,11 @@ export function moverReport(
   const via = new Map<string, number>();
   const kinds = new Map<string, number>();
   const perDay = new Map<string, number>();
-  for (let at = from; at < to; at += 24 * HOUR_MS)
-    perDay.set(new Date(at).toISOString().slice(0, 10), 0);
+  // UTC days: the first and the last can be partial, since the window
+  // follows whole hours.
+  const DAY_MS = 24 * HOUR_MS;
+  for (let day = Math.floor(from / DAY_MS) * DAY_MS; day < to; day += DAY_MS)
+    perDay.set(new Date(day).toISOString().slice(0, 10), 0);
   for (const message of messages) {
     via.set(message.via, (via.get(message.via) ?? 0) + 1);
     for (const kind of message.kinds.length ? message.kinds : ['other'])
@@ -72,7 +75,7 @@ export function moverReport(
       : 'GitHub requests: no pass recorded',
     `Mover actions: ${actionTotal} (${counted(actions)})`,
     `Lead messages: ${messages.length}, ${(messages.length / days).toFixed(1)} a day (watch ${via.get('watch') ?? 0}, crewmill send ${via.get('send') ?? 0})`,
-    `Lead messages by day: ${[...perDay].map(([day, count]) => `${day} ${count}`).join(', ')}`,
+    `Lead messages by UTC day (the first and last can be partial): ${[...perDay].map(([day, count]) => `${day} ${count}`).join(', ')}`,
     `Lead message lines by kind: ${counted(kinds)}`,
   ];
   return lines.join('\n') + '\n';

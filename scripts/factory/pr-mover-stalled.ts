@@ -37,7 +37,7 @@ export const retryable = (
  *   merge found the head clean `attempts` times while GitHub still calls it
  *   conflicting (`merge-check:clean`).
  * - `approved-waiting`: the pass marked the draft ready, or its marks failed
- *   `attempts` times.
+ *   or were lost `attempts` times.
  *
  * The other states' actions are another pass's or a later build step's: the
  * review-ready pass asks a ready pull request's review, the review-queued
@@ -68,7 +68,13 @@ export function stalledTried(
   } else if (record.state === 'approved-waiting') {
     const tried = actions.filter((one) => one.kind === 'ready');
     const last = tried.at(-1);
-    if (!last?.result || (last.result === 'error' && tried.length < attempts))
+    // A mark under way, or a failed or lost one to be made again, is an
+    // action left.
+    if (
+      !last?.result ||
+      ((last.result === 'error' || last.result === 'lost') &&
+        tried.length < attempts)
+    )
       return undefined;
   } else return undefined;
   const counts = new Map<string, number>();

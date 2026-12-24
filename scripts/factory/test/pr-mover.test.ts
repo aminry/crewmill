@@ -1058,6 +1058,43 @@ describe('approved-waiting: an approved draft with green checks', () => {
     expect(t.writes).toEqual([]);
   });
 
+  test('a mark a stopped pass cut off is lost and made again, and one on a draft now ready was made', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'green';
+    t.sessions = GONE;
+    waiting();
+    t.pass();
+    clock += 15 * MINUTE;
+    t.pass();
+    expect(t.writes).toEqual(['ready 5 a']);
+    const cut = () => {
+      const file = readMoverFile(paths).file;
+      delete file.prs['5']!.actions.at(-1)!.result;
+      writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    };
+    cut();
+    clock += ASK_RETRY_MS;
+    t.pass();
+    expect(t.writes).toEqual(['ready 5 a', 'ready 5 a']);
+    expect(record(5)!.actions).toMatchObject([
+      { kind: 'ready', result: 'lost' },
+      { kind: 'ready', result: 'done' },
+    ]);
+    expect(t.out).toContain(
+      `pr-mover: the ready mark of ${PRODUCT_REPO}#5 at ${HEAD} was cut off; it is lost`,
+    );
+    // Cut off again, but GitHub has it ready now: it was marked.
+    cut();
+    seed({ number: 5, draft: false, fields: approved() });
+    t.pass();
+    expect(t.writes).toHaveLength(2);
+    expect(record(5)!.actions.at(-1)).toMatchObject({
+      kind: 'ready',
+      result: 'done',
+    });
+  });
+
   test('a failed mark is tried again later, a few times', () => {
     const t = world();
     t.bodies.set(5, complete(['g5']));
@@ -1546,8 +1583,33 @@ withLock(${JSON.stringify(join(paths.root, 'pr-mover.lock'))}, () => {
       { kind: 'ask', result: 'done' },
     ]);
     expect(t.out).toContain(
-      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off with no review row; it is lost and asked again`,
+      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off before every review row was queued; it is lost and asked again`,
     );
+  });
+
+  test('an ask for two gates cut off with a row for only one is lost, and asked again', () => {
+    const t = world();
+    t.gates = ['g5', 'g6'];
+    t.bodies.set(5, complete(['g5', 'g6']));
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    expect(t.asks).toEqual(['5 a']);
+    // The pass stopped after the G5 row and before the G6 one.
+    t.rows.splice(
+      t.rows.findIndex((row) => row.reviewer === 'g6'),
+      1,
+    );
+    const file = readMoverFile(paths).file;
+    delete file.prs['5']!.actions[0]!.result;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    clock += ASK_RETRY_MS;
+    t.pass();
+    expect(t.asks).toEqual(['5 a', '5 a']);
+    expect(record(5)!.actions).toMatchObject([
+      { kind: 'ask', gates: ['g5', 'g6'], result: 'lost' },
+      { kind: 'ask', gates: ['g6'], result: 'done' },
+    ]);
   });
 
   test('an ask cut off after its review row was made reached the queue: it is done, and not asked again', () => {
@@ -2090,7 +2152,7 @@ if (args[0] === 'ls') {
     ]);
     const tick = t.tick();
     expect(tick.stdout).toContain(
-      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off with no review row; it is lost and asked again`,
+      `pr-mover: the owed review ask of ${PRODUCT_REPO}#5 at ${HEAD} was cut off before every review row was queued; it is lost and asked again`,
     );
     expect(tick.stdout).toContain(
       `pr-mover: asked the owed review of ${PRODUCT_REPO}#5 at ${HEAD}: done`,

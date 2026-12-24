@@ -98,6 +98,9 @@ test('what was tried, once no action is left', () => {
   expect(marked('error', 'error')).toBeUndefined();
   expect(marked('error', 'error', 'error')).toBe('ready:error(3)');
   expect(marked('done')).toBe('ready:done');
+  // A lost mark is made again, as a failed one is.
+  expect(marked('lost')).toBeUndefined();
+  expect(marked('error', 'lost', 'error')).toBe('ready:error(2),ready:lost');
 });
 
 test('the line waits for twice the limit, and a limit after the last action and the last scratch merge', () => {

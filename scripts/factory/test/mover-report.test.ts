@@ -11,7 +11,15 @@ import {
   recordLeadMessage,
   sentKind,
 } from '../lead-messages.ts';
+import { factoryPaths } from '../log.ts';
 import { moverReport } from '../mover-report.ts';
+import {
+  HOURS_KEPT,
+  prMoverPass,
+  readMoverFile,
+  type MoverPulls,
+} from '../pr-mover.ts';
+import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 const NOW = new Date('2027-01-01T00:30:00Z');
@@ -57,7 +65,7 @@ test('the last days: requests against the hourly quota, actions, and lead messag
       'GitHub requests: 296, 1.8 an hour (0.04% of the 5000 an hour); at most 250 in 2026-12-28T14:00Z (5.00%)',
       'Mover actions: 7 (ask 3, tell 3, stalled 1)',
       'Lead messages: 3, 0.4 a day (watch 1, crewmill send 2)',
-      'Lead messages by day: 2026-12-25 1, 2026-12-26 0, 2026-12-27 0, 2026-12-28 1, 2026-12-29 0, 2026-12-30 0, 2026-12-31 1',
+      'Lead messages by UTC day (the first and last can be partial): 2026-12-25 1, 2026-12-26 0, 2026-12-27 0, 2026-12-28 1, 2026-12-29 0, 2026-12-30 0, 2026-12-31 1',
       'Lead message lines by kind: blocked 1, decision 1, job-failing 1, pr-stalled 1',
       '',
     ].join('\n'),
@@ -71,9 +79,54 @@ test('the last days: requests against the hourly quota, actions, and lead messag
       'GitHub requests: no pass recorded',
       'Mover actions: 0 (none)',
       'Lead messages: 0, 0.0 a day (watch 0, crewmill send 0)',
-      'Lead messages by day: 2026-12-31 0',
+      'Lead messages by UTC day (the first and last can be partial): 2026-12-31 0',
       'Lead message lines by kind: none',
     ].join('\n')}\n`,
+  );
+});
+
+test('a window that does not start at midnight counts its messages by UTC day, the partial ones included', () => {
+  const root = home();
+  expect(
+    moverReport({ root }, new Date('2027-01-01T05:30:00Z'), 1).split('\n')[5],
+  ).toBe(
+    'Lead messages by UTC day (the first and last can be partial): 2026-12-31 1, 2027-01-01 1',
+  );
+});
+
+test('eight whole days and the current hour are kept, so an eight-day report has every hour', () => {
+  const root = testTempDir('mover-hours-');
+  const now = Date.parse('2027-01-09T00:30:00Z');
+  const hours = Object.fromEntries(
+    Array.from({ length: 300 }, (_, i) => [
+      new Date(now - i * 3_600_000).toISOString().slice(0, 13),
+      { passes: 1, requests: 1 },
+    ]),
+  );
+  writeFileSync(
+    join(root, 'pr-mover.json'),
+    JSON.stringify({ v: 1, prs: {}, passes: [], hours }),
+  );
+  const paths = factoryPaths({ FACTORY_HOME: root });
+  prMoverPass({
+    paths,
+    state: current(paths),
+    now: new Date(now),
+    run: () => ({ code: 0, stdout: '', stderr: '' }),
+    // No pull request is open, so none is read.
+    pulls: () => ({}) as MoverPulls,
+    ask: () => {
+      throw new Error('no review is asked');
+    },
+    reviews: () => [],
+    delivered: () => undefined,
+    out: () => {},
+  });
+  const kept = Object.keys(readMoverFile(paths).file.hours);
+  expect(kept).toHaveLength(HOURS_KEPT);
+  expect(kept[0]).toBe('2027-01-01T00');
+  expect(moverReport(paths, new Date(now), 8)).toContain(
+    'Mover passes: 192, in 192 of 192 hours',
   );
 });
 

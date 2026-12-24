@@ -143,9 +143,12 @@ export const STATE_LIMIT_MIN = {
 >;
 /** At most this many conflicting paths are named in a `merge-base` line. */
 export const MERGE_BASE_PATHS = 10;
-/** The passes, and the hours (a week and a day) the file keeps, for the request measurement (rule 4). */
+/**
+ * The passes, and the hours the file keeps for the request measurement (rule
+ * 4): eight whole days before the current hour, and the current hour.
+ */
 const PASSES_KEPT = 100;
-export const HOURS_KEPT = 8 * 24;
+export const HOURS_KEPT = 8 * 24 + 1;
 
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -863,23 +866,30 @@ function pass(deps: MoverDeps): string[] {
       if (!green()) return;
       const asked = lastAsk();
       // An ask with no result was cut off by a stopped pass (this one holds
-      // the lock). With a review row for its head it reached the queue;
-      // with none it is lost, and made again as a failed one is.
+      // the lock). With a review row for its head for every gate it asked,
+      // it reached the queue; otherwise it is lost, and made again as a
+      // failed one is (a gate already queued keeps its standing row, so
+      // only the missing ones are queued).
       if (asked && asked.result === undefined) {
-        const queued = rows.some(
-          (row) =>
-            row.repo === PRODUCT_REPO &&
-            row.number === pr &&
-            row.head === head &&
-            !row.proofPlan &&
-            (asked.gates ?? []).includes(row.reviewer),
-        );
+        const gates = asked.gates ?? [];
+        const queued =
+          gates.length > 0 &&
+          gates.every((gate) =>
+            rows.some(
+              (row) =>
+                row.repo === PRODUCT_REPO &&
+                row.number === pr &&
+                row.head === head &&
+                !row.proofPlan &&
+                row.reviewer === gate,
+            ),
+          );
         asked.result = queued ? 'done' : 'lost';
         save();
         deps.out(
           queued
-            ? `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off after its review row was queued; it is done`
-            : `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off with no review row; it is lost and asked again`,
+            ? `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off after its review rows were queued; it is done`
+            : `pr-mover: the owed review ask of ${PRODUCT_REPO}#${number} at ${head} was cut off before every review row was queued; it is lost and asked again`,
         );
       }
       if (
@@ -1072,7 +1082,27 @@ function pass(deps: MoverDeps): string[] {
      * step and marks it ready. A failure that may pass is tried again after
      * ASK_RETRY_MS, at most ASK_ATTEMPTS times on a head.
      */
+    /** Whether a recorded decision, lead hand-off or open ask on its issues holds it: the lead's already. */
+    const heldByDecision = () =>
+      pullHeldByDecision(
+        PRODUCT_REPO,
+        pr,
+        new Set(issuesNamedBy(subject)),
+        deps.state,
+      ) !== null;
+
     const markReady = () => {
+      // A mark with no result was cut off by a stopped pass: a draft still
+      // is one, so the mark is lost and counts as a failed try; one that is
+      // ready now was marked.
+      const cut = lastOf(record.actions, 'ready');
+      if (cut && cut.result === undefined) {
+        cut.result = subject.fields.draft === true ? 'lost' : 'done';
+        save();
+        deps.out(
+          `pr-mover: the ready mark of ${PRODUCT_REPO}#${number} at ${head} was cut off; it is ${cut.result}`,
+        );
+      }
       if (subject.fields.draft !== true || record.skip !== undefined) return;
       // An approved draft whose checks this pass has not seen green: read
       // them, only for one the factory would mark ready.
@@ -1091,19 +1121,14 @@ function pass(deps: MoverDeps): string[] {
         !due('approved-waiting') ||
         !approvedOnHead(subject, record.gates, policy) ||
         (last &&
-          (last.result !== 'error' ||
+          ((last.result !== 'error' && last.result !== 'lost') ||
             tried.length >= ASK_ATTEMPTS ||
             now - Date.parse(last.at) < ASK_RETRY_MS)) ||
         // An approval that lists fold-in items waits for the owner's push,
         // or a seat's (fold-in-hold.ts).
         pendingFoldIns(currentHeadReviews(subject), head).length ||
         ownerAway() !== true ||
-        pullHeldByDecision(
-          PRODUCT_REPO,
-          pr,
-          new Set(issuesNamedBy(subject)),
-          deps.state,
-        ) ||
+        heldByDecision() ||
         reads >= MOVER_READS
       )
         return;
@@ -1153,12 +1178,7 @@ function pass(deps: MoverDeps): string[] {
         attempts: ASK_ATTEMPTS,
       });
       if (!report) return;
-      const issues = new Set(
-        issuesNamedBy(subject).filter(
-          (id) => deps.state.subjects[`issue:${id}`]?.state === 'open',
-        ),
-      );
-      if (pullHeldByDecision(PRODUCT_REPO, pr, issues, deps.state)) return;
+      if (heldByDecision()) return;
       const { line, minutes, tried } = report;
       remember({
         kind: 'stalled',
