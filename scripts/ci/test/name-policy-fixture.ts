@@ -32,7 +32,6 @@ export function testPolicyFile(
   return {
     salt: TEST_SALT,
     names: names.map(([kind, name]) => nameEntry(TEST_SALT, kind, name)),
-    retiredNames: { flags: 'i', parts: ['soft', 'ware[ _-]?factory'] },
   };
 }
 
