@@ -3844,7 +3844,13 @@ describe('the task runner starts nothing', () => {
     'counts a confirmed revived builder against startsPerTick even when archiving the predecessor fails (%s)',
     (archiveFails) => {
       const t = revivalTick(['backend-b'], { startsPerTick: 1, archiveFails });
-      expect(recycle(t.deps, t.state)).toBe(archiveFails ? 'failed' : 'done');
+      // A predecessor's archive that fails is left pending for the next pass,
+      // which retries it once (recycle.test.ts).
+      expect(recycle(t.deps, t.state)).toBe('done');
+      if (archiveFails)
+        expect(text(t.out)).toMatch(
+          /waiting: backend-a: the old session [0-9a-f]{8} is not archived yet: its archive call failed/,
+        );
       expect(runs(t.calls)).toHaveLength(1);
       expect(runs(t.calls)[0]).toContain('role=backend-a');
       expect(text(t.out)).toContain(
@@ -3996,11 +4002,15 @@ describe('the task runner starts nothing', () => {
         ? { code: 1, stdout: '', stderr: 'launch rejected' }
         : response;
     };
-    expect(recycle(t.deps, t.state)).toBe('failed');
+    // A refused launch may still start late: the seat waits for it, which
+    // fails nothing, and the tick's budget goes to another free seat.
+    expect(recycle(t.deps, t.state)).toBe('done');
     expect(
       runs(t.calls).map((call) => call.find((arg) => arg.startsWith('role='))),
     ).toEqual(['role=backend-a', 'role=frontend-a']);
-    expect(t.calls).toContainEqual([
+    expect(text(t.out)).toContain('waiting: backend-a: the launch on');
+    // Its workspace is kept while the late start may come.
+    expect(t.calls).not.toContainEqual([
       'paseo',
       'workspace',
       'archive',
@@ -4008,6 +4018,227 @@ describe('the task runner starts nothing', () => {
     ]);
     expect(text(t.out)).toContain('started frontend-a:');
     expect(text(t.out)).not.toContain('launch unconfirmed');
+  });
+
+  describe('a task slot whose fresh launch Paseo refused', () => {
+    const LATE = 'dddddddd-1111-4222-8333-444444444444';
+    const LATE_WORKSPACE = 'wks_00000000000000dd';
+    const at = (minutes: number) =>
+      new Date(Date.parse(NOW) + minutes * 60_000);
+
+    /** One ready issue for backend-a, whose first launch Paseo refuses. */
+    const refusedOnce = () => {
+      const t = setup({
+        events: [ready(4100, { train_priority: true })],
+        unseen: true,
+        startsPerTick: 1,
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+      });
+      appendLines(t.deps.paths, t.lines);
+      const run = t.deps.run;
+      let refuse = true;
+      let extra: unknown[] = [];
+      const runs: string[][] = [];
+      t.deps.run = (command, args, options) => {
+        if (command === 'paseo' && args[0] === 'run') {
+          runs.push(args);
+          if (refuse)
+            return { code: 1, stdout: '', stderr: 'create timed out' };
+        }
+        const response = run(command, args, options);
+        return command === 'paseo' &&
+          args[0] === 'ls' &&
+          args.includes('--global')
+          ? {
+              ...response,
+              stdout: JSON.stringify([
+                ...JSON.parse(response.stdout),
+                ...extra,
+              ]),
+            }
+          : response;
+      };
+      const record = () =>
+        JSON.parse(
+          readFileSync(
+            join(t.deps.paths.root, 'recycle-late-starts.json'),
+            'utf8',
+          ),
+        ) as { role: string; task?: string; cwd: string; at: string }[];
+      const lateSession = (task: string, cwd: string) => ({
+        id: LATE,
+        name: 'late',
+        status: 'running',
+        createdAt: at(3).toISOString(),
+        cwd,
+        workspaceId: LATE_WORKSPACE,
+        labels: { team: PROJECT.team, role: 'backend-a', task },
+        provider: 'claude/claude-sonnet-5-5',
+      });
+      const next = (minutes: number, sessions: unknown[]) => {
+        refuse = false;
+        extra = sessions;
+        runs.length = 0;
+        t.out.length = 0;
+        t.deps.now = () => at(minutes);
+        return recycle(t.deps, current(t.deps.paths));
+      };
+      return { t, runs, record, lateSession, next };
+    };
+
+    test('a late session that appears once the slot is routed, while the issue is handed off, is put off: logged, pending, and nothing launched or taken', () => {
+      const { t, runs, record, lateSession, next } = refusedOnce();
+      recycle(t.deps, t.state);
+      const cwd = record()[0]!.cwd;
+      const run = t.deps.run;
+      let handedOff = false;
+      let routed = 0;
+      // The late session shows up only after the task runner and the
+      // slot's fresh-start check read their listings, as the launch reads its
+      // own; meanwhile the issue is handed to the lead, so the launch's
+      // arguments are put off.
+      t.deps.run = (command, args, options) => {
+        const response = run(command, args, options);
+        if (
+          command !== 'paseo' ||
+          args[0] !== 'ls' ||
+          !args.includes('--global') ||
+          !text(t.out).includes('route: backend-a') ||
+          ++routed < 2
+        )
+          return response;
+        if (!handedOff) {
+          handedOff = true;
+          appendLines(t.deps.paths, [
+            JSON.stringify({
+              v: 1,
+              ts: '2026-12-10T10:05:00Z',
+              op: 'set',
+              by: 'collector:desk-issues',
+              subject: 'issue:4100',
+              fields: { desk_handoff: 'handed to the lead' },
+            }),
+          ]);
+        }
+        return {
+          ...response,
+          stdout: JSON.stringify([
+            ...JSON.parse(response.stdout),
+            lateSession('4100', cwd),
+          ]),
+        };
+      };
+      next(5, []);
+      expect(handedOff).toBe(true);
+      const reason =
+        "backend-a: its late start dddddddd cannot be taken yet: the seat's launch is put off";
+      expect(t.out).toContain(`waiting: ${reason}`);
+      expect(t.out.at(-1)).toBe(
+        `recycle unfinished: 1 step: pending: ${reason}`,
+      );
+      expect(runs).toEqual([]);
+      expect(text(t.out)).not.toContain('recycled backend-a: late start');
+      expect(record()).toMatchObject([{ role: 'backend-a', task: '4100' }]);
+    });
+
+    test('a slot the start cap holds back within the grace keeps its record, and launches only after the grace', () => {
+      const { t, runs, record, next } = refusedOnce();
+      recycle(t.deps, t.state);
+      expect(runs).toHaveLength(1);
+      // No start this tick: the cap holds every slot back before its launch.
+      t.deps.startsPerTick = 0;
+      next(5, []);
+      expect(runs).toEqual([]);
+      expect(record()).toMatchObject([{ role: 'backend-a', task: '4100' }]);
+      expect(text(t.out)).not.toContain('late-start wait from');
+      // After the grace, with room again, the slot launches once more.
+      t.deps.startsPerTick = 1;
+      next(11, []);
+      expect(text(t.out)).toContain(
+        'backend-a: its launch at 2026-12-10T10:00:00.000Z did not start late in 10 minutes: launching again',
+      );
+      expect(runs).toHaveLength(1);
+    });
+
+    test('an issue a refused launch may still take is not started on another slot while its record lives', () => {
+      const { t, runs, next } = refusedOnce();
+      // Another slot's refused launch for issue 4100, whose late session may
+      // still be taken for 30 minutes.
+      writeFileSync(
+        join(t.deps.paths.root, 'recycle-late-starts.json'),
+        JSON.stringify([
+          {
+            role: 'backend-c',
+            at: new Date(NOW).toISOString(),
+            team: PROJECT.team,
+            task: '4100',
+            cwd: '/elsewhere',
+            workspace: 'wks_00000000000000cc',
+          },
+        ]),
+      );
+      next(2, []);
+      expect(runs.filter((args) => args.includes('task=4100'))).toEqual([]);
+      // Past the 10-minute grace, the record still holds the issue.
+      next(11, []);
+      expect(runs.filter((args) => args.includes('task=4100'))).toEqual([]);
+      // Past the record's 30 minutes the issue is free again.
+      next(31, []);
+      expect(runs.filter((args) => args.includes('task=4100'))).toHaveLength(1);
+    });
+
+    test('a slot passed over for an issue a refused launch holds starts its next ready issue', () => {
+      const t = setup({
+        events: [
+          ready(4100, { train_priority: true }),
+          ready(4101, { train_priority: true }),
+        ],
+        unseen: true,
+        startsPerTick: 1,
+        cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+      });
+      appendLines(t.deps.paths, t.lines);
+      writeFileSync(
+        join(t.deps.paths.root, 'recycle-late-starts.json'),
+        JSON.stringify([
+          {
+            role: 'backend-c',
+            at: new Date(NOW).toISOString(),
+            team: PROJECT.team,
+            task: '4100',
+            cwd: '/elsewhere',
+            workspace: 'wks_00000000000000cc',
+          },
+        ]),
+      );
+      t.deps.now = () => at(2);
+      recycle(t.deps, t.state);
+      const started = t.calls.filter(
+        (call) => call[0] === 'paseo' && call[1] === 'run',
+      );
+      expect(started.map((call) => call.includes('task=4101'))).toEqual([true]);
+    });
+
+    test('counts a late session with its launch’s labels as the slot’s own: nothing is launched beside it', () => {
+      const { t, runs, record, lateSession, next } = refusedOnce();
+      recycle(t.deps, t.state);
+      expect(runs).toHaveLength(1);
+      const [late] = record();
+      expect(late).toMatchObject({ role: 'backend-a', task: '4100' });
+      // The late session appears, only in the global listing: the task runner
+      // reads it as the slot's session, so the slot is not started again, and
+      // the record, which no step needed, ends with the pass.
+      next(5, [lateSession('4100', late!.cwd)]);
+      expect(runs).toEqual([]);
+      expect(text(t.out)).toContain(
+        'backend-a: its late-start wait from 2026-12-10T10:00:00.000Z ends: a live session of the slot made since the launch is listed',
+      );
+      expect(record()).toEqual([]);
+      // Past the grace, still nothing beside it.
+      next(15, [lateSession('4100', late!.cwd)]);
+      expect(runs).toEqual([]);
+      expect(text(t.out)).not.toContain('started backend-a:');
+    });
   });
 
   test.each(['auto', 'bypassPermissions', 'confirmed first failure'])(
@@ -4055,7 +4286,8 @@ describe('the task runner starts nothing', () => {
         };
       }
       expect(recycle(t.deps, t.state)).toBe(
-        failFirst ? 'failed' : refused ? 'refused' : 'done',
+        // A refused launch waits for a late start instead of failing.
+        refused ? 'refused' : 'done',
       );
       expect(
         runs(t.calls).map((call) =>
@@ -4066,7 +4298,8 @@ describe('the task runner starts nothing', () => {
       );
       if (failFirst) {
         expect(archives(t.calls)).toEqual([['paseo', 'archive', other]]);
-        expect(t.calls).toContainEqual([
+        // Kept while the refused launch may still start late.
+        expect(t.calls).not.toContainEqual([
           'paseo',
           'workspace',
           'archive',
@@ -4541,6 +4774,32 @@ describe('the task runner archives a finished session', () => {
     );
     // The roster is regenerated, so it names no archived session.
     expect(t.calls).toContainEqual([process.execPath, 'roster', '--write']);
+  });
+
+  // The step that needs this archive (the claim release, the desk notice,
+  // the workspace) is redone by the next pass while the session stays
+  // listed, so a failure is reported at once and nothing is left pending.
+  test('its claimed issue is closed, but the archive fails: the pass fails at once and nothing is left pending', () => {
+    const t = setup({
+      events: [
+        {
+          subject: 'issue:4099',
+          state: 'closed',
+          fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+        },
+      ],
+      sessions: [idle()],
+      cooldowns: only,
+      archiveFails: true,
+    });
+    expect(recycle(t.deps, t.state)).toBe('failed');
+    expect(text(t.out)).toContain(
+      'backend-a: 3c7d9fd3 could NOT be archived: archive it by hand',
+    );
+    expect(text(t.out)).not.toContain('is not archived yet');
+    expect(
+      existsSync(join(t.deps.paths.root, 'recycle-pending-archives.json')),
+    ).toBe(false);
   });
 
   test('its pull request landed over 15 minutes ago', () => {
@@ -5570,6 +5829,49 @@ describe('a closed session that holds no claim frees its slot (issue 4967)', () 
       appendLines(t.deps.paths, t.lines);
       return recycle(t.deps, current(t.deps.paths));
     };
+
+    test.each([
+      [
+        "is not resumed on this slot while another slot's refused launch may still take it",
+        'before the pass',
+      ],
+      ['is resumed on this slot with no such launch', undefined],
+    ])('a left task %s', (_, held) => {
+      const t = setup({
+        events: [lapsed, review, seen('2026-12-10T09:30:00Z')],
+        sessions: [closed('2026-12-10T09:30:00Z')],
+        rows: { 'backend-a': OLD },
+        pulls: [productPull],
+        unseen: true,
+        cooldowns: only,
+      });
+      writeFileSync(
+        join(t.program, 'handover', 'backend-a.md'),
+        '# Current\nTwo review findings left on #4200.\n## History\n',
+      );
+      // backend-c's launch for issue 4099 was refused a minute ago.
+      const hold = () =>
+        writeFileSync(
+          join(t.deps.paths.root, 'recycle-late-starts.json'),
+          JSON.stringify([
+            {
+              role: 'backend-c',
+              at: new Date(Date.parse(NOW) - 60_000).toISOString(),
+              team: PROJECT.team,
+              task: '4099',
+              cwd: '/elsewhere',
+              workspace: 'wks_00000000000000cc',
+            },
+          ]),
+        );
+      if (held === 'before the pass') hold();
+      pass(t);
+      expect(
+        runs(t.calls).filter((args) =>
+          args.includes(`${PRODUCT.labels.taskSession}=4099`),
+        ),
+      ).toHaveLength(held ? 0 : 1);
+    });
 
     test('a product pull request: archived, recorded and resumed in the same pass with the adopt prompt', () => {
       const t = setup({
@@ -9450,6 +9752,37 @@ describe('the soft cost limit', () => {
     expect(archives(t.calls)).toHaveLength(1);
     expect(notices()).toHaveLength(1);
     expect(warnings()).toHaveLength(1);
+  });
+
+  test('a hard stop whose archive fails fails the pass at once and leaves nothing pending', () => {
+    const t = setup({
+      active: { [OLD]: WORKED },
+      events: [claimed],
+      sessions: [
+        {
+          id: OLD,
+          role: 'backend-a',
+          task: '4099',
+          status: 'running',
+          created: '2026-12-10T02:00:00Z',
+        },
+      ],
+      cooldowns: only,
+      archiveFails: true,
+    });
+    appendLines(t.deps.paths, t.lines);
+    t.deps.now = () => new Date(NOW);
+    recycle(t.deps, current(t.deps.paths));
+    t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+    t.out.length = 0;
+    expect(recycle(t.deps, current(t.deps.paths))).toBe('failed');
+    expect(text(t.out)).toContain(
+      'could not archive backend-a (3c7d9fd3) at its task hard stop: next tick',
+    );
+    expect(text(t.out)).not.toContain('is not archived yet');
+    expect(
+      existsSync(join(t.deps.paths.root, 'recycle-pending-archives.json')),
+    ).toBe(false);
   });
 
   test('the hard-stop notice carries a handoff the builder posted, in one message', () => {

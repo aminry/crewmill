@@ -41,6 +41,11 @@ import {
   sessionGone,
 } from './pr-recovery-state.ts';
 import { hasParent } from './session-caps.ts';
+import {
+  projectScope,
+  scopedListing,
+  type ListingScope,
+} from './session-listing.ts';
 import { seatOf } from './builders.ts';
 
 interface Pull {
@@ -132,12 +137,13 @@ function readJson(result: ReturnType<Runner>): unknown {
 }
 
 /** Every session Paseo lists (closed ones included; archived ones are not listed), or null when the list cannot be read. */
-export function listedSessions(run: Runner): Session[] | null {
-  const listed = readJson(
-    run('paseo', ['ls', '--json', '--background'], {
-      timeoutMs: 5_000,
-    }),
-  );
+export function listedSessions(
+  run: Runner,
+  scope: ListingScope = projectScope(),
+): Session[] | null {
+  // With this team's sessions in the installation's worktrees that only the
+  // global listing shows (a late start; session-listing.ts).
+  const listed = readJson(scopedListing(run, scope, { timeoutMs: 5_000 }));
   if (
     !Array.isArray(listed) ||
     !listed.every(

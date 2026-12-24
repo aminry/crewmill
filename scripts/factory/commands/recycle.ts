@@ -14,6 +14,7 @@ export default {
     const { PRODUCT } = await import('../project.ts');
     const { limitOf, recordedLimits } = await import('../limit-resume.ts');
     const { realRunner } = await import('../runner.ts');
+    const { projectWorktrees } = await import('../session-listing.ts');
     const { transcriptContext } = await import('../context.ts');
     const { defaultScratchRoot } = await import('../scratch.ts');
     const { recycle } = await import('../recycle.ts');
@@ -39,6 +40,9 @@ export default {
         paths,
         run: realRunner,
         now: () => new Date(),
+        // A failed archive is checked again over about 30 seconds.
+        pause: (ms) =>
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
         mode,
         modeFromDefault: !envSet,
         program,
@@ -58,6 +62,11 @@ export default {
           ? Number(process.env.FACTORY_RECYCLE_TOKENS)
           : undefined,
         roots: [join(homedir(), PRODUCT.paseoWorktreeRoot), checkout],
+        // Only the project's own Paseo worktree folder, not the shared root.
+        listingRoots: [
+          ...[projectWorktrees(realRunner)].filter((one) => one !== null),
+          checkout,
+        ],
         checkout,
         scratch: process.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
         limit: (id) => limitOf(id, process.env),

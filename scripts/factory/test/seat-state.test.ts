@@ -95,7 +95,12 @@ function setup() {
       args,
       env,
       (_command, args) => {
-        expect(args).toEqual(['ls', '--json', '--background']);
+        // The plain listing, and the global one it adds this team's late
+        // starts from (session-listing.ts).
+        expect([
+          ['ls', '--json', '--background'],
+          ['ls', '--json', '--background', '--global'],
+        ]).toContainEqual(args);
         return { code: 0, stdout: JSON.stringify(agents), stderr: '' };
       },
       now,

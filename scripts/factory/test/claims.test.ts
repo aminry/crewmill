@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { collect } from '../collect.ts';
 import { backlog, issueFacts, openIssues } from '../collectors/backlog.ts';
 import { activeHour } from '../collectors/local.ts';
@@ -20,6 +20,7 @@ import {
   FACTORY,
   TASK_PROJECT,
   PROJECT,
+  PRODUCT,
   PRODUCT_REPO,
 } from '../project.ts';
 import { current } from '../state.ts';
@@ -187,6 +188,8 @@ function setup() {
     });
     return { code, out: out.join('\n'), err: err.join('\n') };
   };
+  /** What only `paseo ls --global` lists beside the plain listing. */
+  let globalOnly: unknown[] = [];
   const callTask = (
     who: string,
     id: string,
@@ -205,6 +208,24 @@ function setup() {
             stdout: JSON.stringify(collectedPulls(paths)),
             stderr: '',
           };
+        // The global listing rides along with the plain one (session-listing.ts).
+        if (args.includes('--global')) {
+          expect([command, ...args]).toEqual([
+            'paseo',
+            'ls',
+            '--json',
+            '--background',
+            '--global',
+          ]);
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              ...(Array.isArray(agents) ? agents : []),
+              ...globalOnly,
+            ]),
+            stderr: '',
+          };
+        }
         expect([command, ...args]).toEqual([
           'paseo',
           'ls',
@@ -225,6 +246,10 @@ function setup() {
     as,
     asWith,
     callTask,
+    /** Sessions only the global listing shows from now on. */
+    listGlobally: (agents: unknown[]) => {
+      globalOnly = agents;
+    },
     invoke,
     tick,
     set: (next: Issue[]) => {
@@ -1150,6 +1175,51 @@ describe('crewmill-task claims', () => {
       expect(t.as('backend-b', 'claim', ...args).code).toBe(2);
     }
     expect(t.events()).toEqual(before);
+  });
+
+  test('a session Paseo listed only globally claims when it is this team’s and in the installation’s worktrees', () => {
+    // A session Paseo created late, after `paseo run` gave up, sits in a
+    // workspace the plain listing leaves out (session-listing.ts).
+    // The checkout is the program folder's `checkoutFromProgram` (two levels
+    // up in the example project), so the program sits two levels down.
+    const base = testTempDir('shop-claims-install-');
+    const program = join(base, 'program', 'data');
+    mkdirSync(program, { recursive: true });
+    const checkout = join(program, PRODUCT.checkoutFromProgram, 'worktree');
+    mkdirSync(checkout, { recursive: true });
+    vi.stubEnv('FACTORY_PROGRAM_DIR', program);
+    try {
+      const late = (team: string, cwd: string) => ({
+        ...session('backend-a', AGENTS['backend-a'], '1'),
+        cwd,
+        labels: { team, role: 'backend-a', task: '1' },
+      });
+      const outside = testTempDir('shop-claims-elsewhere-');
+      for (const [agent, claims] of [
+        [late('other', checkout), false],
+        [late(PROJECT.team, outside), false],
+        [late(PROJECT.team, checkout), true],
+      ] as const) {
+        const t = setup();
+        t.set([issue(1, ['role:backend'])]);
+        t.listGlobally([agent]);
+        const answer = t.callTask(
+          'backend-a',
+          AGENTS['backend-a'],
+          [],
+          'claim',
+          '1',
+        );
+        if (claims) expect(answer.code, answer.err).toBe(0);
+        else
+          expect(answer).toMatchObject({
+            code: 2,
+            err: expect.stringContaining('this session is not listed by Paseo'),
+          });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test.each([

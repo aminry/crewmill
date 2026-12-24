@@ -4,6 +4,7 @@ import { ensureRoot, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
 import { json, type Runner } from './runner.ts';
+import { LISTING, projectScope, scopedRunner } from './session-listing.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
 import {
   initSeatState,
@@ -74,11 +75,12 @@ export function seatCommand(
   if (action === 'assign' && role && third && args.length === 3) {
     ensureRoot(paths);
     return withLock(rosterLockPath(paths.root), () => {
-      const agents = json<PaseoAgent[]>(run, 'paseo', [
-        'ls',
-        '--json',
-        '--background',
-      ]);
+      // A session Paseo created late counts as listed too (session-listing.ts).
+      const agents = json<PaseoAgent[]>(
+        scopedRunner(run, projectScope()),
+        'paseo',
+        [...LISTING],
+      );
       assignRoster(paths.root, role, third, agents);
       out(`assigned ${role} in the private factory roster`);
       return 0;
