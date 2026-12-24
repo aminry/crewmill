@@ -24,6 +24,7 @@ import {
   FACTORY,
   PRODUCT,
   PRODUCT_REPO,
+  REVIEW_POLICY,
   REVIEW_ROLES,
   TASK_PROJECT,
   USAGE_POLICY,
@@ -4850,6 +4851,80 @@ test("under a check request a builder asks a review only once the head's request
   expect(ask()).toBe(0);
   expect(readReviews(f.paths)).toMatchObject([{ head: HEAD, reviewer: 'g5' }]);
 });
+
+for (const gate of ['g5', 'g6'] as const)
+  test(`under a check request a third ${gate} CHANGES round is refused by the round limit before any wait on the head's checks`, () => {
+    // Both gates get two rounds, so G6's limit is the policy's, not a default.
+    vi.spyOn(REVIEW_POLICY, 'maxRoundsFor').mockReturnValue(2);
+    const f = fixture();
+    const THIRD = 'e'.repeat(40);
+    const answer = (head: string) => {
+      expect(
+        f.verdict(
+          session(f, gate),
+          PRODUCT_REPO,
+          4130,
+          gate,
+          false,
+          head,
+          'CHANGES',
+        ),
+      ).toBe(0);
+      f.agents.find(({ id }) => id === session(f, gate))!.status = 'idle';
+      f.tick();
+    };
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, HEAD)).toBe(0);
+    f.tick();
+    answer(HEAD);
+    f.heads.set(4130, NEXT);
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, NEXT)).toBe(0);
+    f.tick();
+    answer(NEXT);
+    // The project now requests its checks, and the factory has not collected
+    // the third head: the round limit still answers, since it is final.
+    f.controls.checkRequest = {
+      kind: 'label',
+      label: 'run-heavy',
+      checks: ['Heavy suite'],
+    };
+    f.heads.set(4130, THIRD);
+    f.warnings.length = 0;
+    expect(f.ask(PRODUCT_REPO, 4130, gate, false, THIRD)).toBe(1);
+    expect(f.warnings).toHaveLength(1);
+    expect(f.warnings[0]).toContain(`${gate.toUpperCase()} asked for changes`);
+    expect(f.warnings[0]).toContain(
+      `so ${gate.toUpperCase()} is not asked again`,
+    );
+    expect(f.warnings[0]).not.toContain('has not collected');
+    const capRefusal = f.warnings[0]!;
+    const before = readReviews(f.paths).length;
+    if (gate === 'g5') {
+      // With every gate, when no other gate would be asked, the refusal is
+      // all the requester gets: no wait on checks for a gate nobody asks.
+      f.warnings.length = 0;
+      expect(f.request([`${PRODUCT_REPO}#4130`, '--head', THIRD])).toBe(1);
+      expect(f.warnings).toEqual([capRefusal]);
+      // Asking G6, which needs G5 too: G5's refusal comes first, then G6,
+      // which would be asked, waits on the checks, and nothing is queued.
+      f.warnings.length = 0;
+      expect(f.ask(PRODUCT_REPO, 4130, 'g6', false, THIRD)).toBe(1);
+      expect(f.warnings).toEqual([
+        capRefusal,
+        `crewmill review: the factory has not collected ${THIRD} yet; ask again in a few minutes`,
+      ]);
+    }
+    expect(readReviews(f.paths)).toHaveLength(before);
+    // A round the lead allows is past the cap, so it then meets the wait,
+    // which the lead may still pass and is told about.
+    f.controls.lead = true;
+    f.warnings.length = 0;
+    expect(
+      f.ask(PRODUCT_REPO, 4130, gate, false, THIRD, ['--extra-round']),
+    ).toBe(0);
+    expect(f.warnings.join('\n')).toContain(
+      `asking as the lead, although the factory has not collected ${THIRD} yet`,
+    );
+  });
 
 test('the lead may still ask a review of a head whose requested checks have not passed, and is told', () => {
   const f = fixture();
