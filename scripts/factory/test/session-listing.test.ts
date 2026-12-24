@@ -133,7 +133,7 @@ describe('the scoped session listing (a session Paseo created late)', () => {
   });
 
   test('the project’s Paseo worktree folder: configured, else as Paseo lists it, else none (no shared root)', () => {
-    const home = '/home/someone';
+    const home = testTempDir('listing-home-');
     const root = join(home, PRODUCT.paseoWorktreeRoot);
     const workspaces =
       (...cwds: string[]): Runner =>
