@@ -1256,7 +1256,7 @@ The later build steps act on the other states.
 
 Each state has a limit, for a normal and a priority pull request (`STATE_LIMIT_MIN`, the design's table): `draft-red` 60 and 20 minutes, `in-review` 45 and 20, `changes` 30 and 15, `approved-dirty` 15 and 10, `approved-waiting` 15 and 5.
 The two the table acts on at once are measured from the wait before their action: `review-owed` from the ten-minute settle time, `review-blocked` from the 30 (or 15) minutes an owner has for a fix.
-When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state.
+When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state (`pr-mover-stalled.ts` decides; the pass records the report before it gives the line to the routes).
 No action is left:
 
 - on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;

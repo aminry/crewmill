@@ -37,7 +37,7 @@
 // stalled: a state the pass acted on, with no action of its own left, that
 // outlives twice its limit (STATE_LIMIT_MIN) and one limit after its last
 // action tells the lead once per head and state, naming the pull request,
-// the state, its age and what was tried (`pr-stalled`, stalledTried below).
+// the state, its age and what was tried (`pr-stalled`, pr-mover-stalled.ts).
 //
 // Facts first, records second: every action is recorded before it is taken,
 // and each also leaves a fact behind (a queued review row, a body with its
@@ -52,6 +52,7 @@ import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
 import { STALLED_LINE } from './pr-mover-lines.ts';
+import { retryable, stalledLine } from './pr-mover-stalled.ts';
 import { sessionGone } from './pr-recovery-state.ts';
 import { priorityPull } from './priority-labels.ts';
 import type { CheckRequestSettings } from './project-types.ts';
@@ -592,79 +593,6 @@ export function stateLimitMs(
 const hasLimit = (state: MoverState): state is keyof typeof STATE_LIMIT_MIN =>
   Object.hasOwn(STATE_LIMIT_MIN, state);
 
-/** Whether a failed or lost ask may be made again: fewer than ASK_ATTEMPTS asks on the head. */
-const retryable = (ask: MoverAction | undefined, actions: MoverAction[]) =>
-  (ask?.result === 'error' || ask?.result === 'lost') &&
-  actions.filter((one) => one.kind === 'ask').length < ASK_ATTEMPTS;
-
-/**
- * What the pass tried on this head, as the stalled line names it, once it
- * has no action of its own left in this state; undefined while one is left,
- * or when it took none in this state.
- *
- * - `review-owed` (a draft): the last ask was refused, found none owed, was
- *   made and its review ended with no verdict, or failed or was lost
- *   ASK_ATTEMPTS times.
- * - `review-blocked` (a draft): the owner was told what the Self-check lacks,
- *   and no ask is left to make again; the pass only reads the body after
- *   that.
- * - `approved-dirty`: the owner was told to merge the base, or the scratch
- *   merge found the head clean ASK_ATTEMPTS times while GitHub still calls it
- *   conflicting (`merge-check:clean`).
- * - `approved-waiting`: the pass marked the draft ready, or its marks failed
- *   ASK_ATTEMPTS times.
- *
- * The other states' actions are another pass's or a later build step's: the
- * review-ready pass asks a ready pull request's review, the review-queued
- * notice tells the lead of a stuck review (`in-review`), and the pass has no
- * action yet on `draft-red` or `changes`. An approved pull request whose
- * owner is live, or gone (the hand-off passes give it to a seat), was not
- * the pass's to act on, so it tried nothing and reports nothing.
- */
-export function stalledTried(
-  record: Pick<MoverRecord, 'state' | 'actions' | 'skip' | 'mergedClean'>,
-  draft: boolean,
-): string | undefined {
-  if (record.skip !== undefined) return undefined;
-  const { actions } = record;
-  const ask = lastOf(actions, 'ask');
-  const extra: string[] = [];
-  if (record.state === 'review-owed' || record.state === 'review-blocked') {
-    // An ask under way, or one to be made again, is an action left.
-    if (!draft || (ask && (!ask.result || retryable(ask, actions))))
-      return undefined;
-    if (record.state === 'review-owed' ? !ask : !lastOf(actions, 'tell'))
-      return undefined;
-  } else if (record.state === 'approved-dirty') {
-    const clean = record.mergedClean ?? 0;
-    if (!lastOf(actions, 'merge-base') && clean < ASK_ATTEMPTS)
-      return undefined;
-    if (clean) extra.push(`merge-check:clean${clean > 1 ? `(${clean})` : ''}`);
-  } else if (record.state === 'approved-waiting') {
-    const tried = actions.filter((one) => one.kind === 'ready');
-    const last = tried.at(-1);
-    if (
-      !last?.result ||
-      (last.result === 'error' && tried.length < ASK_ATTEMPTS)
-    )
-      return undefined;
-  } else return undefined;
-  const counts = new Map<string, number>();
-  for (const one of actions)
-    if (one.kind !== 'stalled') {
-      const key = `${one.kind}:${one.result ?? 'none'}`;
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-  return [
-    ...[...counts].map(([key, count]) =>
-      count > 1 ? `${key}(${count})` : key,
-    ),
-    ...extra,
-  ]
-    .slice(0, 8)
-    .join(',');
-}
-
 /** The pull request reads and writes of the pass: the review-ready pass's, and marking a draft ready. */
 export interface MoverPulls extends ReadyPulls {
   /**
@@ -956,7 +884,7 @@ function pass(deps: MoverDeps): string[] {
       }
       if (
         asked &&
-        (!retryable(asked, record.actions) ||
+        (!retryable(asked, record.actions, ASK_ATTEMPTS) ||
           now - Date.parse(asked.at) < ASK_RETRY_MS)
       )
         return;
@@ -1217,27 +1145,21 @@ function pass(deps: MoverDeps): string[] {
         return;
       }
       if (!hasLimit(record.state)) return;
-      const limit = stateLimitMs(record.state, subject);
-      const age = now - Date.parse(record.since);
-      const last = record.actions.at(-1);
-      if (
-        age < 2 * limit ||
-        (last !== undefined && now - Date.parse(last.at) < limit) ||
-        (record.mergedAt !== undefined &&
-          now - Date.parse(record.mergedAt) < limit)
-      )
-        return;
-      const tried = stalledTried(record, subject.fields.draft === true);
-      if (tried === undefined) return;
+      const report = stalledLine(record, {
+        number: pr,
+        limit: stateLimitMs(record.state, subject),
+        now,
+        draft: subject.fields.draft === true,
+        attempts: ASK_ATTEMPTS,
+      });
+      if (!report) return;
       const issues = new Set(
         issuesNamedBy(subject).filter(
           (id) => deps.state.subjects[`issue:${id}`]?.state === 'open',
         ),
       );
       if (pullHeldByDecision(PRODUCT_REPO, pr, issues, deps.state)) return;
-      const minutes = Math.floor(age / 60_000);
-      const line = `ACTION pr-stalled pr:${number} ${record.state}:${head} ${minutes} ${tried}`;
-      if (!STALLED_LINE.test(line)) return;
+      const { line, minutes, tried } = report;
       remember({
         kind: 'stalled',
         at,

@@ -23,11 +23,8 @@ import {
   readMoverFile,
   SETTLE_MS,
   STATE_LIMIT_MIN,
-  stalledTried,
-  type ActionResult,
   type AskResult,
   type ConflictRead,
-  type MoverAction,
   type MoverDeps,
   type MoverPulls,
 } from '../pr-mover.ts';
@@ -1351,81 +1348,6 @@ describe('stalled: a state the pass has no action left on', () => {
       9: 'held',
     });
     expect(t.asks).toEqual([]);
-  });
-
-  test('what was tried, once no action is left', () => {
-    const at = '2026-12-24T10:00:00.000Z';
-    const ask = (result?: ActionResult): MoverAction => ({
-      kind: 'ask',
-      at,
-      ...(result ? { result } : {}),
-    });
-    const tell: MoverAction = { kind: 'tell', at, result: 'done' };
-    const owed = (actions: MoverAction[], extra = {}) =>
-      stalledTried({ state: 'review-owed', actions, ...extra }, true);
-    expect(owed([])).toBeUndefined();
-    expect(owed([ask()])).toBeUndefined();
-    expect(owed([ask('error')])).toBeUndefined();
-    expect(owed([ask('lost'), ask('error')])).toBeUndefined();
-    expect(owed([ask('error'), ask('lost'), ask('error')])).toBe(
-      'ask:error(2),ask:lost',
-    );
-    expect(owed([ask('none-owed')])).toBe('ask:none-owed');
-    expect(owed([ask('done')])).toBe('ask:done');
-    expect(owed([ask('refused')], { skip: 'base' })).toBeUndefined();
-    expect(
-      stalledTried({ state: 'review-owed', actions: [ask('refused')] }, false),
-    ).toBeUndefined();
-    const blocked = (actions: MoverAction[]) =>
-      stalledTried({ state: 'review-blocked', actions }, true);
-    expect(blocked([])).toBeUndefined();
-    expect(blocked([tell])).toBe('tell:done');
-    expect(blocked([tell, ask('error')])).toBeUndefined();
-    expect(blocked([{ kind: 'head-line', at, result: 'error' }, tell])).toBe(
-      'head-line:error,tell:done',
-    );
-    for (const state of [
-      'draft-red',
-      'in-review',
-      'changes',
-      'approved-dirty',
-      'approved-waiting',
-    ] as const)
-      expect(
-        stalledTried({ state, actions: [ask('refused'), tell] }, true),
-      ).toBeUndefined();
-    // Build step 4's: a ready pull request's too.
-    const dirty = (actions: MoverAction[], mergedClean?: number) =>
-      stalledTried(
-        {
-          state: 'approved-dirty',
-          actions,
-          ...(mergedClean ? { mergedClean } : {}),
-        },
-        false,
-      );
-    const told: MoverAction = { kind: 'merge-base', at, result: 'done' };
-    expect(dirty([ask('done'), told])).toBe('ask:done,merge-base:done');
-    expect(dirty([], ASK_ATTEMPTS - 1)).toBeUndefined();
-    expect(dirty([], ASK_ATTEMPTS)).toBe('merge-check:clean(3)');
-    expect(dirty([told], 1)).toBe('merge-base:done,merge-check:clean');
-    const marked = (...results: (ActionResult | undefined)[]) =>
-      stalledTried(
-        {
-          state: 'approved-waiting',
-          actions: results.map((result) => ({
-            kind: 'ready',
-            at,
-            ...(result ? { result } : {}),
-          })),
-        },
-        false,
-      );
-    expect(marked()).toBeUndefined();
-    expect(marked(undefined)).toBeUndefined();
-    expect(marked('error', 'error')).toBeUndefined();
-    expect(marked('error', 'error', 'error')).toBe('ready:error(3)');
-    expect(marked('done')).toBe('ready:done');
   });
 
   test('a stalled record read back keeps only its own line', () => {
