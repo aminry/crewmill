@@ -25,7 +25,7 @@ Land each of these through the merge job before the cutover:
 2. A project's contract suite runs on the installation and reports only its result to the factory pull request.
 3. The name check covers commit messages, pull request titles and bodies, and the comments the factory and reviewers post on the factory repository, and its policy holds names only as hashes.
 4. `AGENTS.md` tells every seat to describe a request in factory terms and to keep a project's evidence in that project's own issues.
-5. `.factory/project.yml` holds no installation-local detail: the Claude Code memory folder, the Paseo project ID and the Paseo worktree folder come from the installation (`local` in `crewmill config apply`) or are derived from the checkout and Paseo's listing (README, "Change a project's operating settings"), and `.factory/crewmill-project.test.ts` keeps them out of the file.
+5. `.factory/project.yml` holds no installation-local detail: the Claude Code memory folder, the Paseo project ID and the Paseo worktree folder come from the installation (`local` in `crewmill config apply`) or are derived from the checkout and Paseo's listing ([Change a project's operating settings](../guides/operating-settings.md)), and `.factory/crewmill-project.test.ts` keeps them out of the file.
 
 ## Rehearse on a scratch installation
 

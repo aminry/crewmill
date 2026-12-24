@@ -1,0 +1,139 @@
+# Configure a project
+
+A project tells the factory how it wants to be run in one file on its default branch, `.factory/project.yml`.
+This guide walks through what the file declares, the hooks the factory runs, and the checks the project publishes.
+The authoritative list of every field, with what the factory does when one is absent, is [`project.schema.json`](../../scripts/factory/project.schema.json), and [the example project](../../scripts/factory/example-project/.factory/project.yml) carries a complete file.
+
+The project owns one file on its default branch, `.factory/project.yml`, in the format of [`scripts/factory/project.schema.json`](../../scripts/factory/project.schema.json).
+The factory resolves the project checkout's `origin/HEAD`, reads the file from that commit and validates it with the same schema on every start.
+Anything missing or invalid stops the project's commands rather than guessing.
+A field the installed factory version does not know is left out with one warning line per job tick, since the project's default branch can carry a field before the installation runs the version that adds it; checking the file with `project-cli.ts validate` or `crewmill init` rejects one ([landing a new project field](../../docs/notes/maintenance.md#land-a-new-project-field-in-two-steps)).
+
+The file declares:
+
+- **Repository and workflows**: the repository, base branch, labels, the CI workflows, the review-gates check name and the app that publishes it, and the merge queue bot.
+- **Builder seats**: one entry per builder role, with its roster row, key and issue label.
+  A new builder is one entry.
+- **Reviews**: how G5 and G6 verdict comments look, which paths are exempt from G6 (docs, tests, report-only code) and which Markdown files a script reads and so needs G6.
+- **Task rules**: the title prefix, the rules file and area-note index each builder prompt points at, the cap on sessions, wave order, an optional list of waves that can start new sessions, capabilities and the optional verification issue.
+- **Usage limits and runner hosts**: the session and weekly percentages and account windows, and the CI hosts and pool labels the watchers know.
+- **Staging reset recipes**: the database, the counters the factory may reset and the keys it must never touch.
+- **CI job and step names** (`product.ci`): the jobs that only report others, the jobs whose end says nothing, the steps of a cancelled merge-queue attempt that only propagate their producers, the jobs and steps the safety net reads a queue run's lanes from, the job and step whose log lists a full run's failing specs, and the extra inputs of its full-run dispatch.
+  Each field is optional, and its description in the schema says what the factory does without it; the factory's CI readers switch to these settings in a later change, so a project lands its values first.
+- **Operations hooks**: the project's own commands, below.
+
+Projects without deployments can omit `product.health`, `product.databases`, `product.workflows.staging`, `product.workflows.productionSmoke` and `resetRecipes`.
+Declare the health endpoints and deployment workflows the dashboard should check.
+
+## Project-declared hooks
+
+The factory never imports project code.
+It runs the entrypoints the project declares in `ops`, from the reviewed project checkout, passes arguments and reads JSON back.
+The hook runner first checks that the checkout is on the reviewed history that supplied the declaration, that its tracked files are clean and that the entrypoint is a regular tracked file matching the reviewed revision.
+
+- `ops.scheduled`: hooks that run on the collect tick, the watch tick or a fixed interval.
+  They report landings, host state, nightly dispatch, staging resets and the like.
+  The factory validates what they return and owns event storage, issue closing and notice routing.
+- `ops.watchProbes`: probes the watch tick runs before it routes alerts.
+  An undeclared probe has nothing to observe and does not report a failure.
+  Without `push-and-nightly`, the watch checks push runs of `product.workflows.ci` on the configured base branch and reports failures since the latest green run.
+  The project can declare the hook for nightly checks and additional evidence.
+  A probe may also declare its own alerts under `alerts`, each with a `kind` (not starting `hw-`, which the hardware probe uses), a route `to` (`lead`, `platform` or `log`), a repeat interval `everyMin` and optionally `once: true`.
+  The probes the factory runs by name with arguments of their own (`actions`, `deploys-and-health`, `fleet-readiness`, `hardware`, `merge-freeze`, `mergify-bypass`, `mergify-queue`, `push-and-nightly`, `release-freeze`) cannot declare alerts.
+  The `actions` probe runs on every collect tick and prints `{"calls": <n>, "observations": [...]}`; each observation's subject must be `gate:<run>`, `smoke:production` or `landing:health`, and any other subject discards the whole answer.
+  `landing:health` reports the product's landing job: `{"subject": "landing:health", "state": "ok" | "failed", "fields": {"reason": "<token>", "run": "<run id>", "since": "<ISO time>"}}`, where the reason is a short lowercase token such as `history-unreadable` or `no-deploy-7h`, the run is digits and `since` is when the failure began.
+  The factory keeps only fields that match those forms (a `since` must name a real calendar time), drops any other field, drops an observation whose state is neither `ok` nor `failed`, and counts only the last `landing:health` in one answer.
+  It stores the reason as `landing_reason` and `since` as `failing_since`, fields only a collector may write, so no agent can change the notice or its age.
+  While it is `failed`, the watch sends the lead `ACTION landing-health-red landing:health <reason> <minutes>`, once per reason, until the probe reports `ok`.
+  A probe that cannot tell whether the landing job is healthy must leave `landing:health` out rather than guess, so the last report stands.
+  The watch runs each declaring probe on every pass with the factory home and the time as arguments, at most 30 seconds each and 60 seconds for all of them together, and routes its lines like the factory's own.
+  A `platform` alert goes to the Platform session, or to the lead as an INCIDENT line when no Platform session is live.
+  Each line must read `ACTION <kind> <noun>:<id> <word> <count>`, optionally followed by `: ` and at most 12 comma-separated names, for a kind the probe declared.
+  Any other line, a failed run or a nonzero exit discards the probe's whole output, keeps its alerts' send times and fails the watch with `Declared watch probe <id> failed: <reason>`.
+  The grammar bounds the characters and the length of each part, not its meaning: a word or a name can still read as an instruction, so a probe must not copy outside text, such as an item's title or a branch name, into its lines.
+  A kind declared twice refuses the project file.
+  A declared kind that is one of the factory's own fails its probe on every pass, unrun, so a factory upgrade that adds a kind cannot stop the project file from loading and cannot silence the alert either.
+- `ops.operatorCommands`: named commands an operator runs through the factory, such as `release`, executed in the operator's working directory with the original arguments and standard streams.
+- `ops.queueGate`: an optional hook that runs, before queueing, the lanes that otherwise run only in the merge queue; see [Landing](../concepts/landing.md#the-queue-gate).
+- `ops.testAreas`: an optional `test-areas` hook that maps failing test files, unread jobs and issue labels to areas for main-health start pauses.
+  See the [test areas contract](../../scripts/factory/contract/README.md#test-areas-v1).
+
+A change that requires a new project command or output lands in the project first, then in the factory.
+An optional output can be introduced by the factory before a project starts publishing it.
+
+## Project-published fleet spend
+
+A project can declare `ops.fleetSpendReport: fleet/spend.json` in `.factory/project.yml` to report its AWS spot fleet spend.
+The project's fleet controller owns the prices, accounting rules and cap, and atomically replaces the versioned JSON report under that project's `FACTORY_HOME`.
+The factory reads the report for `crewmill status`, the daily cost snapshot, `crewmill cost day` and `crewmill cost week`, and shows the publisher's as-of time with each reported UTC day.
+The file is optional, including for older project settings.
+A missing declaration, file or day displays `not published`, and an invalid file displays `report unreadable`.
+Both are ordinary report diagnostics and generate no alert.
+See the [contract suite](../../scripts/factory/contract/README.md#published-fleet-spend-v1) for the file format and publishing rules.
+
+## Requested checks
+
+A project whose heavy pre-review checks should run only when the builder asks for them declares `checks.request` in `.factory/project.yml`.
+Without it every check runs on every push.
+
+```yaml
+checks:
+  request:
+    kind: label # or dispatch, with workflow: <file> in place of label
+    label: run-heavy-checks
+    checks: [Heavy suite] # the check runs a request starts
+    alsoRequired: [Draft checks] # cheap-stage checks that must still run on the requested head
+    graceSeconds: 120 # how long those may take to appear (default 120)
+```
+
+The session that owns the pull request (its builder, or a lead on its own pull request) runs `crewmill-task request-checks pr:<N>` once per review round, after its local checks, with everything committed and pushed.
+With `kind: label` the command removes the label if it is on and adds it again, so each new head gets a `labeled` event; the project's workflow runs the heavy jobs only on that event for that label, and a `synchronize` runs only the cheap stage.
+With `kind: dispatch` it dispatches the named workflow on the head branch with the inputs `sha` and `pr`.
+The command records the head it asked for in the factory's state and refuses a head already requested, unless a check never ran on it past the grace, when it asks again.
+It then waits up to `graceSeconds` for every `alsoRequired` and requested check to have a run on that head (a skipped or cancelled run does not count), and says which are missing if one never runs, or that it could not read them.
+
+The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, since a check run created or finished later moves no timestamp.
+
+Until the head has a request and every check in `checks` passed, no review is queued for it: the factory queues none, and `crewmill review` refuses a builder's request, naming what the head waits on (the lead may still ask, and is told).
+A green ready head with no request is its owner's next step, not a wait on CI: `crewmill status` shows `checks not requested`, and the owner is nudged once per head after the hand-off wait for a CHANGES verdict (30 minutes, 15 for a priority pull request); a draft is not nudged while its builder works.
+A requested head an `alsoRequired` or requested check never ran on past the grace is a stall: `crewmill status` shows `required checks missing on head` and the owner is told once.
+Neither notice goes to the lead, and one whose owner is not live waits until it is.
+
+## The review-gate check
+
+The project publishes a required check (the review gates) that passes only when the exact head has the G5 verdict and, when its paths need it, the G6 verdict.
+The factory reads the same rules from the project file, so its merge job, its status report and the project's check agree.
+A product whose review gate distinguishes safe project YAML edits may implement `guarded-config <repo> <base> <head> <yaml-module>` in its existing input script.
+The command must compare the exact head to its merge base and return JSON `false` only when the change does not need G6.
+Under an explicit `review.policy`, a single-file `.factory/project.yml` edit targeting the default base branch that `guarded-config` returns `false` for drops G6 and requires G5 when `g5` is in `review.policy.default`.
+When the product's review-gate App has completed on that exact pull request and head with a passing `review-free: <classes>` summary and neither G6 labels nor objecting verdicts apply, the factory treats the head as needing no review gates.
+The factory retains the regular path rule if the comparison fails, the check run is absent or superseded, or the command is absent.
+`crewmill status` shows `carried from <sha>` for an approval the gate confirmed on a later head.
+
+## Example
+
+A project `acme/shop` with builders `backend` and `frontend` would carry, on its default branch:
+
+```yaml
+version: 1
+product:
+  repo: acme/shop
+  base: main
+builderSeats:
+  - { role: backend, row: Backend, key: backend, label: backend }
+  - { role: frontend, row: Frontend, key: frontend, label: frontend }
+ops:
+  scheduled:
+    - id: landings
+      source: product
+      entrypoint: scripts/ops/landings.mjs
+      trigger: collect-tick
+  watchProbes:
+    - id: health
+      source: product
+      entrypoint: scripts/ops/health.mjs
+  operatorCommands:
+    release: scripts/ops/release.sh
+```
+
+The listing is abridged: the schema lists every required field, and the onboarding pull request ([Getting started](../getting-started.md)) adds a complete file.

@@ -42,7 +42,7 @@ tailscale serve --bg --https=8445 http://127.0.0.1:8791
 
 ## Several projects
 
-In an installation with a project registry (`projects.json`, see the factory README section "Several projects in one installation") the dashboard reads each enabled project from its own home and serves them from the one process.
+In an installation with a project registry (`projects.json`, see [Several projects in one installation](../../../docs/guides/installations.md#several-projects-in-one-installation)) the dashboard reads each enabled project from its own home and serves them from the one process.
 The page is the first project's, in the registry's order, and a row of project pills at the top of every page switches between them.
 Each pill shows how many items wait for the owner in that project, and the open one is inked.
 The address of a project's page is `/?project=<id>`; its live updates use the same query, and an id that is not an enabled project is a 404.
