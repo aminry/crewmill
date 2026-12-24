@@ -4,7 +4,9 @@
 // owner's draft policy, and nothing in the factory acts on it yet. It is a pure
 // function of the changed files, their patches, the labels and what the product
 // says about the paths, so the collector, the review request and the replay all
-// compute the same tier from the same facts.
+// compute the same tier from the same facts. A full review's tier is judged on
+// the whole pull request; a delta review's on the delta's own files and lines
+// (review-tier-read.ts `tierOfDelta`).
 //
 //   3 deep      a guarded or protected path (which covers CI config and
 //               migrations), a needs-g6 or risk label, a weakened assertion,
@@ -13,7 +15,8 @@
 //   1 light     everything else
 //
 // A pull request's tier only goes up while it lives: a later head that is
-// smaller than an earlier one keeps the earlier tier (`raiseTier`).
+// smaller than an earlier one keeps the earlier tier (`raiseTier`). A delta's
+// tier is its own and neither raises nor is raised by the pull request's.
 export type ReviewTier = 1 | 2 | 3;
 
 export const TIER_NAMES: Readonly<Record<ReviewTier, string>> = {
@@ -50,7 +53,17 @@ export interface TierInput {
    * paths CI, the deploy and the queue run from (`guardedPaths`).
    */
   guardedPath: boolean;
+  /** Whether a path holds per-change declarations (`review.policy.declarationPaths`); none when absent. */
+  isDeclaration?: DeclarationPath;
 }
+
+/**
+ * Whether a path holds per-change declarations, which the limit rule judges
+ * by what they change in existing limits (`weakeningFacts`).
+ */
+export type DeclarationPath = (path: string) => boolean;
+
+const NO_DECLARATIONS: DeclarationPath = () => false;
 
 export interface TierResult {
   tier: ReviewTier;
@@ -61,6 +74,12 @@ export interface TierResult {
 export interface StoredTier extends TierResult {
   /** The head whose files set this tier. */
   head: string;
+  /**
+   * The approved head a delta review's tier is judged from: the tier is that
+   * of the change since it, not of the whole pull request. Absent for a
+   * whole pull request's tier.
+   */
+  from?: string;
 }
 
 const TEST_PATH =
@@ -117,8 +136,17 @@ export interface ChangeFacts {
   weakening: WeakeningFacts;
 }
 
-/** Count the assertions, skips and limit lines the patches add and remove. */
-export function weakeningFacts(files: readonly TierFile[]): WeakeningFacts {
+/**
+ * Count the assertions, skips and limit lines the patches add and remove. A
+ * file under a declared per-change declaration path (`isDeclaration`, for its
+ * old name too when renamed) counts as a limit changed only by the lines it
+ * removes: a new declaration file, or a declaration added to one, moves no
+ * existing limit, while an edited or removed limit line still does.
+ */
+export function weakeningFacts(
+  files: readonly TierFile[],
+  isDeclaration: DeclarationPath = NO_DECLARATIONS,
+): WeakeningFacts {
   let addedAssertions = 0;
   let removedAssertions = 0;
   let skipFiles = 0;
@@ -137,11 +165,18 @@ export function weakeningFacts(files: readonly TierFile[]): WeakeningFacts {
       ).length;
       if (lines.added.some((line) => SKIP.test(line))) skipFiles += 1;
     }
+    const declared =
+      isDeclaration(file.filename) &&
+      (file.previousFilename === undefined ||
+        isDeclaration(file.previousFilename));
+    const judged = declared
+      ? lines.removed
+      : [...lines.added, ...lines.removed];
     if (
       !DOC_PATH.test(file.filename) &&
       (LIMIT_FILE.test(file.filename)
-        ? lines.added.length + lines.removed.length > 0
-        : [...lines.added, ...lines.removed].some((line) => LIMIT.test(line)))
+        ? judged.length > 0
+        : judged.some((line) => LIMIT.test(line)))
     )
       limitFiles += 1;
   }
@@ -183,6 +218,7 @@ export const LABEL_REASON = 'needs-g6 or risk label';
 export function changeFacts(
   fileList: readonly TierFile[],
   guardedPath: boolean,
+  isDeclaration: DeclarationPath = NO_DECLARATIONS,
 ): ChangeFacts {
   return {
     lines: fileList.reduce(
@@ -191,7 +227,7 @@ export function changeFacts(
     ),
     files: fileList.length,
     guardedPath,
-    weakening: weakeningFacts(fileList),
+    weakening: weakeningFacts(fileList, isDeclaration),
   };
 }
 
@@ -224,7 +260,32 @@ export function tierOfFacts(facts: ChangeFacts): TierResult {
 export const classifyFiles = (
   files: readonly TierFile[],
   guardedPath: boolean,
-): TierResult => tierOfFacts(changeFacts(files, guardedPath));
+  isDeclaration: DeclarationPath = NO_DECLARATIONS,
+): TierResult => tierOfFacts(changeFacts(files, guardedPath, isDeclaration));
+
+/**
+ * The files of a `git diff -M` as the pull request files API lists them: the
+ * patch from the first hunk, and none for a binary file.
+ */
+export function parseGitDiff(text: string): TierFile[] {
+  const files: TierFile[] = [];
+  for (const chunk of text.split(/^diff --git /m).slice(1)) {
+    const names = /^a\/(.+) b\/(.+)$/.exec(chunk.split('\n', 1)[0] ?? '');
+    const renamedFrom = /^rename from (.+)$/m.exec(chunk)?.[1];
+    const lines = chunk.replace(/\n$/, '').split('\n');
+    const first = lines.findIndex((line) => line.startsWith('@@'));
+    const body = first < 0 ? [] : lines.slice(first);
+    const binary = /^(?:Binary files|GIT binary patch)/m.test(chunk);
+    files.push({
+      filename: names?.[2] ?? '',
+      ...(renamedFrom ? { previousFilename: renamedFrom } : {}),
+      additions: body.filter((line) => line.startsWith('+')).length,
+      deletions: body.filter((line) => line.startsWith('-')).length,
+      ...(binary ? {} : { patch: body.join('\n') }),
+    });
+  }
+  return files;
+}
 
 /** A label that asks for G6 makes any change deep. */
 export function withLabelRule(
@@ -247,18 +308,20 @@ export const tierOfLabels = (labelNeedsG6: boolean): TierResult | undefined =>
 
 export const classifyReviewTier = (input: TierInput): TierResult =>
   withLabelRule(
-    classifyFiles(input.files, input.guardedPath),
+    classifyFiles(input.files, input.guardedPath, input.isDeclaration),
     input.labelNeedsG6,
   );
 
 /** A stored tier that has not been damaged on its way through the ledger. */
 export function readStoredTier(value: unknown): StoredTier | undefined {
   if (!value || typeof value !== 'object') return undefined;
-  const { tier, reasons, head } = value as Partial<StoredTier>;
+  const { tier, reasons, head, from } = value as Partial<StoredTier>;
   if (
     (tier !== 1 && tier !== 2 && tier !== 3) ||
     typeof head !== 'string' ||
     !/^[0-9a-f]{40}$/.test(head) ||
+    (from !== undefined &&
+      (typeof from !== 'string' || !/^[0-9a-f]{40}$/.test(from))) ||
     !Array.isArray(reasons) ||
     reasons.some((reason) => typeof reason !== 'string')
   )
@@ -267,6 +330,7 @@ export function readStoredTier(value: unknown): StoredTier | undefined {
     tier,
     reasons: reasons.slice(0, 12).map((r) => r.slice(0, 300)),
     head,
+    ...(from !== undefined ? { from } : {}),
   };
 }
 

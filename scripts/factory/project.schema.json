@@ -812,6 +812,16 @@
                 "$ref": "#/$defs/slug"
               }
             },
+            "declarationPaths": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 50,
+              "items": {
+                "type": "string",
+                "maxLength": 240,
+                "pattern": "^(?!.*(?:^|/)\\.{1,2}(?:/|$))[A-Za-z0-9_.@*?-]+(?:/[A-Za-z0-9_.@*?-]+)*$(?![\\s\\S])"
+              }
+            },
             "classes": {
               "type": "array",
               "items": {

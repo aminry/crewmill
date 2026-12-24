@@ -505,6 +505,7 @@ const reviewPolicyKeys = new Set([
   'classes',
   'delta',
   'defaultRisk',
+  'declarationPaths',
 ]);
 
 function reviewPolicyPatch(value: unknown): ProjectFile['review']['policy'] {
