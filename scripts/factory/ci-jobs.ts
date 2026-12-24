@@ -1,24 +1,25 @@
 // What the factory knows about the jobs of the product's ci.yml.
+import { PRODUCT_CI } from './project.ts';
 import type { Runner } from './runner.ts';
 
 /**
- * The jobs that only report others. They run even when a run is cancelled, and
- * then fail for what was cancelled, so each is listed with the names it reports.
+ * The jobs that only report others (`product.ci.rollUps`). They run even when
+ * a run is cancelled, and then fail for what was cancelled, so each is listed
+ * with the names it reports. None when the project names none.
  */
-export const ROLL_UPS: Readonly<Record<string, RegExp>> = {
-  checks: /^checks-/,
-  'Local browser tests':
-    /^(Local stack browser tests|Credential-free browser suite)/,
-  'criterion-coverage':
-    /^(checks|Local |Credential-free|Accessibility|Visual|Merge visual)/,
-  'CI result': /^/,
-};
+export const ROLL_UPS: Readonly<Record<string, RegExp>> = Object.freeze(
+  Object.fromEntries(PRODUCT_CI.rollUps),
+);
 
 export const isRollUp = (name: string) => Object.hasOwn(ROLL_UPS, name);
 
-/** Jobs whose end says nothing about the change. */
+/**
+ * Jobs whose end says nothing about the change: any `(advisory)` job, and the
+ * project's own (`product.ci.noVerdictJobs`).
+ */
 export const isNoVerdict = (name: string) =>
-  name === 'train-watch' || /\(advisory\)/i.test(name);
+  /\(advisory\)/i.test(name) ||
+  PRODUCT_CI.noVerdictJobs.some((pattern) => pattern.test(name));
 
 /** What Actions writes on a job it ends at its `timeout-minutes`. */
 export const AT_LIMIT = 'The job has exceeded the maximum execution time of ';

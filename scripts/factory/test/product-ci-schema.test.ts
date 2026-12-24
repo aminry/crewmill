@@ -1,11 +1,8 @@
-// `product.ci`: a project file may name its CI's job and step names before the
-// factory's readers use them, so the project can land its values first.
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+// `product.ci`: what a project file may name of its CI's jobs and steps, and
+// what the schema and the project file check refuse.
 import { expect, test } from 'vitest';
 import { parse } from 'yaml';
 import { validateProjectConfig } from '../project-file.ts';
-import { PRODUCT_CI } from '../project.ts';
 import { defaultProjectYaml } from './project-fixture.ts';
 
 const regex = (source: string) => ({ source, flags: '' });
@@ -56,19 +53,22 @@ test('a project file with a product.ci block validates, and one without it still
   const config = parse(defaultProjectYaml()) as {
     product: Record<string, unknown>;
   };
-  expect(config.product.ci).toBeUndefined();
+  delete config.product.ci;
   expect(() => validateProjectConfig(config, 'main')).not.toThrow();
 });
 
-test("the factory's CI readers do not read product.ci yet", () => {
-  // The example project names none, and the readers keep their own names
-  // until the change that switches them over.
-  expect(PRODUCT_CI.rollUps.size).toBe(0);
-  for (const file of ['ci-jobs.ts', 'queue-runs.ts', 'main-safety-github.ts'])
-    expect(
-      readFileSync(join(import.meta.dirname, '..', file), 'utf8'),
-      file,
-    ).not.toMatch(/PRODUCT_CI/);
+test('one job may propagate through two steps: the duplicate check keys on (job, step)', () => {
+  const queuePropagation = [
+    { job: 'coverage', step: 'Require every shard', producers: [regex('^a')] },
+    {
+      job: 'coverage',
+      step: 'Require every slow shard',
+      producers: [regex('^b')],
+    },
+  ];
+  expect(withCi({ queuePropagation })().product.ci).toEqual({
+    queuePropagation,
+  });
 });
 
 /** The fields that work only together, set apart from `laneSelector`. */
