@@ -10,7 +10,7 @@ Join an installation when the project should share the dashboard, provider accou
 Each project keeps its own desk, home, event log, roster, claims and checkout, and the installation runs the jobs once for each project in its priority order.
 
 Take an installation of its own when the project must share nothing: its own home, jobs, commands (`crewmill-<name>`, `crewmill-task-<name>`), dashboard and ports, and its own desk.
-See "Several installations on one Mac" in the [README](../README.md) for what an installation owns.
+See [Several installations on one Mac](installations.md#several-installations-on-one-mac) for what an installation owns.
 
 Either way, nothing is deleted when a project leaves: its home and event log stay on disk.
 

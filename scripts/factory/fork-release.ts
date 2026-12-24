@@ -3,8 +3,8 @@
 // with `crewmill fork-release`. Until then its contract status stays pending:
 // the fork waits, it does not skip. The release is a comment by the factory's
 // reviewer login, which no fork's author can post, and only the lead's session
-// posts it (the same trust boundary as a verdict, README "Outside
-// contributions").
+// posts it (the same trust boundary as a verdict, docs/contributing/landing.md,
+// "Outside contributions").
 import { parseArgs } from 'node:util';
 import { verdicts } from './factory-merge.ts';
 import type { Project } from './project-types.ts';
