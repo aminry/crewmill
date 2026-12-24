@@ -5,6 +5,7 @@ import {
   checksWait,
   missingRequired,
   requestedChecksOf,
+  unconfirmedChecks,
 } from '../check-request.ts';
 import type { SubjectState } from '../fold.ts';
 import { factoryPaths } from '../log.ts';
@@ -360,6 +361,28 @@ test('a gate job not created yet while its run is pending confirms the request b
   expect(completed.err.at(-1)).toContain(
     `required checks missing on head ${head}: Heavy suite, Browser suite`,
   );
+  // Another run on the head waits for an approval while the request's run
+  // completed without the gates: they are missing.
+  const unrelated = fixture({
+    checkRuns: [
+      ...completed.state.checkRuns,
+      {
+        id: 4,
+        name: 'Deploy preview',
+        status: 'waiting',
+        conclusion: null,
+        check_suite: { id: 11 },
+      },
+    ],
+    checkSuites: [
+      { id: 10, status: 'completed' },
+      { id: 11, status: 'in_progress' },
+    ],
+  });
+  expect(unrelated.ask()).toBe(1);
+  expect(unrelated.err.at(-1)).toContain(
+    `required checks missing on head ${head}: Heavy suite, Browser suite`,
+  );
   // With no cheap check named, a pending run does not stand in for the gates.
   const unnamed = fixture({
     checkRuns: pending.state.checkRuns,
@@ -461,6 +484,18 @@ test('requested checks stand by their newest run that ran', () => {
   expect(requestedChecksOf(inRun('IN_PROGRESS'), label)).toBe('pending');
   expect(requestedChecksOf(inRun('QUEUED'), label)).toBe('pending');
   expect(requestedChecksOf(inRun('COMPLETED'), label)).toBe('absent');
+  // Only the run holding the cheap check is the request's run: another run
+  // that stays pending, such as one waiting for an approval, does not count.
+  const beside = [
+    ...inRun('COMPLETED'),
+    { ...run('Deploy preview', null, 4), runStatus: 'IN_PROGRESS' },
+  ];
+  expect(requestedChecksOf(beside, label)).toBe('absent');
+  expect(unconfirmedChecks(beside, label)).toEqual([
+    'Heavy suite',
+    'Browser suite',
+  ]);
+  expect(unconfirmedChecks(inRun('IN_PROGRESS'), label)).toEqual([]);
   expect(
     requestedChecksOf(
       [

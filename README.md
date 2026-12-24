@@ -417,8 +417,8 @@ With `kind: label` the command removes the label if it is on and adds it again, 
 With `kind: dispatch` it dispatches the named workflow on the head branch with the inputs `sha` and `pr`.
 The command records the head it asked for in the factory's state and refuses a head already requested, unless a check never ran on it past the grace, when it asks again.
 It then waits up to `graceSeconds` for every `alsoRequired` and requested check to have a run on that head (a skipped or cancelled run does not count), and says which are missing if one never runs, or that it could not read them.
-A requested check with no run yet counts as running while a run on the head is still pending and an `alsoRequired` check ran on it: on GitHub Actions a final gate job with `needs:` gets its check run only once its upstream jobs finish, so the command confirms such a request by the `alsoRequired` check.
-Once every run on the head completed, a requested check that never appeared is missing.
+A requested check with no run yet counts as running while the run holding the `alsoRequired` check (its newest run that counts) is still pending: on GitHub Actions a final gate job with `needs:` gets its check run only once its upstream jobs finish, so the command confirms such a request by the `alsoRequired` check.
+Once that run completed, a requested check that never appeared is missing, whatever other run on the head is still pending.
 
 The factory reads how the requested checks stand from the check rollup it already reads for the pull request, with no extra request per tick: a requested head is read again with the existing batched refresh until its requested checks pass, and any head while they are pending, since a check run created or finished later moves no timestamp.
 

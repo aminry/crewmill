@@ -77,21 +77,20 @@ function latestRun(items: readonly CheckItem[], name: string) {
 }
 
 /**
- * Whether a requested check with no run on the head may still get one: a
- * run on the head is still pending, and a check named in `alsoRequired` ran
- * on the head, so the request's run exists. A final gate job with `needs:`
- * gets its check run only once its upstream jobs finish.
+ * Whether a requested check with no run on the head may still get one: the
+ * run holding the newest counted run of an `alsoRequired` check, the
+ * request's run, is still pending. A final gate job with `needs:` gets its
+ * check run only once its upstream jobs finish. Another run on the head that
+ * stays pending, such as one waiting for an approval, does not count.
  */
 function runPending(
   items: readonly CheckItem[],
   settings: CheckRequestSettings,
 ): boolean {
-  return (
-    items.some(
-      (item) =>
-        item.runStatus !== undefined && upper(item.runStatus) !== 'COMPLETED',
-    ) && (settings.alsoRequired ?? []).some((name) => latestRun(items, name))
-  );
+  return (settings.alsoRequired ?? []).some((name) => {
+    const status = latestRun(items, name)?.runStatus;
+    return status !== undefined && upper(status) !== 'COMPLETED';
+  });
 }
 
 /**

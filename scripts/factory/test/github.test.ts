@@ -4080,6 +4080,20 @@ test('a head whose requested checks passed with no request of its own is satisfi
     sha('a'),
   );
   expect(wait()).toBeNull();
+  // Another merge, no request: every job that exists finished while the
+  // gate's run is pending, and the gate then passes moving no timestamp.
+  pull.head = sha('d');
+  pull.updatedAt = '2026-12-01T10:15:00Z';
+  pull.checks = [{ ...job('Draft checks'), runStatus: 'IN_PROGRESS' }];
+  expect(pass()).toBe(true);
+  expect(current(paths).subjects['pr:604']!.fields.ci).toBe('success');
+  expect(wait()).toBe('not-requested');
+  pull.checks = [
+    { ...job('Draft checks'), runStatus: 'COMPLETED' },
+    { ...job('Heavy gate'), databaseId: 3, runStatus: 'COMPLETED' },
+  ];
+  expect(pass()).toBe(true);
+  expect(wait()).toBeNull();
   // A head whose gate is skipped, with no request: not requested.
   pull.head = sha('c');
   pull.updatedAt = '2026-12-01T10:20:00Z';
