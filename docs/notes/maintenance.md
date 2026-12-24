@@ -43,6 +43,12 @@ To time such a case under load, run it on the Mac as it is and record the load a
 When a test repeatedly inspects a project's log, keep one child process under that project's environment and run the real readers on each request.
 In issue #343, restarting Node for every inspection reloaded the same project configuration through Git and multiplied startup latency, while the event log and committed owner keys still needed to be read anew each time.
 
+## Take turns for whole suites rather than raise a time limit
+
+When two jobs of one installation can run the same whole test suite at once, make them take turns rather than lengthen a test's time limit.
+Two contract runs at once on a Mac at a load average near 55 took one contract test past its 30 second limit in both runs, while the same test took under 10 seconds alone (issue 21).
+Give the turn first to the run that blocks a landing, and let a run that can wait give up its pass rather than queue behind it.
+
 ## Keep the reason a child command failed
 
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.

@@ -201,6 +201,15 @@ function acquire(path: string, options: LockOptions): () => void {
   return () => release(path, self);
 }
 
+/**
+ * Take the lock at `path` and return its release, or throw LockBusyError when
+ * the deadline expires: for a holder that must let go of one lock while it
+ * keeps another (contract-runs.ts's turn).
+ */
+export function takeLock(path: string, options: LockOptions = {}): () => void {
+  return acquire(path, options);
+}
+
 /** Run `body` under the lock, or throw when the lock deadline expires. */
 export function withLock<T>(
   path: string,
