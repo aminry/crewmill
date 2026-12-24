@@ -416,11 +416,24 @@ function refuseSecrets(
   changes: readonly Change[],
   answering: Answering,
 ) {
-  const text = JSON.stringify(changes);
-  const leaked = Object.entries(answering.secrets).filter(
-    ([, value]) =>
-      typeof value === 'string' && value.length >= 4 && text.includes(value),
-  );
+  // Every string of every change, keys too, and the escaped JSON a preview
+  // of a body prints: a secret with a quote or a backslash is found in both.
+  const texts: string[] = [JSON.stringify(changes)];
+  const walk = (value: unknown) => {
+    if (typeof value === 'string') texts.push(value);
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object')
+      for (const [key, item] of Object.entries(value)) {
+        texts.push(key);
+        walk(item);
+      }
+  };
+  walk(changes);
+  const leaked = Object.entries(answering.secrets).filter(([, value]) => {
+    if (typeof value !== 'string' || value.length < 4) return false;
+    const escaped = JSON.stringify(value).slice(1, -1);
+    return texts.some((text) => text.includes(value) || text.includes(escaped));
+  });
   if (leaked.length)
     throw new SetupStop(
       `setup: step ${step.id} planned a change that holds the secret answer to ${leaked.map(([id]) => id).join(', ')}; nothing was changed`,
@@ -521,7 +534,9 @@ async function setupRun(
       if (!options.yes) {
         if (!io.interactive)
           throw new SetupStop(
-            `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
+            options.answersFile
+              ? `setup: step ${step.id} has changes to make: a run from an answers file makes them only with --yes`
+              : `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
             2,
           );
         if (!(await io.confirm(`Make these ${changes.length} changes?`)))

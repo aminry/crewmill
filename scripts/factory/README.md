@@ -896,6 +896,8 @@ The dashboard labels answers recorded by the desk as relayed and unverified.
 Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
 Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
 `detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl` and `security` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd or the keychain.
+Any other program runs there only to print its version, unless `readsOnly` names it as one that only reports, and git runs without its optional locks.
+The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has.
 A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments, or a `manual` change a person makes.
 The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
 After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.

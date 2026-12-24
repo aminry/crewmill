@@ -488,6 +488,13 @@ describe('apply makes only what plan returned', () => {
     const script = harness([fileStep(path, 'x\n')], { home });
     expect(await runSetup(script.deps, options())).toBe(2);
     expect(script.err[0]).toMatch(/has changes to make: run again with --yes/);
+    const fromFile = harness([fileStep(path, 'x\n')], { home });
+    expect(
+      await runSetup(fromFile.deps, options({ answersFile: 'setup.yml' })),
+    ).toBe(2);
+    expect(fromFile.err).toEqual([
+      'setup: step files has changes to make: a run from an answers file makes them only with --yes',
+    ]);
     expect(existsSync(path)).toBe(false);
   });
 
@@ -495,12 +502,12 @@ describe('apply makes only what plan returned', () => {
     for (const step of SETUP_STEPS) {
       const home = testTempDir(`setup-conformance-${step.id}-`);
       const performed: Change[] = [];
-      const writes: string[] = [];
+      const writes: string[][] = [];
       const context: SetupContext = {
         home,
         env: { FACTORY_HOME: home },
         run: (command, args) => {
-          writes.push([command, ...args].join(' '));
+          writes.push([command, ...args]);
           return ok;
         },
         perform: async (change) => {
@@ -521,8 +528,9 @@ describe('apply makes only what plan returned', () => {
       const applied = await step.apply(structuredClone(planned), context);
       expect(performed).toEqual(planned);
       expect(applied.changes).toEqual(planned);
+      // The same rule as the read-only runner, on every command the step ran.
       expect(
-        writes.filter((line) => /--method (POST|PUT|PATCH|DELETE)/.test(line)),
+        writes.filter((call) => !readsOnly(call[0]!, call.slice(1))),
       ).toEqual([]);
     }
   });
@@ -595,6 +603,42 @@ describe('answers and the setup state', () => {
     expect([...h.out, ...h.err].join('\n')).not.toContain('hunter2');
     expect(h.ran).toEqual([]);
   });
+
+  test.each(['ab\\cd-token', 'ab"cd-token', 'ab\ncd-token'])(
+    'finds the secret %j in a change however JSON escapes it',
+    async (token) => {
+      const home = testTempDir('setup-escaped-');
+      const leaky: SetupStep = {
+        ...askingStep(join(home, 'a')),
+        plan: (_detected, answers) => [
+          {
+            kind: 'file',
+            summary: 'the settings',
+            path: join(home, 'a'),
+            content: `token: ${String(answers.token)}\n`,
+          },
+          {
+            kind: 'github',
+            summary: 'a variable',
+            method: 'POST',
+            path: 'repos/acme/shop/actions/variables',
+            body: { name: 'X', value: String(answers.token) },
+          },
+        ],
+      };
+      const h = harness([leaky], {
+        home,
+        interactive: true,
+        typed: ['', '', token],
+      });
+      expect(await runSetup(h.deps, options({ yes: true }))).toBe(1);
+      expect(h.err).toEqual([
+        'setup: step asking planned a change that holds the secret answer to token; nothing was changed',
+      ]);
+      expect(existsSync(join(home, 'a'))).toBe(false);
+      expect(h.out.join('\n')).not.toContain('cd-token');
+    },
+  );
 
   test('re-asks a typed answer the question does not take', async () => {
     const home = testTempDir('setup-retype-');
@@ -914,7 +958,38 @@ describe('the read-only phases and the change guards', () => {
     ['security', ['find-generic-password', '-s', 'crewmill'], true],
     ['security', ['find-generic-password', '-s', 'crewmill', '-w'], false],
     ['security', ['add-generic-password', '-s', 'crewmill'], false],
+    ['gh', ['api', '-XPOST', 'repos/o/r/labels'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--field=name=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--raw-field=name=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '-fname=x'], false],
+    ['gh', ['api', 'repos/o/r/labels', '--input=body.json'], false],
+    ['gh', ['api', 'graphql', '--raw-field=query=mutation{x}'], false],
+    [
+      'gh',
+      ['api', '-X', 'GET', 'graphql', '-f', 'query={viewer{login}}'],
+      false,
+    ],
+    ['gh', ['api', '-XGET', 'search/issues', '-f', 'q=repo:o/r'], true],
+    ['gh', ['auth', 'status', '--show-token'], false],
+    ['gh', ['auth', 'status', '-t'], false],
+    ['gh', ['--version'], true],
+    ['git', ['symbolic-ref', '--delete', 'refs/remotes/origin/HEAD'], false],
+    ['git', ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'], true],
+    ['git', ['diff', '--output=/tmp/x'], false],
+    ['git', ['log', '--output', '/tmp/x'], false],
+    ['git', ['diff', '--ext-diff'], false],
+    ['git', ['config', '--get', 'a.b', '--add'], false],
+    ['git', ['remote', '-v'], true],
+    ['git', ['remote', 'set-url', 'origin', 'x'], false],
+    ['git', ['--version'], true],
+    ['security', ['list-keychains', '-d', 'user'], true],
+    ['security', ['list-keychains', '-d', 'user', '-s', 'x.keychain'], false],
+    ['security', ['delete-generic-password', '-s', 'crewmill'], false],
     ['node', ['--version'], true],
+    ['node', ['-e', 'require("fs").rmSync("/x")'], false],
+    ['curl', ['-X', 'POST', 'https://example.test'], false],
+    ['rm', ['-rf', '/tmp/x'], false],
+    ['sw_vers', ['-productVersion'], true],
   ] as const)('%s %j reads only: %s', (command, args, reads) => {
     expect(readsOnly(command, args)).toBe(reads);
     const run = readOnlyRunner(() => ok, 'state detect');
@@ -923,6 +998,20 @@ describe('the read-only phases and the change guards', () => {
       expect(() => run(command, [...args])).toThrow(
         /^setup: state detect is read-only: refused /,
       );
+  });
+
+  test('runs git without its optional locks', () => {
+    const seen: (NodeJS.ProcessEnv | undefined)[] = [];
+    const run = readOnlyRunner((_command, _args, runOptions) => {
+      seen.push(runOptions?.env);
+      return ok;
+    }, 'state verify');
+    run('git', ['status', '--porcelain'], { env: { PATH: '/bin' } });
+    run('gh', ['api', 'repos/o/r'], { env: { PATH: '/bin' } });
+    expect(seen).toEqual([
+      { PATH: '/bin', GIT_OPTIONAL_LOCKS: '0' },
+      { PATH: '/bin' },
+    ]);
   });
 
   test('refuses a GitHub path or a command that reads as an option', async () => {

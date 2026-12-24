@@ -55,8 +55,9 @@ export interface Question {
   reason?: string;
   /**
    * A key or token: asked at a hidden prompt, never read from an answers file
-   * and never written to the setup state. The step stores it in the keychain
-   * through a planned change.
+   * and never written to the setup state. No change may hold its value, since a
+   * preview prints every field: the first step that stores one adds a change
+   * kind that names the secret by question ID and is previewed without it.
    */
   secret?: boolean;
   /** A reason the value is refused, or undefined when it is acceptable. */

@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { ghWrites } from '../public-text.ts';
+import { ghApiArgs, ghWrites } from '../public-text.ts';
 import type { Runner } from '../runner.ts';
 import type { Change } from './step.ts';
 
@@ -273,9 +273,20 @@ const GH_READS: Readonly<Record<string, readonly string[]>> = {
   workflow: ['list', 'view'],
 };
 
-/** `git` subcommands that only read, whatever their arguments. */
+function ghReads(args: readonly string[]) {
+  const [group, verb] = args;
+  if (group === 'api')
+    // A GraphQL call can be a mutation whatever its method.
+    return !ghWrites(args) && !ghApiArgs(args).positional.includes('graphql');
+  if (group === '--version' || group === 'version') return args.length === 1;
+  // `auth status --show-token` prints the token.
+  if (group === 'auth' && args.some((arg) => /^(-t|--show-token)/.test(arg)))
+    return false;
+  return (GH_READS[group ?? ''] ?? []).includes(verb ?? '');
+}
+
+/** `git` subcommands that only read, given no option that writes a file. */
 const GIT_READS = new Set([
-  '--version',
   'cat-file',
   'describe',
   'diff',
@@ -288,7 +299,6 @@ const GIT_READS = new Set([
   'rev-parse',
   'show',
   'status',
-  'version',
 ]);
 
 /** A git command line without its leading `-C <dir>` and `-c <key=value>`. */
@@ -301,51 +311,95 @@ function gitSubcommand(args: readonly string[]) {
 function gitReads(args: readonly string[]) {
   const [sub, ...rest] = gitSubcommand(args);
   if (sub === undefined) return false;
+  if (sub === '--version' || sub === 'version') return rest.length === 0;
+  // `--output=<file>` writes the diff or log to a file; an external diff or
+  // text conversion runs a program.
+  if (rest.some((arg) => /^--(output|ext-diff|textconv)/.test(arg)))
+    return false;
   if (GIT_READS.has(sub)) return true;
+  const options = rest.filter((arg) => arg.startsWith('-'));
   const positional = rest.filter((arg) => !arg.startsWith('-'));
+  const only = (allowed: readonly string[]) =>
+    options.every((option) => allowed.includes(option));
   switch (sub) {
     case 'config':
-      return rest.some((arg) =>
-        ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(arg),
+      return (
+        options.some((arg) =>
+          ['--get', '--get-all', '--get-regexp', '--list', '-l'].includes(arg),
+        ) &&
+        only([
+          '--get',
+          '--get-all',
+          '--get-regexp',
+          '--list',
+          '-l',
+          '--local',
+          '--global',
+          '--null',
+          '-z',
+          '--show-origin',
+        ])
       );
     case 'remote':
       return (
-        positional.length === 0 ||
-        (positional[0] === 'get-url' && positional.length === 2) ||
-        (positional[0] === 'show' && rest.includes('-n'))
+        (positional.length === 0 && only(['-v', '--verbose'])) ||
+        (positional[0] === 'get-url' &&
+          positional.length === 2 &&
+          only(['--push', '--all']))
       );
     case 'symbolic-ref':
-      // With a second name it would point the first at it.
-      return positional.length === 1 && !rest.includes('-d');
+      // A second name points the first at it, and --delete removes it.
+      return positional.length === 1 && only(['-q', '--quiet', '--short']);
     case 'worktree':
-      return positional[0] === 'list';
+      return positional[0] === 'list' && only(['--porcelain', '-v', '-z']);
     case 'branch':
       return (
         positional.length === 0 &&
-        rest.every((arg) =>
-          ['--list', '-a', '-r', '--show-current', '-v', '-vv'].includes(arg),
-        )
+        only(['--list', '-a', '-r', '--show-current', '-v', '-vv'])
       );
     default:
       return false;
   }
 }
 
+function securityReads(args: readonly string[]) {
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case 'find-generic-password':
+    case 'find-internet-password':
+      // -w and -g print the password itself.
+      return !rest.some((arg) => /^-[a-zA-Z]*[wg]/.test(arg));
+    case 'list-keychains':
+      // -s sets the search list.
+      return (
+        rest.length === 0 ||
+        (rest.length === 2 &&
+          rest[0] === '-d' &&
+          ['user', 'system', 'common', 'dynamic'].includes(rest[1]!))
+      );
+    case 'show-keychain-info':
+      return rest.length <= 1;
+    default:
+      return false;
+  }
+}
+
+/** Programs a probe may run with any arguments: each only reports. */
+const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
+
 /**
- * Whether a read-only phase may run a command. The tools that change what is
- * shared beyond this process (GitHub, the refs every worktree shares, launchd
- * and the keychain) run only in the forms listed here, so a probe may read
- * them and nothing else; any other command is a step's own probe (`node
- * --version`), which the plan's review keeps read-only.
+ * Whether a read-only phase may run a command. `gh`, `git`, `launchctl` and
+ * `security`, which change what is shared beyond this process (GitHub, the
+ * refs every worktree shares, launchd and the keychain), run only in the forms
+ * listed here. Any other program runs only to report its version, or when it
+ * only ever reports (REPORTERS). A step that needs another probe adds its form
+ * here, where review sees it. The state step's owner-key read fetches the
+ * factory checkout's origin/main outside this runner, as the doctor always has.
  */
 export function readsOnly(command: string, args: readonly string[]) {
   switch (command) {
-    case 'gh': {
-      const [group, verb] = args;
-      if (group === 'api') return !ghWrites(args);
-      if (group === '--version' || group === 'version') return true;
-      return (GH_READS[group ?? ''] ?? []).includes(verb ?? '');
-    }
+    case 'gh':
+      return ghReads(args);
     case 'git':
       return gitReads(args);
     case 'launchctl':
@@ -353,26 +407,31 @@ export function readsOnly(command: string, args: readonly string[]) {
         args[0] ?? '',
       );
     case 'security':
-      // Without -w or -g, a find prints a password's attributes, not the password.
-      return (
-        (['find-generic-password', 'find-internet-password'].includes(
-          args[0] ?? '',
-        ) &&
-          !args.some((arg) => /^-[a-zA-Z]*[wg]/.test(arg))) ||
-        ['list-keychains', 'show-keychain-info'].includes(args[0] ?? '')
-      );
+      return securityReads(args);
     default:
-      return true;
+      return (
+        REPORTERS.has(command) ||
+        (args.length === 1 &&
+          ['--version', '-v', '-V', 'version'].includes(args[0]!))
+      );
   }
 }
 
-/** A runner that refuses every command `readsOnly` does not take. */
+/**
+ * A runner that refuses every command `readsOnly` does not take. Git runs
+ * without its optional locks, so a `git status` never takes `index.lock` in
+ * a checkout a job is using.
+ */
 export function readOnlyRunner(run: Runner, phase: string): Runner {
   return (command, args, options) => {
     if (!readsOnly(command, args))
       throw new Error(
         `setup: ${phase} is read-only: refused ${shellLine(command, args.slice(0, 4))}`,
       );
-    return run(command, args, options);
+    if (command !== 'git') return run(command, args, options);
+    return run(command, args, {
+      ...options,
+      env: { ...(options?.env ?? process.env), GIT_OPTIONAL_LOCKS: '0' },
+    });
   };
 }
