@@ -1226,6 +1226,7 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     default: ['g6'],
     delta: { g5: false },
     defaultRisk: ['g6'],
+    declarationPaths: ['budgets/changes/*.json'],
     classes: [
       {
         name: 'settings',
@@ -1310,6 +1311,8 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
         settingsRisk: REVIEW_POLICY.riskFor('g6', '.factory/project.yml') !== undefined,
         codeRisk: REVIEW_POLICY.riskFor('g6', 'scripts/factory/a.ts') !== undefined,
         unmatchedRisk: REVIEW_POLICY.riskFor('g6', 'package.json') !== undefined,
+        declaration: REVIEW_POLICY.isDeclarationPath('budgets/changes/pr-7.json'),
+        undeclared: REVIEW_POLICY.isDeclarationPath('budgets/bundle.json'),
       }));
     `,
   ]);
@@ -1331,6 +1334,8 @@ test('urgentFastStart, watchRoutes and reviewPolicy apply, persist to next proce
     settingsRisk: true,
     codeRisk: false,
     unmatchedRisk: true,
+    declaration: true,
+    undeclared: false,
   });
 
   // Reset single watch route kind, then reset all three overrides via null.
@@ -1412,6 +1417,22 @@ test.each([
       maxRounds: 2,
       default: ['g6'],
       defaultRisk: ['g7'],
+      classes: [],
+    },
+  },
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      declarationPaths: ['**'],
+      classes: [],
+    },
+  },
+  {
+    reviewPolicy: {
+      maxRounds: 2,
+      default: ['g6'],
+      declarationPaths: ['../budgets/*.json'],
       classes: [],
     },
   },

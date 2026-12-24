@@ -4,9 +4,11 @@ import { dirname, join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
-import { G6_APPROVAL } from '../project.ts';
+import { G6_APPROVAL, PRODUCT_REPO } from '../project.ts';
 import { fetchedDeltaReader, type OwnChange } from '../review-delta.ts';
 import { decideScope } from '../review-scope.ts';
+import { tierOfDelta } from '../review-tier-read.ts';
+import { classifyFiles, parseGitDiff } from '../review-tier.ts';
 import type { ReviewComment } from '../review-facts.ts';
 
 const REPO = 'acme/crewmill';
@@ -110,7 +112,7 @@ const approval = (head: string): ReviewComment[] => [
   },
 ];
 
-const policy = compiledReviewPolicy({
+const review = {
   g6Approval: G6_APPROVAL,
   roles: {
     g5: { label: 'reviewer', header: '### G5 review of #{number} at {head}' },
@@ -138,7 +140,8 @@ const policy = compiledReviewPolicy({
       },
     ],
   },
-});
+};
+const policy = compiledReviewPolicy(review);
 
 describe('the change since an approved head, read with git', () => {
   test('a base merge that brings in more files than GitHub compares, with no change of the pull request own, is an empty delta review', () => {
@@ -317,5 +320,122 @@ describe('the change since an approved head, read with git', () => {
     expect(fetchedDeltaReader({ scratch: taken })(REPO, heads)).toEqual({
       problem: 'the scratch root could not be opened',
     });
+  });
+});
+
+describe('the tier of a delta review, from the change since the approved head', () => {
+  const LIMIT_REASON =
+    'assertions weakened: a tolerance, threshold, retries, budget or cap line changed in 1 file';
+  test('a delta with no limit change, on a pull request whose earlier head changed one, is light while the whole pull request stays deep', () => {
+    const p = project();
+    p.on('pr');
+    const from = p.commit(
+      { 'scripts/budgets/caps.json': '{\n  "aggregate": 98433\n}\n' },
+      'Declare a cap',
+    );
+    p.on('main');
+    p.commit({ 'base/new.ts': 'from the base\n' }, 'Base');
+    p.mergeMain();
+    const head = p.commit(
+      { 'scripts/a.ts': 'one\nmine again\nthree\n' },
+      'Fix',
+    );
+    p.push('main', 'pr');
+    const delta = p.reader()(REPO, { from, head, base: main(p) });
+    expect(delta).toMatchObject({ paths: ['scripts/a.ts'] });
+    const whole = parseGitDiff(p.git('diff', '-M', `${main(p)}...${head}`));
+    expect(classifyFiles(whole, false, policy.isDeclarationPath)).toEqual({
+      tier: 3,
+      reasons: [LIMIT_REASON],
+    });
+    expect(
+      tierOfDelta(REPO, delta as OwnChange, from, head, [], policy),
+    ).toEqual({
+      tier: 1,
+      reasons: ['2 changed lines in 1 files, nothing guarded'],
+      head,
+      from,
+    });
+    // A label that asks for G6 makes a delta deep, as it does any change.
+    expect(
+      tierOfDelta(REPO, delta as OwnChange, from, head, ['needs-g6'], policy)
+        ?.tier,
+    ).toBe(3);
+  });
+
+  test('a delta that edits the limit line is deep, and one whose diff was not read gives no tier of its own', () => {
+    const p = project();
+    p.on('pr');
+    const from = p.commit(
+      { 'scripts/budgets/caps.json': '{\n  "aggregate": 98433\n}\n' },
+      'Declare a cap',
+    );
+    const head = p.commit(
+      { 'scripts/budgets/caps.json': '{\n  "aggregate": 120000\n}\n' },
+      'Raise the cap',
+    );
+    p.push('main', 'pr');
+    const delta = p.reader()(REPO, { from, head, base: main(p) }) as OwnChange;
+    expect(tierOfDelta(REPO, delta, from, head, [], policy)).toEqual({
+      tier: 3,
+      reasons: [LIMIT_REASON],
+      head,
+      from,
+    });
+    expect(
+      tierOfDelta(REPO, { ...delta, diff: undefined }, from, head, [], policy),
+    ).toBeUndefined();
+    // Nor does a diff that names a file the delta's paths do not.
+    expect(
+      tierOfDelta(REPO, { ...delta, paths: [] }, from, head, [], policy),
+    ).toBeUndefined();
+  });
+
+  test('a guarded path in the delta makes it deep', () => {
+    const p = project();
+    p.on('pr');
+    const head = p.commit(
+      { 'scripts/a.ts': 'one\nmine again\nthree\n' },
+      'Fix',
+    );
+    p.push('main', 'pr');
+    const delta = p.reader()(REPO, {
+      from: p.approved,
+      head,
+      base: main(p),
+    }) as OwnChange;
+    const guarded = compiledReviewPolicy({
+      ...review,
+      policy: { ...review.policy, default: ['g5', 'g6'], classes: [] },
+    });
+    expect(tierOfDelta(REPO, delta, p.approved, head, [], guarded)).toEqual({
+      tier: 3,
+      reasons: ['guarded, protected, CI or migration path'],
+      head,
+      from: p.approved,
+    });
+    // A product's guarded-paths hook that fails guards too, under the legacy
+    // rule, rather than failing the request or the session start.
+    const legacy = compiledReviewPolicy({ ...review, policy: undefined });
+    const hook = (files: string[], at?: string) => {
+      expect(files).toEqual(['scripts/a.ts']);
+      expect(at).toBeUndefined();
+      throw new Error('Invalid project review-path verdict');
+    };
+    expect(
+      tierOfDelta(PRODUCT_REPO, delta, p.approved, head, [], legacy, hook)
+        ?.reasons,
+    ).toEqual(['guarded, protected, CI or migration path']);
+    expect(
+      tierOfDelta(
+        PRODUCT_REPO,
+        delta,
+        p.approved,
+        head,
+        [],
+        legacy,
+        () => false,
+      )?.tier,
+    ).toBe(1);
   });
 });

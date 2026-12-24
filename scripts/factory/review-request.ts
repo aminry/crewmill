@@ -57,7 +57,7 @@ import {
   scopeText,
   type ReviewScope,
 } from './review-scope.ts';
-import { tierForHead } from './review-tier-read.ts';
+import { tierForHead, tierOfDelta } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
@@ -1230,8 +1230,10 @@ export function requestReview(args: string[], deps: RequestDeps): number {
         enabled &&
         (again !== undefined ||
           !standingRequest(readAllReviews(deps.paths), target, true));
-      const stored = made ? tierOnce() : undefined;
       const scope = made ? scopeOf(gate) : undefined;
+      // A delta review's tier is its delta's; a full review's, or a delta's
+      // whose diff could not be read, is the whole pull request's.
+      const stored = made ? (deltaTier(scope) ?? tierOnce()) : undefined;
       return {
         ...target,
         ...(stored ? { tier: stored } : {}),
@@ -1250,6 +1252,24 @@ export function requestReview(args: string[], deps: RequestDeps): number {
           reviewerLogin(repo),
           { fork: forkHead(repo, pull), delta },
         );
+      } catch {
+        return undefined;
+      }
+    };
+    const deltaTier = (scope: ReviewScope | undefined) => {
+      const base = pull.base?.sha;
+      if (scope?.kind !== 'delta' || !base) return undefined;
+      try {
+        const change = delta(repo, { from: scope.from, head, base });
+        return 'problem' in change
+          ? undefined
+          : tierOfDelta(
+              repo,
+              change,
+              scope.from,
+              head,
+              (pull.labels ?? []).flatMap(({ name }) => (name ? [name] : [])),
+            );
       } catch {
         return undefined;
       }

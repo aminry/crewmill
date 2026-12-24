@@ -251,6 +251,14 @@ export interface ReviewPolicy {
   delta?: Record<string, boolean>;
   /** The gates for which a path no class matches is a risk tier (see `ReviewPolicyClass.risk`). */
   defaultRisk?: string[];
+  /**
+   * Glob patterns of paths whose files are per-change declarations, which a
+   * pull request adds as its own (for example a budget it declares for the
+   * project's own checks to police). The review tier's limit rule judges such
+   * a file by what it changes in existing limits: a new declaration is not a
+   * weakened limit, while an edited or removed limit line still is.
+   */
+  declarationPaths?: string[];
 }
 
 /** Effective per-role review session limits, editable by the lead. */
