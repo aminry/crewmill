@@ -1019,6 +1019,9 @@ export function tickReviews(deps: Deps) {
           : undefined;
 
       const noRoom: Reviewer[] = [];
+      // The roles whose queued reviews wait on a full set of slots, so the
+      // queued-review notice reads the wait as this pass saw it.
+      const full: Reviewer[] = [];
       const atInstallationCap: Reviewer[] = [];
       let installationCap: InstallationCapWait | undefined;
       let launchLockUnavailable = false;
@@ -1035,7 +1038,11 @@ export function tickReviews(deps: Deps) {
         const queued = currentRows.filter(
           (row) => row.reviewer === reviewer && row.status === 'queued',
         );
-        if (remaining <= 0 || !queued.length) continue;
+        if (!queued.length) continue;
+        if (remaining <= 0) {
+          full.push(reviewer);
+          continue;
+        }
         const preBlocked = installationBlocked(
           liveListed,
           currentRows,
@@ -1125,11 +1132,14 @@ export function tickReviews(deps: Deps) {
           // in one pass); a superseded row used none.
           if (failed || occupiesSlot(review)) slots -= 1;
         }
+        if (slots <= 0 && due.some((review) => review.status === 'queued'))
+          full.push(reviewer);
       }
       step('save dispatch', () =>
         writeDispatch(deps.paths, {
           ...baseDispatch(),
           noRoom,
+          ...(full.length ? { full } : {}),
           ...(atInstallationCap.length && installationCap
             ? { atInstallationCap, installationCap }
             : {}),

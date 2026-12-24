@@ -81,6 +81,7 @@ For a product's G6, a path its `guarded-paths` hook guards (under the legacy rul
 Each review row records a review tier in shadow mode ([review tiers](scripts/factory/README.md#review-tiers-shadow-mode)): a full review's is judged on the whole pull request, and a delta review's on the delta's own files and lines, so a pull request that changed a limit once keeps no deep tier on every later delta.
 A project whose pull requests each add their own declaration file (for example a per-change budget its own checks police) can name those paths with `review.policy.declarationPaths` (glob patterns such as `budgets/changes/*.json`): the tier's limit rule then counts a file there only by the lines it removes, so a new declaration is not a weakened limit, while editing or removing an existing limit line still is.
 Without the setting the limit rule is unchanged.
+A request that stays queued past `notices.reviewQueuedMin` minutes (default 60) is reported to the lead with why it waits (its gate's slots, the installation's session cap or no account with room) and how long it has waited, once per reason ([a review that stays queued](scripts/factory/README.md#a-review-that-stays-queued)).
 
 ### Landing
 
@@ -288,6 +289,8 @@ Set an individual `queueGate` field to `null` to restore its default, or set `"q
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.
 Set an individual `mainSafety` field to `null` to restore its default, or set `"mainSafety": null` to restore all main safety-net defaults.
 A project can also supply defaults under `mainSafety` in `.factory/project.yml`.
+The patch also accepts `"notices"` for the lead-notice settings a project can also supply under `notices` in `.factory/project.yml`, such as `"reviewQueuedMin"`, the minutes a review request may stay queued before the lead is told why (an integer from 0 to 1440, default 60, where 0 turns the notice off).
+Set an individual `notices` field to `null` to restore its default, or set `"notices": null` to restore all notice defaults.
 The patch also accepts `"reviewSessions"` to override the per-role review session limit (default 6 per role), with `"maxPerRole"` for the shared limit and optional `"g5"` and `"g6"` overrides (each an integer from 1 to 99, for example `{"reviewSessions":{"g5":10,"g6":8}}`).
 A per-role limit (`g5` or `g6`) takes precedence over `maxPerRole`, whether it comes from `.factory/project.yml` or `crewmill config apply`.
 Set an individual `reviewSessions` field to `null` to restore its default, or set `"reviewSessions": null` to restore all review session defaults.

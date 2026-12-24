@@ -90,6 +90,11 @@
         },
         "measurementSelfPost": {
           "type": "boolean"
+        },
+        "reviewQueuedMin": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1440
         }
       }
     },

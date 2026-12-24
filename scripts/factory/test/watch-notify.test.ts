@@ -299,6 +299,7 @@ test('only the kinds in the table are ever sent', () => {
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
     'review-waiting': 'reviewer',
+    'review-queued': 'lead',
     escalate: 'lead',
     'review-self-check': 'owner',
     'train-green-unmerged': 'owner',
