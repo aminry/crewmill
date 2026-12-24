@@ -41,7 +41,7 @@ export function createTempDirs() {
   function make(prefix: string, parent: string): string {
     if (!currentTest)
       throw new Error(
-        'testTempDir needs scripts/testing/temp-dir-setup.ts in setupFiles',
+        'Test temp folders need scripts/testing/temp-dir-setup.ts in setupFiles',
       );
     return mkdtempSync(join(parent, prefix));
   }
@@ -91,8 +91,8 @@ export function createTempDirs() {
       hooks.beforeEach(({ task, onTestFinished }) =>
         onTestFinished(() => removeTestDirs(task)),
       );
-      // What a test's own removal did not take, such as the folders of a test
-      // skipped from inside, goes with the file's.
+      // A defence: what a test's own removal did not take, such as folders made
+      // after its end hook ran, goes with the file's.
       hooks.afterAll(() => {
         const dirs = [...ofFile.splice(0), ...[...ofTest.values()].flat()];
         ofTest.clear();

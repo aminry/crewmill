@@ -146,19 +146,19 @@ describe('a file of many tests', () => {
     const parent = testTempDir('temp-dir-kept-');
     const file = fakeFile();
     const outside = file.testTempDir('outside-', parent);
-    let skipped = '';
-    file.test(() => (skipped = file.testTempDir('skipped-', parent)), {
+    let missed = '';
+    file.test(() => (missed = file.testTempDir('missed-', parent)), {
       finishes: false,
     });
     let after = '';
     file.test(() => (after = file.testTempDir('after-', parent)));
-    expect([outside, skipped, after].map(existsSync)).toEqual([
+    expect([outside, missed, after].map(existsSync)).toEqual([
       true,
       true,
       false,
     ]);
     file.end();
-    expect([outside, skipped].map(existsSync)).toEqual([false, false]);
+    expect([outside, missed].map(existsSync)).toEqual([false, false]);
   });
 
   test('refuses a folder before the setup file registered the removal', () => {
