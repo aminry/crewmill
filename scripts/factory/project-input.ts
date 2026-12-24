@@ -21,8 +21,7 @@ const WITHOUT_COMMAND: Readonly<Record<Input, unknown>> = {
 
 /** Read JSON from the project's declared command in its trusted checkout. */
 function readInput<T>(input: Input, args: string[] = []): T {
-  if (!PRODUCT.inputScript)
-    return structuredClone(WITHOUT_COMMAND[input]) as T;
+  if (!PRODUCT.inputScript) return structuredClone(WITHOUT_COMMAND[input]) as T;
   const script = productPath(PRODUCT.inputScript);
   const result = spawnSync(
     process.execPath,
