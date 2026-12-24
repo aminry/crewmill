@@ -391,24 +391,32 @@ export default {
       (all || rest.includes('--push')) &&
       (!onlySet || onlySet.has(RUNNER_POOL_WAIT_KIND))
     ) {
-      const mover = readMoverFile(paths).file;
-      const pools = runnerPoolWatch({
-        run: realRunner,
-        repo: PRODUCT.repo,
-        state,
-        now,
-        limits: {
-          defaultMin: NOTICE_SETTINGS.runnerPoolWaitMin,
-          byLabel: NOTICE_SETTINGS.runnerPoolWaitMinByLabel,
-        },
-        headSince: (number, head) =>
-          mover.prs[number]?.head === head
-            ? mover.prs[number]!.headSince
-            : undefined,
-        root: notify ? paths.root : undefined,
-      });
-      lines.push(...pools.lines);
-      if (pools.incomplete) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+      try {
+        const mover = readMoverFile(paths).file;
+        const pools = runnerPoolWatch({
+          run: realRunner,
+          repo: PRODUCT.repo,
+          state,
+          now,
+          limits: {
+            defaultMin: NOTICE_SETTINGS.runnerPoolWaitMin,
+            byLabel: NOTICE_SETTINGS.runnerPoolWaitMinByLabel,
+          },
+          headSince: (number, head) =>
+            mover.prs[number]?.head === head
+              ? mover.prs[number]!.headSince
+              : undefined,
+          root: notify ? paths.root : undefined,
+        });
+        lines.push(...pools.lines);
+        if (pools.incomplete) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+      } catch (error) {
+        // The other probes go on; open capacity lines are kept.
+        preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+        process.stderr.write(
+          `The runner pool probe failed: ${String(error).split('\n')[0]}\n`,
+        );
+      }
     }
     // Final reviews queued past the project's notice threshold, from the
     // review queue and its last dispatch pass: no GitHub call. Only the
