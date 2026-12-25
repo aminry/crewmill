@@ -9,7 +9,11 @@
 // with a marker naming the goal and the task key, so a second run finds what
 // the first filed (also an issue whose create answer was lost, or that was not
 // attached to the goal) and files only what is missing.
-import type { Task, TaskStore } from '../task-store/store.ts';
+import {
+  TaskAttachError,
+  type Task,
+  type TaskStore,
+} from '../task-store/store.ts';
 import { designProblem, readGoal, readRecords } from './approve.ts';
 import { readDesign, type DesignCheck, type DesignReadDeps } from './goal.ts';
 import { MAX_GOAL_MEMBERS } from './close.ts';
@@ -337,6 +341,9 @@ export function fileGoal(deps: FileDeps, id: string): number {
       );
     deps.out(`#${issue.id} ${task.key}: put under goal #${id}`);
   }
+  // Filed issues the store could not put under the goal: each is the task
+  // (its dependents name it), so it is linked by its number, never filed again.
+  const unlinked: { task: PlanTask; issue: Task }[] = [];
   for (const task of missing) {
     let created: Task;
     try {
@@ -353,14 +360,40 @@ export function fileGoal(deps: FileDeps, id: string): number {
         parentId: id,
       });
     } catch (error) {
-      // A create whose answer was lost, or whose attach failed, left an issue
-      // with the marker: the next run finds it rather than filing it again.
+      if (error instanceof TaskAttachError) {
+        ids.set(task.key, error.task.id);
+        unlinked.push({ task, issue: error.task });
+        deps.out(
+          `filed #${error.task.id} ${task.key}: ${task.title} (not under goal #${id} yet: ${error.message.split('\n')[0]})`,
+        );
+        continue;
+      }
+      // A create whose answer was lost left an issue with the marker: the
+      // next run finds it rather than filing it again.
       return fail(
         `${task.key} could not be filed: ${(error as Error).message.split('\n')[0]}; run the same command again, which files only what is missing`,
       );
     }
     ids.set(task.key, created.id);
     deps.out(`filed #${created.id} ${task.key}: ${task.title}`);
+  }
+  const stillUnlinked = unlinked.filter(({ task, issue }) => {
+    if (!store.attachSubTask(id, issue.id)) return true;
+    deps.out(`#${issue.id} ${task.key}: put under goal #${id}`);
+    return false;
+  });
+  if (stillUnlinked.length) {
+    const named = stillUnlinked.map(
+      ({ task, issue }) => `#${issue.id} (${task.key})`,
+    );
+    const list =
+      named.length === 1
+        ? named[0]
+        : `${named.slice(0, -1).join(', ')} and ${named.at(-1)}`;
+    // No record yet: it says every task is under the goal.
+    return fail(
+      `${list} ${named.length === 1 ? 'is' : 'are'} filed but could not be put under goal #${id}; run the same command again, which puts ${named.length === 1 ? 'it' : 'them'} under the goal`,
+    );
   }
   try {
     store.comment(id, filedComment(id, design, check.tasks, ids));
