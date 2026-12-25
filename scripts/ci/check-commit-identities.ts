@@ -3,10 +3,14 @@
 // commit (docs/notes/going-public.md). GitHub's own web-flow committer and
 // bots use noreply addresses too. The one other address allowed is the service
 // committer Mergify signs its queue drafts' merge commits with, and only with
-// Mergify's bot noreply address as author.
+// Mergify's bot noreply address as author. GitHub's own merge queue commits
+// each pull request of a group with its author's address and GitHub's
+// web-flow committer, so a group passes exactly when every author's address
+// is a noreply one, as the squash GitHub lands would carry it.
 //
 //   node scripts/ci/check-commit-identities.ts <base> <head>
 //
+// CI passes a pull request's base and head, or a merge group's base and head.
 // It checks every commit reachable from <head> and not from <base>, and names
 // a failing commit and field without echoing the address. It imports only Node
 // built-ins, so it runs before any package is installed.

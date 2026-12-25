@@ -79,6 +79,8 @@ export function createNoneEngine(options: NoneEngineOptions): MergeQueueEngine {
   return {
     kind: 'none',
     requiresCurrentBase: true,
+    enforcesPullRules: true,
+    takesForks: false,
     notices: noneNotices,
 
     admit(

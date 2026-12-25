@@ -4,7 +4,7 @@
 // replies and payload comments, recognizes Mergify's queue draft branches, and
 // reads/writes the queue and freeze repository variables.
 import type { FactoryMergeQueue } from '../project-types.ts';
-import type { RunResult, Runner } from '../runner.ts';
+import type { Runner } from '../runner.ts';
 import type { SetupContext } from '../setup/step.ts';
 import {
   firstLine,
@@ -24,6 +24,13 @@ import {
   type QueueStatus,
   type StatusOptions,
 } from './engine.ts';
+import {
+  readFreezeState,
+  readVariable,
+  writeFreezeVariable,
+} from './variables.ts';
+
+export { readFreezeState };
 
 /** Mergify's own labels (its defaults `queued_label` and `dequeued_label`). */
 export const QUEUED_LABEL = 'queued';
@@ -40,50 +47,6 @@ export const AUDIT_WINDOW_MS = 24 * 60 * 60_000;
 export const AUDIT_PAGE = 20;
 
 const MERGIFY_COMMAND = /^@mergify(?:io)? (queue|requeue|dequeue)$/i;
-
-type Variable = { set: false } | { set: true; value: string; updated: number };
-
-function readVariable(
-  run: Runner,
-  repo: string,
-  name: string,
-): Variable | string {
-  const result: RunResult = run('gh', [
-    'api',
-    `repos/${repo}/actions/variables/${encodeURIComponent(name)}`,
-  ]);
-  if (result.code !== 0)
-    return /\bHTTP 404\b/.test(result.stderr)
-      ? { set: false }
-      : `could not read the variable ${name}`;
-  try {
-    const read = JSON.parse(result.stdout) as {
-      name?: unknown;
-      value?: unknown;
-      updated_at?: unknown;
-    };
-    if (read?.name !== name || typeof read.value !== 'string')
-      return `could not read the variable ${name}`;
-    return {
-      set: true,
-      value: read.value.trim(),
-      updated: Date.parse(String(read.updated_at)),
-    };
-  } catch {
-    return `could not read the variable ${name}`;
-  }
-}
-
-/** Whether the freeze variable is set, unset, or unreadable. */
-export function readFreezeState(
-  run: Runner,
-  repo: string,
-  name: string,
-): FreezeState {
-  const freeze = readVariable(run, repo, name);
-  if (typeof freeze === 'string') return { kind: 'unreadable', reason: freeze };
-  return freeze.set && freeze.value !== '' ? { kind: 'on' } : { kind: 'off' };
-}
 
 /**
  * Whether the queue lands this repository's pull requests, since when, and
@@ -361,6 +324,8 @@ export function createMergifyEngine(
   return {
     kind: 'mergify',
     requiresCurrentBase: false,
+    enforcesPullRules: true,
+    takesForks: true,
     bot: config.bot,
     branchPrefix: config.branchPrefix,
     notices: queueNotices,
@@ -490,53 +455,7 @@ export function createMergifyEngine(
           ok: false,
           error: 'no freeze variable is configured for this merge queue',
         };
-      const name = encodeURIComponent(config.freezeVariable);
-      if (!on) {
-        const deleted = run('gh', [
-          'api',
-          '--method',
-          'DELETE',
-          `repos/${options.repo}/actions/variables/${name}`,
-        ]);
-        if (deleted.code !== 0 && !/\bHTTP 404\b/.test(deleted.stderr))
-          return {
-            ok: false,
-            error: firstLine(deleted.stderr) || `exit ${deleted.code}`,
-          };
-        return { ok: true };
-      }
-      const patched = run('gh', [
-        'api',
-        '--method',
-        'PATCH',
-        `repos/${options.repo}/actions/variables/${name}`,
-        '-f',
-        `name=${config.freezeVariable}`,
-        '-f',
-        'value=on',
-      ]);
-      if (patched.code === 0) return { ok: true };
-      if (!/\bHTTP 404\b/.test(patched.stderr))
-        return {
-          ok: false,
-          error: firstLine(patched.stderr) || `exit ${patched.code}`,
-        };
-      const created = run('gh', [
-        'api',
-        '--method',
-        'POST',
-        `repos/${options.repo}/actions/variables`,
-        '-f',
-        `name=${config.freezeVariable}`,
-        '-f',
-        'value=on',
-      ]);
-      if (created.code !== 0)
-        return {
-          ok: false,
-          error: firstLine(created.stderr) || `exit ${created.code}`,
-        };
-      return { ok: true };
+      return writeFreezeVariable(run, options.repo, config.freezeVariable, on);
     },
 
     freezeState(): FreezeState {

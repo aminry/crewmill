@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { test } from 'vitest';
@@ -182,4 +182,40 @@ test('a merge queue draft commit Mergify signs passes, and the signer alone does
       [`${sha}: committer email is not a GitHub noreply address`],
     );
   assert.equal(allowedEmail(signer), false);
+});
+
+test("GitHub's merge queue group passes when every pull request's author has a noreply address", () => {
+  const { cwd, commit } = repository();
+  // As GitHub's queue commits a group (a recorded queue landing): the pull
+  // request's author, and GitHub's web-flow committer.
+  const first = '47158642+someone@users.noreply.github.com';
+  const second = '6414758+another@users.noreply.github.com';
+  const web = 'noreply@github.com';
+  const base = commit(first, web, 'base');
+  commit(first, web, 'pr-11');
+  const group = commit(second, web, 'pr-12');
+  assert.deepEqual(checkRange(base, group, cwd), []);
+  const leaky = commit(['person', 'example.com'].join('@'), web, 'pr-13');
+  assert.deepEqual(checkRange(base, leaky, cwd), [
+    `${leaky}: author email is not a GitHub noreply address`,
+  ]);
+});
+
+test('CI checks a merge group with its own base and head', () => {
+  const workflow = readFileSync(
+    resolve(import.meta.dirname, '../../../.github/workflows/ci.yml'),
+    'utf8',
+  );
+  assert.match(workflow, /^on:\n(?: {2}.*\n|\s*#.*\n)*? {2}merge_group:\n/m);
+  const step = workflow.slice(
+    workflow.indexOf('- name: Check commit author and committer emails'),
+  );
+  const [condition, base, head] = [
+    /if: (.*)/.exec(step)?.[1],
+    /BASE_SHA: (.*)/.exec(step)?.[1],
+    /HEAD_SHA: (.*)/.exec(step)?.[1],
+  ];
+  assert.match(String(condition), /github\.event_name == 'merge_group'/);
+  assert.match(String(base), /github\.event\.merge_group\.base_sha/);
+  assert.match(String(head), /github\.event\.merge_group\.head_sha/);
 });

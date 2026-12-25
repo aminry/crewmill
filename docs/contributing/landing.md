@@ -134,6 +134,23 @@ It shares its policy with the tracked-file check (`scripts/ci/check-project-name
 It runs again on every edit of the title or body, so an edit after the merge job admitted a head cannot land a name that the job's own check would have refused.
 It checks out the base commit's checker, never the pull request's own copy.
 
+## GitHub's merge queue
+
+With `landing.queue` set to `engine: github`, the merge job admits through GitHub's own merge queue instead of Mergify, with the same admission rules.
+The queue is on while a ruleset's merge queue rule applies to the base (`rules/branches/<base>`), from the time that ruleset last changed; with no such rule the job merges directly, as with `engine: none`, and a rule or ruleset it cannot read stops both merging and queueing for that pass.
+GitHub's merge queue needs a repository owned by an organization, and every workflow whose result is required needs a `merge_group` trigger, since GitHub runs the checks on its own `gh-readonly-queue/<base>/pr-<n>-<sha>` branches and lands exactly the commit it tested.
+
+- Admission is GraphQL `enqueuePullRequest` with the admitted head as the expected head, so a push after the job's read fails it; GitHub's answer is the queue entry itself, so the owner is told on the next pass that reads it there.
+- Each pass reads the whole queue for the base once (`mergeQueue.entries`) and judges every pull request in it by the same rules as the job's own.
+- GitHub's queue looks at neither the `hold` label nor a pull request's title or body, so the job takes out with `dequeuePullRequest` every queued pull request that fails its pull request rules: for the job's own admission (including a freeze's `hold`) the owner is told why, and for one somebody else queued the lead gets an `INCIDENT`.
+- A pull request's `RemovedFromMergeQueueEvent` after admission says why it left (`failed_checks`, for one), which goes to the owner as a dequeue does with Mergify.
+- GitHub records the enqueuer as `merged_by`, so a landing counts as the queue's only when the pull request's timeline holds the queue's own `RemovedFromMergeQueueEvent` with reason `merged` for the merge commit; any other landing on the base since the queue was on, whose head the job did not admit, is an `INCIDENT` for the lead.
+- The engine takes no fork's pull request: GitHub's queue lands the repository's squash message, not a fork's title alone as Mergify's `fork` rule does.
+- An optional `freezeVariable` freezes admission as `FACTORY_MERGE_QUEUE_FREEZE` does for Mergify; GitHub's queue has no freeze of its own, so the job's `hold` takes each queued pull request out.
+
+A pass adds three reads (the base's rules, the ruleset and the freeze variable) and one GraphQL read of the queue, and an admitted head costs one GraphQL read a pass only while the queue does not list it.
+The commit identity check in Factory CI also runs on a merge group, on exactly the commits that land: GitHub commits each pull request with its author's address and GitHub's web-flow committer.
+
 ## Outside contributions
 
 Pull requests from forks are off until `factory.forks: true` in `.factory/project.yml`.

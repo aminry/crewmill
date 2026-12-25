@@ -131,7 +131,8 @@ Engine-specific defaults under `landing.queue`:
 
 - `engine: none`: no additional fields; the merge job squash-merges an admitted head itself.
 - `engine: github`: `branchPrefix` defaults to `gh-readonly-queue/`; optional `freezeVariable` (none by default).
-  `engine: github` is not implemented yet: selecting it fails closed so the merge job stops every pass without merging or queueing until the GitHub engine lands.
+  The merge job admits a head to GitHub's merge queue while a ruleset's merge queue rule applies to the base, and merges directly, as with `engine: none`, while none does.
+  GitHub's merge queue needs a repository owned by an organization and a `merge_group` trigger on every workflow whose result is required.
 - `engine: mergify`: `bot` defaults to `mergify[bot]`, `branchPrefix` defaults to `mergify/merge-queue/`, `variable` defaults to `MERGE_QUEUE`, `value` defaults to `mergify`; optional `freezeVariable` (none by default).
 
 ### `builderSeats`

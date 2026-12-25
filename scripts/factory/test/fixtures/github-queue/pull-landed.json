@@ -1,0 +1,35 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "id": "PR_kwDOAAAAAA88AAAABAAAAMg",
+        "number": 50,
+        "state": "MERGED",
+        "merged": true,
+        "mergedAt": "2026-12-24T23:36:32Z",
+        "mergedBy": { "login": "dev-one" },
+        "headRefOid": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "mergeCommit": { "oid": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b" },
+        "mergeQueueEntry": null,
+        "timelineItems": {
+          "nodes": [
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-24T22:56:31Z",
+              "actor": { "login": "dev-one" }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-24T23:36:32Z",
+              "reason": "merged",
+              "actor": { "login": "github-merge-queue" },
+              "beforeCommit": {
+                "oid": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
