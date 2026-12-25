@@ -924,6 +924,8 @@ The registered steps run in plan order:
 `github-settings` reconciles labels, merge methods, the default branch ruleset and repository variables;
 `merge-queue` suggests a merge queue engine from the last 14 days and sets it up;
 `jobs` installs the installation's launchd jobs from the preset;
+`lead` seats the lead and initializes the private seat state;
+`first-work` lists the open task issues, or prints the issue template when there are none;
 `state` holds the checks the doctor made before setup had steps.
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
@@ -956,6 +958,11 @@ Once it has landed, `github` adds the merge queue rule to the default branch rul
 `none` changes nothing and verifies that the default branch's rules allow only the project's merge method and require its queue checks.
 `verify` also fails on a merge queue rule or Mergify switch left on beside another engine, and while admission is frozen.
 The `jobs` step detects the installation's launchd agents and their switches, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every launchd label and plist path each missing job's installer will load, leaves jobs already installed (or with an existing plist on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the planned verify step switches it `on` (along with `reviews`) after the owner confirms.
+The `lead` step replaces the manual lead start, `crewmill seat assign lead` and `crewmill seat init`: it plans `crewmill seat init` when `seat-state.json` is missing, keeps a lead the roster names while its session is listed with the project's team label, seats a live session that already runs as the lead with `crewmill seat assign lead` (asking `lead.session` when there are several), and otherwise asks `lead.model` (the desk role's reviewed routes the runtime has an account for, suggesting the `accounts` step's lead account) and plans `crewmill seat launch lead --model <route>`.
+`crewmill seat launch lead --model <route>`, from the owner shell only, starts the lead through the agent runtime as the recycle job's desk restart starts one (a local workspace on the product checkout in the team's Paseo project, the route's entry, and the team, role and phase labels), waits for it to be listed, and writes the roster's Lead row; it keeps a listed lead and refuses beside a live unseated one, without the private seat state, on a route whose account is excluded for the lead, and without a Paseo project or product checkout.
+Before `paseo run` it records the launch in `lead-launch.json` in the project home, and clears the record once the lead is seated: Paseo can make a session minutes after a start it did not confirm, so for 10 minutes after a launch (recycle's late-start grace) neither `seat launch` nor the `lead` step starts another, and the late session is seated once it is listed.
+The `first-work` step reads the open issues of each builder seat's role label (one query per label); when there are none it prints, with its detection, an issue template built from the project file's labels (its builder roles, its waves as `task.startWaves` allows them, and its task, epic and size labels) and the `gh issue create` line for it.
+It changes nothing: goal mode (`firstWork: goal`) is refused until `crewmill goal` exists.
 The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
 It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
 
@@ -964,7 +971,8 @@ To add a step, write its module under `setup/steps/`, put it in its place in `SE
 ## Agent runtimes (`runtime/`)
 
 Session reads go through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
-The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`) with the same argument lists and error handling as before; write operations (`start`, `send`, `archive`, `resume`, workspace create and archive) follow in the next step.
+The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`) with the same argument lists and error handling as before.
+Its `start` runs `paseo run --no-wait` from a `SessionSpec` (the title, entry and workspace flags as recycle's `runArgs` gives them, then the labels, the environment, `--json` and the prompt last) and returns the session ID, and its `workspace.create` opens a local workspace with recycle's `workspaceArgs` flags; the other write operations (`send`, `archive`, `resume`, worktree workspaces and workspace archive) follow in the next step.
 A boundary test in `test/runtime.test.ts` checks that no factory module outside `runtime/paseo.ts` invokes read-only `paseo` commands directly.
 
 ## Installing

@@ -517,6 +517,14 @@ function paseoReads(args: readonly string[]) {
     return true;
   if (args.length === 2 && args[0] === 'status' && args[1] === '--json')
     return true;
+  // The session listings, plain and global (runtime/paseo.ts).
+  if (
+    args[0] === 'ls' &&
+    args[1] === '--json' &&
+    args[2] === '--background' &&
+    (args.length === 3 || (args.length === 4 && args[3] === '--global'))
+  )
+    return true;
   if (
     args.length === 3 &&
     (args[0] === 'provider' || args[0] === 'usage') &&
