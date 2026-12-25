@@ -117,6 +117,11 @@ export interface ContractResult {
   factory?: string;
   project?: string;
   log?: string;
+  /**
+   * The first test the suite reported failing, as `<file> > <name>`, checked
+   * by firstFailingTest: the contract notices (contract-notices.ts) name it.
+   */
+  test?: string;
 }
 
 export interface HeadRecord {
@@ -1555,6 +1560,10 @@ function runOne(
       ['--dir', factory, 'typecheck:contract'],
       { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
     );
+    const test = tests.code
+      ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
+      : undefined;
+    const failedTest = test ? { test } : {};
     // A suite that does not typecheck fails wherever it runs.
     if (tests.code && starved(stretch) && !types.code)
       return finishLog({
@@ -1562,8 +1571,15 @@ function runOne(
         reason: 'the contract tests failed while the host starved them',
         starved: pace,
         ...ran,
+        ...failedTest,
       });
-    if (tests.code) return failed('the contract tests failed');
+    if (tests.code)
+      return finishLog({
+        state: 'failed',
+        reason: 'the contract tests failed',
+        ...ran,
+        ...failedTest,
+      });
     if (types.code) return failed('the contract suite does not typecheck');
     return finishLog({ state: 'passed', ...ran });
   } finally {
@@ -1583,6 +1599,44 @@ function runOne(
     chmodSync(file, 0o600);
     return outcome.state === 'waiting' ? outcome : { ...outcome, log: logName };
   }
+}
+
+/** A contract test file, as Vitest names it from the repository's root. */
+const CONTRACT_TEST_FILE =
+  /^scripts\/factory\/contract\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.ts$/;
+/** At most this much of a test's name is kept. */
+const TEST_NAME_MAX = 160;
+
+/**
+ * The first test a Vitest run reported failing, from its `FAIL` lines
+ * (` FAIL  |contract| <file> > <describe> > <test>`), as `<file> > <name>`,
+ * or the file alone for a file that failed to load; undefined when none is
+ * found. The text reaches a builder session, which acts with the owner's
+ * login, and a test's name is code of the head under test, so only a
+ * contract test file and a name of printable characters pass, the name cut
+ * to TEST_NAME_MAX (docs/notes/messaging.md).
+ */
+export function firstFailingTest(output: string): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  const plain = output.replace(/\x1b\[[0-9;]*m/g, '');
+  for (const line of plain.split('\n')) {
+    const match =
+      /^ FAIL {2}(?:\|[A-Za-z0-9_-]+\| )?(\S+)(?: > (.*)| \[ .* \])?$/.exec(
+        line.trimEnd(),
+      );
+    if (!match) continue;
+    const [, file = '', name] = match;
+    if (!CONTRACT_TEST_FILE.test(file) || file.split('/').includes('..'))
+      continue;
+    const shown = name?.replace(/\s+/g, ' ').trim();
+    if (!shown || !/^[\x20-\x7e]+$/.test(shown)) return file;
+    return `${file} > ${
+      shown.length > TEST_NAME_MAX
+        ? `${shown.slice(0, TEST_NAME_MAX - 3)}...`
+        : shown
+    }`;
+  }
+  return undefined;
 }
 
 function pruneLogs(folder: string) {

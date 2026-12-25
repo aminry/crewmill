@@ -4,6 +4,12 @@
 // tick's mover pass) and the heads' CI runs (runner-pools.ts), so the
 // session is woken with its next step, or the lead gets one line that says
 // why instead of a list to look into.
+import {
+  contractFailures,
+  contractHome,
+  readContracts,
+  type Contracts,
+} from './contract-notices.ts';
 import type { Paths } from './log.ts';
 import {
   readMoverFile,
@@ -43,6 +49,8 @@ export interface PullDiagnosis {
   mover?: Pick<MoverRecord, 'state' | 'since' | 'owner'>;
   /** The longest capacity wait of the head's jobs, when one is past its pool's limit. */
   pool?: PoolWait;
+  /** The contract suites that failed on this head (factory pull requests, contract-notices.ts). */
+  contractRed?: string[];
 }
 
 /** The next step a mover state asks of the pull request's owner, or null when it is not the owner's. */
@@ -67,6 +75,10 @@ export function ownerStep(state: MoverState): string | null {
   }
 }
 
+/** The next step a red contract run asks of a factory pull request's owner. */
+export const contractStep = (contexts: readonly string[]) =>
+  `its contract runs failed on this head (${contexts.join(', ')}): read the log the contract notice named, fix the cause and push`;
+
 const ref = (pull: DiagnosedPull) =>
   `${pull.repo === FACTORY.repo ? 'factory ' : ''}#${pull.number}`;
 
@@ -84,6 +96,8 @@ export function diagnosePulls(
     readRuns?: boolean;
     /** The waits an earlier read found, by `<repo>#<number>`, used when no runs are read. */
     known?: Readonly<Record<string, BackstopPool>>;
+    /** The contract results (default: the factory project's home on this installation). */
+    contracts?: Contracts | null;
   },
   pulls: readonly DiagnosedPull[],
   now: Date,
@@ -94,8 +108,24 @@ export function diagnosePulls(
   } catch {
     // No mover state is a missing fact, not a failed check-in.
   }
+  let contracts: Contracts | null = null;
+  try {
+    contracts =
+      deps.contracts === undefined
+        ? readContracts(contractHome(deps.paths))
+        : deps.contracts;
+  } catch {
+    // No contract state is a missing fact too.
+  }
   return pulls.map((pull, index) => {
     const found: PullDiagnosis = { pull };
+    // A red contract run on the current head is the owner's to fix, not a
+    // wait (issue 190).
+    const red =
+      contracts && pull.repo === FACTORY.repo && pull.head
+        ? contractFailures(contracts.state, pull.number, pull.head)
+        : [];
+    if (red.length) found.contractRed = red.map(({ context }) => context);
     const record =
       pull.repo === PRODUCT.repo ? mover?.prs[String(pull.number)] : undefined;
     if (record && pull.head && record.head === pull.head)
@@ -141,9 +171,10 @@ export function diagnosePulls(
 
 /** "#4007 (draft, head d69d133, draft-red for 43m, waiting 43 min on runner pool ...: 0 of 2 runners free)" */
 export function pullText(found: PullDiagnosis, now: Date): string {
-  const { pull, mover, pool } = found;
+  const { pull, mover, pool, contractRed } = found;
   const parts = [pull.draft ? 'draft' : 'ready'];
   if (pull.head) parts.push(`head ${pull.head.slice(0, 7)}`);
+  if (contractRed?.length) parts.push('contract-red');
   if (mover) {
     const age = now.getTime() - Date.parse(mover.since);
     parts.push(
@@ -174,11 +205,13 @@ export function wakeMessage(
   if (!facts)
     return `CHECK-IN: your elapsed-time check-in on issue ${issue} has no answer in your handover yet. ${reply(session)}`;
   const steps = facts.slice(0, 5).map((found) => {
-    const step = found.mover ? ownerStep(found.mover.state) : null;
+    const step =
+      (found.mover ? ownerStep(found.mover.state) : null) ??
+      (found.contractRed?.length ? contractStep(found.contractRed) : null);
     const pool = found.pool
       ? `; ${poolWaitText(found.pool)}, which is the pool's wait, not yours`
       : '';
-    return `${pullText({ pull: found.pull, ...(found.mover ? { mover: found.mover } : {}) }, now)}${step ? `: ${step}` : ''}${pool}.`;
+    return `${pullText({ pull: found.pull, ...(found.mover ? { mover: found.mover } : {}), ...(found.contractRed ? { contractRed: found.contractRed } : {}) }, now)}${step ? `: ${step}` : ''}${pool}.`;
   });
   const work = facts.length
     ? steps.join(' ')

@@ -439,11 +439,45 @@ describe('what a pull request waits on the factory or CI for (issue 54)', () => 
               : [],
           }),
         };
+      if (endpoint.startsWith(`repos/${FACTORY.repo}/issues/77/comments?`))
+        return { code: 0, stderr: '', stdout: '[]' };
       throw new Error(`unexpected call ${command} ${args.join(' ')}`);
     };
     return { run, calls };
   };
   const factoryPull = pull({ repo: FACTORY.repo, number: 77 });
+
+  test("a ready, green factory pull request waits to land, but not once a contract suite failed on its head: that is its builder's to fix (issue 190)", () => {
+    const { run } = github({
+      check: { status: 'completed', conclusion: 'success' },
+    });
+    const ready = { ...factoryPull, draft: false };
+    const input = {
+      run,
+      subjects: {},
+      reviews: [],
+      gateFailures: new Set<string>(),
+    };
+    expect(sessionWait(input, [ready], FIRST_ID, 'platform')).toBe(
+      'factory #77 is waiting to land',
+    );
+    const asked: string[] = [];
+    expect(
+      sessionWait(
+        {
+          ...input,
+          contractRed: (number, at) => {
+            asked.push(`${number} ${at}`);
+            return true;
+          },
+        },
+        [ready],
+        FIRST_ID,
+        'platform',
+      ),
+    ).toBeNull();
+    expect(asked).toEqual([`77 ${head}`]);
+  });
 
   test.each<[string, Parameters<typeof github>[0], string | null]>([
     [
