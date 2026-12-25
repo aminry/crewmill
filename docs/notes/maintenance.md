@@ -48,6 +48,7 @@ In issue #343, restarting Node for every inspection reloaded the same project co
 When two jobs of one installation can run the same whole test suite at once, make them take turns rather than lengthen a test's time limit.
 Two contract runs at once on a Mac at a load average near 55 took one contract test past its 30 second limit in both runs, while the same test took under 10 seconds alone (issue 21).
 Give the turn first to the run that blocks a landing, and let a run that can wait give up its pass rather than queue behind it.
+Let `testWorkers` drop all the way to one Vitest worker when host load saturates a shared machine, keeping the four-worker floor only on dedicated single-job CI runners (`GITHUB_ACTIONS=true`), so subprocess-spawning contract tests do not starve each other under concurrent host load (issue 148).
 
 ## Keep the reason a child command failed
 
