@@ -262,6 +262,7 @@ export function createLeadStep(
   return {
     id: 'lead',
     title: 'the lead session, its roster seat and the private seat state',
+    approval: 'starts a paid lead session and seats it',
 
     detect: (context) => detectLead(context, options),
 

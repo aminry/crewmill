@@ -311,6 +311,7 @@ export function createVerifyStep(
     id: 'verify',
     title:
       "the task runner's first dry pass, then the task runner on once you say yes",
+    approval: 'switches the task runner on, which starts paid builder sessions',
 
     async detect(context): Promise<Detected<VerifyFacts>> {
       const facts = await inspect(context, options, true);

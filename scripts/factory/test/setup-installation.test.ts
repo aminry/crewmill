@@ -192,6 +192,7 @@ function world(
       home,
       userHome,
       uid: 501,
+      caller: { kind: 'owner' },
       env: {
         HOME: userHome,
         FACTORY_HOME: home,

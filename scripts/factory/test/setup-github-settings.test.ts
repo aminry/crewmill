@@ -30,6 +30,7 @@ import {
   type GitHubRuleset,
   type GithubSettingsStepOptions,
 } from '../setup/steps/github-settings.ts';
+import { expectPlanSchema } from './setup-plan-schema.ts';
 
 interface MockLabel {
   name: string;
@@ -439,6 +440,7 @@ function stepHarness(
     now: () => new Date('2026-12-25T05:30:00Z'),
   };
   const deps: EngineDeps = {
+    caller: { kind: 'owner' },
     steps: [step],
     home,
     userHome: home,
@@ -633,6 +635,69 @@ describe('github-settings setup step', () => {
     expect(secondApply.out).toContain('  changes: none');
     expect(secondApply.out).toContain('  github-settings: done');
     expect(gh.writes).toEqual([]);
+  });
+
+  test('from the lead session, applies only the plan the owner said yes to and records the yes', async () => {
+    const project = factoryQueueProject();
+    const gh = createMockGitHub({ repo: project.product.repo });
+    const lead = (home?: string) => {
+      const h = stepHarness(gh.run, { projectFile: project }, home);
+      h.deps.caller = { kind: 'lead', session: 'lead-session-1' };
+      return h;
+    };
+
+    // The lead reads the plan: its digest and that the owner's yes is needed.
+    const planned = lead();
+    expect(await runSetup(planned.deps, setupOptions({ planJson: true }))).toBe(
+      0,
+    );
+    const plan = JSON.parse(planned.out.join('\n'));
+    expectPlanSchema(plan);
+    expect(plan.caller).toBe('lead');
+    const { approval } = plan.steps[0];
+    expect(approval).toEqual({
+      reason: 'changes GitHub repository settings',
+      digest: expect.stringMatching(/^[0-9a-f]{16}$/),
+      required: true,
+    });
+
+    // Without the owner's yes, nothing is written.
+    const refused = lead(planned.home);
+    expect(await runSetup(refused.deps, setupOptions({ yes: true }))).toBe(2);
+    expect(refused.err).toEqual([
+      expect.stringContaining(
+        `--approve github-settings=${approval.digest} --owner-words`,
+      ),
+    ]);
+    expect(gh.writes).toEqual([]);
+
+    // With it, every planned call is made, verify passes, and the state keeps
+    // the yes with its time and words.
+    const approved = lead(planned.home);
+    expect(
+      await runSetup(
+        approved.deps,
+        setupOptions({
+          yes: true,
+          approvals: [{ step: 'github-settings', digest: approval.digest }],
+          ownerWords: 'Yes, apply the GitHub settings.',
+        }),
+      ),
+    ).toBe(0);
+    expect(approved.err).toEqual([]);
+    expect(approved.out).toContain('  github-settings: done');
+    expect(gh.writes.length).toBe(plan.steps[0].changes.length);
+    expect(gh.state.rulesets).toHaveLength(1);
+    expect(loadSetupState(planned.home).approvals).toEqual([
+      {
+        step: 'github-settings',
+        digest: approval.digest,
+        words: 'Yes, apply the GitHub settings.',
+        at: '2026-12-25T05:30:00.000Z',
+        by: 'lead-session-1',
+        appliedAt: '2026-12-25T05:30:00.000Z',
+      },
+    ]);
   });
 
   test('merges into an existing default-branch ruleset without removing any rule, check, parameter or bypass actor', async () => {
@@ -1943,6 +2008,7 @@ builderSeats:
     const h = stepHarness(gh.run, { projectFile: project });
     expect(await runSetup(h.deps, setupOptions({ planJson: true }))).toBe(0);
     expect(gh.writes).toEqual([]);
+    expectPlanSchema(JSON.parse(h.out.join('\n')));
     const parsed = JSON.parse(h.out.join('\n')) as {
       steps: {
         id: string;

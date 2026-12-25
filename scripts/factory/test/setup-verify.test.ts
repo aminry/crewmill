@@ -126,6 +126,7 @@ function world(
     home,
     userHome,
     uid: 501,
+    caller: { kind: 'owner' },
     env: { HOME: userHome, FACTORY_HOME: home },
     run,
     io: {
@@ -285,6 +286,7 @@ describe('verify setup step', () => {
         version: 1,
         completed: [],
         answers: { [TASK_RUNNER_QUESTION]: true },
+        approvals: [],
       },
       new Set(),
       new Date('2026-12-25T06:00:00Z'),
@@ -295,6 +297,34 @@ describe('verify setup step', () => {
     expect(loadSetupState(w.home).answers).not.toHaveProperty(
       TASK_RUNNER_QUESTION,
     );
+  });
+
+  test("from the lead session, a yes switches it on only with the owner's recorded yes to that plan", async () => {
+    const w = world();
+    w.deps.caller = { kind: 'lead', session: 'lead-session-1' };
+    const answers = { [TASK_RUNNER_QUESTION]: true };
+    expect(
+      await runSetup(w.deps, setupOptions({ planJson: true, answers })),
+    ).toBe(0);
+    const { approval } = JSON.parse(w.out.join('\n')).steps[0];
+    expect(approval).toMatchObject({
+      reason: 'switches the task runner on, which starts paid builder sessions',
+      required: true,
+    });
+    w.out.length = 0;
+    expect(await runSetup(w.deps, setupOptions({ answers }))).toBe(2);
+    expect(switchedOn(w)).toBe(false);
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          answers,
+          approvals: [{ step: 'verify', digest: approval.digest }],
+          ownerWords: 'Switch the task runner on.',
+        }),
+      ),
+    ).toBe(0);
+    expect(switchedOn(w)).toBe(true);
   });
 
   test('a pass that gave up fails, though it exited 0, and is never offered for switching on', async () => {

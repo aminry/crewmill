@@ -439,6 +439,7 @@ export function createInstallationStep(
     id: 'installation',
     title:
       'the installation: its home, the factory app, the product checkout, the commands and the collect job',
+    approval: 'installs the factory and its collect job',
 
     async detect(context): Promise<Detected<InstallationFacts>> {
       const facts = await inspectInstallation(context, options);

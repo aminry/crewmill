@@ -10,6 +10,14 @@ import { parse } from 'yaml';
 import { installationName, withName } from '../installation.ts';
 import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
 import { realRunner } from '../runner.ts';
+import {
+  callerFrom,
+  DIGEST,
+  ownerWordsRefusal,
+  STEP_ID,
+  type GivenApproval,
+  type SetupCaller,
+} from './approval.ts';
 import type { EngineDeps, SetupIo, SetupOptions } from './engine.ts';
 import {
   isAnswerValue,
@@ -20,7 +28,7 @@ import {
 import { SETUP_STEPS } from './steps.ts';
 
 export const SETUP_USAGE =
-  'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json]';
+  'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> ... --owner-words <words>]';
 
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
 
@@ -50,7 +58,25 @@ export function parseSetupArgs(
       else if (arg === '--json') json = true;
       else if (arg === '--answers') options.answersFile = value();
       else if (arg === '--only') options.only = value();
-      else if (arg.startsWith('-')) return `unknown option ${arg.slice(0, 30)}`;
+      else if (arg === '--approve') {
+        const given = value();
+        const [step = '', digest = '', ...rest] = given.split('=');
+        if (rest.length || !STEP_ID.test(step) || !DIGEST.test(digest))
+          return `--approve takes <step>=<digest>, the digest a preview prints, not ${given.slice(0, 60)}`;
+        const approvals: GivenApproval[] = [...(options.approvals ?? [])];
+        if (approvals.some((approval) => approval.step === step))
+          return `--approve names ${step} twice`;
+        approvals.push({ step, digest });
+        options.approvals = approvals;
+      } else if (arg === '--owner-words') {
+        if (options.ownerWords !== undefined)
+          return '--owner-words is given twice';
+        const words = value();
+        const problem = ownerWordsRefusal(words);
+        if (problem) return problem;
+        options.ownerWords = words;
+      } else if (arg.startsWith('-'))
+        return `unknown option ${arg.slice(0, 30)}`;
       else if (options.repo !== undefined) return 'too many arguments';
       else if (
         !REPO.test(arg) ||
@@ -69,6 +95,12 @@ export function parseSetupArgs(
   if (plan && options.yes) return '--plan changes nothing: drop --yes';
   if (plan && options.dryRun)
     return '--plan already changes nothing: drop --dry-run';
+  if (options.approvals && options.ownerWords === undefined)
+    return '--approve needs --owner-words: the owner’s yes, as they said it';
+  if (options.ownerWords !== undefined && !options.approvals)
+    return '--owner-words goes with --approve <step>=<digest>';
+  if (options.approvals && (plan || options.dryRun))
+    return '--approve records the owner’s yes for a run that makes changes: drop --plan or --dry-run';
   return options;
 }
 
@@ -226,6 +258,22 @@ async function installationHome(env: NodeJS.ProcessEnv) {
   return sharedRoot(await commandPaths(false), env);
 }
 
+/** The caller, the lead read from the project's roster. */
+async function setupCaller(env: NodeJS.ProcessEnv): Promise<SetupCaller> {
+  let lead: string | undefined;
+  if (env.PASEO_AGENT_ID && env.FACTORY_AGENT_ROLE === 'lead')
+    try {
+      const { commandPaths } = await import('../command-registry.ts');
+      const { readRoster } = await import('../product.ts');
+      const { rosterPath } = await import('../seat-state.ts');
+      lead = readRoster(rosterPath((await commandPaths(false)).root))?.lead;
+    } catch {
+      // No roster to read: the session is not a seated lead.
+      lead = undefined;
+    }
+  return callerFrom(env, () => lead);
+}
+
 /**
  * The engine's dependencies on the real Mac. The doctor keeps going when the
  * project's settings stop the home from resolving: it reads no setup state,
@@ -250,6 +298,11 @@ export async function realEngineDeps(
     env: process.env,
     run: realRunner,
     io,
+    // The doctor applies nothing, so it reads no roster: it runs even when
+    // the project's settings do not load.
+    caller: forDoctor
+      ? callerFrom(process.env, () => undefined)
+      : await setupCaller(process.env),
   };
 }
 

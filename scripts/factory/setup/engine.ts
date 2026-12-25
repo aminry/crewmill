@@ -7,6 +7,13 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
+  approvalReason,
+  planDigest,
+  type GivenApproval,
+  type OwnerApproval,
+  type SetupCaller,
+} from './approval.ts';
+import {
   changeKey,
   makeChange,
   previewChange,
@@ -52,6 +59,8 @@ export interface EngineDeps {
   /** The real runner; steps only ever see it read-only. */
   run: Runner;
   io: SetupIo;
+  /** Who runs setup, which decides whether an approval step needs a recorded owner yes. */
+  caller: SetupCaller;
   /** Makes one change; tests record instead. */
   make?: (change: Change, deps: MakeDeps) => Promise<void>;
 }
@@ -67,6 +76,10 @@ export interface SetupOptions {
   answers: Answers;
   /** Where `answers` came from, to name it when one is missing. */
   answersFile?: string;
+  /** Owner approvals the lead records in this run (`--approve <step>=<digest>`). */
+  approvals?: readonly GivenApproval[];
+  /** The owner's words for those approvals (`--owner-words`). */
+  ownerWords?: string;
 }
 
 /** A run that stops: its message is printed and it exits with `code`. */
@@ -410,12 +423,52 @@ async function applyPlanned(
     );
 }
 
+/** The version of the `--plan --json` output (`setup/plan.schema.json`). */
+export const PLAN_JSON_VERSION = 1;
+
+/** A step's approval as the plan reports it: null for a step that needs none. */
+interface PlanApproval {
+  reason: string;
+  /** The plan's digest, or null while questions are open or nothing is to change. */
+  digest: string | null;
+  /** Whether this caller makes the changes only with the owner's recorded yes. */
+  required: boolean;
+}
+
+function planApproval(
+  step: SetupStep,
+  changes: Change[] | null,
+  caller: SetupCaller,
+): PlanApproval | null {
+  const reason = approvalReason(step, changes);
+  if (reason === undefined) return null;
+  const digest = changes?.length ? planDigest(changes) : null;
+  return {
+    reason,
+    digest,
+    required: digest !== null && caller.kind !== 'owner',
+  };
+}
+
+function approvalLines(stepId: string, approval: PlanApproval | null) {
+  if (!approval?.digest) return [];
+  return [
+    `approval: this step ${approval.reason}; plan digest ${approval.digest}`,
+    ...(approval.required
+      ? [
+          `  from a session it makes them only with the owner's yes to this preview: --approve ${stepId}=${approval.digest} --owner-words "<the owner's words>"`,
+        ]
+      : []),
+  ];
+}
+
 function planJson(
   step: SetupStep,
   detected: Detected,
   settled: Settled,
   changes: Change[] | null,
   userHome: string,
+  approval: PlanApproval | null,
 ) {
   return {
     id: step.id,
@@ -435,7 +488,83 @@ function planJson(
     })),
     changes,
     previews: changes?.map((change) => previewChange(change, userHome)) ?? null,
+    approval,
   };
+}
+
+/**
+ * The owner yes that lets this caller make an approval step's planned changes:
+ * none for the owner's own shell; for the lead, the `--approve` of exactly this
+ * plan, recorded in the setup state with its time and the owner's words before
+ * any change is made; a refusal for any other session.
+ */
+function authorizeApproval(
+  deps: EngineDeps,
+  options: SetupOptions,
+  state: SetupState,
+  step: SetupStep,
+  approval: PlanApproval,
+  used: Set<string>,
+  save: () => void,
+): OwnerApproval | undefined {
+  const { caller } = deps;
+  const digest = approval.digest!;
+  if (caller.kind === 'owner') return undefined;
+  if (caller.kind === 'session')
+    throw new SetupStop(
+      `setup: step ${step.id} ${approval.reason}, so only the owner's shell or the project's lead session makes its changes`,
+      2,
+    );
+  const offered = options.approvals?.find((given) => given.step === step.id);
+  if (!offered)
+    throw new SetupStop(
+      `setup: step ${step.id} ${approval.reason}, so from a session it needs the owner's yes: show the owner the preview above, then run again with --approve ${step.id}=${digest} --owner-words "<the owner's words>"`,
+      2,
+    );
+  if (offered.digest !== digest)
+    throw new SetupStop(
+      `setup: step ${step.id} now plans ${digest}, not the ${offered.digest} the owner approved: show the owner the preview above and record their yes to it`,
+      2,
+    );
+  const record: OwnerApproval = {
+    step: step.id,
+    digest,
+    words: options.ownerWords!,
+    at: deps.io.now().toISOString(),
+    by: caller.session,
+  };
+  state.approvals.push(record);
+  used.add(step.id);
+  save();
+  return record;
+}
+
+/** Refuses approvals this run cannot record, before any step runs. */
+function checkGivenApprovals(
+  deps: EngineDeps,
+  options: SetupOptions,
+  steps: readonly SetupStep[],
+) {
+  const given = options.approvals ?? [];
+  if (!given.length) return;
+  if (deps.caller.kind === 'owner')
+    throw new SetupStop(
+      "setup: a run from the owner's shell needs no recorded approval: drop --approve and --owner-words",
+      2,
+    );
+  if (deps.caller.kind === 'session')
+    throw new SetupStop(
+      "setup: only the project's lead session records the owner's approval",
+      2,
+    );
+  if (options.ownerWords === undefined)
+    throw new SetupStop('setup: --approve needs --owner-words', 2);
+  for (const approval of given)
+    if (!steps.some((step) => step.id === approval.step))
+      throw new SetupStop(
+        `setup: --approve names ${approval.step}, which this run does not run; the steps are ${steps.map((step) => step.id).join(', ')}`,
+        2,
+      );
 }
 
 /**
@@ -604,6 +733,7 @@ async function setupRun(
   const { loadSetupState, saveSetupState, setupStatePath } =
     await import('./state-file.ts');
   const steps = selectSteps(deps.steps, options.only);
+  checkGivenApprovals(deps, options, steps);
   const state = loadSetupState(deps.home);
   const changesNothing = options.dryRun || options.planJson;
   const guard = await realHomeGuard(deps.env);
@@ -621,6 +751,8 @@ async function setupRun(
       );
   }
   const plans: ReturnType<typeof planJson>[] = [];
+  /** The steps whose `--approve` this run used. */
+  const usedApprovals = new Set<string>();
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
@@ -642,8 +774,11 @@ async function setupRun(
       ? null
       : step.plan(detected, answering.all());
     if (changes) refuseSecrets(step, changes, answering);
+    const approval = planApproval(step, changes, deps.caller);
     if (options.planJson) {
-      plans.push(planJson(step, detected, settled, changes, deps.userHome));
+      plans.push(
+        planJson(step, detected, settled, changes, deps.userHome, approval),
+      );
       continue;
     }
     io.out('  detected:');
@@ -655,6 +790,7 @@ async function setupRun(
     }
     for (const line of indent(previewLines(changes, deps.userHome)))
       io.out(line);
+    for (const line of indent(approvalLines(step.id, approval))) io.out(line);
     if (options.dryRun) continue;
     if (changes.length > 0) {
       if (!options.yes) {
@@ -677,7 +813,27 @@ async function setupRun(
         if (!(await io.confirm(`Make these ${changes.length} changes?`)))
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
-      await applyPlanned(deps, step, changes, publicAnswers(answering));
+      const approved = approval
+        ? authorizeApproval(
+            deps,
+            options,
+            state,
+            step,
+            approval,
+            usedApprovals,
+            answering.save,
+          )
+        : undefined;
+      try {
+        await applyPlanned(deps, step, changes, publicAnswers(answering));
+      } finally {
+        // Used once, even when only some of its changes were made: what is
+        // left is a new plan, for the owner to see again.
+        if (approved) {
+          approved.appliedAt = io.now().toISOString();
+          answering.save();
+        }
+      }
       // The outcome holds once the step, detecting afresh, plans nothing more.
       const after = await step.detect(
         readContext(deps, `${step.id} detect`, publicAnswers(answering)),
@@ -713,7 +869,12 @@ async function setupRun(
     // controls itself, and `printing` writes the rest as `\u` escapes,
     // which are JSON too.
     for (const line of JSON.stringify(
-      { steps: plans, answers: publicAnswers(answering) },
+      {
+        version: PLAN_JSON_VERSION,
+        caller: deps.caller.kind,
+        steps: plans,
+        answers: publicAnswers(answering),
+      },
       null,
       2,
     ).split('\n'))
@@ -721,6 +882,11 @@ async function setupRun(
     return 0;
   }
   if (options.dryRun) return 0;
+  for (const given of options.approvals ?? [])
+    if (!usedApprovals.has(given.step))
+      io.err(
+        `setup: the approval of ${given.step} plan ${given.digest} was not used: no change of this run needed it`,
+      );
   io.out('setup: every step is done');
   return 0;
 }

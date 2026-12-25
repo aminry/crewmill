@@ -93,6 +93,7 @@ function harness(
   };
   return {
     deps: {
+      caller: { kind: 'owner' },
       steps,
       home,
       userHome: home,
@@ -579,6 +580,7 @@ describe('answers and the setup state', () => {
       version: 1,
       answers: { colour: 'red', queue: 'github' },
       completed: ['asking'],
+      approvals: [],
       updatedAt: '2026-12-24T23:00:00.000Z',
     });
     expect(kept).not.toContain('s3cret');

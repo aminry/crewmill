@@ -32,6 +32,7 @@ import {
 } from '../setup/steps/jobs.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { stub } from './product-pin-fixture.ts';
+import { expectPlanSchema } from './setup-plan-schema.ts';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 const SCRIPTS_DIR = join(REPO_ROOT, 'scripts', 'factory');
@@ -163,6 +164,7 @@ function mockWorld(
     out,
     err,
     deps: {
+      caller: { kind: 'owner' },
       steps: [step],
       home,
       userHome,
@@ -533,6 +535,56 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
   });
 
+  test('from the lead session, installs no job until the owner says yes to the plan', async () => {
+    const w = mockWorld();
+    preinstallCollect(w);
+    w.deps.caller = { kind: 'lead', session: 'lead-session-1' };
+    const answers = { preset: 'solo', jobs: [] };
+    expect(
+      await runSetup(w.deps, setupOptions({ planJson: true, answers })),
+    ).toBe(0);
+    const plan = JSON.parse(w.out.join('\n'));
+    expectPlanSchema(plan);
+    const { approval } = plan.steps[0];
+    expect(approval).toMatchObject({
+      reason: 'installs or switches launchd jobs',
+      required: true,
+    });
+    expect(await runSetup(w.deps, setupOptions({ yes: true, answers }))).toBe(
+      2,
+    );
+    expect(w.err.at(-1)).toContain(
+      `--approve jobs=${approval.digest} --owner-words`,
+    );
+    expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
+
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          yes: true,
+          answers,
+          approvals: [{ step: 'jobs', digest: approval.digest }],
+          ownerWords: 'Install the core jobs.',
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      w.ran.filter((call) => call.command === 'bash').length,
+    ).toBeGreaterThan(0);
+    expect(loadSetupState(w.home)).toMatchObject({
+      completed: ['jobs'],
+      approvals: [
+        {
+          step: 'jobs',
+          digest: approval.digest,
+          words: 'Install the core jobs.',
+          by: 'lead-session-1',
+        },
+      ],
+    });
+  });
+
   test('leaves an unloaded sweep plist set to dry untouched and fails verify without a setup loop', async () => {
     const w = mockWorld();
     for (const [name, env] of [
@@ -880,6 +932,7 @@ esac`,
       now: () => new Date('2026-12-25T06:00:00Z'),
     };
     const deps: EngineDeps = {
+      caller: { kind: 'owner' },
       steps: [createJobsStep()],
       home,
       userHome,
@@ -1249,6 +1302,7 @@ describe('jobs validation and crewmill doctor', () => {
     const out: string[] = [];
     const err: string[] = [];
     const deps: EngineDeps = {
+      caller: { kind: 'owner' },
       steps: [createJobsStep({ scriptsDir: SCRIPTS_DIR })],
       home: legacyHome,
       userHome,
