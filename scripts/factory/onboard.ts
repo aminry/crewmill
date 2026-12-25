@@ -6,8 +6,10 @@
 //       the project joins an installation that already runs: it is cloned into
 //       its own home, listed in that installation's projects.json, and seats
 //       the Lead session selected for that project
-//   crewmill onboard <owner/repo> --new --name <name> [options]
-//       a separate installation of its own (installation.ts), with its dashboard
+//   crewmill onboard <owner/repo> --new --name <name> [--checkout <path>] [options]
+//       a separate installation of its own (installation.ts), with its dashboard;
+//       the project's own checkout goes at --checkout (asked for when it is left
+//       out), never in or above the scratch root or an installation home
 //   options:  --dry-run   print the steps and change nothing
 //             --yes       do not ask before the steps run
 //             --skip <part>...   leave parts out: settings checkout install dashboard register seat
@@ -20,10 +22,26 @@
 // (it is run for a project that is not set up yet), so it imports none of the
 // modules that read one.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { createInterface } from 'node:readline/promises';
+import { createInterface, type Interface } from 'node:readline';
+import {
+  checkoutPath,
+  type CheckoutPlaceRules,
+  type GitRead,
+  gitReadEnv,
+  installationHomes,
+  refuseCheckout,
+  refuseProgramRoot,
+  withoutRepositorySettings,
+} from './checkout-place.ts';
 import {
   checkInstallationName,
   commandNames,
@@ -32,6 +50,7 @@ import {
   withName,
 } from './installation.ts';
 import {
+  followed,
   readInstallations,
   refuseRealScratch,
   refuseRealSettings,
@@ -71,7 +90,7 @@ export interface OnboardDeps {
   env: NodeJS.ProcessEnv;
   /** scripts/factory of the running factory: where install.sh and the dashboard installer are. */
   scripts: string;
-  /** The factory scratch root, where a separate installation's clone is made. */
+  /** The factory scratch root, where the project's own checkout may not go. */
   scratch: string;
   out: (line: string) => void;
   err: (line: string) => void;
@@ -83,10 +102,51 @@ export interface OnboardDeps {
   /** `owner/name` of the GitHub origin of a checkout, or null. */
   originOf: (checkout: string) => string | null;
   confirm: (question: string) => Promise<boolean>;
+  /** Asks a question at the terminal; resolves the answer. */
+  ask: (question: string) => Promise<string>;
+}
+
+/**
+ * Asks questions on one reader of the terminal: a reader per question would
+ * lose the lines the one before had already read (all of piped input). Lines
+ * that come before their question wait for it, stdin is paused between
+ * questions so the command can end, and the end of input answers ''.
+ */
+export function lineAsker(
+  input: NodeJS.ReadableStream,
+  output: NodeJS.WritableStream,
+) {
+  let lines: Interface | undefined;
+  let ended = false;
+  const read: string[] = [];
+  const waiting: ((line: string) => void)[] = [];
+  return async (question: string): Promise<string> => {
+    output.write(question);
+    if (!lines) {
+      lines = createInterface({ input, crlfDelay: Infinity });
+      lines.on('line', (line) => {
+        const next = waiting.shift();
+        if (next) next(line);
+        else read.push(line);
+        if (!waiting.length) lines!.pause();
+      });
+      lines.on('close', () => {
+        ended = true;
+        for (const next of waiting.splice(0)) next('');
+      });
+    }
+    if (read.length) return read.shift()!;
+    if (ended) return '';
+    return new Promise((resolve) => {
+      waiting.push(resolve);
+      lines!.resume();
+    });
+  };
 }
 
 export function realOnboardDeps(scripts: string): OnboardDeps {
   const home = homedir();
+  const ask = lineAsker(process.stdin, process.stdout);
   return {
     home,
     env: process.env,
@@ -99,23 +159,13 @@ export function realOnboardDeps(scripts: string): OnboardDeps {
       spawnSync(command, args, { env, stdio: 'inherit' }).status ?? 1,
     exists: existsSync,
     originOf: originRepo,
-    confirm: async (question) => {
-      const lines = createInterface({
-        input: process.stdin,
-        output: process.stdout,
-      });
-      try {
-        return /^y(es)?$/i.test(
-          (await lines.question(`${question} [y/N] `)).trim(),
-        );
-      } finally {
-        lines.close();
-      }
-    },
+    confirm: async (question) =>
+      /^y(es)?$/i.test((await ask(`${question} [y/N] `)).trim()),
+    ask,
   };
 }
 
-const USAGE = `usage: crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+const USAGE = `usage: crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
        crewmill offboard <id> --join <installation> [--dry-run] [--yes]
        crewmill offboard --new --name <name> [--dry-run] [--yes]
 parts: ${PARTS.join(' ')}`;
@@ -125,6 +175,7 @@ interface Options {
   join?: string;
   fresh: boolean;
   name?: string;
+  checkout?: string;
   id?: string;
   lead?: string;
   dryRun: boolean;
@@ -154,6 +205,7 @@ function parse(args: string[], onboarding: boolean): Options | string {
       if (arg === '--join') options.join = value();
       else if (arg === '--new') options.fresh = true;
       else if (arg === '--name') options.name = value();
+      else if (arg === '--checkout' && onboarding) options.checkout = value();
       else if (arg === '--id' && onboarding) options.id = value();
       else if (arg === '--lead' && onboarding) options.lead = value();
       else if (arg === '--dry-run') options.dryRun = true;
@@ -179,6 +231,8 @@ function parse(args: string[], onboarding: boolean): Options | string {
     return 'name where the project goes: --join <installation> or --new --name <name>';
   if (options.fresh && !options.name) return '--new needs --name <name>';
   if (options.join && options.name) return '--name is for --new';
+  if (options.join && options.checkout !== undefined)
+    return '--checkout is for --new';
   if (options.fresh && options.id) return '--id is for --join';
   if (options.fresh && options.lead) return '--lead is for --join';
   if (options.lead && !SESSION.test(options.lead))
@@ -220,7 +274,7 @@ interface Step {
   /** What the step runs, for the plan. */
   command: string;
   done: () => boolean;
-  run: () => number;
+  run: () => number | Promise<number>;
 }
 
 class Refused extends Error {}
@@ -422,11 +476,155 @@ function joinSteps(
   return steps;
 }
 
-function newSteps(options: Options, branch: string, deps: OnboardDeps): Step[] {
+/**
+ * The separate installation `--new --name` names: its home, and the checkout it
+ * keeps as its program root once `install.sh` has run (`crewmill.programRoot`
+ * in its product checkout), or null before that.
+ */
+function newInstallation(options: Options, deps: OnboardDeps) {
   const repo = options.repo!;
   const name = checkInstallationName(options.name!);
   const home = join(deps.home, withName(FACTORY_HOME, name));
-  const clone = join(deps.scratch, 'onboard', name, ...repo.split('/'));
+  const product = join(home, 'product');
+  // A name that is taken by another repository's installation is not onboarded over it.
+  const taken = deps.originOf(product);
+  if (taken && taken.toLowerCase() !== repo.toLowerCase())
+    throw new Refused(
+      `the installation ${name} already serves ${taken}: choose another --name, or offboard it first`,
+    );
+  let recorded: string | null = null;
+  if (deps.exists(join(product, '.git'))) {
+    const read = gitOf(deps)([
+      '-C',
+      product,
+      'config',
+      '--local',
+      '--get',
+      'crewmill.programRoot',
+    ]);
+    recorded = (read.code === 0 && read.stdout.trim()) || null;
+  }
+  return { name, home, product, recorded };
+}
+
+/** What a checkout place is checked against: the scratch root and every installation home on this Mac, the new one too. */
+function placeRules(home: string, deps: OnboardDeps): CheckoutPlaceRules {
+  return {
+    userHome: deps.home,
+    scratch: deps.scratch,
+    homes: [home, ...installationHomes(deps.home, deps.exists)],
+  };
+}
+
+const PLACE = (deps: OnboardDeps) =>
+  `outside the factory scratch root ${deps.scratch} and the installation homes`;
+
+/**
+ * Where the project's own checkout goes: the one the installation keeps, else
+ * `--checkout`, else null (no place named yet). `install.sh` keeps it as the
+ * program root, which holds the program folder and the builders' worktrees, so
+ * it is never in or above the scratch root, whose sweep would refuse every pass
+ * (scratch.ts), nor in an installation home.
+ */
+function projectCheckoutOf(
+  options: Options,
+  installation: ReturnType<typeof newInstallation>,
+  deps: OnboardDeps,
+): string | null {
+  const { name, home, product, recorded } = installation;
+  const given =
+    options.checkout === undefined
+      ? null
+      : namedPlace(options.checkout, home, deps);
+  if (recorded) {
+    if (given && followed(given) !== followed(recorded))
+      throw new Refused(
+        `the installation ${name} keeps the project's checkout at ${recorded}: leave out --checkout, or pass that path`,
+      );
+    const why = refuseCheckout(recorded, placeRules(home, deps));
+    if (why)
+      throw new Refused(
+        `the installation ${name} keeps the project's checkout at ${recorded}, and ${why}: move that checkout ${PLACE(deps)}, then point the installation at it with git -C ${product} config --local crewmill.programRoot <path>`,
+      );
+    return recorded;
+  }
+  return given;
+}
+
+/** Reads a local checkout with `git`, with none of the caller's `GIT_*` settings. */
+const gitOf =
+  (deps: OnboardDeps): GitRead =>
+  (args) =>
+    deps.run('git', args, { env: gitReadEnv(scrubbed(deps.env)) });
+
+/**
+ * Why the installer cannot be run from an existing checkout: `install.sh`
+ * keeps the folder of its common Git folder as the program root, which for a
+ * linked worktree is its main checkout, so that folder is held to the rules too.
+ */
+function refuseRoot(path: string, home: string, deps: OnboardDeps) {
+  const why = refuseProgramRoot(path, gitOf(deps), placeRules(home, deps));
+  if (why) throw new Refused(why);
+}
+
+/** A place named for the checkout (`--checkout`, or the answer at the terminal) as an absolute path, or a refusal. */
+function namedPlace(value: string, home: string, deps: OnboardDeps): string {
+  const why = refuseCheckout(value, placeRules(home, deps));
+  if (why) throw new Refused(`${value}: ${why}`);
+  const path = checkoutPath(value, deps.home)!;
+  if (deps.exists(join(path, '.git'))) refuseRoot(path, home, deps);
+  else if (occupied(path))
+    throw new Refused(
+      `${path} is taken by something that is not a Git checkout: name another folder for the checkout, or move it away`,
+    );
+  return path;
+}
+
+/** Whether something is at the path other than an empty folder. */
+function occupied(path: string) {
+  let folder: boolean;
+  try {
+    folder = statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+  return !folder || readdirSync(path).length > 0;
+}
+
+function newSteps(
+  options: Options,
+  branch: string,
+  deps: OnboardDeps,
+  installation: ReturnType<typeof newInstallation>,
+): Step[] {
+  const repo = options.repo!;
+  const { name, home } = installation;
+  let clone = projectCheckoutOf(options, installation, deps);
+  if (
+    clone === null &&
+    options.yes &&
+    !options.dryRun &&
+    !options.check &&
+    !(options.skip.has('checkout') && options.skip.has('install'))
+  )
+    throw new Refused(
+      `name where the project's own checkout of ${repo} goes with --checkout <path>, ${PLACE(deps)}: the factory keeps it, since its program folder (handovers) and the builders' worktrees live there`,
+    );
+  const unnamed = () =>
+    new Refused(
+      `the installation ${name} needs the project's own checkout of ${repo}: run again with --checkout <path>, ${PLACE(deps)}`,
+    );
+  // A run at the terminal with no place named asks for one when a step needs
+  // it, once the plan has been agreed to.
+  const askPlace = async () => {
+    const answer = (
+      await deps.ask(
+        `Where should the project's own checkout of ${repo} go? The factory keeps it: its program folder (handovers) and the builders' worktrees live there.\nAn absolute path (or one under ~/), ${PLACE(deps)}: `,
+      )
+    ).trim();
+    if (!answer) throw unnamed();
+    return namedPlace(answer, home, deps);
+  };
   const configured = join(
     deps.home,
     `.config/crewmill-${name}`,
@@ -445,13 +643,9 @@ function newSteps(options: Options, branch: string, deps: OnboardDeps): Step[] {
         ),
       ),
     );
-  const env = () => scrubbed(deps.env);
-  // A name that is taken by another repository's installation is not onboarded over it.
-  const taken = deps.originOf(join(home, 'product'));
-  if (taken && taken.toLowerCase() !== repo.toLowerCase())
-    throw new Refused(
-      `the installation ${name} already serves ${taken}: choose another --name, or offboard it first`,
-    );
+  // The clone and the installers run with no setting that points git at
+  // another repository, so install.sh keeps the checkout that was checked.
+  const env = () => withoutRepositorySettings(scrubbed(deps.env));
   const steps: Step[] = [
     settingsStep(
       repo,
@@ -462,11 +656,18 @@ function newSteps(options: Options, branch: string, deps: OnboardDeps): Step[] {
   ];
   steps.push({
     part: 'checkout',
-    title: `a clone of ${repo} for the installer`,
-    command: `gh repo clone ${cloneUrl(repo)} ${clone}`,
-    done: () => cloneOf(clone, repo, deps),
-    run: () => {
+    title: clone
+      ? `the project's own checkout of ${repo} at ${clone}, which the factory keeps`
+      : `the project's own checkout of ${repo}, which the factory keeps (name its place with --checkout <path>)`,
+    command: `gh repo clone ${cloneUrl(repo)} ${clone ?? '<path>'}`,
+    done: () => clone !== null && cloneOf(clone, repo, deps),
+    run: async () => {
+      if (!clone) {
+        clone = await askPlace();
+        if (cloneOf(clone, repo, deps)) return 0;
+      }
       refuseRealScratch(clone, deps.env);
+      refuseRealSettings(clone, deps.env);
       mkdirSync(join(clone, '..'), { recursive: true, mode: 0o700 });
       return deps.inherit(
         'gh',
@@ -478,12 +679,20 @@ function newSteps(options: Options, branch: string, deps: OnboardDeps): Step[] {
   steps.push({
     part: 'install',
     title: `the installation ${name} at ${home}, with its jobs and the ${basename(cli)} commands`,
-    command: `FACTORY_INSTALLATION=${name} FACTORY_PRODUCT_REPO=${clone} bash ${join(deps.scripts, 'install.sh')}`,
+    command: `FACTORY_INSTALLATION=${name} FACTORY_PRODUCT_REPO=${clone ?? '<path>'} bash ${join(deps.scripts, 'install.sh')}`,
     // The installer makes the app and the commands before it loads the collect job:
     // an installation without that job is not installed.
     done: () =>
       deps.exists(join(home, 'app')) && deps.exists(cli) && hasAgent('collect'),
-    run: () => {
+    run: async () => {
+      // With --skip checkout, the place is asked for here.
+      clone ??= await askPlace();
+      if (!cloneOf(clone, repo, deps))
+        throw new Refused(
+          `${clone} is not a checkout of ${repo}: leave out --skip checkout to clone it there`,
+        );
+      // The folder install.sh will keep, checked again as it is now.
+      refuseRoot(clone, home, deps);
       refuseRealSettings(home, deps.env);
       return deps.inherit('bash', [join(deps.scripts, 'install.sh')], {
         ...env(),
@@ -539,7 +748,7 @@ export async function onboardCommand(
     }
     const steps = (
       options.fresh
-        ? newSteps(options, branch, deps)
+        ? newSteps(options, branch, deps, newInstallation(options, deps))
         : joinSteps(options, branch, deps)
     ).filter((step) => !options.skip.has(step.part));
     const where = options.fresh
@@ -585,7 +794,7 @@ export async function onboardCommand(
     for (const step of steps) {
       if (step.done()) continue;
       deps.out(`== ${step.part}: ${step.title}`);
-      const status = step.run();
+      const status = await step.run();
       if (status !== 0) {
         deps.err(
           `crewmill onboard: ${step.part} failed (status ${status}); fix it and run the same command again`,
