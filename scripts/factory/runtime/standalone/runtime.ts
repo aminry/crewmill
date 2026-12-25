@@ -135,11 +135,68 @@ export function createStandaloneRuntime(
     return { cwd: realpathSync(workspace) };
   };
 
-  /** Whether a session has no turn running or waiting (or never will: archived, held). */
+  /** Everything `start` refuses, checked before it writes anything (a dry run's `describe` too). */
+  const checkStart = (spec: SessionSpec) => {
+    const adapter = adapters[spec.entry.provider];
+    if (!adapter)
+      throw new RuntimeError(
+        `the standalone runtime has no ${spec.entry.provider} adapter yet`,
+        { reason: 'not-implemented' },
+      );
+    const refusal = adapter.entryRefusal(spec.entry);
+    if (refusal) refuse(refusal);
+    if (!spec.role) refuse('a session needs a role');
+    if (!spec.prompt.trim()) refuse('a session needs a first prompt');
+    const labels: Record<string, string> = {};
+    for (const [key, value] of Object.entries(spec.labels ?? {})) {
+      if (!LABEL_KEY.test(key)) refuse(`invalid label ${JSON.stringify(key)}`);
+      labels[key] = singleLine(value, `label ${key}`);
+    }
+    const sessionEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(spec.env ?? {})) {
+      if (value === undefined) continue;
+      if (!ENV_NAME.test(name))
+        refuse(`invalid environment variable ${JSON.stringify(name)}`);
+      sessionEnv[name] = value;
+    }
+    if (
+      spec.waitSeconds !== undefined &&
+      (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
+    )
+      refuse('invalid waitSeconds');
+    if (typeof spec.workspace !== 'string') {
+      const { folder } = spec.workspace;
+      if (
+        !isAbsolute(folder) ||
+        !existsSync(folder) ||
+        !statSync(folder).isDirectory()
+      )
+        refuse(`a new local workspace needs an absolute folder: ${folder}`);
+    } else if (/^ws-[0-9a-f]{12}$/.test(spec.workspace)) {
+      if (workspaces.read(spec.workspace).archivedAt)
+        refuse(`workspace ${spec.workspace} is archived`);
+    } else if (!isAbsolute(spec.workspace))
+      refuse('a session needs a standalone workspace ID or an absolute folder');
+    else if (
+      !existsSync(spec.workspace) ||
+      !statSync(spec.workspace).isDirectory()
+    )
+      refuse(`${spec.workspace} is not a folder`);
+    return { labels, sessionEnv };
+  };
+
+  /**
+   * Whether a session has no turn running, starting or waiting; an archived or
+   * held session counts as settled, as no turn runs for it until `resume`.
+   */
   const settled = (record: SessionRecord) =>
     record.status === 'archived' ||
+    // Held first: a turn that could not start hands its messages back and holds.
     !!record.held ||
-    (!record.turn && !sessions.inbox(record.id).length);
+    (!record.turn &&
+      !sessions.inbox(record.id).length &&
+      // A turn the supervisor has claimed messages for but not yet recorded.
+      !sessions.turnMessages(record.id, record.turns + 1).length);
 
   /** Wait for the session's turns to end; a RuntimeError when they have not by the timeout. */
   const waitFor = (id: string, timeoutSeconds: number) => {
@@ -180,34 +237,7 @@ export function createStandaloneRuntime(
     },
 
     start(spec: SessionSpec): StartedSession {
-      const adapter = adapters[spec.entry.provider];
-      if (!adapter)
-        throw new RuntimeError(
-          `the standalone runtime has no ${spec.entry.provider} adapter yet`,
-          { reason: 'not-implemented' },
-        );
-      const refusal = adapter.entryRefusal(spec.entry);
-      if (refusal) refuse(refusal);
-      if (!spec.role) refuse('a session needs a role');
-      if (!spec.prompt.trim()) refuse('a session needs a first prompt');
-      const labels: Record<string, string> = {};
-      for (const [key, value] of Object.entries(spec.labels ?? {})) {
-        if (!LABEL_KEY.test(key))
-          refuse(`invalid label ${JSON.stringify(key)}`);
-        labels[key] = singleLine(value, `label ${key}`);
-      }
-      const sessionEnv: Record<string, string> = {};
-      for (const [name, value] of Object.entries(spec.env ?? {})) {
-        if (value === undefined) continue;
-        if (!ENV_NAME.test(name))
-          refuse(`invalid environment variable ${JSON.stringify(name)}`);
-        sessionEnv[name] = value;
-      }
-      if (
-        spec.waitSeconds !== undefined &&
-        (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
-      )
-        refuse('invalid waitSeconds');
+      const { labels, sessionEnv } = checkStart(spec);
       const place = placeWorkspace(spec.workspace);
       const at = now().toISOString();
       const record: SessionRecord = {
@@ -387,6 +417,7 @@ export function createStandaloneRuntime(
       switch (operation.kind) {
         case 'start': {
           const { spec } = operation;
+          checkStart(spec);
           const where =
             typeof spec.workspace === 'string'
               ? spec.workspace
@@ -402,7 +433,7 @@ export function createStandaloneRuntime(
           const { spec } = operation;
           return spec.isolation === 'local'
             ? `standalone workspace: local on ${spec.path}`
-            : `git -C ${spec.path} worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base}`;
+            : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
         }
         case 'workspace.archive':
           return `standalone workspace archive ${operation.id} (git worktree remove when clean)`;

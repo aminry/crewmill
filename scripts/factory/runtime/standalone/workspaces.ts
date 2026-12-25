@@ -161,7 +161,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
         fail(`invalid worktree folder name ${JSON.stringify(slug)}`);
       const repository = git(path, ['rev-parse', '--show-toplevel']).trim();
       mkdirSync(worktrees, { recursive: true, mode: 0o700 });
-      // git refuses a folder that already exists, as it does a branch name taken.
+      // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
       const cwd = join(worktrees, slug);
       // A new branch from the base; git refuses a branch name already taken.
       git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);

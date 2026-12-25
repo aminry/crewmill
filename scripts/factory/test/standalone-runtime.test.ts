@@ -20,7 +20,11 @@ import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
-import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
+import {
+  RuntimeError,
+  type AgentRuntime,
+  type WorkspaceSpec,
+} from '../runtime/runtime.ts';
 import {
   claudeAdapter,
   claudeTurnArgs,
@@ -350,6 +354,9 @@ describe('the standalone runtime', () => {
       while (t.store.read(started.id!).turn && Date.now() < deadline)
         await sleep(50);
       expect(t.store.read(started.id!).turn).toBeUndefined();
+      // The local workspace opened with the session goes with it; its folder stays.
+      expect(runtime.workspace.list()).toEqual([]);
+      expect(existsSync(t.work)).toBe(true);
     } finally {
       supervisor.kill('SIGTERM');
       await stopped;
@@ -360,13 +367,41 @@ describe('the standalone runtime', () => {
         spec: {
           role: 'lead',
           entry,
-          workspace: { folder: '/w' },
+          workspace: { folder: t.work },
           prompt: 'long',
         },
       }),
     ).toBe(
-      'standalone start: role lead, claude/claude-opus-5-5, in a new local workspace on /w, <fixed prompt>',
+      `standalone start: role lead, claude/claude-opus-5-5, in a new local workspace on ${t.work}, <fixed prompt>`,
     );
+    // A dry run refuses what the start itself would.
+    for (const spec of [
+      { entry: { provider: 'codex' } },
+      { workspace: 'relative' },
+      { workspace: { folder: join(t.root, 'missing') } },
+      { waitSeconds: 0 },
+    ])
+      expect(() =>
+        runtime.describe({
+          kind: 'start',
+          spec: {
+            role: 'lead',
+            entry,
+            workspace: t.work,
+            prompt: 'p',
+            ...spec,
+          },
+        }),
+      ).toThrow(RuntimeError);
+    expect(() =>
+      runtime.start({
+        role: 'lead',
+        entry,
+        workspace: t.work,
+        prompt: 'p',
+        waitSeconds: 1.5,
+      }),
+    ).toThrow(/invalid waitSeconds/);
     expect(
       runtime.describe({
         kind: 'workspace.create',
@@ -378,10 +413,33 @@ describe('the standalone runtime', () => {
           slug: 's',
         },
       }),
-    ).toBe('git -C /repo worktree add -b b -- <home>/worktrees/s origin/main');
+    ).toBe(
+      'git worktree add -b b -- <home>/worktrees/s origin/main (in the repository of /repo)',
+    );
     expect(runtime.describe({ kind: 'workspace.archive', id: 'ws-1' })).toMatch(
       /archive ws-1/,
     );
+  });
+
+  test('wait does not take a turn the supervisor has claimed but not yet recorded for one that ended', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    expect(() => runtime.wait(id, 1)).toThrow(/still has a turn/);
+    // As startTurn does, between taking the messages and naming the turn.
+    t.store.claim(id, 1);
+    expect(t.store.inbox(id)).toEqual([]);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(() => runtime.wait(id, 1)).toThrow(/still has a turn/);
+    // A held session counts as settled though its messages wait: no turn runs until resume.
+    t.store.unclaim(id, 1);
+    t.store.update(id, (record) => ({ ...record, turns: 1, held: 'no CLI' }));
+    runtime.wait(id, 1);
   });
 
   test('a supervisor runs on a home with no session yet, and picks up the first one', async () => {
@@ -976,6 +1034,14 @@ describe('standalone workspaces', () => {
         slug: '../escape',
       }),
     ).toThrow(/invalid worktree folder name/);
+    expect(() =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        branch: 'task/nobase',
+        slug: 'nobase',
+      } as unknown as WorkspaceSpec),
+    ).toThrow(/invalid base/);
     expect(git('worktree', 'list')).toContain(clean.cwd);
     expect(git('branch', '--list', 'task/*')).toMatch(
       /task\/clean[\s\S]*task\/dirty/,
