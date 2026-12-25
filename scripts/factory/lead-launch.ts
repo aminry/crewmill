@@ -44,7 +44,7 @@ import { projectScope } from './session-listing.ts';
 
 const SESSION =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const PLACEHOLDER_PROJECT = /^prj_0+$/;
+export const PLACEHOLDER_PROJECT = /^prj_0+$/;
 /** How often, and how far apart, the listing is read for the new session. */
 const LISTING_TRIES = 5;
 const LISTING_PAUSE_MS = 2_000;

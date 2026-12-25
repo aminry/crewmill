@@ -47,6 +47,8 @@ interface World {
   out: string[];
   /** What `launchctl print` says of the task runner's passes; null when not loaded. */
   pass: { runs: number; exit?: number; running?: boolean } | null;
+  /** Whether `launchctl print` fails for the loaded agent. */
+  printFails: boolean;
   writePlist: (mode: string) => void;
   writeLog: (lines: string[]) => void;
   deps: EngineDeps;
@@ -83,6 +85,7 @@ function world(
     asked,
     out,
     pass: options.pass === undefined ? { runs: 1, exit: 0 } : options.pass,
+    printFails: false,
     writePlist: (mode) => {
       writeFileSync(
         plist,
@@ -100,10 +103,15 @@ function world(
   if (options.mode !== null) w.writePlist(options.mode ?? 'dry');
   if (options.log) w.writeLog(options.log);
 
+  let prints = 0;
   const run: Runner = (command, args): RunResult => {
     ran.push([command, ...args]);
     if (command === 'launchctl' && args[0] === 'print') {
       const label = (args[1] ?? '').replace('gui/501/', '');
+      // The jobs step's read finds the agent loaded; the step's own read of
+      // its record then fails, as when launchd stops answering between them.
+      if (label === LABEL && w.printFails && (prints += 1) % 2 === 0)
+        return { code: 5, stdout: '', stderr: 'Input/output error' };
       if (label === LABEL && w.pass)
         return { code: 0, stdout: printed(w.pass), stderr: '' };
       return { code: 113, stdout: '', stderr: 'Could not find service' };
@@ -378,6 +386,50 @@ describe('verify setup step', () => {
       ),
     ).toBe(0);
     expect(slept).toBe(1);
+  });
+
+  test('the doctor, --dry-run and --plan --json report a pass still running without waiting for it', async () => {
+    let slept = 0;
+    const w = world({
+      pass: { runs: 1, running: true },
+      waitMs: 60_000,
+      sleep: async () => {
+        slept += 1;
+      },
+    });
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(await runSetup(w.deps, setupOptions({ dryRun: true }))).toBe(0);
+    expect(await runSetup(w.deps, setupOptions({ planJson: true }))).toBe(0);
+    expect(slept).toBe(0);
+    expect(w.out.join('\n')).toContain(
+      'passes: 1 started, none finished yet, one running now',
+    );
+  });
+
+  test('a loaded task runner whose launchd record cannot be read fails at once, naming the failed read', async () => {
+    let slept = 0;
+    const w = world({
+      waitMs: 60_000,
+      sleep: async () => {
+        slept += 1;
+      },
+    });
+    w.printFails = true;
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ answers: { [TASK_RUNNER_QUESTION]: true } }),
+      ),
+    ).toBe(1);
+    expect(slept).toBe(0);
+    expect(switchedOn(w)).toBe(false);
+    const text = w.out.join('\n');
+    expect(text).toContain(
+      'passes: unknown (launchctl print did not answer: Input/output error)',
+    );
+    expect(text).toContain(
+      `check the agent with launchctl print gui/<uid>/${LABEL}`,
+    );
   });
 
   test('a first pass that does not finish in time fails with how to check again', async () => {

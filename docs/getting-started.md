@@ -66,7 +66,7 @@ The run goes through the remaining steps:
 | `installation` | Asks where your project's own checkout goes (it suggests a folder beside the factory checkout), clones it there, and installs the factory: its home in `~/.local/share/crewmill`, the `crewmill` and `crewmill-task` commands, and the collect job. The factory keeps that checkout, since its program folder and the builders' worktrees live there. |
 | `accounts` | Asks which provider accounts serve the builders, the reviewers and the lead, from a routing preset. |
 | `github-settings` | Creates the labels, sets the merge method, writes the default branch ruleset and the repository variables, and on a public repository makes every outside contributor's fork pull request wait for approval before its workflows run. |
-| `lead` | Starts the lead session (the desk you talk to) on the model you choose, seats it and initializes the seat state. |
+| `lead` | Registers your project's checkout as a Paseo project when it is not one yet, then starts the lead session (the desk you talk to) there on the model you choose, seats it and initializes the seat state. |
 | `first-work` | Lists the open task issues, or prints a template for the first one. |
 | `jobs` | Installs the factory's launchd jobs for the preset, with the task runner `dry`. |
 | `state` | Checks the product checkout, the owner keys and the runner exposure of a public repository. |

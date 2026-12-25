@@ -6,7 +6,8 @@
 // exit status for the agent, and what its log says since the agent's property
 // list was written. A pass that gives up (`DOUBT: ... nothing is done this
 // tick`) exits 0, so its last line is judged too. While the first pass still
-// runs it waits for it, up to a few minutes.
+// runs, a setup run that makes changes waits for it, up to a few minutes; the
+// doctor, --dry-run and --plan --json do not wait.
 //
 // Switching the task runner on starts paid builder sessions, so it is an
 // approval: the `taskRunner` question has no yes suggestion and is asked on
@@ -49,6 +50,8 @@ export interface VerifyFacts {
   /** FACTORY_RECYCLE in the agent's property list: off, dry or on. */
   mode: string | null;
   pass: RunnerPass | null;
+  /** Why `launchctl print` gave no record of a loaded agent, or null. */
+  printError: string | null;
   log: string;
   /** When the agent's property list was written: the passes since then are this install's. */
   since: string | null;
@@ -143,6 +146,7 @@ async function inspect(
     const { facts } = await jobs.detect(context);
     const agent = facts.jobs.recycle.agents[0]!;
     let pass: RunnerPass | null = null;
+    let printError: string | null = null;
     if (agent.loaded) {
       const printed = context.run(
         'launchctl',
@@ -150,6 +154,9 @@ async function inspect(
         { env: context.env },
       );
       if (printed.code === 0) pass = parseLaunchctlPrint(printed.stdout);
+      else
+        printError =
+          printed.stderr.trim().split('\n')[0] || `exit ${printed.code}`;
     }
     const log = join(context.home, 'recycle.log');
     const since = agent.plistPresent ? modifiedAt(agent.plist) : null;
@@ -160,6 +167,7 @@ async function inspect(
       loaded: agent.loaded,
       mode: agent.mode,
       pass,
+      printError,
       log,
       since: since === null ? null : new Date(since).toISOString(),
       logTail: context.home ? readSince(log, since) : [],
@@ -167,8 +175,12 @@ async function inspect(
       appPresent: facts.appPresent,
       waited,
     };
+    // An unreadable record is reported, not waited for.
     const pending =
-      found.loaded && found.mode === 'dry' && passState(found) === 'pending';
+      found.loaded &&
+      found.mode === 'dry' &&
+      found.pass !== null &&
+      passState(found) === 'pending';
     if (!wait || !pending || Date.now() >= deadline) {
       found.waited = waited && pending;
       return found;
@@ -180,7 +192,8 @@ async function inspect(
 
 function passLine(facts: VerifyFacts): string {
   const pass = facts.pass;
-  if (!pass) return 'passes: unknown (launchctl print did not answer)';
+  if (!pass)
+    return `passes: unknown (launchctl print did not answer${facts.printError ? `: ${facts.printError}` : ''})`;
   const runs = pass.runs ?? 0;
   const exit =
     pass.lastExit === null ? 'none finished yet' : `last exit ${pass.lastExit}`;
@@ -272,6 +285,15 @@ function verifyFor(facts: VerifyFacts): Check[] {
         fix: `run ${installer} dry, then crewmill setup --only verify`,
       },
     ];
+  if (!facts.pass)
+    return [
+      {
+        name: 'dry pass',
+        ok: false,
+        lines: [passLine(facts)],
+        fix: `check the agent with launchctl print gui/<uid>/${facts.label}, then run crewmill setup --only verify`,
+      },
+    ];
   const state = passState(facts);
   if (state === 'pending')
     return [
@@ -314,7 +336,9 @@ export function createVerifyStep(
     approval: 'switches the task runner on, which starts paid builder sessions',
 
     async detect(context): Promise<Detected<VerifyFacts>> {
-      const facts = await inspect(context, options, true);
+      // Only a run that makes changes waits: the doctor, --dry-run and
+      // --plan --json report what is there now.
+      const facts = await inspect(context, options, !context.checking);
       return { lines: detectionLines(facts), facts };
     },
 

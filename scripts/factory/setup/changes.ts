@@ -511,7 +511,7 @@ function paseoReads(args: readonly string[]) {
     return true;
   if (
     args.length === 3 &&
-    (args[0] === 'provider' || args[0] === 'usage') &&
+    (args[0] === 'provider' || args[0] === 'usage' || args[0] === 'project') &&
     args[1] === 'ls' &&
     args[2] === '--json'
   )

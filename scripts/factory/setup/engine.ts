@@ -98,6 +98,7 @@ function readContext(
   deps: EngineDeps,
   phase: string,
   answers?: Answers,
+  checking = false,
 ): SetupContext {
   return {
     home: deps.home,
@@ -105,6 +106,7 @@ function readContext(
     uid: deps.uid,
     env: deps.env,
     ...(answers ? { answers } : {}),
+    ...(checking ? { checking } : {}),
     run: readOnlyRunner(deps.run, phase),
     perform: async (change) => {
       throw new Error(
@@ -758,7 +760,12 @@ async function setupRun(
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
     const detect = () =>
       step.detect(
-        readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+        readContext(
+          deps,
+          `${step.id} detect`,
+          publicAnswers(answering),
+          changesNothing,
+        ),
       );
     let detected = await detect();
     let settled = await answering.settle(step, detected, !changesNothing);
@@ -937,7 +944,7 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
-        readContext(deps, `${step.id} detect`, storedAnswers),
+        readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
@@ -947,7 +954,7 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
     try {
       checks.push(
         ...(await step.verify(
-          readContext(deps, `${step.id} verify`, storedAnswers),
+          readContext(deps, `${step.id} verify`, storedAnswers, true),
         )),
       );
     } catch (error) {

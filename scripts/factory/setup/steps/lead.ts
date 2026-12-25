@@ -5,7 +5,13 @@
 // commands. A lead the roster names while its session is listed is kept, and
 // a live session that already runs as the lead is seated instead of starting
 // another beside it.
+//
+// With the Paseo runtime, the lead and the task runner start their sessions in
+// the one Paseo project whose folder is the project's checkout (or the project
+// file's `product.paseoProjectId`): a fresh checkout is in none, so the step
+// registers it (`paseo project create`) before it starts the lead.
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RuntimeSession } from '../../runtime/runtime.ts';
 import {
@@ -65,6 +71,18 @@ export interface LeadFacts {
     session?: string;
     until: string;
   } | null;
+  /** The Paseo project sessions start in; null when the runtime is not Paseo. */
+  paseoProject: PaseoProjectFacts | null;
+}
+
+export interface PaseoProjectFacts {
+  /** The project's checkout, which the Paseo project has as its folder. */
+  checkout: string | null;
+  /** The project file's `product.paseoProjectId`, when it names one. */
+  configured: string | null;
+  /** The Paseo projects whose folder is the checkout. */
+  ids: string[];
+  error: string | null;
 }
 
 export interface LeadStepOptions {
@@ -72,6 +90,10 @@ export interface LeadStepOptions {
   userHome?: string;
   /** Why the lead may not start on an account; defaults to the usage policy's `accountExclusion`. */
   exclusion?: (account: string, role: string, now: Date) => string | null;
+  /** The project's checkout (tests); defaults to the program directory's checkout. */
+  checkout?: string | null;
+  /** `product.paseoProjectId` (tests); defaults to the project file's. */
+  paseoProjectId?: string;
 }
 
 const short = (id: string) => id.slice(0, 8);
@@ -95,6 +117,7 @@ async function detectLead(
     routes: [],
     accountsError: null,
     pendingLaunch: null,
+    paseoProject: null,
   };
   // These read the project's settings, which may refuse to load.
   let modules;
@@ -108,6 +131,8 @@ async function detectLead(
       capacity: await import('../../capacity.ts'),
       runtime: await import('../../runtime/index.ts'),
       probes: await import('../probes.ts'),
+      project: await import('../../project.ts'),
+      settings: await import('../../local-settings.ts'),
     };
   } catch (error) {
     facts.projectError = (error as Error).message;
@@ -116,8 +141,18 @@ async function detectLead(
       lines: [`project: unknown (${facts.projectError})`],
     };
   }
-  const { log, product, seats, launch, routes, capacity, runtime, probes } =
-    modules;
+  const {
+    log,
+    product,
+    seats,
+    launch,
+    routes,
+    capacity,
+    runtime,
+    probes,
+    project,
+    settings,
+  } = modules;
   const root = log.factoryPaths(context.env).root;
   facts.root = root;
   const lines = [`project home: ${root}`];
@@ -138,12 +173,48 @@ async function detectLead(
 
   facts.rosterLead = product.readRoster(seats.rosterPath(root))?.lead ?? null;
   let sessions: RuntimeSession[] = [];
+  const agents = runtime.createRuntime({
+    run: context.run,
+    root: context.home,
+    env: context.env,
+  });
   try {
-    sessions = runtime
-      .createRuntime({ run: context.run, root: context.home, env: context.env })
-      .list({ global: true });
+    sessions = agents.list({ global: true });
   } catch (error) {
     facts.listingError = (error as Error).message;
+  }
+  if (agents.kind === 'paseo') {
+    const program = product.programDirectory(context.env);
+    const checkout =
+      options.checkout !== undefined
+        ? options.checkout
+        : program
+          ? join(program, project.PRODUCT.checkoutFromProgram)
+          : null;
+    const named = options.paseoProjectId ?? project.PRODUCT.paseoProjectId;
+    const paseo: PaseoProjectFacts = {
+      checkout,
+      configured:
+        named && !launch.PLACEHOLDER_PROJECT.test(named) ? named : null,
+      ids: [],
+      error: null,
+    };
+    if (!paseo.configured && checkout) {
+      try {
+        paseo.ids = [
+          ...new Set(
+            agents
+              .projects()
+              .filter((one) => settings.paseoProjectIdAt([one], checkout))
+              .map((one) => one.projectId!),
+          ),
+        ];
+      } catch (error) {
+        paseo.error = (error as Error).message;
+      }
+    }
+    facts.paseoProject = paseo;
+    lines.push(paseoProjectLine(paseo));
   }
   const lead = sessions.find((one) => one.id === facts.rosterLead);
   facts.seated = Boolean(lead && launch.leadLabelled(lead));
@@ -227,6 +298,29 @@ async function detectLead(
   }
   return { facts, lines };
 }
+
+function paseoProjectLine(paseo: PaseoProjectFacts): string {
+  if (paseo.configured)
+    return `Paseo project: ${paseo.configured} (product.paseoProjectId)`;
+  if (!paseo.checkout)
+    return 'Paseo project: unknown (the project checkout could not be found)';
+  if (paseo.error) return `Paseo project: unreadable (${paseo.error})`;
+  if (paseo.ids.length === 1)
+    return `Paseo project: ${paseo.ids[0]} has ${paseo.checkout} as its folder`;
+  if (paseo.ids.length === 0)
+    return `Paseo project: none has ${paseo.checkout} as its folder`;
+  return `Paseo project: ${paseo.ids.length} have ${paseo.checkout} as their folder (${paseo.ids.join(', ')})`;
+}
+
+/** Whether the checkout still needs a Paseo project of its own. */
+const needsPaseoProject = (
+  paseo: PaseoProjectFacts | null,
+): paseo is PaseoProjectFacts & { checkout: string } =>
+  paseo !== null &&
+  !paseo.configured &&
+  paseo.checkout !== null &&
+  paseo.error === null &&
+  paseo.ids.length === 0;
 
 /** The route a new lead starts on: the accounts step's lead account first. */
 function suggestedRoute(routes: readonly LeadRoute[], answers: Answers) {
@@ -319,7 +413,19 @@ export function createLeadStep(
             ],
           ),
         );
+      const paseo = facts.paseoProject;
+      if (needsPaseoProject(paseo))
+        changes.push({
+          kind: 'command',
+          summary: `register ${paseo.checkout} as a Paseo project, which the lead and the task runner start their sessions in`,
+          command: 'paseo',
+          args: ['project', 'create', paseo.checkout],
+        });
+      // Two Paseo projects on the checkout leave the lead nowhere to start.
+      const blocked =
+        paseo !== null && !paseo.configured && paseo.ids.length !== 1;
       if (facts.seated || facts.listingError) return changes;
+      if (blocked && !needsPaseoProject(paseo)) return changes;
       const session =
         facts.unseated.length === 1
           ? facts.unseated[0]!.id
@@ -411,7 +517,26 @@ export function createLeadStep(
         ],
         ...(facts.seated ? {} : { fix }),
       };
-      return [seatState, lead];
+      const paseo = facts.paseoProject;
+      if (paseo === null) return [seatState, lead];
+      const found = Boolean(paseo.configured) || paseo.ids.length === 1;
+      const paseoCheck: Check = {
+        name: 'Paseo project',
+        ok: found,
+        lines: [paseoProjectLine(paseo)],
+        ...(found
+          ? {}
+          : {
+              fix: !paseo.checkout
+                ? 'run crewmill setup --only installation, which makes the project checkout'
+                : paseo.error
+                  ? 'start the agent runtime (paseo start) and run crewmill setup --only lead'
+                  : paseo.ids.length === 0
+                    ? `run crewmill setup --only lead, which registers it (paseo project create ${paseo.checkout})`
+                    : `delete all but one with paseo project delete <project-id>, or set product.paseoProjectId in .factory/project.yml`,
+            }),
+      };
+      return [seatState, paseoCheck, lead];
     },
   };
 }

@@ -204,8 +204,8 @@ export function realSetupIo(interactive: boolean): SetupIo {
 
 /**
  * The environment of a first install: a run from a checkout of the factory
- * with no product checkout beside it and none named (`scripts/setup.sh` on a
- * fresh clone). It acts for the installation it is about to make, so it gets
+ * with no product checkout beside it (a Git checkout at PRODUCT_DIR) and none
+ * named (`scripts/setup.sh` on a fresh clone). It acts for the installation it is about to make, so it gets
  * that installation's home and product checkout as the installed commands set
  * them (install-commands.sh); null when the environment already names one.
  */
@@ -214,7 +214,9 @@ export function firstInstallEnv(
   userHome: string,
   productDir = PRODUCT_DIR,
 ): NodeJS.ProcessEnv | null {
-  if (env.FACTORY_PRODUCT_DIR || existsSync(productDir)) return null;
+  // A product folder beside the clone counts only when it is a Git checkout.
+  if (env.FACTORY_PRODUCT_DIR || existsSync(join(productDir, '.git')))
+    return null;
   const name = installationName(env);
   const home = resolve(
     env.FACTORY_HOME ||
@@ -307,9 +309,24 @@ export async function realEngineDeps(
 }
 
 /** The first install's environment, null, or the exit status of a bad installation name. */
-function firstInstallEnvOrStop(): NodeJS.ProcessEnv | null | number {
+/** Where a command runs: its environment, the user's home and the product checkout it would use. */
+export interface CommandPlace {
+  env: NodeJS.ProcessEnv;
+  userHome: string;
+  productDir: string;
+}
+
+const thisPlace = (): CommandPlace => ({
+  env: process.env,
+  userHome: homedir(),
+  productDir: PRODUCT_DIR,
+});
+
+function firstInstallEnvOrStop(
+  place: CommandPlace,
+): NodeJS.ProcessEnv | null | number {
   try {
-    return firstInstallEnv(process.env, homedir());
+    return firstInstallEnv(place.env, place.userHome, place.productDir);
   } catch (error) {
     process.stderr.write(`setup: ${(error as Error).message}\n`);
     return 2;
@@ -322,13 +339,14 @@ export async function setupCommand(
   depsFor: (io: SetupIo) => Promise<EngineDeps> = realEngineDeps,
   interactive = process.stdin.isTTY === true,
   rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
 ): Promise<number> {
   const parsed = parseSetupArgs(args);
   if (typeof parsed === 'string') {
     process.stderr.write(`setup: ${parsed}\nusage: ${SETUP_USAGE}\n`);
     return 2;
   }
-  const first = firstInstallEnvOrStop();
+  const first = firstInstallEnvOrStop(place);
   if (typeof first === 'number') return first;
   if (first) return rerun(first);
   const { runSetup } = await import('./engine.ts');
@@ -360,12 +378,13 @@ export async function doctorCommand(
   depsFor: (io: SetupIo) => Promise<EngineDeps> = (io) =>
     realEngineDeps(io, true),
   rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
 ): Promise<number> {
   if (args.length > 0) {
     process.stderr.write('usage: crewmill doctor\n');
     return 2;
   }
-  const first = firstInstallEnvOrStop();
+  const first = firstInstallEnvOrStop(place);
   if (typeof first === 'number') return first;
   if (first) return rerun(first);
   const { runDoctorSteps } = await import('./engine.ts');

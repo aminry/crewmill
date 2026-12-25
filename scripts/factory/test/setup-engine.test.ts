@@ -29,9 +29,11 @@ import {
   type SetupOptions,
 } from '../setup/engine.ts';
 import {
+  doctorCommand,
   firstInstallEnv,
   loadAnswersFile,
   parseSetupArgs,
+  setupCommand,
 } from '../setup/cli.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
 import {
@@ -800,8 +802,68 @@ describe('a first install from a clone', () => {
     expect(
       firstInstallEnv({ FACTORY_PRODUCT_DIR: missing }, user, missing),
     ).toBeNull();
+    // A plain folder there is not a product checkout; a Git checkout is.
     mkdirSync(missing);
+    expect(firstInstallEnv({}, user, missing)).not.toBeNull();
+    mkdirSync(join(missing, '.git'));
     expect(firstInstallEnv({}, user, missing)).toBeNull();
+  });
+
+  test('setup and the doctor run themselves again once with that environment, and the run again goes to the engine', async () => {
+    const root = testTempDir('setup-first-install-');
+    const place = {
+      env: { PATH: '/bin' },
+      userHome: join(root, 'user'),
+      productDir: join(root, 'product'),
+    };
+    const reruns: NodeJS.ProcessEnv[] = [];
+    const rerun = (env: NodeJS.ProcessEnv) => {
+      reruns.push(env);
+      return 7;
+    };
+    let engine = 0;
+    const depsFor = async (): Promise<EngineDeps> => {
+      engine += 1;
+      throw new Error('the engine ran');
+    };
+    const home = join(place.userHome, '.local', 'share', 'crewmill');
+    const expected = {
+      PATH: '/bin',
+      FACTORY_HOME: home,
+      FACTORY_PRODUCT_DIR: join(home, 'product'),
+    };
+    expect(
+      await setupCommand(
+        ['acme/shop', '--dry-run'],
+        depsFor,
+        false,
+        rerun,
+        place,
+      ),
+    ).toBe(7);
+    expect(await doctorCommand([], depsFor, rerun, place)).toBe(7);
+    expect(reruns).toEqual([expected, expected]);
+    expect(engine).toBe(0);
+
+    // The run again has FACTORY_PRODUCT_DIR, so it never runs itself again.
+    const child = { ...place, env: expected };
+    await setupCommand(
+      ['acme/shop', '--dry-run'],
+      depsFor,
+      false,
+      rerun,
+      child,
+    );
+    await expect(doctorCommand([], depsFor, rerun, child)).rejects.toThrow(
+      'the engine ran',
+    );
+    expect(reruns).toHaveLength(2);
+    expect(engine).toBe(2);
+
+    // An installation name that is not one stops before anything runs.
+    const bad = { ...place, env: { FACTORY_INSTALLATION: 'Not A Name' } };
+    expect(await doctorCommand([], depsFor, rerun, bad)).toBe(2);
+    expect(reruns).toHaveLength(2);
   });
 });
 
@@ -1020,6 +1082,8 @@ describe('the read-only phases and the change guards', () => {
     ['git', ['config', '--get', 'remote.origin.url'], true],
     ['git', ['config', 'user.name', 'x'], false],
     ['git', ['remote', 'get-url', 'origin'], true],
+    ['paseo', ['project', 'ls', '--json'], true],
+    ['paseo', ['project', 'create', '/tmp/x'], false],
     ['git', ['remote', 'add', 'x', 'y'], false],
     ['git', ['worktree', 'list', '--porcelain'], true],
     ['git', ['worktree', 'add', '/tmp/x'], false],

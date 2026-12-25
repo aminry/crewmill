@@ -171,6 +171,12 @@ export interface SetupContext {
   env: NodeJS.ProcessEnv;
   /** Non-secret answers known so far (CLI arguments, answers file, setup state). */
   answers?: Answers;
+  /**
+   * Set in a run that changes nothing (`crewmill doctor`, `--dry-run`,
+   * `--plan --json`), which reports what is there now: a step does not wait
+   * there for something to finish.
+   */
+  checking?: boolean;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;
   /**
