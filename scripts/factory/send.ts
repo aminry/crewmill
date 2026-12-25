@@ -49,6 +49,17 @@ export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
   return env.PASEO_AGENT_ID ? 'queue' : 'steer';
 }
 
+/** Whether the caller is the roster's current lead session. */
+export function isCurrentLeadSession(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+): boolean {
+  const caller = env.PASEO_AGENT_ID;
+  return Boolean(
+    caller && lead && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead,
+  );
+}
+
 /** Who may replace a running turn: the owner shell, or the roster's current lead session. */
 export function mayInterrupt(
   env: NodeJS.ProcessEnv,
@@ -56,7 +67,7 @@ export function mayInterrupt(
 ): boolean {
   const caller = env.PASEO_AGENT_ID;
   if (!caller) return !env.FACTORY_AGENT_ROLE;
-  return env.FACTORY_AGENT_ROLE === 'lead' && caller === lead;
+  return isCurrentLeadSession(env, lead);
 }
 
 interface Listed {
@@ -339,9 +350,15 @@ export function sendToRole(
   if (problem) return fail(1, `not sent to ${name}: ${problem}`);
   const context =
     role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
+  // A verified current lead session's message to a builder (including a second
+  // seat) joins the running turn by default so it reaches a builder waiting
+  // inside its turn; `--interrupt` stays for stop orders, and every other
+  // agent-to-agent send (including messages to the lead) keeps queued delivery.
+  const leadToBuilder =
+    BUILDER_ROLES.has(role) && isCurrentLeadSession(deps.env, deps.roster.lead);
   const behavior = deps.interrupt
     ? 'interrupt'
-    : deps.joinTurn
+    : deps.joinTurn || leadToBuilder
       ? 'steer'
       : sendBehavior(deps.env);
   const sent = deps.run('paseo', [

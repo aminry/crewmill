@@ -683,8 +683,8 @@ Its clocks and receipts are in `seat-handoff.json` in the factory home; an inval
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.
-A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it.
-A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop.
+A message from an agent is queued and one from outside an agent steers, with two exceptions: a review verdict and a message from the current lead session to a builder (including a second seat) steer into the builder's turn, because that turn may be waiting for it.
+A builder's turn can run for hours, and a steered message that the builder has not read is lost if its turn is interrupted, so a stop order still uses `--interrupt`.
 `crewmill send --interrupt <role> "<message>"` (the flag may also follow the role) replaces the running turn with the message, for a stop order.
 Only the owner shell or the current lead session may use it, and it is refused for the lead as a target.
 BLOCKED or DECISION messages to the lead keep the queued delivery.
