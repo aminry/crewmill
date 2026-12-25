@@ -1578,7 +1578,7 @@ if (args[0] === 'ls') {
       }),
     ).toEqual({ lines: [], incomplete: false });
     expect(jobCallsByRun).toEqual({ 8001: 1, 8002: 2 });
-    expect(runnerCalls).toBe(0);
+    expect(runnerCalls).toBe(1);
 
     // Now test a cached in_progress job that IS still queued when crossing 1h: confirms once and alerts, then reuses cache.
     inProgressRuns = [
@@ -1890,5 +1890,181 @@ if (args[0] === 'ls') {
     });
     expect(rerunResult).toEqual({ lines: [], incomplete: false });
     expect(rerunCalls).toEqual([QUEUED_RUNS, IN_PROGRESS_RUNS]);
+  });
+
+  test('re-confirms cached in_progress runs when a matching runner comes online then goes offline, and respects the per-pass cap on confirmation reads', () => {
+    const stateDir = testTempDir('queued-runner-online-offline-');
+    let runnerOnline = false;
+    let jobs: Record<string, unknown>[] = [
+      recordedJob({
+        id: 89011,
+        run_id: 8901,
+        status: 'queued',
+        created_at: '2026-12-18T06:00:00Z',
+        labels: ['ephemeral-pool'],
+      }),
+    ];
+    let jobCalls = 0;
+
+    const makeRunner = (): Runner => (_, args) => {
+      const endpoint = args[1]!;
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`))
+        return ok(EMPTY_RUNS);
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`))
+        return ok({
+          total_count: 1,
+          workflow_runs: [
+            recordedRun({
+              id: 8901,
+              status: 'in_progress',
+              created_at: '2026-12-18T06:00:00Z',
+              run_started_at: '2026-12-18T06:00:00Z',
+            }),
+          ],
+        });
+      if (endpoint === `repos/${REPO}/actions/runners?per_page=100`) {
+        return ok({
+          total_count: runnerOnline ? 1 : 0,
+          runners: runnerOnline
+            ? [recordedRunner({ labels: [{ name: 'ephemeral-pool' }] })]
+            : [],
+        });
+      }
+      if (endpoint.includes('/runs/8901/jobs?')) {
+        jobCalls++;
+        return ok({ total_count: jobs.length, jobs });
+      }
+      throw new Error(`unexpected call: ${endpoint}`);
+    };
+
+    // Pass 1 (08:00): unmatched past 1h -> alerts and records confirmedUnmatched=true.
+    const pass1 = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: NOW,
+      stateDir,
+    });
+    expect(pass1.incomplete).toBe(false);
+    expect(pass1.lines).toHaveLength(1);
+    expect(jobCalls).toBe(1);
+
+    // Pass 2 (08:02): ephemeral runner comes online -> clears alert and clears confirmedUnmatched with 0 job calls.
+    runnerOnline = true;
+    const pass2 = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: new Date('2026-12-18T08:02:00Z'),
+      stateDir,
+    });
+    expect(pass2).toEqual({ lines: [], incomplete: false });
+    expect(jobCalls).toBe(1);
+
+    // Pass 3 (08:06): ephemeral runner finished job 89011 and went offline while another job keeps run 8901 in_progress.
+    // Because confirmedUnmatched was cleared on pass 2, watch re-reads /jobs before alerting and emits NO false alert.
+    runnerOnline = false;
+    jobs = [
+      recordedJob({
+        id: 89011,
+        run_id: 8901,
+        status: 'completed',
+        created_at: '2026-12-18T06:00:00Z',
+        runner_id: 55,
+        runner_name: 'ephemeral-55',
+        labels: ['ephemeral-pool'],
+      }),
+    ];
+    const pass3 = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: new Date('2026-12-18T08:06:00Z'),
+      stateDir,
+    });
+    expect(pass3).toEqual({ lines: [], incomplete: false });
+    expect(jobCalls).toBe(2);
+
+    // Also cover a run first cached past 1h while a matching runner is online, then runner goes offline while confirmation hits MAX_JOB_READS_PER_PASS.
+    const capDir = testTempDir('queued-runner-confirm-cap-');
+    runnerOnline = true;
+    jobs = [
+      recordedJob({
+        id: 89012,
+        run_id: 8901,
+        status: 'queued',
+        created_at: '2026-12-18T06:00:00Z',
+        labels: ['ephemeral-pool'],
+      }),
+    ];
+    jobCalls = 0;
+    expect(
+      queuedRunnerWatch({
+        run: makeRunner(),
+        repo: REPO,
+        now: NOW,
+        stateDir: capDir,
+      }),
+    ).toEqual({ lines: [], incomplete: false });
+    expect(jobCalls).toBe(1);
+
+    // Next pass: runner is offline, and MAX_JOB_READS_PER_PASS older uncached runs consume the cap first ->
+    // run 8901's confirmation re-read is deferred with incomplete=true and emits no unconfirmed alert.
+    runnerOnline = false;
+    let capJobCalls = 0;
+    const capRuns = [
+      ...Array.from({ length: MAX_JOB_READS_PER_PASS }, (_, i) =>
+        recordedRun({
+          id: 8800 + i,
+          status: 'in_progress',
+          created_at: new Date(
+            NOW.getTime() - (3 + i) * 3_600_000,
+          ).toISOString(),
+          run_started_at: new Date(
+            NOW.getTime() - (3 + i) * 3_600_000,
+          ).toISOString(),
+        }),
+      ),
+      recordedRun({
+        id: 8901,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+    ];
+    const capRunner: Runner = (_, args) => {
+      const endpoint = args[1]!;
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`))
+        return ok(EMPTY_RUNS);
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`))
+        return ok({ total_count: capRuns.length, workflow_runs: capRuns });
+      if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
+        return ok({ total_count: 0, runners: [] });
+      if (endpoint.includes('/jobs?')) {
+        capJobCalls++;
+        if (endpoint.includes('/runs/8901/jobs?')) {
+          return ok({ total_count: jobs.length, jobs });
+        }
+        return ok({ total_count: 0, jobs: [] });
+      }
+      throw new Error(`unexpected call: ${endpoint}`);
+    };
+    const capped = queuedRunnerWatch({
+      run: capRunner,
+      repo: REPO,
+      now: new Date('2026-12-18T08:02:00Z'),
+      stateDir: capDir,
+    });
+    expect(capJobCalls).toBe(MAX_JOB_READS_PER_PASS);
+    expect(capped).toEqual({ lines: [], incomplete: true });
+
+    // Following pass: older runs are now cached, so run 8901 gets its confirmation re-read and alerts cleanly.
+    const afterCap = queuedRunnerWatch({
+      run: capRunner,
+      repo: REPO,
+      now: new Date('2026-12-18T08:04:00Z'),
+      stateDir: capDir,
+    });
+    expect(capJobCalls).toBe(MAX_JOB_READS_PER_PASS + 1);
+    expect(afterCap.incomplete).toBe(false);
+    expect(afterCap.lines).toHaveLength(1);
+    expect(afterCap.lines[0]).toContain('run:8901 unmatched');
   });
 });
