@@ -338,7 +338,7 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *"repos/acme/shop/contents/.factory?"*) echo '[{"name":"project.yml","type":"file"}]' ;;
   *"repos/acme/shop/contents/.factory/project.yml"*) echo '{"type":"file","sha":"${'b'.repeat(40)}","encoding":"base64","content":"${Buffer.from(STARTER).toString('base64')}"}' ;;
   "issue list --repo acme/shop --label "*" --state open --limit 100 --json number,title,body,labels,state") echo '[]' ;;
-  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","owner":{"type":"Organization"},"visibility":"private","permissions":{"admin":true,"push":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","owner":{"type":"Organization"},"visibility":"private","private":true,"permissions":{"admin":true,"push":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );

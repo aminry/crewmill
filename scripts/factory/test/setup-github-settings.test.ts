@@ -8,6 +8,7 @@ import {
   type ProjectFileInput,
 } from '../project-defaults.ts';
 import type { ProjectFile } from '../project-types.ts';
+import { FORK_APPROVAL } from '../runner-exposure.ts';
 import type { Runner } from '../runner.ts';
 import { readsOnly } from '../setup/changes.ts';
 import {
@@ -43,6 +44,10 @@ interface MockGitHubState {
   allow_squash_merge: boolean;
   allow_merge_commit: boolean;
   allow_rebase_merge: boolean;
+  /** Defaults to true: a private repository needs no fork approval policy. */
+  private: boolean;
+  /** The fork pull request approval policy of a public repository. */
+  forkApproval: string;
   labels: MockLabel[];
   rulesets: GitHubRuleset[];
   variables: Record<string, string>;
@@ -114,6 +119,8 @@ function createMockGitHub(initial: Partial<MockGitHubState> = {}) {
     allow_squash_merge: true,
     allow_merge_commit: true,
     allow_rebase_merge: true,
+    private: true,
+    forkApproval: 'first_time_contributors',
     labels: [],
     rulesets: [],
     variables: {},
@@ -191,6 +198,7 @@ function createMockGitHub(initial: Partial<MockGitHubState> = {}) {
                   pull: true,
                 },
               }),
+          private: state.private,
           allow_squash_merge: state.allow_squash_merge,
           allow_merge_commit: state.allow_merge_commit,
           allow_rebase_merge: state.allow_rebase_merge,
@@ -220,6 +228,17 @@ function createMockGitHub(initial: Partial<MockGitHubState> = {}) {
           allow_merge_commit: state.allow_merge_commit,
           allow_rebase_merge: state.allow_rebase_merge,
         });
+      }
+    }
+
+    // Who GitHub asks before running a fork's pull request workflows
+    if (rest === '/actions/permissions/fork-pr-contributor-approval') {
+      if (method === 'GET')
+        return okJson({ approval_policy: state.forkApproval });
+      if (method === 'PUT') {
+        if (state.admin !== true) return fail(403, 'Must have admin rights');
+        state.forkApproval = String(body?.approval_policy ?? '');
+        return { code: 0, stdout: '', stderr: '' };
       }
     }
 
@@ -485,6 +504,76 @@ describe('github-settings setup step', () => {
     );
     expect(output).toContain('"name": "FACTORY_MERGE_QUEUE"');
     expect(output).toContain('"value": "mergify"');
+  });
+
+  test('a public repository is set to ask before every outside contributor fork runs, which the runner exposure check needs', async () => {
+    const project = soloProject();
+    const gh = createMockGitHub({ repo: project.product.repo, private: false });
+    const h = stepHarness(gh.run, { projectFile: project });
+
+    expect(await runSetup(h.deps, setupOptions({ dryRun: true }))).toBe(0);
+    expect(h.out).toContain(
+      '    fork pull request approval: first_time_contributors, needs update to all_external_contributors (public repository)',
+    );
+    expect(h.out).toContain(
+      `    2. GitHub PUT repos/${project.product.repo}/actions/permissions/fork-pr-contributor-approval: ask before running the workflows of every outside contributor's fork pull request (was first_time_contributors)`,
+    );
+    expect(gh.writes).toEqual([]);
+
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(gh.state.forkApproval).toBe(FORK_APPROVAL);
+    expect(gh.writes).toContainEqual({
+      method: 'PUT',
+      path: `repos/${project.product.repo}/actions/permissions/fork-pr-contributor-approval`,
+      body: { approval_policy: FORK_APPROVAL },
+    });
+    expect(h.out).toContain(
+      '  fork pull request approval: all_external_contributors',
+    );
+
+    // Set: a second run plans nothing, and the runner exposure check passes.
+    gh.writes.length = 0;
+    const again = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(again.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(gh.writes).toEqual([]);
+    expect(again.out).toContain(
+      '    fork pull request approval: all_external_contributors (ok)',
+    );
+  });
+
+  test('a private repository needs no fork approval policy and is never asked for one', async () => {
+    const project = soloProject();
+    const gh = createMockGitHub({ repo: project.product.repo });
+    const h = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(h.out).toContain(
+      '    fork pull request approval: not needed (private repository)',
+    );
+    expect(
+      [...gh.reads, ...gh.writes].map((call) => call.path),
+    ).not.toContainEqual(
+      expect.stringContaining('fork-pr-contributor-approval'),
+    );
+  });
+
+  test('an unreadable fork approval stops the plan and fails verify', async () => {
+    const project = soloProject();
+    const gh = createMockGitHub({
+      repo: project.product.repo,
+      private: false,
+      failEndpoints: {
+        [`GET repos/${project.product.repo}/actions/permissions/fork-pr-contributor-approval`]:
+          { status: 403, message: 'Resource not accessible by integration' },
+      },
+    });
+    const h = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out).toContainEqual(
+      expect.stringMatching(
+        /^ {2}FAILED fork approval: Check admin access to the Actions settings of acme\/widgets/,
+      ),
+    );
   });
 
   test('applies every planned call, verifies cleanly, and a second run plans no change', async () => {
@@ -1808,6 +1897,7 @@ builderSeats:
             full_name: 'acme/widgets',
             default_branch: 'main',
             permissions: { admin: true },
+            private: true,
             allow_squash_merge: true,
             allow_merge_commit: false,
             allow_rebase_merge: false,
