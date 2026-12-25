@@ -1,7 +1,8 @@
 // The Paseo implementation of AgentRuntime (docs/plans/easy-setup-and-runtimes.md,
-// section "The Paseo runtime"). Moves today's read-only `paseo` CLI calls behind
-// the runtime interface without changing their argument lists or semantics,
-// and starts a session in a local workspace (the setup step's lead).
+// section "The Paseo runtime"). It is the one module that runs the `paseo` CLI
+// (a boundary test enforces it): today's reads and writes moved behind the
+// runtime interface without changing their flags or semantics, and the setup
+// probe that tells whether Paseo is installed and running.
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
@@ -11,15 +12,20 @@ import {
   USAGE_ACCOUNT_NAMES,
   type AccountUsage,
   type AgentRuntime,
+  type DescribedOperation,
+  type Delivery,
   type LateStartScope,
   type ListScope,
   type LogMessage,
   type LogsOptions,
+  type ProviderInfo,
   type RuntimeProject,
   type RuntimeSchedule,
   type RuntimeSession,
   type RuntimeWorkspace,
   type SessionDetail,
+  type SendBehavior,
+  type SendOptions,
   type SessionLogs,
   type SessionSpec,
   type StartedSession,
@@ -133,6 +139,9 @@ export const paseoScheduleListArgs = (): string[] => [
 ];
 
 const LABEL_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+/** A branch or base ref the factory names: no option, space or `..`. */
+const GIT_REF = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
+const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
@@ -161,47 +170,101 @@ function requireLine(value: string, what: string): string {
 }
 
 /**
- * Exact `paseo` argument list that opens a local workspace on a folder inside
- * a Paseo project: the same flags, in the same order, as the recycle job's
- * `workspaceArgs`.
+ * Exact `paseo` argument list that opens a workspace: a local one on a folder
+ * (the recycle job's `workspaceSpec`, and a review session's), or a worktree
+ * Paseo adds from a checkout on a new branch off a base (a task slot's
+ * `taskWorkspaceSpec`), inside a Paseo project.
  */
 export function paseoWorkspaceCreateArgs(spec: WorkspaceSpec): string[] {
-  if (spec.isolation !== 'local')
-    throw new RuntimeError(
-      'Paseo runtime method workspace.create is implemented for local workspaces only',
-      { reason: 'not-implemented' },
-    );
-  if (!spec.path || !isAbsolute(spec.path))
-    throw new RuntimeError('a local workspace needs an absolute path', {
+  if (spec.isolation !== 'local' && spec.isolation !== 'worktree')
+    throw new RuntimeError('a workspace is local or a worktree', {
       reason: 'invalid-shape',
     });
-  return [
+  if (!spec.path || !isAbsolute(spec.path))
+    throw new RuntimeError(
+      `a ${spec.isolation} workspace needs an absolute path`,
+      {
+        reason: 'invalid-shape',
+      },
+    );
+  const head = [
     'workspace',
     'create',
     '--isolation',
-    'local',
+    spec.isolation,
     '--path',
     requireLine(spec.path, 'workspace path'),
     '--project',
     requirePositional(spec.project ?? '', 'project id'),
     '--title',
     requireLine(requirePositional(spec.title ?? '', 'title'), 'title'),
+  ];
+  if (spec.isolation === 'local') return [...head, '--json'];
+  return [
+    ...head,
+    '--mode',
+    'branch-off',
+    '--new-branch',
+    requireValue(spec.branch, 'branch', GIT_REF),
+    '--base',
+    requireValue(spec.base, 'base', GIT_REF),
+    '--worktree-slug',
+    requireValue(spec.slug, 'worktree slug', SLUG),
     '--json',
   ];
 }
 
+/** A dry run's stand-in for the workspace a start would open first. */
+export const PREVIEW_WORKSPACE = '<new workspace>';
+
 /**
- * Exact `paseo` argument list that starts a session from a spec: an entry of
- * the reviewed table (provider, model, thinking and mode), its workspace, its
- * labels and environment, and the prompt, last.
+ * Exact `paseo` argument list that starts a session from a spec: `--no-wait`
+ * (or, for a waited start, `--wait-timeout` before `--json`), a new local
+ * workspace's folder, the title, the entry of the reviewed table (provider,
+ * model, thinking and mode), an open workspace, the labels and environment in
+ * their order, `--json`, and the prompt, last. `preview` lets a dry run name
+ * PREVIEW_WORKSPACE for the workspace it would open.
  */
-export function paseoRunArgs(spec: SessionSpec): string[] {
-  const { entry } = spec;
+export function paseoRunArgs(
+  spec: SessionSpec,
+  { preview = false }: { preview?: boolean } = {},
+): string[] {
+  const { entry, workspace, waitSeconds } = spec;
   const provider = requireValue(entry.provider, 'provider', PROVIDER_ID);
   const providerText =
     entry.model === undefined
       ? provider
       : `${provider}/${requireValue(entry.model, 'model', OPTION_ID)}`;
+  if (
+    waitSeconds !== undefined &&
+    (!Number.isInteger(waitSeconds) || waitSeconds <= 0)
+  )
+    throw new RuntimeError('invalid wait for paseo run', {
+      reason: 'invalid-shape',
+    });
+  let opened: string[];
+  let existing: string[];
+  if (typeof workspace === 'string') {
+    opened = [];
+    existing = [
+      '--workspace',
+      preview && workspace === PREVIEW_WORKSPACE
+        ? workspace
+        : requireValue(workspace, 'workspace id', PASEO_WORKSPACE_ID),
+    ];
+  } else {
+    if (!workspace || !isAbsolute(workspace.folder))
+      throw new RuntimeError('a new local workspace needs an absolute folder', {
+        reason: 'invalid-shape',
+      });
+    opened = [
+      '--new-workspace',
+      'local',
+      '--cwd',
+      requireLine(workspace.folder, 'workspace folder'),
+    ];
+    existing = [];
+  }
   const labels = Object.entries(spec.labels ?? {}).flatMap(([key, value]) => [
     '--label',
     `${requireValue(key, 'label', LABEL_KEY)}=${requireLine(value, 'label value')}`,
@@ -216,7 +279,8 @@ export function paseoRunArgs(spec: SessionSpec): string[] {
   );
   return [
     'run',
-    '--no-wait',
+    ...(waitSeconds === undefined ? ['--no-wait'] : []),
+    ...opened,
     '--title',
     requireLine(requirePositional(spec.title ?? spec.role, 'title'), 'title'),
     '--provider',
@@ -227,13 +291,105 @@ export function paseoRunArgs(spec: SessionSpec): string[] {
     ...(entry.mode === undefined
       ? []
       : ['--mode', requireValue(entry.mode, 'mode', OPTION_ID)]),
-    '--workspace',
-    requireValue(spec.workspace, 'workspace id', PASEO_WORKSPACE_ID),
+    ...existing,
     ...labels,
     ...env,
+    ...(waitSeconds === undefined ? [] : ['--wait-timeout', `${waitSeconds}s`]),
     '--json',
     requirePositional(spec.prompt, 'prompt'),
   ];
+}
+
+const BEHAVIORS: readonly SendBehavior[] = ['queue', 'steer', 'interrupt'];
+
+/**
+ * Exact `paseo` argument list that hands a session a message without waiting
+ * for its turn; with no behavior, Paseo's default for the sender applies.
+ */
+export function paseoSendArgs(
+  id: string,
+  message: string,
+  behavior?: SendBehavior,
+): string[] {
+  if (behavior !== undefined && !BEHAVIORS.includes(behavior))
+    throw new RuntimeError('invalid behavior for paseo send', {
+      reason: 'invalid-shape',
+    });
+  return [
+    'send',
+    requirePositional(id, 'session id'),
+    requirePositional(message, 'message'),
+    ...(behavior === undefined ? [] : ['--behavior', behavior]),
+    '--no-wait',
+  ];
+}
+
+/** Exact `paseo` argument list that archives a session (`--force` stops a running one). */
+export const paseoArchiveArgs = (
+  id: string,
+  { force = false }: { force?: boolean } = {},
+): string[] => [
+  'archive',
+  requirePositional(id, 'session id'),
+  ...(force ? ['--force'] : []),
+];
+
+/** Exact `paseo` argument list that archives a workspace. */
+export const paseoWorkspaceArchiveArgs = (id: string): string[] => [
+  'workspace',
+  'archive',
+  requirePositional(id, 'workspace id'),
+];
+
+/** Exact `paseo` argument list that waits for a session's turn to end. */
+export function paseoWaitArgs(id: string, timeoutSeconds: number): string[] {
+  if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)
+    throw new RuntimeError('invalid timeout for paseo wait', {
+      reason: 'invalid-shape',
+    });
+  return [
+    'wait',
+    requirePositional(id, 'session id'),
+    '--timeout',
+    String(timeoutSeconds),
+  ];
+}
+
+/** Exact `paseo` argument list that lists Paseo's providers. */
+export const paseoProviderListArgs = (): string[] => [
+  'provider',
+  'ls',
+  '--json',
+];
+
+/** How much longer than a waited start's own wait its command may run. */
+const WAIT_GRACE_MS = 30_000;
+const PROVIDER_LIST_TIMEOUT_MS = 10_000;
+
+/**
+ * The environment `paseo run` itself runs in: the factory's, less the
+ * caller's own session, so a session the factory starts is always a
+ * top-level one with no parent even when a factory command runs inside a
+ * session.
+ */
+function topLevelEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.PASEO_AGENT_ID;
+  return env;
+}
+
+/** The session ID `paseo run --json` named: its JSON's, or its plain output's. */
+function startedId(stdout: string): string | undefined {
+  let named: unknown;
+  try {
+    const body = asRecord(JSON.parse(stdout) as unknown);
+    named = body.agentId ?? body.id ?? body.Id;
+  } catch {
+    named = stdout.trim();
+  }
+  return typeof named === 'string' && PASEO_SESSION_ID.test(named)
+    ? named
+    : undefined;
 }
 
 /** `paseo ls` shortens the home directory to `~`; paths are compared in full. */
@@ -420,20 +576,186 @@ export function parsePaseoUsageReports(value: unknown): AccountUsage[] {
   return readings;
 }
 
+const PROVIDER_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * Normalize `paseo provider ls --json` to the providers Paseo can start: a
+ * provider is available when its status is `available` and it is enabled,
+ * else it carries why not.
+ */
+export function parsePaseoProviders(value: unknown): ProviderInfo[] {
+  if (!Array.isArray(value)) return [];
+  // A provider listed twice is available when any of its rows is.
+  const providers = new Map<string, ProviderInfo>();
+  for (const item of value) {
+    const { provider, status, enabled } = asRecord(item);
+    if (typeof provider !== 'string' || !PROVIDER_NAME.test(provider)) continue;
+    if (providers.get(provider)?.available) continue;
+    const disabled = enabled === 'Disabled' || enabled === false;
+    const shown =
+      typeof status === 'string' && /^[a-z][a-z -]{0,30}$/.test(status)
+        ? status
+        : 'unknown';
+    providers.set(
+      provider,
+      status === 'available' && !disabled
+        ? { provider, available: true }
+        : {
+            provider,
+            available: false,
+            reason: disabled
+              ? 'disabled in Paseo'
+              : `Paseo reports it ${shown}`,
+          },
+    );
+  }
+  return [...providers.values()];
+}
+
+export interface PaseoDetection {
+  installed: boolean;
+  version: string | null;
+  running: boolean;
+  daemonVersion: string | null;
+  providers: string[];
+  usable: boolean;
+}
+
+function probeLine(text: string): string | null {
+  const line = text
+    .split('\n')
+    .map((part) => part.trim())
+    .find(Boolean);
+  return line ? line.slice(0, 80) : null;
+}
+
+function probeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function parseProvidersFromStatus(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const providers: string[] = [];
+  for (const item of value) {
+    const row = asRecord(item);
+    if (
+      row.available === true &&
+      typeof row.provider === 'string' &&
+      PROVIDER_NAME.test(row.provider) &&
+      !providers.includes(row.provider)
+    )
+      providers.push(row.provider);
+  }
+  return providers;
+}
+
+/**
+ * Detect the Paseo CLI, its daemon and its available providers through
+ * read-only calls, before any runtime is chosen (the setup steps' probe).
+ */
+export function probePaseo(run: Runner): PaseoDetection {
+  const versionResult = run('paseo', ['--version'], { timeoutMs: 10_000 });
+  if (versionResult.code !== 0)
+    return {
+      installed: false,
+      version: null,
+      running: false,
+      daemonVersion: null,
+      providers: [],
+      usable: false,
+    };
+  const version =
+    probeLine(versionResult.stdout) ?? probeLine(versionResult.stderr);
+  const statusResult = run('paseo', ['status', '--json'], {
+    timeoutMs: 10_000,
+  });
+  const status =
+    statusResult.code === 0 ? asRecord(probeJson(statusResult.stdout)) : null;
+  const running = Boolean(
+    status &&
+    (status.localDaemon === 'running' ||
+      status.connectedDaemon === 'reachable' ||
+      (typeof status.pid === 'number' && status.pid > 0)),
+  );
+  const daemonVersion =
+    status && typeof status.daemonVersion === 'string'
+      ? status.daemonVersion.slice(0, 40)
+      : null;
+  let providers: string[] = [];
+  if (running) {
+    const fromStatus = status
+      ? parseProvidersFromStatus(status.providers)
+      : null;
+    if (fromStatus !== null) providers = fromStatus;
+    else {
+      const listResult = run('paseo', paseoProviderListArgs(), {
+        timeoutMs: 10_000,
+      });
+      if (listResult.code === 0)
+        providers = parsePaseoProviders(probeJson(listResult.stdout))
+          .filter((one) => one.available)
+          .map((one) => one.provider);
+    }
+  }
+  return {
+    installed: true,
+    version,
+    running,
+    daemonVersion,
+    providers,
+    usable: running && providers.length > 0,
+  };
+}
+
 function commandFailed(args: string[], result: RunResult): RuntimeError {
   const request = args.slice(0, 2).join(' ');
   const shown = request.length > 120 ? `${request.slice(0, 117)}...` : request;
   const firstLine = result.stderr.trim().split('\n')[0] ?? '';
-  return new RuntimeError(`paseo ${shown} failed: ${firstLine}`.slice(0, 300), {
-    code: result.code,
-    stdout: result.stdout,
-    stderr: result.stderr,
-    reason: 'command-failed',
-  });
+  return new RuntimeError(
+    `paseo ${shown} ${result.signal ? `was stopped by ${result.signal}` : 'failed'}: ${firstLine}`.slice(
+      0,
+      300,
+    ),
+    {
+      code: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      ...(result.signal ? { signal: result.signal } : {}),
+      reason: 'command-failed',
+    },
+  );
+}
+
+/** A write's answer: nothing, or the RuntimeError of a command that failed or was stopped. */
+function ran(args: string[], result: RunResult): void {
+  if (result.code !== 0 || result.signal) throw commandFailed(args, result);
+}
+
+/** A send's arguments, or the refused Delivery of arguments that would not be safe to run. */
+function refusedOr(
+  build: () => string[],
+): { args: string[] } | { refused: Delivery } {
+  try {
+    return { args: build() };
+  } catch (error) {
+    if (!(error instanceof RuntimeError)) throw error;
+    return { refused: { delivered: false, error: error.message } };
+  }
+}
+
+/** A message's answer: delivered, or refused with what Paseo said. */
+function delivery(result: RunResult): Delivery {
+  return result.code === 0 && !result.signal
+    ? { delivered: true }
+    : { delivered: false, error: result.stderr.trim() };
 }
 
 function parseJson(args: string[], result: RunResult): unknown {
-  if (result.code !== 0) throw commandFailed(args, result);
+  if (result.code !== 0 || result.signal) throw commandFailed(args, result);
   try {
     return JSON.parse(result.stdout) as unknown;
   } catch {
@@ -447,13 +769,6 @@ function parseJson(args: string[], result: RunResult): unknown {
       },
     );
   }
-}
-
-function notImplemented(method: string): never {
-  throw new RuntimeError(
-    `Paseo runtime method ${method} is not yet implemented behind AgentRuntime`,
-    { reason: 'not-implemented' },
-  );
 }
 
 /** Create the Paseo AgentRuntime backed by `run`. */
@@ -689,41 +1004,93 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
         return { id, ...(typeof cwd === 'string' ? { cwd } : {}) };
       },
 
-      archive() {
-        return notImplemented('workspace.archive');
+      archive(id: string): void {
+        const args = paseoWorkspaceArchiveArgs(id);
+        ran(args, run('paseo', args));
       },
     },
 
-    providers() {
-      return notImplemented('providers');
-    },
-
-    start(spec: SessionSpec): StartedSession {
-      const args = paseoRunArgs(spec);
-      const result = run('paseo', args);
+    providers(): ProviderInfo[] {
+      const args = paseoProviderListArgs();
+      const result = run('paseo', args, {
+        timeoutMs: PROVIDER_LIST_TIMEOUT_MS,
+      });
       const raw = parseJson(args, result);
-      const body = asRecord(raw);
-      const id = body.agentId ?? body.id ?? body.Id;
-      if (typeof id !== 'string' || !PASEO_SESSION_ID.test(id))
-        throw new RuntimeError('paseo run did not return a session ID', {
+      if (!Array.isArray(raw))
+        throw new RuntimeError('paseo provider ls did not return a list', {
           code: result.code,
           stdout: result.stdout,
           stderr: result.stderr,
           reason: 'invalid-shape',
         });
-      return { id, workspaceId: spec.workspace };
+      return parsePaseoProviders(raw);
     },
 
-    send() {
-      return notImplemented('send');
+    start(spec: SessionSpec): StartedSession {
+      const args = paseoRunArgs(spec);
+      const result = run('paseo', args, {
+        env: topLevelEnv(),
+        ...(spec.waitSeconds === undefined
+          ? {}
+          : { timeoutMs: spec.waitSeconds * 1000 + WAIT_GRACE_MS }),
+      });
+      ran(args, result);
+      const id = startedId(result.stdout);
+      return {
+        ...(id ? { id } : {}),
+        ...(typeof spec.workspace === 'string'
+          ? { workspaceId: spec.workspace }
+          : {}),
+      };
     },
 
-    archive() {
-      return notImplemented('archive');
+    send(
+      id: string,
+      message: string,
+      behavior?: SendBehavior,
+      options: SendOptions = {},
+    ): Delivery {
+      const args = refusedOr(() => paseoSendArgs(id, message, behavior));
+      if ('refused' in args) return args.refused;
+      return delivery(run('paseo', args.args, runOptions(options)));
     },
 
-    resume() {
-      return notImplemented('resume');
+    archive(id: string, options: { force?: boolean } = {}): void {
+      const args = paseoArchiveArgs(id, options);
+      ran(args, run('paseo', args));
+    },
+
+    resume(id: string, prompt: string): Delivery {
+      // A Paseo session that stopped at its limit resumes on its next message,
+      // queued behind any turn it still runs.
+      const args = refusedOr(() => paseoSendArgs(id, prompt, 'queue'));
+      if ('refused' in args) return args.refused;
+      return delivery(run('paseo', args.args));
+    },
+
+    wait(id: string, timeoutSeconds: number): void {
+      const args = paseoWaitArgs(id, timeoutSeconds);
+      ran(
+        args,
+        run('paseo', args, {
+          env: topLevelEnv(),
+          timeoutMs: timeoutSeconds * 1000 + WAIT_GRACE_MS,
+        }),
+      );
+    },
+
+    describe(operation: DescribedOperation): string {
+      switch (operation.kind) {
+        case 'start': {
+          // The prompt is long and fixed: a dry run names it.
+          const args = paseoRunArgs(operation.spec, { preview: true });
+          return `paseo ${args.slice(0, -2).join(' ')} <fixed prompt>`;
+        }
+        case 'workspace.create':
+          return `paseo ${paseoWorkspaceCreateArgs(operation.spec).join(' ')}`;
+        case 'workspace.archive':
+          return `paseo ${paseoWorkspaceArchiveArgs(operation.id).join(' ')}`;
+      }
     },
   };
 }

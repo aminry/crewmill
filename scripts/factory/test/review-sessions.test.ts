@@ -33,6 +33,8 @@ import {
   USAGE_POLICY,
 } from '../project.ts';
 import { ROUTES } from '../recycle.ts';
+import { runtimeFor } from '../runtime/index.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
 import { observedReviewWait, reviewCostSummary } from '../review-cost.ts';
 import {
   leadOrOwner,
@@ -544,6 +546,7 @@ function fixture() {
       reviewLimits?: { g5: number; g6: number };
       projectCaps?: Parameters<typeof dispatchReviews>[0]['projectCaps'];
       lost?: Parameters<typeof dispatchReviews>[0]['lost'];
+      runtime?: Parameters<typeof dispatchReviews>[0]['runtime'];
     } = {},
   ) => {
     time += REVIEW_JOB_SECONDS * 1000;
@@ -3560,6 +3563,35 @@ test('a start that fails once it is starting counts its one launch, and a start 
   expect(row?.startFailures).toBeUndefined();
   expect(row?.failingSince).toBeUndefined();
   expect(row?.retryAt).toBeUndefined();
+  expect(f.launches).toEqual([]);
+});
+
+test('a start the runtime refuses before running goes back to the queue as a failed start, not an unconfirmed launch', () => {
+  const f = fixture();
+  expect(f.ask(FACTORY.repo, 42, 'g6')).toBe(0);
+  const base = runtimeFor(f.run);
+  let starts = 0;
+  f.jobPass({
+    runtime: {
+      ...base,
+      start: () => {
+        starts++;
+        throw new RuntimeError('the title would read as a flag', {
+          reason: 'invalid-shape',
+        });
+      },
+    },
+  });
+  expect(starts).toBe(1);
+  const [row] = readReviews(f.paths);
+  expect(row).toMatchObject({
+    status: 'queued',
+    attempts: 0,
+    startFailures: 1,
+  });
+  expect(row?.retryAt).toBeDefined();
+  expect(row?.startedAt).toBeUndefined();
+  expect(f.warnings.join('\n')).toContain('the title would read as a flag');
   expect(f.launches).toEqual([]);
 });
 

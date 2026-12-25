@@ -8,18 +8,12 @@ import {
   KNOWN_ACCOUNTS,
 } from '../model-routes.ts';
 import type { Runner } from '../runner.ts';
+import { probePaseo, type PaseoDetection } from '../runtime/paseo.ts';
+
+export { probePaseo, type PaseoDetection };
 
 export const PROVIDER_CLIS = ['claude', 'codex', 'gemini'] as const;
 export type ProviderCli = (typeof PROVIDER_CLIS)[number];
-
-export interface PaseoDetection {
-  installed: boolean;
-  version: string | null;
-  running: boolean;
-  daemonVersion: string | null;
-  providers: string[];
-  usable: boolean;
-}
 
 export interface ProviderCliDetection {
   cli: ProviderCli;
@@ -35,7 +29,6 @@ export interface RuntimeProbe {
   standaloneUsable: boolean;
 }
 
-const PROVIDER_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const SAFE_METHOD = /^[A-Za-z0-9._-]{1,40}$/;
 
 function firstLine(text: string): string | null {
@@ -58,94 +51,6 @@ function parseJson(text: string): unknown {
   } catch {
     return null;
   }
-}
-
-function parseProvidersFromStatus(value: unknown): string[] | null {
-  if (!Array.isArray(value)) return null;
-  const providers: string[] = [];
-  for (const item of value) {
-    const row = asRecord(item);
-    if (
-      row &&
-      row.available === true &&
-      typeof row.provider === 'string' &&
-      PROVIDER_NAME.test(row.provider) &&
-      !providers.includes(row.provider)
-    )
-      providers.push(row.provider);
-  }
-  return providers;
-}
-
-function parseProvidersFromList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const providers: string[] = [];
-  for (const item of value) {
-    const row = asRecord(item);
-    if (!row || typeof row.provider !== 'string') continue;
-    if (!PROVIDER_NAME.test(row.provider)) continue;
-    const enabled = row.enabled !== 'Disabled' && row.enabled !== false;
-    if (
-      row.status === 'available' &&
-      enabled &&
-      !providers.includes(row.provider)
-    )
-      providers.push(row.provider);
-  }
-  return providers;
-}
-
-/** Detect Paseo CLI, daemon state and available providers through read-only calls. */
-export function probePaseo(run: Runner): PaseoDetection {
-  const versionResult = run('paseo', ['--version'], { timeoutMs: 10_000 });
-  if (versionResult.code !== 0)
-    return {
-      installed: false,
-      version: null,
-      running: false,
-      daemonVersion: null,
-      providers: [],
-      usable: false,
-    };
-  const version =
-    firstLine(versionResult.stdout) ?? firstLine(versionResult.stderr);
-  const statusResult = run('paseo', ['status', '--json'], {
-    timeoutMs: 10_000,
-  });
-  const status =
-    statusResult.code === 0 ? asRecord(parseJson(statusResult.stdout)) : null;
-  const running = Boolean(
-    status &&
-    (status.localDaemon === 'running' ||
-      status.connectedDaemon === 'reachable' ||
-      (typeof status.pid === 'number' && status.pid > 0)),
-  );
-  const daemonVersion =
-    status && typeof status.daemonVersion === 'string'
-      ? status.daemonVersion.slice(0, 40)
-      : null;
-  let providers: string[] = [];
-  if (running) {
-    const fromStatus = status
-      ? parseProvidersFromStatus(status.providers)
-      : null;
-    if (fromStatus !== null) providers = fromStatus;
-    else {
-      const listResult = run('paseo', ['provider', 'ls', '--json'], {
-        timeoutMs: 10_000,
-      });
-      if (listResult.code === 0)
-        providers = parseProvidersFromList(parseJson(listResult.stdout));
-    }
-  }
-  return {
-    installed: true,
-    version,
-    running,
-    daemonVersion,
-    providers,
-    usable: running && providers.length > 0,
-  };
 }
 
 function nonEmptyFile(path: string): boolean {

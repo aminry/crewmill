@@ -238,15 +238,8 @@ export function tellLiveSession(
     ? (unloaded: string) => reloadProblem(run, unloaded, runtime)
     : undefined;
   if (recipientProblem(agents, id, key, reload) !== null) return 'absent';
-  const sent = run('paseo', [
-    'send',
-    id,
-    deskTag(key, process.env) + message,
-    '--behavior',
-    behavior,
-    '--no-wait',
-  ]);
-  return sent.code === 0;
+  return runtime.send(id, deskTag(key, process.env) + message, behavior)
+    .delivered;
 }
 
 /**

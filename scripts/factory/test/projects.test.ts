@@ -16,7 +16,8 @@ import { capacityPath, factorySessions, refreshAccounts } from '../capacity.ts';
 import { sharedRoot, type Paths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { PROJECT } from '../project.ts';
-import { runArgs } from '../recycle.ts';
+import { sessionSpec } from '../recycle.ts';
+import { paseoRunArgs } from '../runtime/paseo.ts';
 import { ROLE_LABEL } from '../send.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -51,6 +52,10 @@ import {
   seatProject,
   type Registry,
 } from '../projects.ts';
+
+/** A session's `paseo run` arguments (a dry run's workspace allowed). */
+const runArgs = (...args: Parameters<typeof sessionSpec>) =>
+  paseoRunArgs(sessionSpec(...args), { preview: true });
 
 const entry = (id: string, extra: object = {}) => ({
   id,

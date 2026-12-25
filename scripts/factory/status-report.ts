@@ -19,6 +19,7 @@ import { ackLines } from './watch-acks.ts';
 import { mainHealthLine, quarantineLines } from './main-health.ts';
 import { recordedLimits } from './limit-resume.ts';
 import { capacityLines } from './router.ts';
+import { readProviders } from './runtime-providers.ts';
 import {
   inactiveCapacityRoles,
   mergeAccounts,
@@ -90,6 +91,7 @@ export function reportStatus(
       inactiveCapacityRoles(readStoppedRoles(paths.root), reviews !== null),
       readUsageHistory(sharedRoot(paths), now),
       state,
+      readProviders(sharedRoot(paths), now),
     ),
     cost: taken.length ? dayReport(snapshots, state, today) : null,
     costAt: taken.at(-1)?.ts ?? null,

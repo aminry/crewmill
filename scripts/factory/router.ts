@@ -7,7 +7,8 @@
 // pace line, while it was heading for 165% of its week.
 //
 // For each role it works in four steps.
-// 1. Hard rules: G6 never on Codex (entriesOf), ended subscriptions and
+// 1. Hard rules: an entry the agent runtime cannot start (runtime-providers.ts),
+//    G6 never on Codex (entriesOf), ended subscriptions and
 //    reserved accounts (accountExclusion), limits seen in real errors
 //    (capacity.json), and current usage at 100% (less `margin` for second
 //    sessions) on either the 5-hour or weekly window. Projected quota never
@@ -62,6 +63,7 @@ import {
   projectUsage,
   type AccountProjection,
 } from './usage-projection.ts';
+import { cannotStart, type ProvidersReading } from './runtime-providers.ts';
 
 const HOUR = 60 * 60_000;
 const WEEK = 7 * 24 * HOUR;
@@ -161,6 +163,11 @@ export interface RouterInput {
   /** The fold, for each role's latest `route:` event; none means no choice is held. */
   state?: FactoryState | null;
   policy?: RoutePolicy;
+  /**
+   * The providers the agent runtime can start, read when a role is first
+   * routed (runtime-providers.ts); none, or null, skips no entry.
+   */
+  providers?: () => ProvidersReading | null;
 }
 
 /** The latest choice a `route:` event recorded for a role, if any. */
@@ -189,6 +196,7 @@ export class Router {
   private readonly planned = new Map<string, { starts: number; pct: number }>();
   private readonly chosen = new Map<string, Choice>();
   private readonly input: RouterInput;
+  private providersRead: ProvidersReading | null | undefined;
 
   constructor(input: RouterInput) {
     this.input = input;
@@ -242,6 +250,13 @@ export class Router {
     return !endsAt || Date.parse(endsAt) <= this.input.now.getTime();
   }
 
+  /** Why the runtime cannot start an entry; its providers are read once a tick. */
+  private cannotStart(entry: Entry): string | null {
+    if (this.providersRead === undefined)
+      this.providersRead = this.input.providers?.() ?? null;
+    return cannotStart(this.providersRead, entry);
+  }
+
   /** The role's current choice: this tick's, else its latest `route:` event. */
   choice(role: string): Choice | null {
     return this.chosen.get(role) ?? heldChoice(this.input.state, role);
@@ -286,6 +301,8 @@ export class Router {
       const account = accountOf(entry.provider, entry.model);
       if (seen.has(account)) continue;
       seen.add(account);
+      // An account's entries share its provider: one the runtime cannot start rules it out.
+      const blocked = this.cannotStart(entry);
       let hard: string | null = null;
       let defers = false;
       let until: string | null = null;
@@ -297,7 +314,11 @@ export class Router {
         this.policy.reserved,
       );
       if (account === avoid) hard = 'its sessions are stuck at their limit';
-      else if (excluded) {
+      else if (blocked) {
+        // The start would fail: the role waits for another entry or a fix.
+        hard = blocked;
+        defers = true;
+      } else if (excluded) {
         hard = excluded;
         defers = true;
       } else {
@@ -676,6 +697,8 @@ export function capacityLines(
   history: readonly HistoryEntry[] = [],
   /** The fold, for the choice each role holds. */
   state?: FactoryState | null,
+  /** The providers the agent runtime can start (runtime-providers.ts), for the entries it cannot. */
+  providers?: ProvidersReading | null,
 ): string[] {
   const names = [
     ...new Set([
@@ -727,6 +750,7 @@ export function capacityLines(
       now,
       inactiveRoles,
       state,
+      providers: () => providers ?? null,
     }).lines(),
   );
   return lines;

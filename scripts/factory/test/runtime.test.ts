@@ -23,7 +23,7 @@ import { factoryPaths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
-import { recycle, runArgs, workspaceArgs } from '../recycle.ts';
+import { recycle, sessionSpec } from '../recycle.ts';
 import { reviewProjectId } from '../review-runner.ts';
 import type { Runner, RunResult } from '../runner.ts';
 import { projectFixture } from './project-fixture.ts';
@@ -126,31 +126,41 @@ function makeStubRuntime(
         calls.push({ method: 'workspace.list', args: [options ?? {}] });
         return overrides.workspaces ?? [];
       },
-      create() {
-        throw new RuntimeError('not implemented', {
-          reason: 'not-implemented',
-        });
+      create(spec) {
+        calls.push({ method: 'workspace.create', args: [spec] });
+        return { id: 'wks_51ab' };
       },
-      archive() {
-        throw new RuntimeError('not implemented', {
-          reason: 'not-implemented',
-        });
+      archive(id) {
+        calls.push({ method: 'workspace.archive', args: [id] });
       },
     },
     providers() {
-      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+      calls.push({ method: 'providers', args: [] });
+      return [];
     },
-    start() {
-      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    start(spec) {
+      calls.push({ method: 'start', args: [spec] });
+      return {};
     },
-    send() {
-      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    send(id, message, behavior, options) {
+      calls.push({
+        method: 'send',
+        args: [id, message, behavior, options ?? {}],
+      });
+      return { delivered: true };
     },
-    archive() {
-      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    archive(id, options) {
+      calls.push({ method: 'archive', args: [id, options ?? {}] });
     },
-    resume() {
-      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    resume(id, prompt) {
+      calls.push({ method: 'resume', args: [id, prompt] });
+      return { delivered: true };
+    },
+    wait(id, timeoutSeconds) {
+      calls.push({ method: 'wait', args: [id, timeoutSeconds] });
+    },
+    describe(operation) {
+      return operation.kind;
     },
   };
   return { runtime, calls };
@@ -476,31 +486,17 @@ describe('Paseo argument lists match today’s CLI calls', () => {
     }
 
     const rt = createPaseoRuntime(() => ok([]));
-    const notImplemented = (call: () => unknown) => {
-      try {
-        call();
-        expect.unreachable();
-      } catch (error) {
-        expect((error as RuntimeError).reason).toBe('not-implemented');
-      }
-    };
-    notImplemented(() => rt.providers());
-    notImplemented(() => rt.send(SESSION_ID, 'hi', 'queue'));
-    notImplemented(() => rt.archive(SESSION_ID));
-    notImplemented(() => rt.resume(SESSION_ID));
-    notImplemented(() =>
-      rt.workspace.create({ isolation: 'worktree', path: '/tmp/x' }),
-    );
-    notImplemented(() => rt.workspace.archive('wks_1'));
-    // A start or workspace whose answer carries no ID is an error, not a session.
-    expect(() =>
+    // A start whose answer names no session is unconfirmed: it may be listed
+    // later (a late start), as the recycle job and the review runner read it.
+    expect(
       rt.start({
         role: 'platform-a',
         entry: { provider: 'claude' },
         workspace: 'wks_1',
         prompt: 'hi',
       }),
-    ).toThrow('paseo run did not return a session ID');
+    ).toEqual({ workspaceId: 'wks_1' });
+    // A workspace whose answer carries no ID is an error, not a workspace.
     expect(() =>
       rt.workspace.create({
         isolation: 'local',
@@ -528,7 +524,19 @@ describe('Paseo argument lists match today’s CLI calls', () => {
       }),
     ).toEqual({ id: 'wks_0a1b', cwd: '/work/shop' });
     expect(calls[0]).toEqual({
-      args: workspaceArgs('lead', '/work/shop', 'prj_a1b2'),
+      args: [
+        'workspace',
+        'create',
+        '--isolation',
+        'local',
+        '--path',
+        '/work/shop',
+        '--project',
+        'prj_a1b2',
+        '--title',
+        'SHOP lead',
+        '--json',
+      ],
       options: undefined,
     });
     expect(
@@ -573,19 +581,21 @@ describe('Paseo argument lists match today’s CLI calls', () => {
     ]);
     // The flags up to the workspace are recycle's own for the same entry.
     expect(calls[1]!.args.slice(0, 12)).toEqual(
-      runArgs(
-        'lead',
-        '/program',
-        'Shop lead',
-        'lead.md',
-        'wks_0a1b',
-        undefined,
-        {
-          provider: 'claude',
-          model: 'claude-opus-5-5',
-          thinking: 'high',
-          mode: 'auto',
-        },
+      paseoRunArgs(
+        sessionSpec(
+          'lead',
+          '/program',
+          'Shop lead',
+          'lead.md',
+          'wks_0a1b',
+          undefined,
+          {
+            provider: 'claude',
+            model: 'claude-opus-5-5',
+            thinking: 'high',
+            mode: 'auto',
+          },
+        ),
       ).slice(0, 12),
     );
     // A provider with no model, thinking or mode runs with Paseo's defaults.
@@ -1177,5 +1187,267 @@ describe('factory reads go through the AgentRuntime seam without invoking Paseo 
       readCall.lastIndex = 0;
     }
     expect(offenders).toEqual([]);
+  });
+});
+
+describe('the Paseo runtime writes (issue 102)', () => {
+  const failed = (stderr: string, signal?: string): RunResult => ({
+    code: 1,
+    stdout: '',
+    stderr,
+    ...(signal ? { signal } : {}),
+  });
+
+  test('a refused send or resume is a delivery with what Paseo said, not an error', () => {
+    const rt = createPaseoRuntime(() =>
+      failed('failed to reload session\nmore detail'),
+    );
+    expect(rt.send(SESSION_ID, 'hi', 'queue')).toEqual({
+      delivered: false,
+      error: 'failed to reload session\nmore detail',
+    });
+    expect(rt.resume(SESSION_ID, 'continue')).toEqual({
+      delivered: false,
+      error: 'failed to reload session\nmore detail',
+    });
+    // A send killed by a signal was not delivered either.
+    const stopped = createPaseoRuntime(() => ({
+      code: 0,
+      stdout: '',
+      stderr: '',
+      signal: 'SIGTERM',
+    }));
+    expect(stopped.send(SESSION_ID, 'hi').delivered).toBe(false);
+    expect(
+      createPaseoRuntime(() => ok('')).send(SESSION_ID, 'hi', 'steer'),
+    ).toEqual({ delivered: true });
+  });
+
+  test('a send or resume refused before running is an undelivered answer, and runs nothing', () => {
+    let runs = 0;
+    const rt = createPaseoRuntime(() => (runs++, ok('')));
+    const send = rt.send(SESSION_ID, '--behavior=interrupt');
+    expect(send.delivered).toBe(false);
+    expect(send.error).toBe('invalid message for paseo command');
+    expect(rt.send('--all', 'hi').delivered).toBe(false);
+    expect(
+      rt.send(SESSION_ID, 'hi', 'shout' as unknown as 'queue').delivered,
+    ).toBe(false);
+    expect(rt.resume('--all', 'continue').delivered).toBe(false);
+    expect(rt.resume(SESSION_ID, '-x').delivered).toBe(false);
+    expect(runs).toBe(0);
+  });
+
+  test('a send passes its timeout to the call, and nothing else', () => {
+    const options: unknown[] = [];
+    const rt = createPaseoRuntime((_command, _args, given) => {
+      options.push(given);
+      return ok('');
+    });
+    rt.send(SESSION_ID, 'hi', 'queue', { timeoutMs: 2500 });
+    rt.send(SESSION_ID, 'hi');
+    expect(options).toEqual([{ timeoutMs: 2500 }, undefined]);
+  });
+
+  test('a failed or stopped start, archive, workspace archive or wait is a RuntimeError with the code, output and signal', () => {
+    const stopped = createPaseoRuntime(() => failed('timed out', 'SIGKILL'));
+    const spec = {
+      role: 'backend-a',
+      entry: { provider: 'claude', model: 'claude-opus-5-5' },
+      workspace: 'wks_1',
+      prompt: 'hi',
+    };
+    for (const call of [
+      () => stopped.start(spec),
+      () => stopped.archive(SESSION_ID, { force: true }),
+      () => stopped.workspace.archive('wks_1'),
+      () => stopped.wait(SESSION_ID, 60),
+      () =>
+        stopped.workspace.create({
+          isolation: 'local',
+          path: '/work/shop',
+          project: 'prj_1',
+          title: 'T',
+        }),
+    ]) {
+      try {
+        call();
+        expect.unreachable();
+      } catch (error) {
+        expect(error).toBeInstanceOf(RuntimeError);
+        expect(error).toMatchObject({
+          reason: 'command-failed',
+          code: 1,
+          stderr: 'timed out',
+          signal: 'SIGKILL',
+        });
+        expect((error as Error).message).toContain('was stopped by SIGKILL');
+      }
+    }
+    // A code 0 with no signal is done.
+    const done = createPaseoRuntime(() => ok(''));
+    expect(() => done.archive(SESSION_ID)).not.toThrow();
+    expect(() => done.workspace.archive('wks_1')).not.toThrow();
+    expect(() => done.wait(SESSION_ID, 60)).not.toThrow();
+  });
+
+  test('a start runs as a top-level session: the caller’s own session ID never reaches paseo run', () => {
+    const previous = process.env.PASEO_AGENT_ID;
+    process.env.PASEO_AGENT_ID = OTHER_ID;
+    try {
+      const envs: (NodeJS.ProcessEnv | undefined)[] = [];
+      createPaseoRuntime((_command, _args, options) => {
+        envs.push(options?.env);
+        return ok({ agentId: SESSION_ID });
+      }).start({
+        role: 'backend-a',
+        entry: { provider: 'claude' },
+        workspace: 'wks_1',
+        prompt: 'hi',
+      });
+      expect(envs).toHaveLength(1);
+      expect(envs[0]).toBeDefined();
+      expect(envs[0]!.PASEO_AGENT_ID).toBeUndefined();
+      expect(envs[0]!.PATH).toBe(process.env.PATH);
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_AGENT_ID;
+      else process.env.PASEO_AGENT_ID = previous;
+    }
+  });
+
+  test('a worktree workspace opens on a new branch off its base, and reads back its folder', () => {
+    const calls: string[][] = [];
+    const rt = createPaseoRuntime((_command, args) => {
+      calls.push(args);
+      return ok({ workspaceId: 'wks_9f', cwd: '~/worktrees/shop-1' });
+    });
+    expect(
+      rt.workspace.create({
+        isolation: 'worktree',
+        path: '/work/shop',
+        project: 'prj_1',
+        title: 'SHOP backend-a #7',
+        branch: 'backend-a/issue-7-20261225-0947',
+        base: 'origin/main',
+        slug: 'shop-backend-a-7-20261225-0947',
+      }),
+    ).toEqual({ id: 'wks_9f', cwd: '~/worktrees/shop-1' });
+    expect(calls[0]).toEqual([
+      'workspace',
+      'create',
+      '--isolation',
+      'worktree',
+      '--path',
+      '/work/shop',
+      '--project',
+      'prj_1',
+      '--title',
+      'SHOP backend-a #7',
+      '--mode',
+      'branch-off',
+      '--new-branch',
+      'backend-a/issue-7-20261225-0947',
+      '--base',
+      'origin/main',
+      '--worktree-slug',
+      'shop-backend-a-7-20261225-0947',
+      '--json',
+    ]);
+  });
+
+  test('the writes refuse a value Paseo would read as another flag', () => {
+    const refused = (call: () => unknown) => {
+      try {
+        call();
+        expect.unreachable();
+      } catch (error) {
+        expect((error as RuntimeError).reason).toBe('invalid-shape');
+      }
+    };
+    const rt = createPaseoRuntime(() => {
+      throw new Error('nothing runs for a refused value');
+    });
+    refused(() => rt.archive('--force'));
+    refused(() => rt.workspace.archive('--all'));
+    refused(() => rt.wait(SESSION_ID, 0));
+    refused(() => rt.wait('-1', 60));
+    const worktree = {
+      isolation: 'worktree' as const,
+      path: '/work/shop',
+      project: 'prj_1',
+      title: 'T',
+      branch: 'a/b',
+      base: 'origin/main',
+      slug: 'shop-1',
+    };
+    refused(() => paseoWorkspaceCreateArgs({ ...worktree, branch: '-b' }));
+    refused(() => paseoWorkspaceCreateArgs({ ...worktree, base: 'a..b' }));
+    refused(() => paseoWorkspaceCreateArgs({ ...worktree, slug: '../up' }));
+    const spec = {
+      role: 'onboarding',
+      entry: { provider: 'codex' },
+      workspace: { folder: 'relative/checkout' },
+      prompt: 'hi',
+    };
+    refused(() => paseoRunArgs(spec));
+    refused(() =>
+      paseoRunArgs({ ...spec, workspace: { folder: '/c' }, waitSeconds: 1.5 }),
+    );
+    // A dry run's stand-in workspace is only for a description.
+    refused(() => paseoRunArgs({ ...spec, workspace: '<new workspace>' }));
+  });
+
+  test('describe names the command a dry run would run', () => {
+    const rt = createPaseoRuntime(() => {
+      throw new Error('a dry run runs nothing');
+    });
+    expect(rt.describe({ kind: 'workspace.archive', id: 'wks_1' })).toBe(
+      'paseo workspace archive wks_1',
+    );
+    expect(
+      rt.describe({
+        kind: 'start',
+        spec: {
+          role: 'backend-a',
+          entry: { provider: 'codex', model: 'gpt-6.2-sol' },
+          workspace: '<new workspace>',
+          prompt: 'a long fixed prompt',
+        },
+      }),
+    ).toBe(
+      'paseo run --no-wait --title backend-a --provider codex/gpt-6.2-sol --workspace <new workspace> <fixed prompt>',
+    );
+  });
+
+  test('providers reads which providers Paseo can start, and why not', () => {
+    const calls: { args: string[]; options: unknown }[] = [];
+    const rt = createPaseoRuntime((_command, args, options) => {
+      calls.push({ args, options });
+      return ok([
+        { provider: 'claude', status: 'available', enabled: 'Enabled' },
+        { provider: 'copilot', status: 'unavailable', enabled: 'Disabled' },
+        { provider: 'antigravity', status: 'loading', enabled: 'Enabled' },
+        { provider: 'codex', status: 'unavailable', enabled: 'Enabled' },
+        { provider: 'codex', status: 'available', enabled: 'Enabled' },
+        { provider: 'Bad Name', status: 'available' },
+        'not a row',
+      ]);
+    });
+    expect(rt.providers()).toEqual([
+      { provider: 'claude', available: true },
+      { provider: 'copilot', available: false, reason: 'disabled in Paseo' },
+      {
+        provider: 'antigravity',
+        available: false,
+        reason: 'Paseo reports it loading',
+      },
+      { provider: 'codex', available: true },
+    ]);
+    expect(calls).toEqual([
+      { args: ['provider', 'ls', '--json'], options: { timeoutMs: 10_000 } },
+    ]);
+    expect(() => createPaseoRuntime(() => ok({})).providers()).toThrow(
+      'paseo provider ls did not return a list',
+    );
   });
 });
