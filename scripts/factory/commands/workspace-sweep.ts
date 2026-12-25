@@ -9,6 +9,7 @@ export default {
   names: ['workspace-sweep'],
   usage: [
     'crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)',
+    "crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)",
   ],
   async run(rest) {
     const {
@@ -18,8 +19,13 @@ export default {
       productWorktreeRepository,
     } = await import('../product.ts');
     const { LockBusyError, withLock } = await import('../lock.ts');
-    const { ensureRoot, factoryHomeDirectories, realHomes, sameFolder } =
-      await import('../log.ts');
+    const {
+      ensureRoot,
+      factoryHomeDirectories,
+      realHomes,
+      sameFolder,
+      sharedRoot,
+    } = await import('../log.ts');
     const { realRunner } = await import('../runner.ts');
     const {
       DEFAULT_PASEO_WORKTREES_REL,
@@ -32,9 +38,17 @@ export default {
     const { defaultScratchRoot, scratchRoots } = await import('../scratch.ts');
     const { sendToRole } = await import('../send.ts');
 
+    const { releaseStandaloneWorktree } =
+      await import('../workspace-sweep-standalone.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
+
     const paths = await commandPaths();
-    if (rest.length) {
-      process.stderr.write('usage: crewmill workspace-sweep\n');
+    const release =
+      rest[0] === 'release' && rest.length === 2 ? rest[1]! : null;
+    if (rest.length && !release) {
+      process.stderr.write(
+        'usage: crewmill workspace-sweep [release <workspace>]\n',
+      );
       return 2;
     }
     const home = homedir();
@@ -143,6 +157,30 @@ export default {
     };
     // One pass at a time: a manual run and the hourly tick never overlap.
     ensureRoot(paths);
+    if (release) {
+      if (
+        runtimeFor(realRunner, { root: sharedRoot(paths) }).kind !==
+        'standalone'
+      ) {
+        process.stderr.write(
+          "factory: release is for the standalone runtime's kept worktrees; this installation runs on Paseo\n",
+        );
+        return 2;
+      }
+      try {
+        return withLock(
+          join(paths.root, 'workspace-sweep.lock'),
+          () => releaseStandaloneWorktree(deps, release),
+          { timeoutMs: 10_000 },
+        );
+      } catch (error) {
+        if (!(error instanceof LockBusyError)) throw error;
+        process.stderr.write(
+          'factory: a workspace sweep pass is running; release again once it ends\n',
+        );
+        return 1;
+      }
+    }
     try {
       const result = withLock(
         join(paths.root, 'workspace-sweep.lock'),

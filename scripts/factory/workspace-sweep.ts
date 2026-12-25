@@ -31,26 +31,20 @@
 //     hourly tick with a 1 h unchanged window, and archived by the next quick
 //     pass (45 min or more later) if unchanged, once the sweep has armed;
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
+//   - on an installation set to `standalone`, a pass of its own over that
+//     runtime's records instead (workspace-sweep-standalone.ts).
 import { PRODUCT } from './project.ts';
 import { paseoWorktreesIn } from './local-settings.ts';
 import {
   chmodSync,
   existsSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   type Stats,
   writeFileSync,
 } from 'node:fs';
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  normalize,
-  relative,
-} from 'node:path';
+import { isAbsolute, join, normalize } from 'node:path';
 import type { Roster } from './product.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import { ROW } from './roster.ts';
@@ -63,11 +57,39 @@ import {
 } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault, SHARED } from './scratch.ts';
+import {
+  STANDALONE_SWEEP_STATE,
+  standaloneWorkspaceSweep,
+} from './workspace-sweep-standalone.ts';
+import {
+  AGENT_IDLE_MS,
+  forms,
+  LISTING_GOOD_MS,
+  overlaps,
+  overlapsLocation,
+  parseWorktrees,
+  PASS_EVERY_MS,
+  readOpenFiles,
+  real,
+  sameLocation,
+  strictlyUnder,
+  under,
+  walkWorktree,
+  WORKTREE_UNCHANGED_MS,
+  type OpenFile,
+  type ProcessInfo,
+  type WorktreeEntry,
+} from './worktree-evidence.ts';
 
-export const PASS_EVERY_MS = 24 * 60 * 60_000;
-export const AGENT_IDLE_MS = 24 * 60 * 60_000;
-export const WORKTREE_UNCHANGED_MS = 48 * 60 * 60_000;
-export const LISTING_GOOD_MS = 48 * 60 * 60_000;
+export {
+  AGENT_IDLE_MS,
+  LISTING_GOOD_MS,
+  parseLsof,
+  parseWorktrees,
+  PASS_EVERY_MS,
+  WORKTREE_UNCHANGED_MS,
+} from './worktree-evidence.ts';
+
 /** Quick passes run at most this often; the job ticks hourly. */
 export const QUICK_EVERY_MS = 45 * 60_000;
 /** The quick lane's unchanged window for a merged or closed pull request's worktree. */
@@ -171,18 +193,6 @@ interface PaseoAgent {
   workspaceId?: string | null;
 }
 
-interface WorktreeEntry {
-  path: string;
-  head?: string;
-  branch?: string;
-  locked: boolean;
-  /** The reason given to `git worktree lock --reason`, when there is one. */
-  lockReason?: string;
-  bare: boolean;
-  prunable: boolean;
-  main: boolean;
-}
-
 /** One lane's listing: item key to fingerprint. */
 interface QuickListing {
   at: string;
@@ -212,21 +222,6 @@ interface State {
   reportedLocks?: Record<string, string>;
   waiting?: WaitingSummary;
 }
-
-/** One process as `lsof -F pRucfn` shows it. */
-interface ProcessInfo {
-  pid: number;
-  ppid: number | null;
-  uid: number | null;
-  command: string;
-  cwd?: string;
-}
-
-interface OpenFile {
-  pid: number;
-  path: string;
-}
-
 interface Evidence {
   workspaces: PaseoWorkspace[];
   agents: PaseoAgent[];
@@ -312,18 +307,6 @@ type WorktreeVerdict =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-const under = (path: string, folder: string) =>
-  folder === '/'
-    ? path.startsWith('/')
-    : path === folder || path.startsWith(`${folder}/`);
-
-const strictlyUnder = (path: string, folder: string) =>
-  folder === '/'
-    ? path.startsWith('/') && path !== '/'
-    : path !== folder && path.startsWith(`${folder}/`);
-
-const overlaps = (a: string, b: string) => under(a, b) || under(b, a);
-
 function validRepoSlug(slug: string): boolean {
   const parts = slug.split('/');
   if (parts.length !== 2) return false;
@@ -337,78 +320,6 @@ export function expandHome(raw: string, home: string): string {
   if (raw === '~') return home;
   if (raw.startsWith('~/')) return join(home, raw.slice(2));
   return raw;
-}
-
-/** The path with its links resolved, as far as it still exists. */
-function real(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    const parent = dirname(path);
-    return parent === path ? path : join(real(parent), basename(path));
-  }
-}
-
-/** The path as written, and with each of its ancestors resolved in turn. */
-function forms(path: string): string[] {
-  const all = [path];
-  for (let at = path; ; at = dirname(at)) {
-    all.push(join(real(at), relative(at, path)));
-    if (dirname(at) === at) return [...new Set(all)];
-  }
-}
-
-function sameLocation(a: string, b: string): boolean {
-  const af = forms(a);
-  const bf = forms(b);
-  return af.some((one) => bf.includes(one));
-}
-
-function overlapsLocation(a: string, b: string): boolean {
-  const af = forms(a);
-  const bf = forms(b);
-  return af.some((one) => bf.some((two) => overlaps(one, two)));
-}
-
-/** Parse `git worktree list --porcelain` into entries; the first is the main checkout. */
-export function parseWorktrees(stdout: string): WorktreeEntry[] {
-  const entries: WorktreeEntry[] = [];
-  let current: WorktreeEntry | null = null;
-  const finish = () => {
-    if (current) entries.push(current);
-    current = null;
-  };
-  for (const raw of stdout.split('\n')) {
-    const line = raw.trimEnd();
-    if (!line) {
-      finish();
-      continue;
-    }
-    if (line.startsWith('worktree ')) {
-      finish();
-      current = {
-        path: line.slice('worktree '.length),
-        locked: false,
-        bare: false,
-        prunable: false,
-        main: entries.length === 0,
-      };
-      continue;
-    }
-    if (!current) continue;
-    if (line.startsWith('HEAD ')) current.head = line.slice('HEAD '.length);
-    else if (line.startsWith('branch '))
-      current.branch = line.slice('branch '.length);
-    else if (line === 'locked') current.locked = true;
-    else if (line.startsWith('locked ')) {
-      current.locked = true;
-      current.lockReason = line.slice('locked '.length);
-    } else if (line === 'bare') current.bare = true;
-    else if (line === 'prunable' || line.startsWith('prunable '))
-      current.prunable = true;
-  }
-  finish();
-  return entries;
 }
 
 function protectedFolders(deps: WorkspaceSweepDeps): string[] {
@@ -629,70 +540,12 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   };
 }
 
-/**
- * Parse `lsof -n -P -F pRucfn`: a `p` line starts each process (then its
- * parent `R`, user ID `u` and command `c`), an `f` line each file of it, and
- * an `n` line names that file. Only absolute names are kept.
- */
-export function parseLsof(stdout: string): {
-  open: OpenFile[];
-  processes: Map<number, ProcessInfo>;
-} {
-  const open: OpenFile[] = [];
-  const processes = new Map<number, ProcessInfo>();
-  let current: ProcessInfo | undefined;
-  let fd = '';
-  const number = (text: string) =>
-    /^\d+$/.test(text) ? Number(text) : Number.NaN;
-  for (const line of stdout.split('\n')) {
-    const value = line.slice(1);
-    switch (line[0]) {
-      case 'p': {
-        const pid = number(value);
-        current = Number.isSafeInteger(pid)
-          ? { pid, ppid: null, uid: null, command: '' }
-          : undefined;
-        if (current) processes.set(pid, current);
-        fd = '';
-        break;
-      }
-      case 'R':
-        if (current && Number.isSafeInteger(number(value)))
-          current.ppid = number(value);
-        break;
-      case 'u':
-        if (current && Number.isSafeInteger(number(value)))
-          current.uid = number(value);
-        break;
-      case 'c':
-        if (current) current.command = value;
-        break;
-      case 'f':
-        fd = value;
-        break;
-      case 'n':
-        if (!value.startsWith('/')) break;
-        // A name before any process line has no owner: pid 0, never a stray.
-        open.push({ pid: current?.pid ?? 0, path: value });
-        if (current && fd === 'cwd') current.cwd = value;
-        break;
-    }
-  }
-  return { open, processes };
-}
-
 /** Read every open file with its process; fail-closed when lsof cannot be trusted. */
 function readOpen(deps: WorkspaceSweepDeps, evidence: Evidence): string | null {
-  const lsof = deps.run('lsof', ['-n', '-P', '-FpRucfn']);
-  const parsed = parseLsof(lsof.stdout);
-  if (
-    lsof.signal ||
-    lsof.stderr.startsWith('Error:') ||
-    !parsed.open.some((file) => file.path === deps.cwd)
-  )
-    return 'the open files could not be read';
-  evidence.open = parsed.open;
-  evidence.processes = parsed.processes;
+  const read = readOpenFiles(deps.run, deps.cwd);
+  if (typeof read === 'string') return read;
+  evidence.open = read.open;
+  evidence.processes = read.processes;
   return null;
 }
 
@@ -775,65 +628,6 @@ function isInScopeWorktree(
     }
     return null;
   }
-}
-
-/**
- * Walks a worktree and its gitdir without following links; returns the newest
- * mtime/ctime or a reason to keep it. Skips recursing inside `node_modules`
- * (checking the folder itself and `.modules.yaml` so installs are seen without
- * stating tens of thousands of nested files).
- */
-function walkWorktree(
-  deps: WorkspaceSweepDeps,
-  wtPath: string,
-  gitDir: string,
-  cutoff: number,
-  window: string,
-): { keep: string } | { newest: number } {
-  const recent = { keep: `changed in the last ${window}` };
-  let newest = 0;
-  try {
-    const rootStat = deps.lstat(wtPath);
-    const device = rootStat.dev;
-    const stack = [wtPath];
-    while (stack.length) {
-      const current = stack.pop()!;
-      const stat = deps.lstat(current);
-      if (stat.dev !== device) return { keep: 'holds a mounted volume' };
-      const changed = Math.max(stat.mtimeMs, stat.ctimeMs);
-      if (changed >= cutoff) return recent;
-      if (changed > newest) newest = changed;
-      if (stat.isDirectory()) {
-        if (current !== wtPath && basename(current) === 'node_modules') {
-          const modulesYaml = join(current, '.modules.yaml');
-          if (existsSync(modulesYaml)) {
-            const mStat = deps.lstat(modulesYaml);
-            const mChanged = Math.max(mStat.mtimeMs, mStat.ctimeMs);
-            if (mChanged >= cutoff) return recent;
-            if (mChanged > newest) newest = mChanged;
-          }
-          continue;
-        }
-        for (const name of readdirSync(current))
-          stack.push(join(current, name));
-      }
-    }
-    const gitStat = deps.lstat(gitDir);
-    const gitChanged = Math.max(gitStat.mtimeMs, gitStat.ctimeMs);
-    if (gitChanged >= cutoff) return recent;
-    if (gitChanged > newest) newest = gitChanged;
-    for (const name of ['HEAD', 'index', 'ORIG_HEAD', join('logs', 'HEAD')]) {
-      const file = join(gitDir, name);
-      if (!existsSync(file)) continue;
-      const fStat = deps.lstat(file);
-      const fChanged = Math.max(fStat.mtimeMs, fStat.ctimeMs);
-      if (fChanged >= cutoff) return recent;
-      if (fChanged > newest) newest = fChanged;
-    }
-  } catch {
-    return { keep: 'something in it could not be read' };
-  }
-  return { newest };
 }
 
 function checkHeadPr(
@@ -1087,7 +881,13 @@ function judgeWorktree(
     : join(entry.path, rawGitDir);
 
   const cutoff = deps.now().getTime() - lane.unchangedMs;
-  const walked = walkWorktree(deps, realPath, gitDir, cutoff, lane.window);
+  const walked = walkWorktree(
+    deps.lstat,
+    realPath,
+    gitDir,
+    cutoff,
+    lane.window,
+  );
   if ('keep' in walked) return walked;
 
   let reason: string;
@@ -2185,20 +1985,15 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
 
 export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   if (deps.mode === 'off') return 'off';
-  // Its rules are about Paseo's workspaces. The standalone runtime removes a
-  // clean worktree with its last session; one it keeps (uncommitted changes,
-  // or a hard-stopped task's) stays until a sweep of its own exists.
+  // The standalone runtime's own records have a pass of their own, with the
+  // same two-pass, fingerprinted, dry-first rules (workspace-sweep-standalone.ts).
   if (
     runtimeFor(deps.run, {
       runtime: deps.runtime,
       root: sharedRoot(deps.paths),
     }).kind === 'standalone'
-  ) {
-    deps.out(
-      "off: the installation runs on the standalone runtime, which removes a clean worktree with its last session; this sweep reads Paseo's workspaces only",
-    );
-    return 'off';
-  }
+  )
+    return standaloneWorkspaceSweep(deps);
   const file = join(deps.paths.root, 'workspace-sweep.json');
   let state: State = {};
   try {
@@ -2267,31 +2062,46 @@ export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   return result;
 }
 
-/** The finished workspaces the last pass left waiting, for `crewmill status`. */
+/**
+ * The finished workspaces the last pass left waiting, for `crewmill status`:
+ * the Paseo sweep's or the standalone runtime's, whichever passed last.
+ */
 export function readWorkspaceSweepWaiting(root: string): {
   at: string;
   count: number;
   reasons: [string, number][];
 } | null {
-  try {
-    const parsed: unknown = JSON.parse(
-      readFileSync(join(root, 'workspace-sweep.json'), 'utf8'),
-    );
-    if (!isRecord(parsed) || !isRecord(parsed.waiting)) return null;
-    const { at } = parsed.waiting;
-    if (typeof at !== 'string') return null;
-    const reasons = new Map<string, number>();
-    const all = Object.values(strings(parsed.waiting.workspaces));
-    for (const reason of all)
-      reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
-    return {
-      at,
-      count: all.length,
-      reasons: [...reasons].sort(
-        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
-      ),
-    };
-  } catch {
-    return null;
-  }
+  const read = (file: string) => {
+    try {
+      const parsed: unknown = JSON.parse(
+        readFileSync(join(root, file), 'utf8'),
+      );
+      if (!isRecord(parsed) || !isRecord(parsed.waiting)) return null;
+      const { at } = parsed.waiting;
+      if (typeof at !== 'string' || !Number.isFinite(Date.parse(at)))
+        return null;
+      return { at, all: Object.values(strings(parsed.waiting.workspaces)) };
+    } catch {
+      return null;
+    }
+  };
+  const newest = [
+    read('workspace-sweep.json'),
+    read(STANDALONE_SWEEP_STATE),
+  ].reduce<ReturnType<typeof read>>(
+    (best, one) =>
+      one && (!best || Date.parse(one.at) > Date.parse(best.at)) ? one : best,
+    null,
+  );
+  if (!newest) return null;
+  const reasons = new Map<string, number>();
+  for (const reason of newest.all)
+    reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  return {
+    at: newest.at,
+    count: newest.all.length,
+    reasons: [...reasons].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    ),
+  };
 }
