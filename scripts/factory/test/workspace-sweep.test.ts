@@ -2446,6 +2446,14 @@ describe('a HEAD inside a merged or closed pull request (issue 226)', () => {
       );
       const finalHead = finishElsewhere(f, wt, branch, 3101, state);
       expect(hasCommit(f.productCheckout, finalHead)).toBe(false);
+      // A checkout that mirrors pull requests: a fetch of refs/pull/<n>/head
+      // would update refs/remotes/origin/pr/<n> through this refspec.
+      gitRun(f.productCheckout, [
+        'config',
+        '--add',
+        'remote.origin.fetch',
+        '+refs/pull/*/head:refs/remotes/origin/pr/*',
+      ]);
       const refsBefore = gitRun(f.productCheckout, ['for-each-ref']);
 
       expect(workspaceSweep(f.deps())).toBe('dry');
@@ -2465,6 +2473,50 @@ describe('a HEAD inside a merged or closed pull request (issue 226)', () => {
     },
     20_000,
   );
+
+  test('a final head already here is not fetched, and a merged PR is preferred over a closed one', () => {
+    const f = makeFixture();
+    const branch = 'platform/both';
+    const wt = f.addWorktree(
+      join(f.scratchRoot, 'platform', 'wt-both'),
+      branch,
+      {
+        push: true,
+        extraCommit: true,
+      },
+    );
+    const finalHead = finishElsewhere(f, wt, branch, 3302, 'closed');
+    f.prBySha.set(wt.head, [
+      ...(f.prBySha.get(wt.head) ?? []),
+      {
+        number: 3301,
+        state: 'closed',
+        merged_at: '2026-12-07T00:00:00Z',
+        head: { sha: finalHead },
+      },
+    ]);
+    gitRun(f.productCheckout, [
+      'fetch',
+      '-q',
+      '--no-write-fetch-head',
+      'origin',
+      'refs/pull/3302/head',
+    ]);
+    expect(hasCommit(f.productCheckout, finalHead)).toBe(true);
+    const base = f.deps();
+    const fetches: string[][] = [];
+    const deps = f.deps({
+      run: (command, args, options) => {
+        if (command === 'git' && args.includes('fetch')) fetches.push(args);
+        return base.run(command, args, options);
+      },
+    });
+    expect(workspaceSweep(deps)).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      `would remove worktree ${JSON.stringify(wt.path)} (${wt.head.slice(0, 9)}): clean, unchanged 48 h+, HEAD inside merged PR #3301`,
+    );
+    expect(fetches).toEqual([]);
+  }, 20_000);
 
   test('the daily lane keeps a HEAD ahead of the final head, a dirty tree, a live session, an unreadable final head and a detached HEAD', () => {
     const f = makeFixture();

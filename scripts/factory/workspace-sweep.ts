@@ -878,8 +878,10 @@ function insidePrHead(
     return found.code === 0 && !found.signal;
   };
   if (!have()) {
-    // Objects only: no ref, no FETCH_HEAD, no submodule, no maintenance run in
-    // the checkout, and no credential prompt for a job with no one to answer.
+    // Objects only: no ref (`--refmap=` skips the configured fetch refspecs,
+    // which would otherwise update a matching remote-tracking ref), no
+    // FETCH_HEAD, no submodule, no maintenance run in the checkout, and no
+    // credential prompt for a job with no one to answer.
     const fetch = deps.run(
       'git',
       [
@@ -891,6 +893,7 @@ function insidePrHead(
         '--no-write-fetch-head',
         '--no-recurse-submodules',
         '--no-auto-maintenance',
+        '--refmap=',
         'origin',
         `refs/pull/${String(number)}/head`,
       ],
