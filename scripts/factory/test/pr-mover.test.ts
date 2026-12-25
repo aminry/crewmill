@@ -389,6 +389,62 @@ describe('review-owed: a settled draft with a complete Self-check', () => {
     expect(t.asks).toEqual(['5 a']);
   });
 
+  test("the check notice's green outlasts the pass's own earlier not-green read", () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.green = false;
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    expect(record(5)!.checks?.result).toBe('not-green');
+    t.delivered = 'green';
+    t.pass();
+    expect(t.reads).toEqual(['green 5', 'read 5']);
+    expect(t.asks).toEqual(['5 a']);
+  });
+
+  test('a told red whose owner is gone is read again, and a green head moves on (issue 110)', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'red';
+    t.sessions = [];
+    t.green = false;
+    seed({ number: 5 });
+    t.pass();
+    t.pass();
+    // A not-green read keeps the told red, and waits before reading again.
+    expect(record(5)!.state).toBe('draft-red');
+    expect(t.reads).toEqual(['green 5']);
+    clock += SETTLE_MS;
+    t.pass();
+    expect(record(5)!.state).toBe('draft-red');
+    expect(t.reads).toEqual(['green 5', 'green 5']);
+    expect(t.asks).toEqual([]);
+    clock += CHECKS_RECHECK_MS;
+    t.green = true;
+    t.pass();
+    expect(record(5)!.checks?.result).toBe('green');
+    expect(t.reads).toEqual(['green 5', 'green 5', 'green 5', 'read 5']);
+    expect(t.asks).toEqual(['5 a']);
+  });
+
+  test('a told red of a live owner is read again only past its limit (issue 110)', () => {
+    const t = world();
+    t.bodies.set(5, complete(['g5']));
+    t.delivered = 'red';
+    seed({ number: 5 });
+    settle(t);
+    t.pass();
+    clock += STATE_LIMIT_MIN['draft-red'].normal * 60_000 - SETTLE_MS - 1;
+    t.pass();
+    expect(record(5)!.state).toBe('draft-red');
+    expect(t.reads).toEqual([]);
+    clock += 1;
+    t.pass();
+    expect(t.reads).toEqual(['green 5', 'read 5']);
+    expect(t.asks).toEqual(['5 a']);
+  });
+
   test('a gate already in review is not asked again, and no gate owed asks nothing', () => {
     const t = world();
     t.bodies.set(5, complete(['g5', 'g6']));

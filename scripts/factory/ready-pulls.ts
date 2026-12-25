@@ -43,7 +43,7 @@ function ownCommits(
  * The product pull requests as the watch tick's review-ready pass
  * (review-request.ts) and pr-mover (pr-mover.ts) read and write them: the
  * body, head and base from the pull request,
- * the Draft checks from the check notice's record or the head's own runs, and
+ * the Draft checks from a green the check notice told or the head's own runs, and
  * the change at two heads from GitHub's compare against the base, read once
  * per head for the life of this reader (one pass).
  */
