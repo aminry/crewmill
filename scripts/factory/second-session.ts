@@ -165,6 +165,7 @@ function factoryFacts(
   run: Runner,
   pull: LivePull & { head: string },
   reviewPending: boolean,
+  contractRed = false,
 ): PullFacts | null {
   const { repo, number, head } = pull;
   const live = factoryLive(run, pull);
@@ -172,7 +173,9 @@ function factoryFacts(
   return {
     draft: pull.draft,
     labels: live.labels,
-    checks: live.checks,
+    // A contract suite that failed on this head is the builder's to fix, as
+    // a red check is (issue 190).
+    checks: contractRed ? 'failure' : live.checks,
     changes: reviewsOnHead(
       number,
       head,
@@ -195,6 +198,8 @@ export interface WaitInput {
   gateFailures: ReadonlySet<string>;
   /** Override the active review policy in tests. */
   reviewPolicy?: CompiledReviewPolicy;
+  /** Whether a contract suite failed on a factory pull request's head (contract-notices.ts). */
+  contractRed?: (number: number, head: string) => boolean;
 }
 
 /**
@@ -230,7 +235,12 @@ export function sessionWait(
               input.gateFailures.has(`${number} ${head}`),
               input.reviewPolicy,
             )
-          : factoryFacts(input.run, { ...pull, head }, reviewPending);
+          : factoryFacts(
+              input.run,
+              { ...pull, head },
+              reviewPending,
+              input.contractRed?.(number, head) === true,
+            );
     } catch {
       return null;
     }
