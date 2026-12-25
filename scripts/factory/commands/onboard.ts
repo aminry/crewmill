@@ -4,7 +4,7 @@ import type { Command } from '../command-registry.ts';
 export default {
   names: ['onboard'],
   usage: [
-    'crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]',
+    'crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]',
   ],
   installation: true,
   async run(rest) {

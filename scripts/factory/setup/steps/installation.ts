@@ -17,9 +17,13 @@
 // half way is finished with `install.sh`, and one that serves another
 // repository stops the step with the two ways on: join it (`crewmill
 // onboard`) or make one of its own (`FACTORY_INSTALLATION`).
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import {
+  checkoutPath,
+  refuseCheckout as refuseCheckoutPlace,
+} from '../../checkout-place.ts';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
@@ -121,64 +125,16 @@ function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
 const same = (a: string | null, b: string | null) =>
   a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
 
-const inside = (path: string, folder: string) =>
-  path === folder ||
-  path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
-
-/** A `checkout` answer as an absolute path (`~/` is the user's home), or null. */
-export function checkoutPath(
-  value: AnswerValue | undefined,
-  userHome: string,
-): string | null {
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  const text = value.trim();
-  const path =
-    text === '~' || text.startsWith('~/')
-      ? join(userHome, text.slice(1))
-      : text;
-  return isAbsolute(path) ? resolve(path) : null;
-}
-
-/**
- * A path with its links followed: the nearest folder that exists, resolved,
- * and the rest of the path below it, so a link into a refused folder is seen.
- */
-function followed(path: string): string {
-  const rest: string[] = [];
-  let at = path;
-  for (;;) {
-    try {
-      return join(realpathSync(at), ...rest.reverse());
-    } catch {
-      const parent = dirname(at);
-      if (parent === at) return path;
-      rest.push(basename(at));
-      at = parent;
-    }
-  }
-}
-
 /** Why a path cannot hold the project's checkout, or undefined. */
-function refuseCheckout(
+const refuseCheckout = (
   value: AnswerValue,
   facts: Pick<InstallationFacts, 'userHome' | 'scratch' | 'home'>,
-): string | undefined {
-  const given = checkoutPath(value, facts.userHome);
-  if (given === null) return 'the answer is an absolute path (or one under ~/)';
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(given))
-    return 'the path has a control character';
-  const path = followed(given);
-  const scratch = followed(facts.scratch);
-  if (inside(path, scratch) || inside(scratch, path))
-    return `the checkout cannot be in or above the factory scratch root ${facts.scratch}, whose sweep would refuse it`;
-  const home = facts.home ? followed(facts.home) : '';
-  if (home && (inside(path, home) || inside(home, path)))
-    return `the checkout cannot be in or above the installation home ${facts.home}, whose product checkout each update cleans`;
-  if (path === followed(facts.userHome))
-    return 'the checkout cannot be your home folder';
-  return undefined;
-}
+) =>
+  refuseCheckoutPlace(value, {
+    userHome: facts.userHome,
+    scratch: facts.scratch,
+    homes: [facts.home],
+  });
 
 export async function inspectInstallation(
   context: SetupContext,

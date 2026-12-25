@@ -12,9 +12,9 @@ import {
   type SetupOptions,
 } from '../setup/engine.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import { checkoutPath } from '../checkout-place.ts';
 import {
   CHECKOUT_QUESTION,
-  checkoutPath,
   createInstallationStep,
 } from '../setup/steps/installation.ts';
 import {
