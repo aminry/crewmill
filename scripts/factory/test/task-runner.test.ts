@@ -12953,13 +12953,19 @@ describe('the soft cost limit', () => {
   });
 
   describe('a check-in on a task that landed (issue 200)', () => {
-    const landing = (home: string, at: string) =>
+    const landing = (home: string, at: string, handoffIssues?: string[]) =>
       writeFileSync(
         join(home, 'factory-merge.json'),
         JSON.stringify({
           followups: {
             [FACTORY.repo]: {
-              83: { landing: { owner: OLD, at: Date.parse(at) } },
+              83: {
+                landing: {
+                  owner: OLD,
+                  at: Date.parse(at),
+                  ...(handoffIssues ? { handoffIssues } : {}),
+                },
+              },
             },
           },
         }),
@@ -13000,16 +13006,80 @@ describe('the soft cost limit', () => {
       expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
     });
 
-    test('is not sent to a session waiting out its landing revert window', () => {
-      const t = overdue();
-      landing(t.deps.paths.root, '2026-12-10T09:55:00Z');
+    test.each([
+      ['closed', 'closed'],
+      ['still open, its close a fold away', 'open'],
+    ])(
+      'is not sent to a session waiting out its landing revert window, the issue %s',
+      (_, issueState) => {
+        const t = overdue();
+        landing(t.deps.paths.root, '2026-12-10T09:55:00Z');
+        t.state.subjects['issue:4099']!.state = issueState;
+        recycle(t.deps, t.state);
+        expect(text(t.out)).toContain(
+          'factory PR #83 landed under 15 minutes ago',
+        );
+        expect(sends(t.calls)).toEqual([]);
+        expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+      },
+    );
+
+    test('is still sent when the landing leaves the issue to hand off, or came before the session', () => {
+      const handoff = overdue();
+      landing(handoff.deps.paths.root, '2026-12-10T09:55:00Z', ['4099']);
+      recycle(handoff.deps, handoff.state);
+      expect(sends(handoff.calls).map((call) => call[2])).toEqual([OLD]);
+      const earlier = overdue();
+      landing(earlier.deps.paths.root, '2026-12-10T05:55:00Z');
+      recycle(earlier.deps, earlier.state);
+      expect(sends(earlier.calls).map((call) => call[2])).toEqual([OLD]);
+    });
+
+    test('drops a BLOCKED line already queued in the digest when the task lands', () => {
+      const t = setup({
+        events: [claimed],
+        sessions: [
+          {
+            id: OLD,
+            role: 'backend-a',
+            task: '4099',
+            status: 'running',
+            created: '2026-12-10T06:00:00Z',
+          },
+        ],
+        cooldowns: only,
+        costs: {
+          finished: {},
+          told: {},
+          backstops: {
+            [OLD]: {
+              slot: 'backend-a',
+              issue: '4099',
+              startedAt: '2026-12-10T06:00:00Z',
+              checkedAt: '2026-12-10T09:40:00Z',
+            },
+          },
+          // A digest went out within the hour, so the line waits in it.
+          digest: {
+            lastSentAt: '2026-12-10T09:50:00Z',
+            pending: [
+              {
+                key: `backstop:${OLD}`,
+                line: 'BLOCKED: backend-a on issue 4099 has run for 4h 0m. Status: no handover reply yet. See handover/backend-a.md.',
+                at: '2026-12-10T09:55:00Z',
+              },
+            ],
+          },
+        },
+      });
+      t.deps.notices = { taskDigestMinutes: 60 };
       t.state.subjects['issue:4099']!.state = 'closed';
       recycle(t.deps, t.state);
-      expect(text(t.out)).toContain(
-        'factory PR #83 landed under 15 minutes ago',
-      );
-      expect(sends(t.calls)).toEqual([]);
+      expect(kept(t.home).digest?.pending ?? []).toEqual([]);
       expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+      t.deps.now = () => new Date('2026-12-10T11:00:00Z');
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).filter((call) => call[2] === LEAD)).toEqual([]);
     });
 
     test('reaches no desk when its fixing pull request landed before its issue reads closed', () => {

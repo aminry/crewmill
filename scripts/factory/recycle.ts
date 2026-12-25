@@ -3414,6 +3414,7 @@ function checkInWithTask(
   startedAt: string,
   now: Date,
   readPulls: ReturnType<typeof openTaskPulls>,
+  factoryLanding: FactoryLanding | undefined,
 ) {
   const startedAtMs = Date.parse(startedAt);
   const elapsedMs = now.getTime() - startedAtMs;
@@ -3424,7 +3425,7 @@ function checkInWithTask(
     !/^[1-9]\d{0,6}$/.test(issue) ||
     elapsedMs < TASK_PROJECT.taskBackstopMs ||
     book.backstops?.[agent.id] ||
-    taskLanded(state, slot, issue, agent.id, startedAtMs) ||
+    taskLanded(state, slot, issue, agent.id, startedAtMs, factoryLanding) ||
     (noticesOf(deps).skipBackstopOnProgress &&
       handoverInProgress(
         join(deps.program, HANDOVER_DIR, `${slot}.md`),
@@ -3775,7 +3776,16 @@ function tellDeskOfBackstops(
     const { slot, issue, startedAt, checkedAt } = notice;
     // A task that landed has no blocked builder to report: recycle archives
     // its session once `finished` lets it go (issue 200).
-    if (taskLanded(state, slot, issue, id, Date.parse(startedAt))) {
+    if (
+      taskLanded(
+        state,
+        slot,
+        issue,
+        id,
+        Date.parse(startedAt),
+        factoryLandingFor(deps.paths, id),
+      )
+    ) {
       if (deps.mode === 'dry') {
         deps.out(
           `DRY: would drop the check-in on ${slot} for issue ${issue}: its task landed`,
@@ -4258,6 +4268,7 @@ function reconcileTaskSession(
       inspected.CreatedAt,
       now,
       readPulls,
+      factoryLanding,
     );
   if (!mayArchive) return stays(`status is ${agent.status}`);
   const { provider } = providerModel(agent.provider);
