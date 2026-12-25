@@ -69,7 +69,6 @@ import {
   isBuilderRole,
   pairedRole,
   seatOf,
-  SEATS,
   type BuilderRole,
 } from './builders.ts';
 import { factoryWait, sessionWait } from './second-session.ts';
@@ -87,7 +86,6 @@ import {
   NOTICE_SETTINGS,
   PRODUCT,
   REPORT_ONLY_ROLES,
-  REVIEW_SESSION_LIMITS,
   STANDING,
   TASK_PROJECT,
 } from './project.ts';
@@ -120,25 +118,18 @@ import {
 } from './seat-state.ts';
 import { ensureRoot, readTail, sharedRoot, type Paths } from './log.ts';
 import { installationProjectTeams } from './project-command.ts';
-import {
-  readReviews,
-  REVIEW_LABEL,
-  reviewsEnabled,
-  type ReviewRequest,
-} from './review-request.ts';
+import { readReviews, REVIEW_LABEL, reviewsEnabled } from './review-request.ts';
 import { raisePrioritySkips } from './priority-skips.ts';
 import { tickReviews } from './review-runner.ts';
 import {
-  countDueQueuedReviews,
-  installationCounts,
   hasParent,
   projectCapsOf,
-  readPendingLaunches,
   recordPendingLaunch,
   withInstallationLaunchLock,
   type ProjectCaps,
 } from './session-caps.ts';
 export { projectCapsOf, type ProjectCaps };
+import { installationUsage, roomRefusal, startLimits } from './start-room.ts';
 import { lostReviewNotice } from './verdict.ts';
 import {
   PREVIEW_WORKSPACE,
@@ -1063,6 +1054,8 @@ export function sessionSpec(
         : {}),
     },
     prompt: promptFor(role, program, file, limited, closed, task, wake),
+    // The owner talks to the desk: its turns never wait behind the others'.
+    ...(role === TASK_PROJECT.desk ? { interactive: true } : {}),
   };
 }
 
@@ -1820,13 +1813,12 @@ const runtimeOf = (deps: Deps) =>
   runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
-    job: 'tasks',
   });
 
 /**
  * Whether the installation runs its sessions on the standalone runtime: its
- * session list is its own records, so an empty one is the truth, it has no
- * Paseo project, and it runs builders but no standing seat yet (step D6).
+ * session list is its own records, so an empty one is the truth, and it has
+ * no Paseo project.
  */
 const onStandalone = (deps: Deps) => runtimeOf(deps).kind === 'standalone';
 
@@ -2499,21 +2491,6 @@ interface LaunchCapGuard {
 }
 
 /**
- * Why the runtime does not start this role's session, or null: the standalone
- * runtime runs builders and reviews, and the lead and the other standing seats
- * move to it in step D6 of the runtimes plan.
- */
-function standaloneRefusal(deps: Deps, role: string): string | null {
-  return !(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)
-    ? 'the standalone runtime starts builder sessions only, until the standing seats run on it'
-    : null;
-}
-
-/** Why startSession refused a role's new session, for the pass's summary. */
-const refusedWhy = (deps: Deps, role: string): string =>
-  standaloneRefusal(deps, role) ?? 'the launch cap refused its new session';
-
-/**
  * Start one session in a workspace of its own: the workspace first, then the
  * run in it. A workspace with an uncertain launch stays for reconciliation.
  * An unconfirmed builder launch prevents further builder starts this tick. The old
@@ -2537,11 +2514,6 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
-  const unsupported = standaloneRefusal(deps, role);
-  if (unsupported) {
-    deps.out(`REFUSED: ${role}: ${unsupported}`);
-    return 'refused';
-  }
   // The scratch root the session is told of; one that cannot be made is said
   // so and the session starts without it.
   const made = ensureScratchRoot(deps.scratch, {
@@ -5667,10 +5639,7 @@ function runTasks(
   const takenLate = (slot: string, id: string) =>
     lateIssues.has(id) && lateIssues.get(id) !== slot;
   const tickCap = deps.startsPerTick ?? STARTS_PER_TICK;
-  const upper = deps.maxBuilderSessions ?? TASK_PROJECT.maxBuilderSessions;
-  // How many seats may run a second session beside one that only waits.
-  const maxSecond =
-    deps.maxSecondSessions ?? TASK_PROJECT.maxSecondSessions ?? SEATS.length;
+  const limits = startLimits(process.env, deps);
   const started = new Map<string, string | null>();
   const builderRolesOf = (sessions: PaseoAgent[]) => {
     const builders = sessions.filter(
@@ -5689,118 +5658,24 @@ function runTasks(
         .map(([slot]) => slot),
     ];
   };
-  const caps = deps.projectCaps ?? projectCapsOf(process.env);
-  const installationState = (sessions: PaseoAgent[]) => {
-    const liveAgents = sessions.filter((agent) => !archived.has(agent.id));
-    let rows: ReviewRequest[] = [];
-    const enabled = reviewsEnabled(deps.paths);
-    if (enabled) {
-      try {
-        rows = readReviews(deps.paths);
-      } catch {
-        // Count live Paseo review sessions even if the queue file is unreadable.
-      }
-    }
-    const archivedIds = new Set([...archived, ...replacedArchived]);
-    const counts = installationCounts(
-      liveAgents,
-      rows,
-      TEAM,
-      isBuilderRole,
-      GATES,
-      caps.siblings,
-      caps.installation !== undefined
-        ? readPendingLaunches(deps.paths, deps.now().getTime())
-        : [],
-      archivedIds,
-    );
-    // Reserve room for due queued reviews so builders cannot starve reviews,
-    // and keep one slot free when review sessions are enabled and no review is
-    // running yet (issue 367 deadlock prevention).
-    const queued = enabled
-      ? countDueQueuedReviews(rows, REVIEW_SESSION_LIMITS, deps.now().getTime())
-      : 0;
-    const reservedForReviews =
-      enabled && caps.installation && caps.installation > 1
-        ? Math.max(queued, counts.totalReviews === 0 ? 1 : 0)
-        : queued;
-    return {
-      ...counts,
-      queued,
-      reservedForReviews,
-    };
-  };
   /**
-   * Whether no room is left to start the slot. A seat's first session counts
-   * against the builder cap and its second against the second-session cap;
-   * the project's cap counts every builder session, and the installation's cap
-   * counts every builder and fresh review session across all projects.
+   * Whether no room is left to start the slot (start-room.ts, which the pull
+   * request mover's takeover reads too), saying why. The installation's cap
+   * counts fresh review sessions too, so it reads the sessions with this
+   * pass's archives left out.
    */
   const atCapacity = (slot: string, sessions: PaseoAgent[]) => {
-    const roles = builderRolesOf(sessions);
-    const running = new Set(roles);
-    const doubled = SEATS.filter(
-      ({ role }) => running.has(role) && running.has(pairedRole(role)!),
-    ).length;
-    const second = running.has(pairedRole(slot)!);
-    if (second && doubled >= maxSecond) {
-      deps.out(
-        `not started: ${slot}: ${doubled} seats run a second session, the most is ${maxSecond}`,
-      );
-      return true;
-    }
-    const count = roles.length;
-    const project = caps.project ?? Infinity;
-    const taken = count - doubled;
-    const full = !second && taken >= upper;
-    if (full || count >= project) {
-      const byProject = count >= project && (second || project <= upper);
-      deps.out(
-        `not started: ${slot}: ${byProject ? count : taken} builder sessions run, the cap is ${byProject ? project : upper}${byProject ? " (this project's)" : ''}`,
-      );
-      return true;
-    }
-    if (caps.installation) {
-      const usage = installationState(sessions);
-      const ownBuilders = Math.max(count, usage.ownBuilders);
-      const others = usage.siblingBuilders + usage.siblingReviews;
-      const total = ownBuilders + usage.ownReviews + others;
-      const effective = total + usage.reservedForReviews;
-      if (effective >= caps.installation) {
-        const hasReviews =
-          usage.ownReviews > 0 ||
-          usage.siblingReviews > 0 ||
-          usage.reservedForReviews > 0;
-        if (!hasReviews) {
-          deps.out(
-            `not started: ${slot}: ${ownBuilders + others} builder sessions run in all projects (${others} in the others), the installation's cap is ${caps.installation}`,
-          );
-        } else {
-          const parts = [
-            `${ownBuilders} builder`,
-            `${usage.ownReviews} review`,
-          ];
-          if (others) {
-            parts.push(
-              usage.siblingReviews > 0
-                ? usage.siblingBuilders > 0
-                  ? `${usage.siblingBuilders} builder and ${usage.siblingReviews} review in the others`
-                  : `${usage.siblingReviews} review in the others`
-                : `${others} in the others`,
-            );
-          }
-          if (usage.reservedForReviews > 0)
-            parts.push(
-              `reserving ${usage.reservedForReviews} for ${usage.queued > 0 ? 'queued reviews' : 'reviews'}`,
-            );
-          deps.out(
-            `not started: ${slot}: ${total} sessions run in all projects (${parts.join(', ')}), the installation's cap is ${caps.installation}`,
-          );
-        }
-        return true;
-      }
-    }
-    return false;
+    const why = roomRefusal(slot, builderRolesOf(sessions), limits, () =>
+      installationUsage(
+        deps.paths,
+        sessions.filter((agent) => !archived.has(agent.id)),
+        limits.caps,
+        deps.now().getTime(),
+        new Set([...archived, ...replacedArchived]),
+      ),
+    );
+    if (why) deps.out(`not started: ${slot}: ${why}`);
+    return why !== null;
   };
   let lastListing = listed.filter((agent) => !archived.has(agent.id));
   const empty: string[] = [];
@@ -5908,7 +5783,7 @@ function runTasks(
     // A second session starts only while the seat's other one only waits. A
     // task resumed after its hard stop is not a next one: it need not.
     if (others.length && !resumes.has(slot)) {
-      if (!maxSecond) continue;
+      if (!limits.maxSecond) continue;
       const reasons = others.map(waiting);
       if (reasons.some((why) => !why)) {
         busy.push(slot);
@@ -6343,7 +6218,7 @@ function runTasks(
         }
         return specFor(workspace, scratch, live, context);
       },
-      caps.installation !== undefined
+      limits.caps.installation !== undefined
         ? {
             lock: (body) =>
               withInstallationLaunchLock(
@@ -6991,7 +6866,7 @@ function recycleDesk(
     );
     if (started === 'deferred') return 'idle';
     if (started === 'refused')
-      return fail(deps, `${role}: ${refusedWhy(deps, role)}`);
+      return fail(deps, `${role}: the launch cap refused its new session`);
     if (!started || typeof started === 'string') return 'failed';
     const next = listing();
     const busy = quiet(
@@ -8196,7 +8071,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     );
     if (started === 'deferred') continue;
     if (started === 'refused')
-      fail(deps, `${role}: ${refusedWhy(deps, role)}`, false);
+      fail(deps, `${role}: the launch cap refused its new session`, false);
     if (!started || typeof started === 'string') {
       deps.out(`FAILED: ${role}: the new session did not start`);
       results.push('failed');

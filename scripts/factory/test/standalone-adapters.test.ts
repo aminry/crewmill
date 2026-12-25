@@ -22,13 +22,19 @@ import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
 import { knownVersion } from '../runtime/standalone/adapter.ts';
 import {
   antigravityAdapter,
+  antigravityFeedReader,
   antigravityServersRefusal,
   antigravityTurnArgs,
   antigravityTurnInput,
   readAntigravityOutput,
 } from '../runtime/standalone/antigravity.ts';
 import {
+  neededCommands,
+  runtimeCommands,
+} from '../runtime/standalone/adapters.ts';
+import {
   codexAdapter,
+  codexFeedReader,
   codexTurnArgs,
   readCodexOutput,
 } from '../runtime/standalone/codex.ts';
@@ -199,6 +205,29 @@ describe('the Codex adapter', () => {
     ).toBe(0);
   });
 
+  test('feeds a chat each agent message once complete and each tool once, as it starts', () => {
+    const read = codexFeedReader();
+    const lines = [
+      `{"type":"thread.started","thread_id":"${ID}"}`,
+      '{"type":"item.completed","item":{"id":"item_0","type":"error","message":"model changed"}}',
+      '{"type":"item.completed","item":{"id":"item_1","type":"reasoning","text":"thinking"}}',
+      '{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc ls","aggregated_output":"","status":"in_progress"}}',
+      '{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/bin/zsh -lc ls","aggregated_output":"a\\n","exit_code":0,"status":"completed"}}',
+      '{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"/w/a.ts","kind":"update"},{"path":"/w/b.ts","kind":"add"}],"status":"completed"}}',
+      '{"type":"item.started","item":{"id":"item_4","type":"mcp_tool_call","server":"docs","tool":"search","status":"in_progress"}}',
+      '{"type":"item.started","item":{"id":"item_5","type":"agent_message","text":""}}',
+      '{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"Done."}}',
+      'not json',
+      '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}',
+    ];
+    expect(lines.flatMap(read)).toEqual([
+      { kind: 'tool', name: 'command_execution', detail: '/bin/zsh -lc ls' },
+      { kind: 'tool', name: 'file_change', detail: '/w/a.ts, /w/b.ts' },
+      { kind: 'tool', name: 'docs.search' },
+      { kind: 'text', text: 'Done.' },
+    ]);
+  });
+
   test('is available when codex login status says logged in', () => {
     const answer =
       (code: number, stderr: string): Runner =>
@@ -361,6 +390,34 @@ describe('the Antigravity adapter', () => {
     });
   });
 
+  test('feeds a chat each response once its step is done and each tool step once', () => {
+    const read = antigravityFeedReader();
+    const step = (body: string) =>
+      `{"event":"step_update","step_update":{"conversation_id":"c",${body}}}`;
+    const lines = [
+      '{"event":"init","conversation_id":"c","init":{}}',
+      step('"step_index":0,"state":"DONE","step_type":"user_input"'),
+      step(
+        '"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Look"',
+      ),
+      step(
+        '"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","command":"ls"',
+      ),
+      step(
+        '"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","command":"ls"',
+      ),
+      step(
+        '"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"ing.\\n"',
+      ),
+      step('"step_index":3,"state":"DONE","step_type":"agent_response"'),
+      '{"event":"result","result":{"conversation_id":"c","status":"SUCCESS","response":"Looking.\\n"}}',
+    ];
+    expect(lines.flatMap(read)).toEqual([
+      { kind: 'tool', name: 'run_command', detail: 'ls' },
+      { kind: 'text', text: 'Looking.' },
+    ]);
+  });
+
   test('is available when agy usage reads a quota, and says why not otherwise', () => {
     const home = testTempDir('standalone-agy-home-');
     const env = { HOME: home };
@@ -485,6 +542,22 @@ describe('the Antigravity adapter', () => {
       `${global}: operator`,
     );
     expect(antigravityServersRefusal(undefined, () => fallback)).toBeNull();
+  });
+
+  test('installers need only the standalone provider CLIs on PATH, and at least one', () => {
+    const folder = testTempDir('needed-commands-');
+    const bin = join(folder, 'bin');
+    mkdirSync(bin);
+    expect(runtimeCommands('paseo')).toEqual(['paseo']);
+    expect(runtimeCommands('standalone')).toEqual(['claude', 'codex', 'agy']);
+    expect(neededCommands('paseo', '')).toEqual(['paseo']);
+    expect(() => neededCommands('standalone', bin)).toThrow(
+      'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy)',
+    );
+    // A file that is not executable does not count.
+    writeFileSync(join(bin, 'claude'), '');
+    writeFileSync(join(bin, 'agy'), '#!/bin/sh\n', { mode: 0o755 });
+    expect(neededCommands('standalone', `/nowhere:${bin}`)).toEqual(['agy']);
   });
 
   test('knows its CLI versions by major.minor line', () => {

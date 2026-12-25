@@ -26,12 +26,13 @@ import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import { recycle, sessionSpec } from '../recycle.ts';
 import { reviewProjectId } from '../review-runner.ts';
-import type { Runner, RunResult } from '../runner.ts';
+import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { projectFixture } from './project-fixture.ts';
 import {
   configuredRuntimeKind,
   createPaseoRuntime,
   createRuntime,
+  createStandaloneRuntime,
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
@@ -706,29 +707,17 @@ describe('installation settings name the runtime and default to paseo', () => {
     );
 
     const dummyRun: Runner = () => ok([]);
-    expect(() => createRuntime({ run: dummyRun, root: installRoot })).toThrow(
-      /standalone.*not implemented/i,
+    // Every job runs on it (steps D4 to D6 of the runtimes plan).
+    expect(createRuntime({ run: dummyRun, root: installRoot }).kind).toBe(
+      'standalone',
     );
     expect(createRuntime({ run: dummyRun, root: projectRoot }).kind).toBe(
       'paseo',
     );
-    // The review job (step D4), the builders' task job (step D5), and the
-    // cost and usage jobs (step D8) run on it; every other job still fails closed.
-    expect(
-      createRuntime({ run: dummyRun, root: installRoot, job: 'reviews' }).kind,
-    ).toBe('standalone');
-    expect(
-      createRuntime({ run: dummyRun, root: installRoot, job: 'tasks' }).kind,
-    ).toBe('standalone');
-    for (const job of ['cost', 'usage'] as const)
-      expect(
-        createRuntime({ run: dummyRun, root: installRoot, job }).kind,
-      ).toBe('standalone');
-    expect(
-      runtimeFor(dummyRun, { root: installRoot, job: 'reviews' }).list(),
-    ).toEqual([]);
+    expect(runtimeFor(dummyRun, { root: installRoot }).list()).toEqual([]);
 
-    // Callers read the installation setting before running Paseo.
+    // Callers read the installation setting before running Paseo, and on a
+    // standalone installation no job runs it.
     const neverCalled: Runner = (command, args) => {
       throw new Error(`unexpected ${command} ${args.join(' ')}`);
     };
@@ -906,28 +895,40 @@ describe('installation settings name the runtime and default to paseo', () => {
     ).toThrow(InstallationError);
   });
 
-  test('a factory command fails closed when installation-settings.json selects an unimplemented runtime', () => {
-    // pr-check-notices ran here until the builders' task job moved to the
-    // standalone runtime (step D5), and the cost tick until the cost job did
-    // (step D8); assigning a seat still has no standalone side.
+  test('a factory command runs on an installation set to standalone without calling paseo', () => {
+    // pr-check-notices failed closed here until the builders' task job moved
+    // to the standalone runtime (step D5), the cost tick until the cost job did
+    // (step D8), and seat assignment until the lead did (step D6): it now seats
+    // a session of the runtime's own records.
     const root = testTempDir('runtime-seat-assign-');
     const checkout = projectFixture(join(root, 'product'));
     writeInstallationSettings(root, { runtime: 'standalone' });
+    const lead = createStandaloneRuntime({ home: root, run: realRunner }).start(
+      {
+        role: 'lead',
+        entry: { provider: 'claude', model: 'claude-sonnet-4-6' },
+        workspace: { folder: checkout },
+        labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+        prompt: 'You are the lead.',
+        interactive: true,
+      },
+    ).id!;
+    // A `paseo` first on the PATH that only records that it ran.
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'paseo'),
+      `#!/bin/sh\necho "$@" >> '${join(root, 'paseo-called')}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
     const cli = resolve(import.meta.dirname, '../factory.ts');
     const result = spawnSync(
       process.execPath,
-      [
-        '--experimental-strip-types',
-        cli,
-        'seat',
-        'assign',
-        'lead',
-        '0f5b1c3e-2d4a-4b6c-8e9f-1a2b3c4d5e6f',
-      ],
+      ['--experimental-strip-types', cli, 'seat', 'assign', 'lead', lead],
       {
         encoding: 'utf8',
         env: {
-          PATH: process.env.PATH,
+          PATH: `${bin}:${process.env.PATH}`,
           HOME: root,
           TMPDIR: process.env.TMPDIR,
           VITEST: '1',
@@ -937,11 +938,12 @@ describe('installation settings name the runtime and default to paseo', () => {
         timeout: 15_000,
       },
     );
-    expect(result.status).not.toBe(0);
-    expect(result.stderr + result.stdout).toMatch(
-      /standalone.*not implemented/i,
+    expect(result.stderr + result.stdout).not.toMatch(/not implemented/i);
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(root, 'paseo-called'))).toBe(false);
+    expect(readFileSync(rosterPath(root), 'utf8')).toContain(
+      `| Lead | ${lead} |`,
     );
-    expect(existsSync(rosterPath(root))).toBe(false);
   });
 });
 

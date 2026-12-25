@@ -20,6 +20,7 @@ import {
   folder,
   HOST_TOOLS,
   install,
+  installerTools,
   scripts,
   stub,
 } from './product-pin-fixture.ts';
@@ -190,10 +191,6 @@ describe('a product inside the app', () => {
 // project's fleet hook, through install() on CI slots whose image has neither
 // lsof nor aws (runs 10216373079 and 10218344011). So a tool an installer only
 // looks up must be a stand-in, and only the tools it runs come from the host.
-const requiredTools = (text: string) =>
-  [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(([, tools]) =>
-    tools!.trim().split(/\s+/),
-  );
 const resolvesToStandIn = (
   { bin, env }: ReturnType<typeof install>,
   tools: Iterable<string>,
@@ -216,10 +213,14 @@ test("every tool a factory installer requires is a stand-in or one it runs, so t
     .filter(Boolean);
   const required = new Set(
     installers.flatMap((installer) =>
-      requiredTools(readFileSync(join(scripts, '..', installer), 'utf8')),
+      installerTools(readFileSync(join(scripts, '..', installer), 'utf8')),
     ),
   );
   expect(required).toContain('lsof');
+  // Each runtime's commands, which the installers look up through
+  // `runtime_tools`, are stand-ins too.
+  expect(required).toContain('paseo');
+  expect(required).toContain('claude');
   resolvesToStandIn(install(), required);
 });
 

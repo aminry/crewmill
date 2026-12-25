@@ -117,6 +117,7 @@ function mockWorld(
       const script = args[0];
       const mode = args[1];
       if (script.endsWith('/watch/install.sh')) installAgent('watch');
+      else if (script.endsWith('/agents/install.sh')) installAgent('agents');
       else if (script.endsWith('/recycle/install.sh')) {
         installAgent('recycle', { FACTORY_RECYCLE: mode ?? 'off' });
         if (mode === 'on') installAgent('reviews', { FACTORY_RECYCLE: 'on' });
@@ -536,6 +537,59 @@ describe('jobs already installed are left alone and task runner stays dry', () =
       ),
     ).toBe(0);
     expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
+  });
+
+  test('installs the standalone supervisor first on a standalone installation, and never on Paseo', async () => {
+    const w = mockWorld();
+    preinstallCollect(w);
+    writeFileSync(
+      join(w.home, 'installation-settings.json'),
+      '{"version": 1, "runtime": "standalone"}\n',
+    );
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          yes: true,
+          answers: { preset: 'solo', jobs: ['none'] },
+        }),
+      ),
+      w.err.join('\n'),
+    ).toBe(0);
+    const installers = () =>
+      w.ran
+        .filter((call) => call.command === 'bash')
+        .map((call) => call.args[0]!.replace(`${SCRIPTS_DIR}/`, ''));
+    expect(installers()).toEqual([
+      'agents/install.sh',
+      'watch/install.sh',
+      'recycle/install.sh',
+      'sweep/install.sh',
+      'workspace-sweep/install.sh',
+    ]);
+    expect(w.out.join('\n')).toContain(
+      'agents (io.github.crewmill.agents): loaded',
+    );
+
+    const paseo = mockWorld();
+    preinstallCollect(paseo);
+    expect(
+      await runSetup(
+        paseo.deps,
+        setupOptions({
+          yes: true,
+          answers: { preset: 'solo', jobs: ['none'] },
+        }),
+      ),
+    ).toBe(0);
+    expect(
+      paseo.ran.some(
+        (call) =>
+          call.command === 'bash' &&
+          call.args[0]!.endsWith('/agents/install.sh'),
+      ),
+    ).toBe(false);
+    expect(paseo.out.join('\n')).not.toContain('io.github.crewmill.agents');
   });
 
   test('from the lead session, installs no job until the owner says yes to the plan', async () => {

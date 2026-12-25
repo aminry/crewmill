@@ -20,6 +20,8 @@ import {
 } from '../../project-bootstrap.ts';
 import { PRESETS, type Preset } from '../../project-defaults.ts';
 import { loadProjectSnapshot } from '../../project-file.ts';
+import { configuredRuntimeKind } from '../../runtime/settings.ts';
+import type { RuntimeKind } from '../../runtime/runtime.ts';
 import { createScheduler, type Scheduler } from '../../platform/index.ts';
 import {
   performAll,
@@ -35,6 +37,7 @@ import {
 
 export const CORE_JOBS = [
   'collect',
+  'agents',
   'watch',
   'recycle',
   'reviews',
@@ -68,6 +71,8 @@ interface JobSpec {
   description: string;
   /** Extra switch note shown in the preview, when the job has a mode switch. */
   switchNote?: string;
+  /** The agent runtime the job is for, when it runs on one only. */
+  runtime?: RuntimeKind;
   agents: readonly AgentSpec[];
 }
 
@@ -82,6 +87,16 @@ const JOB_SPECS: readonly JobSpec[] = [
     installArgs: [],
     description: 'collect job',
     agents: [{ name: 'collect' }],
+  },
+  {
+    // The standalone runtime's supervisor, which runs every session's turns.
+    id: 'agents',
+    category: 'core',
+    installer: 'agents/install.sh',
+    installArgs: ['on'],
+    description: 'install the standalone supervisor',
+    runtime: 'standalone',
+    agents: [{ name: 'agents' }],
   },
   {
     id: 'watch',
@@ -198,8 +213,14 @@ export interface JobsFacts {
   /** Whether `<home>/app/.git` exists so job installers can run. */
   appPresent: boolean;
   detectedPreset: Preset | null;
+  /** The installation's agent runtime, which some jobs are for alone. */
+  runtime: RuntimeKind;
   jobs: Record<JobId, DetectedJob>;
 }
+
+/** The jobs an installation on `runtime` has. */
+const specsFor = (runtime: RuntimeKind) =>
+  JOB_SPECS.filter((spec) => !spec.runtime || spec.runtime === runtime);
 
 export interface JobsStepOptions {
   /** Product checkout to read `.factory/project.yml` from; defaults to FACTORY_PRODUCT_DIR, the installation home, or PRODUCT_DIR. */
@@ -436,9 +457,13 @@ export function createJobsStep(
       const appDir = context.home ? join(context.home, 'app') : '';
       const appPresent = Boolean(appDir) && existsSync(join(appDir, '.git'));
       const scriptsDir = resolveScriptsDir(context, options.scriptsDir);
+      const runtime = configuredRuntimeKind({
+        ...(context.home ? { root: context.home } : {}),
+        env: context.env,
+      });
       const jobs = {} as Record<JobId, DetectedJob>;
 
-      for (const spec of JOB_SPECS) {
+      for (const spec of specsFor(runtime)) {
         const agents: DetectedAgent[] = spec.agents.map((agentSpec) => {
           const label = `${prefix}${agentSpec.name}`;
           const definition = scheduler.definitionPath(label);
@@ -484,6 +509,7 @@ export function createJobsStep(
         scriptsDir,
         appPresent,
         detectedPreset,
+        runtime,
         jobs,
       };
       const recycleAgent = jobs.recycle.agents[0]!;
@@ -495,7 +521,7 @@ export function createJobsStep(
         appLine,
         `preset: ${detectedPreset ?? 'custom (default)'}`,
         `scheduler: ${scheduler.kind} (${scheduler.dir})`,
-        ...JOB_SPECS.map((spec) =>
+        ...specsFor(runtime).map((spec) =>
           detectJobLine(
             spec,
             jobs[spec.id],
@@ -509,13 +535,13 @@ export function createJobsStep(
 
     questions(detected, answers): Question[] {
       const { facts } = detected;
-      const allInstallablePresent = JOB_SPECS.filter(
-        (spec) => spec.installer !== null,
-      ).every(
-        (spec) =>
-          hasExistingDefinition(facts.jobs[spec.id]) ||
-          facts.jobs[spec.id].agents.some((agent) => agent.loaded),
-      );
+      const allInstallablePresent = specsFor(facts.runtime)
+        .filter((spec) => spec.installer !== null)
+        .every(
+          (spec) =>
+            hasExistingDefinition(facts.jobs[spec.id]) ||
+            facts.jobs[spec.id].agents.some((agent) => agent.loaded),
+        );
       if (
         (!facts.appPresent || allInstallablePresent) &&
         !Object.hasOwn(answers, 'jobs')
@@ -542,7 +568,7 @@ export function createJobsStep(
       const reviewsAgent = facts.jobs.reviews.agents[0]!;
       const changes: Change[] = [];
 
-      for (const spec of JOB_SPECS) {
+      for (const spec of specsFor(facts.runtime)) {
         if (spec.installer === null) continue;
         if (
           spec.category === 'optional' &&
@@ -627,7 +653,7 @@ export function createJobsStep(
             )
           : new Set<OptionalJobId>();
 
-      for (const spec of JOB_SPECS) {
+      for (const spec of specsFor(facts.runtime)) {
         const state = facts.jobs[spec.id];
         if (spec.id === 'collect') {
           const agent = state.agents[0]!;

@@ -36,7 +36,10 @@ fi
   exit 1
 }
 path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in node paseo git lsof gh; do
+# The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
+runtime_text=$(runtime_tools "$factory_scripts" "$home")
+read -r -a runtime_commands <<<"$runtime_text"
+for tool in node "${runtime_commands[@]}" git lsof gh; do
   found=$(command -v "$tool") || {
     echo "workspace-sweep/install.sh: $tool is not on PATH" >&2
     exit 1

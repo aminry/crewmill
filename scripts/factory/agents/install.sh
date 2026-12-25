@@ -36,15 +36,27 @@ if [[ ! -f $app/scripts/factory/runtime/standalone/supervisor-main.ts ]]; then
   exit 1
 fi
 # The scheduler starts jobs with a bare PATH: give it the tools' folders as they
-# are found now (node runs the supervisor, which runs git and the provider CLIs).
+# are found now (node runs the supervisor, which runs git and the provider
+# CLIs), and before them the installation's own commands, which every session
+# runs (`crewmill`, `crewmill-task`): another installation's would act for that one.
 path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in git node claude; do
+# The agent runtime's commands: the standalone runtime's provider CLIs.
+runtime_text=$(runtime_tools "$factory_scripts" "$home" standalone)
+read -r -a runtime_commands <<<"$runtime_text"
+for tool in git node gh "${runtime_commands[@]}"; do
   found=$(command -v "$tool") || {
     echo "agents/install.sh: $tool is not on PATH" >&2
     exit 1
   }
   path="$(dirname "$found"):$path"
 done
+commands="$HOME/.local/bin"
+task_command=crewmill-task${FACTORY_INSTALLATION:+-$FACTORY_INSTALLATION}
+[[ -x $commands/$task_command ]] || {
+  echo "agents/install.sh: no $commands/$task_command; run scripts/factory/install.sh first" >&2
+  exit 1
+}
+path="$commands:$path"
 node=$(command -v node)
 factory_job "$factory_scripts" install "$label" --keep-alive 10 --log "$home/agents.log" --cwd "$home" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env "FACTORY_PRODUCT_DIR=$home/product" \

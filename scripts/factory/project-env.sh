@@ -98,3 +98,12 @@ factory_job() {
   shift
   node --disable-warning=ExperimentalWarning --experimental-strip-types "$factory_job_scripts/platform/scheduler-cli.ts" "$@"
 }
+
+# The commands an agent runtime runs, one per word, which a job needs on its
+# PATH: `paseo`, or the standalone runtime's provider CLIs (`claude`). $1 is
+# scripts/factory, $2 the home the installer works in, and $3 a runtime to
+# name instead of the installation's own.
+#   runtime_tools <factory scripts> <home> [paseo|standalone]
+runtime_tools() {
+  FACTORY_HOME=${FACTORY_HOME:-$2} node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" runtime-tools ${3:+"$3"}
+}

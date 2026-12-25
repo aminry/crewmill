@@ -109,7 +109,6 @@ export function takeSnapshot(deps: Deps): Snapshot {
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
-    job: 'cost',
   });
   let listed: ListedAgent[];
   try {

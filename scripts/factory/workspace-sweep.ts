@@ -2185,6 +2185,20 @@ function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
 
 export function workspaceSweep(deps: WorkspaceSweepDeps): WorkspaceSweepResult {
   if (deps.mode === 'off') return 'off';
+  // Its rules are about Paseo's workspaces. The standalone runtime removes a
+  // clean worktree with its last session; one it keeps (uncommitted changes,
+  // or a hard-stopped task's) stays until a sweep of its own exists.
+  if (
+    runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      root: sharedRoot(deps.paths),
+    }).kind === 'standalone'
+  ) {
+    deps.out(
+      "off: the installation runs on the standalone runtime, which removes a clean worktree with its last session; this sweep reads Paseo's workspaces only",
+    );
+    return 'off';
+  }
   const file = join(deps.paths.root, 'workspace-sweep.json');
   let state: State = {};
   try {
