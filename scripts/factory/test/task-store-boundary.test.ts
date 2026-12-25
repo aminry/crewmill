@@ -104,6 +104,7 @@ const PR_OR_NON_API_ALLOWLIST = new Set([
   'fork-release.ts',
   'land-as-is.ts',
   'main-revert.ts',
+  'merge-queue/mergify.ts',
   'mergify-landed.ts',
   'pr-priority.ts',
   'queue-command.ts',
