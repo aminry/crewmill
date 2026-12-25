@@ -1314,14 +1314,14 @@ When a state the pass acted on has lasted twice its limit on the head, at least 
 No action is left:
 
 - on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
-- on a draft's `review-blocked` once its owner was told what the Self-check lacks, other than a stale `Head:` line, and no ask is left to make again;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again (a stale `Head:` line on a branch build step 3 routes is step 3's until an ask follows it);
 - on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
 - on `approved-waiting` once the pass marked the draft ready, or its marks failed or were lost three times.
 
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
 A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action yet on `draft-red`.
-A head with a step 3 deadline, hand-off or `pr-unrouted` line is not reported either.
+Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
 
 #### Measuring the mover
 

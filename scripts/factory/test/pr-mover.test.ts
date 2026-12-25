@@ -1069,6 +1069,54 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     ]);
   });
 
+  test("a stale head on a branch step 3 does not route is the stalled report's, and one it routes never is", () => {
+    const stated = sha('b');
+    const run = (number: number, branch?: string) => {
+      const t = world();
+      issue();
+      t.bodies.set(
+        number,
+        complete(['g5']).replace(`Head: ${HEAD}`, `Head: ${stated}`),
+      );
+      seed({
+        number,
+        fields: { refs: ['issue:40'], ...(branch ? { branch } : {}) },
+      });
+      // No seat is free, so step 3's route ends with the lead.
+      routed(t, [
+        listed(OWNER, 'platform'),
+        ...SEATS.map((seat, i) =>
+          listed(
+            `0000000${i.toString(16)}-0000-4000-8000-000000000000`,
+            seat.role,
+          ),
+        ),
+      ]);
+      settle(t);
+      const seen: string[] = [];
+      for (let i = 0; i < 8; i += 1) {
+        seen.push(...t.pass());
+        clock += 15 * MINUTE;
+      }
+      return seen.filter(
+        (one) =>
+          one.includes(` pr:${number} `) &&
+          !one.startsWith('ACTION review-self-check'),
+      );
+    };
+    const told = run(7, 'release-notes');
+    expect([...new Set(told)]).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^ACTION pr-stalled pr:7 review-blocked:${HEAD} \\d+ tell:done$`,
+        ),
+      ),
+    ]);
+    const lines = run(5);
+    expect(lines.some((one) => one.includes('pr-stalled'))).toBe(false);
+    expect(lines).toContain(unrouted('no-seat', 'self-check'));
+  });
+
   test('a round past the limit goes to the lead, never to a seat, and a review in progress waits', () => {
     const t = world();
     issue();

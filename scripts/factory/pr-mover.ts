@@ -1188,26 +1188,35 @@ function pass(deps: MoverDeps): string[] {
      * once, and the lead hears when no seat takes it in time; a seat that
      * took one gets its own deadline at once, then the lead.
      */
+    const fixOwner = () =>
+      typeof subject.fields.owner === 'string' &&
+      SESSION.test(subject.fields.owner)
+        ? subject.fields.owner
+        : undefined;
+    /**
+     * Whether build step 3 routes this pull request's fixes: the lead's own
+     * pull request, and one on a branch no builder slot names, are the seat
+     * hand-off's (seat-handoff.ts). The branch goes into the owner's
+     * message, so only a plain one is routed.
+     */
+    const fixRouted = () => {
+      const branch = subject.fields.branch;
+      const owner = fixOwner();
+      return (
+        deps.route !== undefined &&
+        builderBranch(branch) &&
+        handoffBranch(branch) &&
+        subject.fields.owner_role !== 'lead' &&
+        (owner === undefined || owner !== deps.lead)
+      );
+    };
     const routeFix = (route: RouteDeps) => {
       const fix = fixOf();
       if (!fix || record.skip !== undefined) return;
       const { cause } = fix;
       const branch = subject.fields.branch;
-      const owner =
-        typeof subject.fields.owner === 'string' &&
-        SESSION.test(subject.fields.owner)
-          ? subject.fields.owner
-          : undefined;
-      // The lead's own pull request, and one on a branch no builder slot
-      // names, are the seat hand-off's (seat-handoff.ts). The branch goes
-      // into the owner's message, so only a plain one is routed.
-      if (
-        !builderBranch(branch) ||
-        !handoffBranch(branch) ||
-        subject.fields.owner_role === 'lead' ||
-        (owner !== undefined && owner === deps.lead)
-      )
-        return;
+      const owner = fixOwner();
+      if (!fixRouted()) return;
       const mine = (kind: ActionKind) =>
         record.actions.filter(
           (one) => one.kind === kind && one.cause === cause,
@@ -1684,6 +1693,7 @@ function pass(deps: MoverDeps): string[] {
         now,
         draft: subject.fields.draft === true,
         attempts: ASK_ATTEMPTS,
+        routed: fixRouted(),
       });
       if (!report) return;
       if (heldByDecision()) return;

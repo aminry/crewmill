@@ -103,18 +103,22 @@ test('what was tried, once no action is left', () => {
   expect(marked('error', 'lost', 'error')).toBe('ready:error(2),ready:lost');
 });
 
-test("build step 3's routing is an action left, and its lead line is the lead told", () => {
+test("a stale Head: line is build step 3's where it routes fixes, until an ask follows", () => {
   const at = '2026-12-24T10:00:00.000Z';
   const owner = '00000000-0000-4000-8000-000000000001';
-  const blocked = (actions: MoverAction[]) =>
-    stalledTried({ state: 'review-blocked', actions }, true, ASK_ATTEMPTS);
-  // A stale `Head:` line (a tell that stated another head, or none) is
-  // build step 3's to route, before and after its deadline.
-  for (const stated of ['b'.repeat(40), null])
-    expect(
-      blocked([{ kind: 'tell', at, result: 'done', stated }]),
-    ).toBeUndefined();
-  const tell: MoverAction = { kind: 'tell', at, result: 'done' };
+  const blocked = (actions: MoverAction[], routed = true) =>
+    stalledTried(
+      { state: 'review-blocked', actions },
+      true,
+      ASK_ATTEMPTS,
+      routed,
+    );
+  const stale = (stated: string | null): MoverAction => ({
+    kind: 'tell',
+    at,
+    result: 'done',
+    stated,
+  });
   const routing: MoverAction[] = [
     { kind: 'deadline', at, cause: 'self-check', owner, due: at },
     { kind: 'handoff', at, cause: 'self-check', result: 'done' },
@@ -126,8 +130,25 @@ test("build step 3's routing is an action left, and its lead line is the lead to
       result: 'done',
     },
   ];
-  for (const one of routing) {
-    expect(blocked([tell, one])).toBeUndefined();
+  // A tell that stated another head, or none, is step 3's to route, before
+  // and after its deadline, hand-off or lead line.
+  for (const stated of ['b'.repeat(40), null]) {
+    expect(blocked([stale(stated)])).toBeUndefined();
+    for (const one of routing)
+      expect(blocked([stale(stated), one])).toBeUndefined();
+  }
+  // Where step 3 routes nothing (a branch no builder slot names), the
+  // pass's tell was its last action.
+  expect(blocked([stale(null)], false)).toBe('tell:done');
+  // Once the body is fixed and the asks are spent, the state is the pass's
+  // again, routing actions and all.
+  const failed: MoverAction = { kind: 'ask', at, result: 'error' };
+  expect(blocked([stale(null), routing[0]!, failed, failed])).toBeUndefined();
+  expect(blocked([stale(null), routing[0]!, failed, failed, failed])).toBe(
+    'tell:done,deadline:none,ask:error(3)',
+  );
+  // A routing action never holds the report on another state of the head.
+  for (const one of routing)
     expect(
       stalledTried(
         {
@@ -137,18 +158,9 @@ test("build step 3's routing is an action left, and its lead line is the lead to
         },
         false,
         ASK_ATTEMPTS,
+        true,
       ),
-    ).toBeUndefined();
-  }
-  // Without them the same tell, and the same clean merges, are reported.
-  expect(blocked([tell])).toBe('tell:done');
-  expect(
-    stalledTried(
-      { state: 'approved-dirty', actions: [], mergedClean: ASK_ATTEMPTS },
-      false,
-      ASK_ATTEMPTS,
-    ),
-  ).toBe('merge-check:clean(3)');
+    ).toBe(`${one.kind}:${one.result ?? 'none'},merge-check:clean(3)`);
 });
 
 test('the line waits for twice the limit, and a limit after the last action and the last scratch merge', () => {
@@ -174,6 +186,7 @@ test('the line waits for twice the limit, and a limit after the last action and 
         now: since + minutes * MINUTE,
         draft: true,
         attempts: ASK_ATTEMPTS,
+        routed: false,
       },
     );
   expect(at(19)).toBeUndefined();
@@ -198,6 +211,7 @@ test('the line waits for twice the limit, and a limit after the last action and 
       now: since + 600 * MINUTE,
       draft: true,
       attempts: ASK_ATTEMPTS,
+      routed: false,
     }),
   ).toBeUndefined();
   // A token the pattern refuses gives no line.

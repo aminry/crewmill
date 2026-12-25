@@ -43,10 +43,10 @@ export const retryable = (
  * review-ready pass asks a ready pull request's review, the review-queued
  * notice tells the lead of a stuck review (`in-review`), build step 3 routes
  * a `CHANGES` fix (`changes`) and a stale `Head:` line (a `tell` that
- * `stated` another head) to a seat with a deadline and tells the lead itself
- * (`pr-unrouted`) when none takes it, and the pass has no action yet on
- * `draft-red`. So a head with a routing action (`deadline`, `handoff`,
- * `lead`) reports nothing either. An approved pull request whose owner is
+ * `stated` another head, with no ask since) to a seat with a deadline and
+ * tells the lead itself (`pr-unrouted`) when none takes it, wherever it
+ * routes fixes at all (`routed`), and the pass has no action yet on
+ * `draft-red`. An approved pull request whose owner is
  * live, or gone (the hand-off passes give it to a seat), was not the pass's
  * to act on, so it tried nothing and reports nothing.
  */
@@ -54,31 +54,27 @@ export function stalledTried(
   record: Pick<MoverRecord, 'state' | 'actions' | 'skip' | 'mergedClean'>,
   draft: boolean,
   attempts: number,
+  routed = false,
 ): string | undefined {
   if (record.skip !== undefined) return undefined;
   const { actions } = record;
   const ask = lastOf(actions, 'ask');
   const extra: string[] = [];
+  const told = lastOf(actions, 'tell');
   if (
-    actions.some(
-      (one) =>
-        one.kind === 'deadline' ||
-        one.kind === 'handoff' ||
-        one.kind === 'lead',
-    )
-  )
-    return undefined;
-  if (
+    routed &&
     record.state === 'review-blocked' &&
-    lastOf(actions, 'tell')?.stated !== undefined
+    told?.stated !== undefined &&
+    !actions
+      .slice(actions.lastIndexOf(told) + 1)
+      .some((one) => one.kind === 'ask')
   )
     return undefined;
   if (record.state === 'review-owed' || record.state === 'review-blocked') {
     // An ask under way, or one to be made again, is an action left.
     if (!draft || (ask && (!ask.result || retryable(ask, actions, attempts))))
       return undefined;
-    if (record.state === 'review-owed' ? !ask : !lastOf(actions, 'tell'))
-      return undefined;
+    if (record.state === 'review-owed' ? !ask : !told) return undefined;
   } else if (record.state === 'approved-dirty') {
     const clean = record.mergedClean ?? 0;
     if (!lastOf(actions, 'merge-base') && clean < attempts) return undefined;
@@ -129,6 +125,8 @@ export function stalledLine(
     now: number;
     draft: boolean;
     attempts: number;
+    /** Whether build step 3 routes this pull request's fixes. */
+    routed: boolean;
   },
 ): { line: string; minutes: number; tried: string } | undefined {
   const { limit, now } = facts;
@@ -141,7 +139,7 @@ export function stalledLine(
     (record.mergedAt !== undefined && now - Date.parse(record.mergedAt) < limit)
   )
     return undefined;
-  const tried = stalledTried(record, facts.draft, facts.attempts);
+  const tried = stalledTried(record, facts.draft, facts.attempts, facts.routed);
   if (tried === undefined) return undefined;
   const minutes = Math.floor(age / 60_000);
   const line = `ACTION pr-stalled pr:${facts.number} ${record.state}:${record.head} ${minutes} ${tried}`;
