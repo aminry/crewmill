@@ -20,7 +20,9 @@ import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
+import { createFirstWorkStep } from '../setup/steps/first-work.ts';
 import { createJobsStep } from '../setup/steps/jobs.ts';
+import { createLeadStep } from '../setup/steps/lead.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -303,7 +305,7 @@ test('crewmill setup previews through the command line and changes nothing', () 
   const bin = testTempDir('setup-cli-bin-');
   mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const answers = join(home, 'setup.yml');
-  writeFileSync(answers, 'mergeQueue: none\njobs: []\n');
+  writeFileSync(answers, 'mergeQueue: none\njobs: []\nlead.model: opus\n');
   stub(
     bin,
     'gh',
@@ -315,6 +317,7 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
   *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
   *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","permissions":{"admin":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  "issue list -R acme/shop --state open --limit 200 --json number,title,labels") echo '[]' ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );
@@ -325,6 +328,7 @@ esac`,
   "--version") echo '0.19.2' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
+  "ls --json --background --global") echo '[]' ;;
   *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
 esac`,
   );
@@ -381,12 +385,12 @@ esac`,
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
   expect(lines).toContainEqual(
-    expect.stringMatching(/^\[1\/6\] prerequisites:/),
+    expect.stringMatching(/^\[1\/8\] prerequisites:/),
   );
-  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/6\] runtime:/));
-  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/6\] accounts:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/8\] runtime:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/8\] accounts:/));
   expect(lines).toContain(
-    `[4/6] github-settings: ${createGithubSettingsStep().title}`,
+    `[4/8] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -397,15 +401,61 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[5/6] jobs: ${createJobsStep().title}`);
+  expect(lines).toContain(`[5/8] jobs: ${createJobsStep().title}`);
   expect(lines).toContainEqual(
     expect.stringContaining('recycle/install.sh dry'),
   );
   expect(lines).toContainEqual(
     expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
   );
+  // The lead step previews its seat commands; the dry run starts nothing
+  // (the stubbed paseo refuses `run` and `workspace create`).
+  const lead = lines.indexOf(`[6/8] lead: ${createLeadStep().title}`);
+  const firstWork = lines.indexOf(
+    `[7/8] first-work: ${createFirstWorkStep().title}`,
+  );
+  expect(lead).toBeGreaterThan(0);
+  expect(firstWork).toBeGreaterThan(lead);
+  const cli = join(scripts, 'factory', 'factory.ts');
+  const seat = `${process.execPath} --disable-warning=ExperimentalWarning --experimental-strip-types ${cli} seat`;
+  expect(lines.slice(lead + 1, firstWork)).toEqual([
+    '  detected:',
+    `    project home: ${home}`,
+    '    seat state: not initialized',
+    '    lead: none seated',
+    '    lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5), astra (codex/gpt-6.2-astra, no account)',
+    '  changes: 2',
+    `    1. run ${seat} init: initialize the private seat state`,
+    `       creates ${home}/seat-state.json and ${home}/handover/`,
+    `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
+    '       starts a paid session through the runtime, in a local workspace on the product checkout',
+    `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
+  ]);
+  // The first-work template names the example project's own labels: its
+  // builder seats' role labels, its waves and its task label.
+  const roles =
+    'role:backend, role:frontend, role:platform, role:realtime, role:design';
+  expect(lines.slice(firstWork + 1, lines.length - 7)).toEqual([
+    '  detected:',
+    '    repository: acme/shop',
+    `    open task issues: none with a builder role label (${roles})`,
+    '    file each task as one issue:',
+    '      title: one outcome a builder can finish in one pull request',
+    '      labels:',
+    `        role:backend  the builder role that takes it (${roles})`,
+    '        wave:factory  the wave it belongs to (wave:factory, wave:ci-v2, wave:alpha, wave:2b, wave:2a, or another)',
+    '        type:task     marks it as a task',
+    '        epic:<key>    the epic it belongs to (optional; create the label first)',
+    '        size:S|M|L    its size; smaller tasks start first (optional; create the label first)',
+    '      body:',
+    '        ## Acceptance criteria',
+    '        - what is true once it is done, one line each',
+    '        Depends on: issue <N>   (optional: the task starts once issue N closes)',
+    "      gh issue create -R acme/shop --title '<title>' --label role:backend --label wave:factory --label type:task --body-file <file>",
+    '  changes: none',
+  ]);
   expect(lines.slice(-7)).toEqual([
-    `[6/6] state: ${createStateStep().title}`,
+    `[8/8] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -425,6 +475,8 @@ esac`,
     'accounts',
     'github-settings',
     'jobs',
+    'lead',
+    'first-work',
     'state',
   ]);
   expect(parsedPlan.steps[3]).toMatchObject({
@@ -435,7 +487,26 @@ esac`,
     id: 'jobs',
     questions: [expect.objectContaining({ id: 'jobs' })],
   });
+  // With no answers file, the lead's route is an open question with the
+  // runtime's one account as its suggestion, and no seat change is planned.
   expect(parsedPlan.steps[5]).toMatchObject({
+    id: 'lead',
+    questions: [
+      expect.objectContaining({
+        id: 'lead.model',
+        options: [{ value: 'opus', label: 'opus: claude/claude-opus-5-5' }],
+        suggestion: 'opus',
+        open: true,
+      }),
+    ],
+    changes: null,
+  });
+  expect(parsedPlan.steps[6]).toMatchObject({
+    id: 'first-work',
+    questions: [],
+    changes: [],
+  });
+  expect(parsedPlan.steps[7]).toMatchObject({
     id: 'state',
     questions: [],
     changes: [],
