@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUNDLE_LABEL } from './bundles.ts';
-import { BUILDER_SEATS } from './builders.ts';
+import { BUILDER_SEATS, isBuilderRole } from './builders.ts';
 import {
   adoptableState,
   builderBranch,
@@ -42,8 +42,9 @@ import {
 } from './project.ts';
 import type { Roster } from './product.ts';
 import { g5Approved, g6Missing, reviewsOnHead } from './review-facts.ts';
+import { UUID } from './review-request.ts';
 import type { Runner } from './runner.ts';
-import { HANDOVER_DIR } from './seat-state.ts';
+import { HANDOVER_DIR, writePrivate } from './seat-state.ts';
 import { ownerRoleOf, sendToRole } from './send.ts';
 import { current, record, recordBatch, type Draft } from './state.ts';
 import { factoryPullIssues, openPullNames } from './task-adopt.ts';
@@ -1071,6 +1072,166 @@ export function dryClearablePulls(
   return refs;
 }
 
+export const PENDING_OWNER_CLEARS = 'pending-owner-clears.json';
+const MAX_PENDING_OWNER_CLEARS = 100;
+const PULL_REF = /^(?:pr|factory-pr):([1-9]\d{0,6})$/;
+
+export interface PendingOwnerClear {
+  /** Archived builder session UUID whose owner markers should be cleared. */
+  archivedId: string;
+  /** Builder slot the archived session belonged to. */
+  slot: string;
+  /** Issue number associated with the archived session, if known. */
+  issue: string | null;
+  /**
+   * Pull request refs (`pr:N` or `factory-pr:N`) whose clear failed
+   * transiently, or `'all'` when open pull requests could not be listed.
+   */
+  scope: 'all' | 'pulls';
+  /** Present and non-empty when `scope === 'pulls'`. */
+  refs?: string[];
+  /** Issues that must keep their markers (e.g. a second left-behind stop). */
+  skipIssues?: string[];
+  /** ISO timestamp when the pending record was first recorded. */
+  at: string;
+}
+
+const pendingOwnerClearsPath = (paths: Paths) =>
+  join(paths.root, PENDING_OWNER_CLEARS);
+
+const mergePendingClear = (
+  existing: PendingOwnerClear,
+  incoming: PendingOwnerClear,
+): PendingOwnerClear => {
+  const scope: 'all' | 'pulls' =
+    existing.scope === 'all' || incoming.scope === 'all' ? 'all' : 'pulls';
+  const refs =
+    scope === 'pulls'
+      ? [
+          ...new Set([...(existing.refs ?? []), ...(incoming.refs ?? [])]),
+        ].sort()
+      : undefined;
+  const skipIssues = [
+    ...new Set([
+      ...(existing.skipIssues ?? []),
+      ...(incoming.skipIssues ?? []),
+    ]),
+  ].sort();
+  const at =
+    Date.parse(existing.at) <= Date.parse(incoming.at)
+      ? existing.at
+      : incoming.at;
+  return {
+    archivedId: incoming.archivedId,
+    slot: incoming.slot,
+    issue: existing.issue ?? incoming.issue,
+    scope,
+    ...(refs ? { refs } : {}),
+    ...(skipIssues.length ? { skipIssues } : {}),
+    at,
+  };
+};
+
+/**
+ * Pending archived-owner marker clears persisted across recycle ticks; an
+ * unreadable or malformed file reads as none, and malformed entries are skipped.
+ */
+export function readPendingOwnerClears(paths: Paths): PendingOwnerClear[] {
+  let body: unknown;
+  try {
+    body = JSON.parse(readFileSync(pendingOwnerClearsPath(paths), 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(body)) return [];
+  const bySession = new Map<string, PendingOwnerClear>();
+  for (const raw of body) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const one = raw as Partial<PendingOwnerClear>;
+    if (
+      typeof one.archivedId !== 'string' ||
+      !UUID.test(one.archivedId) ||
+      typeof one.slot !== 'string' ||
+      !isBuilderRole(one.slot) ||
+      !(
+        one.issue === null ||
+        (typeof one.issue === 'string' && isIssueNumber(one.issue))
+      ) ||
+      typeof one.at !== 'string' ||
+      !Number.isFinite(Date.parse(one.at))
+    )
+      continue;
+    if (
+      one.skipIssues !== undefined &&
+      (!Array.isArray(one.skipIssues) ||
+        !one.skipIssues.every(
+          (id) => typeof id === 'string' && isIssueNumber(id),
+        ))
+    )
+      continue;
+    let normalized: PendingOwnerClear;
+    const skipIssues = one.skipIssues?.length
+      ? [...new Set(one.skipIssues)].sort()
+      : undefined;
+    if (one.scope === 'all' && one.refs === undefined) {
+      normalized = {
+        archivedId: one.archivedId,
+        slot: one.slot,
+        issue: one.issue,
+        scope: 'all',
+        ...(skipIssues ? { skipIssues } : {}),
+        at: one.at,
+      };
+    } else if (
+      one.scope === 'pulls' &&
+      Array.isArray(one.refs) &&
+      one.refs.length > 0 &&
+      one.refs.every((ref) => typeof ref === 'string' && PULL_REF.test(ref))
+    ) {
+      normalized = {
+        archivedId: one.archivedId,
+        slot: one.slot,
+        issue: one.issue,
+        scope: 'pulls',
+        refs: [...new Set(one.refs)].sort(),
+        ...(skipIssues ? { skipIssues } : {}),
+        at: one.at,
+      };
+    } else {
+      continue;
+    }
+    const existing = bySession.get(normalized.archivedId);
+    bySession.set(
+      normalized.archivedId,
+      existing ? mergePendingClear(existing, normalized) : normalized,
+    );
+  }
+  return [...bySession.values()];
+}
+
+function writePendingOwnerClears(paths: Paths, entries: PendingOwnerClear[]) {
+  mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+  const capped =
+    entries.length > MAX_PENDING_OWNER_CLEARS
+      ? entries.slice(-MAX_PENDING_OWNER_CLEARS)
+      : entries;
+  writePrivate(pendingOwnerClearsPath(paths), JSON.stringify(capped) + '\n');
+}
+
+function queuePendingOwnerClear(paths: Paths, entry: PendingOwnerClear) {
+  const existing = readPendingOwnerClears(paths);
+  const index = existing.findIndex(
+    (one) => one.archivedId === entry.archivedId,
+  );
+  const next =
+    index === -1
+      ? [...existing, entry]
+      : existing.map((one, i) =>
+          i === index ? mergePendingClear(one, entry) : one,
+        );
+  writePendingOwnerClears(paths, next);
+}
+
 export interface ArchivedPullCleanup {
   /** Open PRs the archived session owned before clearing. */
   candidates: OpenPull[];
@@ -1078,6 +1239,21 @@ export interface ArchivedPullCleanup {
   cleared: Set<string>;
   /** Pull request refs left untouched because of a hold label, queue state, or recorded decision. */
   held: Set<string>;
+  /** Pull request refs whose clear failed transiently and should be retried. */
+  failed: Set<string>;
+  /** True when open pull requests could not be listed from GitHub. */
+  unreadableList: boolean;
+}
+
+export interface ClearArchivedOptions {
+  /** Only retry these PR refs (from a persisted `scope: 'pulls'` record). */
+  onlyRefs?: ReadonlySet<string>;
+  /** Sessions Paseo currently lists: refuse to clear markers for a listed session. */
+  listedIds?: ReadonlySet<string>;
+  /** Persist transient failures to `pending-owner-clears.json` (default `true`). */
+  persist?: boolean;
+  /** True when invoked from the pending-clear retry sweep. */
+  retrying?: boolean;
 }
 
 /**
@@ -1088,7 +1264,9 @@ export interface ArchivedPullCleanup {
  * lock (`recordBatch`) so concurrent `adoptPull` operations serialize cleanly.
  * Leaves held PRs (`hold` / `queued` / factory hold label, non-adoptable state,
  * or recorded lead/owner decision on the issue) and PRs owned by any other
- * session untouched (issue 314).
+ * session untouched (issue 314). Persists transient GitHub failures (unreadable
+ * open PR list, failed fresh GET, or unconfirmed PATCH) for retry on later
+ * recycle ticks.
  */
 export function clearArchivedOwnerPulls(
   deps: TaskEffects,
@@ -1098,32 +1276,79 @@ export function clearArchivedOwnerPulls(
   issue: string | null,
   readPulls: ReturnType<typeof openTaskPulls>,
   skipIssues?: ReadonlySet<string>,
+  options: ClearArchivedOptions = {},
 ): ArchivedPullCleanup {
   const short = archivedId.slice(0, 8);
-  const owned = readPulls.ownedBy(archivedId);
   const cleared = new Set<string>();
   const held = new Set<string>();
+  const failed = new Set<string>();
+  if (options.listedIds?.has(archivedId)) {
+    deps.out(
+      `skipped owner-marker clear for ${slot} (${short}): session is still listed`,
+    );
+    return { candidates: [], cleared, held, failed, unreadableList: false };
+  }
+  const normalizedIssue = issue !== null && isIssueNumber(issue) ? issue : null;
+  const normalizedSkip = skipIssues
+    ? [...new Set([...skipIssues].filter(isIssueNumber))].sort()
+    : [];
+  const owned = readPulls.ownedBy(archivedId);
   if (!owned) {
     deps.out(
-      `could not read open pull requests after archiving ${slot} (${short}): any open pull request keeps its owner marker`,
+      options.retrying
+        ? `could not read open pull requests while retrying pending owner-marker clear for ${slot} (${short}): will retry on the next tick`
+        : `could not read open pull requests after archiving ${slot} (${short}): any open pull request keeps its owner marker`,
     );
-    return { candidates: [], cleared, held };
+    if (
+      options.persist !== false &&
+      UUID.test(archivedId) &&
+      isBuilderRole(slot)
+    ) {
+      queuePendingOwnerClear(deps.paths, {
+        archivedId,
+        slot,
+        issue: normalizedIssue,
+        scope: 'all',
+        ...(normalizedSkip.length ? { skipIssues: normalizedSkip } : {}),
+        at: deps.now().toISOString(),
+      });
+      deps.out(
+        `queued pending owner-marker clear for ${slot} (${short}) (all open pull requests); will retry on the next tick`,
+      );
+    }
+    return { candidates: [], cleared, held, failed, unreadableList: true };
   }
-  const candidates = owned.map((pr) => ({ ...pr }));
+  const refOf = (pr: OpenPull) =>
+    `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+  const candidates: OpenPull[] = [];
   const clearedIssues = new Set<string>();
   const heldIssues = new Set<string>();
-  const addHeld = (issues: Iterable<string>) => {
-    for (const id of issues) if (isIssueNumber(id)) heldIssues.add(id);
+  const failedIssues = new Set<string>();
+  const addIssues = (target: Set<string>, issues: Iterable<string>) => {
+    for (const id of issues) if (isIssueNumber(id)) target.add(id);
   };
+  const addPullIssues = (target: Set<string>, pr: OpenPull) => {
+    addIssues(target, [...pr.refs, ...pr.issues]);
+    const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
+      pr.branch,
+    )?.[1];
+    if (branchIssue) target.add(branchIssue);
+  };
+  const addHeld = (issues: Iterable<string>) => addIssues(heldIssues, issues);
+  for (const pr of owned) {
+    if (options.onlyRefs && !options.onlyRefs.has(refOf(pr))) {
+      // Another open PR still owned by the archived session was intentionally
+      // kept earlier: preserve any claim held for its linked issues.
+      addPullIssues(heldIssues, pr);
+      continue;
+    }
+    candidates.push({ ...pr });
+  }
   for (const pr of candidates) {
-    const ref = `${pr.repo === PRODUCT.repo ? 'pr' : 'factory-pr'}:${pr.number}`;
+    const ref = refOf(pr);
     if (pr.held) {
       held.add(ref);
-      addHeld([...pr.refs, ...pr.issues]);
-      const branchIssue = /(?:^|\/)issue-([1-9]\d{0,6})(?:-|$)/.exec(
-        pr.branch,
-      )?.[1];
-      if (branchIssue) heldIssues.add(branchIssue);
+      addPullIssues(heldIssues, pr);
       deps.out(`kept owner markers on ${ref}: pull request is held`);
       continue;
     }
@@ -1159,6 +1384,7 @@ export function clearArchivedOwnerPulls(
 
     const path = `repos/${pr.repo}/pulls/${pr.number}`;
     let foundIssues = new Set<string>();
+    let retryable = false;
     const outcome = recordBatch(
       deps.paths,
       (fold) => {
@@ -1174,8 +1400,12 @@ export function clearArchivedOwnerPulls(
           }
         }
         const freshPull = readOwnerPull(deps.run, path);
+        if (!freshPull || typeof freshPull !== 'object') {
+          retryable = true;
+          return { refuse: `could not read ${ref} from GitHub` };
+        }
         if (
-          freshPull?.number !== pr.number ||
+          freshPull.number !== pr.number ||
           freshPull.state !== 'open' ||
           freshPull.head?.repo?.full_name !== pr.repo ||
           typeof freshPull.head?.ref !== 'string' ||
@@ -1283,8 +1513,10 @@ export function clearArchivedOwnerPulls(
               updated?.number !== pr.number ||
               updated.state !== 'open' ||
               (updated.body ?? '') !== clearedBody
-            )
+            ) {
+              retryable = true;
               return `GitHub did not confirm clearing owner markers on ${ref}`;
+            }
           },
         };
       },
@@ -1307,6 +1539,10 @@ export function clearArchivedOwnerPulls(
       deps.out(
         `cleared owner markers on ${ref} (was ${short}) so a fresh session can adopt it`,
       );
+    } else if (retryable) {
+      failed.add(ref);
+      addPullIssues(failedIssues, pr);
+      deps.out(`FAILED: ${slot}: ${outcome.reason}`);
     } else if (outcome.refused) {
       deps.out(`FAILED: ${slot}: ${outcome.reason}`);
     } else if (
@@ -1318,14 +1554,17 @@ export function clearArchivedOwnerPulls(
   }
 
   const holder = writer(slot, archivedId);
-  const issuesToRelease = new Set<string>(clearedIssues);
-  if (issue !== null && isIssueNumber(issue) && !heldIssues.has(issue))
+  const keepIssue = (id: string) => heldIssues.has(id) || failedIssues.has(id);
+  const issuesToRelease = new Set<string>(
+    [...clearedIssues].filter((id) => !keepIssue(id)),
+  );
+  if (issue !== null && isIssueNumber(issue) && !keepIssue(issue))
     issuesToRelease.add(issue);
   for (const subject of Object.values(current(deps.paths).subjects))
     if (
       subject.kind === 'issue' &&
       subject.fields.claimed_by === holder &&
-      !heldIssues.has(subject.id)
+      !keepIssue(subject.id)
     )
       issuesToRelease.add(subject.id);
 
@@ -1351,7 +1590,98 @@ export function clearArchivedOwnerPulls(
       );
     }
   }
-  return { candidates, cleared, held };
+
+  if (
+    options.persist !== false &&
+    failed.size > 0 &&
+    UUID.test(archivedId) &&
+    isBuilderRole(slot)
+  ) {
+    const refs = [...failed].sort();
+    queuePendingOwnerClear(deps.paths, {
+      archivedId,
+      slot,
+      issue: normalizedIssue,
+      scope: 'pulls',
+      refs,
+      ...(normalizedSkip.length ? { skipIssues: normalizedSkip } : {}),
+      at: deps.now().toISOString(),
+    });
+    deps.out(
+      `queued pending owner-marker clear for ${slot} (${short}): ${refs.join(', ')}; will retry on the next tick`,
+    );
+  }
+
+  return { candidates, cleared, held, failed, unreadableList: false };
+}
+
+/**
+ * Retry persisted archived-owner marker clears on later recycle ticks under
+ * the same `recordBatch` lock, hold, and live-owner guards, until each pull
+ * request is cleared, closed, held, or adopted by another session.
+ * Returns cleared pull request refs keyed by archived session ID.
+ */
+export function sweepPendingOwnerClears(
+  deps: TaskEffects,
+  state: FactoryState,
+  listedIds: ReadonlySet<string>,
+  unread: ReadonlySet<string>,
+  readPulls: ReturnType<typeof openTaskPulls>,
+): Map<string, Set<string>> {
+  const entries = readPendingOwnerClears(deps.paths);
+  const clearedBySession = new Map<string, Set<string>>();
+  if (!entries.length) return clearedBySession;
+  const remaining: PendingOwnerClear[] = [];
+  for (const entry of entries) {
+    const short = entry.archivedId.slice(0, 8);
+    if (unread.has(entry.slot)) {
+      remaining.push(entry);
+      continue;
+    }
+    if (listedIds.has(entry.archivedId)) {
+      deps.out(
+        `dropped pending owner-marker clear for ${entry.slot} (${short}): session is still listed`,
+      );
+      continue;
+    }
+    const cleanup = clearArchivedOwnerPulls(
+      deps,
+      state,
+      entry.slot,
+      entry.archivedId,
+      entry.issue,
+      readPulls,
+      entry.skipIssues?.length ? new Set(entry.skipIssues) : undefined,
+      {
+        onlyRefs: entry.scope === 'pulls' ? new Set(entry.refs) : undefined,
+        listedIds,
+        persist: false,
+        retrying: true,
+      },
+    );
+    if (cleanup.cleared.size)
+      clearedBySession.set(entry.archivedId, cleanup.cleared);
+    if (cleanup.unreadableList) {
+      remaining.push(entry);
+    } else if (cleanup.failed.size) {
+      remaining.push({
+        archivedId: entry.archivedId,
+        slot: entry.slot,
+        issue: entry.issue,
+        scope: 'pulls',
+        refs: [...cleanup.failed].sort(),
+        ...(entry.skipIssues?.length ? { skipIssues: entry.skipIssues } : {}),
+        at: entry.at,
+      });
+    } else if (cleanup.cleared.size === 0 && cleanup.held.size === 0) {
+      deps.out(
+        `dropped pending owner-marker clear for ${entry.slot} (${short}): no eligible open pull requests remain owned by it`,
+      );
+    }
+  }
+  if (JSON.stringify(remaining) !== JSON.stringify(entries))
+    writePendingOwnerClears(deps.paths, remaining);
+  return clearedBySession;
 }
 
 export function tellTaskDesk(
