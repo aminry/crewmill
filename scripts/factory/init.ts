@@ -9,6 +9,11 @@ import {
   gitEnvironment,
 } from './project-bootstrap.ts';
 import { loadProjectFile } from './project-file.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner, RunResult } from './runner.ts';
 
 const onboardBranch = 'factory/onboard';
@@ -23,6 +28,7 @@ type Target = { repo: string; branch: string; url: string };
 type Pull = { number: number; head: string };
 type Deps = {
   run: Runner;
+  runtime?: AgentRuntime;
   scratch: string;
   out: (line: string) => void;
   err: (line: string) => void;
@@ -246,21 +252,23 @@ function runSession(deps: Deps, root: string, target: Target) {
   // The new session needs a fresh checkout and top-level ownership even
   // when an existing factory agent invokes the command.
   delete env.PASEO_AGENT_ID;
-  const listed = deps.run(
-    'paseo',
-    ['ls', '--global', '--background', '--label', label, '--json'],
-    { env },
-  );
-  if (listed.code !== 0)
-    throw new Error(
-      'Could not check for an existing Paseo onboarding session.',
-    );
-  const sessions = JSON.parse(listed.stdout) as Array<{
-    id?: string;
-    Id?: string;
-  }>;
-  if (!Array.isArray(sessions))
-    throw new Error('Could not read the Paseo onboarding session list.');
+  let sessions: Array<{ id?: string; Id?: string }>;
+  try {
+    sessions = runtimeFor(deps.run, { runtime: deps.runtime }).list({
+      global: true,
+      label,
+      env,
+    });
+  } catch (error) {
+    if (error instanceof RuntimeError && error.reason === 'command-failed')
+      throw new Error(
+        'Could not check for an existing Paseo onboarding session.',
+        { cause: error },
+      );
+    throw new Error('Could not read the Paseo onboarding session list.', {
+      cause: error,
+    });
+  }
   const options = { env, timeoutMs: (waitSeconds + 30) * 1000 };
   if (sessions.length > 0) {
     const [existing] = sessions;

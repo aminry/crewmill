@@ -71,7 +71,7 @@ import {
   storedWait,
   waitKeys,
 } from './dependency-ref.ts';
-import { factoryPaths, type Paths } from './log.ts';
+import { factoryPaths, sharedRoot, type Paths } from './log.ts';
 import {
   FACTORY,
   ownerOf,
@@ -81,8 +81,13 @@ import {
   ROLE_NAMES,
   TASK_PROJECT,
 } from './project.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { projectScope, scopedListing } from './session-listing.ts';
+import { projectScope } from './session-listing.ts';
 import { labelledTask, type SlotSession } from './task-runner.ts';
 import {
   ANSWER_KINDS,
@@ -144,6 +149,7 @@ export interface Io {
   paths?: Paths;
   now?: () => Date;
   runner?: Runner;
+  runtime?: AgentRuntime;
   /** Tests: the wait between check reads, and the project's check request. */
   sleep?: (ms: number) => void;
   checkRequest?: CheckRequestSettings | null;
@@ -280,32 +286,34 @@ function queueOutageWriteProblem(
 /** Only a current, top-level Paseo task session can take builder work. */
 function requireClaimSession(io: Io, role: string): void {
   // A session Paseo created late counts as listed too (session-listing.ts).
-  const { code, stdout, stderr } = scopedListing(
-    io.runner ?? realRunner,
-    projectScope(),
-  );
-  if (code !== 0) {
-    if (
-      stdout.includes('Cannot connect to daemon') ||
-      stderr.includes('Cannot connect to daemon')
-    )
-      throw new Usage(
-        'cannot reach the Paseo daemon from this shell: run crewmill-task outside the sandbox',
-      );
-    throw new Usage(
-      'paseo ls --json --background failed; check the Paseo session listing',
-    );
-  }
-
   const invalidListing =
     'paseo ls --json --background did not return a session list';
   let sessions: SlotSession[];
   try {
-    sessions = JSON.parse(stdout) as SlotSession[];
-  } catch {
-    throw new Usage(invalidListing);
+    sessions = runtimeFor(io.runner ?? realRunner, {
+      runtime: io.runtime,
+      root: io.paths ? sharedRoot(io.paths, io.env) : undefined,
+      env: io.env,
+    }).list({ lateStarts: projectScope() }) as SlotSession[];
+  } catch (error) {
+    if (error instanceof RuntimeError) {
+      if (error.reason === 'command-failed') {
+        if (
+          error.stdout.includes('Cannot connect to daemon') ||
+          error.stderr.includes('Cannot connect to daemon')
+        )
+          throw new Usage(
+            'cannot reach the Paseo daemon from this shell: run crewmill-task outside the sandbox',
+          );
+        throw new Usage(
+          'paseo ls --json --background failed; check the Paseo session listing',
+        );
+      }
+      if (error.reason === 'invalid-json' || error.reason === 'invalid-shape')
+        throw new Usage(invalidListing);
+    }
+    throw error;
   }
-  if (!Array.isArray(sessions)) throw new Usage(invalidListing);
   const session = sessions.find((one) => one?.id === io.env.PASEO_AGENT_ID);
   if (!session) throw new Usage('this session is not listed by Paseo');
   if (session.labels?.team !== TASK_PROJECT.team)

@@ -1,0 +1,880 @@
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, relative } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { factorySessions } from '../capacity.ts';
+import { pendingHeartbeats } from '../collectors/local.ts';
+import { takeSnapshot } from '../cost.ts';
+import { decisionsSinceTurn } from '../decision-context.ts';
+import { emptyState, foldLines } from '../fold.ts';
+import { factoryPaths } from '../log.ts';
+import { tellLiveSession } from '../mergify-landed.ts';
+import { ownerSessions } from '../pr-owner-markers.ts';
+import { PRODUCT, PROJECT } from '../project.ts';
+import { reviewProjectId } from '../review-runner.ts';
+import type { Runner, RunResult } from '../runner.ts';
+import {
+  configuredRuntimeKind,
+  createPaseoRuntime,
+  createRuntime,
+  DEFAULT_RUNTIME,
+  INSTALLATION_SETTINGS_FILE,
+  InstallationSettingsError,
+  installationSettingsPath,
+  parseInstallationSettings,
+  paseoInspectArgs,
+  paseoListArgs,
+  paseoLogsArgs,
+  paseoProjectListArgs,
+  paseoScheduleListArgs,
+  paseoUsageArgs,
+  paseoWorkspaceListArgs,
+  readInstallationSettings,
+  RuntimeError,
+  runtimeFor,
+  writeInstallationSettings,
+  type AccountUsage,
+  type AgentRuntime,
+  type ListScope,
+  type LogsOptions,
+  type RuntimeProject,
+  type RuntimeSchedule,
+  type RuntimeSession,
+  type RuntimeWorkspace,
+  type SessionDetail,
+  type SessionLogs,
+} from '../runtime/index.ts';
+import { reloadProblem, sendToRole } from '../send.ts';
+import { projectWorktrees } from '../session-listing.ts';
+import { sweep } from '../sweep.ts';
+import { listedSessions } from '../task-adopt.ts';
+import { recentMessages } from '../task-idle.ts';
+import { collectUsage, readUsage } from '../usage.ts';
+import { notifyRoutes } from '../watch-notify.ts';
+import { paseoWorktreesRel, workspaceSweep } from '../workspace-sweep.ts';
+
+const ok = (body: unknown): RunResult => ({
+  code: 0,
+  stdout: JSON.stringify(body),
+  stderr: '',
+});
+
+const SESSION_ID = '11111111-1111-4111-8111-111111111111';
+const OTHER_ID = '22222222-2222-4222-8222-222222222222';
+
+function makeStubRuntime(
+  overrides: {
+    sessions?: RuntimeSession[];
+    details?: Record<string, SessionDetail>;
+    logs?: Record<string, SessionLogs>;
+    workspaces?: RuntimeWorkspace[];
+    usage?: AccountUsage[];
+    projects?: RuntimeProject[];
+    schedules?: RuntimeSchedule[];
+  } = {},
+) {
+  const calls: { method: string; args: unknown[] }[] = [];
+  const runtime: AgentRuntime = {
+    kind: 'paseo',
+    list(scope?: ListScope) {
+      calls.push({ method: 'list', args: [scope ?? {}] });
+      return overrides.sessions ?? [];
+    },
+    inspect(id: string) {
+      calls.push({ method: 'inspect', args: [id] });
+      const detail = overrides.details?.[id];
+      if (!detail) throw new RuntimeError(`unknown session ${id}`);
+      return detail;
+    },
+    logs(id: string, tail: number, options?: LogsOptions) {
+      calls.push({ method: 'logs', args: [id, tail, options ?? {}] });
+      const entry = overrides.logs?.[id];
+      if (!entry) throw new RuntimeError(`no logs for ${id}`);
+      return entry;
+    },
+    usage() {
+      calls.push({ method: 'usage', args: [] });
+      return overrides.usage ?? [];
+    },
+    projects() {
+      calls.push({ method: 'projects', args: [] });
+      return overrides.projects ?? [];
+    },
+    schedules() {
+      calls.push({ method: 'schedules', args: [] });
+      return overrides.schedules ?? [];
+    },
+    workspace: {
+      list(options?: { timeoutMs?: number }) {
+        calls.push({ method: 'workspace.list', args: [options ?? {}] });
+        return overrides.workspaces ?? [];
+      },
+      create() {
+        throw new RuntimeError('not implemented', {
+          reason: 'not-implemented',
+        });
+      },
+      archive() {
+        throw new RuntimeError('not implemented', {
+          reason: 'not-implemented',
+        });
+      },
+    },
+    providers() {
+      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    },
+    start() {
+      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    },
+    send() {
+      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    },
+    archive() {
+      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    },
+    resume() {
+      throw new RuntimeError('not implemented', { reason: 'not-implemented' });
+    },
+  };
+  return { runtime, calls };
+}
+
+describe('Paseo argument lists match today’s CLI calls', () => {
+  test('arg builders produce the exact Paseo flags used before extraction', () => {
+    expect(paseoListArgs()).toEqual(['ls', '--json', '--background']);
+    expect(paseoListArgs({ global: true })).toEqual([
+      'ls',
+      '--json',
+      '--background',
+      '--global',
+    ]);
+    expect(paseoListArgs({ global: true, includeArchived: true })).toEqual([
+      'ls',
+      '--global',
+      '--all',
+      '--json',
+    ]);
+    expect(
+      paseoListArgs({ global: true, label: 'factory-init=acme/shop' }),
+    ).toEqual([
+      'ls',
+      '--global',
+      '--background',
+      '--label',
+      'factory-init=acme/shop',
+      '--json',
+    ]);
+    expect(paseoInspectArgs(SESSION_ID)).toEqual([
+      'inspect',
+      SESSION_ID,
+      '--json',
+    ]);
+    expect(paseoLogsArgs(SESSION_ID, 20, { filter: 'text' })).toEqual([
+      'logs',
+      SESSION_ID,
+      '--tail',
+      '20',
+      '--filter',
+      'text',
+      '--json',
+    ]);
+    expect(paseoLogsArgs(SESSION_ID, 50)).toEqual([
+      'logs',
+      SESSION_ID,
+      '--tail',
+      '50',
+      '--json',
+    ]);
+    expect(paseoWorkspaceListArgs()).toEqual([
+      'workspace',
+      'ls',
+      '--json',
+      '--background',
+    ]);
+    expect(paseoUsageArgs()).toEqual(['usage', 'ls', '--refresh', '--json']);
+    expect(paseoProjectListArgs()).toEqual(['project', 'ls', '--json']);
+    expect(paseoScheduleListArgs()).toEqual([
+      'schedule',
+      'ls',
+      '--all',
+      '--json',
+    ]);
+  });
+
+  test('createPaseoRuntime invokes Paseo with the exact argument lists and options', () => {
+    const root = testTempDir('paseo-args-root-');
+    const inside = join(root, 'seat-a');
+    mkdirSync(inside);
+    const recorded: {
+      command: string;
+      args: string[];
+      options?: Parameters<Runner>[2];
+    }[] = [];
+    const run: Runner = (command, args, options) => {
+      recorded.push({ command, args: [...args], options });
+      if (args[0] === 'ls') {
+        return ok([
+          {
+            id: SESSION_ID,
+            status: 'idle',
+            cwd: inside,
+            labels: { team: PROJECT.team, role: 'platform-a' },
+          },
+        ]);
+      }
+      if (args[0] === 'inspect') {
+        return ok({
+          Id: SESSION_ID,
+          Name: 'Platform',
+          Mode: 'auto',
+          Model: 'claude-sonnet-5-5',
+          Thinking: 'high',
+          Cwd: inside,
+          Archived: false,
+          CreatedAt: '2026-12-24T00:00:00.000Z',
+          UpdatedAt: '2026-12-24T01:00:00.000Z',
+          LastUsage: {
+            CostUsd: 3.5,
+            CachedTokens: 1200,
+            ContextWindowUsedTokens: 45000,
+          },
+        });
+      }
+      if (args[0] === 'logs') {
+        return ok({
+          agentId: SESSION_ID,
+          items: [
+            { messageId: 'm1', type: 'user_message', text: 'hello' },
+            { messageId: 'm2', type: 'assistant_message', text: 'world' },
+            { messageId: 'm3', type: 'tool_call', text: 'ignored' },
+          ],
+        });
+      }
+      if (args[0] === 'workspace' && args[1] === 'ls') {
+        return ok([
+          {
+            workspaceId: 'wks_1',
+            cwd: inside,
+            project: PRODUCT.paseoProject,
+            isolation: 'worktree',
+            background: true,
+          },
+        ]);
+      }
+      if (args[0] === 'usage') {
+        return ok([
+          {
+            sourceId: 'claude',
+            successfulAt: '2026-12-24T10:00:00.000Z',
+            report: {
+              status: 'available',
+              windows: [
+                {
+                  id: 'weekly',
+                  usedPct: 42,
+                  resetsAt: '2026-12-28T10:00:00.000Z',
+                  durationSeconds: 7 * 24 * 60 * 60,
+                },
+              ],
+            },
+          },
+        ]);
+      }
+      if (args[0] === 'project') {
+        return ok([{ projectId: 'prj_abc123', path: inside }]);
+      }
+      if (args[0] === 'schedule') {
+        return ok([{ status: 'active', target: `agent:${SESSION_ID}` }]);
+      }
+      return { code: 1, stdout: '', stderr: 'unexpected' };
+    };
+
+    const rt = createPaseoRuntime(run);
+    expect(rt.kind).toBe('paseo');
+
+    expect(rt.list()).toHaveLength(1);
+    expect(rt.list({ global: true })).toHaveLength(1);
+    expect(
+      rt.list({ global: true, includeArchived: true, timeoutMs: 5_000 }),
+    ).toHaveLength(1);
+    const customEnv = { PATH: '/usr/bin' };
+    expect(
+      rt.list({
+        global: true,
+        label: 'factory-init=acme/shop',
+        env: customEnv,
+      }),
+    ).toHaveLength(1);
+    expect(
+      rt.list({
+        lateStarts: { team: PROJECT.team, roots: [root] },
+        timeoutMs: 5_000,
+      }),
+    ).toHaveLength(1);
+
+    const detail = rt.inspect(SESSION_ID);
+    expect(detail).toEqual({
+      id: SESSION_ID,
+      name: 'Platform',
+      mode: 'auto',
+      model: 'claude-sonnet-5-5',
+      thinking: 'high',
+      cost: 3.5,
+      cachedTokens: 1200,
+      contextWindowUsedTokens: 45000,
+      cwd: inside,
+      archived: false,
+      createdAt: '2026-12-24T00:00:00.000Z',
+      updatedAt: '2026-12-24T01:00:00.000Z',
+    });
+
+    const logs = rt.logs(SESSION_ID, 20, { filter: 'text' });
+    expect(logs.sessionId).toBe(SESSION_ID);
+    expect(logs.messages).toEqual([
+      { id: 'm1', type: 'user_message', text: 'hello' },
+      { id: 'm2', type: 'assistant_message', text: 'world' },
+    ]);
+
+    expect(rt.workspace.list()).toEqual([
+      {
+        id: 'wks_1',
+        cwd: inside,
+        project: PRODUCT.paseoProject,
+        isolation: 'worktree',
+        background: true,
+      },
+    ]);
+
+    expect(rt.usage()).toEqual([
+      {
+        account: 'claude',
+        window: 'weekly',
+        usedPct: 42,
+        resetsAt: '2026-12-28T10:00:00.000Z',
+        observedAt: '2026-12-24T10:00:00.000Z',
+      },
+    ]);
+
+    expect(rt.projects()).toEqual([{ projectId: 'prj_abc123', path: inside }]);
+    expect(rt.schedules()).toEqual([
+      { status: 'active', target: `agent:${SESSION_ID}` },
+    ]);
+
+    expect(recorded).toEqual([
+      { command: 'paseo', args: ['ls', '--json', '--background'] },
+      {
+        command: 'paseo',
+        args: ['ls', '--json', '--background', '--global'],
+      },
+      {
+        command: 'paseo',
+        args: ['ls', '--global', '--all', '--json'],
+        options: { timeoutMs: 5_000 },
+      },
+      {
+        command: 'paseo',
+        args: [
+          'ls',
+          '--global',
+          '--background',
+          '--label',
+          'factory-init=acme/shop',
+          '--json',
+        ],
+        options: { env: customEnv },
+      },
+      {
+        command: 'paseo',
+        args: ['ls', '--json', '--background'],
+        options: { timeoutMs: 5_000 },
+      },
+      {
+        command: 'paseo',
+        args: ['ls', '--json', '--background', '--global'],
+        options: { timeoutMs: 5_000 },
+      },
+      { command: 'paseo', args: ['inspect', SESSION_ID, '--json'] },
+      {
+        command: 'paseo',
+        args: [
+          'logs',
+          SESSION_ID,
+          '--tail',
+          '20',
+          '--filter',
+          'text',
+          '--json',
+        ],
+      },
+      {
+        command: 'paseo',
+        args: ['workspace', 'ls', '--json', '--background'],
+      },
+      {
+        command: 'paseo',
+        args: ['usage', 'ls', '--refresh', '--json'],
+        options: { timeoutMs: 15_000 },
+      },
+      { command: 'paseo', args: ['project', 'ls', '--json'] },
+      { command: 'paseo', args: ['schedule', 'ls', '--all', '--json'] },
+    ]);
+  });
+
+  test('createPaseoRuntime reports structured errors and stubs D2 write methods', () => {
+    const failing = createPaseoRuntime(() => ({
+      code: 1,
+      stdout: '',
+      stderr: 'Cannot connect to daemon',
+    }));
+    try {
+      failing.list();
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(RuntimeError);
+      expect((error as RuntimeError).reason).toBe('command-failed');
+      expect((error as RuntimeError).stderr).toContain(
+        'Cannot connect to daemon',
+      );
+    }
+
+    const badJson = createPaseoRuntime(() => ({
+      code: 0,
+      stdout: '{not-json',
+      stderr: '',
+    }));
+    expect(() => badJson.list()).toThrow(RuntimeError);
+    expect(() => badJson.inspect(SESSION_ID)).toThrow(RuntimeError);
+
+    const mismatchedLog = createPaseoRuntime(() =>
+      ok({ agentId: OTHER_ID, items: [] }),
+    );
+    expect(() => mismatchedLog.logs(SESSION_ID, 20)).toThrow(RuntimeError);
+
+    const badWorkspace = createPaseoRuntime(() => ok(['not-an-object']));
+    try {
+      badWorkspace.workspace.list();
+      expect.unreachable();
+    } catch (error) {
+      expect((error as RuntimeError).reason).toBe('unreadable-entry');
+    }
+
+    const rt = createPaseoRuntime(() => ok([]));
+    expect(() => rt.providers()).toThrow(RuntimeError);
+    expect(() =>
+      rt.start({
+        role: 'platform-a',
+        entry: { provider: 'claude' },
+        workspace: 'wks_1',
+        prompt: 'hi',
+      }),
+    ).toThrow(RuntimeError);
+    expect(() => rt.send(SESSION_ID, 'hi', 'queue')).toThrow(RuntimeError);
+    expect(() => rt.archive(SESSION_ID)).toThrow(RuntimeError);
+    expect(() => rt.resume(SESSION_ID)).toThrow(RuntimeError);
+    expect(() => rt.workspace.create({ isolation: 'local' })).toThrow(
+      RuntimeError,
+    );
+    expect(() => rt.workspace.archive('wks_1')).toThrow(RuntimeError);
+  });
+});
+
+describe('installation settings name the runtime and default to paseo', () => {
+  test('defaults to paseo when installation-settings.json is absent or omits runtime', () => {
+    const root = testTempDir('runtime-settings-');
+    expect(DEFAULT_RUNTIME).toBe('paseo');
+    expect(readInstallationSettings(root)).toEqual({
+      version: 1,
+      runtime: 'paseo',
+    });
+    expect(configuredRuntimeKind({ root })).toBe('paseo');
+    expect(parseInstallationSettings('{"version": 1}')).toEqual({
+      version: 1,
+      runtime: 'paseo',
+    });
+  });
+
+  test('writes privately, reads back, and respects FACTORY_INSTALLATION_HOME', () => {
+    const installRoot = testTempDir('runtime-install-');
+    const projectRoot = testTempDir('runtime-project-');
+    const saved = writeInstallationSettings(installRoot, {
+      runtime: 'standalone',
+    });
+    expect(saved).toEqual({ version: 1, runtime: 'standalone' });
+    const file = installationSettingsPath(installRoot);
+    expect(file).toBe(join(installRoot, INSTALLATION_SETTINGS_FILE));
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readInstallationSettings(installRoot)).toEqual({
+      version: 1,
+      runtime: 'standalone',
+    });
+    expect(
+      configuredRuntimeKind({
+        env: {
+          FACTORY_INSTALLATION_HOME: installRoot,
+          FACTORY_HOME: projectRoot,
+        },
+      }),
+    ).toBe('standalone');
+    expect(configuredRuntimeKind({ env: { FACTORY_HOME: projectRoot } })).toBe(
+      'paseo',
+    );
+
+    const dummyRun: Runner = () => ok([]);
+    expect(() => createRuntime({ run: dummyRun, root: installRoot })).toThrow(
+      /standalone.*not implemented/i,
+    );
+    expect(createRuntime({ run: dummyRun, root: projectRoot }).kind).toBe(
+      'paseo',
+    );
+
+    // Callers read the installation setting before running Paseo.
+    const neverCalled: Runner = (command, args) => {
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    };
+    const installPaths = factoryPaths({ FACTORY_HOME: installRoot });
+    expect(() =>
+      takeSnapshot({
+        paths: installPaths,
+        run: neverCalled,
+        now: () => new Date('2026-12-24T12:00:00.000Z'),
+        dirs: {
+          agentsDir: join(installRoot, 'agents'),
+          projectsDir: join(installRoot, 'claude'),
+          codexSessionsDir: join(installRoot, 'codex'),
+        },
+      }),
+    ).toThrow(/standalone.*not implemented/i);
+    expect(() =>
+      collectUsage(
+        installRoot,
+        neverCalled,
+        () => new Date('2026-12-24T12:00:00.000Z'),
+        () => true,
+        () => undefined,
+      ),
+    ).toThrow(/standalone.*not implemented/i);
+  });
+
+  test('refuses option-like IDs and labels at the Paseo argument boundary', () => {
+    expect(() => paseoInspectArgs('--help')).toThrow(RuntimeError);
+    expect(() => paseoInspectArgs('')).toThrow(RuntimeError);
+    expect(() => paseoLogsArgs('--all', 20)).toThrow(RuntimeError);
+    expect(() => paseoLogsArgs(SESSION_ID, -1)).toThrow(RuntimeError);
+    expect(() => paseoListArgs({ label: '--global' })).toThrow(RuntimeError);
+  });
+
+  test('refuses corrupt JSON, unknown keys, invalid runtime names, and symlinks', () => {
+    const root = testTempDir('runtime-settings-bad-');
+    expect(() => parseInstallationSettings('{')).toThrow(
+      InstallationSettingsError,
+    );
+    expect(() => parseInstallationSettings('[]')).toThrow(
+      InstallationSettingsError,
+    );
+    expect(() => parseInstallationSettings('{"version":2}')).toThrow(
+      InstallationSettingsError,
+    );
+    expect(() =>
+      parseInstallationSettings('{"version":1,"extra":true}'),
+    ).toThrow(InstallationSettingsError);
+    expect(() =>
+      parseInstallationSettings('{"version":1,"runtime":"other"}'),
+    ).toThrow(InstallationSettingsError);
+
+    const realFile = join(root, 'target.json');
+    writeFileSync(realFile, '{"version":1,"runtime":"paseo"}\n');
+    symlinkSync(realFile, installationSettingsPath(root));
+    expect(() => readInstallationSettings(root)).toThrow(
+      InstallationSettingsError,
+    );
+  });
+});
+
+describe('factory reads go through the AgentRuntime seam without invoking Paseo directly', () => {
+  const noPaseo: Runner = (command, args) => {
+    if (command === 'paseo')
+      throw new Error(`unexpected direct paseo call: ${args.join(' ')}`);
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
+  test('listings, cost, usage, sweeps, capacity, notices and ownership checks use an injected runtime', () => {
+    const root = testTempDir('runtime-wiring-');
+    const paths = factoryPaths({ FACTORY_HOME: root });
+    const checkout = join(root, 'checkout');
+    const worktrees = join(root, PRODUCT.paseoWorktreeRoot, 'abcd', 'seat-a');
+    mkdirSync(checkout, { recursive: true });
+    mkdirSync(worktrees, { recursive: true });
+
+    const { runtime, calls } = makeStubRuntime({
+      sessions: [
+        {
+          id: SESSION_ID,
+          status: 'idle',
+          provider: 'claude/claude-sonnet-5-5',
+          cwd: worktrees,
+          archivedAt: null,
+          labels: { team: PROJECT.team, role: 'platform' },
+        },
+      ],
+      details: {
+        [SESSION_ID]: {
+          id: SESSION_ID,
+          model: 'claude-sonnet-5-5',
+          cost: 12.5,
+          archived: false,
+          createdAt: '2026-12-24T00:00:00.000Z',
+          updatedAt: '2026-12-24T01:00:00.000Z',
+        },
+      },
+      logs: {
+        [SESSION_ID]: {
+          sessionId: SESSION_ID,
+          messages: [
+            { id: 'm1', type: 'assistant_message', text: 'Depends on: #42' },
+          ],
+          raw: '{}',
+        },
+      },
+      workspaces: [
+        {
+          id: 'wks_1',
+          project: PRODUCT.paseoProject,
+          isolation: 'worktree',
+          cwd: worktrees,
+        },
+      ],
+      usage: [
+        {
+          account: 'claude',
+          window: 'weekly',
+          usedPct: 50,
+          resetsAt: '2026-12-28T00:00:00.000Z',
+          observedAt: '2026-12-24T12:00:00.000Z',
+        },
+      ],
+      projects: [{ projectId: 'prj_999', path: checkout }],
+      schedules: [{ status: 'active', target: `agent:${SESSION_ID}` }],
+    });
+
+    // Listings & ownership checks
+    expect(
+      listedSessions(noPaseo, { team: PROJECT.team, roots: [root] }, runtime),
+    ).toHaveLength(1);
+    expect(ownerSessions(noPaseo, runtime)).toHaveLength(1);
+    expect(projectWorktrees(noPaseo, root, '', runtime)).toBe(
+      join(root, PRODUCT.paseoWorktreeRoot, 'abcd'),
+    );
+    expect(paseoWorktreesRel(noPaseo, root, '', runtime)).toBe(
+      join(PRODUCT.paseoWorktreeRoot, 'abcd'),
+    );
+    expect(reviewProjectId(noPaseo, '', checkout, runtime)).toBe('prj_999');
+    expect(
+      pendingHeartbeats(noPaseo, [SESSION_ID], runtime).get(SESSION_ID),
+    ).toBe(1);
+
+    // Capacity
+    const capSessions = factorySessions(runtime.list(), [
+      { team: PROJECT.team, standing: [] },
+    ]);
+    expect(capSessions?.claude).toEqual({ platform: [SESSION_ID.slice(0, 8)] });
+
+    // Cost snapshot
+    const snap = takeSnapshot({
+      paths,
+      run: noPaseo,
+      runtime,
+      now: () => new Date('2026-12-24T12:00:00.000Z'),
+      dirs: {
+        agentsDir: join(root, 'agents'),
+        projectsDir: join(root, 'claude'),
+        codexSessionsDir: join(root, 'codex'),
+      },
+    });
+    expect(snap.agents[SESSION_ID]?.cost).toBe(12.5);
+
+    // Usage collection
+    const now = new Date('2026-12-24T12:00:00.000Z');
+    collectUsage(
+      root,
+      noPaseo,
+      () => now,
+      () => true,
+      () => undefined,
+      () => null,
+      runtime,
+    );
+    expect(readUsage(root, now)).toHaveLength(1);
+
+    // Notices, inspect, logs
+    const state = emptyState();
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: '2026-12-24T02:00:00Z',
+        by: 'platform:11111111',
+        op: 'ask',
+        subject: 'ask:choice',
+        fields: {
+          for: 'owner',
+          question: 'Which?',
+          answer_kind: 'choice',
+          options: [
+            { id: '1', label: 'A' },
+            { id: '2', label: 'B' },
+          ],
+        },
+      }),
+    ]);
+    expect(
+      decisionsSinceTurn(noPaseo, SESSION_ID, () => state, runtime),
+    ).toContain('Which?');
+    expect(reloadProblem(noPaseo, SESSION_ID, runtime)).toBeNull();
+    expect(recentMessages(noPaseo, SESSION_ID, runtime)).toEqual([
+      { id: 'm1', type: 'assistant_message', text: 'Depends on: #42' },
+    ]);
+    expect(
+      tellLiveSession(noPaseo, { lead: SESSION_ID }, 'lead', 'hello', 'queue', {
+        runtime,
+      }),
+    ).toBe('absent');
+
+    // sendToRole and notifyRoutes read sessions through runtime before any send
+    const sendOut: string[] = [];
+    expect(
+      sendToRole(
+        {
+          run: noPaseo,
+          runtime,
+          roster: { lead: OTHER_ID },
+          env: {},
+          out: (line) => sendOut.push(line),
+        },
+        'lead',
+        'hello',
+      ).code,
+    ).toBe(1);
+    expect(sendOut[0]).toContain('is not listed');
+
+    const notifyOut: string[] = [];
+    notifyRoutes([], {
+      run: noPaseo,
+      runtime,
+      now,
+      stateFile: join(root, 'watch-notified.json'),
+      jobFile: join(root, 'watch-job.json'),
+      roster: { lead: SESSION_ID },
+      out: (line) => notifyOut.push(line),
+    });
+
+    // Sweeps read sessions and workspaces through the runtime without calling paseo
+    const scratch = join(root, 'scratch');
+    mkdirSync(scratch, { mode: 0o700 });
+    writeFileSync(join(scratch, '.crewmill-scratch'), 'crewmill-scratch\n');
+    const sweepRun: Runner = (command, args) => {
+      if (command === 'paseo')
+        throw new Error(`unexpected direct paseo call: ${args.join(' ')}`);
+      if (command === 'lsof')
+        return { code: 0, stdout: `n${root}\n`, stderr: '' };
+      if (command === 'ps') return { code: 0, stdout: 'node\n', stderr: '' };
+      if (command === 'git')
+        return { code: 0, stdout: `worktree ${checkout}\n\n`, stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const sweepOut: string[] = [];
+    expect(
+      sweep({
+        paths,
+        run: sweepRun,
+        runtime,
+        now: () => now,
+        mode: 'dry',
+        root: scratch,
+        home: root,
+        repo: checkout,
+        program: root,
+        roster: () => ({ lead: SESSION_ID }),
+        agentsDir: join(root, 'agents'),
+        cwd: root,
+        uid: process.getuid!(),
+        lstat: lstatSync,
+        out: (line) => sweepOut.push(line),
+      }),
+    ).toBe('refused');
+    expect(sweepOut.join('\n')).not.toContain('session list could not be read');
+
+    const wsRoot = join(root, PRODUCT.paseoWorktreeRoot, 'abcd');
+    const wsOut: string[] = [];
+    workspaceSweep({
+      paths,
+      run: sweepRun,
+      runtime,
+      now: () => now,
+      mode: 'dry',
+      scratchRoot: scratch,
+      paseoWorktrees: wsRoot,
+      productCheckout: checkout,
+      home: root,
+      repo: checkout,
+      repoSlug: PRODUCT.repo,
+      roster: () => ({ lead: SESSION_ID }),
+      cwd: root,
+      uid: process.getuid!(),
+      lstat: lstatSync,
+      out: (line) => wsOut.push(line),
+      tell: () => true,
+    });
+    expect(wsOut.join('\n')).not.toContain('workspace list could not be read');
+    expect(wsOut.join('\n')).not.toContain('session list could not be read');
+
+    const methods = new Set(calls.map((c) => c.method));
+    expect(methods).toContain('list');
+    expect(methods).toContain('inspect');
+    expect(methods).toContain('logs');
+    expect(methods).toContain('workspace.list');
+    expect(methods).toContain('usage');
+    expect(methods).toContain('projects');
+    expect(methods).toContain('schedules');
+    expect(runtimeFor(noPaseo, { runtime })).toBe(runtime);
+  });
+
+  test('no factory module outside runtime/paseo.ts directly runs read-only paseo commands', () => {
+    const factoryDir = join(import.meta.dirname, '..');
+    const sourceFiles: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'test' || entry.name === 'example-project')
+            continue;
+          walk(full);
+        } else if (
+          entry.name.endsWith('.ts') &&
+          !entry.name.endsWith('.test.ts')
+        ) {
+          sourceFiles.push(full);
+        }
+      }
+    };
+    walk(factoryDir);
+
+    const readCall =
+      /\b(?:run|runner|read|json(?:<[^>]+>)?)\s*\([^)]*['"]paseo['"],\s*\[\s*['"](?:ls|inspect|logs|usage|project|schedule)['"]|\b(?:run|runner|read|json(?:<[^>]+>)?)\s*\([^)]*['"]paseo['"],\s*\[\s*['"]workspace['"]\s*,\s*['"]ls['"]/g;
+    const offenders: string[] = [];
+    for (const file of sourceFiles) {
+      const rel = relative(factoryDir, file);
+      if (rel === 'runtime/paseo.ts') continue;
+      const content = readFileSync(file, 'utf8');
+      if (readCall.test(content)) offenders.push(rel);
+      readCall.lastIndex = 0;
+    }
+    expect(offenders).toEqual([]);
+  });
+});

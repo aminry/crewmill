@@ -14,8 +14,9 @@ export default {
     const { budgetRulings } = await import('../budget-rulings.ts');
     const { tellLiveBuilder } = await import('../mergify-landed.ts');
     const { withLock } = await import('../lock.ts');
-    const { ensureRoot } = await import('../log.ts');
-    const { json, realRunner } = await import('../runner.ts');
+    const { ensureRoot, sharedRoot } = await import('../log.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { readStoppedRoles } = await import('../seat-state.ts');
     const { taskOf } = await import('../task-runner.ts');
     const { BUILDER_ROLES, ROLE_LABEL, sendBehavior, sendToRole } =
@@ -52,11 +53,10 @@ export default {
           : null;
       };
       try {
-        const agents = json<PaseoAgent[]>(realRunner, 'paseo', [
-          'ls',
-          '--json',
-          '--background',
-        ]);
+        const agents = runtimeFor(realRunner, {
+          root: sharedRoot(paths),
+          env: process.env,
+        }).list() as PaseoAgent[];
         let state: FactoryState | undefined;
         const now = new Date();
         for (const agent of agents) {

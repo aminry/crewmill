@@ -33,6 +33,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { rateProblem } from './collectors/github.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';
 import { json, type Runner } from './runner.ts';
@@ -204,7 +205,11 @@ export function tellLiveSession(
   role: string,
   message: string,
   behavior: 'queue' | 'steer',
-  options: { session?: string; reloadUnarchived?: boolean } = {},
+  options: {
+    session?: string;
+    reloadUnarchived?: boolean;
+    runtime?: AgentRuntime;
+  } = {},
 ): boolean | 'absent' {
   if (!roster && !options.session) return false;
   const key = Object.hasOwn(ROLE_NAMES, role)
@@ -214,17 +219,16 @@ export function tellLiveSession(
       : undefined;
   const id = options.session ?? (key ? roster?.[key] : undefined);
   if (!key || !id) return 'absent';
-  const listing = run('paseo', ['ls', '--json', '--background']);
-  if (listing.code !== 0) return false;
+  const runtime = runtimeFor(run, { runtime: options.runtime });
   let agents: unknown;
   try {
-    agents = JSON.parse(listing.stdout);
+    agents = runtime.list();
   } catch {
     return false;
   }
   if (!Array.isArray(agents)) return false;
   const reload = options.reloadUnarchived
-    ? (unloaded: string) => reloadProblem(run, unloaded)
+    ? (unloaded: string) => reloadProblem(run, unloaded, runtime)
     : undefined;
   if (recipientProblem(agents, id, key, reload) !== null) return 'absent';
   const sent = run('paseo', [

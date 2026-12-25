@@ -9,14 +9,16 @@ import { join } from 'node:path';
 import { withLock } from './lock.ts';
 import { refuseRealFactoryHome } from './log.ts';
 import { USAGE_POLICY } from './project.ts';
+import {
+  USAGE_ACCOUNT_NAMES,
+  parsePaseoUsageReports,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 
-export const USAGE_ACCOUNTS = [
-  'claude',
-  'codex',
-  'antigravity-gemini',
-  'antigravity-claude',
-] as const;
+export const USAGE_ACCOUNTS = USAGE_ACCOUNT_NAMES;
+export { parsePaseoUsageReports as parseUsageReports };
 type Account = (typeof USAGE_ACCOUNTS)[number];
 type Window = '5-hour' | 'weekly';
 
@@ -39,17 +41,6 @@ const FIVE_HOURS = 5 * 60 * 60;
 const WEEK = 7 * 24 * 60 * 60;
 /** How long the usage history keeps a poll: a whole weekly window and a day. */
 export const HISTORY_KEEP_MS = 8 * 24 * 60 * 60_000;
-const accountWindows = {
-  session: '5-hour',
-  five_hour: '5-hour',
-  weekly: 'weekly',
-} as const;
-const antigravityWindows = {
-  'gemini-5h': ['antigravity-gemini', '5-hour'],
-  'gemini-weekly': ['antigravity-gemini', 'weekly'],
-  '3p-5h': ['antigravity-claude', '5-hour'],
-  '3p-weekly': ['antigravity-claude', 'weekly'],
-} as const;
 
 const asRecord = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value)
@@ -87,46 +78,6 @@ function parseReading(value: unknown): Reading | null {
     resetsAt: reset,
     observedAt: observed,
   };
-}
-
-/** Only the quota fields for the accounts and windows the factory routes. */
-export function parseUsageReports(value: unknown): Reading[] {
-  if (!Array.isArray(value)) return [];
-  const readings: Reading[] = [];
-  for (const item of value) {
-    const { sourceId, successfulAt, report } = asRecord(item);
-    const { status, windows } = asRecord(report);
-    if (status !== 'available' || !Array.isArray(windows)) continue;
-    for (const rawWindow of windows) {
-      const { id, usedPct, resetsAt, durationSeconds } = asRecord(rawWindow);
-      if (typeof id !== 'string') continue;
-      let account: Account;
-      let window: Window;
-      if (sourceId === 'antigravity' && Object.hasOwn(antigravityWindows, id)) {
-        [account, window] =
-          antigravityWindows[id as keyof typeof antigravityWindows];
-      } else if (
-        (sourceId === 'claude' || sourceId === 'codex') &&
-        Object.hasOwn(accountWindows, id)
-      ) {
-        account = sourceId;
-        window = accountWindows[id as keyof typeof accountWindows];
-      } else {
-        continue;
-      }
-      if (durationSeconds !== (window === 'weekly' ? WEEK : FIVE_HOURS))
-        continue;
-      const reading = parseReading({
-        account,
-        window,
-        usedPct,
-        resetsAt,
-        observedAt: successfulAt,
-      });
-      if (reading) readings.push(reading);
-    }
-  }
-  return readings;
 }
 
 const usagePath = (root: string) => join(root, 'subscription-usage.json');
@@ -410,8 +361,10 @@ export function collectUsage(
   out: (message: string) => void,
   /** The factory sessions live now, for the history; null when unreadable. */
   sessions: () => FactorySessions | null = () => null,
+  runtime?: AgentRuntime,
 ): void {
   refuseRealFactoryHome(root);
+  const rt = runtimeFor(run, { runtime, root });
   withLock(join(root, 'subscription-usage.lock'), () => {
     const state = readState(root);
     const started = now();
@@ -420,21 +373,16 @@ export function collectUsage(
       : Infinity;
     if (age >= 0 && age < USAGE_POLICY.pollMs) return;
 
-    const result = run('paseo', ['usage', 'ls', '--refresh', '--json'], {
-      timeoutMs: 15_000,
-    });
-    const at = now();
     let read: Reading[] = [];
-    let value: unknown;
-    if (result.code === 0) {
-      try {
-        value = JSON.parse(result.stdout);
-      } catch {
-        // Paseo diagnostics can contain account details. Only log a fixed line.
-      }
+    let available = true;
+    try {
+      read = rt.usage();
+    } catch {
+      // Paseo diagnostics can contain account details. Only log a fixed line.
+      available = false;
     }
-    if (Array.isArray(value)) read = parseUsageReports(value);
-    else
+    const at = now();
+    if (!available)
       out(
         'subscription usage: keeping readings until their resets because Paseo reports are unavailable',
       );
