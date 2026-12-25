@@ -45,7 +45,7 @@
 //   crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 //   crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 //   crewmill offboard --new --name <name> [--dry-run] [--yes]
-//   crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+//   crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
 //   crewmill ops-notify <lead|platform> "<message>"
 //   crewmill pr-check-notices
 //   crewmill --project <id> <command>...
@@ -82,6 +82,7 @@
 //   crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 //   crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
 //   crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
+//   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
 import { commandPaths, commandRegistry } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';

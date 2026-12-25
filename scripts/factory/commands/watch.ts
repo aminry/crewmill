@@ -258,6 +258,17 @@ export default {
         root: paths.root,
         scope,
       });
+    // The probes --all and --push add after the product's, each run only
+    // when the pass keeps its kind.
+    const localProbes = (jobs: 'all' | 'other') => {
+      const wanted = (kind: string) => !onlySet || onlySet.has(kind);
+      return [
+        ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
+        ...(wanted('scratch-root-refused') ? scratch() : []),
+        ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
+        ...(wanted('job-failing') ? launchJobs(jobs) : []),
+      ];
+    };
     // --all is the manual diagnostic. The collector checks the watch job
     // separately so a dead watch job cannot silence its own alert.
     if (watchJobOnly) {
@@ -280,13 +291,7 @@ export default {
       });
       productWatchError = productWatch.error;
       mergeWatchFailed ||= productWatch.bypassFailed;
-      lines.push(
-        ...productWatch.lines,
-        ...queueAlerts(),
-        ...scratch(),
-        ...backupCheckouts(),
-        ...launchJobs('all'),
-      );
+      lines.push(...productWatch.lines, ...localProbes('all'));
     }
     // --push adds only the run probes, hardware probes and the scratch root
     // (a job's, every 2 minutes).
@@ -296,18 +301,7 @@ export default {
         { ...nightly, cacheMergeProofs: notify },
         {
           kinds: onlySet,
-          budget:
-            !onlySet ||
-            [
-              'actions-budget',
-              'review-gates-red',
-              'nightly-red',
-              'nightly-new-failure',
-              'main-push-red',
-              'main-revert',
-            ].some((kind) => onlySet.has(kind))
-              ? budgetWatch(now)
-              : undefined,
+          budget: budgetWatch(now),
           hardware: hardware(
             !notify && (!onlySet || onlySet.has('hw-battery-acked')),
           ),
@@ -345,15 +339,7 @@ export default {
       );
       productWatchError = productWatch.error;
       mergeWatchFailed ||= productWatch.bypassFailed;
-      lines.push(
-        ...productWatch.lines,
-        ...(!onlySet || onlySet.has('queue-draft-no-ci') ? queueAlerts() : []),
-        ...scratch(),
-        ...(!onlySet || onlySet.has('job-failing') ? launchJobs('other') : []),
-        ...(!onlySet || onlySet.has('backup-checkout-skipped')
-          ? backupCheckouts()
-          : []),
-      );
+      lines.push(...productWatch.lines, ...localProbes('other'));
     }
     if (releasePriority && !watchJobOnly && (all || rest.includes('--push'))) {
       if (!onlySet || onlySet.has('release-runner-wait'))

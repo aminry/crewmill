@@ -77,6 +77,7 @@ import {
   medianOfSorted,
   priorityContext,
   priorityStartProblem,
+  neverStarts,
   TASK_COST_WEEK_MS,
   type TaskCost,
 } from './task-runner.ts';
@@ -495,9 +496,24 @@ export function statusLines(input: StatusInput): string[] {
     ),
   );
 
+  // Every other open issue dispatch skips for a lasting cause, with the
+  // cause dispatch itself names (issue 131): nothing starts it until someone
+  // acts, and a held one is in its hold's own list.
+  const context = priorityContext(state, now);
+  const never = neverStarts(state, now, context);
+  lines.push(
+    `Dispatch never starts: ${never.length || 'none'}`,
+    capped(
+      never.map(
+        ({ issue, problem }) =>
+          `#${issue.id}: ${clip(problem.why.replace(/\s+/g, ' '), 150)} (${clip(issue.title ?? '', 50)})`,
+      ),
+      8,
+    ),
+  );
+
   // Every open main-red or train-priority issue no session works on, with
   // why it has not started: a cause dispatch names, or a free start.
-  const context = priorityContext(state, now);
   const urgent = of('issue')
     .filter(
       (issue) =>

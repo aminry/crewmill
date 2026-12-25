@@ -48,7 +48,14 @@ In issue #343, restarting Node for every inspection reloaded the same project co
 When two jobs of one installation can run the same whole test suite at once, make them take turns rather than lengthen a test's time limit.
 Two contract runs at once on a Mac at a load average near 55 took one contract test past its 30 second limit in both runs, while the same test took under 10 seconds alone (issue 21).
 Give the turn first to the run that blocks a landing, and let a run that can wait give up its pass rather than queue behind it.
-Let `testWorkers` drop all the way to one Vitest worker when host load saturates a shared machine, keeping the four-worker floor only on dedicated single-job CI runners (`GITHUB_ACTIONS=true`), so subprocess-spawning contract tests do not starve each other under concurrent host load (issue 148).
+On a shared machine `testWorkers` keeps back as many free cores as the one-minute load average for the host's other work, takes at least half of them, and drops to one Vitest worker when the host is saturated; only dedicated single-job CI runners (`GITHUB_ACTIONS=true`) keep a four-worker floor (issue 148).
+
+## Leave a busy host headroom rather than take every free core
+
+When sizing a run of clock-bounded subprocess tests on a shared host, take part of the cores free at its start, not all of them.
+A run that took every free core left none for the bursts of other work that the load average smooths over, and its own chains then waited on each other: on the factory Mac at a load of 12 to 20, eight workers ran a contract test of eleven CLI runs twice as long as two did, and the suite ran no faster than with five (issue 148).
+Over the installation's contract runs, that test passed 25 of its 30 seconds in 17 of the 131 runs whose suite averaged three or more files at once, and in none of the 57 that averaged fewer, while one worker ran it at its idle pace even on a starved host.
+Read the `contract tests:` line of a run's log for the workers and load it started with, beside its `host pace:` line.
 
 ## Judge a clock-bounded suite only on a host that ran it
 

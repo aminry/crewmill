@@ -126,6 +126,7 @@ While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) meas
 A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).
 So a suite that fails while the host ran work at a third of its speed or slower over such a stretch is not judged: its status stays running, the job's log says it runs again, and a later pass runs it again, up to twice (`STARVED_RERUNS`).
 A failure on a host that ran it at its own pace is judged at once, and a head the host starves on every run is judged failed on its third, with the starving in its reason, so a lasting shortage of capacity still shows as a failure.
+The suite also takes fewer Vitest workers the busier the host is when it starts (`testWorkers` in `scripts/testing/workers.ts`): it keeps back as many free cores as the load average for the host's other work, since a suite that took every free core ran its own chains of processes up to twice as slow, and the log's `contract tests:` line names the workers and load it started with.
 
 Each lane runs each other enabled project of the installation, in the registry's order, once per head:
 
