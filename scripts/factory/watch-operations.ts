@@ -200,8 +200,11 @@ export function watchOperations(
     !kinds || names.some((kind) => kinds.has(kind));
   const hw =
     !!hardware && (!kinds || [...kinds].some((kind) => kind.startsWith('hw-')));
+  // A --push pass checks reachability only when its --only list names it.
   const checkReachability =
-    !!all || wanted('health-not-ok', 'ci-host-unreachable');
+    !!all ||
+    !!kinds?.has('health-not-ok') ||
+    !!kinds?.has('ci-host-unreachable');
   // --all runs the hardware probe only once the hook's reachability check
   // found something else answering, so it still asks the hook for that.
   const asked = wanted(...EVIDENCE_KINDS) || (!!all && hw);

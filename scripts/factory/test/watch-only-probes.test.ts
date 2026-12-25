@@ -226,6 +226,21 @@ test('a pass that keeps any one push-and-nightly kind asks the hook and keeps it
   }
 });
 
+test('a --push pass without --only asks the hook for its push runs, not reachability', () => {
+  const asked: boolean[] = [];
+  watchOperations(
+    () => ({ code: 1, stdout: '', stderr: '' }),
+    { now: new Date('2026-12-25T13:05:00Z'), stateFile: '/none/watch' },
+    {},
+    (_state, reachability) => {
+      asked.push(reachability);
+      return undefined;
+    },
+    () => [],
+  );
+  expect(asked).toEqual([false]);
+});
+
 test('--push --only quota-low reads the quota and nothing else', () => {
   const f = factory();
   const pass = f.watch('--push', '--only', 'quota-low');
