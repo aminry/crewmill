@@ -10,11 +10,18 @@ export const REVIEW_QUEUED_KIND = 'review-queued';
 /**
  * Why a queued review has not started: every slot of its gate is in use, the
  * installation's session cap is reached, no provider account has room for its
- * gate, its session start failed and waits to be retried, no dispatch pass ran
- * recently, or the last pass recorded no reason.
+ * gate, the runtime's supervisor is not running, its session start failed and
+ * waits to be retried, no dispatch pass ran recently, or the last pass
+ * recorded no reason.
  */
 export type ReviewQueuedReason =
-  'slots' | 'cap' | 'accounts' | 'retry' | 'dispatch' | 'unknown';
+  | 'slots'
+  | 'cap'
+  | 'accounts'
+  | 'supervisor'
+  | 'retry'
+  | 'dispatch'
+  | 'unknown';
 
 export interface ReviewQueuedLine {
   id: string;
@@ -29,7 +36,7 @@ export interface ReviewQueuedLine {
 }
 
 const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
-const REASON = 'slots|cap|accounts|retry|dispatch|unknown';
+const REASON = 'slots|cap|accounts|supervisor|retry|dispatch|unknown';
 const REPO = '[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}';
 const DETAIL = '\\d{1,4}(?:/\\d{1,4})?';
 const LINE = new RegExp(
@@ -72,6 +79,8 @@ function why(line: ReviewQueuedLine): string {
       return `the installation session cap is reached${line.detail ? ` (${line.detail} sessions)` : ''}`;
     case 'accounts':
       return `no provider account has room for ${gate} (crewmill status shows the capacity)`;
+    case 'supervisor':
+      return 'the standalone supervisor is not running, so no review session starts (agents/install.sh on; its log is agents.log)';
     case 'retry':
       return 'its session start failed and waits to be retried';
     case 'dispatch':

@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
+import { lockHolder } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import {
   RuntimeError,
@@ -553,6 +554,32 @@ export function createStandaloneRuntime(
 
     schedules() {
       return [];
+    },
+
+    supervisor() {
+      // The supervisor holds its lock for as long as it runs (supervisor.ts
+      // `run`), so the lock's holder is the one running, if any.
+      const holder = lockHolder(sessions.supervisorLock);
+      const lock = 'sessions/.supervisor.lock';
+      switch (holder.state) {
+        case 'held':
+          return {
+            alive: true,
+            detail: `pid ${holder.owner.pid} holds ${lock}`,
+          };
+        case 'stale':
+          return {
+            alive: false,
+            detail: `pid ${holder.owner.pid}, which took ${lock}, no longer runs`,
+          };
+        case 'unreadable':
+          return {
+            alive: false,
+            detail: `${lock} names no holder, so no supervisor can take it`,
+          };
+        default:
+          return { alive: false, detail: `no process holds ${lock}` };
+      }
     },
   };
 }

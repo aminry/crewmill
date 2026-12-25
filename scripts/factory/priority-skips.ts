@@ -7,13 +7,13 @@ import { escalate } from './escalate.ts';
 import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { writePrivate } from './seat-state.ts';
+import { START_CAUSE, startDecision } from './start-causes.ts';
 import { priorityContext, priorityStartProblem } from './task-runner.ts';
 
 /** How long dispatch may skip a priority issue before the lead hears. */
 export const PRIORITY_SKIP_MS = 15 * 60_000;
 
 const ISSUE = /^[1-9]\d{0,6}$/;
-const CAUSE = /^[a-z][a-z-]{0,15}$/;
 
 interface Skip {
   cause: string;
@@ -34,7 +34,7 @@ function load(paths: Paths): Record<string, Skip> {
         ([id, skip]) =>
           ISSUE.test(id) &&
           typeof skip?.cause === 'string' &&
-          CAUSE.test(skip.cause) &&
+          START_CAUSE.test(skip.cause) &&
           typeof skip.since === 'string' &&
           Number.isFinite(Date.parse(skip.since)),
       ),
@@ -51,18 +51,6 @@ const kinds = (fields: FactoryState['subjects'][string]['fields']) =>
   ]
     .filter(Boolean)
     .join(', ');
-
-const DECIDE: Record<string, string> = {
-  role: 'relabel it with a builder role or close it',
-  'no-role': 'add a builder role label or close it',
-  backlog: 'put it back on the backlog or close it',
-  bundle: 'free the bundle member or split the issue',
-  depends: 'finish or drop its plan dependencies',
-  waits: 'land or drop what it waits for, or remove the wait',
-  waves: 'set task.startWaves to allow starts again',
-  paused: 'wait for main to go green or clear the main health pause',
-  slot: 'check its role, area and needs labels against the builder seats',
-};
 
 /**
  * Track the priority issues dispatch skips and raise one escalation per issue
@@ -81,7 +69,7 @@ export function raisePrioritySkips(
   for (const issue of Object.values(state.subjects)) {
     if (issue.kind !== 'issue' || !ISSUE.test(issue.id)) continue;
     const problem = priorityStartProblem(state, issue, now, context);
-    if (!problem || !CAUSE.test(problem.cause)) continue;
+    if (!problem || !START_CAUSE.test(problem.cause)) continue;
     const prior = before[issue.id];
     const since =
       prior?.cause === problem.cause && Date.parse(prior.since) <= now.getTime()
@@ -99,7 +87,7 @@ export function raisePrioritySkips(
           evidence: `${problem.why}, for ${minutes} min`,
           tried:
             'dispatch starts a priority issue whatever its wave, and every other gate still applies',
-          decide: DECIDE[problem.cause] ?? 'unblock it or close it',
+          decide: startDecision(problem.cause),
         },
         now,
       )

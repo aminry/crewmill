@@ -96,6 +96,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
     once: true,
     includeCount: true,
   },
+  // Any other open issue dispatch skips for a lasting cause (a missing role
+  // or wave label, a landing that left it open, a dependency that can no
+  // longer end): once for each issue and cause.
+  'issue-never-starts': { to: 'lead', everyMin: Infinity, once: true },
   'job-failing': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
