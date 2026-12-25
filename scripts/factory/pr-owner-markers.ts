@@ -222,8 +222,7 @@ function readSessions(
 ): OwnerSession[] | null {
   let parsed: OwnerSession[];
   try {
-    // Builders own pull requests on either runtime (`tasks`, runtime/index.ts).
-    parsed = runtimeFor(run, { runtime, job: 'tasks' }).list({
+    parsed = runtimeFor(run, { runtime }).list({
       global: true,
       ...(includeArchived ? { includeArchived } : {}),
       timeoutMs: OWNER_SESSIONS_TIMEOUT_MS,

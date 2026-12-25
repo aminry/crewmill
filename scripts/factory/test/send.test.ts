@@ -377,6 +377,20 @@ describe('crewmill send <role> <message>', () => {
     }
   });
 
+  test('an installation whose runtime setting does not read refuses the message instead of crashing', () => {
+    const home = testTempDir('send-settings-');
+    writeFileSync(join(home, 'installation-settings.json'), '{"version": 2}\n');
+    const t = setup({ env: { FACTORY_HOME: home } });
+    const result = t.send('lead', 'DECISION: open the desk');
+    expect(result.code).toBe(1);
+    expect(t.out).toEqual([
+      expect.stringMatching(
+        /^crewmill send: not sent to lead: installation-settings\.json version must be 1/,
+      ),
+    ]);
+    expect(t.calls).toEqual([]);
+  });
+
   test('sends to the live session the roster names, by any name of the role', () => {
     for (const name of ['g5', 'reviewer', 'G5'])
       expect(setup().send(name, 'READY #1').code).toBe(0);

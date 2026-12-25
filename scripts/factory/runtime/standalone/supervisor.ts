@@ -8,7 +8,8 @@
 //   output going straight to files in the turn's folder, so it needs nothing
 //   from the supervisor while it runs.
 // - A session runs one turn at a time, and the installation runs at most the
-//   roles file's `maxTurns` at once.
+//   roles file's `maxTurns` at once, besides an interactive session's (the
+//   lead the owner talks to), which never waits for a free one.
 // - A turn that passes its role's time limit, or that an `interrupt` message
 //   is waiting behind, gets SIGTERM on its whole group and every process
 //   below its CLI (a CLI may give its tools groups of their own), then SIGKILL
@@ -304,7 +305,9 @@ export class Supervisor {
     this.rolesError = undefined;
     let running = [...records.values()].filter((record) => record.turn).length;
     // Free slots go to the sessions whose oldest waiting message is oldest
-    // (inbox file names start with their time), so none waits behind the rest.
+    // (inbox file names start with their time), so none waits behind the rest;
+    // an interactive session (the lead the owner talks to) goes first and
+    // starts its turn even when the cap is full.
     const waiting: { record: SessionRecord; first: string }[] = [];
     for (const record of records.values()) {
       if (record.turn || record.held || record.status === 'archived') continue;
@@ -315,9 +318,13 @@ export class Supervisor {
         this.say(`session ${record.id}: ${(error as Error).message}`);
       }
     }
-    waiting.sort((a, b) => a.first.localeCompare(b.first));
+    waiting.sort(
+      (a, b) =>
+        Number(!!b.record.interactive) - Number(!!a.record.interactive) ||
+        a.first.localeCompare(b.first),
+    );
     for (const { record } of waiting) {
-      if (running >= roles.maxTurns) break;
+      if (running >= roles.maxTurns && !record.interactive) break;
       try {
         if (this.startTurn(record, roles)) running++;
       } catch (error) {

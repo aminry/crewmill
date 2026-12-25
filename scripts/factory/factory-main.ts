@@ -8,6 +8,7 @@
 //   crewmill capacity                 each provider account's usage limit (limited until when, or free) and the entry each role would start on now (changes nothing)
 //   crewmill capacity --collect
 //   crewmill capacity --clear <account>  the lead or owner: ignore the account's limit errors seen before now (after switching the account it signs in with)
+//   crewmill chat [<role>] [--history <n>]  talk to a role's standalone session (the lead by default): each line is sent, its turns show as they stream
 //   crewmill close-tasks [--write]    close the issues of proven tasks (dry by default; the tick passes --write)
 //   crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 //   crewmill config show|apply       read or update project operating settings

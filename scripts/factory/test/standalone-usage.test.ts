@@ -604,16 +604,14 @@ describe('the standalone runtime records each turn for the cost report and routi
     }));
     expect(t.runtime.usage()).toEqual([]);
     // The cost and usage jobs run on an installation set to the standalone runtime.
-    for (const job of ['cost', 'usage'] as const)
-      expect(
-        createRuntime({
-          run: realRunner,
-          kind: 'standalone',
-          root: t.home,
-          env: t.env,
-          job,
-        }).kind,
-      ).toBe('standalone');
+    expect(
+      createRuntime({
+        run: realRunner,
+        kind: 'standalone',
+        root: t.home,
+        env: t.env,
+      }).kind,
+    ).toBe('standalone');
   });
 
   test('routing moves off an account whose standalone session hit its usage limit', async () => {

@@ -226,7 +226,7 @@ export function tellLiveSession(
       : undefined;
   const id = options.session ?? (key ? roster?.[key] : undefined);
   if (!key || !id) return 'absent';
-  const runtime = runtimeFor(run, { runtime: options.runtime, job: 'tasks' });
+  const runtime = runtimeFor(run, { runtime: options.runtime });
   let agents: unknown;
   try {
     agents = runtime.list();

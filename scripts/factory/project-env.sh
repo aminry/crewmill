@@ -88,6 +88,15 @@ fan_out_projects() {
   exit $?
 }
 
+# The commands an agent runtime runs, one per word, which a job needs on its
+# PATH: `paseo`, or the standalone runtime's provider CLIs (`claude`). $1 is
+# scripts/factory, $2 the home the installer works in, and $3 a runtime to
+# name instead of the installation's own.
+#   runtime_tools <factory scripts> <home> [paseo|standalone]
+runtime_tools() {
+  FACTORY_HOME=${FACTORY_HOME:-$2} node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" runtime-tools ${3:+"$3"}
+}
+
 # The entry (after a newline, so the default installation's plist is unchanged) a launchd agent's environment needs for a named installation, so what
 # it runs and the commands it starts use that installation's names; nothing for
 # the default installation.
