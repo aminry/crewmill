@@ -242,6 +242,10 @@ Until the requested checks passed, `crewmill review` refuses a builder's request
 
 After pushing, wait for the factory notice for your current head, including on a draft.
 The watch tick reads the product's `draft-checks.yml` workflow and the factory's CI workflow.
+A project whose repository has no `draft-checks.yml` (GitHub answers 404 for it) is read by the checks its project file requires to land (`product.queueChecks`) instead, and so is a repository the factory merge job lands whose required checks (`factory.requiredChecks`) do not name `Factory CI result`, as a starter project file that leaves out the `factory` block sets one up, only from the app each check names (issue 204, `pr-required-checks.ts`).
+Each check counts by its newest check run on the head, or, for a check no app is named for, its commit status; the notice says `Required checks green` once every one succeeded, and `Required checks red` once one ended otherwise (a skipped one too, since the merge job lands only on a success), naming each and linking the failed check's run.
+A cancelled check waits while another required check still runs; a failure or timeout is told at once and names the checks still running.
+Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
 A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
@@ -1593,7 +1597,7 @@ The pass runs under `pr-mover.lock`, writes the file whole, and logs the GitHub 
 In the factory's own repository, which holds every project's pull requests, it handles only one whose body names this project's builder, as the recovery passes do.
 
 Build step 1 acts on a draft, which no other pass moves; a ready pull request's review stays the review-ready pass's (`review-ready`, above).
-A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository), read again after five minutes while not green.
+A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository, or the required checks where the repository runs neither), read again after five minutes while not green.
 Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
 With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
