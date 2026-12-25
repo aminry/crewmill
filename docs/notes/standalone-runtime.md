@@ -25,6 +25,17 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
 - `claude -p --resume` reports the session's cumulative cost in each `result` event's `total_cost_usd`, not the turn's: a one-word second turn reported the first turn's cost plus its own.
 - The task runner's two ticks must be at least five minutes apart (`AGREE_MIN_MS`) before a fresh builder starts, so a rehearsal waits between them or seeds `recycle-seen.json`.
 
+## The lead and a whole installation on it
+
+- A whole scratch installation ran with no Paseo: `paseo` on its `PATH` was a stub that logged every call, and the log stayed empty.
+  `crewmill seat launch lead --model opus` started and seated the lead; the owner talked to it with `crewmill chat lead` from a terminal and from a pipe; it filed a task issue; two task runner ticks started a builder; `crewmill review` queued G5 and `crewmill reviews` started it; the verdict notice reached the builder, which marked its pull request ready; `crewmill factory-merge --write` landed it; and the next tick archived the builder and released its claim.
+- A review session is not a roster seat, so `crewmill chat` does not follow it; read its turns under `sessions/<id>/turns/`.
+- Run a job by hand from the product checkout, as launchd does: the history collector runs `git log origin/<base>` in its working folder.
+- The review session queue needs `review-sessions.on` in the home: without it, `crewmill review` without `--as` refuses, and with `--as g5` it sends to a roster seat that a fresh installation does not have.
+- A scratch repository owned by an organization needs a `factory` block whose `reviewerLogin` is the login the installation runs with (the block's other required fields too): the default is the repository's owner, so `crewmill verdict` posts its comment and then refuses to record it or tell the builder.
+- The check-result notice reads only a `draft-checks.yml` workflow (issue 204), so with a one-job CI the rehearsal relays the result with `crewmill send`.
+- `crewmill factory-merge --write` paces itself five minutes between writing passes, and its first pass merges `main` into a pull request that is behind, so a landing takes two passes and a CI run.
+
 ## What the code relies on
 
 - On macOS, `kill(-pgid)` answers EPERM when the group's only member has exited and is not yet reaped; treat it as nothing left to signal.
