@@ -229,9 +229,15 @@ export function keptPools(
  * on; the record goes when the session's task ends.
  */
 export function silentSessions(root: string): ReadonlySet<string> {
-  return new Set(
-    Object.entries(readTaskCosts(root).backstops ?? {})
-      .filter(([, notice]) => notice.silentAt !== undefined)
-      .map(([id]) => id),
+  return new Set(silentSince(root).keys());
+}
+
+/** The same sessions, each with when the check-in found it silent. */
+export function silentSince(root: string): ReadonlyMap<string, string> {
+  return new Map(
+    Object.entries(readTaskCosts(root).backstops ?? {}).flatMap(
+      ([id, notice]): [string, string][] =>
+        notice.silentAt === undefined ? [] : [[id, notice.silentAt]],
+    ),
   );
 }

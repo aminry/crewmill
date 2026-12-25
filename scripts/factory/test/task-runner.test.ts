@@ -2538,6 +2538,83 @@ describe('the task runner starts a session', () => {
       );
     });
 
+    test.each([true, false])(
+      "a takeover of a live builder's product pull request starts another seat for its issue while the owner stays listed: %s",
+      (takeover) => {
+        const recovery = {
+          repo: PRODUCT.repo,
+          number: 4011,
+          head: HEAD,
+          owner: OLD,
+          notice: { kind: 'changes', reviewer: 'G5', comment: 1234 },
+          handoff: true,
+          ...(takeover ? { takeover: true } : {}),
+        };
+        const t = setup({
+          events: [
+            ready(4099, { pr_recovery: recovery }),
+            {
+              subject: 'pr:4011',
+              state: 'review',
+              by: 'collector:github',
+              ts: NOW,
+              sha: HEAD,
+              fields: {
+                refs: ['issue:4099'],
+                branch: 'backend-b/issue-4099-x',
+                owner: OLD,
+                owner_role: 'backend-b',
+                labels: [],
+                pr_recovery: recovery,
+              },
+            },
+          ],
+          pulls: [
+            {
+              number: 4011,
+              branch: 'backend-b/issue-4099-x',
+              owner: OLD,
+              ownerRole: 'backend-b',
+              body: [
+                `<!-- factory-owner: ${OLD} -->`,
+                '<!-- factory-owner-role: backend-b -->',
+                `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->`,
+                'Refs: issue 4099',
+              ].join('\n'),
+            },
+          ],
+          // The owner, told to stop, is still listed with its task label.
+          sessions: [
+            {
+              id: OLD,
+              role: 'backend-b',
+              status: 'idle',
+              task: '4099',
+              created: '2026-12-10T09:52:00Z',
+              updated: NOW,
+            },
+          ],
+          rows: { 'backend-b': OLD },
+          unseen: true,
+          startsPerTick: 1,
+        });
+        appendLines(t.deps.paths, t.lines);
+        recycle(t.deps, t.state);
+        if (!takeover) {
+          expect(runs(t.calls), text(t.out)).toEqual([]);
+          return;
+        }
+        expect(runs(t.calls), text(t.out)).toHaveLength(1);
+        expect(runs(t.calls)[0]).toContain(
+          `${PRODUCT.labels.taskSession}=4099`,
+        );
+        expect(runs(t.calls)[0]).not.toContain('role=backend-b');
+        expect(startPrompt(t)).toContain(
+          'First run `crewmill-task adopt pr:4011`',
+        );
+      },
+    );
+
     test('a stopped predecessor with a superseded factory PR head drops the stale recovery without archiving or starting', () => {
       const recovery = {
         repo: FACTORY.repo,

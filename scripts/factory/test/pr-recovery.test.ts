@@ -16,7 +16,12 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Runner } from '../runner.ts';
 import { mergifyLeft } from '../mergify-left.ts';
 import type { IssueComment } from '../mergify-landed.ts';
-import type { RecoveryNotice } from '../pr-recovery-state.ts';
+import {
+  readRecovery,
+  recoveryMessage,
+  type PullRecovery,
+  type RecoveryNotice,
+} from '../pr-recovery-state.ts';
 
 const NOW = '2026-12-20T05:44:38Z';
 const HEAD = 'a'.repeat(40);
@@ -223,13 +228,18 @@ function setup(
       return true;
     },
   );
-  const notice = (notice: RecoveryNotice, handoff?: true) =>
+  const notice = (
+    notice: RecoveryNotice,
+    handoff?: true,
+    takeover?: { owner: string },
+  ) =>
     recover({
       repo: PRODUCT.repo,
       number: PR,
       head: pull.head.sha,
       notice,
       ...(handoff ? { handoff } : {}),
+      ...(takeover ? { takeover } : {}),
     });
   const dequeue = () =>
     mergifyLeft({
@@ -834,6 +844,74 @@ describe('actionable notices for an ownerless pull request', () => {
         new Date(NOW),
       ),
     ).toBe('ready');
+  });
+
+  test("a takeover hands a live builder's pull request to a seat only from the exact owner its deadline was given to, and releases its claim", () => {
+    const t = setup({ ownerStatus: 'running' });
+    const changes: RecoveryNotice = {
+      kind: 'changes',
+      reviewer: 'G5',
+      comment: 7957000001,
+    };
+    // A live builder keeps its pull request without a takeover, a hand-off
+    // alone included, and a takeover names its owner.
+    expect(t.notice(changes)).toBeNull();
+    expect(t.notice(changes, true)).toBeNull();
+    expect(t.notice(changes, true, { owner: OTHER })).toBeNull();
+    expect(t.notice(changes, undefined, { owner: OWNER })).toBeNull();
+    expect(current(t.paths).subjects[`issue:${ISSUE}`]!.fields.claimed_by).toBe(
+      CLAIM,
+    );
+    expect(t.notice(changes, true, { owner: OWNER })).toBe(true);
+    const state = current(t.paths);
+    const issue = state.subjects[`issue:${ISSUE}`]!;
+    expect(issue.fields.claimed_by).toBeUndefined();
+    expect(issue.fields.released_claim).toBe(CLAIM);
+    const recovery = issue.fields.pr_recovery as Parameters<
+      typeof recoveryStartable
+    >[2];
+    expect(recovery).toEqual({
+      repo: PRODUCT.repo,
+      number: PR,
+      head: HEAD,
+      notice: changes,
+      owner: OWNER,
+      handoff: true,
+      takeover: true,
+    });
+    // The owner, told to stop, is still live: a seat may start.
+    expect(
+      recoveryStartable(state, String(ISSUE), recovery, t.run, new Date(NOW)),
+    ).toBe('ready');
+    // A recorded takeover without its hand-off is no recovery.
+    expect(readRecovery({ ...recovery, handoff: undefined })).toBeUndefined();
+  });
+
+  test('a stale Self-check head is a recovery of its own, and its message names the head it states', () => {
+    const t = setup({ ownerStatus: 'closed' });
+    const stated = 'b'.repeat(40);
+    expect(t.notice({ kind: 'self-check', stated })).toBe(true);
+    const recovery = current(t.paths).subjects[`issue:${ISSUE}`]!.fields
+      .pr_recovery as PullRecovery;
+    expect(recovery.notice).toEqual({ kind: 'self-check', stated });
+    expect(recoveryMessage(recovery)).toBe(
+      `The Self-check of https://github.com/${PRODUCT.repo}/pull/${PR} names head ${stated}, but its head is ${HEAD} and the change since is more than merges of ${PRODUCT.base}, so its review cannot be asked. Run crewmill review '${PRODUCT.repo}#${PR}' --checklist, check the whole diff against every item, update the Self-check and its Head line for ${HEAD}, then ask with crewmill review '${PRODUCT.repo}#${PR}' --head ${HEAD}.`,
+    );
+    expect(
+      readRecovery({
+        ...recovery,
+        notice: { kind: 'self-check', stated: 'b' },
+      }),
+    ).toBeUndefined();
+    expect(
+      readRecovery({ ...recovery, notice: { kind: 'self-check' } }),
+    ).toBeUndefined();
+    expect(
+      readRecovery({
+        ...recovery,
+        notice: { kind: 'self-check', stated: null },
+      }),
+    ).toBeDefined();
   });
 
   test('a hand-off whose non-lead owner comes back live is stale, so no seat start is wasted', () => {

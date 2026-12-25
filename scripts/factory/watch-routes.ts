@@ -109,6 +109,22 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // of a ready pull request, pr-mover.ts of a draft): its Self-check lacks
   // more than the head line. Once per head and gate, to its owner.
   'review-self-check': { to: 'owner', everyMin: Infinity, once: true },
+  // The pull request mover's routing of a fix (a CHANGES verdict, a stale
+  // Self-check head; pr-mover.ts build step 3): its live owner's deadline,
+  // once per deadline, and a fix no seat could take, to the lead once per
+  // head, cause and reason.
+  'pr-deadline': {
+    to: 'owner',
+    everyMin: Infinity,
+    once: true,
+    includeCount: true,
+  },
+  'pr-unrouted': {
+    to: 'lead',
+    everyMin: Infinity,
+    once: true,
+    includeCount: true,
+  },
   // An approved pull request still conflicting with the base past its limit
   // (pr-mover.ts, `approved-dirty`): once per head, to its live builder owner
   // only, with the conflicting paths. A gone owner's goes to a seat instead.
