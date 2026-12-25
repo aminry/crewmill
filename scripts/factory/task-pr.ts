@@ -50,7 +50,8 @@ export function builderPull(options: Options, action: Action): number {
       'PR changes require the current roster session for the builder role',
     );
   const sessions = ownerSessions(run);
-  const actor = sessions?.find(({ id }) => id === session);
+  // The actor must be live, so the live listing settles it.
+  const actor = sessions.live()?.find(({ id }) => id === session);
   if (
     !actor ||
     actor.archivedAt !== null ||
@@ -75,7 +76,12 @@ export function builderPull(options: Options, action: Action): number {
     project: markedProject,
     malformed,
   } = readOwnerMarkers(source);
-  const previous = sessions?.find(({ id }) => id === owner);
+  // Only opening with another owner's marker needs telling an archived
+  // session from an unfamiliar id, the one case that reads the archive.
+  const previous =
+    action.kind === 'open' && owner && owner !== session
+      ? sessions.find(owner)
+      : undefined;
   const archivedSource =
     previous &&
     previous.archivedAt !== null &&

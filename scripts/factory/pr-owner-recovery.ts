@@ -126,29 +126,30 @@ export function ownerRecovery(
     try {
       // No GitHub or Paseo request for the usual case of a current marker.
       if (!candidate((snapshot ??= current(paths)))) return NONE;
+      // Paseo is read before the event lock, which other writers wait on for
+      // only 10 s (issue 140). A live previous owner, never restamped, is
+      // settled by the live listing; every other case reads the archive.
+      const listing = ownerSessions(run);
+      const old = listing.find(owner);
+      if (old === null) return repairDeferred();
+      if (
+        (!old && repo === FACTORY.repo) ||
+        (old &&
+          (old.archivedAt === null ||
+            old.labels?.team !== TASK_PROJECT.team ||
+            !BUILDER_SEATS.some((seat) => seat.role === old.labels?.role) ||
+            hasParent(old.labels) ||
+            (role && old.labels.role !== role)))
+      )
+        // The previous owner is not an archived builder of this project.
+        return NONE;
+      const sessions = listing.all();
+      if (!sessions) return repairDeferred();
       let repaired: RecoveredPull | undefined;
-      let protectedOwner = false;
       const result = recordBatch(
         paths,
         (state) => {
           const target = candidate(state);
-          const sessions = ownerSessions(run);
-          if (!sessions) return { skip: 'could not verify Paseo sessions' };
-          const old = sessions.find(({ id }) => id === owner);
-          if (
-            (!old && repo === FACTORY.repo) ||
-            (old &&
-              (old.archivedAt === null ||
-                old.labels?.team !== TASK_PROJECT.team ||
-                !BUILDER_SEATS.some((seat) => seat.role === old.labels?.role) ||
-                hasParent(old.labels) ||
-                (role && old.labels.role !== role)))
-          ) {
-            protectedOwner = true;
-            return {
-              skip: 'the previous owner is not an archived builder of this project',
-            };
-          }
           if (!target || target === 'unconfirmed')
             return { skip: 'claim or roster changed' };
           const prior =
@@ -248,7 +249,7 @@ export function ownerRecovery(
         );
         return { kind: 'repaired', pull: repaired };
       }
-      return protectedOwner ? NONE : repairDeferred();
+      return repairDeferred();
     } catch {
       return repairDeferred();
     }
