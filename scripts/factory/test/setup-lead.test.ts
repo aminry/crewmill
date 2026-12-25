@@ -316,7 +316,40 @@ describe('the lead step', () => {
     ).toBe(1);
     expect(t.made).toEqual([]);
     expect(t.out).toContain(
-      `  FAILED Paseo project: delete all but one with paseo project delete <project-id>, or set product.paseoProjectId in .factory/project.yml`,
+      `  FAILED Paseo project: set product.paseoProjectId in .factory/project.yml to the one to use (paseo project delete <project-id> removes another, with all of its workspaces)`,
+    );
+  });
+
+  test('a placeholder product.paseoProjectId, which the launch refuses, starts no lead and fails the check', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_one1', path: checkout },
+    ]);
+    const t = harness(
+      [
+        createLeadStep({
+          factoryCli: CLI,
+          checkout,
+          paseoProjectId: 'prj_0000000000000000',
+        }),
+      ],
+      paseo.run,
+    );
+    saveSeatState(t.home, []);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(1);
+    expect(t.made).toEqual([]);
+    expect(t.out).toContain(
+      '    Paseo project: product.paseoProjectId is the placeholder prj_0000000000000000, which the lead launch and the task runner refuse',
+    );
+    expect(t.out).toContainEqual(
+      expect.stringMatching(
+        /^ {2}FAILED Paseo project: set product\.paseoProjectId/,
+      ),
     );
   });
 

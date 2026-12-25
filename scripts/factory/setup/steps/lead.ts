@@ -80,6 +80,8 @@ export interface PaseoProjectFacts {
   checkout: string | null;
   /** The project file's `product.paseoProjectId`, when it names one. */
   configured: string | null;
+  /** A placeholder `product.paseoProjectId` (`prj_0...`), which the launch refuses. */
+  placeholder: string | null;
   /** The Paseo projects whose folder is the checkout. */
   ids: string[];
   error: string | null;
@@ -196,10 +198,12 @@ async function detectLead(
       checkout,
       configured:
         named && !launch.PLACEHOLDER_PROJECT.test(named) ? named : null,
+      placeholder:
+        named && launch.PLACEHOLDER_PROJECT.test(named) ? named : null,
       ids: [],
       error: null,
     };
-    if (!paseo.configured && checkout) {
+    if (!paseo.configured && !paseo.placeholder && checkout) {
       try {
         paseo.ids = [
           ...new Set(
@@ -302,6 +306,8 @@ async function detectLead(
 function paseoProjectLine(paseo: PaseoProjectFacts): string {
   if (paseo.configured)
     return `Paseo project: ${paseo.configured} (product.paseoProjectId)`;
+  if (paseo.placeholder)
+    return `Paseo project: product.paseoProjectId is the placeholder ${paseo.placeholder}, which the lead launch and the task runner refuse`;
   if (!paseo.checkout)
     return 'Paseo project: unknown (the project checkout could not be found)';
   if (paseo.error) return `Paseo project: unreadable (${paseo.error})`;
@@ -318,6 +324,7 @@ const needsPaseoProject = (
 ): paseo is PaseoProjectFacts & { checkout: string } =>
   paseo !== null &&
   !paseo.configured &&
+  !paseo.placeholder &&
   paseo.checkout !== null &&
   paseo.error === null &&
   paseo.ids.length === 0;
@@ -527,13 +534,15 @@ export function createLeadStep(
         ...(found
           ? {}
           : {
-              fix: !paseo.checkout
-                ? 'run crewmill setup --only installation, which makes the project checkout'
-                : paseo.error
-                  ? 'start the agent runtime (paseo start) and run crewmill setup --only lead'
-                  : paseo.ids.length === 0
-                    ? `run crewmill setup --only lead, which registers it (paseo project create ${paseo.checkout})`
-                    : `delete all but one with paseo project delete <project-id>, or set product.paseoProjectId in .factory/project.yml`,
+              fix: paseo.placeholder
+                ? 'set product.paseoProjectId in .factory/project.yml to the project ID paseo project ls lists for the checkout, or remove it, then run crewmill setup --only lead'
+                : !paseo.checkout
+                  ? 'run crewmill setup --only installation, which makes the project checkout'
+                  : paseo.error
+                    ? 'start the agent runtime (paseo start) and run crewmill setup --only lead'
+                    : paseo.ids.length === 0
+                      ? `run crewmill setup --only lead, which registers it (paseo project create ${paseo.checkout})`
+                      : 'set product.paseoProjectId in .factory/project.yml to the one to use (paseo project delete <project-id> removes another, with all of its workspaces)',
             }),
       };
       return [seatState, paseoCheck, lead];
