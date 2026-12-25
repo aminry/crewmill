@@ -1,0 +1,479 @@
+// The standalone implementation of AgentRuntime (docs/plans/easy-setup-and-runtimes.md,
+// section "The standalone runtime"). It runs provider CLIs directly: this
+// side writes session records, workspaces and inbox messages in the
+// installation home, and the supervisor (supervisor.ts, the `agents` launchd
+// agent) runs the turns. Claude Code is its first adapter.
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import type { Runner } from '../../runner.ts';
+import {
+  RuntimeError,
+  type AgentRuntime,
+  type DescribedOperation,
+  type Delivery,
+  type NewLocalWorkspace,
+  type ListScope,
+  type LogMessage,
+  type LogsOptions,
+  type ProviderInfo,
+  type RuntimeSession,
+  type SendBehavior,
+  type SessionDetail,
+  type SessionLogs,
+  type SessionSpec,
+  type StartedSession,
+} from '../runtime.ts';
+import { sessionsIn, settleArchivedWorkspace } from './archive.ts';
+import {
+  claudeAdapter,
+  readClaudeOutput,
+  type ProviderAdapter,
+} from './claude.ts';
+import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
+import { createWorkspaceStore } from './workspaces.ts';
+
+/** The providers the factory routes to that this runtime has no adapter for yet. */
+const NO_ADAPTER_YET = ['codex', 'antigravity', 'gemini'];
+
+const LABEL_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const BEHAVIORS: readonly SendBehavior[] = ['queue', 'steer', 'interrupt'];
+
+export interface StandaloneRuntimeOptions {
+  /** The installation home that holds `sessions/`, `workspaces/` and `worktrees/`. */
+  home: string;
+  run: Runner;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+  adapters?: Record<string, ProviderAdapter>;
+}
+
+const refuse = (message: string): never => {
+  throw new RuntimeError(message, { reason: 'invalid-shape' });
+};
+
+function singleLine(value: string, what: string): string {
+  if (/[\n\r\0]/.test(value)) refuse(`${what} must be one line`);
+  return value;
+}
+
+function sessionView(record: SessionRecord): RuntimeSession {
+  return {
+    id: record.id,
+    ...(record.title ? { name: record.title } : {}),
+    provider:
+      record.entry.model === undefined
+        ? record.entry.provider
+        : `${record.entry.provider}/${record.entry.model}`,
+    status: record.status,
+    cwd: record.cwd,
+    workspaceId: record.workspaceId ?? null,
+    labels: { ...record.labels },
+    createdAt: record.createdAt,
+    updatedAt: record.lastActivityAt,
+    archivedAt: record.archivedAt ?? null,
+  };
+}
+
+function readText(path: string): string {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
+export function createStandaloneRuntime(
+  options: StandaloneRuntimeOptions,
+): AgentRuntime {
+  const env = options.env ?? process.env;
+  const now = options.now ?? (() => new Date());
+  const sessions = createSessionStore({ home: options.home, env, now });
+  const workspaces = createWorkspaceStore({
+    home: options.home,
+    run: options.run,
+    env,
+    now,
+  });
+  const adapters = options.adapters ?? { claude: claudeAdapter };
+
+  const session = (id: string): SessionRecord => {
+    if (!SESSION_ID.test(id) || !sessions.exists(id))
+      refuse(`no standalone session ${JSON.stringify(id)}`);
+    return sessions.read(id);
+  };
+
+  const live = (id: string): SessionRecord => {
+    const record = session(id);
+    if (record.status === 'archived') refuse(`session ${id} is archived`);
+    return record;
+  };
+
+  const placeWorkspace = (
+    workspace: string | NewLocalWorkspace,
+  ): { cwd: string; workspaceId?: string } => {
+    if (typeof workspace !== 'string') {
+      // A new local workspace on the folder, opened with the session.
+      const record = workspaces.create({
+        isolation: 'local',
+        path: workspace.folder,
+      });
+      return { cwd: record.cwd, workspaceId: record.id };
+    }
+    if (/^ws-[0-9a-f]{12}$/.test(workspace)) {
+      const record = workspaces.read(workspace);
+      if (record.archivedAt) refuse(`workspace ${workspace} is archived`);
+      return { cwd: record.cwd, workspaceId: record.id };
+    }
+    if (!isAbsolute(workspace))
+      refuse('a session needs a standalone workspace ID or an absolute folder');
+    if (!existsSync(workspace) || !statSync(workspace).isDirectory())
+      refuse(`${workspace} is not a folder`);
+    // The real path, as workspace folders are kept, so a session in one is found by its folder.
+    return { cwd: realpathSync(workspace) };
+  };
+
+  /** Everything `start` refuses, checked before it writes anything (a dry run's `describe` too). */
+  const checkStart = (spec: SessionSpec) => {
+    const adapter = adapters[spec.entry.provider];
+    if (!adapter)
+      throw new RuntimeError(
+        `the standalone runtime has no ${spec.entry.provider} adapter yet`,
+        { reason: 'not-implemented' },
+      );
+    const refusal = adapter.entryRefusal(spec.entry);
+    if (refusal) refuse(refusal);
+    if (!spec.role) refuse('a session needs a role');
+    if (!spec.prompt.trim()) refuse('a session needs a first prompt');
+    const labels: Record<string, string> = {};
+    for (const [key, value] of Object.entries(spec.labels ?? {})) {
+      if (!LABEL_KEY.test(key)) refuse(`invalid label ${JSON.stringify(key)}`);
+      labels[key] = singleLine(value, `label ${key}`);
+    }
+    const sessionEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(spec.env ?? {})) {
+      if (value === undefined) continue;
+      if (!ENV_NAME.test(name))
+        refuse(`invalid environment variable ${JSON.stringify(name)}`);
+      sessionEnv[name] = value;
+    }
+    if (
+      spec.waitSeconds !== undefined &&
+      (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
+    )
+      refuse('invalid waitSeconds');
+    if (typeof spec.workspace !== 'string') {
+      const { folder } = spec.workspace;
+      if (
+        !isAbsolute(folder) ||
+        !existsSync(folder) ||
+        !statSync(folder).isDirectory()
+      )
+        refuse(`a new local workspace needs an absolute folder: ${folder}`);
+    } else if (/^ws-[0-9a-f]{12}$/.test(spec.workspace)) {
+      if (workspaces.read(spec.workspace).archivedAt)
+        refuse(`workspace ${spec.workspace} is archived`);
+    } else if (!isAbsolute(spec.workspace))
+      refuse('a session needs a standalone workspace ID or an absolute folder');
+    else if (
+      !existsSync(spec.workspace) ||
+      !statSync(spec.workspace).isDirectory()
+    )
+      refuse(`${spec.workspace} is not a folder`);
+    return { labels, sessionEnv };
+  };
+
+  /**
+   * Whether a session has no turn running, starting or waiting; an archived or
+   * held session counts as settled, as no turn runs for it until `resume`.
+   */
+  const settled = (record: SessionRecord) =>
+    record.status === 'archived' ||
+    // Held first: a turn that could not start hands its messages back and holds.
+    !!record.held ||
+    (!record.turn &&
+      !sessions.inbox(record.id).length &&
+      // A turn the supervisor has claimed messages for but not yet recorded.
+      !sessions.turnMessages(record.id, record.turns + 1).length);
+
+  /** Wait for the session's turns to end; a RuntimeError when they have not by the timeout. */
+  const waitFor = (id: string, timeoutSeconds: number) => {
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)
+      refuse('invalid timeout for wait');
+    const deadline = Date.now() + timeoutSeconds * 1000;
+    for (;;) {
+      if (settled(session(id))) return;
+      if (Date.now() >= deadline)
+        throw new RuntimeError(
+          `session ${id} still has a turn running or waiting after ${timeoutSeconds} s`,
+        );
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
+  };
+
+  return {
+    kind: 'standalone',
+
+    providers(): ProviderInfo[] {
+      return [
+        ...Object.values(adapters).map((adapter): ProviderInfo => {
+          const availability = adapter.available(options.run);
+          return {
+            provider: adapter.provider,
+            available: availability.available,
+            ...(availability.reason ? { reason: availability.reason } : {}),
+          };
+        }),
+        ...NO_ADAPTER_YET.filter((provider) => !adapters[provider]).map(
+          (provider): ProviderInfo => ({
+            provider,
+            available: false,
+            reason: `the standalone runtime has no ${provider} adapter yet`,
+          }),
+        ),
+      ];
+    },
+
+    start(spec: SessionSpec): StartedSession {
+      const { labels, sessionEnv } = checkStart(spec);
+      const place = placeWorkspace(spec.workspace);
+      const at = now().toISOString();
+      const record: SessionRecord = {
+        version: 1,
+        id: randomUUID(),
+        role: singleLine(spec.role, 'role'),
+        ...(spec.title ? { title: singleLine(spec.title, 'title') } : {}),
+        labels,
+        entry: { ...spec.entry },
+        cwd: place.cwd,
+        ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
+        env: sessionEnv,
+        provider: { sessionId: randomUUID(), started: false },
+        status: 'starting',
+        costUsd: 0,
+        turns: 0,
+        createdAt: at,
+        updatedAt: at,
+        lastActivityAt: at,
+      };
+      sessions.create(record);
+      sessions.enqueue(record.id, spec.prompt, 'queue');
+      sessions.log(
+        record.id,
+        `started: role ${record.role}, ${sessionView(record).provider}, in ${record.cwd}`,
+      );
+      if (spec.waitSeconds !== undefined) waitFor(record.id, spec.waitSeconds);
+      return {
+        id: record.id,
+        ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
+      };
+    },
+
+    list(scope: ListScope = {}): RuntimeSession[] {
+      let label: [string, string] | undefined;
+      if (scope.label !== undefined) {
+        const at = scope.label.indexOf('=');
+        if (at < 1) refuse(`a label filter is key=value: ${scope.label}`);
+        label = [scope.label.slice(0, at), scope.label.slice(at + 1)];
+      }
+      return sessions.ids().flatMap((id) => {
+        let record: SessionRecord;
+        try {
+          record = sessions.read(id);
+        } catch {
+          return [];
+        }
+        if (record.status === 'archived' && !scope.includeArchived) return [];
+        if (label && record.labels[label[0]] !== label[1]) return [];
+        return [sessionView(record)];
+      });
+    },
+
+    send(
+      id: string,
+      message: string,
+      behavior: SendBehavior = 'queue',
+    ): Delivery {
+      if (!BEHAVIORS.includes(behavior))
+        refuse(`unknown send behavior ${JSON.stringify(behavior)}`);
+      if (!message.trim()) refuse('a message needs text');
+      let record: SessionRecord;
+      try {
+        record = live(id);
+      } catch (error) {
+        return { delivered: false, error: (error as Error).message };
+      }
+      sessions.enqueue(record.id, message, behavior);
+      return { delivered: true };
+    },
+
+    inspect(id: string): SessionDetail {
+      const record = session(id);
+      return {
+        id: record.id,
+        ...(record.title ? { name: record.title } : {}),
+        status: record.status,
+        ...(record.entry.mode ? { mode: record.entry.mode } : {}),
+        ...(record.entry.model ? { model: record.entry.model } : {}),
+        ...(record.entry.thinking ? { thinking: record.entry.thinking } : {}),
+        cost: record.costUsd,
+        cwd: record.cwd,
+        archived: record.status === 'archived',
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+      };
+    },
+
+    logs(id: string, tail: number, logOptions: LogsOptions = {}): SessionLogs {
+      if (!Number.isInteger(tail) || tail < 0)
+        refuse('invalid tail count for logs');
+      if (logOptions.filter !== undefined && logOptions.filter !== 'text')
+        refuse('invalid filter for logs');
+      const record = session(id);
+      const messages: LogMessage[] = [];
+      for (const n of sessions.turnNumbers(record.id)) {
+        for (const message of sessions.turnMessages(record.id, n))
+          messages.push({
+            id: message.id,
+            type: 'user_message',
+            text: message.text,
+          });
+        const reading = (
+          adapters[record.entry.provider]?.readOutput ?? readClaudeOutput
+        )(readText(join(sessions.turnPath(record.id, n), 'output.jsonl')));
+        reading.texts.forEach((text, index) =>
+          messages.push({
+            id: `${n}-${index}`,
+            type: 'assistant_message',
+            text,
+          }),
+        );
+      }
+      const kept = tail === 0 ? [] : messages.slice(-tail);
+      return {
+        sessionId: record.id,
+        messages: kept,
+        raw: JSON.stringify(kept),
+      };
+    },
+
+    archive(id: string, archiveOptions: { force?: boolean } = {}): void {
+      const record = session(id);
+      if (record.status !== 'archived') {
+        if (record.turn) {
+          if (!archiveOptions.force)
+            refuse(
+              `session ${id} is running turn ${record.turn.n}; archive it with force to stop the turn`,
+            );
+        }
+        // The supervisor stops a running turn of an archived session, so the
+        // turn's CLI is checked and its tools tracked in one place.
+        const at = now().toISOString();
+        sessions.update(id, (current) => ({
+          ...current,
+          status: 'archived',
+          archivedAt: at,
+        }));
+        sessions.log(
+          id,
+          record.turn ? 'archived; its turn is stopping' : 'archived',
+        );
+      }
+      // With a turn still stopping, the supervisor settles the workspace when it ends.
+      settleArchivedWorkspace(sessions, workspaces, id);
+    },
+
+    resume(id: string, prompt: string): Delivery {
+      if (!prompt.trim()) refuse('a resume prompt needs text');
+      let record: SessionRecord;
+      try {
+        record = live(id);
+      } catch (error) {
+        return { delivered: false, error: (error as Error).message };
+      }
+      // Queued behind any running turn, as a message after a usage limit is.
+      sessions.enqueue(record.id, prompt, 'queue');
+      if (record.status === 'failed' || record.held)
+        sessions.update(id, (current) => {
+          const next: SessionRecord = {
+            ...current,
+            status: current.turn ? 'running' : 'idle',
+          };
+          delete next.reason;
+          delete next.held;
+          return next;
+        });
+      sessions.log(id, 'resumed');
+      return { delivered: true };
+    },
+
+    wait(id: string, timeoutSeconds: number): void {
+      waitFor(id, timeoutSeconds);
+    },
+
+    describe(operation: DescribedOperation): string {
+      switch (operation.kind) {
+        case 'start': {
+          const { spec } = operation;
+          checkStart(spec);
+          const where =
+            typeof spec.workspace === 'string'
+              ? spec.workspace
+              : `a new local workspace on ${spec.workspace.folder}`;
+          const provider =
+            spec.entry.model === undefined
+              ? spec.entry.provider
+              : `${spec.entry.provider}/${spec.entry.model}`;
+          // The prompt is long and fixed: a dry run names it.
+          return `standalone start: role ${spec.role}, ${provider}, in ${where}, <fixed prompt>`;
+        }
+        case 'workspace.create': {
+          const { spec } = operation;
+          return spec.isolation === 'local'
+            ? `standalone workspace: local on ${spec.path}`
+            : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
+        }
+        case 'workspace.archive':
+          return `standalone workspace archive ${operation.id} (git worktree remove when clean)`;
+      }
+    },
+
+    workspace: {
+      create(spec) {
+        return workspaces.view(workspaces.create(spec));
+      },
+      list() {
+        return workspaces.list().map(workspaces.view);
+      },
+      archive(id: string) {
+        const user = sessionsIn(sessions, workspaces.read(id))[0]?.id;
+        if (user)
+          refuse(
+            `workspace ${id} is used by session ${user}; archive the session instead`,
+          );
+        const outcome = workspaces.archive(id);
+        if (outcome.reason)
+          throw new RuntimeError(`workspace ${id} kept: ${outcome.reason}`, {
+            reason: 'workspace-dirty',
+          });
+      },
+    },
+
+    usage() {
+      throw new RuntimeError(
+        'the standalone runtime does not read provider usage yet',
+        { reason: 'not-implemented' },
+      );
+    },
+
+    projects() {
+      return [];
+    },
+
+    schedules() {
+      return [];
+    },
+  };
+}

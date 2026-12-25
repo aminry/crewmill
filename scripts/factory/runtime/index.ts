@@ -12,6 +12,9 @@ import { configuredRuntimeKind } from './settings.ts';
 export * from './runtime.ts';
 export * from './settings.ts';
 export * from './paseo.ts';
+// Not chosen by createRuntime yet: the factory's jobs fail closed on an
+// installation set to `standalone` until reviews, builders and the lead run on it.
+export { createStandaloneRuntime } from './standalone/runtime.ts';
 
 export interface CreateRuntimeOptions {
   run: Runner;
