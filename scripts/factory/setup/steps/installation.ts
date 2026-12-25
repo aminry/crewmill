@@ -291,7 +291,7 @@ export function createInstallationStep(
   return {
     id: 'installation',
     title:
-      'The installation: its home, the factory app, the product checkout, the commands and the collect job',
+      'the installation: its home, the factory app, the product checkout, the commands and the collect job',
 
     async detect(context): Promise<Detected<InstallationFacts>> {
       const facts = inspectInstallation(context, options);

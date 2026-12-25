@@ -282,7 +282,7 @@ export function createVerifyStep(
   return {
     id: 'verify',
     title:
-      "The task runner's first dry pass, then the task runner on once you say yes",
+      "the task runner's first dry pass, then the task runner on once you say yes",
 
     async detect(context): Promise<Detected<VerifyFacts>> {
       const facts = await inspect(context, options, true);
