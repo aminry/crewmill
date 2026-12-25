@@ -222,6 +222,7 @@ function extractVariables(data: unknown): Record<string, string> | null {
       if (
         isPlainObject(entry) &&
         typeof entry.name === 'string' &&
+        VAR_NAME.test(entry.name) &&
         typeof entry.value === 'string'
       )
         result[entry.name] = entry.value;
@@ -956,7 +957,14 @@ function readProjectFileFromGitHub(
       error: `.factory/project.yml on ${repo}:${base} is not a readable file`,
     };
   }
-  const bytes = Buffer.from(read.data.content.replace(/\s+/g, ''), 'base64');
+  const encoded = read.data.content.replace(/\s+/g, '');
+  if (encoded.length > MAX_PROJECT_FILE_BYTES * 2) {
+    return {
+      config: null,
+      error: `.factory/project.yml on ${repo}:${base} exceeds 256 KiB`,
+    };
+  }
+  const bytes = Buffer.from(encoded, 'base64');
   if (bytes.byteLength > MAX_PROJECT_FILE_BYTES) {
     return {
       config: null,
@@ -1018,7 +1026,8 @@ function readRepoMetadata(
     typeof read.data.full_name !== 'string' ||
     !validRepo(read.data.full_name) ||
     typeof read.data.default_branch !== 'string' ||
-    !read.data.default_branch
+    !read.data.default_branch ||
+    /[\r\n]/.test(read.data.default_branch)
   )
     return { meta: null, error: 'unexpected repository response' };
   const permissions = isPlainObject(read.data.permissions)
