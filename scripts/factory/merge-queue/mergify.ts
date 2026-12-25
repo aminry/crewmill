@@ -374,11 +374,7 @@ export function createMergifyEngine(
     },
 
     dequeue(pull: PullRef): DequeueResult {
-      const invalid = validateEngineTarget(
-        options.repo,
-        pull,
-        pull.head !== undefined ? { head: pull.head } : undefined,
-      );
+      const invalid = validateEngineTarget(options.repo, pull);
       if (invalid) return { ok: false, error: invalid };
       const posted = postComment(
         run,
@@ -544,12 +540,22 @@ export function createMergifyEngine(
     },
 
     freezeState(): FreezeState {
+      if (!validEngineRepo(options.repo))
+        return {
+          kind: 'unreadable',
+          reason: 'engine repository name is invalid',
+        };
       return config.freezeVariable
         ? readFreezeState(run, options.repo, config.freezeVariable)
         : { kind: 'off' };
     },
 
     mode(): QueueMode {
+      if (!validEngineRepo(options.repo))
+        return {
+          kind: 'unreadable',
+          reason: 'engine repository name is invalid',
+        };
       return readQueueMode(run, options.repo, config);
     },
 

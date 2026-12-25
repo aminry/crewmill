@@ -478,6 +478,7 @@ function acknowledged(run: Runner, request: Request): boolean {
     ],
   );
   const bot = productQueueEngine(run).bot;
+  if (!bot) return false;
   return pages
     .flat()
     .some(
@@ -517,7 +518,7 @@ function queueReply(
   // Require the whole comment ID, rather than a prefix of a different ID.
   const link = `https://github.com/${PRODUCT.repo}/pull/${request.number}#issuecomment-${request.id}`;
   const replied = comments.some((comment) => {
-    if (comment.user?.login === engine.bot) {
+    if (Boolean(engine.bot) && comment.user?.login === engine.bot) {
       const body = comment.body ?? '';
       const index = body.indexOf(link);
       if (index >= 0 && !/\d/.test(body.charAt(index + link.length)))

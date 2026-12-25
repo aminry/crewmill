@@ -226,6 +226,12 @@ export const noOpRunner: Runner = (command) => ({
 const ENGINE_REPO = /^[\w.-]+\/[\w.-]+$/;
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 
+export function validEngineRepo(repo: string): boolean {
+  if (!ENGINE_REPO.test(repo)) return false;
+  const [owner, name] = repo.split('/');
+  return owner !== '.' && owner !== '..' && name !== '.' && name !== '..';
+}
+
 /**
  * Validate repository scoping, pull request number, and optional head SHA at
  * the engine boundary before executing any privileged GitHub read or write.
@@ -235,7 +241,7 @@ export function validateEngineTarget(
   pull: PullRef,
   options?: { head?: string },
 ): string | null {
-  if (!ENGINE_REPO.test(engineRepo)) return 'engine repository name is invalid';
+  if (!validEngineRepo(engineRepo)) return 'engine repository name is invalid';
   if (pull.repo && pull.repo !== engineRepo)
     return `pull request repository ${pull.repo} does not match engine repository ${engineRepo}`;
   if (!Number.isSafeInteger(pull.number) || pull.number <= 0)
@@ -243,8 +249,4 @@ export function validateEngineTarget(
   if (options?.head !== undefined && !COMMIT_SHA.test(options.head))
     return 'head commit must be a 40-character lowercase hex SHA';
   return null;
-}
-
-export function validEngineRepo(repo: string): boolean {
-  return ENGINE_REPO.test(repo);
 }

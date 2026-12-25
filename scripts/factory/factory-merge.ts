@@ -3007,7 +3007,7 @@ export function factoryMerge(deps: MergeDeps): {
         save();
         const admitted = activeEngine.admit(pullRefOf(reread), head);
         if (admitted.kind !== 'queued') {
-          if (prior) queue[number] = prior;
+          if (admitted.kind === 'failed' && prior) queue[number] = prior;
           else delete queue[number];
           save();
           if (admitted.kind === 'moved') {

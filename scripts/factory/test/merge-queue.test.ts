@@ -296,9 +296,20 @@ describe('mergify merge-queue engine', () => {
       ok: true,
       commentId: 9003,
     });
+    // Cleanup dequeue succeeds even when pull.head is empty (e.g. unreadable head on a queued fork PR).
+    expect(
+      engine.dequeue(
+        { repo: 'owner/repo', number: 42, head: '' },
+        'unreadable head',
+      ),
+    ).toEqual({
+      ok: true,
+      commentId: 9004,
+    });
     expect(posted).toEqual([
       '@mergifyio queue',
       '@mergifyio requeue',
+      '@mergifyio dequeue',
       '@mergifyio dequeue',
     ]);
   });
@@ -1144,6 +1155,12 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
         queue: {
           [FACTORY.repo]: {
             '30': { head: HEAD, at: '2026-12-24T11:50:00Z' },
+            '31': {
+              head: HEAD,
+              at: '2026-12-24T11:50:00Z',
+              retryDue: true,
+              reported: true,
+            },
           },
         },
         dequeues: {},
