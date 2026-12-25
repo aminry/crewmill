@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -57,6 +58,14 @@ setTimeout(() => {
   out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: flag('--resume') ? 0.5 : 0.25, result: 'done' });
 }, 700);
 `;
+
+/** Wait until `done` holds, polling, for up to 10 seconds. */
+async function until(done: () => boolean) {
+  for (const deadline = Date.now() + 10_000; !done();) {
+    if (Date.now() > deadline) throw new Error('timed out waiting');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 /** A standalone installation with a project checkout and a seated lead. */
 function installation() {
@@ -306,6 +315,68 @@ describe('crewmill chat', () => {
       await supervising;
     }
   }, 60_000);
+
+  test('shows a turn’s escape sequences as text, never as terminal controls', async () => {
+    for (const tty of [false, true]) {
+      const t = installation();
+      t.store.claim(t.lead, 1);
+      t.store.update(t.lead, (record) => ({
+        ...record,
+        status: 'running',
+        turn: {
+          n: 1,
+          pid: 1,
+          startedAt: '2026-12-25T10:00:00Z',
+          deadline: '2026-12-25T14:00:00Z',
+        },
+      }));
+      const out: string[] = [];
+      const input = new PassThrough();
+      const chatting = runChat({
+        role: 'lead',
+        history: 10,
+        paths: factoryPaths(t.env),
+        env: t.env,
+        run: realRunner,
+        input,
+        write: (value) => out.push(value),
+        tty,
+        intervalMs: 10,
+      });
+      // The turn writes while the chat follows it, then fails.
+      writeFileSync(
+        join(t.store.turnPath(t.lead, 1), 'output.jsonl'),
+        text('\x1b[2Jcleared\rover\u202eright') +
+          tool('Bash', { command: 'echo \x1b]0;title\x07' }),
+      );
+      await until(() => out.join('').includes('· Bash'));
+      t.store.update(t.lead, (record) => {
+        const next = { ...record, status: 'idle' as const, turns: 1 };
+        delete next.turn;
+        next.lastTurn = {
+          n: 1,
+          outcome: 'failed',
+          endedAt: '2026-12-25T10:01:00Z',
+          costUsd: 0,
+          error: 'exit \x1b[31m1',
+        };
+        return next;
+      });
+      await until(() => out.join('').includes('turn 1 failed'));
+      input.end();
+      expect(await chatting).toBe(0);
+      const shown = out.join('');
+      expect(shown).toContain('lead: \\u001b[2Jcleared\\u000dover\\u202eright');
+      expect(shown).toContain('· Bash echo \\u001b]0;title\\u0007');
+      expect(shown).toContain('── turn 1 failed: exit \\u001b[31m1 ──');
+      // The only escape sequences left are the chat's own: the dim tool and
+      // turn lines, and in a terminal the prompt line it draws again.
+      // eslint-disable-next-line no-control-regex
+      const own = /\x1b\[(?:K|2m|0m)/g;
+      // eslint-disable-next-line no-control-regex
+      expect(shown.replace(own, '')).not.toMatch(/[\x1b\x07\u202e]/);
+    }
+  });
 
   test('refuses on Paseo, and without a standalone session on the roster', async () => {
     const t = installation();

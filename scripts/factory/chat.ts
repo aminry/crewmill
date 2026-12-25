@@ -12,6 +12,7 @@ import { closeSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { sharedRoot, type Paths } from './log.ts';
+import { printable } from './printable.ts';
 import { readRoster } from './product.ts';
 import type { Roster } from './product.ts';
 import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
@@ -33,7 +34,7 @@ const TOOL_CHARS = 160;
 
 /** One thing the feed shows, as the lines it prints. */
 export interface ChatEntry {
-  kind: 'turn' | 'message' | 'text' | 'tool' | 'ended' | 'state';
+  kind: 'turn' | 'message' | 'text' | 'tool' | 'ended' | 'state' | 'note';
   lines: string[];
 }
 
@@ -294,21 +295,29 @@ export async function runChat(deps: ChatDeps): Promise<number> {
     createChatFeed({ store, id: session, name: deps.role, sent });
   let feed = feedFor(id);
 
-  const color = (entry: ChatEntry) =>
-    deps.tty &&
-    (entry.kind === 'tool' || entry.kind === 'turn' || entry.kind === 'ended')
-      ? entry.lines.map((line) => `\x1b[2m${line}\x1b[0m`)
-      : entry.lines;
+  // Every line is shown printable: the session's text and tool calls are a
+  // model's, and its messages may quote a pull request or an issue, so an
+  // escape sequence in them must not reach the terminal as one.
+  const DIM = new Set<ChatEntry['kind']>(['tool', 'turn', 'ended', 'note']);
+  const shown = (entry: ChatEntry) =>
+    entry.lines.map((line) =>
+      deps.tty && DIM.has(entry.kind)
+        ? `\x1b[2m${printable(line)}\x1b[0m`
+        : printable(line),
+    );
   const lines = createInterface({
     input: deps.input,
     ...(deps.tty ? { output: process.stdout, prompt: 'you> ' } : {}),
     terminal: deps.tty,
   });
   const show = (entries: ChatEntry[] | string[]) => {
-    if (!entries.length) return;
-    const text = entries
-      .flatMap((entry) => (typeof entry === 'string' ? [entry] : color(entry)))
-      .join('\n');
+    const shownLines = entries.flatMap((entry) =>
+      shown(
+        typeof entry === 'string' ? { kind: 'state', lines: [entry] } : entry,
+      ),
+    );
+    if (!shownLines.length) return;
+    const text = shownLines.join('\n');
     // Above the line being typed, which the prompt then draws again.
     deps.write(deps.tty ? `\r\x1b[K${text}\n` : `${text}\n`);
     if (deps.tty) lines.prompt(true);
@@ -339,7 +348,7 @@ export async function runChat(deps: ChatDeps): Promise<number> {
       text,
     );
     if (result.code === 0) sent.push(deskTag(deps.role, deps.env) + text);
-    show(notes.map((note) => (deps.tty ? `\x1b[2m${note}\x1b[0m` : note)));
+    show([{ kind: 'note', lines: notes }]);
   };
   lines.on('line', (line) => {
     if (line.endsWith('\\')) {

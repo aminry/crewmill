@@ -1040,7 +1040,7 @@ A first install runs from a clone of the factory (`scripts/setup.sh`, which chec
 The project settings are named once, when the process starts (`project-bootstrap.ts`), so `crewmill setup` and `crewmill doctor` with no `FACTORY_PRODUCT_DIR` and no product checkout run themselves again with `FACTORY_HOME` (the default home, or `~/.local/share/crewmill-<name>` for `FACTORY_INSTALLATION=<name>`) and `FACTORY_PRODUCT_DIR=<home>/product`, as the installed commands set them (`firstInstallEnv` in `setup/cli.ts`).
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
-Everything it and the doctor print, the plan JSON included, has each character a terminal acts on rather than shows (C0 and C1 controls but tab, the line separators and the bidirectional overrides) written as a `\u` escape (`printable` in `setup/engine.ts`), since detections and previews hold text a repository's collaborators choose.
+Everything it and the doctor print, the plan JSON included, has each character a terminal acts on rather than shows (C0 and C1 controls but tab, the line separators and the bidirectional overrides) written as a `\u` escape (`printable.ts`), since detections and previews hold text a repository's collaborators choose.
 A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
 It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
 `--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
@@ -1183,6 +1183,7 @@ On an installation set to `standalone`, the lead and the other standing seats ru
 - Messages to the lead (`crewmill send lead`, watch notices, verdicts, decisions) go to its inbox; from the owner's shell they are `steer`, so they go first at the next turn boundary, and the lead is never interrupted.
 - `crewmill chat [<role>] [--history <n>]` (`chat.ts`, the lead by default) prints the last entries of the role's roster session (the messages each turn took, its text, how each turn ended), then follows it: each line typed goes to the role as `crewmill send` sends it (a line ending in `\` goes on to the next), and each turn shows as it streams, its text and its tool calls as the CLI writes them to `turns/<n>/output.jsonl`, then its outcome and cost.
   It follows the roster when the lead is restarted, and names a held or failed session.
+  Every line it shows is printable, as setup's output is (`printable.ts`): a model's text and the messages it quotes cannot reach the terminal as escape sequences.
   From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line, waits until the session settles, and exits 1 when it is held or failed.
   On a Paseo installation it refuses and points at the Paseo app.
 - `crewmill workspace-sweep` stands down with one line: its rules are about Paseo's workspaces, and a worktree the standalone runtime keeps (uncommitted changes, a hard-stopped task's) stays until a sweep of its own exists (issue 199).

@@ -22,6 +22,8 @@ export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
 import {
   callerSessionId,
+  InstallationSettingsError,
+  RuntimeError,
   runtimeFor,
   type AgentRuntime,
   type SessionDetail,
@@ -312,10 +314,23 @@ export function sendToRole(
   const named = deps.roster[role];
   if (!named && !askerPrefix)
     return fail(1, `the factory roster has no ${name} in its roster`);
-  const runtime = runtimeFor(deps.run, {
-    runtime: deps.runtime,
-    env: deps.env,
-  });
+  let runtime: AgentRuntime;
+  try {
+    runtime = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    });
+  } catch (error) {
+    // A runtime that cannot be made (an installation settings file that does
+    // not read) is a refusal, not a crash: a verdict that was posted still
+    // says its notice did not go.
+    if (
+      !(error instanceof RuntimeError) &&
+      !(error instanceof InstallationSettingsError)
+    )
+      throw error;
+    return fail(1, `not sent to ${name}: ${error.message}`);
+  }
   let agents: unknown = null;
   try {
     agents = runtime.list();
