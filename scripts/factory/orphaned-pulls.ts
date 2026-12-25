@@ -14,8 +14,9 @@ import { productQueueEngine } from './merge-queue/index.ts';
 import { sessionGone } from './pr-recovery-state.ts';
 import { limitFor } from './priority-labels.ts';
 import { PRODUCT } from './project.ts';
-import { json, type Runner } from './runner.ts';
+import type { Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
+import { taskStore, type TaskStore } from './task-store/index.ts';
 
 /** How long an ownerless red pull request with an open issue waits for a seat (a priority one, PRIORITY_CEILING_MIN). */
 export const ORPHANED_QUIET_MS = 60 * 60_000;
@@ -111,53 +112,17 @@ function linkedOf(pr: SubjectState): string[] {
   ].sort();
 }
 
-interface IssueRead {
-  data?: {
-    repository?: {
-      issue?: {
-        number?: number;
-        state?: string;
-        stateReason?: string | null;
-        timelineItems?: {
-          nodes?: ({
-            closer?: {
-              __typename?: string;
-              number?: number;
-              body?: string | null;
-            } | null;
-          } | null)[];
-        } | null;
-      } | null;
-    } | null;
-  };
-  errors?: unknown[];
-}
-
-/** The issue's state and what closed it last, from one GraphQL read, or null. */
-function readIssue(run: Runner, issue: string) {
-  const [owner, name] = PRODUCT.repo.split('/');
-  const read = json<IssueRead>(run, 'gh', [
-    'api',
-    'graphql',
-    '-f',
-    'query=query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) { issue(number: $n) { number state stateReason timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { closer { __typename ... on PullRequest { number body } } } } } } } }',
-    '-f',
-    `owner=${owner}`,
-    '-f',
-    `name=${name}`,
-    '-F',
-    `n=${issue}`,
-  ]);
-  const found = read.data?.repository?.issue;
-  if (read.errors?.length || found?.number !== Number(issue)) return null;
-  const closer = found.timelineItems?.nodes?.at(-1)?.closer ?? null;
+/** The issue's state and what closed it last, from TaskStore, or null. */
+function readIssueClosure(store: TaskStore, issue: string) {
+  const closed = store.closure(issue);
+  if (closed.state === 'missing') return null;
+  const closer = closed.closer;
   return {
-    state: found.state,
-    reason: found.stateReason ?? null,
+    state: closed.state === 'closed' ? 'CLOSED' : 'OPEN',
+    reason: closed.stateReason ? closed.stateReason.toUpperCase() : null,
     closer:
-      closer?.__typename === 'PullRequest' &&
-      Number.isSafeInteger(closer.number)
-        ? { number: closer.number!, body: closer.body ?? '' }
+      closer?.kind === 'pull' && closer.pullNumber
+        ? { number: Number(closer.pullNumber), body: closer.pullBody ?? '' }
         : null,
   };
 }
@@ -177,6 +142,7 @@ const commentFor = (pr: string, head: string) =>
  */
 export function orphanedPulls(deps: OrphanDeps): boolean {
   const { paths, state, run, now, sessions, out } = deps;
+  const store = taskStore(run);
   const record = readRecord(paths);
   const before = JSON.stringify(record);
   const at = now.toISOString();
@@ -195,14 +161,7 @@ export function orphanedPulls(deps: OrphanDeps): boolean {
   const postComment = (key: string) => {
     const [, pr, head, issue] = REOPEN_KEY.exec(key)!;
     try {
-      json(run, 'gh', [
-        'api',
-        '--method',
-        'POST',
-        `repos/${PRODUCT.repo}/issues/${issue}/comments`,
-        '-f',
-        `body=${commentFor(pr!, head!)}`,
-      ]);
+      store.comment(issue!, commentFor(pr!, head!));
       delete record.comments[key];
       return true;
     } catch {
@@ -263,9 +222,9 @@ export function orphanedPulls(deps: OrphanDeps): boolean {
       if (!partialOf(pr).has(issue))
         why = `it declares #${issue} as fixed, not Part of`;
       else {
-        let read: ReturnType<typeof readIssue>;
+        let read: ReturnType<typeof readIssueClosure>;
         try {
-          read = readIssue(run, issue);
+          read = readIssueClosure(store, issue);
         } catch {
           read = null;
         }
@@ -290,14 +249,7 @@ export function orphanedPulls(deps: OrphanDeps): boolean {
             continue;
           }
           try {
-            json(run, 'gh', [
-              'api',
-              '--method',
-              'PATCH',
-              `repos/${PRODUCT.repo}/issues/${issue}`,
-              '-f',
-              'state=open',
-            ]);
+            store.update(issue, { state: 'open' });
           } catch {
             out(
               `orphaned: #${pr.id}: could not reopen issue #${issue}; will retry`,

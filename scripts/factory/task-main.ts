@@ -78,7 +78,6 @@ import {
   ownerOf,
   PLAN_ID,
   PRODUCT,
-  PRODUCT_REPO,
   ROLE_NAMES,
   TASK_PROJECT,
 } from './project.ts';
@@ -117,14 +116,10 @@ import {
   BUNDLE_LABEL,
   bundleProblems,
   holdingBundle,
-  issueParent,
   openBundleMembers,
 } from './bundles.ts';
-import {
-  issueFacts,
-  issueFactsWithBlockers,
-  readIssue,
-} from './collectors/backlog.ts';
+import { issueFacts, issueFactsWithBlockers } from './collectors/backlog.ts';
+import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
 import {
@@ -678,43 +673,36 @@ function unbundle(
       if (role !== TASK_PROJECT.desk && claimAlive(bundle, now(), state) !== by)
         return `you do not hold bundle #${parent}`;
       const run = io.runner ?? realRunner;
-      const githubBundle = readIssue(run, parent);
+      const store = taskStore(run);
+      const githubBundle = store.get(parent);
       if (
         githubBundle?.state !== 'open' ||
-        !githubBundle.labels.some(({ name }) => name === BUNDLE_LABEL)
+        !githubBundle.labels.includes(BUNDLE_LABEL)
       )
         return `#${parent} is not an open bundle`;
-      let child = readIssue(run, member);
+      let child = store.get(member);
       if (!child || child.state !== 'open')
         return `member #${member} is not open or could not be read`;
       const prior = state.subjects[`issue:${member}`]?.fields.issue_parent;
-      if (issueParent(child.parent_issue_url) === parent) {
-        if (!Number.isSafeInteger(child.id) || child.id! <= 0)
-          return `GitHub did not supply the ID for member #${member}`;
-        const result = run(
-          'gh',
-          [
-            'api',
-            '--method',
-            'DELETE',
-            `repos/${PRODUCT_REPO}/issues/${parent}/sub_issue`,
-            '-F',
-            `sub_issue_id=${child.id}`,
-          ],
-          { timeoutMs: 10_000 },
-        );
-        if (result.code !== 0) {
-          const checked = readIssue(run, member);
-          if (!checked || checked.parent_issue_url)
+      if (child.parentId === parent) {
+        let detached: boolean;
+        try {
+          detached = store.detachSubTask(parent, member);
+        } catch (error) {
+          return (error as Error).message;
+        }
+        if (!detached) {
+          const checked = store.get(member);
+          if (!checked || checked.parentId || checked.hasForeignParent)
             return `GitHub did not confirm removal of #${member} from bundle #${parent}`;
           child = checked;
         }
-      } else if (child.parent_issue_url || prior !== parent) {
+      } else if (child.parentId || child.hasForeignParent || prior !== parent) {
         return `#${member} is not a member of bundle #${parent}`;
       }
       let facts;
       try {
-        facts = issueFactsWithBlockers(run, child);
+        facts = issueFactsWithBlockers(run, child, store);
       } catch {
         return `could not read the blockers of #${member}`;
       }
@@ -761,7 +749,7 @@ function unbundle(
       if (!outcome.written && outcome.refused) return outcome.reason;
       // Continue even if this refresh fails. The next backlog pass reads
       // the actual summary, while the detached member is already available.
-      const refreshed = readIssue(run, parent);
+      const refreshed = store.get(parent);
       if (refreshed?.state === 'open') {
         const { bundle, bundle_total, bundle_closed } =
           issueFacts(refreshed).fields;

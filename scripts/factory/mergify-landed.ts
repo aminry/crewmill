@@ -37,6 +37,7 @@ import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 import {
   BUILDER_ROLES,
   deskTag,
@@ -634,19 +635,15 @@ export function mergifyLanded(deps: LandedDeps): {
     ) {
       if (!write) did.push(`would log train #${trainLogIssue}`);
       else {
-        const posted = run('gh', [
-          'api',
-          '--method',
-          'POST',
-          `repos/${REPO}/issues/${trainLogIssue}/comments`,
-          '-f',
-          `body=\`\`\`json\n${JSON.stringify(policy.trainRecord)}\n\`\`\``,
-        ]);
-        if (posted.code === 0) {
+        try {
+          taskStore(run, { repo: REPO }).comment(
+            String(trainLogIssue),
+            `\`\`\`json\n${JSON.stringify(policy.trainRecord)}\n\`\`\``,
+          );
           state.trainLogged.push(number);
           save();
           did.push(`train log #${trainLogIssue}`);
-        } else {
+        } catch {
           ok = false;
           failed = true;
           did.push(`train log #${trainLogIssue} failed`);
@@ -753,43 +750,37 @@ function closeFixed(
   | 'not found'
   | 'is a pull request'
   | 'failed' {
-  const view = run('gh', ['api', `repos/${REPO}/issues/${issue}`]);
-  if (view.code !== 0)
-    return /HTTP (404|410)\b/.test(view.stderr) ? 'not found' : 'failed';
-  let read: { state?: string; pull_request?: unknown };
+  const store = taskStore(run, { repo: REPO });
+  const id = String(issue);
+  const inspected = store.inspect(id);
+  if (inspected.kind === 'not_found') return 'not found';
+  if (inspected.kind === 'error') return 'failed';
+  if (inspected.kind === 'pull_request') return 'is a pull request';
+  if (inspected.kind !== 'open') return 'already closed';
+  if (!write) return 'would close';
+  // A pass that stopped between the comment and the close says it once.
+  let said: boolean;
   try {
-    read = JSON.parse(view.stdout) as typeof read;
+    said = store
+      .commentBodies(id)
+      .some((body) => body.includes(fixedMarker(member)));
   } catch {
     return 'failed';
   }
-  if (read.pull_request) return 'is a pull request';
-  if (read.state !== 'open') return 'already closed';
-  if (!write) return 'would close';
-  // A pass that stopped between the comment and the close says it once.
-  const said = commentsOf(run, issue)?.some((body) =>
-    body.includes(fixedMarker(member)),
-  );
-  if (said === undefined) return 'failed';
   if (!said) {
-    const comment = run('gh', [
-      'api',
-      '--method',
-      'POST',
-      `repos/${REPO}/issues/${issue}/comments`,
-      '-f',
-      `body=Fixed by #${member}, landed in ${sha}\n${fixedMarker(member)}`,
-    ]);
-    if (comment.code !== 0) return 'failed';
+    try {
+      store.comment(
+        id,
+        `Fixed by #${member}, landed in ${sha}\n${fixedMarker(member)}`,
+      );
+    } catch {
+      return 'failed';
+    }
   }
-  const close = run('gh', [
-    'api',
-    '--method',
-    'PATCH',
-    `repos/${REPO}/issues/${issue}`,
-    '-f',
-    'state=closed',
-    '-f',
-    'state_reason=completed',
-  ]);
-  return close.code === 0 ? 'closed' : 'failed';
+  try {
+    store.close(id, 'completed');
+    return 'closed';
+  } catch {
+    return 'failed';
+  }
 }

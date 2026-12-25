@@ -15,6 +15,7 @@ import {
 import { current, recordBatch } from './state.ts';
 import { isIssueNumber, taskOf, type SlotSession } from './task-runner.ts';
 import { hasParent } from './session-caps.ts';
+import { taskStore } from './task-store/index.ts';
 
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -27,30 +28,6 @@ interface Completion {
   sha?: string;
   pull?: Ref;
 }
-
-const issueQuery = `query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    issue(number: $number) {
-      closed
-      stateReason
-      timelineItems(last: 1, itemTypes: [CLOSED_EVENT]) {
-        nodes {
-          ... on ClosedEvent {
-            closer {
-              ... on Commit { oid repository { nameWithOwner } }
-              ... on PullRequest {
-                merged
-                number
-                repository { nameWithOwner }
-                mergeCommit { oid }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}`;
 
 function completion(run: Runner, ref: Ref): Completion | undefined {
   if (ref.kind !== 'issue') {
@@ -74,75 +51,32 @@ function completion(run: Runner, ref: Ref): Completion | undefined {
       throw new Error('merged pull request has no valid merge commit');
     return { sha: pull.merge_commit_sha };
   }
-  const [owner, repo] = ref.repo.split('/');
-  const result = run('gh', [
-    'api',
-    'graphql',
-    '-f',
-    `query=${issueQuery}`,
-    '-f',
-    `owner=${owner}`,
-    '-f',
-    `repo=${repo}`,
-    '-F',
-    `number=${ref.number}`,
-  ]);
-  const response = JSON.parse(result.stdout) as {
-    errors?: Array<{ type?: string; path?: unknown[] }>;
-    data?: {
-      repository?: {
-        issue?: {
-          closed: boolean;
-          stateReason?: string | null;
-          timelineItems?: {
-            nodes?: Array<{
-              closer?: {
-                oid?: unknown;
-                merged?: boolean;
-                mergeCommit?: { oid?: unknown };
-                number?: number;
-                repository?: { nameWithOwner?: unknown };
-              } | null;
-            }>;
-          };
-        } | null;
-      };
-    };
-  };
-  const issue = response.data?.repository?.issue;
-  const errors = response.errors ?? [];
-  if (
-    issue === null &&
-    errors.length > 0 &&
-    errors.every(
-      ({ type, path }) =>
-        type === 'NOT_FOUND' && path?.join('.') === 'repository.issue',
-    )
-  )
-    return { outcome: 'missing' };
-  if (
-    result.code !== 0 ||
-    errors.length > 0 ||
-    typeof issue?.closed !== 'boolean'
-  )
-    throw new Error('issue state missing');
-  if (!issue.closed) return;
-  if (issue.stateReason === 'NOT_PLANNED') return { outcome: 'not-planned' };
-  if (issue.stateReason === 'DUPLICATE') return { outcome: 'duplicate' };
-  const closer = issue.timelineItems?.nodes?.[0]?.closer;
-  const sha = closer?.merged === true ? closer.mergeCommit?.oid : closer?.oid;
-  if (typeof sha !== 'string' || !SHA.test(sha)) return {};
-  const repoName = closer?.repository?.nameWithOwner;
+  const closed = taskStore(run, { repo: ref.repo }).closure(ref.number);
+  if (closed.state === 'missing') return { outcome: 'missing' };
+  if (closed.state !== 'closed') return;
+  if (closed.stateReason === 'not_planned') return { outcome: 'not-planned' };
+  if (closed.stateReason === 'duplicate') return { outcome: 'duplicate' };
+  const closer = closed.closer;
+  if (!closer) return {};
+  const sha =
+    closer.kind === 'pull'
+      ? closer.merged === true
+        ? closer.sha
+        : undefined
+      : closer.sha;
+  if (!sha || !SHA.test(sha)) return {};
   const closingRepo = [FACTORY.repo, PRODUCT_REPO].find(
     (known) =>
-      typeof repoName === 'string' &&
-      known.toLowerCase() === repoName.toLowerCase(),
+      typeof closer.repo === 'string' &&
+      known.toLowerCase() === closer.repo.toLowerCase(),
   );
   if (!closingRepo) return {};
-  if (closer?.merged !== true) return { sha };
-  const number = String(closer.number);
-  if (!isIssueNumber(number)) return {};
-  return { sha, pull: { kind: 'pr', repo: closingRepo, number } };
+  if (closer.kind !== 'pull' || closer.merged !== true) return { sha };
+  if (!closer.pullNumber || !isIssueNumber(closer.pullNumber)) return {};
+  return {
+    sha,
+    pull: { kind: 'pr', repo: closingRepo, number: closer.pullNumber },
+  };
 }
 
 interface Deps {

@@ -28,6 +28,7 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import { isQueueCommand, submitQueueCommand } from './queue-command.ts';
+import { taskStore } from './task-store/index.ts';
 import {
   productPolicyGates,
   REVIEW_GATE_FILE_LIMIT,
@@ -194,21 +195,18 @@ function classify(
   }
   if (!actionable) return 'unclassified';
   if (tests.size) {
-    const inputs = [
-      'issue',
-      'list',
-      '--repo',
-      PRODUCT.repo,
-      '--label',
-      PRODUCT.labels.flaky,
-      '--state',
-      'open',
-      '--limit',
-      '101',
-      '--json',
-      'number,title,body',
-    ];
-    const issues = json<FlakyIssue[]>(run, 'gh', inputs);
+    const issues: FlakyIssue[] = taskStore(run, { repo: PRODUCT.repo })
+      .list({
+        state: 'open',
+        label: PRODUCT.labels.flaky,
+        direction: 'desc',
+        limit: 101,
+      })
+      .map((task) => ({
+        number: Number(task.id),
+        title: task.title,
+        body: task.body ?? '',
+      }));
     if (issues.length >= 101) return 'unclassified';
     // One known flaky test in a mixed failure is enough to withhold a revert.
     if ([...tests].some((test) => matchFlake([test], issues) !== null))
