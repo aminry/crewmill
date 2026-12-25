@@ -704,11 +704,15 @@ export function createJobsStep(
           const recycleInstaller = join(facts.scriptsDir, 'recycle/install.sh');
           let fix: string | undefined;
           if (!ok) {
-            if (
+            if (!facts.appPresent) {
+              fix = `run ${join(facts.scriptsDir, 'install.sh')} first, then crewmill setup --only jobs`;
+            } else if (
               !agent.plistPresent &&
               (reviewsAgent.plistPresent || reviewsAgent.loaded)
             ) {
               fix = `${reviewsAgent.label} is present or loaded without ${agent.label}; run ${recycleInstaller} on after owner confirmation, or ${recycleInstaller} off before installing dry`;
+            } else if (!agent.plistPresent && agent.loaded) {
+              fix = `inspect ${agent.label} and run ${recycleInstaller} dry (or on after owner confirmation, or off to unload)`;
             } else if (agent.plistPresent && !agent.loaded) {
               fix =
                 agent.mode === 'on'

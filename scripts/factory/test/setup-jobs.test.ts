@@ -428,6 +428,9 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(applyOut).toContain(
       `FAILED collect: run ${join(SCRIPTS_DIR, 'install.sh')} to install the installation and io.github.crewmill.collect`,
     );
+    expect(applyOut).toContain(
+      `FAILED recycle: run ${join(SCRIPTS_DIR, 'install.sh')} first, then crewmill setup --only jobs`,
+    );
   });
 
   test('leaves missing collect to install.sh and fails verify pointing to it', async () => {
@@ -587,6 +590,36 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(orphan.ran.filter((call) => call.command === 'bash')).toEqual([]);
     expect(orphan.out.join('\n')).toContain(
       'sweep (io.github.crewmill.sweep): loaded without plist',
+    );
+
+    // Also leave an orphan loaded recycle agent without a plist untouched, with a non-looping fix.
+    const orphanRecycle = mockWorld();
+    for (const [name, env] of [
+      ['collect', {}],
+      ['watch', {}],
+      ['sweep', { FACTORY_SWEEP: 'on' }],
+      ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
+    ] as const) {
+      const label = `io.github.crewmill.${name}`;
+      writePlist(orphanRecycle.userHome, label, env);
+      orphanRecycle.loaded.add(label);
+    }
+    orphanRecycle.loaded.add('io.github.crewmill.recycle');
+    expect(
+      await runSetup(
+        orphanRecycle.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(orphanRecycle.ran.filter((call) => call.command === 'bash')).toEqual(
+      [],
+    );
+    const orphanRecycleOut = orphanRecycle.out.join('\n');
+    expect(orphanRecycleOut).toContain(
+      `FAILED recycle: inspect io.github.crewmill.recycle and run ${join(SCRIPTS_DIR, 'recycle/install.sh')} dry (or on after owner confirmation, or off to unload)`,
+    );
+    expect(orphanRecycleOut).not.toContain(
+      'FAILED recycle: run crewmill setup --only jobs',
     );
   });
 
