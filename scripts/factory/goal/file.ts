@@ -15,6 +15,7 @@ import { readDesign, type DesignCheck, type DesignReadDeps } from './goal.ts';
 import { MAX_GOAL_MEMBERS } from './close.ts';
 import type { PlanTask } from './plan.ts';
 import {
+  factoryLogin,
   filedMarker,
   readTaskMarker,
   taskMarker,
@@ -144,6 +145,7 @@ function filedIssues(
   store: TaskStore,
   goal: Task,
   since: string | null,
+  login: string,
 ): { byKey: Map<string, Task>; doubles: Task[] } {
   const members = goal.subTasks?.total
     ? store.subTasks(goal, MAX_GOAL_MEMBERS)
@@ -166,6 +168,9 @@ function filedIssues(
   for (const task of [...issues.values()].sort(
     (a, b) => Number(a.id) - Number(b.id),
   )) {
+    // Only the factory's login files a task: anyone may open an issue that
+    // carries a marker.
+    if (task.authorLogin?.toLowerCase() !== login.toLowerCase()) continue;
     const marker = readTaskMarker(task.body);
     if (marker?.goal !== goal.id) continue;
     if (byKey.has(marker.key)) doubles.push(task);
@@ -191,13 +196,14 @@ export function fileGoal(deps: FileDeps, id: string): number {
     const read = readGoal(store, id);
     if ('problem' in read) return fail(read.problem);
     goal = read.goal;
-    records = readRecords(deps.run, store, id);
+    const login = factoryLogin(deps.run);
+    records = readRecords(store, id, login);
     approval = records.approvals.at(-1);
     if (!approval)
       return fail(
         `goal #${id} has no owner approval: the owner approves its design with crewmill goal approve ${id}`,
       );
-    design = readDesign(deps, repo, approval.pull, { merged: true });
+    design = readDesign(deps, repo, approval.pull, { merged: true, login });
     if (design.head !== approval.head)
       return fail(
         `${repo}#${approval.pull} is at ${design.head.slice(0, 8)}, not the ${approval.head.slice(0, 8)} the owner approved: the owner approves the new head with crewmill goal approve ${id}`,
@@ -214,6 +220,7 @@ export function fileGoal(deps: FileDeps, id: string): number {
       Number.isFinite(first)
         ? new Date(first - SINCE_MARGIN_MS).toISOString()
         : null,
+      login,
     );
   } catch (error) {
     return fail((error as Error).message.split('\n')[0]!);

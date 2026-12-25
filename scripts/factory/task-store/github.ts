@@ -79,6 +79,7 @@ interface RestIssue {
   closed_at?: string | null;
   updated_at?: string | null;
   state_reason?: string | null;
+  user?: { login?: unknown } | null;
 }
 
 interface RestComment {
@@ -181,6 +182,9 @@ function toTask(
     ...(item.comments !== undefined ? { commentCount: item.comments } : {}),
     ...(item.closed_at !== undefined ? { closedAt: item.closed_at } : {}),
     ...(item.updated_at !== undefined ? { updatedAt: item.updated_at } : {}),
+    ...(typeof item.user?.login === 'string'
+      ? { authorLogin: item.user.login }
+      : {}),
   };
 }
 

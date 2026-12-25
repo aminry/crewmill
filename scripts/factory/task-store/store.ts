@@ -30,6 +30,8 @@ export interface Task {
   commentCount?: number;
   closedAt?: string | null;
   updatedAt?: string | null;
+  /** The login that opened the task, when the store reports it. */
+  authorLogin?: string;
 }
 
 export interface TaskFilter {

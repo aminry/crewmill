@@ -80,11 +80,11 @@ export function readGoal(
 
 /** A goal's records, read from every comment on its issue that the factory's login posted. */
 export function readRecords(
-  run: Runner,
   store: TaskStore,
   goal: string,
+  login: string,
 ): GoalRecords {
-  return goalRecords(store.comments(goal, { all: true }), factoryLogin(run));
+  return goalRecords(store.comments(goal, { all: true }), login);
 }
 
 interface RestPullItem {
@@ -92,13 +92,41 @@ interface RestPullItem {
   state?: string;
   body?: string | null;
   merged_at?: string | null;
+  user?: { login?: unknown } | null;
+  head?: { repo?: { full_name?: unknown } | null } | null;
 }
 
 /**
- * The open or merged pull requests whose body names the goal on a `Refs:`
- * line, among the most recently updated: the goal's design candidates.
+ * Whether a pull request is the factory's own: opened by its login from a
+ * branch of the repository itself. A fork's, or another account's, could
+ * carry a plan an outsider wrote into the work builders do.
  */
-export function designPulls(run: Runner, repo: string, goal: string): number[] {
+export function factoryPull(
+  pull: Pick<RestPullItem, 'user' | 'head'>,
+  repo: string,
+  login: string,
+): boolean {
+  const author = pull.user?.login;
+  const from = pull.head?.repo?.full_name;
+  return (
+    typeof author === 'string' &&
+    author.toLowerCase() === login.toLowerCase() &&
+    typeof from === 'string' &&
+    from.toLowerCase() === repo.toLowerCase()
+  );
+}
+
+/**
+ * The factory's open or merged pull requests whose body names the goal on a
+ * `Refs:` line, among the most recently updated: the goal's design
+ * candidates.
+ */
+export function designPulls(
+  run: Runner,
+  repo: string,
+  goal: string,
+  login: string,
+): number[] {
   const found: number[] = [];
   for (let page = 1; page <= DESIGN_PAGES; page += 1) {
     const listed = json<RestPullItem[]>(run, 'gh', [
@@ -111,6 +139,7 @@ export function designPulls(run: Runner, repo: string, goal: string): number[] {
       if (
         Number.isSafeInteger(pull?.number) &&
         (pull.state === 'open' || Boolean(pull.merged_at)) &&
+        factoryPull(pull, repo, login) &&
         partialIssues(pull.body).has(Number(goal))
       )
         found.push(pull.number!);
@@ -223,12 +252,13 @@ export function approveGoal(
   try {
     read = readGoal(deps.store, id);
     if ('problem' in read) return fail(read.problem);
+    const login = factoryLogin(deps.run);
     if (named !== null) pull = named;
     else {
-      const found = designPulls(deps.run, repo, id);
+      const found = designPulls(deps.run, repo, id, login);
       if (!found.length)
         return fail(
-          `no open or merged pull request among the ${DESIGN_PAGES * 100} most recently updated names goal #${id} on a Refs line: name its design with --design <number>`,
+          `no open or merged pull request of the factory's login among the ${DESIGN_PAGES * 100} most recently updated names goal #${id} on a Refs line: name its design with --design <number>`,
         );
       if (found.length > 1)
         return fail(
@@ -236,8 +266,8 @@ export function approveGoal(
         );
       pull = found[0]!;
     }
-    design = readDesign(deps, repo, pull, { merged: true });
-    records = readRecords(deps.run, deps.store, id);
+    design = readDesign(deps, repo, pull, { merged: true, login });
+    records = readRecords(deps.store, id, login);
   } catch (error) {
     return fail((error as Error).message.split('\n')[0]!);
   }

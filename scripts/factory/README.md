@@ -838,6 +838,7 @@ The factory's own CI runs the same checks on its `docs/plans/*.md` (`node script
 
 `crewmill goal approve <goal> [--design <pr>] [--dry-run]` approves the goal's design pull request at its current head.
 Without `--design` it takes the one open or merged pull request, among the 300 most recently updated, whose body names the goal on a `Refs:` line, and refuses when there is none or more than one.
+Only the factory's own pull requests count, here and with `--design`: opened by the login `gh` is signed in as, from a branch of the repository itself; a fork's or another account's is refused, since its plan would become the work builders do.
 It reads the design at its head again, with the same checks as `crewmill goal check`, rather than trusting the status, since anyone with write access can post one; a plan with an error is not approved.
 A merged design is read at its head, so the owner can approve before or after it lands.
 
@@ -863,6 +864,7 @@ Only the owner's shell or the current lead session runs it.
   It notes a wave that `task.startWaves` does not list, since no builder starts on such an issue.
 - Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those is closed as completed.
 - Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
+  Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
   A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
 - Once every task is filed, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
   A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.

@@ -43,7 +43,6 @@ const FILED = new RegExp(
 );
 const TASK = new RegExp(
   `^<!-- crewmill-goal-task: v1 goal=(${NUMBER}) key=(${KEY}) -->$`,
-  'm',
 );
 
 export function approvalMarker(approval: Approval): string {
@@ -82,11 +81,14 @@ export function taskMarker(goal: string, key: string): string {
   return `<!-- crewmill-goal-task: v1 goal=${goal} key=${key} -->`;
 }
 
-/** The goal and key a task issue's body names, or null. */
+/**
+ * The goal and key a task issue's body names on its first line, or null: a
+ * body that quotes another task's marker further down is not that task.
+ */
 export function readTaskMarker(
   body: string | null | undefined,
 ): { goal: string; key: string } | null {
-  const match = TASK.exec((body ?? '').replace(/\r\n?/g, '\n'));
+  const match = TASK.exec((body ?? '').split(/\r?\n/, 1)[0]!);
   return match ? { goal: match[1]!, key: match[2]! } : null;
 }
 

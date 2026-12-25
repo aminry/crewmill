@@ -287,8 +287,9 @@ export interface DesignCheck {
 interface RestPull {
   state?: string;
   body?: string | null;
-  head?: { sha?: string };
+  head?: { sha?: string; repo?: { full_name?: unknown } | null };
   merged_at?: string | null;
+  user?: { login?: unknown } | null;
 }
 
 /** What `readDesign` reads a design with: the store, the runner and the project's roles. */
@@ -305,7 +306,7 @@ export function readDesign(
   deps: DesignReadDeps,
   repo: string,
   number: number,
-  options: { merged?: boolean } = {},
+  options: { merged?: boolean; login?: string } = {},
 ): DesignCheck {
   const pull = json<RestPull>(deps.run, 'gh', [
     'api',
@@ -314,6 +315,23 @@ export function readDesign(
   const head = pull.head?.sha ?? '';
   if (!/^[0-9a-f]{40}$/.test(head))
     throw new Error(`${repo}#${number} has no readable head`);
+  // Approving and filing take only the factory's own design: an outsider's
+  // plan would become the work builders do.
+  if (options.login !== undefined) {
+    const author = typeof pull.user?.login === 'string' ? pull.user.login : '';
+    const from =
+      typeof pull.head?.repo?.full_name === 'string'
+        ? pull.head.repo.full_name
+        : '';
+    if (from.toLowerCase() !== repo.toLowerCase())
+      throw new Error(
+        `${repo}#${number} comes from ${from ? `the fork ${from}` : 'a branch outside the repository'}: a design is a branch of ${repo}`,
+      );
+    if (author.toLowerCase() !== options.login.toLowerCase())
+      throw new Error(
+        `${repo}#${number} was opened by ${author || 'an unknown account'}, not the factory's login ${options.login}`,
+      );
+  }
   const merged = pull.state === 'closed' && Boolean(pull.merged_at);
   if (pull.state !== 'open' && !(options.merged && merged))
     throw new Error(

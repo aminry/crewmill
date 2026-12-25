@@ -111,6 +111,8 @@ interface Issue {
   state_reason: string | null;
   parent: number | null;
   updated: string;
+  /** Who opened it; the factory's login when absent. */
+  author?: string;
 }
 
 interface Comment {
@@ -129,6 +131,9 @@ interface Pull {
   head: string;
   /** The plan text at each head. */
   plans: Map<string, string>;
+  /** Who opened it, and the repository its head is in; the factory's when absent. */
+  author?: string;
+  from?: string;
 }
 
 const ok = (data: unknown) => ({
@@ -176,6 +181,7 @@ function github() {
       state_reason: issue.state_reason,
       repository_url: REPO_URL,
       updated_at: issue.updated,
+      user: { login: issue.author ?? LOGIN },
       ...(issue.parent
         ? { parent_issue_url: `${REPO_URL}/issues/${issue.parent}` }
         : {}),
@@ -313,6 +319,8 @@ function github() {
               state: pull.state,
               merged_at: pull.merged_at,
               body: pull.body,
+              user: { login: pull.author ?? LOGIN },
+              head: { repo: { full_name: pull.from ?? REPO } },
             })),
       );
     }
@@ -324,7 +332,8 @@ function github() {
         state: pull.state,
         merged_at: pull.merged_at,
         body: pull.body,
-        head: { sha: pull.head },
+        head: { sha: pull.head, repo: { full_name: pull.from ?? REPO } },
+        user: { login: pull.author ?? LOGIN },
       });
     }
     match = /^repos\/[^/]+\/[^/]+\/pulls\/(\d+)\/files\?per_page=100$/.exec(
@@ -446,6 +455,10 @@ describe('the records', () => {
       key: 'read-model',
     });
     expect(readTaskMarker('no marker')).toBeNull();
+    // A body quoting another task's marker below its first line is not that task.
+    expect(
+      readTaskMarker(`Quoted:\n${taskMarker('41', 'read-model')}`),
+    ).toBeNull();
   });
 
   test("only the factory's login counts, and the newest filed record wins", () => {
@@ -618,8 +631,54 @@ describe('crewmill goal approve', () => {
     a.out.length = 0;
     expect(approveGoal(a.deps, GOAL, null)).toBe(1);
     expect(a.out[0]).toBe(
-      'crewmill goal approve: no open or merged pull request among the 300 most recently updated names goal #41 on a Refs line: name its design with --design <number>',
+      "crewmill goal approve: no open or merged pull request of the factory's login among the 300 most recently updated names goal #41 on a Refs line: name its design with --design <number>",
     );
+  });
+
+  test("only the factory's own design is approved: not a fork's, nor another account's", () => {
+    const a = approving();
+    // An outsider's fork pull request that names the goal and checks.
+    a.world.pulls.set(8, {
+      number: 8,
+      state: 'open',
+      merged_at: null,
+      body: 'Refs: issue 41',
+      head: NEXT_HEAD,
+      plans: new Map([[NEXT_HEAD, PLAN]]),
+      author: 'outsider',
+      from: 'outsider/shop',
+    });
+    a.world.pulls.set(9, {
+      number: 9,
+      state: 'open',
+      merged_at: null,
+      body: 'Refs: issue 41',
+      head: NEXT_HEAD,
+      plans: new Map([[NEXT_HEAD, PLAN]]),
+      author: 'outsider',
+    });
+    // Discovery passes over both and takes the factory's design.
+    expect(approveGoal({ ...a.deps, dryRun: true }, GOAL, null)).toBe(0);
+    expect(a.out[0]).toContain(`planned in ${REPO}#7 at aaaaaaaa`);
+    // Named, each is refused, and nothing is recorded.
+    a.out.length = 0;
+    expect(approveGoal(a.deps, GOAL, 8)).toBe(1);
+    expect(a.out).toEqual([
+      `crewmill goal approve: ${REPO}#8 comes from the fork outsider/shop: a design is a branch of ${REPO}`,
+    ]);
+    a.out.length = 0;
+    expect(approveGoal(a.deps, GOAL, 9)).toBe(1);
+    expect(a.out).toEqual([
+      `crewmill goal approve: ${REPO}#9 was opened by outsider, not the factory's login ${LOGIN}`,
+    ]);
+    // With only the outsiders' left, discovery finds no design.
+    a.world.pulls.delete(PULL);
+    a.out.length = 0;
+    expect(approveGoal(a.deps, GOAL, null)).toBe(1);
+    expect(a.out[0]).toMatch(
+      /^crewmill goal approve: no open or merged pull request of the factory's login/,
+    );
+    expect(goalComments(a)).toEqual([]);
   });
 
   test('a design that does not check, another goal, or a closed one is not approved', () => {
@@ -739,6 +798,54 @@ describe('crewmill goal file', () => {
     expect(f.file()).toBe(1);
     expect(f.out[0]).toMatch(/has no owner approval/);
     expect(gh.world.creates).toBe(0);
+  });
+
+  test("an issue another account opened with a task's marker is not the filed task", () => {
+    const gh = github();
+    approve(gh);
+    // An outsider opens an issue with a valid marker before the run.
+    gh.world.issues.set(42, {
+      number: 42,
+      id: 9042,
+      title: 'Read the settings through one module',
+      body: `${taskMarker('41', 'read-model')}\nAnything.`,
+      labels: [],
+      state: 'open',
+      state_reason: null,
+      parent: null,
+      updated: gh.world.tick(),
+      author: 'outsider',
+    });
+    gh.world.next = 43;
+    const f = filing(gh);
+    expect(f.file()).toBe(0);
+    expect(gh.world.creates).toBe(3);
+    expect(
+      filedTasks(gh)
+        .filter((issue) => readTaskMarker(issue.body)!.key === 'read-model')
+        .map((issue) => issue.number),
+    ).toEqual([42, 43]);
+    // Not attached, not closed, not named in the record or a Depends on line.
+    expect(gh.world.issues.get(42)).toMatchObject({
+      parent: null,
+      state: 'open',
+    });
+    expect(gh.world.issues.get(43)!.parent).toBe(41);
+    expect(readFiled(goalComments(gh).at(-1)!.body)?.issues).toEqual([
+      '44',
+      '43',
+      '45',
+    ]);
+    expect(issueBodyDependencies(gh.world.issues.get(44)!.body)).toEqual([
+      '43',
+    ]);
+    // A second run still files nothing and leaves the outsider's issue alone.
+    const again = filing(gh);
+    expect(again.file()).toBe(0);
+    expect(again.out.at(-1)).toBe(
+      'nothing to file: every task of goal #41 is filed',
+    );
+    expect(gh.world.issues.get(42)!.state).toBe('open');
   });
 
   test('shows what it would file first, and files nothing without --yes', () => {
