@@ -972,6 +972,32 @@ The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (
 Its `start` runs `paseo run --no-wait` from a `SessionSpec` (the title, entry and workspace flags as recycle's `runArgs` gives them, then the labels, the environment, `--json` and the prompt last) and returns the session ID, and its `workspace.create` opens a local workspace with recycle's `workspaceArgs` flags; the other write operations (`send`, `archive`, `resume`, worktree workspaces and workspace archive) follow in the next step.
 A boundary test in `test/runtime.test.ts` checks that no factory module outside `runtime/paseo.ts` invokes read-only `paseo` commands directly.
 
+### The standalone runtime (`runtime/standalone/`)
+
+The standalone runtime runs provider CLIs directly, with Claude Code as its first adapter (`claude.ts`); `createStandaloneRuntime` builds it on an installation home.
+`createRuntime` does not choose it yet, so the factory's jobs still fail closed on an installation set to `standalone` until reviews, builders and the lead run on it.
+Everything it knows is in the installation home:
+
+| Path                                 | What it holds                                                                                                                                                                                                                       |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessions/<id>.json`                 | The session record: role, labels, entry, folder, environment, the provider's session ID and whether the CLI has recorded it, status (`starting`, `running`, `idle`, `failed`, `archived`), cost, the running turn and the last one. |
+| `sessions/<id>.log`                  | One line per event: messages delivered, turns started and ended with their outcome and cost, the assistant's text, signals sent, workspaces removed or kept.                                                                        |
+| `sessions/<id>/inbox/`               | Messages waiting for the next turn, one file each.                                                                                                                                                                                  |
+| `sessions/<id>/turns/<n>/`           | A turn's messages, its prompt, and the CLI's stream-json output and standard error.                                                                                                                                                 |
+| `sessions/<id>/mcp.json`             | The role's MCP servers, written before each turn.                                                                                                                                                                                   |
+| `workspaces/<id>.json`, `worktrees/` | Workspaces: a local folder, or a worktree added with `git worktree add -b <branch>`.                                                                                                                                                |
+| `runtime-roles.json`                 | Each role's MCP servers, allowed and denied tools and turn limit (`turnMinutes`, default 240), a `default` entry, and `maxTurns` (default 4).                                                                                       |
+
+- `start` writes the record and the first prompt; `send` adds a message with `queue`, `steer` or `interrupt`; `resume` adds a prompt (or "Continue where you left off.") and clears `failed`.
+- The supervisor (`supervisor.ts`, run by `supervisor-main.ts`) starts a turn when a session has waiting messages and no turn runs, with `steer` and `interrupt` messages first, up to `maxTurns` turns at once.
+- A Claude Code turn is `claude -p --output-format stream-json --verbose` with `--session-id` on the first turn and `--resume` after it, the entry's `--model`, `--effort` and `--permission-mode`, `--strict-mcp-config --mcp-config <mcp.json>`, the role's `--allowed-tools` and `--disallowed-tools`, and the prompt on standard input.
+- A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
+- A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds; the interrupt goes in the next turn.
+- A turn that ends without a result (the Mac stopped) hands its messages back to the inbox once, with a note that they may repeat; a turn that fails marks the session `failed` with the CLI's error.
+- A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
+- `archive` needs `force` while a turn runs; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session uses it, and otherwise stays, with the reason in the record's `workspaceKept`; archiving again tries again.
+- `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.
+
 ## Installing
 
 Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the launchd agent and the wrappers and keeps the log.

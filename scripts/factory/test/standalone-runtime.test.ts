@@ -47,6 +47,8 @@ import {
 //   SLEEP  starts a grandchild `sleep` in its group (pid in $FAKE_STATE/grandchild) and waits
 //   SLOW   answers after 1.5 s
 //   FAIL   answers with an error result
+//   STUBBORN  ignores SIGTERM and starts a `sleep` in a group of its own, as
+//          Claude Code runs its Bash tool (pid in $FAKE_STATE/grandchild)
 //   CRASH  exits 3 without a result
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -77,7 +79,12 @@ if (prompt.includes('FAIL')) {
   out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: 0.002, result: 'API Error: overloaded' });
   process.exit(1);
 }
-if (prompt.includes('SLEEP')) {
+if (prompt.includes('STUBBORN')) {
+  process.on('SIGTERM', () => {});
+  const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
+  fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('SLEEP')) {
   const child = spawn('sleep', ['300'], { stdio: 'ignore' });
   fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
   setInterval(() => {}, 1000);
@@ -274,6 +281,27 @@ describe('the standalone runtime', () => {
     expect(t.lines).toEqual([]);
   });
 
+  test('a supervisor runs on a home with no session yet, and picks up the first one', async () => {
+    const t = setup();
+    const controller = new AbortController();
+    const running = t
+      .supervisor()
+      .run({ intervalMs: 50, signal: controller.signal });
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id;
+    const deadline = Date.now() + 20_000;
+    while (t.store.read(id).status !== 'idle' && Date.now() < deadline)
+      await sleep(50);
+    controller.abort();
+    await running;
+    expect(t.store.read(id).status).toBe('idle');
+    expect(t.lines).toEqual([]);
+  });
+
   test('a turn running while the supervisor restarts is picked up and ended by the next one', async () => {
     const t = setup();
     const id = t.runtime().start({
@@ -335,6 +363,37 @@ describe('the standalone runtime', () => {
       /turn 1 interrupted/,
     );
     expect(t.lines).toEqual([]);
+  });
+
+  test('a CLI that ignores SIGTERM gets SIGKILL after the grace period, and so do its tools in their own groups', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'STUBBORN',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    const { pid } = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'grandchild'), 'utf8'));
+    const group = (of: number) =>
+      spawnSync('ps', ['-o', 'pgid=', '-p', String(of)], {
+        encoding: 'utf8',
+      }).stdout.trim();
+    expect(group(tool)).not.toBe(group(pid));
+    runtime.send(id, 'stop', 'interrupt');
+    supervisor.tick();
+    await sleep(100);
+    // SIGTERM is ignored: the turn still runs inside its grace period.
+    expect(alive(pid)).toBe(true);
+    await until(supervisor, () => t.store.read(id).turns === 2);
+    expect(alive(pid)).toBe(false);
+    expect(alive(tool)).toBe(false);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1: SIGKILL to its process group and the processes below it/,
+    );
   });
 
   test('queue and steer wait for the turn to end; steer is delivered first', async () => {
@@ -484,6 +543,27 @@ describe('the standalone runtime', () => {
     expect(t.lines.join('\n')).toMatch(/MCP server x needs a command or a url/);
     expect(t.lines).toHaveLength(1);
     expect(t.readCalls()).toHaveLength(1);
+  });
+
+  test('a turn the adapter refuses leaves its messages in the inbox', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'keep me',
+    }).id;
+    t.store.update(id, (record) => ({
+      ...record,
+      entry: { ...record.entry, thinking: 'huge' },
+    }));
+    t.supervisor().tick();
+    expect(t.lines.join('\n')).toMatch(/no effort "huge"/);
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'keep me',
+    ]);
+    expect(t.store.turnNumbers(id)).toEqual([]);
+    expect(t.readCalls()).toEqual([]);
   });
 
   test('a failing turn marks the session failed with the CLI’s error, and resume clears it', async () => {
@@ -762,6 +842,34 @@ describe('standalone workspaces', () => {
 });
 
 describe('the Claude Code adapter and the store', () => {
+  test('the runtime and the supervisor load with no project checkout', () => {
+    // The supervisor serves the whole installation: it runs with only FACTORY_HOME.
+    const t = setup();
+    const modules = ['runtime.ts', 'supervisor.ts', 'workspaces.ts'].map(
+      (name) =>
+        new URL(`../runtime/standalone/${name}`, import.meta.url).pathname,
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        modules
+          .map((path) => `await import(${JSON.stringify(path)});`)
+          .join(''),
+      ],
+      {
+        cwd: t.work,
+        env: { PATH: process.env.PATH, HOME: t.root, FACTORY_HOME: t.home },
+        encoding: 'utf8',
+        timeout: 30_000,
+      },
+    );
+    expect([result.status, result.stderr]).toEqual([0, '']);
+  });
+
   test('maps entries to flags and refuses what Claude Code cannot run', () => {
     const base = {
       providerSessionId: '11111111-2222-4333-8444-555555555555',

@@ -10,8 +10,9 @@
 // - A session runs one turn at a time, and the installation runs at most the
 //   roles file's `maxTurns` at once.
 // - A turn that passes its role's time limit, or that an `interrupt` message
-//   is waiting behind, gets SIGTERM on its whole group, then SIGKILL after a
-//   grace period. The interrupt message goes in the next turn.
+//   is waiting behind, gets SIGTERM on its whole group and every process
+//   below its CLI (a CLI may give its tools groups of their own), then SIGKILL
+//   after a grace period. The interrupt message goes in the next turn.
 // - Everything the supervisor knows is in the session records: a supervisor
 //   that restarts finds each running turn by its pid (checked against its
 //   command line, so a reused pid is never taken for it), waits for it, and
@@ -92,6 +93,51 @@ export function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
   }
 }
 
+/** Every process below `pid`, by parent pid, as `ps` lists them now. */
+export function descendants(pid: number): number[] {
+  let table: string;
+  try {
+    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return [];
+  }
+  const children = new Map<number, number[]>();
+  for (const line of table.split('\n')) {
+    const [child, parent] = line.trim().split(/\s+/).map(Number);
+    if (!child || !parent) continue;
+    children.set(parent, [...(children.get(parent) ?? []), child]);
+  }
+  const found: number[] = [];
+  const queue = [...(children.get(pid) ?? [])];
+  while (queue.length) {
+    const next = queue.shift()!;
+    if (found.includes(next)) continue;
+    found.push(next);
+    queue.push(...(children.get(next) ?? []));
+  }
+  return found;
+}
+
+/**
+ * Signal a running turn: its CLI's process group, and every process below the
+ * CLI, since a CLI may run its tools in groups of their own (Claude Code does).
+ * Call it only for a CLI just checked to be the turn's own.
+ */
+export function signalTurn(pid: number, signal: NodeJS.Signals): void {
+  const below = descendants(pid);
+  signalGroup(pid, signal);
+  for (const child of below)
+    try {
+      process.kill(child, signal);
+    } catch {
+      // Gone already, or no longer ours to signal.
+    }
+}
+
 function exists(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -139,6 +185,8 @@ export class Supervisor {
    * may belong to another process by now.
    */
   private readonly seen = new Set<number>();
+  /** The turn pids already sent SIGKILL, so it is sent and logged once. */
+  private readonly killed = new Set<number>();
   /** The roles file's last error, so it is said once. */
   private rolesError: string | undefined;
 
@@ -218,6 +266,8 @@ export class Supervisor {
       stopWhen?: () => boolean;
     } = {},
   ): Promise<void> {
+    // A new installation's home has no sessions folder until its first start.
+    this.store.ensureRoot();
     const release = takeLock(join(this.store.root, '.supervisor.lock'), {
       timeoutMs: 15_000,
     });
@@ -256,10 +306,10 @@ export class Supervisor {
     why: NonNullable<ActiveTurn['stopping']>['why'],
   ): SessionRecord {
     const turn = record.turn!;
-    signalGroup(turn.pid, 'SIGTERM');
+    signalTurn(turn.pid, 'SIGTERM');
     this.store.log(
       record.id,
-      `turn ${turn.n}: ${why}, SIGTERM to its process group`,
+      `turn ${turn.n}: ${why}, SIGTERM to its process group and the processes below it`,
     );
     return this.store.update(record.id, (current) =>
       current.turn?.n === turn.n
@@ -281,11 +331,15 @@ export class Supervisor {
     this.seen.add(turn.pid);
     const now = this.now().getTime();
     if (turn.stopping) {
-      if (now - Date.parse(turn.stopping.at) >= this.stopGraceMs) {
-        signalGroup(turn.pid, 'SIGKILL');
+      if (
+        now - Date.parse(turn.stopping.at) >= this.stopGraceMs &&
+        !this.killed.has(turn.pid)
+      ) {
+        this.killed.add(turn.pid);
+        signalTurn(turn.pid, 'SIGKILL');
         this.store.log(
           record.id,
-          `turn ${turn.n}: SIGKILL to its process group`,
+          `turn ${turn.n}: SIGKILL to its process group and the processes below it`,
         );
       }
       return record;
@@ -308,6 +362,7 @@ export class Supervisor {
     // Whatever the CLI started and left behind goes with it, when this
     // supervisor saw the CLI itself (so the group is still the turn's).
     if (this.seen.delete(turn.pid)) signalGroup(turn.pid, 'SIGKILL');
+    this.killed.delete(turn.pid);
     const folder = this.store.turnPath(record.id, turn.n);
     const adapter = this.adapters[record.entry.provider];
     const reading = adapter?.readOutput(
@@ -403,14 +458,9 @@ export class Supervisor {
       return false;
     }
     const n = record.turns + 1;
-    const messages = this.store.claim(record.id, n);
-    if (!messages.length) return false;
     const role = roleConfig(roles, record.role);
-    const folder = this.store.turnPath(record.id, n);
     const mcpConfigPath = this.store.mcpConfigPath(record.id);
-    writeWhole(mcpConfigPath, mcpConfigText(role));
-    const prompt = turnPrompt(messages);
-    writeWhole(join(folder, 'prompt.txt'), prompt);
+    // Everything that can refuse comes before the messages leave the inbox.
     const args = adapter.turnArgs({
       providerSessionId: record.provider.sessionId,
       resume: record.provider.started,
@@ -419,6 +469,11 @@ export class Supervisor {
       mcpConfigPath,
       role,
     });
+    writeWhole(mcpConfigPath, mcpConfigText(role));
+    const messages = this.store.claim(record.id, n);
+    if (!messages.length) return false;
+    const folder = this.store.turnPath(record.id, n);
+    writeWhole(join(folder, 'prompt.txt'), turnPrompt(messages));
     const input = openSync(join(folder, 'prompt.txt'), 'r');
     const output = openSync(join(folder, 'output.jsonl'), 'a', 0o600);
     const errors = openSync(join(folder, 'stderr.log'), 'a', 0o600);

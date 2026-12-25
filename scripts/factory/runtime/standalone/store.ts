@@ -25,7 +25,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { withLock } from '../../lock.ts';
-import { refuseRealFactoryHome } from '../../log.ts';
+import { refuseRealSettings } from '../../installation-registry.ts';
 import {
   RuntimeError,
   type SendBehavior,
@@ -220,7 +220,7 @@ export function createSessionStore(options: SessionStoreOptions) {
   const env = options.env ?? process.env;
   const now = options.now ?? (() => new Date());
   const root = join(home, 'sessions');
-  refuseRealFactoryHome(root, env);
+  refuseRealSettings(root, env);
 
   const recordPath = (id: string) => join(root, `${requireId(id)}.json`);
   const folder = (id: string) => join(root, requireId(id));
@@ -237,6 +237,7 @@ export function createSessionStore(options: SessionStoreOptions) {
   const store = {
     root,
     now,
+    ensureRoot,
     folder,
     turnPath,
     mcpConfigPath: (id: string) => join(folder(id), 'mcp.json'),

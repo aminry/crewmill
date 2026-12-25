@@ -28,7 +28,7 @@ import {
   readClaudeOutput,
   type ProviderAdapter,
 } from './claude.ts';
-import { processCommand, signalGroup } from './supervisor.ts';
+import { processCommand, signalTurn } from './supervisor.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { createWorkspaceStore } from './workspaces.ts';
 
@@ -300,7 +300,7 @@ export function createStandaloneRuntime(
             );
           // Only the turn's own CLI: a pid in a record may be another process by now.
           if (commandOf(record.turn.pid).includes(record.provider.sessionId))
-            signalGroup(record.turn.pid, 'SIGTERM');
+            signalTurn(record.turn.pid, 'SIGTERM');
         }
         const at = now().toISOString();
         sessions.update(id, (current) => ({

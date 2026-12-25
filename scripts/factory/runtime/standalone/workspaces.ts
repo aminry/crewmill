@@ -15,7 +15,7 @@ import {
   statSync,
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { refuseRealFactoryHome } from '../../log.ts';
+import { refuseRealSettings } from '../../installation-registry.ts';
 import type { Runner } from '../../runner.ts';
 import {
   RuntimeError,
@@ -78,7 +78,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
   const now = options.now ?? (() => new Date());
   const records = join(home, 'workspaces');
   const worktrees = join(home, 'worktrees');
-  refuseRealFactoryHome(records, options.env ?? process.env);
+  refuseRealSettings(records, options.env ?? process.env);
   const recordPath = (id: string) => {
     if (!WORKSPACE_ID.test(id))
       fail(`not a standalone workspace ID: ${JSON.stringify(id)}`);
