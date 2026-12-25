@@ -167,6 +167,8 @@ interface World {
   testOutput?: string;
   /** The commit a fetched `/head` ref is at, in place of HEAD. */
   headOf?: (ref: string) => string;
+  /** What `gh api repos/<repo>/pulls/<n>` says of a pull request now, as `<state> <head>`. */
+  pullNow?: Record<number, string>;
   /** Called as `pnpm test:contract` runs, with the factory ref: its exit code, in place of `testCode`. */
   onTest?: (ref: string) => number | undefined;
 }
@@ -227,6 +229,9 @@ const run: Runner = (command, args, options) => {
     return { code: 1, stdout: '', stderr: 'HTTP 502' };
   if (command === 'gh' && args[0] === 'api' && comments)
     return ok(JSON.stringify([world.comments?.[Number(comments[1])] ?? []]));
+  const one = /^repos\/owner\/factory\/pulls\/(\d+)$/.exec(args[1] ?? '');
+  if (command === 'gh' && args[0] === 'api' && one && world.pullNow)
+    return ok(`${world.pullNow[Number(one[1])] ?? ''}\n`);
   if (command === 'gh' && args[0] === 'api' && args.includes('--paginate')) {
     const number = Number(/pulls\/(\d+)\/files/.exec(args.join(' '))?.[1]);
     return ok((world.files[number] ?? ['scripts/factory/x.ts']).join('\n'));
@@ -824,7 +829,7 @@ describe('a pass', () => {
         judgedAt.set(29 + parseInt(head[0]!, 16), clock);
       return run(command, args, options);
     };
-    const queuePass = (turnWaitMs?: number) => {
+    const queuePass = (turnWaitMs?: number, against = targets) => {
       const lines: string[] = [];
       contractRuns({
         run: timed,
@@ -833,7 +838,7 @@ describe('a pass', () => {
         repo: REPO,
         base: 'main',
         url: `https://github.com/${REPO}.git`,
-        targets,
+        targets: against,
         write: true,
         now: () => new Date(clock),
         out: (line) => lines.push(line),
@@ -845,10 +850,10 @@ describe('a pass', () => {
       return lines;
     };
     /** A tick a minute, as the job runs, until every draft has a result. */
-    const ticks = (count: number) => {
+    const ticks = (count: number, against = targets) => {
       const lines: string[] = [];
       for (let tick = 0; tick < 20; tick += 1) {
-        lines.push(...queuePass());
+        lines.push(...queuePass(undefined, against));
         clock += MINUTE;
         const state = readContractState(root, 'queue');
         if (
@@ -961,10 +966,8 @@ describe('a pass', () => {
       );
     });
 
-    test('a starved run whose length the state does not hold as a number runs again as before', () => {
-      switchOn();
-      world.pulls = drafts(1);
-      host(MINUTE, () => 0);
+    /** The lane's state with draft 30's head planned at `at`, maybe after a starved run. */
+    const planned = (at: number, lastStarved?: { ms: unknown }) => {
       const context = 'Contract: project 1';
       writeFileSync(
         join(root, stateFile('queue')),
@@ -979,15 +982,151 @@ describe('a pass', () => {
               ).pairs,
               contexts: [context],
               results: {},
-              starved: { [context]: 1 },
-              lastStarved: {
-                [context]: { result: { state: 'failed', at: '' }, ms: 'x' },
-              },
-              at: new Date(OPENED).toISOString(),
+              ...(lastStarved
+                ? {
+                    starved: { [context]: 1 },
+                    lastStarved: {
+                      [context]: {
+                        result: { state: 'failed', at: '', log: 'starved.log' },
+                        ...lastStarved,
+                      },
+                    },
+                  }
+                : {}),
+              at: new Date(at).toISOString(),
             },
           },
         }),
       );
+    };
+
+    test("a draft with a failed suite runs none of its other projects' suites, so its Contract runs failure comes before its timeout", () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(10 * MINUTE, () => 1);
+      const two: ContractTarget[] = [
+        ...targets,
+        {
+          context: 'Contract: project 2',
+          repo: 'owner/other-project',
+          url: 'https://github.com/owner/other-project.git',
+        },
+      ];
+      // The first starved run ends 8 minutes before the timeout: no rerun of
+      // it and a first run of the other project fit.
+      clock = deadlineOf(30) - 18 * MINUTE;
+      queuePass(undefined, two);
+      expect(runs).toHaveLength(1);
+      expect(judgedAt.get(30)).toBe(deadlineOf(30) - 8 * MINUTE);
+      expect(resultOf(30)).toMatchObject({ state: 'failed' });
+      const record = readContractState(root, 'queue').heads[sha('1')]!;
+      expect(record.results['Contract: project 2']).toBeUndefined();
+      expect(
+        contractProblem(readContractState(root, 'queue'), sha('1')),
+      ).toEqual({
+        problem: 'Contract: project 1 failed on 11111111',
+        awaiting: false,
+      });
+      // Nor does a later pass run it.
+      clock += MINUTE;
+      queuePass(undefined, two);
+      expect(runs).toHaveLength(1);
+    });
+
+    test('an at-once rerun is not stopped by the pass budget, which its slack already bounds', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(11 * MINUTE, () => 1);
+      clock = OPENED + MINUTE;
+      const lines = queuePass();
+      // The third run starts 22 minutes into the pass.
+      expect(runs.map(({ from }) => (from - OPENED) / MINUTE)).toEqual([
+        1, 12, 23,
+      ]);
+      expect(lines).not.toContain(
+        'contract-runs: the pass is out of time; the next one goes on',
+      );
+      expect(resultOf(30)!.reason).toBe(
+        `the contract tests failed while the host starved them, in ${STARVED_RERUNS + 1} runs`,
+      );
+    });
+
+    test('a draft Mergify closed or rebuilt since the list was read does not run again, and is not judged', () => {
+      for (const now of [`closed ${sha('1')}`, `open ${sha('9')}`]) {
+        root = testTempDir('contract-runs-');
+        scratch = join(root, 'scratch');
+        mkdirSync(scratch);
+        world = { pulls: drafts(1), files: {}, calls: [], testCode: 0 };
+        switchOn();
+        host(10 * MINUTE, () => 1);
+        world.pullNow = { 30: now };
+        const lines = queuePass();
+        expect(runs).toHaveLength(1);
+        expect(resultOf(30)).toBeUndefined();
+        expect(lines).toContain(
+          'contract-runs: queue:30 at 11111111: no longer open at this head, so Contract: project 1 does not run again',
+        );
+      }
+      // Still open at its head: it runs again.
+      world.pullNow = { 30: `open ${sha('1')}` };
+      runs = [];
+      clock += MINUTE;
+      queuePass();
+      expect(runs.length).toBeGreaterThan(0);
+    });
+
+    test('a draft GitHub gives no opening time for times out from when the lane first planned its head', () => {
+      switchOn();
+      world.pulls = drafts(1).map((one) =>
+        one.number === 30 ? { ...one, createdAt: '' } : one,
+      );
+      host(12 * MINUTE, () => 1);
+      // Planned 50 minutes before the run: its timeout is 10 minutes after.
+      planned(clock - 50 * MINUTE);
+      queuePass();
+      expect(runs).toHaveLength(1);
+      expect(resultOf(30)!.reason).toBe(
+        "the contract tests failed while the host starved them, in 1 run, with no time left for another before the merge queue's check timeout",
+      );
+
+      // Planned now: a full timeout ahead, so it runs again.
+      root = testTempDir('contract-runs-');
+      scratch = join(root, 'scratch');
+      mkdirSync(scratch);
+      world.calls = [];
+      switchOn();
+      host(12 * MINUTE, () => 1);
+      queuePass();
+      expect(runs).toHaveLength(STARVED_RERUNS + 1);
+    });
+
+    test('a held draft behind, which runs nothing, does not stop a rerun', () => {
+      switchOn();
+      world.pulls = drafts(2).map((one) =>
+        // Draft 31 holds a fork's pull request nobody released, and opened
+        // so early that it would leave the front draft no rerun.
+        one.number === 8
+          ? { ...one, isCrossRepository: true }
+          : one.number === 31
+            ? {
+                ...one,
+                createdAt: new Date(OPENED - 25 * MINUTE).toISOString(),
+              }
+            : one,
+      );
+      host(12 * MINUTE, () => 1);
+      queuePass();
+      expect(runs.map(({ draft }) => draft)).toEqual([30, 30, 30]);
+      expect(
+        readContractState(root, 'queue').heads[sha('2')]!.held,
+      ).toBeTruthy();
+    });
+
+    test('a starved run whose length the state does not hold as a number runs again as before', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(MINUTE, () => 0);
+      planned(OPENED, { ms: 'x' });
       queuePass();
       expect(runs).toHaveLength(1);
       expect(resultOf(30)).toMatchObject({ state: 'passed' });
@@ -998,31 +1137,7 @@ describe('a pass', () => {
       world.pulls = drafts(1);
       host(10 * MINUTE, () => 1);
       const context = 'Contract: project 1';
-      writeFileSync(
-        join(root, stateFile('queue')),
-        JSON.stringify({
-          version: 1,
-          heads: {
-            [sha('1')]: {
-              subject: 'queue:30',
-              pairs: batchPlan(
-                [{ number: 7, body: '', isCrossRepository: false }],
-                targets,
-              ).pairs,
-              contexts: [context],
-              results: {},
-              starved: { [context]: 1 },
-              lastStarved: {
-                [context]: {
-                  result: { state: 'failed', at: '', log: 'starved.log' },
-                  ms: 10 * MINUTE,
-                },
-              },
-              at: new Date(OPENED).toISOString(),
-            },
-          },
-        }),
-      );
+      planned(OPENED, { ms: 10 * MINUTE });
       // Two seconds left once the rerun and the margin are kept free.
       clock = deadlineOf(30) - QUEUE_TIMEOUT_MARGIN_MS - 10 * MINUTE - 2_000;
       const release = takeLock(join(root, TURN_LOCK), {

@@ -128,11 +128,12 @@ So a suite that fails while the host ran work at a third of its speed or slower 
 A failure on a host that ran it at its own pace is judged at once, and a head the host starves on every run is judged failed on its third, with the starving in its reason, so a lasting shortage of capacity still shows as a failure.
 A queue draft's reruns must also fit inside the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`, `QUEUE_CHECKS_TIMEOUT_MS`), counted from when the draft opened: Mergify takes out a draft still pending then, with no reason anyone can act on (issue 172).
 So the queue lane runs the drafts in queue order, lowest number first, since the front draft's timeout comes first and the drafts behind it hold its pull requests and cannot land before it.
-A draft the host starved runs again at once, before the lane moves on, so a pulls run cannot take the turn between two ticks.
+A draft the host starved runs again at once, before the lane moves on and whatever the pass budget, so a pulls run cannot take the turn between two ticks; it first asks GitHub whether the draft is still open at that head, and one Mergify closed or rebuilt meanwhile does not run again.
 A rerun starts only while it leaves time over (`rerunSlack`), taking each run to last as long as the starved run did: the draft's own runs still owed must end 5 minutes before its timeout, and so must those of each listed draft behind it that would end in time without the rerun, so one draft's reruns never push another past its timeout.
 The rerun waits for its turn no longer than that time over.
 When no rerun fits, the suite is judged failed on its last starved run, with the starving and the timeout in its reason, before Mergify's timeout would take the draft out silently.
 A first run always runs, since there is nothing yet to judge.
+A draft with a failed suite runs none of its other projects' suites, since it cannot land: they would only hold back its `Contract runs` failure, maybe past its timeout, and take the turn from the drafts behind it.
 
 Each lane runs each other enabled project of the installation, in the registry's order, once per head:
 

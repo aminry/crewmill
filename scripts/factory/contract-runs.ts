@@ -154,9 +154,9 @@ export interface HeadRecord {
   /** By context: the runs that failed while the host starved them. */
   starved?: Record<string, number>;
   /**
-   * By context: the last run the host starved, until the context is judged:
-   * its result, judged as it is when no rerun fits before a queue draft's
-   * check timeout, and how long it took.
+   * By context: the last run the host starved, until the context has a
+   * result: its result, judged as it is when no rerun fits before a queue
+   * draft's check timeout, and how long it took.
    */
   lastStarved?: Record<string, { result: ContractResult; ms: number }>;
   at: string;
@@ -1081,6 +1081,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     const at = () => deps.now().toISOString();
     const finish = (context: string, result: ContractResult) => {
       record.results[context] = result;
+      delete record.lastStarved?.[context];
       post(context, result.state, result.reason);
       save();
     };
@@ -1177,16 +1178,44 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     const judgeStarved = (context: string) => {
       const count = record.starved?.[context] ?? 0;
       const { result } = record.lastStarved![context]!;
-      delete record.lastStarved![context];
       const reason = `the contract tests failed while the host starved them, in ${count} run${count === 1 ? '' : 's'}${count > STARVED_RERUNS ? '' : ", with no time left for another before the merge queue's check timeout"}`;
       finish(context, { ...result, reason, at: at() });
       out(
         `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context} failed, ${reason}`,
       );
     };
+    /**
+     * Whether GitHub says the queue draft is no longer open at this head (the
+     * list is up to a pass old). Not knowing counts as still open.
+     */
+    const draftGone = () => {
+      const now = run('gh', [
+        'api',
+        `repos/${repo}/pulls/${item.number}`,
+        '--jq',
+        '.state + " " + .head.sha',
+      ]);
+      const seen = now.stdout.trim();
+      return (
+        now.code === 0 &&
+        /^[a-z]+ [0-9a-f]{40}$/.test(seen) &&
+        seen !== `open ${item.head}`
+      );
+    };
     // Until the target has a result: a queue draft's starved suite runs again
     // here, at once.
-    targets: for (const target of deps.targets)
+    targets: for (const target of deps.targets) {
+      // A queue draft with a failed suite cannot land: its other suites would
+      // only hold back its `Contract runs` failure, maybe past its check
+      // timeout, and take the turn from the drafts behind it.
+      if (
+        item.kind === 'queue' &&
+        contexts.some((one) => record.results[one]?.state === 'failed')
+      )
+        break;
+      // An at-once rerun, which the pass budget does not stop: the slack
+      // bounds it, and the turn stays taken from a pulls run.
+      let again = false;
       while (!record.results[target.context]) {
         if (!writes) {
           out(
@@ -1206,7 +1235,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           stopped = true;
           return record;
         }
-        if (deps.now().getTime() - started > PASS_BUDGET_MS) {
+        if (!again && deps.now().getTime() - started > PASS_BUDGET_MS) {
           out('contract-runs: the pass is out of time; the next one goes on');
           save();
           stopped = true;
@@ -1276,12 +1305,19 @@ export function contractRuns(deps: ContractRunDeps): boolean {
               `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} runs again, its tests failed while the host starved them (${starvedPace}; ${result.log})`,
             );
             save();
-            // A queue draft's at once: before the drafts behind it, which hold
-            // its pull requests and cannot land before it, and before a pulls
-            // run can take the turn between two ticks. A pull request's in a
-            // later pass.
-            if (deadline !== undefined) continue;
-            break targets;
+            // A pull request's in a later pass. A queue draft's at once: before
+            // the drafts behind it, which hold its pull requests and cannot
+            // land before it, and before a pulls run can take the turn between
+            // two ticks; unless Mergify closed or rebuilt it meanwhile.
+            if (deadline === undefined) break targets;
+            if (draftGone()) {
+              out(
+                `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: no longer open at this head, so ${target.context} does not run again`,
+              );
+              break targets;
+            }
+            again = true;
+            continue;
           }
           judgeStarved(target.context);
           break;
@@ -1291,6 +1327,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${result.state}${result.reason ? `, ${result.reason}` : ''}`,
         );
       }
+    }
     return record;
   };
   /** A held head: pending, nothing of it runs (fork-release.ts). */
