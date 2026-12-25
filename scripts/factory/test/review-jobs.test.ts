@@ -303,6 +303,8 @@ test('recycle/install.sh on a standalone installation needs the provider CLI on 
           HOME: join(root, 'home'),
           FACTORY_HOME: home,
           FACTORY_PRODUCT_DIR: join(root, 'product-source'),
+          // The test reads the job as a launchd property list on any system.
+          FACTORY_SCHEDULER: 'launchd',
         },
         encoding: 'utf8',
         timeout: 60_000,
