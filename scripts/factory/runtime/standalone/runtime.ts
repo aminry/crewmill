@@ -30,6 +30,7 @@ import { NO_ADAPTER_YET, STANDALONE_ADAPTERS } from './adapters.ts';
 import { readClaudeOutput } from './claude.ts';
 import { readRolesFile, roleConfig } from './roles.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
+import { quotaReadings } from './usage.ts';
 import { createWorkspaceStore } from './workspaces.ts';
 
 const LABEL_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -539,10 +540,8 @@ export function createStandaloneRuntime(
     },
 
     usage() {
-      throw new RuntimeError(
-        'the standalone runtime does not read provider usage yet',
-        { reason: 'not-implemented' },
-      );
+      // What the sessions' turns last read of each account's quota (usage.ts).
+      return quotaReadings(sessions, now());
     },
 
     projects() {

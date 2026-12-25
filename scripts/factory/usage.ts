@@ -364,7 +364,7 @@ export function collectUsage(
   runtime?: AgentRuntime,
 ): void {
   refuseRealFactoryHome(root);
-  const rt = runtimeFor(run, { runtime, root });
+  const rt = runtimeFor(run, { runtime, root, job: 'usage' });
   withLock(join(root, 'subscription-usage.lock'), () => {
     const state = readState(root);
     const started = now();

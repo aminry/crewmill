@@ -31,6 +31,7 @@ import {
   type SendBehavior,
   type SessionEntrySpec,
 } from '../runtime.ts';
+import type { ModelTotals, QuotaWindow } from './usage.ts';
 
 export const SESSION_STATUSES = [
   'starting',
@@ -62,6 +63,17 @@ export interface EndedTurn {
   endedAt: string;
   costUsd: number;
   error?: string;
+  /**
+   * The provider refused the turn at the account's usage limit, which resets
+   * at `resetsAt` when the provider said when.
+   */
+  limit?: { resetsAt?: string };
+}
+
+/** The account's quota as one of this session's turns last read it. */
+export interface QuotaSeen {
+  observedAt: string;
+  windows: QuotaWindow[];
 }
 
 export interface WorkspaceKept {
@@ -87,6 +99,16 @@ export interface SessionRecord {
   provider: { sessionId: string; started: boolean };
   /** The provider session's cost at its last result, which the next turn's cost counts from. */
   providerCostUsd?: number;
+  /** The provider session's tokens by model at its last result, which the next turn's count from. */
+  providerUsage?: Record<string, ModelTotals>;
+  /**
+   * The session's tokens by billing class and their cost, per UTC day of the
+   * turn that reported them, then by model (the cost report prices a model
+   * whose cost the CLI did not report from the price table).
+   */
+  tokens?: Record<string, Record<string, ModelTotals>>;
+  /** The account's quota at the last turn that read it. */
+  quota?: QuotaSeen;
   status: SessionStatus;
   /** Why the session failed or how its archive went. */
   reason?: string;
