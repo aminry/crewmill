@@ -1542,7 +1542,7 @@
           "required": ["engine"]
         },
         {
-          "description": "GitHub's native merge queue. Not implemented yet: selecting it fails closed so the merge job stops every pass without merging or queueing until the GitHub engine lands.",
+          "description": "GitHub's native merge queue: the merge job admits a head with enqueuePullRequest while a ruleset's merge queue rule applies to the base, and merges directly while none does. Needs a repository owned by an organization and a merge_group trigger on every required workflow.",
           "type": "object",
           "additionalProperties": false,
           "properties": {

@@ -183,3 +183,20 @@ test('a merge queue draft commit Mergify signs passes, and the signer alone does
     );
   assert.equal(allowedEmail(signer), false);
 });
+
+test("GitHub's merge queue group passes when every pull request's author has a noreply address", () => {
+  const { cwd, commit } = repository();
+  // As GitHub's queue commits a group (a recorded queue landing): the pull
+  // request's author, and GitHub's web-flow committer.
+  const first = '47158642+someone@users.noreply.github.com';
+  const second = '6414758+another@users.noreply.github.com';
+  const web = 'noreply@github.com';
+  const base = commit(first, web, 'base');
+  commit(first, web, 'pr-11');
+  const group = commit(second, web, 'pr-12');
+  assert.deepEqual(checkRange(base, group, cwd), []);
+  const leaky = commit(['person', 'example.com'].join('@'), web, 'pr-13');
+  assert.deepEqual(checkRange(base, leaky, cwd), [
+    `${leaky}: author email is not a GitHub noreply address`,
+  ]);
+});
