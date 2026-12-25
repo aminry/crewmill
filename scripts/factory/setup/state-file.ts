@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { refuseRealFactoryHome } from '../log.ts';
+import { isOwnerApproval, type OwnerApproval } from './approval.ts';
 import { isAnswerValue, QUESTION_ID, type AnswerValue } from './step.ts';
 
 export const SETUP_STATE = 'setup-state.json';
@@ -21,6 +22,11 @@ export interface SetupState {
   answers: Record<string, AnswerValue>;
   /** Step IDs whose verify passed, in the order they completed. */
   completed: string[];
+  /**
+   * Every owner yes the lead recorded for an approval step, oldest first, with
+   * its time and the owner's words; kept after use, for the record.
+   */
+  approvals: OwnerApproval[];
   updatedAt?: string;
 }
 
@@ -30,6 +36,7 @@ export const emptySetupState = (): SetupState => ({
   version: 1,
   answers: {},
   completed: [],
+  approvals: [],
 });
 
 /** The state, or an empty one on a first run; a damaged file is refused, not overwritten. */
@@ -60,7 +67,10 @@ export function loadSetupState(home: string): SetupState {
     !isAnswerValue(state.answers) ||
     !Object.keys(state.answers).every((id) => QUESTION_ID.test(id)) ||
     !Array.isArray(state.completed) ||
-    !state.completed.every((id) => typeof id === 'string')
+    !state.completed.every((id) => typeof id === 'string') ||
+    (state.approvals !== undefined &&
+      (!Array.isArray(state.approvals) ||
+        !state.approvals.every((approval) => isOwnerApproval(approval))))
   )
     throw new Error(
       `setup: ${path} is not a version 1 setup state; move it aside to start over`,
@@ -69,6 +79,8 @@ export function loadSetupState(home: string): SetupState {
     version: 1,
     answers: { ...state.answers },
     completed: [...state.completed],
+    // A state written before approvals were recorded has none.
+    approvals: (state.approvals ?? []).map((approval) => ({ ...approval })),
     ...(typeof state.updatedAt === 'string'
       ? { updatedAt: state.updatedAt }
       : {}),

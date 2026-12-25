@@ -180,6 +180,14 @@ export interface SetupStep<Facts = unknown> {
   id: string;
   /** One line: what the step sets up and checks. */
   title: string;
+  /**
+   * Set on an approval step: why its changes need the owner's explicit yes
+   * (they change GitHub repository settings, install or switch launchd jobs,
+   * or start paid sessions), as a phrase: `changes GitHub repository settings`.
+   * Run from an agent session, such a step applies only the plan the owner
+   * approved, which the setup state records (`setup/approval.ts`).
+   */
+  approval?: string;
   /** Read-only: what is already in place, and what is missing. */
   detect(context: SetupContext): Promise<Detected<Facts>>;
   /** The questions this step still needs answered, given what it detected. */

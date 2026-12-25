@@ -91,7 +91,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
-crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -933,11 +933,20 @@ Everything it and the doctor print, the plan JSON included, has each character a
 A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
 It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
 `--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+The JSON's format is version 1 of `setup/plan.schema.json` (tested against every registered step's real output): `version`, `caller` (`owner`, `lead` or `session`), the known non-secret `answers`, and per step its `detected` lines and facts, every question with `open`, the `changes` and their `previews` (both `null` while a question is open) and `approval`.
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
 Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
+
+A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`github-settings`, `jobs` and `lead` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
+Its preview prints the plan's digest (the first 16 hex digits of the SHA-256 of its change records as JSON), and the plan JSON gives it as `approval.digest` with `required` true from a session.
+The caller is the owner's shell when the environment has no `PASEO_AGENT_ID` and no `FACTORY_AGENT_ROLE`, the lead when it is the roster's lead with `FACTORY_AGENT_ROLE=lead`, and otherwise another session.
+From the owner's shell an approval step applies as any other step.
+From the lead session it makes its changes only with `--approve <step>=<digest> --owner-words <words>` naming exactly the plan it now has: the run appends `{step, digest, words, at, by}` to `approvals` in `setup-state.json` before the step's first change and sets `appliedAt` once its apply ends, so an approval is used once; a missing or different digest stops the run with exit 2 before any of the step's changes, naming the digest to approve.
+Any other session is refused an approval step's changes and may not record an approval; `--dry-run`, `--plan --json`, steps that plan no change and `crewmill doctor` need no approval.
+The lead's prompt points to `docs/notes/setup.md`, which says how to run setup in conversation.
 
 `crewmill doctor` runs every step's `detect` and `verify` and nothing else.
 The `project` step names the repository the installation sets up (the `repo` answer, else the product checkout's project file, else it asks) and reports what GitHub says about it: its default branch and head, the account's permission, the owner's kind and the visibility; it fails when the repository is archived, the account cannot push to it or the default branch has no commits, and it changes nothing (cloning and registering stay with `crewmill onboard`).

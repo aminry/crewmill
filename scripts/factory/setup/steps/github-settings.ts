@@ -1606,6 +1606,7 @@ export function createGithubSettingsStep(
     id: 'github-settings',
     title:
       'GitHub labels, merge settings, default branch ruleset and repository variables',
+    approval: 'changes GitHub repository settings',
 
     async detect(context) {
       return inspectGithubSettings(context, options);
