@@ -153,7 +153,7 @@ export function previewChange(
       };
     case 'command':
       return {
-        heading: `run ${shellLine(change.command, change.args)}: ${change.summary}`,
+        heading: `run ${shellLine(change.command, change.args)}${change.requireYes ? ' (runs only with --yes)' : ''}: ${change.summary}`,
         detail: [],
       };
     case 'manual':
@@ -174,18 +174,23 @@ export interface MakeDeps {
   userHome: string;
   /** The launchd domain's user ID. */
   uid: number;
+  /** Environment for commands that apply changes, when supplied. */
+  env?: NodeJS.ProcessEnv;
   /** Shows a manual change to the person and resolves once they are done. */
   waitForPerson: (change: Extract<Change, { kind: 'manual' }>) => Promise<void>;
 }
 
 function check(result: ReturnType<Runner>, what: string) {
-  if (result.code !== 0)
-    throw new Error(
-      `setup: ${what} failed: ${result.stderr.trim().split('\n')[0] ?? ''}`.slice(
-        0,
-        400,
-      ),
-    );
+  if (result.code !== 0) {
+    // Shorten the command, not the failure reason, so long paths never hide why it failed.
+    const label = what.length > 160 ? `${what.slice(0, 157)}...` : what;
+    const detail = (
+      result.stderr.trim().split('\n')[0] ||
+      result.stdout.trim().split('\n')[0] ||
+      `exit ${result.code}`
+    ).slice(0, 220);
+    throw new Error(`setup: ${label} failed: ${detail}`);
+  }
 }
 
 function writeAtomically(path: string, content: string, mode: number) {
@@ -216,8 +221,13 @@ export async function makeChange(change: Change, deps: MakeDeps) {
           'gh',
           args,
           change.body === undefined
-            ? undefined
-            : { input: JSON.stringify(change.body) },
+            ? deps.env
+              ? { env: deps.env }
+              : undefined
+            : {
+                input: JSON.stringify(change.body),
+                ...(deps.env ? { env: deps.env } : {}),
+              },
         ),
         `GitHub ${change.method} ${change.path}`,
       );
@@ -247,6 +257,7 @@ export async function makeChange(change: Change, deps: MakeDeps) {
         deps.run(change.command, change.args, {
           timeoutMs: 15 * 60_000,
           group: true,
+          ...(deps.env ? { env: deps.env } : {}),
         }),
         shellLine(change.command, change.args),
       );
@@ -418,17 +429,48 @@ function securityReads(args: readonly string[]) {
   }
 }
 
+function paseoReads(args: readonly string[]) {
+  if (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!))
+    return true;
+  if (args.length === 2 && args[0] === 'status' && args[1] === '--json')
+    return true;
+  if (
+    args.length === 3 &&
+    (args[0] === 'provider' || args[0] === 'usage') &&
+    args[1] === 'ls' &&
+    args[2] === '--json'
+  )
+    return true;
+  return false;
+}
+
+function claudeReads(args: readonly string[]) {
+  return (
+    (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!)) ||
+    (args.length === 3 &&
+      args[0] === 'auth' &&
+      args[1] === 'status' &&
+      args[2] === '--json')
+  );
+}
+
+function codexReads(args: readonly string[]) {
+  return (
+    (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!)) ||
+    (args.length === 2 && args[0] === 'login' && args[1] === 'status')
+  );
+}
+
 /** Programs a probe may run with any arguments: each only reports. */
 const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
 
 /**
- * Whether a read-only phase may run a command. `gh`, `git`, `launchctl` and
- * `security`, which change what is shared beyond this process (GitHub, the
- * refs every worktree shares, launchd and the keychain), run only in the forms
- * listed here. Any other program runs only to report its version, or when it
- * only ever reports (REPORTERS). A step that needs another probe adds its form
- * here, where review sees it. The state step's owner-key read fetches the
- * factory checkout's origin/main outside this runner, as the doctor always has.
+ * Whether a read-only phase may run a command. `gh`, `git`, `launchctl`,
+ * `security`, `paseo`, `claude` and `codex` run only in the forms listed here.
+ * Any other program runs only to report its version, or when it only ever
+ * reports (REPORTERS). A step that needs another probe adds its form here,
+ * where review sees it. The state step's owner-key read fetches the factory
+ * checkout's origin/main outside this runner, as the doctor always has.
  */
 export function readsOnly(command: string, args: readonly string[]) {
   switch (command) {
@@ -442,6 +484,12 @@ export function readsOnly(command: string, args: readonly string[]) {
       );
     case 'security':
       return securityReads(args);
+    case 'paseo':
+      return paseoReads(args);
+    case 'claude':
+      return claudeReads(args);
+    case 'codex':
+      return codexReads(args);
     default:
       return (
         REPORTERS.has(command) ||

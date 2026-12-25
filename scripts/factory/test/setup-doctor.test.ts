@@ -311,10 +311,17 @@ test('crewmill setup previews through the command line and changes nothing', () 
       },
     );
   const before = snapshot(home);
-  const dry = run('acme/shop', '--dry-run', '--answers', answers);
-  expect(dry.stderr).toBe('');
-  expect(dry.status).toBe(0);
-  expect(dry.stdout.split('\n')).toEqual([
+  const dryState = run(
+    'acme/shop',
+    '--dry-run',
+    '--answers',
+    answers,
+    '--only',
+    'state',
+  );
+  expect(dryState.stderr).toBe('');
+  expect(dryState.status).toBe(0);
+  expect(dryState.stdout.split('\n')).toEqual([
     'setup --dry-run: previews only, nothing is changed',
     `[1/1] state: ${createStateStep().title}`,
     '  detected:',
@@ -324,12 +331,31 @@ test('crewmill setup previews through the command line and changes nothing', () 
     '  changes: none',
     '',
   ]);
+  const dryAll = run('acme/shop', '--dry-run', '--answers', answers);
+  expect(dryAll.stderr).toBe('');
+  expect(dryAll.status).toBe(0);
+  expect(dryAll.stdout).toContain('[1/4] prerequisites:');
+  expect(dryAll.stdout).toContain('[2/4] runtime:');
+  expect(dryAll.stdout).toContain('[3/4] accounts:');
+  expect(dryAll.stdout).toContain(`[4/4] state: ${createStateStep().title}`);
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
-  expect(JSON.parse(plan.stdout)).toMatchObject({
-    steps: [{ id: 'state', questions: [], changes: [] }],
-    answers: {},
+  const parsedPlan = JSON.parse(plan.stdout) as {
+    steps: { id: string; questions: unknown[]; changes: unknown }[];
+    answers: Record<string, unknown>;
+  };
+  expect(parsedPlan.steps.map((step) => step.id)).toEqual([
+    'prerequisites',
+    'runtime',
+    'accounts',
+    'state',
+  ]);
+  expect(parsedPlan.steps.at(-1)).toMatchObject({
+    id: 'state',
+    questions: [],
+    changes: [],
   });
+  expect(parsedPlan.answers).toEqual({});
   expect(run('--plan').status).toBe(2);
   const missing = run('--answers', join(home, 'nope.yml'));
   expect(missing.status).toBe(2);

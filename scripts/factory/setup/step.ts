@@ -105,6 +105,8 @@ export type Change =
       summary: string;
       command: string;
       args: string[];
+      /** Only run when `--yes` is passed; otherwise printed for the person to run. */
+      requireYes?: boolean;
     }
   | {
       /** Needs a person: printed with its link and choices, then awaited. */

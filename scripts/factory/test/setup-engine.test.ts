@@ -219,7 +219,9 @@ describe('crewmill setup --dry-run', () => {
     expect(h.out).toContain('  detected:');
     expect(h.out).toContain(`    project home ${h.home}: present`);
     expect(h.out).toContain('  changes: none');
-    expect(h.ran).toEqual([]);
+    expect(h.ran.filter((call) => !readsOnly(call.command, call.args))).toEqual(
+      [],
+    );
     expect(existsSync(setupStatePath(h.home))).toBe(false);
   });
 
