@@ -18,6 +18,7 @@ import {
 import type { SetupState } from './state-file.ts';
 import {
   isAnswerValue,
+  QUESTION_ID,
   type AnswerValue,
   type Answers,
   type Change,
@@ -618,7 +619,8 @@ function readDoctorAnswers(home: string): Answers | undefined {
       raw.answers &&
       typeof raw.answers === 'object' &&
       !Array.isArray(raw.answers) &&
-      isAnswerValue(raw.answers)
+      isAnswerValue(raw.answers) &&
+      Object.keys(raw.answers).every((id) => QUESTION_ID.test(id))
     )
       return raw.answers as Answers;
   } catch {

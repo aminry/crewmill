@@ -17,7 +17,7 @@ import {
   type SetupIo,
   type SetupOptions,
 } from '../setup/engine.ts';
-import { loadSetupState } from '../setup/state-file.ts';
+import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
 import {
   createJobsStep,
   presetOptionalJobs,
@@ -121,7 +121,6 @@ function mockWorld(
         installAgent('truth');
       } else if (script.endsWith('/cost/install.sh')) installAgent('cost');
       else if (script.endsWith('/backup/install.sh')) installAgent('backup');
-      else if (script.endsWith('/install.sh')) installAgent('collect');
       return ok;
     }
     return ok;
@@ -171,6 +170,12 @@ function mockWorld(
   };
 }
 
+function preinstallCollect(w: MockWorld, prefix = 'io.github.crewmill.') {
+  const label = `${prefix}collect`;
+  writePlist(w.userHome, label);
+  w.loaded.add(label);
+}
+
 const setupOptions = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
   dryRun: false,
   yes: false,
@@ -195,7 +200,7 @@ function makeCheckoutWithProject(yaml: string): string {
 }
 
 describe('jobs setup step previews', () => {
-  test('--dry-run lists every launchd label and plist for solo (core only) and team (core + optional)', async () => {
+  test('--dry-run lists every launchd label and plist for solo and team without running top-level install.sh', async () => {
     const solo = mockWorld();
     expect(
       await runSetup(
@@ -204,13 +209,11 @@ describe('jobs setup step previews', () => {
       ),
     ).toBe(0);
     const soloOut = solo.out.join('\n');
-    for (const name of [
-      'collect',
-      'watch',
-      'recycle',
-      'sweep',
-      'workspace-sweep',
-    ]) {
+    expect(soloOut).toContain(
+      'collect (io.github.crewmill.collect): not installed (installed by scripts/factory/install.sh)',
+    );
+    expect(soloOut).not.toContain('scripts/factory/install.sh:');
+    for (const name of ['watch', 'recycle', 'sweep', 'workspace-sweep']) {
       const label = `io.github.crewmill.${name}`;
       expect(soloOut).toContain(`label: ${label}`);
       expect(soloOut).toContain(
@@ -229,7 +232,7 @@ describe('jobs setup step previews', () => {
     expect(soloOut).not.toContain('backup/install.sh');
     expect(solo.ran).toEqual([]);
 
-    // Team preset with all optional jobs lists all 9 launchd labels and plists (including dashboard + truth).
+    // Team preset with all optional jobs lists all 8 launchd labels and plists (including dashboard + truth).
     const team = mockWorld();
     expect(
       await runSetup(
@@ -242,7 +245,6 @@ describe('jobs setup step previews', () => {
     ).toBe(0);
     const teamOut = team.out.join('\n');
     for (const name of [
-      'collect',
       'watch',
       'recycle',
       'sweep',
@@ -263,7 +265,7 @@ describe('jobs setup step previews', () => {
     expect(team.ran).toEqual([]);
   });
 
-  test('--plan --json suggests optional jobs from preset (detected or answered) and previews labels and plists', async () => {
+  test('--plan --json suggests optional jobs from preset (team and custom) and previews named installations', async () => {
     const teamCheckout = makeCheckoutWithProject(
       [
         'version: 1',
@@ -298,7 +300,55 @@ describe('jobs setup step previews', () => {
       }),
     ]);
 
-    // With jobs answered, --plan --json returns every planned command and preview detail.
+    // Custom preset asks with an empty suggestion and custom reason, then applies the chosen optional jobs.
+    const customCheckout = makeCheckoutWithProject(
+      [
+        'version: 1',
+        'preset: custom',
+        'product:',
+        '  repo: acme/shop',
+        '  base: main',
+        '  queueChecks: [CI result]',
+        'builderSeats:',
+        '  - role: platform',
+      ].join('\n') + '\n',
+    );
+    const custom = mockWorld({
+      stepOptions: { checkout: customCheckout },
+      interactive: true,
+      typed: ['cost'],
+      confirm: true,
+    });
+    preinstallCollect(custom);
+    expect(await runSetup(custom.deps, setupOptions({ planJson: true }))).toBe(
+      0,
+    );
+    const customPlan = JSON.parse(custom.out.join('\n'));
+    expect(customPlan.steps[0].detected.facts.detectedPreset).toBe('custom');
+    expect(customPlan.steps[0].questions).toEqual([
+      expect.objectContaining({
+        id: 'jobs',
+        suggestion: [],
+        reason:
+          'custom preset: list any optional jobs to install (dashboard, cost, backup)',
+        open: true,
+      }),
+    ]);
+    custom.out.length = 0;
+    expect(await runSetup(custom.deps, setupOptions())).toBe(0);
+    expect(
+      custom.ran
+        .filter((call) => call.command === 'bash')
+        .map((call) => call.args[0]!.replace(`${SCRIPTS_DIR}/`, '')),
+    ).toEqual([
+      'watch/install.sh',
+      'recycle/install.sh',
+      'sweep/install.sh',
+      'workspace-sweep/install.sh',
+      'cost/install.sh',
+    ]);
+
+    // Named installation puts the name on every previewed label and plist.
     const answered = mockWorld({
       prefix: 'io.example.shop-demo.',
       stepOptions: { checkout: teamCheckout },
@@ -319,7 +369,6 @@ describe('jobs setup step previews', () => {
       (preview: { detail: string[] }) => preview.detail,
     );
     for (const name of [
-      'collect',
       'watch',
       'recycle',
       'sweep',
@@ -333,15 +382,41 @@ describe('jobs setup step previews', () => {
         `plist: ${launchdPlistPath(answered.userHome, label)}`,
       );
     }
+    expect(details).not.toContain('label: io.example.shop-demo.collect');
     expect(details).not.toContain('label: io.example.shop-demo.cost');
     expect(details).not.toContain('label: io.example.shop-demo.backup');
   });
 });
 
 describe('jobs already installed are left alone and task runner stays dry', () => {
+  test('leaves missing collect to install.sh and fails verify pointing to it', async () => {
+    const w = mockWorld();
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { preset: 'solo', jobs: [] } }),
+      ),
+    ).toBe(1);
+    const installersRun = w.ran
+      .filter((call) => call.command === 'bash')
+      .map((call) => [
+        call.args[0]!.replace(`${SCRIPTS_DIR}/`, ''),
+        ...call.args.slice(1),
+      ]);
+    expect(installersRun).toEqual([
+      ['watch/install.sh'],
+      ['recycle/install.sh', 'dry'],
+      ['sweep/install.sh', 'on'],
+      ['workspace-sweep/install.sh', 'on'],
+    ]);
+    expect(w.out.join('\n')).toContain(
+      `FAILED collect: run ${join(SCRIPTS_DIR, 'install.sh')} to install the installation and io.github.crewmill.collect`,
+    );
+  });
+
   test('skips already installed core and optional jobs, installs missing ones with recycle dry, and is idempotent', async () => {
     const w = mockWorld();
-    // Pre-install collect, watch, and dashboard+truth; also sweep already in dry mode.
+    // Pre-install collect, watch, dashboard+truth, and sweep already in dry mode.
     for (const [name, env] of [
       ['collect', {}],
       ['watch', {}],
@@ -414,6 +489,42 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
   });
 
+  test('leaves an unloaded sweep plist set to dry untouched and fails verify without a setup loop', async () => {
+    const w = mockWorld();
+    for (const [name, env] of [
+      ['collect', {}],
+      ['watch', {}],
+      ['recycle', { FACTORY_RECYCLE: 'dry' }],
+      ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
+    ] as const) {
+      const label = `io.github.crewmill.${name}`;
+      writePlist(w.userHome, label, env);
+      w.loaded.add(label);
+    }
+    // Sweep plist is on disk in dry mode, booted out by the owner.
+    const sweepPlist = writePlist(w.userHome, 'io.github.crewmill.sweep', {
+      FACTORY_SWEEP: 'dry',
+    });
+
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
+    expect(
+      readPlistEnv(readFileSync(sweepPlist, 'utf8'), 'FACTORY_SWEEP'),
+    ).toBe('dry');
+    const output = w.out.join('\n');
+    expect(output).toContain(
+      `FAILED sweep: load io.github.crewmill.sweep with launchctl bootstrap gui/${w.uid} ${sweepPlist} (or run ${join(SCRIPTS_DIR, 'sweep/install.sh')} dry)`,
+    );
+    expect(output).not.toContain(
+      'FAILED sweep: run crewmill setup --only jobs',
+    );
+  });
+
   test('leaves an already-on task runner and reviews job untouched', async () => {
     const w = mockWorld();
     for (const [name, env] of [
@@ -450,8 +561,40 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     ).toBe(true);
   });
 
-  test('does not downgrade an unloaded recycle plist configured on, and fails verify with an owner-confirmation fix', async () => {
-    const w = mockWorld();
+  test('skips recycle install when recycle plist is unloaded (on or unreadable) or when reviews is still loaded', async () => {
+    // Case 1: unloaded recycle plist with unreadable/missing mode while reviews exists.
+    const unreadable = mockWorld();
+    for (const [name, env] of [
+      ['collect', {}],
+      ['watch', {}],
+      ['sweep', { FACTORY_SWEEP: 'on' }],
+      ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
+      ['reviews', { FACTORY_RECYCLE: 'on' }],
+    ] as const) {
+      const label = `io.github.crewmill.${name}`;
+      writePlist(unreadable.userHome, label, env);
+      unreadable.loaded.add(label);
+    }
+    writePlist(unreadable.userHome, 'io.github.crewmill.recycle', {});
+
+    expect(
+      await runSetup(
+        unreadable.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(unreadable.ran.filter((call) => call.command === 'bash')).toEqual(
+      [],
+    );
+    expect(
+      existsSync(
+        launchdPlistPath(unreadable.userHome, 'io.github.crewmill.reviews'),
+      ),
+    ).toBe(true);
+    expect(unreadable.out.join('\n')).toContain('after owner confirmation');
+
+    // Case 2: missing recycle plist while reviews is still loaded in launchd without a plist.
+    const orphanReviews = mockWorld();
     for (const [name, env] of [
       ['collect', {}],
       ['watch', {}],
@@ -459,36 +602,28 @@ describe('jobs already installed are left alone and task runner stays dry', () =
       ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
     ] as const) {
       const label = `io.github.crewmill.${name}`;
-      writePlist(w.userHome, label, env);
-      w.loaded.add(label);
+      writePlist(orphanReviews.userHome, label, env);
+      orphanReviews.loaded.add(label);
     }
-    // Recycle plist exists with FACTORY_RECYCLE=on, but is NOT loaded.
-    writePlist(w.userHome, 'io.github.crewmill.recycle', {
-      FACTORY_RECYCLE: 'on',
-    });
+    orphanReviews.loaded.add('io.github.crewmill.reviews');
 
     expect(
       await runSetup(
-        w.deps,
+        orphanReviews.deps,
         setupOptions({ yes: true, answers: { jobs: [] } }),
       ),
     ).toBe(1);
-    expect(w.ran.filter((call) => call.command === 'bash')).toEqual([]);
-    expect(w.out.join('\n')).toContain(
-      'FAILED recycle: load io.github.crewmill.recycle',
+    expect(orphanReviews.ran.filter((call) => call.command === 'bash')).toEqual(
+      [],
     );
-    expect(
-      readPlistEnv(
-        readFileSync(
-          launchdPlistPath(w.userHome, 'io.github.crewmill.recycle'),
-          'utf8',
-        ),
-        'FACTORY_RECYCLE',
-      ),
-    ).toBe('on');
+    const orphanOut = orphanReviews.out.join('\n');
+    expect(orphanOut).toContain(
+      'FAILED recycle: io.github.crewmill.reviews is present or loaded without io.github.crewmill.recycle',
+    );
+    expect(orphanOut).toContain('FAILED reviews:');
   });
 
-  test('asks nothing when every installable job is already installed', async () => {
+  test('asks nothing when every installable job already has a plist', async () => {
     const w = mockWorld();
     for (const [name, env] of [
       ['collect', {}],
@@ -510,7 +645,7 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expect(w.out.join('\n')).not.toContain('question jobs:');
   });
 
-  test('interactive TTY accepts suggestion on Enter and accepts "none" to opt out on team preset', async () => {
+  test('interactive TTY accepts "none" to opt out of optional jobs on team preset', async () => {
     const teamCheckout = makeCheckoutWithProject(
       [
         'version: 1',
@@ -529,12 +664,12 @@ describe('jobs already installed are left alone and task runner stays dry', () =
       typed: ['none'],
       confirm: true,
     });
+    preinstallCollect(w);
     expect(await runSetup(w.deps, setupOptions())).toBe(0);
     const installersRun = w.ran
       .filter((call) => call.command === 'bash')
       .map((call) => call.args[0]!.replace(`${SCRIPTS_DIR}/`, ''));
     expect(installersRun).toEqual([
-      'install.sh',
       'watch/install.sh',
       'recycle/install.sh',
       'sweep/install.sh',
@@ -615,13 +750,19 @@ esac`,
       stub(bin, tool, 'exit 0');
     }
 
-    // Pre-mark collect as already installed (so install.sh does not run git fetch / pnpm install offline).
+    // Collect is owned by install.sh (the installation step); pre-mark it installed.
     const collectLabel = 'io.github.crewmill.collect';
     writePlist(userHome, collectLabel);
     writeFileSync(loadedFile, `${collectLabel}\n`);
 
+    // Strip any inherited FACTORY_* variables (such as FACTORY_INSTALLATION) so the test stays isolated.
+    const baseEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !key.startsWith('FACTORY_'),
+      ),
+    );
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...baseEnv,
       HOME: userHome,
       FACTORY_HOME: home,
       FACTORY_PRODUCT_DIR: product,
@@ -683,7 +824,7 @@ esac`,
       'io.github.crewmill.backup',
     ]);
 
-    // Now apply for real!
+    // Apply for real: runs every installer `jobs` can ever plan.
     out.length = 0;
     err.length = 0;
     expect(
@@ -747,7 +888,7 @@ describe('jobs validation and crewmill doctor', () => {
     expect(validateOptionalJobs(['fleet'])).toContain('unknown optional job');
   });
 
-  test('doctor reports switches, pause files, missing reviews when recycle is on, and unloaded optional plists', async () => {
+  test('doctor reports switches, pause files, missing reviews, unloaded optional plists, and non-looping fixes', async () => {
     const w = mockWorld();
     for (const [name, env] of [
       ['collect', {}],
@@ -761,7 +902,7 @@ describe('jobs validation and crewmill doctor', () => {
       writePlist(w.userHome, label, env);
       w.loaded.add(label);
     }
-    // Pause backup and scratch sweep via off-files; leave dashboard plist unloaded; omit reviews while recycle is on.
+    // Pause backup and scratch sweep via off-files; leave unselected dashboard plist unloaded; omit reviews while recycle is on.
     writeFileSync(join(w.home, 'backup.off'), '');
     writeFileSync(join(w.home, 'scratch-sweep.off'), '');
     writePlist(w.userHome, 'io.github.crewmill.dashboard');
@@ -771,12 +912,32 @@ describe('jobs validation and crewmill doctor', () => {
     expect(output).toContain('paused by scratch-sweep.off');
     expect(output).toContain('paused by backup.off');
     expect(output).toContain('FAILED reviews:');
-    expect(output).toContain('FAILED dashboard:');
+    expect(output).toContain(
+      `FAILED dashboard: run ${join(SCRIPTS_DIR, 'dashboard/install.sh')} to restore`,
+    );
+    expect(output).not.toContain(
+      'FAILED dashboard: run crewmill setup --only jobs',
+    );
     expect(output).toContain('jobs: FAILED (reviews, dashboard)');
     // Doctor never runs any installer or write.
     expect(w.ran.every((call) => call.command === 'launchctl')).toBe(true);
 
-    // Once reviews and dashboard+truth are loaded, doctor passes.
+    // Loaded recycle with missing/invalid mode fails with an installer fix, not a setup loop.
+    writePlist(w.userHome, 'io.github.crewmill.recycle', {});
+    w.out.length = 0;
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    const invalidRecycleOut = w.out.join('\n');
+    expect(invalidRecycleOut).toContain(
+      `FAILED recycle: inspect ${launchdPlistPath(w.userHome, 'io.github.crewmill.recycle')} and run ${join(SCRIPTS_DIR, 'recycle/install.sh')} dry`,
+    );
+    expect(invalidRecycleOut).not.toContain(
+      'FAILED recycle: run crewmill setup --only jobs',
+    );
+
+    // Once recycle mode, reviews, and dashboard+truth are loaded, doctor passes.
+    writePlist(w.userHome, 'io.github.crewmill.recycle', {
+      FACTORY_RECYCLE: 'on',
+    });
     writePlist(w.userHome, 'io.github.crewmill.reviews', {
       FACTORY_RECYCLE: 'on',
     });
@@ -787,5 +948,52 @@ describe('jobs validation and crewmill doctor', () => {
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(0);
     expect(w.out).toContain('  jobs: ok');
+  });
+
+  test('doctor reads stored jobs answers from setup-state.json and ignores malformed state', async () => {
+    const w = mockWorld();
+    for (const [name, env] of [
+      ['collect', {}],
+      ['watch', {}],
+      ['recycle', { FACTORY_RECYCLE: 'dry' }],
+      ['sweep', { FACTORY_SWEEP: 'on' }],
+      ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
+    ] as const) {
+      const label = `io.github.crewmill.${name}`;
+      writePlist(w.userHome, label, env);
+      w.loaded.add(label);
+    }
+
+    // Stored setup-state.json requires cost even when no cost plist exists on disk.
+    writeFileSync(
+      setupStatePath(w.home),
+      JSON.stringify({
+        version: 1,
+        answers: { jobs: ['cost'] },
+        completed: ['jobs'],
+      }),
+    );
+    expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('FAILED cost:');
+
+    // Malformed setup states (bad JSON, wrong version, invalid question ID key) are ignored.
+    for (const bad of [
+      '{not json',
+      JSON.stringify({
+        version: 2,
+        answers: { jobs: ['cost'] },
+        completed: [],
+      }),
+      JSON.stringify({
+        version: 1,
+        answers: { '--yes': true, jobs: ['cost'] },
+        completed: [],
+      }),
+    ]) {
+      writeFileSync(setupStatePath(w.home), bad);
+      w.out.length = 0;
+      expect(await runDoctorSteps(w.deps)).toBe(0);
+      expect(w.out).toContain('  jobs: ok');
+    }
   });
 });
