@@ -1119,7 +1119,7 @@ A reading that cannot be taken stands in from the kept one for 30 minutes, and t
 ### The standalone runtime (`runtime/standalone/`)
 
 The standalone runtime runs provider CLIs directly, with Claude Code as its first adapter (`claude.ts`); `createStandaloneRuntime` builds it on an installation home.
-`createRuntime` chooses it only for the jobs in `STANDALONE_JOBS` (the review job, `job: 'reviews'`, and the task runner's builders with the commands and notices they use, `job: 'tasks'`), so every other job still fails closed with `not-implemented` on an installation set to `standalone`, until the lead runs on it.
+`createRuntime` chooses it for every job on an installation set to `standalone`, and no job then runs `paseo`: reviews, builders, the lead and its standing seats, messages, the collectors and the cost tick all read and write the runtime's records.
 Everything it knows is in the installation home:
 
 | Path                                 | What it holds                                                                                                                                                                                                                       |
@@ -1134,6 +1134,7 @@ Everything it knows is in the installation home:
 
 - `start` writes the record and the first prompt, in an open workspace, a folder, or a new local workspace on a folder, and with `waitSeconds` waits for the first turn to end; `send` adds a message with `queue` (the default), `steer` or `interrupt`; `resume` queues its prompt and clears `failed` and `held`; `wait` returns once no turn runs, starts or waits (an archived or held session counts as done), and fails at its timeout; `describe` names a write for a dry run.
 - The supervisor (`supervisor.ts`, run by `supervisor-main.ts`) starts a turn when a session has waiting messages and no turn runs, with `steer` and `interrupt` messages first, up to `maxTurns` turns at once, giving a free slot to the session whose oldest message has waited longest.
+  An interactive session (`SessionSpec.interactive`, the lead the owner talks to) goes first and starts its turn even when `maxTurns` are running, so a reply never waits behind builders' turns; its turn still counts against the cap for the others.
 - A Claude Code turn is `claude -p --output-format stream-json --verbose` with `--session-id` on the first turn and `--resume` after it, the entry's `--model`, `--effort` and `--permission-mode`, `--strict-mcp-config --mcp-config <mcp.json>`, the role's `--allowed-tools` and `--disallowed-tools`, and the prompt on standard input.
 - A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
 - A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds, for the processes SIGTERM reached too when the CLI itself has exited; the interrupt goes in the next turn.
@@ -1141,8 +1142,10 @@ Everything it knows is in the installation home:
 - A turn that cannot start (no CLI, no folder, an entry the adapter refuses) puts its messages back in the inbox and holds the session's turns (`held`, status `failed`) until `resume`.
 - A turn's cost is what the provider session's reported total (`total_cost_usd`, which counts every earlier turn after `--resume`) grew by since the last result, so a turn stopped by a signal is counted in the next turn's cost and nothing twice.
 - A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
-- `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays, with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
+- `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays; a local workspace is only a record on a folder that stays, so it is archived with its last session of that workspace whoever else works in the folder (the lead's successor on the same checkout), with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
 - `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.
+  Its `PATH` starts with the installation's own commands in `~/.local/bin` (it refuses without `crewmill-task` there), since every session runs `crewmill` and `crewmill-task`, then the folders of `git`, `node`, `gh` and the provider CLIs; the `jobs` setup step installs it on a standalone installation, first.
+- Every job installer looks for the runtime's commands on `PATH` with `runtime_tools` (`project-cli.ts runtime-tools`): `paseo` on Paseo, the standalone runtime's provider CLIs (`runtime/standalone/adapters.ts`: `claude`) on standalone, so a standalone installation needs no Paseo installed.
 - `list` and `inspect` report a session's status in the names the factory reads (`RuntimeSession.status`): `running` while a turn runs or a message waits for one, `error` once a turn failed or turns are held, `closed` once archived, and `idle` otherwise; the record keeps its own.
 - A turn names its session with `CREWMILL_SESSION_ID` (and `CREWMILL_RUNTIME=standalone`), and never passes on another runtime's session variables (`PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID`), so a supervisor started from a Paseo agent's shell does not lend it that agent's identity; `callerSessionId` reads either runtime's variable.
 
@@ -1160,7 +1163,7 @@ On an installation set to `standalone`, the review job (`crewmill reviews`, `rec
 
 #### Builders on the standalone runtime
 
-On an installation set to `standalone`, the task runner (the recycle job) starts, caps, checks in with, stops and recycles its builder sessions on the standalone runtime with the same rules as on Paseo; `crewmill-task`, the roster, the collectors and the notices to builders (`crewmill send`, check, landing and dependency notices) use it as the `tasks` job.
+On an installation set to `standalone`, the task runner (the recycle job) starts, caps, checks in with, stops and recycles its builder sessions on the standalone runtime with the same rules as on Paseo; `crewmill-task`, the roster, the collectors and the notices to builders (`crewmill send`, check, landing and dependency notices) use it too.
 
 - A fresh builder's workspace is a standalone worktree (`<home>/worktrees/`) on a new branch off the project's `origin/<base>`, added from the project's checkout, with no Paseo project: the pass neither looks one up nor refuses without one, and the reviewed worktree roots are the runtime's folder and the checkout (`commands/recycle.ts`).
 - The runtime's session list is its own records, so an empty one is the truth: a pass and a fresh start do not need some live team session listed first, as they do against Paseo, whose listing can come back empty by mistake.
@@ -1168,9 +1171,23 @@ On an installation set to `standalone`, the task runner (the recycle job) starts
 - Session caps and duplicate checks count the runtime's listing, which shows a session's status in Paseo's names; the recycle job finds a session's running tests and landings by `CREWMILL_SESSION_ID` in its processes' environments (`session-work.ts`) before it archives it.
 - Archiving a finished builder removes its worktree when it is clean, as archiving its Paseo workspace does; a hard stop, or a session that left its pull request open, is archived with `keepWorkspace`, so the worktree stays for the session that takes the task over.
 - A local workspace opened on a folder that is one of the runtime's worktrees is that worktree's workspace, so a replacement or a resumed task works in it, and the worktree goes when its last session is archived, as Paseo removes a worktree with its last workspace.
-- The lead and the other standing seats do not run there yet: the recycle job refuses to start one (`the standalone runtime starts builder sessions only`), and the roster's lead, which the runtime does not list, is left alone.
 - Usage limits and cost come from the CLI's own output only (step D8): a builder whose turn failed lists as `error`, as on Paseo, but no reset time is read for it.
 - The supervisor's `PATH` must hold the installation's `crewmill-task` command as well as `crewmill`, since a builder runs both.
+
+#### The lead on the standalone runtime
+
+On an installation set to `standalone`, the lead and the other standing seats run there too, and the owner talks to the lead with `crewmill chat`.
+
+- `crewmill seat launch lead --model <route>` (the `lead` setup step) starts the lead in a standalone local workspace on the product checkout, with no Paseo project to look up or register, and seats it on the roster; the session is `interactive`, so its turns never wait behind the builders'.
+- The recycle job's daily desk restart and usage-limit move start the successor the same way, seat it, then archive the old lead and its workspace record (the checkout stays); a standing gate seat that handed over (`RECYCLE-OK`) is replaced as on Paseo, and is not interactive.
+- Messages to the lead (`crewmill send lead`, watch notices, verdicts, decisions) go to its inbox; from the owner's shell they are `steer`, so they go first at the next turn boundary, and the lead is never interrupted.
+- `crewmill chat [<role>] [--history <n>]` (`chat.ts`, the lead by default) prints the last entries of the role's roster session (the messages each turn took, its text, how each turn ended), then follows it: each line typed goes to the role as `crewmill send` sends it (a line ending in `\` goes on to the next), and each turn shows as it streams, its text and its tool calls as the CLI writes them to `turns/<n>/output.jsonl`, then its outcome and cost.
+  It follows the roster when the lead is restarted, and names a held or failed session.
+  From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line, waits until the session settles, and exits 1 when it is held or failed.
+  On a Paseo installation it refuses and points at the Paseo app.
+- `crewmill workspace-sweep` stands down with one line: its rules are about Paseo's workspaces, and a worktree the standalone runtime keeps (uncommitted changes, a hard-stopped task's) stays until a sweep of its own exists (issue 199).
+- Usage readings (`usage()`) are step D8: the usage collector keeps its last readings with `the standalone runtime has no usage readings yet`, and the limit resume finds no session to resume.
+- `crewmill init` (the `custom` onboarding path) starts its session on Codex, which this runtime has no adapter for until step D7, so it refuses there with `the standalone runtime has no codex adapter yet`; the `crewmill setup` starter project file needs no onboarding session.
 
 ## Installing
 
