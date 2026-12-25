@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
+import { PULL_QUERY, QUEUE_QUERY } from '../merge-queue/github.ts';
 import { ghApiArgs, ghWrites } from '../public-text.ts';
 import type { Runner } from '../runner.ts';
 import { contentsPath, isValidRepo } from './github-read.ts';
@@ -334,15 +335,47 @@ const GH_READS: Readonly<Record<string, readonly string[]>> = {
   workflow: ['list', 'view'],
 };
 
+/** The GraphQL documents a read-only phase may send: each one is a query. */
+const GRAPHQL_READS: ReadonlySet<string> = new Set([PULL_QUERY, QUEUE_QUERY]);
+
+/**
+ * A GraphQL call that only reads: `api graphql`, then `-f`/`-F` fields alone,
+ * one of them `query=` naming a document listed in GRAPHQL_READS verbatim. A
+ * `-F` field is a number, since gh reads `-F name=@path` from a file.
+ */
+function graphqlReads(args: readonly string[]) {
+  if (args[0] !== 'api' || args[1] !== 'graphql') return false;
+  const fields = args.slice(2);
+  if (fields.length % 2) return false;
+  let queries = 0;
+  for (let i = 0; i < fields.length; i += 2) {
+    const flag = fields[i]!;
+    const field = fields[i + 1]!;
+    const equals = field.indexOf('=');
+    const name = field.slice(0, equals);
+    const value = field.slice(equals + 1);
+    if (equals < 1 || !/^[A-Za-z][A-Za-z0-9]*$/.test(name)) return false;
+    if (name === 'query') {
+      if (flag !== '-f' || !GRAPHQL_READS.has(value)) return false;
+      queries++;
+    } else if (flag === '-F') {
+      if (!/^-?\d{1,15}$/.test(value)) return false;
+    } else if (flag !== '-f') return false;
+  }
+  return queries === 1;
+}
+
 function ghReads(args: readonly string[]) {
   const [group, verb] = args;
   if (group === 'api')
-    // A GraphQL call can be a mutation whatever its method.
+    // A GraphQL call can be a mutation whatever its method, so only a listed
+    // query document is a read.
     return (
-      !ghWrites(args) &&
-      !ghApiArgs(args).positional.some((path) =>
-        /(^|\/)graphql\/?(\?|$)/.test(path),
-      )
+      graphqlReads(args) ||
+      (!ghWrites(args) &&
+        !ghApiArgs(args).positional.some((path) =>
+          /(^|\/)graphql\/?(\?|$)/.test(path),
+        ))
     );
   if (group === '--version' || group === 'version') return args.length === 1;
   // `auth status --show-token` prints the token.

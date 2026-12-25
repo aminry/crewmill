@@ -1,0 +1,1456 @@
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { parse } from 'yaml';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { PULL_QUERY, QUEUE_QUERY } from '../merge-queue/github.ts';
+import type { RunResult, Runner } from '../runner.ts';
+import { readsOnly } from '../setup/changes.ts';
+import {
+  runDoctorSteps,
+  runSetup,
+  type EngineDeps,
+  type SetupIo,
+  type SetupOptions,
+} from '../setup/engine.ts';
+import { checkProjectText } from '../setup/github-read.ts';
+import type { Change, Question, SetupStep } from '../setup/step.ts';
+import { createMergeQueueStep } from '../setup/steps/merge-queue.ts';
+import {
+  ENGINE_BRANCH_PREFIX,
+  TEST_BRANCH_PREFIX,
+} from '../setup/steps/merge-queue-read.ts';
+import {
+  addMergeGroupTrigger,
+  checkTimeoutMinutes,
+  githubQueueAvailability,
+  mergeQueueRule,
+  starterMergifyConfig,
+  suggestEngine,
+  TEST_MARKER_PATH,
+  withLandingQueue,
+} from '../setup/steps/merge-queue-edits.ts';
+import { starterProjectFile } from '../setup/steps/project-file.ts';
+
+const REPO = 'acme/shop';
+const ACTIONS = 15368;
+const MERGIFY_APP = 10562;
+const NOW = Date.parse('2026-12-25T08:00:00Z');
+const DAY = 24 * 60 * 60_000;
+const CHECK = 'CI result';
+
+const blobSha = (content: string) =>
+  createHash('sha1').update(`blob ${content.length}\0${content}`).digest('hex');
+
+const STARTER = starterProjectFile({
+  repo: REPO,
+  base: 'main',
+  preset: 'solo',
+  roles: ['platform'],
+  checks: [CHECK],
+});
+
+const WORKFLOW = [
+  'name: CI',
+  '# Runs on every pull request.',
+  'on:',
+  '  pull_request:',
+  '  push:',
+  '    branches: [main]',
+  'jobs:',
+  '  test:',
+  '    runs-on: ubuntu-latest',
+  '    steps:',
+  '      - run: echo ok',
+  '',
+].join('\n');
+
+interface MockRun {
+  name: string;
+  appId?: number;
+  appSlug?: string;
+  path?: string;
+  minutes?: number;
+  status?: 'completed' | 'in_progress';
+  conclusion?: string | null;
+}
+
+interface MockPull {
+  number: number;
+  branch: string;
+  head: string;
+  state: 'open' | 'closed';
+  merged: boolean;
+  mergedAt: number | null;
+  createdAt: number;
+  mergeCommit: string | null;
+  queued: boolean;
+  byQueue: boolean;
+  labels: string[];
+}
+
+interface Ruleset {
+  id: number;
+  name: string;
+  rules: { type: string; parameters?: Record<string, unknown> }[];
+}
+
+interface Write {
+  command: string;
+  method: string;
+  path: string;
+  body: Record<string, unknown>;
+}
+
+interface MockOptions {
+  ownerType?: 'User' | 'Organization';
+  visibility?: 'public' | 'private';
+  plan?: string | null;
+  admin?: boolean;
+  /** The project file on the base; null: none. */
+  projectFile?: string | null;
+  files?: Record<string, string>;
+  /** Landings in the window: how many, and their CI minutes. */
+  landings?: { count: number; minutes: number; mergify?: boolean };
+  rulesets?: Ruleset[];
+  variables?: Record<string, string>;
+  /** Pull requests in Mergify's queue (open, labelled queued). */
+  mergifyQueued?: number;
+  /** Polls until the queued ones have landed. */
+  drainAfterPolls?: number;
+  /** Mergify reports a Summary check on new pull requests. */
+  mergifyInstalled?: boolean;
+  /** The checks a new pull request gets. */
+  newPullChecks?: MockRun[];
+  /** GitHub's queue takes a pull request out instead of landing it. */
+  queueFails?: string;
+}
+
+const protectMain = (extra: Ruleset['rules'] = []): Ruleset => ({
+  id: 7,
+  name: 'protect-main',
+  rules: [
+    { type: 'deletion' },
+    { type: 'non_fast_forward' },
+    {
+      type: 'required_status_checks',
+      parameters: {
+        strict_required_status_checks_policy: false,
+        required_status_checks: [{ context: CHECK, integration_id: ACTIONS }],
+      },
+    },
+    {
+      type: 'pull_request',
+      parameters: {
+        required_approving_review_count: 0,
+        allowed_merge_methods: ['squash'],
+      },
+    },
+    ...extra,
+  ],
+});
+
+/**
+ * A GitHub with one repository: commits as file snapshots, branches, pull
+ * requests with check runs, rulesets, variables and GitHub's merge queue,
+ * answering the calls the step makes and recording every write.
+ */
+function mockGitHub(options: MockOptions = {}) {
+  let counter = 0;
+  const nextSha = () => (++counter).toString(16).padStart(40, 'a');
+  const commits = new Map<string, Map<string, string>>();
+  const branches = new Map<string, string>();
+  const checkRuns = new Map<string, MockRun[]>();
+  const pulls: MockPull[] = [];
+  const rulesets: Ruleset[] = options.rulesets ?? [protectMain()];
+  const variables = new Map<string, { value: string; updated: number }>(
+    Object.entries(options.variables ?? {}).map(([name, value]) => [
+      name,
+      { value, updated: NOW - DAY },
+    ]),
+  );
+  const writes: Write[] = [];
+  const reads: string[][] = [];
+  let polls = 0;
+  const commit = (files: Map<string, string>) => {
+    const sha = nextSha();
+    commits.set(sha, files);
+    return sha;
+  };
+  const main = commit(
+    new Map(
+      Object.entries({
+        ...(options.projectFile === null
+          ? {}
+          : { '.factory/project.yml': options.projectFile ?? STARTER }),
+        '.github/workflows/ci.yml': WORKFLOW,
+        'README.md': '# Shop\n',
+        ...options.files,
+      }),
+    ),
+  );
+  branches.set('main', main);
+  const landings = options.landings ?? { count: 3, minutes: 10 };
+  for (let i = 0; i < landings.count; i++) {
+    const head = commit(new Map(commits.get(main)!));
+    const mergedAt = NOW - (i + 1) * Math.floor((13 * DAY) / landings.count);
+    pulls.push({
+      number: 100 + i,
+      branch: `topic-${i}`,
+      head,
+      state: 'closed',
+      merged: true,
+      mergedAt,
+      createdAt: mergedAt - DAY,
+      mergeCommit: nextSha(),
+      queued: false,
+      byQueue: false,
+      labels: [],
+    });
+    checkRuns.set(head, [
+      { name: 'lint', minutes: landings.minutes / 2 },
+      { name: CHECK, minutes: landings.minutes },
+      ...(landings.mergify
+        ? [{ name: 'Summary', appId: MERGIFY_APP, appSlug: 'mergify' }]
+        : []),
+    ]);
+  }
+  for (let i = 0; i < (options.mergifyQueued ?? 0); i++)
+    pulls.push({
+      number: 200 + i,
+      branch: `queued-${i}`,
+      head: commit(new Map(commits.get(main)!)),
+      state: 'open',
+      merged: false,
+      mergedAt: null,
+      createdAt: NOW - DAY,
+      mergeCommit: null,
+      queued: false,
+      byQueue: false,
+      labels: ['queued'],
+    });
+
+  const ok = (value: unknown): RunResult => ({
+    code: 0,
+    stdout: JSON.stringify(value),
+    stderr: '',
+  });
+  const fail = (status: number, message = 'Not Found'): RunResult => ({
+    code: 1,
+    stdout: '',
+    stderr: `gh: ${message} (HTTP ${status})\n`,
+  });
+  const iso = (ms: number | null) =>
+    ms === null ? null : new Date(ms).toISOString();
+  const resolve = (ref: string) =>
+    branches.get(ref) ?? (commits.has(ref) ? ref : undefined);
+  const suiteOf = (sha: string, path: string) =>
+    createHash('sha1').update(`${sha} ${path}`).digest().readUInt32BE(0);
+  const pullRow = (pull: MockPull) => ({
+    number: pull.number,
+    head: { sha: pull.head, ref: pull.branch, repo: { full_name: REPO } },
+    created_at: iso(pull.createdAt),
+    updated_at: iso(pull.mergedAt ?? pull.createdAt),
+    merged_at: iso(pull.mergedAt),
+  });
+  /** GitHub's queue lands a queued pull request: the base takes its head's files. */
+  const land = (pull: MockPull) => {
+    pull.state = 'closed';
+    pull.merged = true;
+    pull.queued = false;
+    pull.byQueue = true;
+    pull.mergedAt = NOW;
+    const sha = commit(new Map(commits.get(pull.head)!));
+    branches.set('main', sha);
+    pull.mergeCommit = sha;
+  };
+  const drain = () => {
+    polls++;
+    if (polls >= (options.drainAfterPolls ?? 1))
+      for (const pull of pulls)
+        if (pull.labels.includes('queued')) {
+          pull.labels = [];
+          pull.state = 'closed';
+        }
+  };
+
+  const graphql = (args: readonly string[]): RunResult => {
+    const fields = new Map<string, string>();
+    for (let i = 2; i < args.length; i += 2) {
+      const [name, ...rest] = args[i + 1]!.split('=');
+      fields.set(name!, rest.join('='));
+    }
+    const query = fields.get('query');
+    if (query === QUEUE_QUERY) {
+      drain();
+      const queued = pulls.filter(
+        (pull) => pull.queued || pull.labels.includes('queued'),
+      );
+      return ok({
+        data: {
+          repository: {
+            mergeQueue: {
+              entries: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: queued.map((pull) => ({
+                  state: 'QUEUED',
+                  pullRequest: { number: pull.number },
+                })),
+              },
+            },
+          },
+        },
+      });
+    }
+    if (query === PULL_QUERY) {
+      const pull = pulls.find(
+        (one) => one.number === Number(fields.get('number')),
+      );
+      if (!pull) return ok({ data: { repository: { pullRequest: null } } });
+      if (pull.queued) {
+        if (options.queueFails) {
+          pull.queued = false;
+          (pull as MockPull & { removed?: string }).removed =
+            options.queueFails;
+        } else land(pull);
+      }
+      const removed = (pull as MockPull & { removed?: string }).removed;
+      return ok({
+        data: {
+          repository: {
+            pullRequest: {
+              id: `PR_${pull.number}`,
+              number: pull.number,
+              state: pull.merged
+                ? 'MERGED'
+                : pull.state === 'open'
+                  ? 'OPEN'
+                  : 'CLOSED',
+              merged: pull.merged,
+              mergedAt: iso(pull.mergedAt),
+              mergedBy: pull.merged ? { login: 'someone' } : null,
+              headRefOid: pull.head,
+              mergeCommit: pull.mergeCommit ? { oid: pull.mergeCommit } : null,
+              mergeQueueEntry: pull.queued ? { state: 'QUEUED' } : null,
+              timelineItems: {
+                nodes: pull.byQueue
+                  ? [
+                      {
+                        __typename: 'RemovedFromMergeQueueEvent',
+                        createdAt: iso(NOW),
+                        reason: 'merged',
+                        actor: {
+                          __typename: 'Bot',
+                          login: 'github-merge-queue',
+                        },
+                        beforeCommit: { oid: pull.mergeCommit },
+                      },
+                    ]
+                  : removed
+                    ? [
+                        {
+                          __typename: 'RemovedFromMergeQueueEvent',
+                          createdAt: iso(NOW),
+                          reason: removed,
+                          actor: {
+                            __typename: 'Bot',
+                            login: 'github-merge-queue',
+                          },
+                          beforeCommit: { oid: pull.head },
+                        },
+                      ]
+                    : [],
+              },
+            },
+          },
+        },
+      });
+    }
+    throw new Error(`unexpected GraphQL ${String(query).slice(0, 40)}`);
+  };
+
+  const run: Runner = (command, args, runOptions) => {
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge') {
+      writes.push({
+        command: 'gh pr merge',
+        method: 'COMMAND',
+        path: args[2]!,
+        body: {},
+      });
+      const pull = pulls.find(
+        (one) => one.branch === args[2] && one.state === 'open',
+      );
+      if (!pull) return fail(422, 'no pull request');
+      pull.queued = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command !== 'gh' || args[0] !== 'api')
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    if (args[1] === 'graphql') {
+      reads.push([...args]);
+      return graphql(args);
+    }
+    let method = 'GET';
+    let target = '';
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--method') method = args[++i]!;
+      else if (args[i] === '--input') i++;
+      else if (!args[i]!.startsWith('--')) target = args[i]!;
+    }
+    const url = new URL(`https://api.github.com/${target}`);
+    const query = url.searchParams;
+    const rest = decodeURIComponent(url.pathname).replace(`/repos/${REPO}`, '');
+    const body = runOptions?.input
+      ? (JSON.parse(runOptions.input) as Record<string, unknown>)
+      : {};
+    if (method === 'GET') reads.push([target]);
+    else writes.push({ command: 'gh api', method, path: target, body });
+
+    if (rest === '' && method === 'GET')
+      return ok({
+        full_name: REPO,
+        default_branch: 'main',
+        owner: { type: options.ownerType ?? 'Organization' },
+        visibility: options.visibility ?? 'public',
+        archived: false,
+        permissions: { admin: options.admin !== false, push: true },
+      });
+    if (url.pathname === '/orgs/acme')
+      return options.plan ? ok({ plan: { name: options.plan } }) : fail(404);
+    if (rest === '/branches/main')
+      return ok({ name: 'main', commit: { sha: branches.get('main') } });
+    const contents = /^\/contents(?:\/(.*))?$/.exec(rest);
+    if (contents && method === 'GET') {
+      const files = commits.get(resolve(query.get('ref') ?? 'main') ?? '');
+      if (!files) return fail(404);
+      const path = contents[1] ?? '';
+      const text = files.get(path);
+      if (text !== undefined)
+        return ok({
+          type: 'file',
+          sha: blobSha(text),
+          encoding: 'base64',
+          content: Buffer.from(text).toString('base64'),
+        });
+      const prefix = path ? `${path}/` : '';
+      const names = [
+        ...new Set(
+          [...files.keys()]
+            .filter((file) => file.startsWith(prefix))
+            .map((file) => file.slice(prefix.length).split('/')[0]!),
+        ),
+      ];
+      if (!names.length) return fail(404);
+      return ok(
+        names.map((name) => ({
+          name,
+          type: files.has(prefix + name) ? 'file' : 'dir',
+        })),
+      );
+    }
+    if (contents && method === 'PUT') {
+      const path = contents[1]!;
+      const branch = String(body.branch);
+      const head = branches.get(branch);
+      if (!head) return fail(404, 'Branch not found');
+      const files = new Map(commits.get(head)!);
+      const current = files.get(path);
+      if (current !== undefined && body.sha !== blobSha(current))
+        return fail(409, 'does not match');
+      if (current === undefined && body.sha !== undefined) return fail(422);
+      files.set(
+        path,
+        Buffer.from(String(body.content), 'base64').toString('utf8'),
+      );
+      branches.set(branch, commit(files));
+      return ok({ content: { path } });
+    }
+    const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
+    if (ref) {
+      const sha = branches.get(ref[1]!);
+      return sha
+        ? ok({ ref: `refs/heads/${ref[1]}`, object: { sha } })
+        : fail(404);
+    }
+    if (rest === '/git/refs' && method === 'POST') {
+      const name = String(body.ref).replace('refs/heads/', '');
+      if (branches.has(name)) return fail(422, 'Reference already exists');
+      branches.set(name, String(body.sha));
+      return ok({ ref: body.ref });
+    }
+    if (rest === '/pulls' && method === 'GET') {
+      const state = query.get('state');
+      const rows = pulls
+        .filter((pull) => pull.state === state)
+        .sort(
+          (a, b) => (b.mergedAt ?? b.createdAt) - (a.mergedAt ?? a.createdAt),
+        );
+      const page = Number(query.get('page') ?? 1);
+      const per = Number(query.get('per_page') ?? 30);
+      const slice = rows.slice((page - 1) * per, page * per).map(pullRow);
+      return ok(args.includes('--slurp') ? [slice] : slice);
+    }
+    if (rest === '/pulls' && method === 'POST') {
+      const branch = String(body.head);
+      const head = branches.get(branch);
+      if (!head) return fail(422, 'head missing');
+      const number = Math.max(0, ...pulls.map((pull) => pull.number)) + 1;
+      pulls.push({
+        number,
+        branch,
+        head,
+        state: 'open',
+        merged: false,
+        mergedAt: null,
+        createdAt: NOW,
+        mergeCommit: null,
+        queued: false,
+        byQueue: false,
+        labels: [],
+      });
+      checkRuns.set(head, [
+        ...(options.newPullChecks ?? [{ name: CHECK, minutes: 5 }]),
+        ...(options.mergifyInstalled
+          ? [{ name: 'Summary', appId: MERGIFY_APP, appSlug: 'mergify' }]
+          : []),
+      ]);
+      return ok({ number });
+    }
+    const runs = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(rest);
+    if (runs) {
+      const sha = runs[1]!;
+      return ok({
+        check_runs: (checkRuns.get(sha) ?? []).map((one) => ({
+          name: one.name,
+          app: {
+            id: one.appId ?? ACTIONS,
+            slug: one.appSlug ?? 'github-actions',
+          },
+          check_suite: {
+            id: suiteOf(sha, one.path ?? '.github/workflows/ci.yml'),
+          },
+          status: one.status ?? 'completed',
+          conclusion: one.conclusion === undefined ? 'success' : one.conclusion,
+          started_at: iso(NOW - 2 * DAY),
+          completed_at: iso(NOW - 2 * DAY + (one.minutes ?? 1) * 60_000),
+        })),
+      });
+    }
+    if (rest === '/actions/runs') {
+      const sha = query.get('head_sha')!;
+      const paths = new Set(
+        (checkRuns.get(sha) ?? [])
+          .filter((one) => (one.appId ?? ACTIONS) === ACTIONS)
+          .map((one) => one.path ?? '.github/workflows/ci.yml'),
+      );
+      return ok({
+        workflow_runs: [...paths].map((path) => ({
+          path,
+          check_suite_id: suiteOf(sha, path),
+        })),
+      });
+    }
+    if (rest === '/rules/branches/main')
+      return ok(
+        rulesets.flatMap((ruleset) =>
+          ruleset.rules.map((rule) => ({ ...rule, ruleset_id: ruleset.id })),
+        ),
+      );
+    if (rest === '/rulesets' && method === 'GET')
+      return ok([
+        rulesets.map((ruleset) => ({
+          id: ruleset.id,
+          name: ruleset.name,
+          target: 'branch',
+          source_type: 'Repository',
+          enforcement: 'active',
+        })),
+      ]);
+    const ruleset = /^\/rulesets\/(\d+)$/.exec(rest);
+    if (ruleset) {
+      const found = rulesets.find((one) => one.id === Number(ruleset[1]));
+      if (!found) return fail(404);
+      if (method === 'PUT') {
+        found.rules = body.rules as Ruleset['rules'];
+        return ok({ id: found.id });
+      }
+      return ok({
+        id: found.id,
+        name: found.name,
+        target: 'branch',
+        source_type: 'Repository',
+        enforcement: 'active',
+        conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } },
+        rules: found.rules,
+        bypass_actors: [],
+        updated_at: iso(NOW - DAY),
+      });
+    }
+    const variable = /^\/actions\/variables(?:\/(.+))?$/.exec(rest);
+    if (variable) {
+      const name = variable[1];
+      if (method === 'GET') {
+        const found = name ? variables.get(name) : undefined;
+        return found
+          ? ok({ name, value: found.value, updated_at: iso(found.updated) })
+          : fail(404);
+      }
+      if (method === 'POST') {
+        variables.set(String(body.name), {
+          value: String(body.value),
+          updated: NOW,
+        });
+        return ok({});
+      }
+      if (method === 'PATCH') {
+        if (!variables.has(name!)) return fail(404);
+        variables.set(name!, { value: String(body.value), updated: NOW });
+        return ok({});
+      }
+      if (method === 'DELETE') {
+        variables.delete(name!);
+        return ok({});
+      }
+    }
+    if (rest === '/issues' && query.get('labels') === 'queued') {
+      drain();
+      return ok([
+        pulls
+          .filter(
+            (pull) => pull.state === 'open' && pull.labels.includes('queued'),
+          )
+          .map((pull) => ({ number: pull.number, pull_request: {} })),
+      ]);
+    }
+    throw new Error(`unexpected gh api ${method} ${target}`);
+  };
+  return {
+    run,
+    writes,
+    reads,
+    pulls,
+    branches,
+    variables,
+    rulesets,
+    checkRuns,
+    fileOn: (branch: string, path: string) =>
+      commits.get(branches.get(branch)!)?.get(path),
+    /** A person merges a pull request: the base takes its head's files. */
+    merge(number: number) {
+      const pull = pulls.find((one) => one.number === number)!;
+      pull.state = 'closed';
+      pull.merged = true;
+      pull.mergedAt = NOW;
+      const sha = commit(new Map(commits.get(pull.head)!));
+      branches.set('main', sha);
+      pull.mergeCommit = sha;
+    },
+    openPulls: () => pulls.filter((pull) => pull.state === 'open'),
+  };
+}
+
+function harness(
+  gh: ReturnType<typeof mockGitHub>,
+  options: { interactive?: boolean; typed?: string[] } = {},
+) {
+  const home = testTempDir('setup-merge-queue-');
+  const out: string[] = [];
+  const err: string[] = [];
+  const shown: Question[] = [];
+  const typed = [...(options.typed ?? [])];
+  const people: Change[] = [];
+  let slept = 0;
+  const step = createMergeQueueStep({
+    checkout: join(home, 'no-checkout'),
+    now: () => NOW,
+    sleep: async () => {
+      slept++;
+    },
+    pollMs: 0,
+  });
+  const io: SetupIo = {
+    out: (line) => out.push(line),
+    err: (line) => err.push(line),
+    interactive: options.interactive ?? false,
+    ask: async (question) => {
+      shown.push(question);
+      return typed.shift() ?? '';
+    },
+    confirm: async () => true,
+    waitForPerson: async (change) => {
+      if (!options.interactive)
+        throw new Error(`setup: "${change.summary}" needs a person`);
+      people.push(change);
+    },
+    now: () => new Date(NOW),
+  };
+  const deps: EngineDeps = {
+    steps: [step as SetupStep],
+    home,
+    userHome: home,
+    uid: 501,
+    env: { FACTORY_HOME: home },
+    run: gh.run,
+    io,
+  };
+  return { deps, home, out, err, shown, people, slept: () => slept, step };
+}
+
+const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
+  dryRun: false,
+  yes: true,
+  planJson: false,
+  answers: { repo: REPO },
+  ...overrides,
+});
+
+const answering = (mergeQueue: string, overrides: Partial<SetupOptions> = {}) =>
+  options({ answers: { repo: REPO, mergeQueue }, ...overrides });
+
+/** The step's entry in the `--plan --json` output. */
+const planned = (h: { out: string[] }) =>
+  (
+    JSON.parse(h.out.join('\n')) as {
+      steps: {
+        detected: { lines: string[] };
+        questions: Record<string, unknown>[];
+      }[];
+    }
+  ).steps[0]!;
+
+const writesOf = (gh: ReturnType<typeof mockGitHub>) =>
+  gh.writes.map((write) =>
+    write.command === 'gh pr merge'
+      ? `gh pr merge ${write.path}`
+      : `${write.method} ${write.path}`,
+  );
+
+describe('suggestEngine', () => {
+  const yes = { state: 'yes' as const, reason: 'public' };
+  const no = { state: 'no' as const, reason: 'personal account' };
+
+  test('suggests none under two hours of CI a day, with the numbers that say so', () => {
+    expect(
+      suggestEngine(
+        { landings: 14, medianMinutes: 30, maxMinutes: 40, sampled: 10 },
+        yes,
+      ),
+    ).toEqual({
+      engine: 'none',
+      reason:
+        '14 landings in 14 days at a median 30 minutes of CI is about 30 minutes of CI a day, under two hours, so a head behind the base costs at most one more CI run',
+    });
+  });
+
+  test("suggests GitHub's merge queue over two hours a day where it is available", () => {
+    expect(
+      suggestEngine(
+        { landings: 56, medianMinutes: 40, maxMinutes: 50, sampled: 10 },
+        yes,
+      ),
+    ).toEqual({
+      engine: 'github',
+      reason:
+        "56 landings in 14 days at a median 40 minutes of CI is about 160 minutes of CI a day, over two hours, and GitHub's merge queue is available here with no outside app or account",
+    });
+  });
+
+  test("suggests Mergify over two hours a day where GitHub's queue is not available", () => {
+    expect(
+      suggestEngine(
+        { landings: 56, medianMinutes: 40, maxMinutes: 50, sampled: 10 },
+        no,
+      ),
+    ).toEqual({
+      engine: 'mergify',
+      reason:
+        "56 landings in 14 days at a median 40 minutes of CI is about 160 minutes of CI a day, over two hours, and GitHub's merge queue is not available here (personal account)",
+    });
+  });
+
+  test('suggests none when nothing landed, no CI was read or the window is unreadable', () => {
+    expect(
+      suggestEngine(
+        { landings: 0, medianMinutes: null, maxMinutes: null, sampled: 0 },
+        yes,
+      ).engine,
+    ).toBe('none');
+    expect(
+      suggestEngine(
+        { landings: 9, medianMinutes: null, maxMinutes: null, sampled: 0 },
+        yes,
+      ).reason,
+    ).toBe(
+      '9 landings in 14 days, but no CI was read on their heads, so start with no queue',
+    );
+    expect(suggestEngine(null, yes).engine).toBe('none');
+  });
+});
+
+describe('githubQueueAvailability', () => {
+  test("never offers a personal account's repository GitHub's queue", () => {
+    for (const visibility of ['public', 'private'])
+      expect(
+        githubQueueAvailability({
+          ownerType: 'User',
+          visibility,
+          plan: 'enterprise',
+        }).state,
+      ).toBe('no');
+  });
+
+  test("an organization's public repository has it, a private one only on Enterprise Cloud", () => {
+    expect(
+      githubQueueAvailability({
+        ownerType: 'Organization',
+        visibility: 'public',
+        plan: null,
+      }).state,
+    ).toBe('yes');
+    expect(
+      githubQueueAvailability({
+        ownerType: 'Organization',
+        visibility: 'private',
+        plan: 'enterprise',
+      }).state,
+    ).toBe('yes');
+    expect(
+      githubQueueAvailability({
+        ownerType: 'Organization',
+        visibility: 'internal',
+        plan: null,
+      }).state,
+    ).toBe('yes');
+    expect(
+      githubQueueAvailability({
+        ownerType: 'Organization',
+        visibility: 'private',
+        plan: 'team',
+      }),
+    ).toEqual({
+      state: 'no',
+      reason:
+        "a private repository can use GitHub's merge queue only on GitHub Enterprise Cloud, and the organization's plan is team",
+    });
+    expect(
+      githubQueueAvailability({
+        ownerType: 'Organization',
+        visibility: 'private',
+        plan: null,
+      }).state,
+    ).toBe('unknown');
+    expect(
+      githubQueueAvailability({
+        ownerType: null,
+        visibility: 'public',
+        plan: null,
+      }).state,
+    ).toBe('no');
+  });
+});
+
+describe('addMergeGroupTrigger', () => {
+  test('adds one line under a block mapping and keeps comments', () => {
+    const edit = addMergeGroupTrigger(WORKFLOW);
+    expect(edit).toEqual({
+      text: WORKFLOW.replace('on:\n', 'on:\n  merge_group:\n'),
+    });
+  });
+
+  test('adds the name to a flow list, a scalar and a block list', () => {
+    expect(
+      addMergeGroupTrigger('on: [push, pull_request]\njobs: {}\n'),
+    ).toEqual({
+      text: 'on: [push, pull_request, merge_group]\njobs: {}\n',
+    });
+    expect(
+      addMergeGroupTrigger('on: pull_request # every one\njobs: {}\n'),
+    ).toEqual({
+      text: 'on: [pull_request, merge_group] # every one\njobs: {}\n',
+    });
+    expect(addMergeGroupTrigger('on:\n  - pull_request\njobs: {}\n')).toEqual({
+      text: 'on:\n  - merge_group\n  - pull_request\njobs: {}\n',
+    });
+  });
+
+  test('leaves a workflow that has merge_group as it is', () => {
+    const text = 'on:\n  pull_request:\n  merge_group:\njobs: {}\n';
+    expect(addMergeGroupTrigger(text)).toEqual({ text });
+  });
+
+  test('refuses what it cannot edit or would change beyond on:', () => {
+    expect(addMergeGroupTrigger('jobs: {}\n')).toEqual({
+      error: 'the workflow has no `on:` it can read',
+    });
+    expect(addMergeGroupTrigger('on: {pull_request: {}}\njobs: {}\n')).toEqual({
+      error: 'the workflow names its events in a form setup does not edit',
+    });
+    expect(addMergeGroupTrigger('on: [\n')).toEqual({
+      error: 'the workflow is not valid YAML',
+    });
+  });
+});
+
+describe('withLandingQueue', () => {
+  const config = checkProjectText(STARTER, REPO, 'main').config!;
+
+  test("names the engine with the step's freeze variable and keeps the rest of the file", () => {
+    const edit = withLandingQueue(STARTER, 'github', config);
+    if (!('text' in edit)) throw new Error(edit.error);
+    expect(edit.text).toContain(
+      "# The factory's settings for this repository.",
+    );
+    expect(parse(edit.text).landing).toEqual({
+      queue: { engine: 'github', freezeVariable: 'MERGE_QUEUE_FREEZE' },
+    });
+    expect(checkProjectText(edit.text, REPO, 'main').error).toBeNull();
+    const back = withLandingQueue(edit.text, 'none', config);
+    expect('text' in back && parse(back.text).landing).toEqual({
+      queue: { engine: 'none' },
+    });
+  });
+
+  test('replaces a deprecated product.mergeQueue, which may not stand beside landing', () => {
+    const legacy = STARTER.replace(/landing:\n(?: .*\n)+/, '').replace(
+      'product:\n',
+      'product:\n  mergeQueue:\n    bot: mergify[bot]\n    branchPrefix: mergify/merge-queue/\n    variable: MERGE_QUEUE\n    value: mergify\n',
+    );
+    const legacyConfig = checkProjectText(legacy, REPO, 'main').config!;
+    const edit = withLandingQueue(legacy, 'mergify', legacyConfig);
+    if (!('text' in edit)) throw new Error(edit.error);
+    expect(parse(edit.text).product.mergeQueue).toBeUndefined();
+    expect(checkProjectText(edit.text, REPO, 'main').error).toBeNull();
+  });
+});
+
+describe('starter files', () => {
+  test('a .mergify.yml whose queue takes ready pull requests without the hold label once the checks pass', () => {
+    const text = starterMergifyConfig({
+      base: 'main',
+      checks: [CHECK, 'lint: unit'],
+      holdLabel: 'hold',
+      mergeMethod: 'squash',
+      timeoutMinutes: 60,
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    });
+    expect(parse(text)).toEqual({
+      queue_rules: [
+        {
+          name: 'default',
+          batch_size: 1,
+          queue_conditions: [
+            'base = main',
+            '-draft',
+            '-label = hold',
+            'check-success = CI result',
+            'check-success = lint: unit',
+          ],
+          merge_conditions: [
+            '-label = hold',
+            'check-success = CI result',
+            'check-success = lint: unit',
+          ],
+          merge_method: 'squash',
+          checks_timeout: '60 min',
+        },
+      ],
+    });
+    expect(text).toContain('MERGE_QUEUE is `mergify`');
+  });
+
+  test('the merge queue rule takes the merge method and a timeout from the CI read', () => {
+    expect(checkTimeoutMinutes(null)).toBe(60);
+    expect(
+      checkTimeoutMinutes({
+        landings: 3,
+        medianMinutes: 5,
+        maxMinutes: 7,
+        sampled: 3,
+      }),
+    ).toBe(30);
+    expect(
+      checkTimeoutMinutes({
+        landings: 3,
+        medianMinutes: 50,
+        maxMinutes: 64,
+        sampled: 3,
+      }),
+    ).toBe(130);
+    expect(
+      checkTimeoutMinutes({
+        landings: 3,
+        medianMinutes: 300,
+        maxMinutes: 300,
+        sampled: 3,
+      }),
+    ).toBe(360);
+    expect(
+      mergeQueueRule({ mergeMethod: 'squash', timeoutMinutes: 40 }),
+    ).toEqual({
+      type: 'merge_queue',
+      parameters: {
+        check_response_timeout_minutes: 40,
+        grouping_strategy: 'ALLGREEN',
+        max_entries_to_build: 5,
+        max_entries_to_merge: 5,
+        merge_method: 'SQUASH',
+        min_entries_to_merge: 1,
+        min_entries_to_merge_wait_minutes: 5,
+      },
+    });
+  });
+});
+
+describe('the read-only runner', () => {
+  test('runs the GitHub engine queries, and no other GraphQL document', () => {
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PULL_QUERY}`,
+        '-f',
+        'owner=acme',
+        '-f',
+        'name=shop',
+        '-F',
+        'number=7',
+      ]),
+    ).toBe(true);
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '-f',
+        `query=${QUEUE_QUERY}`,
+        '-f',
+        'owner=acme',
+        '-f',
+        'branch=main',
+        '-F',
+        'first=100',
+      ]),
+    ).toBe(true);
+    expect(
+      readsOnly('gh', ['api', 'graphql', '-f', 'query=mutation { x }']),
+    ).toBe(false);
+    expect(
+      readsOnly('gh', ['api', 'graphql', '-f', `query=${PULL_QUERY} `]),
+    ).toBe(false);
+    // `-F name=@path` reads a file; a second document; a raw body.
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PULL_QUERY}`,
+        '-F',
+        'number=@secret',
+      ]),
+    ).toBe(false);
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PULL_QUERY}`,
+        '-f',
+        `query=${QUEUE_QUERY}`,
+      ]),
+    ).toBe(false);
+    expect(
+      readsOnly('gh', ['api', 'graphql', '-F', `query=${PULL_QUERY}`]),
+    ).toBe(false);
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '--input',
+        '-',
+        '-f',
+        `query=${PULL_QUERY}`,
+      ]),
+    ).toBe(false);
+    expect(
+      readsOnly('gh', [
+        'api',
+        'graphql',
+        '-f',
+        `query=${PULL_QUERY}`,
+        '--method',
+        'POST',
+      ]),
+    ).toBe(false);
+  });
+});
+
+describe('the merge-queue step', () => {
+  test("asks for the engine with the suggestion and its reason, and never offers a personal account GitHub's queue", async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      landings: { count: 28, minutes: 70 },
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    expect(planned(h).questions).toEqual([
+      expect.objectContaining({
+        id: 'mergeQueue',
+        options: [
+          expect.objectContaining({ value: 'none' }),
+          expect.objectContaining({ value: 'mergify' }),
+        ],
+        suggestion: 'mergify',
+        reason:
+          "28 landings in 14 days at a median 70 minutes of CI is about 140 minutes of CI a day, over two hours, and GitHub's merge queue is not available here (a personal account's repositories cannot use GitHub's merge queue)",
+      }),
+    ]);
+    expect(planned(h).detected.lines).toContain(
+      'last 14 days: 28 landings, median 70 minutes of CI over 10 heads',
+    );
+    // An answers file cannot choose it either.
+    const refused = harness(mockGitHub({ ownerType: 'User' }));
+    expect(await runSetup(refused.deps, answering('github'))).toBe(2);
+    expect(refused.err.join('\n')).toContain(
+      'the answer is one of none, mergify',
+    );
+  });
+
+  test("suggests GitHub's queue to a busy organization repository and none to a quiet one", async () => {
+    const busy = harness(mockGitHub({ landings: { count: 28, minutes: 70 } }));
+    await runSetup(busy.deps, options({ planJson: true }));
+    expect(planned(busy).questions[0]).toMatchObject({
+      suggestion: 'github',
+      options: [{ value: 'none' }, { value: 'github' }, { value: 'mergify' }],
+    });
+    const quiet = harness(mockGitHub({ landings: { count: 4, minutes: 12 } }));
+    await runSetup(quiet.deps, options({ planJson: true }));
+    expect(planned(quiet).questions[0]).toMatchObject({
+      suggestion: 'none',
+      reason:
+        '4 landings in 14 days at a median 12 minutes of CI is about 3.4 minutes of CI a day, under two hours, so a head behind the base costs at most one more CI run',
+    });
+  });
+
+  test('none: plans nothing on a starter project and checks the ruleset', async () => {
+    const gh = mockGitHub();
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('none'))).toBe(0);
+    expect(gh.writes).toEqual([]);
+    expect(h.out).toContain('  changes: none');
+    expect(h.out).toContain(
+      '  branch rules on main: squash only, CI result required',
+    );
+    const loose = mockGitHub({
+      rulesets: [{ id: 7, name: 'protect-main', rules: [] }],
+    });
+    const l = harness(loose);
+    expect(await runSetup(l.deps, answering('none'))).toBe(1);
+    expect(l.out.join('\n')).toContain(
+      'branch rules on main: checks CI result not required; merge methods any, not squash alone',
+    );
+  });
+
+  test('github: a pull request with merge_group, then the rule and a test that lands through the queue while admission is frozen', async () => {
+    const gh = mockGitHub({ landings: { count: 28, minutes: 70 } });
+    const first = harness(gh);
+    // The first run opens the pull request and stops until it is merged.
+    expect(await runSetup(first.deps, answering('github'))).toBe(1);
+    const enginePull = gh.openPulls()[0]!;
+    expect(enginePull.branch.startsWith(ENGINE_BRANCH_PREFIX)).toBe(true);
+    expect(writesOf(gh)).toEqual([
+      'POST repos/acme/shop/git/refs',
+      'PUT repos/acme/shop/contents/.factory/project.yml',
+      'PUT repos/acme/shop/contents/.github/workflows/ci.yml',
+      'POST repos/acme/shop/pulls',
+    ]);
+    expect(gh.fileOn(enginePull.branch, '.github/workflows/ci.yml')).toBe(
+      WORKFLOW.replace('on:\n', 'on:\n  merge_group:\n'),
+    );
+    expect(
+      parse(gh.fileOn(enginePull.branch, '.factory/project.yml')!).landing,
+    ).toEqual({
+      queue: { engine: 'github', freezeVariable: 'MERGE_QUEUE_FREEZE' },
+    });
+    expect(first.out.join('\n')).toContain(
+      `merge queue: github is set up by #${enginePull.number}, which is open`,
+    );
+    // Until it is merged, a run plans nothing more.
+    const waiting = harness(gh);
+    gh.writes.length = 0;
+    expect(await runSetup(waiting.deps, answering('github'))).toBe(1);
+    expect(gh.writes).toEqual([]);
+
+    gh.merge(enginePull.number);
+    const second = harness(gh);
+    expect(await runSetup(second.deps, answering('github'))).toBe(0);
+    expect(writesOf(gh)).toEqual([
+      'PUT repos/acme/shop/rulesets/7',
+      'POST repos/acme/shop/actions/variables',
+      'POST repos/acme/shop/git/refs',
+      `PUT repos/acme/shop/contents/${TEST_MARKER_PATH}`,
+      'POST repos/acme/shop/pulls',
+      expect.stringMatching(
+        new RegExp(`^gh pr merge ${TEST_BRANCH_PREFIX}[0-9a-f]{12}$`),
+      ),
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+    ]);
+    const rule = gh.rulesets[0]!.rules.find(
+      (one) => one.type === 'merge_queue',
+    );
+    expect(rule?.parameters).toMatchObject({
+      merge_method: 'SQUASH',
+      check_response_timeout_minutes: 140,
+    });
+    // The rest of the ruleset is kept.
+    expect(gh.rulesets[0]!.rules.map((one) => one.type)).toEqual([
+      'deletion',
+      'non_fast_forward',
+      'required_status_checks',
+      'pull_request',
+      'merge_queue',
+    ]);
+    expect(gh.variables.has('MERGE_QUEUE_FREEZE')).toBe(false);
+    const test = gh.pulls.find((pull) =>
+      pull.branch.startsWith(TEST_BRANCH_PREFIX),
+    )!;
+    expect(test).toMatchObject({ merged: true, byQueue: true });
+    expect(second.out).toContain(
+      `  merge queue test: GitHub's queue landed #${test.number} (https://github.com/acme/shop/pull/${test.number})`,
+    );
+
+    // Set up: a run plans nothing and the doctor agrees.
+    gh.writes.length = 0;
+    const third = harness(gh);
+    expect(await runSetup(third.deps, answering('github'))).toBe(0);
+    expect(gh.writes).toEqual([]);
+    third.out.length = 0;
+    expect(await runDoctorSteps(third.deps)).toBe(0);
+    expect(third.out).toContain(
+      '    merge queue: main names github in landing.queue',
+    );
+    expect(third.out).toContain('doctor: ok (1 step)');
+  });
+
+  test('github: a test that leaves the queue stops the run, and admission is unfrozen', async () => {
+    const gh = mockGitHub({
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: github\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: {
+        '.github/workflows/ci.yml': WORKFLOW.replace(
+          'on:\n',
+          'on:\n  merge_group:\n',
+        ),
+      },
+      queueFails: 'failed_checks',
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('github'))).toBe(1);
+    expect(h.err.join('\n')).toContain(
+      "left GitHub's merge queue (failed checks)",
+    );
+    expect(gh.variables.has('MERGE_QUEUE_FREEZE')).toBe(false);
+    expect(writesOf(gh).at(-1)).toBe(
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+    );
+  });
+
+  test('github: a test whose own checks fail stops before it is queued', async () => {
+    const gh = mockGitHub({
+      projectFile: STARTER.replace('engine: none', 'engine: github'),
+      files: {
+        '.github/workflows/ci.yml': WORKFLOW.replace(
+          'on:\n',
+          'on:\n  merge_group:\n',
+        ),
+      },
+      newPullChecks: [{ name: CHECK, conclusion: 'failure' }],
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('github'))).toBe(1);
+    expect(h.err.join('\n')).toContain('checks failed: CI result (failure)');
+    expect(writesOf(gh).some((write) => write.startsWith('gh pr merge'))).toBe(
+      false,
+    );
+  });
+
+  test('mergify: the app as a manual change, a pull request with .mergify.yml, then the variable once Mergify answered', async () => {
+    const gh = mockGitHub({ ownerType: 'User', mergifyInstalled: true });
+    const first = harness(gh, { interactive: true });
+    expect(
+      await runSetup(first.deps, answering('mergify', { yes: true })),
+    ).toBe(1);
+    expect(first.people).toEqual([
+      expect.objectContaining({
+        kind: 'manual',
+        summary: 'install the Mergify app on acme/shop',
+        url: 'https://github.com/apps/mergify/installations/new',
+      }),
+    ]);
+    const pull = gh.openPulls()[0]!;
+    expect(
+      parse(gh.fileOn(pull.branch, '.mergify.yml')!).queue_rules[0]
+        .queue_conditions,
+    ).toContain('check-success = CI result');
+    expect(
+      parse(gh.fileOn(pull.branch, '.factory/project.yml')!).landing.queue,
+    ).toEqual({
+      engine: 'mergify',
+      freezeVariable: 'MERGE_QUEUE_FREEZE',
+    });
+    expect(first.out.join('\n')).toContain(
+      `  Mergify app: reported its checks on #${pull.number}`,
+    );
+    gh.merge(pull.number);
+    gh.writes.length = 0;
+    const second = harness(gh);
+    expect(await runSetup(second.deps, answering('mergify'))).toBe(0);
+    expect(gh.writes).toEqual([
+      expect.objectContaining({
+        method: 'POST',
+        path: 'repos/acme/shop/actions/variables',
+        body: { name: 'MERGE_QUEUE', value: 'mergify' },
+      }),
+    ]);
+    gh.writes.length = 0;
+    expect(await runSetup(harness(gh).deps, answering('mergify'))).toBe(0);
+    expect(gh.writes).toEqual([]);
+  });
+
+  test('mergify: the variable waits until Mergify has reported a check', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace('engine: none', 'engine: mergify'),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('mergify'))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      'Mergify app: no check from Mergify on a recent pull request',
+    );
+  });
+
+  test('switching from a Mergify queue that is on freezes, drains, turns it off and unfreezes before the pull request', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: mergify\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify' },
+      landings: { count: 3, minutes: 10, mergify: true },
+      mergifyQueued: 2,
+      drainAfterPolls: 3,
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    expect(writesOf(gh)).toEqual([
+      'POST repos/acme/shop/actions/variables',
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE',
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+      'POST repos/acme/shop/git/refs',
+      'PUT repos/acme/shop/contents/.factory/project.yml',
+      'POST repos/acme/shop/pulls',
+    ]);
+    expect(gh.writes[0]!.body).toEqual({
+      name: 'MERGE_QUEUE_FREEZE',
+      value: 'on',
+    });
+    expect(h.slept()).toBeGreaterThan(0);
+    expect(h.out).toContainEqual(
+      expect.stringMatching(/pull requests still in the queue$/),
+    );
+    expect(gh.variables.size).toBe(0);
+    const pull = gh
+      .openPulls()
+      .find((one) => one.branch.startsWith(ENGINE_BRANCH_PREFIX))!;
+    expect(
+      parse(gh.fileOn(pull.branch, '.factory/project.yml')!).landing.queue,
+    ).toEqual({ engine: 'none' });
+  });
+
+  test('a switch whose queue does not empty gives up and lifts the freeze it set', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: mergify\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify' },
+      mergifyQueued: 1,
+      drainAfterPolls: Number.POSITIVE_INFINITY,
+    });
+    const step = createMergeQueueStep({
+      checkout: '/nonexistent',
+      now: (() => {
+        let t = NOW;
+        return () => (t += 30 * 60_000);
+      })(),
+      sleep: async () => {},
+      pollMs: 0,
+    });
+    const h = harness(gh);
+    h.deps.steps = [step as SetupStep];
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    expect(h.err.join('\n')).toContain('gave up after');
+    expect(writesOf(gh)).toEqual([
+      'POST repos/acme/shop/actions/variables',
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+    ]);
+    expect(gh.variables.get('MERGE_QUEUE')?.value).toBe('mergify');
+  });
+
+  test('a switch with no freeze variable and a queue that is not empty does not start', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace('engine: none', 'engine: mergify'),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify' },
+      mergifyQueued: 1,
+      drainAfterPolls: Number.POSITIVE_INFINITY,
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      "switching to none cannot start: 1 pull requests are in Mergify's queue, and with no freezeVariable in landing.queue",
+    );
+  });
+
+  test('previews every change and makes none with --dry-run', async () => {
+    const gh = mockGitHub({ landings: { count: 28, minutes: 70 } });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('github', { dryRun: true }))).toBe(
+      0,
+    );
+    expect(gh.writes).toEqual([]);
+    const text = h.out.join('\n');
+    expect(text).toContain(
+      'commit .github/workflows/ci.yml to acme/shop branch factory/merge-queue-',
+    );
+    expect(text).toContain('+  merge_group:');
+    expect(text).toContain(
+      'GitHub POST repos/acme/shop/pulls: open the merge queue pull request from factory/merge-queue-',
+    );
+    expect(
+      gh.reads.every(
+        (call) => call.length > 1 || readsOnly('gh', ['api', call[0]!]),
+      ),
+    ).toBe(true);
+  });
+
+  test('stops with the reason when the project file is not on the base yet', async () => {
+    const gh = mockGitHub({ projectFile: null });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      'merge queue: .factory/project.yml is missing on main: merge the onboarding pull request first',
+    );
+  });
+});

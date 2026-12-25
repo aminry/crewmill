@@ -21,6 +21,7 @@ import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createJobsStep } from '../setup/steps/jobs.ts';
+import { createMergeQueueStep } from '../setup/steps/merge-queue.ts';
 import { createProjectFileStep } from '../setup/steps/project-file.ts';
 import { createProjectStep } from '../setup/steps/project.ts';
 import { createStateStep } from '../setup/steps/state.ts';
@@ -400,23 +401,23 @@ esac`,
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
   expect(lines).toContainEqual(
-    expect.stringMatching(/^\[1\/8\] prerequisites:/),
+    expect.stringMatching(/^\[1\/9\] prerequisites:/),
   );
-  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/8\] runtime:/));
-  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/8\] accounts:/));
-  expect(lines).toContain(`[4/8] project: ${createProjectStep().title}`);
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/9\] runtime:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/9\] accounts:/));
+  expect(lines).toContain(`[4/9] project: ${createProjectStep().title}`);
   expect(lines).toContain(
     '    repository acme/shop (as given): organization-owned, private',
   );
   expect(lines).toContain(
-    `[5/8] project-file: ${createProjectFileStep().title}`,
+    `[5/9] project-file: ${createProjectFileStep().title}`,
   );
   // A repository that has its project file is left alone.
   expect(lines).toContain(
     '    project file: .factory/project.yml on main is valid (preset solo); left alone',
   );
   expect(lines).toContain(
-    `[6/8] github-settings: ${createGithubSettingsStep().title}`,
+    `[6/9] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -427,7 +428,9 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[7/8] jobs: ${createJobsStep().title}`);
+  expect(lines).toContain(`[7/9] merge-queue: ${createMergeQueueStep().title}`);
+  expect(lines).toContain('    engine in use: none, queue off');
+  expect(lines).toContain(`[8/9] jobs: ${createJobsStep().title}`);
   expect(lines).toContainEqual(
     expect.stringContaining('recycle/install.sh dry'),
   );
@@ -435,7 +438,7 @@ esac`,
     expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
   );
   expect(lines.slice(-7)).toEqual([
-    `[8/8] state: ${createStateStep().title}`,
+    `[9/9] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -456,6 +459,7 @@ esac`,
     'project',
     'project-file',
     'github-settings',
+    'merge-queue',
     'jobs',
     'state',
   ]);
@@ -474,10 +478,16 @@ esac`,
     questions: [],
   });
   expect(parsedPlan.steps[6]).toMatchObject({
+    id: 'merge-queue',
+    questions: [
+      expect.objectContaining({ id: 'mergeQueue', suggestion: 'none' }),
+    ],
+  });
+  expect(parsedPlan.steps[7]).toMatchObject({
     id: 'jobs',
     questions: [expect.objectContaining({ id: 'jobs' })],
   });
-  expect(parsedPlan.steps[7]).toMatchObject({
+  expect(parsedPlan.steps[8]).toMatchObject({
     id: 'state',
     questions: [],
     changes: [],
