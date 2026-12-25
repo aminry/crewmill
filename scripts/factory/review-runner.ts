@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { paseoProjectIdAt } from './local-settings.ts';
 import type { FactoryState } from './fold.ts';
 import {
@@ -191,12 +191,13 @@ const reviewRuntime = (
 /**
  * Whether a runtime's workspace folder is this one. The standalone runtime
  * keeps a folder's real path, so a scratch root reached through a link
- * still matches.
+ * still matches; the root is resolved, not the folder, which may be gone by
+ * the time its review is retired.
  */
 function sameFolder(listed: string, folder: string): boolean {
   if (listed === folder) return true;
   try {
-    return listed === realpathSync(folder);
+    return listed === join(realpathSync(dirname(folder)), basename(folder));
   } catch {
     return false;
   }

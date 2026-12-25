@@ -60,7 +60,8 @@ function singleLine(value: string, what: string): string {
 
 /**
  * A session's status in the names the factory reads (RuntimeSession.status):
- * `running` while a turn runs or a message waits for one, `error` once a turn
+ * `running` while a turn runs or a message waits for one (in the inbox, or
+ * claimed for a turn not yet recorded), `error` once a turn
  * failed or turns are held until `resume`, `closed` once archived, and `idle`
  * between turns with nothing waiting. The record keeps the runtime's own.
  */
@@ -130,7 +131,12 @@ export function createStandaloneRuntime(
   const statusOf = (record: SessionRecord) => {
     let waiting: boolean;
     try {
-      waiting = sessions.waiting(record.id);
+      waiting =
+        sessions.waiting(record.id) ||
+        // A turn the supervisor has claimed messages for but not yet
+        // recorded, as `settled` counts it.
+        (!record.turn &&
+          sessions.turnMessages(record.id, record.turns + 1).length > 0);
     } catch {
       // An inbox it cannot read holds work all the same.
       waiting = true;
