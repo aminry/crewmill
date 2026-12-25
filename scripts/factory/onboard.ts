@@ -35,7 +35,10 @@ import { createInterface, type Interface } from 'node:readline';
 import {
   checkoutPath,
   type CheckoutPlaceRules,
+  type GitRead,
+  gitReadEnv,
   refuseCheckout,
+  refuseProgramRoot,
 } from './checkout-place.ts';
 import {
   checkInstallationName,
@@ -489,7 +492,7 @@ function newInstallation(options: Options, deps: OnboardDeps) {
     );
   let recorded: string | null = null;
   if (deps.exists(join(product, '.git'))) {
-    const read = deps.run('git', [
+    const read = gitOf(deps)([
       '-C',
       product,
       'config',
@@ -550,25 +553,44 @@ function projectCheckoutOf(
   return given;
 }
 
+/** Reads a local checkout with `git`, with none of the caller's `GIT_*` settings. */
+const gitOf =
+  (deps: OnboardDeps): GitRead =>
+  (args) =>
+    deps.run('git', args, { env: gitReadEnv(scrubbed(deps.env)) });
+
+/**
+ * Why the installer cannot be run from an existing checkout: `install.sh`
+ * keeps the folder of its common Git folder as the program root, which for a
+ * linked worktree is its main checkout, so that folder is held to the rules too.
+ */
+function refuseRoot(path: string, home: string, deps: OnboardDeps) {
+  const why = refuseProgramRoot(path, gitOf(deps), placeRules(home, deps));
+  if (why) throw new Refused(why);
+}
+
 /** A place named for the checkout (`--checkout`, or the answer at the terminal) as an absolute path, or a refusal. */
 function namedPlace(value: string, home: string, deps: OnboardDeps): string {
   const why = refuseCheckout(value, placeRules(home, deps));
   if (why) throw new Refused(`${value}: ${why}`);
   const path = checkoutPath(value, deps.home)!;
-  if (!deps.exists(join(path, '.git')) && occupied(path))
+  if (deps.exists(join(path, '.git'))) refuseRoot(path, home, deps);
+  else if (occupied(path))
     throw new Refused(
       `${path} is taken by something that is not a Git checkout: name another folder for the checkout, or move it away`,
     );
   return path;
 }
 
-/** Whether a folder is there with something in it. */
+/** Whether something is at the path other than an empty folder. */
 function occupied(path: string) {
+  let folder: boolean;
   try {
-    return readdirSync(path).length > 0 || !statSync(path).isDirectory();
+    folder = statSync(path).isDirectory();
   } catch {
     return false;
   }
+  return !folder || readdirSync(path).length > 0;
 }
 
 function newSteps(
@@ -594,6 +616,17 @@ function newSteps(
     new Refused(
       `the installation ${name} needs the project's own checkout of ${repo}: run again with --checkout <path>, ${PLACE(deps)}`,
     );
+  // A run at the terminal with no place named asks for one when a step needs
+  // it, once the plan has been agreed to.
+  const askPlace = async () => {
+    const answer = (
+      await deps.ask(
+        `Where should the project's own checkout of ${repo} go? The factory keeps it: its program folder (handovers) and the builders' worktrees live there.\nAn absolute path (or one under ~/), ${PLACE(deps)}: `,
+      )
+    ).trim();
+    if (!answer) throw unnamed();
+    return namedPlace(answer, home, deps);
+  };
   const configured = join(
     deps.home,
     `.config/crewmill-${name}`,
@@ -630,15 +663,7 @@ function newSteps(
     done: () => clone !== null && cloneOf(clone, repo, deps),
     run: async () => {
       if (!clone) {
-        // A run at the terminal with no place named asks for one here, once
-        // the plan has been agreed to.
-        const answer = (
-          await deps.ask(
-            `Where should the project's own checkout of ${repo} go? The factory keeps it: its program folder (handovers) and the builders' worktrees live there.\nAn absolute path (or one under ~/), ${PLACE(deps)}: `,
-          )
-        ).trim();
-        if (!answer) throw unnamed();
-        clone = namedPlace(answer, home, deps);
+        clone = await askPlace();
         if (cloneOf(clone, repo, deps)) return 0;
       }
       refuseRealScratch(clone, deps.env);
@@ -659,8 +684,15 @@ function newSteps(
     // an installation without that job is not installed.
     done: () =>
       deps.exists(join(home, 'app')) && deps.exists(cli) && hasAgent('collect'),
-    run: () => {
-      if (!clone) throw unnamed();
+    run: async () => {
+      // With --skip checkout, the place is asked for here.
+      clone ??= await askPlace();
+      if (!cloneOf(clone, repo, deps))
+        throw new Refused(
+          `${clone} is not a checkout of ${repo}: leave out --skip checkout to clone it there`,
+        );
+      // The folder install.sh will keep, checked again as it is now.
+      refuseRoot(clone, home, deps);
       refuseRealSettings(home, deps.env);
       return deps.inherit('bash', [join(deps.scripts, 'install.sh')], {
         ...env(),

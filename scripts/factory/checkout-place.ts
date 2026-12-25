@@ -4,7 +4,7 @@
 // builders' worktrees. Setup's `installation` step and `crewmill onboard --new`
 // both refuse a place by these rules. The module reads no product checkout, so
 // `crewmill onboard` can load it for a project that is not set up yet.
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { followed } from './installation-registry.ts';
 
 /** A checkout path as given (`~/` is the user's home) made absolute, or null when it is not absolute. */
@@ -57,4 +57,56 @@ export function refuseCheckout(
   if (path === followed(rules.userHome))
     return 'the checkout cannot be your home folder';
   return undefined;
+}
+
+/** Runs `git` with arguments and returns its exit code and output. */
+export type GitRead = (args: string[]) => { code: number; stdout: string };
+
+/**
+ * The environment for reading a local checkout with `git`: none of the
+ * caller's `GIT_*` settings (GIT_DIR, GIT_CONFIG and the rest), which would
+ * point the read at another repository.
+ */
+export function gitReadEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const next = { ...env };
+  for (const key of Object.keys(next))
+    if (key.startsWith('GIT_')) delete next[key];
+  return next;
+}
+
+/**
+ * The folder `install.sh` keeps as the program root of a checkout
+ * (`repository_of`: the folder holding its common Git folder). For a linked
+ * worktree this is its main checkout, wherever that is. Null when it cannot be
+ * read.
+ */
+export function programRootOf(path: string, git: GitRead): string | null {
+  const read = git([
+    '-C',
+    path,
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-common-dir',
+  ]);
+  const common = read.stdout.trim();
+  return read.code === 0 && common ? dirname(common) : null;
+}
+
+/**
+ * Why an existing checkout cannot be the project's checkout, by the folder
+ * `install.sh` would record for it (`programRootOf`), or undefined when it can.
+ */
+export function refuseProgramRoot(
+  path: string,
+  git: GitRead,
+  rules: CheckoutPlaceRules,
+): string | undefined {
+  const root = programRootOf(path, git);
+  if (root === null)
+    return `the Git folder of ${path} cannot be read, so the folder the installation would keep is unknown`;
+  if (followed(root) === followed(path)) return undefined;
+  const why = refuseCheckout(root, rules);
+  return why
+    ? `${path} is a worktree of ${root}, which the installation would keep, and ${why}`
+    : undefined;
 }

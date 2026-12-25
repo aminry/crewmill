@@ -398,6 +398,33 @@ describe('installation setup step', () => {
     expect(commands(w)).toEqual([]);
   });
 
+  test('a worktree whose main checkout is in the scratch root stops the step, since install.sh would keep that one', async () => {
+    const w = world();
+    const main = join(w.scratch, 'onboard', 'widgets');
+    projectFixture(main);
+    fixtureGit(
+      main,
+      'remote',
+      'add',
+      'origin',
+      `https://github.com/${REPO}.git`,
+    );
+    const worktree = join(w.beside, 'widgets-wt');
+    fixtureGit(main, 'worktree', 'add', '-q', '--detach', worktree);
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          answers: { repo: REPO, [CHECKOUT_QUESTION]: worktree },
+        }),
+      ),
+    ).toBe(1);
+    const output = w.out.join('\n');
+    expect(output).toContain(`${worktree} is a worktree of`);
+    expect(output).toContain('factory scratch root');
+    expect(commands(w)).toEqual([]);
+  });
+
   test('until the project file is on the default branch it asks nothing, runs nothing and names the pull request to merge', async () => {
     const w = world({ projectFile: 'missing' });
     expect(await runSetup(w.deps, setupOptions())).toBe(1);

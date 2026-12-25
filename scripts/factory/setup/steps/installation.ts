@@ -22,7 +22,10 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
   checkoutPath,
+  type GitRead,
+  gitReadEnv,
   refuseCheckout as refuseCheckoutPlace,
+  refuseProgramRoot,
 } from '../../checkout-place.ts';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
@@ -59,6 +62,12 @@ export interface CheckoutFacts {
   occupied: boolean;
   /** `owner/name` of its GitHub origin; null when absent or not GitHub. */
   origin: string | null;
+  /**
+   * Why `install.sh` could not keep this checkout: it keeps the folder of its
+   * common Git folder (a linked worktree's main checkout), which the place
+   * rules refuse; null when it can, or when the checkout is not checked.
+   */
+  rootRefusal: string | null;
 }
 
 export interface InstallationFacts {
@@ -106,6 +115,7 @@ const none = (path: string): CheckoutFacts => ({
   present: false,
   occupied: false,
   origin: null,
+  rootRefusal: null,
 });
 
 function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
@@ -119,7 +129,7 @@ function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
     read.code === 0
       ? (GITHUB_ORIGIN.exec(read.stdout.trim())?.[1] ?? null)
       : null;
-  return { path, present: true, occupied: false, origin };
+  return { path, present: true, occupied: false, origin, rootRefusal: null };
 }
 
 const same = (a: string | null, b: string | null) =>
@@ -187,6 +197,27 @@ export async function inspectInstallation(
     collect.loaded = agent.plistPresent && agent.loaded;
   }
   const base = { userHome, scratch, home };
+  const git: GitRead = (args) =>
+    context.run('git', args, {
+      env: gitReadEnv(context.env),
+      timeoutMs: 10_000,
+    });
+  // A checkout that is there is also held to the place rules by the folder
+  // install.sh would keep for it.
+  const placed = (path: string): CheckoutFacts => {
+    const facts = checkoutFacts(context, path);
+    return facts.present
+      ? {
+          ...facts,
+          rootRefusal:
+            refuseProgramRoot(path, git, {
+              userHome,
+              scratch,
+              homes: [home],
+            }) ?? null,
+        }
+      : facts;
+  };
   const answered = checkoutPath(context.answers?.[CHECKOUT_QUESTION], userHome);
   const needsCheckout = repo !== null && !product.present;
   const suggestedPath = repo
@@ -205,15 +236,12 @@ export async function inspectInstallation(
     product,
     command: { path: command, present: existsSync(command) },
     collect,
-    suggested:
-      needsCheckout && suggestedPath
-        ? checkoutFacts(context, suggestedPath)
-        : null,
+    suggested: needsCheckout && suggestedPath ? placed(suggestedPath) : null,
     checkout:
       needsCheckout &&
       answered !== null &&
       refuseCheckout(answered, base) === undefined
-        ? checkoutFacts(context, answered)
+        ? placed(answered)
         : null,
     installer: join(scripts, 'install.sh'),
   };
@@ -287,6 +315,11 @@ function blocker(
       line: `${checkout.path} is taken by something that is not a Git checkout`,
       fix: `answer ${CHECKOUT_QUESTION} with another folder, or move ${checkout.path} away, then run setup again`,
     };
+  if (checkout?.rootRefusal)
+    return {
+      line: checkout.rootRefusal,
+      fix: `answer ${CHECKOUT_QUESTION} with a checkout of its own (a clone, not a worktree of one elsewhere), then run setup again`,
+    };
   if (checkout?.present && !same(checkout.origin, facts.repo))
     return {
       line: `${checkout.path} is already ${checkout.origin ? `a checkout of ${checkout.origin}` : 'a checkout whose GitHub origin cannot be read'}, not ${facts.repo}`,
@@ -303,6 +336,7 @@ function questionsFor(facts: InstallationFacts): Question[] {
     suggested &&
     refuseCheckout(suggested.path, facts) === undefined &&
     !suggested.occupied &&
+    !suggested.rootRefusal &&
     (!suggested.present || same(suggested.origin, facts.repo))
       ? suggested
       : null;

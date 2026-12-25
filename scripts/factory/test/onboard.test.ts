@@ -23,6 +23,7 @@ import {
   onboardCommand,
   type OnboardDeps,
 } from '../onboard.ts';
+import { refuseCheckout } from '../checkout-place.ts';
 import { realRunner } from '../runner.ts';
 import { install } from './product-pin-fixture.ts';
 
@@ -53,12 +54,18 @@ function fake(home: string, env: NodeJS.ProcessEnv = {}, answer = true) {
     programRoot: string | null;
     /** What the person at the terminal answers when asked. */
     answer: string;
+    /** The common Git folder of a linked worktree, by its path; any other checkout's is its own `.git`. */
+    commonDirs: Record<string, string>;
+    /** The environment of each `git` read. */
+    gitEnvs: NodeJS.ProcessEnv[];
   } = {
     settings: 'file',
     readable: true,
     origin: 'acme/old',
     programRoot: null,
     answer: '',
+    commonDirs: {},
+    gitEnvs: [],
   };
   const deps: OnboardDeps = {
     home,
@@ -67,11 +74,21 @@ function fake(home: string, env: NodeJS.ProcessEnv = {}, answer = true) {
     scratch: join(home, 'scratch'),
     out: (line) => out.push(line),
     err: (line) => err.push(line),
-    run: (command, args) => {
-      if (command === 'git')
+    run: (command, args, options) => {
+      if (command === 'git') {
+        state.gitEnvs.push(options?.env ?? process.env);
+        if (args[2] === 'rev-parse') {
+          const path = args[1]!;
+          return {
+            code: 0,
+            stdout: `${state.commonDirs[path] ?? join(path, '.git')}\n`,
+            stderr: '',
+          };
+        }
         return state.programRoot
           ? { code: 0, stdout: `${state.programRoot}\n`, stderr: '' }
           : { code: 1, stdout: '', stderr: '' };
+      }
       const wantsSettings = args.some((arg) => arg.includes('contents/'));
       return {
         code: state.readable ? 0 : 1,
@@ -122,6 +139,20 @@ describe('the project id of a repository', () => {
     ['acme/9lives', 'lives'],
     ['acme/trailing-', 'trailing'],
   ])('%s is %s', (repo, id) => expect(idOf(repo)).toBe(id));
+});
+
+describe('the place rules', () => {
+  test('with the scratch root and the installation homes outside the home folder, the home folder itself is refused', () => {
+    const home = testTempDir('place-home-');
+    const rules = {
+      userHome: home,
+      scratch: testTempDir('place-scratch-'),
+      homes: [testTempDir('place-installation-')],
+    };
+    expect(refuseCheckout(home, rules)).toContain('cannot be your home folder');
+    expect(refuseCheckout('~', rules)).toContain('cannot be your home folder');
+    expect(refuseCheckout(join(home, 'code/shop'), rules)).toBeUndefined();
+  });
 });
 
 describe('the questions at the terminal', () => {
@@ -796,7 +827,102 @@ describe('crewmill onboard --new, where the project’s own checkout goes', () =
       await onboardCommand([...NEW, '--checkout', checkout, '--yes'], f.deps),
     ).toBe(1);
     expect(f.err.join('\n')).toContain('not a Git checkout');
+    // A file at the place is not a folder to clone into either.
+    const file = join(home, 'code/shop-file');
+    writeFileSync(file, 'mine');
+    f.err.length = 0;
+    expect(
+      await onboardCommand([...NEW, '--checkout', file, '--dry-run'], f.deps),
+    ).toBe(1);
+    expect(f.err.join('\n')).toContain('not a Git checkout');
     expect(f.calls).toEqual([]);
+  });
+
+  test('a worktree is held to the rules by the main checkout install.sh would keep', async () => {
+    const home = testTempDir('onboard-worktree-');
+    const f = fake(home);
+    f.deps.originOf = (dir) =>
+      dir.startsWith(join(home, 'code')) ? 'acme/shop' : null;
+    const worktree = join(home, 'code/shop-wt');
+    mkdirSync(join(worktree, '.git'), { recursive: true });
+    // Its main checkout is under the scratch root, where the old onboard cloned it.
+    f.state.commonDirs[worktree] = join(
+      f.deps.scratch,
+      'onboard/shop/acme/shop/.git',
+    );
+    for (const args of [
+      ['--checkout', worktree, '--yes', '--skip', 'settings'],
+      ['--checkout', worktree, '--dry-run'],
+    ]) {
+      f.err.length = 0;
+      expect(await onboardCommand([...NEW, ...args], f.deps)).toBe(1);
+      expect(f.err.join('\n')).toContain(
+        `${worktree} is a worktree of ${join(f.deps.scratch, 'onboard/shop/acme/shop')}`,
+      );
+      expect(f.err.join('\n')).toContain('factory scratch root');
+    }
+    // The same answer at the terminal is refused as well.
+    f.state.answer = worktree;
+    f.err.length = 0;
+    expect(await onboardCommand([...NEW, '--skip', 'settings'], f.deps)).toBe(
+      1,
+    );
+    expect(f.err.join('\n')).toContain('is a worktree of');
+    expect(f.calls).toEqual([]);
+    // A worktree whose main checkout is in a good place is installed from.
+    f.state.commonDirs[worktree] = join(home, 'code/shop/.git');
+    expect(
+      await onboardCommand(
+        [...NEW, '--checkout', worktree, '--yes', '--skip', 'settings'],
+        f.deps,
+      ),
+    ).toBe(0);
+    expect(f.calls[0]!.env.FACTORY_PRODUCT_REPO).toBe(worktree);
+  });
+
+  test('with --skip checkout, the place is asked for at the install, which needs a checkout there', async () => {
+    const home = testTempDir('onboard-skip-checkout-');
+    const f = fake(home);
+    f.state.origin = 'acme/shop';
+    const checkout = join(home, 'code/shop');
+    f.state.answer = checkout;
+    expect(
+      await onboardCommand([...NEW, '--skip', 'settings', 'checkout'], f.deps),
+    ).toBe(1);
+    expect(f.asked).toHaveLength(1);
+    expect(f.err.join('\n')).toContain(
+      `${checkout} is not a checkout of acme/shop`,
+    );
+    expect(f.calls).toEqual([]);
+    mkdirSync(join(checkout, '.git'), { recursive: true });
+    expect(
+      await onboardCommand([...NEW, '--skip', 'settings', 'checkout'], f.deps),
+    ).toBe(0);
+    expect(f.calls[0]!.env.FACTORY_PRODUCT_REPO).toBe(checkout);
+  });
+
+  test('the checkout is read with none of the caller’s GIT_ settings', async () => {
+    const home = testTempDir('onboard-git-env-');
+    const f = fake(home, {
+      GIT_DIR: '/elsewhere/.git',
+      GIT_CONFIG_GLOBAL: '/x',
+      KEEP: '1',
+    });
+    f.state.origin = 'acme/shop';
+    mkdirSync(join(home, '.local/share/crewmill-shop/product/.git'), {
+      recursive: true,
+    });
+    const checkout = join(home, 'code/shop');
+    mkdirSync(join(checkout, '.git'), { recursive: true });
+    f.state.programRoot = checkout;
+    await onboardCommand([...NEW, '--check'], f.deps);
+    expect(f.state.gitEnvs.length).toBeGreaterThan(0);
+    for (const env of f.state.gitEnvs) {
+      expect(Object.keys(env).filter((key) => key.startsWith('GIT_'))).toEqual(
+        [],
+      );
+      expect(env.KEEP).toBe('1');
+    }
   });
 
   test('an installed one keeps the checkout it was installed from', async () => {
