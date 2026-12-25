@@ -25,6 +25,7 @@
 //   turn's own; `input_tokens` holds the cache reads) at list price. A turn
 //   stopped by a signal still ends with a `result` that carries its usage.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
@@ -188,7 +189,10 @@ function configuredServers(path: string): string[] | { unreadable: string } {
   try {
     text = readFileSync(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    // No file, or a plugin entry that is a file rather than a folder (such as
+    // `.DS_Store`), names no server.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return [];
     return { unreadable: (error as NodeJS.ErrnoException).code ?? 'error' };
   }
   let parsed: unknown;
@@ -212,8 +216,8 @@ function configuredServers(path: string): string[] | { unreadable: string } {
 export function antigravityServersRefusal(
   home: string | undefined,
 ): string | null {
-  if (!home) return null;
-  const config = join(home, '.gemini', 'config');
+  // With no HOME, agy finds its configuration in the account's own home.
+  const config = join(home || userInfo().homedir, '.gemini', 'config');
   const files = [join(config, 'mcp_config.json')];
   let plugins: string[] = [];
   try {

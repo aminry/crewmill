@@ -429,6 +429,7 @@ describe('the Antigravity adapter', () => {
     // No configuration, or one that names no server, loads nothing.
     expect(antigravityServersRefusal(home)).toBeNull();
     mkdirSync(join(config, 'plugins', 'empty'), { recursive: true });
+    writeFileSync(join(config, 'plugins', '.DS_Store'), 'not a plugin');
     writeFileSync(global, '{}');
     expect(antigravityServersRefusal(home)).toBeNull();
     writeFileSync(global, '{"mcpServers":{}}');
