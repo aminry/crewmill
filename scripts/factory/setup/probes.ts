@@ -2,7 +2,11 @@
 // `runtime` and `accounts` setup steps. Never reads or logs credential values.
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { ANTIGRAVITY_CLAUDE, ANTIGRAVITY_GEMINI } from '../model-routes.ts';
+import {
+  ANTIGRAVITY_CLAUDE,
+  ANTIGRAVITY_GEMINI,
+  KNOWN_ACCOUNTS,
+} from '../model-routes.ts';
 import type { Runner } from '../runner.ts';
 
 export const PROVIDER_CLIS = ['claude', 'codex', 'gemini'] as const;
@@ -277,13 +281,14 @@ export function probeRuntimes(
 export function paseoAccountsFor(providers: readonly string[]): string[] {
   const accounts: string[] = [];
   const add = (account: string) => {
-    if (!accounts.includes(account)) accounts.push(account);
+    if (KNOWN_ACCOUNTS.includes(account) && !accounts.includes(account))
+      accounts.push(account);
   };
   for (const provider of providers) {
     if (provider === 'antigravity') {
       add(ANTIGRAVITY_CLAUDE);
       add(ANTIGRAVITY_GEMINI);
-    } else if (['claude', 'codex', 'gemini', 'devin'].includes(provider)) {
+    } else {
       add(provider);
     }
   }

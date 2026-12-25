@@ -129,9 +129,12 @@ export function parseGhAuthStatus(
   requiredScopes: readonly string[],
 ): GhAuthStatus {
   const combined = `${stdout}\n${stderr}`;
-  // Split into per-account blocks so a failed active account is never merged
-  // into an adjacent logged-in inactive account's block.
-  const blocks = combined.split(/(?=^\s*(?:✓|✗|X)\s+|\n\s*\n)/m);
+  // Split into per-account blocks on account headers and blank lines so older
+  // `gh` detail lines starting with `✓` stay with their account block, while
+  // a failed active account is never merged into an inactive account's block.
+  const blocks = combined.split(
+    /(?=^\s*(?:(?:✓|✗|X)\s+)?(?:Logged in to|Failed to log in)\b|\n\s*\n)/m,
+  );
   const githubBlocks = blocks.filter((block) =>
     /(?:^|✓\s+)Logged in to github\.com\b/m.test(block),
   );
@@ -479,7 +482,10 @@ export function createPrerequisitesStep(
             summary: tool.installed
               ? `upgrade ${tool.name}`
               : `install ${tool.name}`,
-            instructions: [`Run: ${tool.manualInstruction}`],
+            instructions: [
+              `Run: ${tool.manualInstruction}`,
+              'Then open a new shell with the updated PATH and re-run crewmill setup.',
+            ],
           });
         } else if (tool.installCommand) {
           changes.push({

@@ -32,6 +32,7 @@ import {
   type SetupOptions,
 } from '../setup/engine.ts';
 import { loadSetupState } from '../setup/state-file.ts';
+import { paseoAccountsFor } from '../setup/probes.ts';
 import type { SetupStep } from '../setup/step.ts';
 import {
   createAccountsStep,
@@ -194,6 +195,18 @@ describe('read-only allowlist and installation settings', () => {
       'github-settings',
       'state',
     ]);
+  });
+
+  test('paseoAccountsFor maps only KNOWN_ACCOUNTS and omits unknown providers like gemini and opencode', () => {
+    expect(
+      paseoAccountsFor([
+        'claude',
+        'gemini',
+        'antigravity',
+        'opencode',
+        'devin',
+      ]),
+    ).toEqual(['claude', 'antigravity-claude', 'antigravity-gemini', 'devin']);
   });
 });
 
@@ -360,7 +373,10 @@ describe('prerequisites step', () => {
       {
         kind: 'manual',
         summary: 'upgrade node',
-        instructions: ['Run: nvm install 24.22.3 && nvm use 24.22.3'],
+        instructions: [
+          'Run: nvm install 24.22.3 && nvm use 24.22.3',
+          'Then open a new shell with the updated PATH and re-run crewmill setup.',
+        ],
       },
     ]);
     expect(ran.some(([cmd, sub]) => cmd === 'brew' && sub === 'upgrade')).toBe(
@@ -429,6 +445,21 @@ describe('prerequisites step', () => {
     ]);
     expect(failedResult.loggedIn).toBe(false);
     expect(failedResult.detail).toContain('gh auth login');
+
+    // Preserves scopes line on older gh (< 2.40) where detail lines start with ✓.
+    const legacyGh = [
+      'github.com',
+      '  ✓ Logged in to github.com as legacyuser',
+      '  ✓ Token: gho_legacysecret123',
+      "  ✓ Token scopes: 'repo', 'read:org'",
+    ].join('\n');
+    const legacy = parseGhAuthStatus(legacyGh, '', 0, [
+      'repo',
+      'workflow',
+      'read:org',
+    ]);
+    expect(legacy.loggedIn).toBe(true);
+    expect(legacy.missingScopes).toEqual(['workflow']);
   });
 
   test('falls back to manual instructions when Homebrew is absent or platform is not macOS', async () => {
@@ -869,45 +900,87 @@ describe('accounts step', () => {
     ).toHaveLength(1);
   });
 
-  test('refuses codex-only reviewers and leaves every role eligible across every preset and custom answer', async () => {
+  test('refuses unrouteable or codex-only selections (including devin) and leaves every role eligible on detected accounts', async () => {
     const productDir = projectFixture(testTempDir('setup-custom-product-'));
     const { config: defaults } = loadProjectSnapshot(productDir);
+    // Include devin (no model route) and gemini (must be dropped by paseoAccountsFor); omit antigravity so eligibility checks only detected accounts.
     const runner = accountsRunner({
-      paseoProviders: ['claude', 'codex', 'antigravity'],
+      paseoProviders: ['claude', 'codex', 'devin', 'gemini'],
     });
+    const detectedAccounts = ['claude', 'codex', 'devin'];
     const now = new Date('2026-12-25T00:00:00Z');
     const step = createAccountsStep({ productDir, now: () => now });
 
-    // Refuses codex-only reviewers in an answers-file `providers` object.
-    const badHome = testTempDir('setup-bad-codex-');
-    const badEnv = {
-      FACTORY_HOME: badHome,
-      FACTORY_PRODUCT_DIR: productDir,
-      PATH: process.env.PATH,
-      HOME: badHome,
-    };
-    const badFile = makeHarness([step], runner, { home: badHome, env: badEnv });
-    expect(
-      await runSetup(
-        badFile.deps,
-        options({
-          yes: true,
-          answers: {
-            providers: {
-              lead: 'claude',
-              builders: ['claude', 'codex'],
-              reviewers: ['codex'],
-            },
-          },
-        }),
-      ),
-    ).toBe(2);
-    expect(badFile.err[0]).toContain(
-      'reviewers must include at least one non-codex account for G6 security reviews',
-    );
-    expect(existsSync(join(badHome, ROUTING_PATCH_FILE))).toBe(false);
+    // Refuses codex-only reviewers and unrouteable devin selections in an answers-file `providers` object.
+    const badSelections: {
+      name: string;
+      providers: Record<string, unknown>;
+      message: RegExp;
+    }[] = [
+      {
+        name: 'codex-only-reviewers',
+        providers: {
+          lead: 'claude',
+          builders: ['claude', 'codex'],
+          reviewers: ['codex'],
+        },
+        message: /non-codex account for G6 security reviews/,
+      },
+      {
+        name: 'devin-only-reviewers',
+        providers: {
+          lead: 'claude',
+          builders: ['claude', 'codex'],
+          reviewers: ['devin'],
+        },
+        message: /reviewers must include a routeable account/,
+      },
+      {
+        name: 'devin-lead',
+        providers: {
+          lead: 'devin',
+          builders: ['claude', 'codex'],
+          reviewers: ['claude'],
+        },
+        message: /lead must be a routeable account/,
+      },
+      {
+        name: 'devin-only-builders',
+        providers: {
+          lead: 'claude',
+          builders: ['devin'],
+          reviewers: ['claude'],
+        },
+        message: /builders must include a routeable account/,
+      },
+    ];
+    for (const bad of badSelections) {
+      const badHome = testTempDir(`setup-bad-${bad.name}-`);
+      const badEnv = {
+        FACTORY_HOME: badHome,
+        FACTORY_PRODUCT_DIR: productDir,
+        PATH: process.env.PATH,
+        HOME: badHome,
+      };
+      const badFile = makeHarness([step], runner, {
+        home: badHome,
+        env: badEnv,
+      });
+      expect(
+        await runSetup(
+          badFile.deps,
+          options({
+            yes: true,
+            answers: { providers: bad.providers } as SetupOptions['answers'],
+          }),
+        ),
+        bad.name,
+      ).toBe(2);
+      expect(badFile.err[0], bad.name).toMatch(bad.message);
+      expect(existsSync(join(badHome, ROUTING_PATCH_FILE))).toBe(false);
+    }
 
-    // Refuses codex-only reviewers in interactive custom prompt, then accepts claude,codex.
+    // Refuses devin/codex interactively, accepts valid selections, and discloses unlisted accounts in preview.
     const interactiveHome = testTempDir('setup-int-codex-');
     const interactiveEnv = {
       FACTORY_HOME: interactiveHome,
@@ -920,18 +993,38 @@ describe('accounts step', () => {
       env: interactiveEnv,
       interactive: true,
       confirm: true,
-      typed: ['custom', 'claude', 'codex', 'codex', 'claude,codex'],
+      typed: [
+        'custom',
+        'devin',
+        'claude',
+        'devin',
+        'codex',
+        'devin',
+        'codex',
+        'claude,codex',
+      ],
     });
     expect(await runSetup(interactive.deps, options())).toBe(0);
+    expect(interactive.err.join('\n')).toMatch(
+      /lead must be a routeable account/,
+    );
+    expect(interactive.err.join('\n')).toMatch(
+      /builders must include a routeable account/,
+    );
+    expect(interactive.err.join('\n')).toMatch(
+      /reviewers must include a routeable account/,
+    );
     expect(interactive.err).toContain(
       '  reviewers must include at least one non-codex account for G6 security reviews',
     );
-    // Preview explicitly names unlisted accounts (antigravity-claude, antigravity-gemini) staying available to all roles.
-    expect(interactive.out.join('\n')).toContain(
-      'unlisted accounts remain available to all roles: antigravity-claude, antigravity-gemini',
+    // Preview explicitly names unlisted account (devin) staying available to all roles, and never includes gemini.
+    const interactiveOut = interactive.out.join('\n');
+    expect(interactiveOut).toContain(
+      'unlisted accounts remain available to all roles: devin',
     );
+    expect(interactiveOut).not.toContain('"gemini"');
 
-    // Verify every preset and custom answer leaves at least one eligible account for desk, G5, G6 and each builder seat.
+    // Verify every preset and custom answer leaves at least one DETECTED routeable account eligible for desk, G5, G6 and each builder seat.
     const cases: { name: string; answers: Record<string, unknown> }[] = [
       { name: 'balanced', answers: { routingPreset: 'balanced' } },
       {
@@ -983,19 +1076,22 @@ describe('accounts step', () => {
       const routing = routingSettings(effective.usage);
       const routes = modelRoutes(effective);
       for (const role of allRoles) {
-        const eligible = entriesOf(role, routes).filter(
-          (entry) =>
+        const eligible = entriesOf(role, routes).filter((entry) => {
+          const account = accountOf(entry.provider, entry.model);
+          return (
+            detectedAccounts.includes(account) &&
             accountExclusion(
-              accountOf(entry.provider, entry.model),
+              account,
               role,
               now,
               undefined,
               routing.reserved,
-            ) === null,
-        );
+            ) === null
+          );
+        });
         expect(
           eligible.length,
-          `${one.name}: role ${role} has no eligible account`,
+          `${one.name}: role ${role} has no eligible detected account`,
         ).toBeGreaterThan(0);
       }
     }
