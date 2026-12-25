@@ -6,6 +6,7 @@ import { closesPartial, closesPartialReason } from './closing-keywords.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { landingOwner } from './mergify-landed.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { QueueNotify } from './mergify-notice.ts';
 import { isLandingBase, ownerOf, PRODUCT } from './project.ts';
 import {
@@ -16,13 +17,10 @@ import {
 import { json, type Runner } from './runner.ts';
 import { refreshCloseInProgress } from './workflow-refresh-state.ts';
 
-const COMMANDS = {
-  queue: '@mergifyio queue',
-  requeue: '@mergifyio requeue',
-} as const;
-
-export const isQueueCommand = (body: string) =>
-  Object.values(COMMANDS).some((command) => command === body.trim());
+export const isQueueCommand = (body: string) => {
+  const verb = productQueueEngine().parseCommand?.(body);
+  return verb === 'queue' || verb === 'requeue';
+};
 const ACK_MS = 5 * 60_000;
 const SHA = /^[0-9a-f]{40}$/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -312,9 +310,20 @@ export function submitQueueCommand(
       if (posted) return posted.id;
     }
     if (reason) postComment(run, number, reason);
-    const receipt = postComment(run, number, COMMANDS[command]);
-    const at = Date.parse(receipt.created_at ?? '');
-    if (!positiveId(receipt.id) || !Number.isFinite(at))
+    const engine = productQueueEngine(run);
+    const pullRef = { repo: PRODUCT.repo, number, head };
+    const submitted =
+      command === 'requeue' && engine.requeue
+        ? engine.requeue(pullRef)
+        : engine.admit(pullRef, head);
+    if (submitted.kind !== 'queued')
+      throw new Error(
+        submitted.kind === 'failed'
+          ? submitted.error
+          : 'GitHub did not return a queue comment receipt',
+      );
+    const at = Date.parse(submitted.createdAt ?? '');
+    if (!positiveId(submitted.commentId) || !Number.isFinite(at))
       throw new Error('GitHub did not return a queue comment receipt');
     // A newer operator request on this PR supersedes an earlier one, but any
     // notice owed for a retry that already happened still needs to go out.
@@ -324,13 +333,13 @@ export function submitQueueCommand(
         number,
         head,
         command,
-        id: receipt.id,
+        id: submitted.commentId,
         at,
         ...(auto ? { automatic: auto } : {}),
       },
     ]);
     recordQueueRequested(file, number, head, at);
-    return receipt.id;
+    return submitted.commentId;
   });
 }
 
@@ -468,12 +477,12 @@ function acknowledged(run: Runner, request: Request): boolean {
       '--slurp',
     ],
   );
+  const bot = productQueueEngine(run).bot;
+  if (!bot) return false;
   return pages
     .flat()
     .some(
-      (reaction) =>
-        reaction.user?.login === PRODUCT.mergeQueue.bot &&
-        reaction.content === '+1',
+      (reaction) => reaction.user?.login === bot && reaction.content === '+1',
     );
 }
 
@@ -488,6 +497,7 @@ function queueReply(
   run: Runner,
   request: Request,
 ): 'acknowledged' | 'superseded' | 'unanswered' {
+  const engine = productQueueEngine(run);
   const since = new Date(request.at - 1_000).toISOString();
   const pages = json<Comment[][]>(run, 'gh', [
     'api',
@@ -498,12 +508,17 @@ function queueReply(
   const comments = pages.flat();
   const original = comments.find(({ id }) => id === request.id);
   const login = original?.user?.login;
-  if (!login || original.body !== COMMANDS[request.command])
+  if (
+    !login ||
+    typeof original.body !== 'string' ||
+    original.body.trim() !== original.body ||
+    engine.parseCommand?.(original.body) !== request.command
+  )
     return 'superseded';
   // Require the whole comment ID, rather than a prefix of a different ID.
   const link = `https://github.com/${PRODUCT.repo}/pull/${request.number}#issuecomment-${request.id}`;
   const replied = comments.some((comment) => {
-    if (comment.user?.login === PRODUCT.mergeQueue.bot) {
+    if (Boolean(engine.bot) && comment.user?.login === engine.bot) {
       const body = comment.body ?? '';
       const index = body.indexOf(link);
       if (index >= 0 && !/\d/.test(body.charAt(index + link.length)))
@@ -516,9 +531,7 @@ function queueReply(
       comment.user?.login === login &&
       positiveId(comment.id) &&
       comment.id > request.id &&
-      /^@mergify(?:io)? (?:dequeue|queue|requeue)$/i.test(
-        comment.body?.trim() ?? '',
-      ),
+      Boolean(engine.parseCommand?.(comment.body ?? '')),
   );
   if (overridden) return 'superseded';
   return replied || acknowledged(run, request) ? 'acknowledged' : 'unanswered';
@@ -607,7 +620,13 @@ export function watchQueueCommands(deps: WatchDeps): boolean {
             };
             save();
             try {
-              postComment(run, number, COMMANDS[command]);
+              const engine = productQueueEngine(run);
+              const pullRef = { repo: PRODUCT.repo, number, head: row.head };
+              const retried =
+                command === 'requeue' && engine.requeue
+                  ? engine.requeue(pullRef)
+                  : engine.admit(pullRef, row.head);
+              if (retried.kind !== 'queued') throw new Error('retry failed');
               row.retry.posted = true;
               save();
             } catch {

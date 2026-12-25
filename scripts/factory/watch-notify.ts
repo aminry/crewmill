@@ -24,6 +24,7 @@ import {
   type LeadReason,
 } from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -424,7 +425,7 @@ function addressees(
       kind === 'queue-draft-no-ci'
         ? {
             role: 'lead',
-            hint: 'dequeue from the top of that stack (@mergifyio dequeue) and queue them again in order',
+            hint: productQueueEngine().notices.stackDequeueHint,
           }
         : kind === INCIDENT_KIND
           ? { role: 'lead', hint: OWNER_STEP }
@@ -501,7 +502,7 @@ function addressees(
       : kind === 'pr-waiting'
         ? 'check the pull request and its current workflow state'
         : queueDraft
-          ? `your pull request is in Mergify's queue (draft #${queueDraft}): its page shows the queue state, and a dequeue after a failed draft is reported there`
+          ? productQueueEngine().notices.draftWait(queueDraft)
           : 'check the pull request and its queue state';
   const owners = (deps.ownerRoles?.(subject) ?? []).filter((role) =>
     BUILDER_ROLES.has(role),

@@ -10,6 +10,7 @@ import { closesPartial } from './closing-keywords.ts';
 import { escalate, type Escalation } from './escalate.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { sessionGone } from './pr-recovery-state.ts';
 import { limitFor } from './priority-labels.ts';
 import { PRODUCT } from './project.ts';
@@ -226,14 +227,20 @@ export function orphanedPulls(deps: OrphanDeps): boolean {
       !NUMBER.test(pr.id) ||
       pr.fields.foreign_head === true ||
       (typeof pr.fields.branch === 'string' &&
-        pr.fields.branch.startsWith(PRODUCT.mergeQueue.branchPrefix))
+        productQueueEngine().isDraft({ branch: pr.fields.branch }))
     )
       continue;
     const labels = Array.isArray(pr.fields.labels) ? pr.fields.labels : [];
+    const queueStatus = productQueueEngine().status({
+      repo: PRODUCT.repo,
+      number: Number(pr.id),
+      labels: labels.map(String),
+    });
     if (
       labels.includes('hold') ||
       labels.includes(PRODUCT.labels.blocked) ||
-      labels.includes('queued')
+      queueStatus.kind === 'queued' ||
+      queueStatus.kind === 'checking'
     )
       continue;
     const linked = linkedOf(pr);

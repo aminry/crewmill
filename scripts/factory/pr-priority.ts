@@ -29,6 +29,7 @@ import { escalate } from './escalate.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
 import { MAIN_RED_LABEL } from './main-health.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { PRODUCT } from './project.ts';
 import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
@@ -157,7 +158,7 @@ function inScope(pr: SubjectState) {
     pr.fields.foreign_head !== true &&
     !(
       typeof pr.fields.branch === 'string' &&
-      pr.fields.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+      productQueueEngine().isDraft({ branch: pr.fields.branch })
     )
   );
 }

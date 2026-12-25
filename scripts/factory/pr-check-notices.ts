@@ -11,6 +11,7 @@ import {
 } from './fleet-watchdog.ts';
 import { AT_LIMIT, lostRunner, mayHaveHitItsLimit } from './ci-jobs.ts';
 import { draftConflictPaths } from './pr-conflict-paths.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
@@ -130,7 +131,7 @@ const repositories = [
     requiredJobs: [draftCheck],
     listedJobs: [] as string[],
     jobs: productJobs,
-    queueBranch: PRODUCT.mergeQueue.branchPrefix,
+    isQueueDraft: (branch: string) => productQueueEngine().isDraft({ branch }),
   },
   {
     repo: FACTORY.repo,
@@ -1026,8 +1027,7 @@ export function prCheckNotices(deps: Deps): boolean {
           pull.foreignHead ||
           !validId(pull.number) ||
           !SHA.test(head) ||
-          (config.queueBranch &&
-            pull.headRefName.startsWith(config.queueBranch))
+          Boolean(config.isQueueDraft?.(pull.headRefName))
         )
           continue;
         const subject = `${config.repo}#${pull.number}`;

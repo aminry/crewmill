@@ -4,6 +4,7 @@ import type { Collector } from './collect.ts';
 import { rateProblem } from './collectors/github.ts';
 import { ensureRoot } from './log.ts';
 import { validId } from './main-safety-github.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { PRODUCT, PRODUCT_CI } from './project.ts';
 import { namedByTitle } from './queue-members.ts';
 import { json, type Runner } from './runner.ts';
@@ -211,9 +212,10 @@ export const queueRuns: Collector = {
     const skipped = rateProblem(run);
     if (skipped) return { skipped, observations: [] };
 
+    const queueEngine = productQueueEngine(run);
     const since = new Date(now.getTime() - RUN_WINDOW_MS).toISOString();
     const params = new URLSearchParams({
-      actor: PRODUCT.mergeQueue.bot,
+      ...(queueEngine.bot ? { actor: queueEngine.bot } : {}),
       event: 'pull_request',
       status: 'completed',
       created: `>=${since}`,
@@ -257,8 +259,7 @@ export const queueRuns: Collector = {
         complete = false;
         continue;
       }
-      if (!row.head_branch.startsWith(PRODUCT.mergeQueue.branchPrefix))
-        continue;
+      if (!queueEngine.isDraft({ branch: row.head_branch })) continue;
       if (
         typeof row.updated_at !== 'string' ||
         typeof row.conclusion !== 'string'

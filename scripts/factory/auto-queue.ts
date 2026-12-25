@@ -12,6 +12,7 @@ import { labelUrgency } from './revert-lane.ts';
 import { issueComments, queueSince } from './mergify-landed.ts';
 import { greenPreQueueChecksSince } from './pr-check-notices.ts';
 import { isLandingBase, ownerOf, PRODUCT, PROJECT_CONFIG } from './project.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { queueMaxCapacityWaitMinutes } from './project-operations.ts';
 import {
   gateRunLinks,
@@ -42,7 +43,7 @@ import { json, type Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 
 const sha = /^[a-f0-9]{40}$/;
-const QUEUE_COMMAND = /^@mergify(?:io)? (queue|requeue|dequeue)$/i;
+const queueEngine = productQueueEngine();
 const REVIEW_GATE_GRACE_MS = 15 * 60_000;
 const holdLabels = new Set([
   'hold',
@@ -138,7 +139,7 @@ function matchesHead(
     pull.head?.repo?.full_name === PRODUCT.repo &&
     pull.head.sha === head &&
     !!pull.head.ref &&
-    !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
+    !queueEngine.isDraft({ branch: pull.head.ref }) &&
     Array.isArray(pull.labels)
   );
 }
@@ -190,10 +191,10 @@ function recoverReviewGate(
   // A trusted queue request may still be waiting for admission and a label.
   const command = trusted.find(
     ({ body, at }) =>
-      Date.parse(at) >= approvedAt && QUEUE_COMMAND.test(body.trim()),
+      Date.parse(at) >= approvedAt && Boolean(queueEngine.parseCommand?.(body)),
   );
   const action =
-    command && QUEUE_COMMAND.exec(command.body.trim())?.[1]?.toLowerCase();
+    command && (queueEngine.parseCommand?.(command.body) ?? undefined);
   if (
     action === 'dequeue' ||
     (!action && !candidate.labels.some(({ name }) => name === 'queued'))
@@ -628,7 +629,7 @@ export function autoQueue(deps: Deps): boolean {
           sha.test(pull.headRefOid) &&
           isLandingBase(pull.baseRefName) &&
           !pull.foreignHead &&
-          !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix),
+          !queueEngine.isDraft({ branch: pull.headRefName }),
       ),
     );
     // Observe the label even when CI is still running. This pins the label to
@@ -868,7 +869,8 @@ export function autoQueue(deps: Deps): boolean {
         }, checkedSince);
         const previousRequest = trusted.some(
           ({ body, at }) =>
-            Date.parse(at) >= since && QUEUE_COMMAND.test(body.trim()),
+            Date.parse(at) >= since &&
+            Boolean(queueEngine.parseCommand?.(body)),
         );
         if (previousRequest) {
           const entry = (entries[number] ??= {});
