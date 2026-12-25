@@ -152,7 +152,8 @@ interface PullNode {
 
 type PullData = { repository?: { pullRequest?: PullNode | null } | null };
 
-const PULL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+/** A pull request's queue entry, landing and queue events: a read. */
+export const PULL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id number state merged mergedAt mergedBy { login } headRefOid
@@ -169,7 +170,8 @@ const PULL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
-const QUEUE_QUERY = `query($owner: String!, $name: String!, $branch: String!, $first: Int!, $after: String) {
+/** The base's merge queue entries: a read. */
+export const QUEUE_QUERY = `query($owner: String!, $name: String!, $branch: String!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     mergeQueue(branch: $branch) {
       entries(first: $first, after: $after) {

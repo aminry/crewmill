@@ -184,6 +184,8 @@ export interface SetupContext {
    * one already made in this run, and any change outside apply.
    */
   perform: (change: Change) => Promise<void>;
+  /** Prints a line of progress while apply waits on GitHub; absent outside apply. */
+  progress?: (line: string) => void;
 }
 
 export interface SetupStep<Facts = unknown> {

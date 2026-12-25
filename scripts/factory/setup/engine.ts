@@ -399,6 +399,7 @@ async function applyPlanned(
   const make = deps.make ?? makeChange;
   const context: SetupContext = {
     ...readContext(deps, `${step.id} apply`, answers),
+    progress: (line) => deps.io.out(`    ${line}`),
     perform: async (change) => {
       const key = changeKey(change);
       const count = left.get(key) ?? 0;

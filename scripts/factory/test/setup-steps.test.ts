@@ -202,7 +202,7 @@ describe('read-only allowlist and installation settings', () => {
   // from the checkout the installation makes, so it follows `installation`;
   // the task runner's first pass runs as `jobs` loads it and needs the seated
   // lead, so `jobs` follows `lead` and `first-work`.
-  test('SETUP_STEPS registers prerequisites, runtime, project, project-file, installation, accounts, github-settings, lead, first-work, jobs, state and verify in order', () => {
+  test('SETUP_STEPS registers prerequisites, runtime, project, project-file, installation, accounts, github-settings, merge-queue, lead, first-work, jobs, state and verify in order', () => {
     expect(SETUP_STEPS.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
@@ -211,6 +211,7 @@ describe('read-only allowlist and installation settings', () => {
       'installation',
       'accounts',
       'github-settings',
+      'merge-queue',
       'lead',
       'first-work',
       'jobs',

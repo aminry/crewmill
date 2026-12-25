@@ -150,7 +150,7 @@ flowchart LR
 | 12. first work | Open issues with task labels. | Plan by hand, or start a goal. | Prints the issue label template, or runs `crewmill goal`; see [Goal mode](#goal-mode). |
 | 13. verify | Everything above, through `crewmill doctor`, and one dry task-runner pass. | Whether to switch the task runner on. | Switches the task runner `on`. |
 
-As built, the steps run in the order each one's inputs allow: prerequisites, runtime, project, project file, installation, accounts, GitHub settings, lead, first work, jobs, the doctor's `state` checks, and verify.
+As built, the steps run in the order each one's inputs allow: prerequisites, runtime, project, project file, installation, accounts, GitHub settings, merge queue, lead, first work, jobs, the doctor's `state` checks, and verify.
 The installer reads the project file from the default branch, so the installation follows the project file; the accounts step and the steps after it load the project from the installation's product checkout; and launchd starts the task runner's first pass as the jobs step loads it, so the jobs follow the lead and first work, whose seat state and issues that pass reads.
 The [setup reference](../../scripts/factory/README.md#setup-steps-crewmill-setup-and-the-doctor-crewmill-doctor) lists the steps as they run.
 
