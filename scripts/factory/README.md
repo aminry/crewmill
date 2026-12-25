@@ -248,8 +248,8 @@ So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no g
 A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
 With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
 Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
-When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
-The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
+When exactly one job of a product draft attempt stopped at a slot guard (`Require a draft slot` or `Require a secret slot`), the watcher retries it once per head after verifying the PR still uses the base workflow.
+The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft criterion preflight`, `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
 A job of a called workflow is never taken for a refusal, since the base-workflow check does not cover its code.
 An ordinary failure, a refused retry or a failed second attempt reaches the builder in a red notice.
