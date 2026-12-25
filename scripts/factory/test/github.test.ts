@@ -1957,6 +1957,76 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     ).toEqual(['1560']);
   });
 
+  test('the fallback merged-PR path refreshes labels, refs and linkCriteria after a cache miss', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1563',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1564,
+        head: sha('a'),
+        labels: [PRODUCT.labels.noTask],
+        body: 'Refs: 2b-E3-04.AC1',
+      },
+      {
+        number: 1565,
+        head: sha('b'),
+        labels: [],
+        body: 'Refs: 2b-E3-04.AC2',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+    expect(linked(1564)).toEqual([]);
+    expect(linked(1565)).toEqual(['2b-E3-04.AC2']);
+
+    // Simulate losing github-cache.json before both PRs change labels and merge.
+    writeFileSync(
+      join(paths.root, 'github-cache.json'),
+      JSON.stringify({ v: 1, open: [], prs: {}, agents: {} }),
+    );
+    // 1564 loses no-task and merges: linkCriteria must refresh to ['2b-E3-04.AC1'],
+    // leaving AC2 missing so the task stays open instead of completing on stale [].
+    pulls[0]!.labels = [];
+    pulls[0]!.state = 'MERGED';
+    // 1565 gains no-task and merges: linkCriteria must clear to [] and labels get no-task.
+    pulls[1]!.labels = [PRODUCT.labels.noTask];
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+
+    const state = current(paths);
+    expect(state.subjects['pr:1564'].state).toBe('landed');
+    expect(state.subjects['pr:1564'].fields.labels).toEqual([]);
+    expect(state.subjects['pr:1564'].fields.refs).toEqual(['task:2b-E3-04']);
+    expect(linked(1564)).toEqual(['2b-E3-04.AC1']);
+    expect(state.subjects['pr:1565'].state).toBe('landed');
+    expect(state.subjects['pr:1565'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(linked(1565)).toEqual([]);
+    expect(landedBy(state.subjects['issue:1563']!, state)).toBeUndefined();
+    expect(
+      candidates(state, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1563']);
+  });
+
   const landed = (numbers: number[]) =>
     writeFileSync(
       paths.log,

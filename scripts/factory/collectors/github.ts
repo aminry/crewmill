@@ -1160,10 +1160,8 @@ const labelNames = (labels?: { name?: unknown }[]) =>
  * `criterion-coverage` check uses: named criteria on `Refs` lines, not a bare
  * task. A `no-task` pull request is not checked, so it names none.
  */
-const namedCriteria = (body: string, labels: { name: string }[] = []) =>
-  labels.some((label) => label.name === PRODUCT.labels.noTask)
-    ? []
-    : criterionIds(body);
+const namedCriteria = (body: string, labels?: { name?: unknown }[]) =>
+  labelNames(labels).includes(PRODUCT.labels.noTask) ? [] : criterionIds(body);
 
 interface Body {
   body?: string;
@@ -1640,7 +1638,9 @@ function collectGithub(
     if (
       viewed === 'MERGED' ||
       (viewed === 'CLOSED' && !isRefreshClosure(context.paths.root, parsed))
-    )
+    ) {
+      const foreignHead = parsed.head.repo?.full_name !== REPO;
+      const reverts = revertsOf(parsed.body ?? '');
       observations.push({
         subject: key,
         state: viewed === 'MERGED' ? 'landed' : 'closed',
@@ -1649,12 +1649,19 @@ function collectGithub(
             ? {
                 merged: true,
                 labels: labelNames(parsed.labels),
+                refs: refsOf(
+                  parsed.body ?? '',
+                  foreignHead ? undefined : parsed.head.ref,
+                ),
+                linkCriteria: namedCriteria(parsed.body ?? '', parsed.labels),
                 fixedIssues: fixesOf(parsed),
                 handoff_refs: handoffsOf(parsed),
-                foreign_head: parsed.head.repo?.full_name !== REPO,
+                foreign_head: foreignHead,
+                ...(reverts.length ? { reverts } : {}),
               }
             : { merged: false },
       });
+    }
   }
 
   // Landed pull requests whose body was never read (landed before this was
@@ -2208,9 +2215,7 @@ function collectGithub(
         refs: null,
         reverts: null,
         ...shown,
-        ...(pull.labels.some((label) => label.name === PRODUCT.labels.noTask)
-          ? { linkCriteria: [] }
-          : {}),
+        ...(labels.includes(PRODUCT.labels.noTask) ? { linkCriteria: [] } : {}),
       },
     };
     if (role) observation.role = role;
