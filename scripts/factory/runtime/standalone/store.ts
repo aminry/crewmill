@@ -118,7 +118,11 @@ export interface InboxMessage {
 export const SESSION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-const MESSAGE_FILE = /^\d{15}-[0-9a-f-]{36}\.json$/;
+/** `<ms>-<sequence>-<id>.json`: by time, then in the order one process sent them. */
+const MESSAGE_FILE = /^\d{15}-\d{9}-[0-9a-f-]{36}\.json$/;
+
+/** This process's message count, so two messages in one millisecond keep their order. */
+let sent = 0;
 
 function requireId(id: string): string {
   if (!SESSION_ID.test(id))
@@ -323,7 +327,8 @@ export function createSessionStore(options: SessionStoreOptions) {
         at: now().toISOString(),
         ...extra,
       };
-      const name = `${String(now().getTime()).padStart(15, '0')}-${message.id}.json`;
+      sent = (sent + 1) % 1_000_000_000;
+      const name = `${String(now().getTime()).padStart(15, '0')}-${String(sent).padStart(9, '0')}-${message.id}.json`;
       writeWhole(
         join(inboxPath(id), name),
         `${JSON.stringify(message, null, 2)}\n`,
