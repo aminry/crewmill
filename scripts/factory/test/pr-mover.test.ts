@@ -10,7 +10,13 @@ import { parse, stringify } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { collect, type Collector } from '../collect.ts';
 import { factoryPaths, type Paths } from '../log.ts';
-import { PRODUCT, PRODUCT_REPO, PROJECT, SEATS } from '../project.ts';
+import {
+  pairedRole,
+  PRODUCT,
+  PRODUCT_REPO,
+  PROJECT,
+  SEATS,
+} from '../project.ts';
 import {
   approvedOnHead,
   ASK_ATTEMPTS,
@@ -2417,6 +2423,8 @@ describe('through the real watch tick on the example project', () => {
       status = 'running',
       replies: more = {},
       product: prepare,
+      env: extra = {},
+      task = {},
     }: {
       shared?: boolean;
       readChecks?: boolean;
@@ -2428,6 +2436,10 @@ describe('through the real watch tick on the example project', () => {
       replies?: Record<string, unknown>;
       /** Prepare the product checkout, returning more of GitHub's answers. */
       product?: (product: string) => Record<string, unknown>;
+      /** More of the tick's environment: a cap the project's run has, say. */
+      env?: Record<string, string>;
+      /** More of the project's task settings. */
+      task?: Record<string, unknown>;
     } = {},
   ) {
     const root = testTempDir('pr-mover-cli-');
@@ -2436,8 +2448,10 @@ describe('through the real watch tick on the example project', () => {
       project: { team: string };
       factory: { repo: string };
       ops: { scheduled: unknown[]; watchProbes: unknown[] };
+      task: Record<string, unknown>;
     };
     config.ops = { scheduled: [], watchProbes: [] };
+    Object.assign(config.task, task);
     let yaml = stringify(config);
     // The first `repo:` is the project's own.
     if (shared)
@@ -2653,6 +2667,7 @@ if (args[0] === 'ls') {
             FACTORY_HOME: root,
             FACTORY_DATA: root,
             FACTORY_PRODUCT_DIR: product,
+            ...extra,
           },
           timeout: 90_000,
         },
@@ -2823,6 +2838,102 @@ if (args[0] === 'ls') {
       const second = t.tick();
       expect(second.stdout).not.toContain('pr-mover: handed');
       expect(t.read('paseo-sends.log').trim().split('\n')).toHaveLength(1);
+    },
+    180_000,
+  );
+
+  test.each([
+    [
+      "the project's cap",
+      { env: { FACTORY_PROJECT_MAX_SESSIONS: '1' } },
+      "1 builder sessions run, the cap is 1 (this project's)",
+    ],
+    [
+      "the installation's cap with its review reserve",
+      { env: { FACTORY_INSTALLATION_MAX_SESSIONS: '2' } },
+      "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2",
+    ],
+    [
+      'fresh starts paused',
+      { task: { startWaves: [] } },
+      'issue 5 gets no fresh start: task.startWaves is empty, so no fresh task session starts',
+    ],
+  ] as const)(
+    'with no room for the task runner to start an idle seat (%s), a live owner past its deadline keeps its fix and the lead hears',
+    (_, room, why) => {
+      const verdict = {
+        head: HEAD,
+        reviewer: 'G5',
+        word: 'CHANGES',
+        at: '2026-12-24T09:00:00Z',
+        id: 9001,
+      };
+      const body = [
+        `<!-- factory-owner: ${PLATFORM} -->`,
+        '<!-- factory-owner-role: platform -->',
+        'Refs: issue 5',
+      ].join('\n');
+      const long = new Date(Date.now() - 90 * MINUTE).toISOString();
+      const t = installation(
+        [
+          {
+            number: 5,
+            body,
+            fields: {
+              draft: false,
+              headReviews: [verdict],
+              refs: ['issue:5'],
+            },
+            record: {
+              head: HEAD,
+              headSince: long,
+              state: 'changes',
+              since: long,
+              owner: PLATFORM,
+              ownerSince: long,
+              actions: [
+                {
+                  kind: 'deadline',
+                  at: new Date(Date.now() - 60 * MINUTE).toISOString(),
+                  cause: 'g5',
+                  owner: PLATFORM,
+                  due: new Date(Date.now() - 30 * MINUTE)
+                    .toISOString()
+                    .slice(0, 16)
+                    .concat('Z'),
+                  result: 'done',
+                  lines: [],
+                },
+              ],
+            },
+          },
+        ],
+        { issues: [5], ...room },
+      );
+      const first = t.tick();
+      expect(first.stdout).not.toContain('pr-mover: handed');
+      // Every free seat, for one reason.
+      const free = SEATS.map(({ role }) => role).filter(
+        (role) => role !== 'platform' && pairedRole(role) !== 'platform',
+      );
+      expect(free.length).toBeGreaterThan(1);
+      expect(first.stdout).toContain(
+        `pr-mover: no idle builder seat can be started for the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD}: ${free.join(', ')}: ${why}\n`,
+      );
+      // Nobody is told to stop, and the issue gets no recovery.
+      expect(t.read('paseo-sends.log')).not.toContain('STOP:');
+      expect(current(t.home).subjects['issue:5']!.fields.pr_recovery).toBe(
+        undefined,
+      );
+      expect(
+        readMoverFile(t.home).file.prs['5']!.actions.map((one) => [
+          one.kind,
+          one.reason ?? one.result,
+        ]),
+      ).toEqual([
+        ['deadline', 'done'],
+        ['lead', 'no-seat'],
+      ]);
     },
     180_000,
   );
