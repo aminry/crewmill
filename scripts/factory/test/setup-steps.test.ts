@@ -187,11 +187,13 @@ describe('read-only allowlist and installation settings', () => {
     ).toThrow(/unknown key: extra/);
   });
 
-  test('SETUP_STEPS registers prerequisites, runtime, accounts, github-settings, jobs and state in order', () => {
+  test('SETUP_STEPS registers prerequisites, runtime, accounts, project, project-file, github-settings, jobs and state in order', () => {
     expect(SETUP_STEPS.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
       'accounts',
+      'project',
+      'project-file',
       'github-settings',
       'jobs',
       'state',
