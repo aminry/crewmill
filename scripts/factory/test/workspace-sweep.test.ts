@@ -487,7 +487,7 @@ describe('pass lifecycle, stop file and fail-closed evidence', () => {
     expect(f.told).toEqual([]);
   });
 
-  test('stands down on the standalone runtime without reading or archiving anything', () => {
+  test("on the standalone runtime runs that runtime's own pass, never Paseo's", () => {
     const f = makeFixture();
     const calls: string[] = [];
     const standalone = {
@@ -504,11 +504,14 @@ describe('pass lifecycle, stop file and fail-closed evidence', () => {
         return [];
       },
     } as unknown as AgentRuntime;
-    expect(workspaceSweep(f.deps({ runtime: standalone }))).toBe('off');
+    // Its pass reads the runtime's records in the installation home, which
+    // has none here, not the runtime's listing: it refuses, fail-closed.
+    expect(workspaceSweep(f.deps({ runtime: standalone }))).toBe('refused');
     expect(f.logs.join('\n')).toContain(
-      "this sweep reads Paseo's workspaces only",
+      'the lead session was not found among the standalone sessions',
     );
     expect(calls).toEqual([]);
+    expect(f.archivedCalls).toEqual([]);
     expect(f.told).toEqual([]);
     expect(existsSync(join(f.factoryHome, 'workspace-sweep.json'))).toBe(false);
   });
