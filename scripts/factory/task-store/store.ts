@@ -159,7 +159,13 @@ export interface TaskStore {
   /** Probe a task's state without requiring full metadata, distinguishing 404/PR/error. */
   inspect(id: string): TaskInspection;
 
-  /** Create a new task (used by goal mode and standing task creation). */
+  /**
+   * Create a new task (used by goal mode and standing task creation). With a
+   * `parentId`, the task is created and then linked under the parent; a link
+   * the store already holds counts, and a link that still fails throws
+   * `TaskAttachError` carrying the created task, so the caller links it with
+   * `attachSubTask` rather than creating it again.
+   */
   create(task: NewTask): Task;
 
   /** Update a task's title, body, state, or labels. */
@@ -191,7 +197,8 @@ export interface TaskStore {
 
   /**
    * Attach a task as a child of a parent task. Returns true once the store
-   * holds the link (also when it already did).
+   * holds the link (also when it already did); a failed link is tried once
+   * more unless the task is under another parent.
    */
   attachSubTask(parentId: string, childId: string): boolean;
 
@@ -218,6 +225,22 @@ export class TaskStoreWriteError extends Error {
     super(message);
     this.name = 'TaskStoreWriteError';
     this.notFound = options?.notFound === true;
+  }
+}
+
+/**
+ * Thrown by `create` with a `parentId` when the task was created but could not
+ * be linked under its parent. The task exists in the store: `task` is it as
+ * created (not under the parent), for `attachSubTask(parentId, task.id)`.
+ */
+export class TaskAttachError extends TaskStoreWriteError {
+  readonly task: Task;
+  readonly parentId: string;
+  constructor(message: string, task: Task, parentId: string) {
+    super(message);
+    this.name = 'TaskAttachError';
+    this.task = task;
+    this.parentId = parentId;
   }
 }
 

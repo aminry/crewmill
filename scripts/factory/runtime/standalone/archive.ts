@@ -5,8 +5,9 @@
 // Archiving the session again tries again, so a kept worktree goes once its
 // changes are committed. A session archived with `keepWorkspace` leaves its
 // workspace to the caller, as Paseo does with every archive. A session that
-// worked in a local workspace on such a worktree's folder settles the worktree
-// too, once no other live session runs in it.
+// worked in a local workspace on such a worktree's folder (a replacement's, or
+// a resumed task's) settles the worktree too, once no other live session runs
+// in it: the worktree is left to such sessions, not held by them.
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
 
@@ -40,8 +41,37 @@ export function sessionsIn(
       (other) =>
         other.status !== 'archived' &&
         (other.workspaceId === workspace.id ||
+          // A local record's folder is not its own: only its sessions use it.
           (workspace.isolation === 'worktree' && inside(other.cwd, workspace))),
     );
+}
+
+/**
+ * Who keeps a workspace from being archived: `holders`, the live sessions
+ * that hold it, and `heirs`, the live sessions in a local workspace of their
+ * own inside a worktree (a replacement's, or a resumed task's), which the
+ * worktree is left to: the last of them to be archived settles it.
+ */
+export function workspaceUsers(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  workspace: WorkspaceRecord,
+  except?: string,
+): { holders: SessionRecord[]; heirs: SessionRecord[] } {
+  const holders: SessionRecord[] = [];
+  const heirs: SessionRecord[] = [];
+  for (const user of sessionsIn(sessions, workspace, except)) {
+    let local = false;
+    if (user.workspaceId && user.workspaceId !== workspace.id)
+      try {
+        const own = workspaces.read(user.workspaceId);
+        local = own.isolation === 'local' && !own.archivedAt;
+      } catch {
+        // An unreadable record holds the worktree.
+      }
+    (local ? heirs : holders).push(user);
+  }
+  return { holders, heirs };
 }
 
 export function settleArchivedWorkspace(
@@ -67,7 +97,7 @@ export function settleArchivedWorkspace(
   if (workspace.isolation !== 'local') return;
   const worktree = workspaces
     .list()
-    .find((one) => one.isolation === 'worktree' && one.cwd === workspace.cwd);
+    .find((one) => one.isolation === 'worktree' && inside(workspace.cwd, one));
   if (worktree) settle(sessions, workspaces, id, worktree);
 }
 
@@ -82,12 +112,25 @@ function settle(
   id: string,
   workspace: WorkspaceRecord,
 ): boolean {
-  const users = sessionsIn(sessions, workspace, id);
+  const { holders, heirs } = workspaceUsers(
+    sessions,
+    workspaces,
+    workspace,
+    id,
+  );
+  if (!holders.length && heirs.length) {
+    sessions.log(
+      id,
+      `worktree ${workspace.cwd} left to session ${heirs[0]!.id}, which works in it`,
+    );
+    clearKept(sessions, id);
+    return true;
+  }
   let outcome: { removed: boolean; reason?: string };
-  if (users.length)
+  if (holders.length)
     outcome = {
       removed: false,
-      reason: `the workspace ${workspace.cwd} is still used by session ${users[0]!.id}`,
+      reason: `the workspace ${workspace.cwd} is still used by session ${holders[0]!.id}`,
     };
   else
     try {
@@ -114,11 +157,36 @@ function settle(
       ? `worktree ${workspace.cwd} removed`
       : `workspace ${workspace.cwd} archived; the folder stays`,
   );
+  if (outcome.removed) archiveUnused(sessions, workspaces, workspace);
+  clearKept(sessions, id);
+  return true;
+}
+
+/** Drop a `workspaceKept` the session's record still has. */
+function clearKept(sessions: SessionStore, id: string): void {
   if (sessions.read(id).workspaceKept)
     sessions.update(id, (current) => {
       const next = { ...current };
       delete next.workspaceKept;
       return next;
     });
-  return true;
+}
+
+/**
+ * Once a worktree is removed, archive the local records left on its folder
+ * that no live session works in (a start that did not happen kept its own,
+ * and a session archived with `keepWorkspace` left its own).
+ */
+function archiveUnused(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  worktree: WorkspaceRecord,
+): void {
+  for (const one of workspaces.list())
+    if (
+      one.isolation === 'local' &&
+      inside(one.cwd, worktree) &&
+      !sessionsIn(sessions, one).length
+    )
+      workspaces.archive(one.id);
 }

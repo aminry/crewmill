@@ -873,7 +873,10 @@ Only the owner's shell or the current lead session runs it.
 - Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
   Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
   A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
-- Once every task is filed, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
+- The task store links each new issue under the goal itself: a refused link is read back, since GitHub refuses a link it already holds, and a link still missing is tried once more.
+  When the link still fails, the store hands back the issue it created, so the run keeps its number for the tasks that depend on it, files the rest, and tries that link again at the end.
+  An issue still not under the goal fails the run without a record, and the next run puts it under the goal; a filed issue is never closed to undo its create.
+- Once every task is filed and under the goal, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
   A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.
 
 The filed issues are task issues like any other: the backlog collector reads their labels and dependencies, and the dispatcher starts builders on them.
@@ -1170,7 +1173,7 @@ On an installation set to `standalone`, the task runner (the recycle job) starts
 - The session's first prompt is the slot's (`slotPrompt` with `runtime: 'standalone'`), which names no Paseo command; it claims, opens and edits its pull request with `crewmill-task`, which knows it by `CREWMILL_SESSION_ID` (`callerSessionId`), and its pull request's owner markers name that session.
 - Session caps and duplicate checks count the runtime's listing, which shows a session's status in Paseo's names; the recycle job finds a session's running tests and landings by `CREWMILL_SESSION_ID` in its processes' environments (`session-work.ts`) before it archives it.
 - Archiving a finished builder removes its worktree when it is clean, as archiving its Paseo workspace does; a hard stop, or a session that left its pull request open, is archived with `keepWorkspace`, so the worktree stays for the session that takes the task over.
-- A replacement or a resumed task opens a local workspace of its own on its predecessor's worktree: archiving that workspace alone (a start that did not happen) never removes the worktree, and the worktree goes when the last session working in it is archived, as Paseo removes a worktree with its last workspace.
+- A replacement or a resumed task opens a local workspace of its own on its predecessor's worktree: archiving that workspace alone (a start that did not happen) never removes the worktree, archiving the predecessor's worktree workspace while such a session works in it leaves the worktree to that session, and the worktree goes, with the local workspaces left on it, when the last session working in it is archived, as Paseo removes a worktree with its last workspace.
 - Usage limits and cost come from the CLI's own output only (step D8): a builder whose turn failed lists as `error`, as on Paseo, but no reset time is read for it.
 - The supervisor's `PATH` must hold the installation's `crewmill-task` command as well as `crewmill`, since a builder runs both.
 
