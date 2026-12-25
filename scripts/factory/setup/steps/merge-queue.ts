@@ -727,6 +727,8 @@ export function createMergeQueueStep(
     id: 'merge-queue',
     title:
       'The merge queue: an engine suggested from the last 14 days, and set up',
+    approval:
+      'changes the default branch ruleset and repository variables for the merge queue',
 
     async detect(context): Promise<Detected<MergeQueueFacts>> {
       const facts = inspectMergeQueue(context, options);

@@ -91,7 +91,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
-crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -940,7 +940,7 @@ Each answer a person gives is written at once to `setup-state.json` in the insta
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
 
-A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`github-settings`, `jobs` and `lead` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
+A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`github-settings`, `merge-queue`, `jobs` and `lead` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
 Its preview prints the plan's digest (the first 16 hex digits of the SHA-256 of its change records as JSON), and the plan JSON gives it as `approval.digest` with `required` true from a session.
 The caller is the owner's shell when the environment has no `PASEO_AGENT_ID` and no `FACTORY_AGENT_ROLE`, the lead when it is the roster's lead with `FACTORY_AGENT_ROLE=lead`, and otherwise another session.
 From the owner's shell an approval step applies as any other step.

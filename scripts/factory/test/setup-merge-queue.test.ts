@@ -805,6 +805,7 @@ function harness(
     userHome: home,
     uid: 501,
     env: { FACTORY_HOME: home },
+    caller: { kind: 'owner' },
     run: gh.run,
     io,
   };
