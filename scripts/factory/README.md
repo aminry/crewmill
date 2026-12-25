@@ -923,8 +923,8 @@ Each answer a person gives is written at once to `setup-state.json` in the insta
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
 
-`crewmill doctor` runs every step's `detect` and `verify` and nothing else, so any role may run it.
-The `github-settings` step creates the project file's labels, updates the repository's merge method settings, creates or merges the default branch ruleset (required checks, single merge method, no direct push, no force push and no deletion) without removing existing rules, and sets the repository variables; it requires admin permission and stops on any ruleset conflict naming the rule to resolve.
+`crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The `github-settings` step creates the project file's labels, updates the repository's merge method settings, creates or merges the default branch ruleset (required checks, single merge method, no direct push, no force push and no deletion) without removing existing rules, and sets the repository variables; it makes read-only GitHub API calls during `detect` and `verify`, requires admin permission on the product repository (reporting a failed `admin permission` check when run by an account without it), and stops on any ruleset conflict naming the rule to resolve.
 The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
 It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
 

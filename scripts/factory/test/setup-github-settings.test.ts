@@ -23,6 +23,7 @@ import {
   desiredMergeSettings,
   desiredRequiredChecks,
   desiredVariables,
+  matchesRefPattern,
   planRulesetMerge,
   type GitHubRuleset,
   type GithubSettingsStepOptions,
@@ -1141,12 +1142,284 @@ describe('github-settings setup step', () => {
     expect(desiredVariables(withFactoryQueue)).toEqual([
       { name: 'FACTORY_MERGE_QUEUE', value: 'mergify' },
     ]);
-    expect(desiredVariables(withFactoryQueue, { mergeQueue: 'none' })).toEqual(
-      [],
-    );
+    // Project-declared factory.mergeQueue is not suppressed by unpersisted
+    // answers, so setup and doctor always agree.
+    expect(desiredVariables(withFactoryQueue, { mergeQueue: 'none' })).toEqual([
+      { name: 'FACTORY_MERGE_QUEUE', value: 'mergify' },
+    ]);
     expect(
       desiredVariables(withFactoryQueue, { mergeQueue: 'github' }),
-    ).toEqual([]);
+    ).toEqual([{ name: 'FACTORY_MERGE_QUEUE', value: 'mergify' }]);
+  });
+
+  test('wildcard ref patterns: excluded base does not count as covered, included wildcard is checked for conflicts', async () => {
+    expect(matchesRefPattern('refs/heads/ma*', 'refs/heads/main', 'main')).toBe(
+      true,
+    );
+    expect(
+      matchesRefPattern('refs/heads/m?in', 'refs/heads/main', 'main'),
+    ).toBe(true);
+    expect(
+      matchesRefPattern('refs/heads/[a-z]ain', 'refs/heads/main', 'main'),
+    ).toBe(true);
+    expect(
+      matchesRefPattern('refs/heads/[!m]ain', 'refs/heads/main', 'main'),
+    ).toBe(false);
+    expect(
+      matchesRefPattern('refs/heads/*', 'refs/heads/release/v1', 'release/v1'),
+    ).toBe(true);
+    expect(
+      matchesRefPattern('refs/heads/release/*', 'refs/heads/main', 'main'),
+    ).toBe(false);
+
+    const project = soloProject();
+    // Case (a): include ~ALL, exclude refs/heads/ma* excludes main -> must create protect-main.
+    const excludedAll: GitHubRuleset = {
+      id: 30,
+      name: 'protect-except-ma',
+      target: 'branch',
+      enforcement: 'active',
+      conditions: {
+        ref_name: { include: ['~ALL'], exclude: ['refs/heads/ma*'] },
+      },
+      rules: [
+        { type: 'deletion' },
+        { type: 'non_fast_forward' },
+        {
+          type: 'pull_request',
+          parameters: { allowed_merge_methods: ['squash'] },
+        },
+        {
+          type: 'required_status_checks',
+          parameters: {
+            strict_required_status_checks_policy: false,
+            required_status_checks: [
+              { context: 'CI result', integration_id: GITHUB_ACTIONS_APP_ID },
+            ],
+          },
+        },
+      ],
+    };
+    const ghExcluded = createMockGitHub({
+      repo: project.product.repo,
+      allow_squash_merge: true,
+      allow_merge_commit: false,
+      allow_rebase_merge: false,
+      labels: desiredLabels(project),
+      rulesets: [excludedAll],
+    });
+    const doctorExcluded = stepHarness(ghExcluded.run, {
+      projectFile: project,
+    });
+    expect(await runDoctorSteps(doctorExcluded.deps)).toBe(1);
+    expect(doctorExcluded.out.join('\n')).toContain('FAILED branch ruleset:');
+
+    const setupExcluded = stepHarness(ghExcluded.run, { projectFile: project });
+    expect(
+      await runSetup(setupExcluded.deps, setupOptions({ yes: true })),
+    ).toBe(0);
+    expect(ghExcluded.writes).toHaveLength(1);
+    expect(ghExcluded.writes[0]?.method).toBe('POST');
+    expect(ghExcluded.writes[0]?.path).toBe('repos/acme/widgets/rulesets');
+
+    // Case (b): wildcard include refs/heads/* with conflicting rule stops with conflict.
+    const wildcardConflict: GitHubRuleset = {
+      id: 31,
+      name: 'all-branches-merge',
+      target: 'branch',
+      enforcement: 'active',
+      conditions: { ref_name: { include: ['refs/heads/*'], exclude: [] } },
+      rules: [
+        {
+          type: 'pull_request',
+          parameters: { allowed_merge_methods: ['merge'] },
+        },
+      ],
+    };
+    const ghConflict = createMockGitHub({
+      repo: project.product.repo,
+      rulesets: [wildcardConflict],
+    });
+    const hConflict = stepHarness(ghConflict.run, { projectFile: project });
+    expect(await runSetup(hConflict.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(ghConflict.writes).toEqual([]);
+    expect(hConflict.out.join('\n')).toContain('all-branches-merge');
+    expect(hConflict.out.join('\n')).toContain('FAILED branch ruleset:');
+
+    // Case (c): wildcard include refs/heads/m?in with update rule stops with conflict.
+    const wildcardUpdate = planRulesetMerge(
+      [
+        {
+          id: 32,
+          name: 'freeze-glob',
+          target: 'branch',
+          enforcement: 'active',
+          conditions: {
+            ref_name: { include: ['refs/heads/m?in'], exclude: [] },
+          },
+          rules: [{ type: 'update' }],
+        },
+      ],
+      {
+        base: 'main',
+        mergeMethod: 'squash',
+        desiredChecks: [
+          { context: 'CI result', integration_id: GITHUB_ACTIONS_APP_ID },
+        ],
+      },
+    );
+    expect(wildcardUpdate.action).toBe('conflict');
+    expect(wildcardUpdate.conflicts[0]?.rule).toBe('update');
+  });
+
+  test('setup and doctor agree on repository variables after setup with answers', async () => {
+    // 1. Project with factory.mergeQueue: setup with mergeQueue: none still sets
+    //    the project-declared variable, so doctor and resumed setup both pass.
+    const factoryProj = factoryQueueProject();
+    const gh1 = createMockGitHub({ repo: factoryProj.product.repo });
+    const h1 = stepHarness(gh1.run, { projectFile: factoryProj });
+    expect(
+      await runSetup(
+        h1.deps,
+        setupOptions({ yes: true, answers: { mergeQueue: 'none' } }),
+      ),
+    ).toBe(0);
+    gh1.writes.length = 0;
+    const doc1 = stepHarness(gh1.run, { projectFile: factoryProj }, h1.home);
+    expect(await runDoctorSteps(doc1.deps)).toBe(0);
+    const resume1 = stepHarness(gh1.run, { projectFile: factoryProj }, h1.home);
+    expect(await runSetup(resume1.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(gh1.writes).toEqual([]);
+
+    // 2. Solo project with answers.mergeQueue: mergify and answers.variables:
+    //    doctor and resumed setup without answers both pass with zero changes.
+    const soloProj = soloProject();
+    const gh2 = createMockGitHub({ repo: soloProj.product.repo });
+    const h2 = stepHarness(gh2.run, { projectFile: soloProj });
+    expect(
+      await runSetup(
+        h2.deps,
+        setupOptions({
+          yes: true,
+          answers: { mergeQueue: 'mergify', variables: { EXTRA_FLAG: 'on' } },
+        }),
+      ),
+    ).toBe(0);
+    gh2.writes.length = 0;
+    const doc2 = stepHarness(gh2.run, { projectFile: soloProj }, h2.home);
+    expect(await runDoctorSteps(doc2.deps)).toBe(0);
+    const resume2 = stepHarness(gh2.run, { projectFile: soloProj }, h2.home);
+    expect(await runSetup(resume2.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(gh2.writes).toEqual([]);
+  });
+
+  test('stops with a branch mismatch diagnostic when product.base differs from repository default_branch', async () => {
+    const project = soloProject({
+      product: {
+        repo: 'acme/widgets',
+        base: 'develop',
+        queueChecks: ['CI result'],
+      },
+    });
+    const gh = createMockGitHub({
+      repo: 'acme/widgets',
+      defaultBranch: 'main',
+    });
+    const h = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      'project.product.base (develop) does not match repository default branch (main)',
+    );
+    expect(h.out.join('\n')).toContain('FAILED project file:');
+  });
+
+  test('write-time 403 stops with admin-permission diagnostic before creating labels', async () => {
+    const project = soloProject();
+    const gh = createMockGitHub({
+      repo: project.product.repo,
+      failEndpoints: {
+        'PATCH repos/acme/widgets': {
+          status: 403,
+          message: 'Resource not accessible by personal access token',
+        },
+      },
+    });
+    const h = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(1);
+    // Admin-scoped merge PATCH runs first, so zero labels were created.
+    expect(gh.state.labels).toEqual([]);
+    expect(gh.writes).toHaveLength(1);
+    expect(gh.writes[0]?.method).toBe('PATCH');
+    expect(h.err.join('\n')).toContain('requires admin permission');
+    expect(h.err.join('\n')).toContain('HTTP 403');
+  });
+
+  test('stops before any writes when a non-branch ruleset already uses protect-<base>', async () => {
+    const project = soloProject();
+    const gh = createMockGitHub({
+      repo: project.product.repo,
+      rulesets: [
+        {
+          id: 50,
+          name: 'protect-main',
+          target: 'tag',
+          source_type: 'Repository',
+          enforcement: 'active',
+          conditions: {},
+          rules: [],
+        },
+      ],
+    });
+    const h = stepHarness(gh.run, { projectFile: project });
+    expect(await runSetup(h.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain('existing tag ruleset "protect-main"');
+    expect(h.out.join('\n')).toContain('FAILED branch ruleset:');
+  });
+
+  test('fails closed on non-404 classic branch protection errors and unreadable organization rulesets', async () => {
+    const project = soloProject();
+    const ghProtectionErr = createMockGitHub({
+      repo: project.product.repo,
+      failEndpoints: {
+        'GET repos/acme/widgets/branches/main/protection': {
+          status: 500,
+          message: 'Internal Server Error',
+        },
+      },
+    });
+    const h1 = stepHarness(ghProtectionErr.run, { projectFile: project });
+    expect(await runSetup(h1.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(ghProtectionErr.writes).toEqual([]);
+    expect(h1.out.join('\n')).toContain('could not read branch protection');
+
+    const ghOrgErr = createMockGitHub({
+      repo: project.product.repo,
+      rulesets: [
+        {
+          id: 60,
+          name: 'org-branch',
+          target: 'branch',
+          source_type: 'Organization',
+          enforcement: 'active',
+          conditions: {
+            ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] },
+          },
+          rules: [],
+        },
+      ],
+      failEndpoints: {
+        'GET repos/acme/widgets/rulesets/60': {
+          status: 403,
+          message: 'Forbidden',
+        },
+      },
+    });
+    const h2 = stepHarness(ghOrgErr.run, { projectFile: project });
+    expect(await runSetup(h2.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(ghOrgErr.writes).toEqual([]);
+    expect(h2.out.join('\n')).toContain('could not read ruleset 60');
   });
 
   test('refuses invalid variable names in answers.variables', async () => {

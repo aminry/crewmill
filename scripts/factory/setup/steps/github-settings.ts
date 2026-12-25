@@ -5,8 +5,10 @@
 // deletion) and sets the repository variables.
 //
 // Existing labels, rules and variables are preserved and never removed; a
-// ruleset conflict stops the step naming the exact rule to resolve, and lack
-// of admin permission stops the step without attempting partial writes.
+// ruleset conflict stops the step naming the exact rule to resolve. Lack of
+// repository admin permission stops before any write, and a write-time 401/403
+// (for example, a fine-grained token missing administration scope) stops with
+// an admin-permission diagnostic.
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseDocument } from 'yaml';
@@ -20,7 +22,6 @@ import type { Project, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
 import {
   isAnswerValue,
-  performAll,
   type Answers,
   type AnswerValue,
   type Change,
@@ -383,11 +384,7 @@ export function resolveDesiredVariables(
 
   const mergeQueueAnswer =
     typeof answers?.mergeQueue === 'string' ? answers.mergeQueue : undefined;
-  if (
-    source.factoryMergeQueue &&
-    mergeQueueAnswer !== 'none' &&
-    mergeQueueAnswer !== 'github'
-  ) {
+  if (source.factoryMergeQueue) {
     const err = put(
       source.factoryMergeQueue.variable,
       source.factoryMergeQueue.value,
@@ -460,16 +457,138 @@ function diffVariables(
   return { missing, differing };
 }
 
+/**
+ * Iterative (O(n*m), ReDoS-free) fnmatch matcher for GitHub ref_name patterns.
+ * Supports `*` / `**` (matching any characters, including `/`, matching GitHub
+ * ruleset fnmatch semantics), `?` (single character), `[...]` character classes
+ * (with `!`/`^` negation and `a-z` ranges) and `\` literal escapes.
+ */
+export function matchesRefPattern(
+  pattern: string,
+  ref: string,
+  defaultBranch: string,
+): boolean {
+  if (pattern === '~DEFAULT_BRANCH')
+    return ref === `refs/heads/${defaultBranch}`;
+  if (pattern === '~ALL') return true;
+
+  type Token =
+    | { kind: 'star' }
+    | { kind: 'any' }
+    | { kind: 'char'; value: string }
+    | {
+        kind: 'class';
+        negated: boolean;
+        chars: Set<string>;
+        ranges: [number, number][];
+      };
+
+  const tokens: Token[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      // Collapse consecutive `*` (including `**`) into one wildcard token.
+      while (pattern[i + 1] === '*') i++;
+      tokens.push({ kind: 'star' });
+    } else if (ch === '?') {
+      tokens.push({ kind: 'any' });
+    } else if (ch === '\\' && i + 1 < pattern.length) {
+      tokens.push({ kind: 'char', value: pattern[++i]! });
+    } else if (ch === '[') {
+      let j = i + 1;
+      let negated = false;
+      if (j < pattern.length && (pattern[j] === '!' || pattern[j] === '^')) {
+        negated = true;
+        j++;
+      }
+      const chars = new Set<string>();
+      const ranges: [number, number][] = [];
+      let closed = false;
+      // A leading `]` inside `[...]` is treated as a literal member.
+      if (j < pattern.length && pattern[j] === ']') {
+        chars.add(']');
+        j++;
+      }
+      while (j < pattern.length) {
+        if (pattern[j] === ']') {
+          closed = true;
+          break;
+        }
+        const start = pattern[j]!;
+        if (
+          j + 2 < pattern.length &&
+          pattern[j + 1] === '-' &&
+          pattern[j + 2] !== ']'
+        ) {
+          const end = pattern[j + 2]!;
+          const lo = Math.min(start.charCodeAt(0), end.charCodeAt(0));
+          const hi = Math.max(start.charCodeAt(0), end.charCodeAt(0));
+          ranges.push([lo, hi]);
+          j += 3;
+        } else {
+          chars.add(start);
+          j++;
+        }
+      }
+      if (closed) {
+        tokens.push({ kind: 'class', negated, chars, ranges });
+        i = j;
+      } else {
+        tokens.push({ kind: 'char', value: '[' });
+      }
+    } else {
+      tokens.push({ kind: 'char', value: ch });
+    }
+  }
+
+  const m = tokens.length;
+  const n = ref.length;
+  let prev = new Uint8Array(n + 1);
+  let curr = new Uint8Array(n + 1);
+  prev[0] = 1;
+
+  const charMatches = (token: Token, value: string): boolean => {
+    if (token.kind === 'any') return true;
+    if (token.kind === 'char') return token.value === value;
+    if (token.kind === 'class') {
+      const code = value.charCodeAt(0);
+      const hit =
+        token.chars.has(value) ||
+        token.ranges.some(([lo, hi]) => code >= lo && code <= hi);
+      return token.negated ? !hit : hit;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < m; i++) {
+    const token = tokens[i]!;
+    curr.fill(0);
+    if (token.kind === 'star') {
+      let seen = false;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) seen = true;
+        if (seen) curr[j] = 1;
+      }
+    } else {
+      for (let j = 1; j <= n; j++) {
+        if (prev[j - 1] && charMatches(token, ref[j - 1]!)) curr[j] = 1;
+      }
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n] === 1;
+}
+
 function targetsDefaultBranch(ruleset: GitHubRuleset, base: string): boolean {
   const include = ruleset.conditions?.ref_name?.include ?? [];
   const exclude = ruleset.conditions?.ref_name?.exclude ?? [];
   const fullRef = `refs/heads/${base}`;
-  const included =
-    include.includes('~DEFAULT_BRANCH') ||
-    include.includes(fullRef) ||
-    include.includes('~ALL');
-  const excluded =
-    exclude.includes('~DEFAULT_BRANCH') || exclude.includes(fullRef);
+  const included = include.some((pattern) =>
+    matchesRefPattern(pattern, fullRef, base),
+  );
+  const excluded = exclude.some((pattern) =>
+    matchesRefPattern(pattern, fullRef, base),
+  );
   return included && !excluded;
 }
 
@@ -777,6 +896,29 @@ export function planRulesetMerge(
   }
 
   if (!primary) {
+    const nonBranchCollision = rulesets.find(
+      (ruleset) =>
+        isRepoLevelRuleset(ruleset) &&
+        ruleset.target !== 'branch' &&
+        ruleset.name === targetName,
+    );
+    if (nonBranchCollision) {
+      return {
+        action: 'conflict',
+        existingId: null,
+        existingName: null,
+        mergedBody: null,
+        conflicts: [
+          {
+            ruleset: nonBranchCollision.name,
+            rule: 'target',
+            reason: `existing ${nonBranchCollision.target} ruleset "${nonBranchCollision.name}" already uses the name "${targetName}"`,
+            resolve: `rename ${nonBranchCollision.target} ruleset "${nonBranchCollision.name}" so "${targetName}" can be created for ${base}`,
+          },
+        ],
+        missingRules: [],
+      };
+    }
     const newRules: RulesetRule[] = [
       { type: 'deletion' },
       { type: 'non_fast_forward' },
@@ -1185,6 +1327,22 @@ function inspectGithubSettings(
 
   const repo = config.product.repo;
   const base = config.product.base;
+  if (base !== meta.defaultBranch) {
+    const error = `project.product.base (${base}) does not match repository default branch (${meta.defaultBranch})`;
+    return {
+      facts: emptyFacts({
+        repo,
+        base,
+        projectSource,
+        admin: meta.admin,
+        projectError: error,
+      }),
+      lines: [
+        `repository: ${repo} (default branch: ${meta.defaultBranch}, admin: ${meta.admin ? 'yes' : 'no'})`,
+        `branch mismatch: ${error}`,
+      ],
+    };
+  }
   const mergeMethod = config.factory.mergeMethod;
   const mergeDesired = desiredMergeSettings(mergeMethod);
   const mergeNeedsUpdate =
@@ -1315,7 +1473,33 @@ function inspectGithubSettings(
     } else {
       const fullRulesets: GitHubRuleset[] = [];
       for (const summary of summaries) {
-        if (!isPlainObject(summary) || summary.target !== 'branch') continue;
+        if (!isPlainObject(summary) || typeof summary.target !== 'string')
+          continue;
+        if (summary.target !== 'branch') {
+          if (
+            typeof summary.name === 'string' &&
+            summary.name === `protect-${base}` &&
+            (summary.source_type === undefined ||
+              summary.source_type === 'Repository') &&
+            typeof summary.id === 'number' &&
+            Number.isSafeInteger(summary.id) &&
+            summary.id > 0
+          ) {
+            fullRulesets.push({
+              id: summary.id,
+              name: summary.name,
+              target: summary.target,
+              source_type: 'Repository',
+              enforcement:
+                typeof summary.enforcement === 'string'
+                  ? summary.enforcement
+                  : 'active',
+              conditions: {},
+              rules: [],
+            });
+          }
+          continue;
+        }
         if (
           typeof summary.id !== 'number' ||
           !Number.isSafeInteger(summary.id) ||
@@ -1329,7 +1513,6 @@ function inspectGithubSettings(
           `repos/${repo}/rulesets/${summary.id}`,
         ]);
         if (!detail.ok) {
-          if (summary.source_type === 'Organization') continue;
           rulesetError = `could not read ruleset ${summary.id}: ${detail.error}`;
           break;
         }
@@ -1350,7 +1533,18 @@ function inspectGithubSettings(
           const lockBranch = protectionRead.data.lock_branch;
           if (isPlainObject(lockBranch) && lockBranch.enabled === true)
             classicProtectionLocked = true;
+        } else if (
+          !protectionRead.ok &&
+          protectionRead.status !== 404 &&
+          !(
+            protectionRead.status === 403 &&
+            /Upgrade to GitHub Pro/i.test(protectionRead.error)
+          )
+        ) {
+          rulesetError = `could not read branch protection for ${base}: ${protectionRead.error}`;
         }
+      }
+      if (!rulesetError) {
         rulesetResult = planRulesetMerge(fullRulesets, {
           base,
           mergeMethod,
@@ -1518,22 +1712,11 @@ export function createGithubSettingsStep(
       const repo = facts.repo;
       const changes: Change[] = [];
 
-      // 1. Missing labels
-      for (const label of facts.labels.missing) {
-        changes.push({
-          kind: 'github',
-          summary: `create label ${label.name}`,
-          method: 'POST',
-          path: `repos/${repo}/labels`,
-          body: {
-            name: label.name,
-            color: label.color,
-            description: label.description,
-          },
-        });
-      }
+      // Plan admin-scoped writes (merge settings, ruleset, variables) before
+      // labels so a fine-grained token missing administration write scope fails
+      // immediately before creating labels.
 
-      // 2. Repository merge method settings
+      // 1. Repository merge method settings
       if (facts.mergeSettings.needsUpdate) {
         changes.push({
           kind: 'github',
@@ -1548,7 +1731,7 @@ export function createGithubSettingsStep(
         });
       }
 
-      // 3. Default branch ruleset (create or merge)
+      // 2. Default branch ruleset (create or merge)
       if (facts.ruleset.action === 'create' && facts.ruleset.mergedBody) {
         changes.push({
           kind: 'github',
@@ -1571,7 +1754,7 @@ export function createGithubSettingsStep(
         });
       }
 
-      // 4. Repository variables (recomputed with answers in case answers were
+      // 3. Repository variables (recomputed with answers in case answers were
       // supplied after detect)
       const resolvedVars = facts.variables.source
         ? resolveDesiredVariables(facts.variables.source, answers)
@@ -1600,10 +1783,45 @@ export function createGithubSettingsStep(
         });
       }
 
+      // 4. Missing labels
+      for (const label of facts.labels.missing) {
+        changes.push({
+          kind: 'github',
+          summary: `create label ${label.name}`,
+          method: 'POST',
+          path: `repos/${repo}/labels`,
+          body: {
+            name: label.name,
+            color: label.color,
+            description: label.description,
+          },
+        });
+      }
+
       return changes;
     },
 
-    apply: performAll,
+    async apply(changes, context) {
+      for (const change of changes) {
+        try {
+          await context.perform(change);
+        } catch (error) {
+          const message = (error as Error).message;
+          if (
+            change.kind === 'github' &&
+            (/\bHTTP (?:401|403)\b/.test(message) ||
+              /Must have admin rights|Resource not accessible/i.test(message))
+          ) {
+            throw new Error(
+              `setup: GitHub ${change.method} ${change.path} requires admin permission (${message}); sign in with a token that has repository administration write access (gh auth status) and run crewmill setup again`,
+              { cause: error },
+            );
+          }
+          throw error;
+        }
+      }
+      return { changes };
+    },
 
     async verify(context) {
       const { facts } = inspectGithubSettings(context, options);
