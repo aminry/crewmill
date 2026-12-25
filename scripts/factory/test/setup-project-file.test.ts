@@ -32,7 +32,14 @@ const ACTIONS = 15368;
 interface CheckRun {
   name: string;
   appId: number;
+  /** The workflow file that ran it: `.github/workflows/ci.yml` when left out. */
+  path?: string;
 }
+
+/** One check suite per workflow path on a commit, as GitHub Actions makes them. */
+const suiteOf = (sha: string, path: string) =>
+  createHash('sha1').update(`${sha} ${path}`).digest().readUInt32BE(0);
+const pathOf = (check: CheckRun) => check.path ?? '.github/workflows/ci.yml';
 
 interface MockPull {
   number: number;
@@ -268,8 +275,23 @@ function mockGitHub(
         check_runs: (checkRuns.get(checks[1]!) ?? []).map((check) => ({
           name: check.name,
           app: { id: check.appId },
+          check_suite: { id: suiteOf(checks[1]!, pathOf(check)) },
         })),
       });
+    if (rest === '/actions/runs') {
+      const sha = query.get('head_sha')!;
+      const paths = new Set(
+        (checkRuns.get(sha) ?? [])
+          .filter((check) => check.appId === ACTIONS)
+          .map(pathOf),
+      );
+      return ok({
+        workflow_runs: [...paths].map((path) => ({
+          path,
+          check_suite_id: suiteOf(sha, path),
+        })),
+      });
+    }
     if (rest === '/labels') return ok(labels.map((name) => ({ name })));
     throw new Error(`unexpected gh api ${method} ${target}`);
   };
@@ -591,6 +613,52 @@ describe('project and project-file setup steps', () => {
     expect(
       questions.find((one) => one.id === 'queueChecks'),
     ).not.toHaveProperty('suggestion');
+  });
+
+  test("suggest no check from a workflow GitHub runs itself, only the repository's own", async () => {
+    const gh = mockGitHub({
+      checks: [
+        { name: 'test', appId: ACTIONS },
+        {
+          name: 'copilot-pull-request-reviewer',
+          appId: ACTIONS,
+          path: 'dynamic/copilot-pull-request-reviewer/copilot-pull-request-reviewer',
+        },
+      ],
+    });
+    const h = harness(gh.run);
+    expect(
+      await runSetup(
+        h.deps,
+        options({ dryRun: true, answers: { repo: REPO, preset: 'solo' } }),
+      ),
+    ).toBe(0);
+    expect(h.out).toContain('    checks: test (on pull request #7)');
+
+    const dynamicOnly = mockGitHub({
+      pulls: [
+        {
+          number: 4,
+          checks: [
+            {
+              name: 'Analyze',
+              appId: ACTIONS,
+              path: 'dynamic/github-code-scanning/codeql',
+            },
+          ],
+        },
+      ],
+    });
+    const d = harness(dynamicOnly.run);
+    expect(
+      await runSetup(
+        d.deps,
+        options({ dryRun: true, answers: { repo: REPO, preset: 'solo' } }),
+      ),
+    ).toBe(0);
+    expect(d.out).toContain(
+      '    checks: none on recent pull requests or the default branch',
+    );
   });
 
   test('read the checks of the default branch when no pull request has any', async () => {

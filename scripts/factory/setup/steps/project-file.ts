@@ -439,7 +439,40 @@ function listNames(
   };
 }
 
-/** The GitHub Actions check names on one commit, sorted. */
+/**
+ * The check suites of one commit's workflow runs from the repository's own
+ * workflow files. GitHub also runs workflows of its own as GitHub Actions
+ * (Copilot code review, CodeQL default setup, Dependabot), with paths under
+ * `dynamic/`, and their checks are no CI a pull request needs to pass.
+ */
+function ownWorkflowSuites(
+  context: SetupContext,
+  repo: string,
+  sha: string,
+): Set<number> | null {
+  const read = readJson(context.run, [
+    'api',
+    `repos/${repo}/actions/runs?head_sha=${sha}&per_page=100`,
+  ]);
+  if (
+    !read.ok ||
+    !isPlainObject(read.data) ||
+    !Array.isArray(read.data.workflow_runs)
+  )
+    return null;
+  return new Set(
+    read.data.workflow_runs.flatMap((run) =>
+      isPlainObject(run) &&
+      typeof run.path === 'string' &&
+      /^\.github\/workflows\/[^/]+\.ya?ml(?:@.*)?$/.test(run.path) &&
+      typeof run.check_suite_id === 'number'
+        ? [run.check_suite_id]
+        : [],
+    ),
+  );
+}
+
+/** The names of one commit's checks from the repository's own workflows, sorted. */
 function checkNamesOn(
   context: SetupContext,
   repo: string,
@@ -455,21 +488,31 @@ function checkNamesOn(
     !Array.isArray(read.data.check_runs)
   )
     return null;
-  const names = read.data.check_runs.flatMap((run) =>
-    isPlainObject(run) &&
-    typeof run.name === 'string' &&
-    textItem(run.name) &&
-    isPlainObject(run.app) &&
-    run.app.id === GITHUB_ACTIONS_APP_ID
-      ? [run.name]
-      : [],
+  const runs = read.data.check_runs.filter(
+    (run): run is Record<string, unknown> =>
+      isPlainObject(run) &&
+      isPlainObject(run.app) &&
+      run.app.id === GITHUB_ACTIONS_APP_ID,
   );
+  if (!runs.length) return [];
+  const suites = ownWorkflowSuites(context, repo, sha);
+  if (!suites) return null;
+  const names = runs.flatMap((run) => {
+    const suite = isPlainObject(run.check_suite) ? run.check_suite.id : null;
+    return typeof run.name === 'string' &&
+      textItem(run.name) &&
+      typeof suite === 'number' &&
+      suites.has(suite)
+      ? [run.name]
+      : [];
+  });
   return [...new Set(names)].sort();
 }
 
 /**
  * The checks a pull request reports: those of the newest recent pull request
- * with any, else those of the default branch's head.
+ * with any from the repository's own workflows, else those of the default
+ * branch's head.
  */
 function detectChecks(
   context: SetupContext,
