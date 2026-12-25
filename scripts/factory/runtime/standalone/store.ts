@@ -85,6 +85,8 @@ export interface SessionRecord {
   env: Record<string, string>;
   /** The provider's own session: its ID, and whether the CLI has recorded it. */
   provider: { sessionId: string; started: boolean };
+  /** The provider session's cost at its last result, which the next turn's cost counts from. */
+  providerCostUsd?: number;
   status: SessionStatus;
   /** Why the session failed or how its archive went. */
   reason?: string;

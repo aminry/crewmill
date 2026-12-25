@@ -22,7 +22,11 @@ export interface TurnInput {
 
 export interface TurnResult {
   isError: boolean;
-  costUsd: number;
+  /**
+   * The provider session's cost so far (`total_cost_usd`): after `--resume`
+   * it counts every earlier turn too, a stopped one's included.
+   */
+  sessionCostUsd: number;
   subtype?: string;
   text?: string;
   errors: string[];
@@ -179,7 +183,8 @@ export function readClaudeOutput(text: string): TurnReading {
       const cost = event.total_cost_usd;
       reading.result = {
         isError: event.is_error === true,
-        costUsd: typeof cost === 'number' && Number.isFinite(cost) ? cost : 0,
+        sessionCostUsd:
+          typeof cost === 'number' && Number.isFinite(cost) ? cost : 0,
         ...(typeof event.subtype === 'string'
           ? { subtype: event.subtype }
           : {}),

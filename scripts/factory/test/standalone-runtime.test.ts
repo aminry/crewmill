@@ -75,15 +75,19 @@ if (resume && !known) {
   out({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: id, total_cost_usd: 0, errors: ['No conversation found with session ID: ' + id] });
   process.exit(1);
 }
-fs.writeFileSync(process.env.FAKE_STATE + '/' + id, '');
+// The session's cost so far, as the CLI reports it: every turn adds its own,
+// a turn later stopped by a signal included.
+const costs = { FAIL: 0.002 };
+const spent = (known ? Number(fs.readFileSync(process.env.FAKE_STATE + '/' + id, 'utf8')) || 0 : 0) + (prompt.includes('FAIL') ? costs.FAIL : 0.01);
+fs.writeFileSync(process.env.FAKE_STATE + '/' + id, String(spent));
 const servers = Object.keys((mcp && mcp.mcpServers) || {});
 if (!args.includes('--strict-mcp-config')) servers.push('operator-user-server');
 out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: servers.map((name) => ({ name, status: 'connected' })) });
 out({ type: 'assistant', message: { content: [{ type: 'text', text: 'echo: ' + prompt }] } });
-const finish = () => { out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: 0.01, result: 'done' }); process.exit(0); };
+const finish = () => { out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: spent, result: 'done' }); process.exit(0); };
 if (prompt.includes('CRASH')) process.exit(3);
 if (prompt.includes('FAIL')) {
-  out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: 0.002, result: 'API Error: overloaded' });
+  out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: spent, result: 'API Error: overloaded' });
   process.exit(1);
 }
 if (prompt.includes('TOOL')) {
@@ -521,8 +525,14 @@ describe('the standalone runtime', () => {
       lastTurn: { n: 2, outcome: 'completed' },
     });
     expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
-      /turn 1 interrupted/,
+      /turn 1 interrupted, \$0\.0000/,
     );
+    // The CLI reports its session's total: the stopped turn's cost shows up in
+    // the next result, and nothing is counted twice.
+    const record = t.store.read(id);
+    expect(record.costUsd).toBeCloseTo(0.02, 10);
+    expect(record.providerCostUsd).toBeCloseTo(0.02, 10);
+    expect(record.lastTurn!.costUsd).toBeCloseTo(0.02, 10);
     expect(t.lines).toEqual([]);
   });
 
@@ -1313,7 +1323,7 @@ describe('the Claude Code adapter and the store', () => {
       texts: ['hi'],
       result: {
         isError: true,
-        costUsd: 0.5,
+        sessionCostUsd: 0.5,
         subtype: 'error_during_execution',
         errors: ['boom'],
       },
