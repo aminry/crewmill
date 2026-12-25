@@ -181,10 +181,10 @@ function recipient(
   return id;
 }
 
-/** Read GitHub at most once per distinct dependency in a tick. */
 /** How long one runtime call of the locked delivery may take. */
 const RUNTIME_TIMEOUT_MS = 2500;
 
+/** Read GitHub at most once per distinct dependency in a tick. */
 export function dependencyNotices(deps: Deps): boolean {
   const pending = Object.values(current(deps.paths).subjects).flatMap(
     (issue) => {

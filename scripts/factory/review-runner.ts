@@ -555,6 +555,12 @@ function startReview(
       ).id;
     } catch (error) {
       if (!(error instanceof RuntimeError)) throw error;
+      // A start refused before running asked for nothing: the row goes back
+      // to the queue as a failed start, with no unconfirmed launch to hold.
+      if (error.reason !== 'command-failed') {
+        rollbackStart();
+        throw error;
+      }
       agent = undefined;
     }
     // If the response was lost, the next pass adopts the agent by its unique label and workspace.

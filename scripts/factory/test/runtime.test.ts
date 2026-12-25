@@ -1223,6 +1223,21 @@ describe('the Paseo runtime writes (issue 102)', () => {
     ).toEqual({ delivered: true });
   });
 
+  test('a send or resume refused before running is an undelivered answer, and runs nothing', () => {
+    let runs = 0;
+    const rt = createPaseoRuntime(() => (runs++, ok('')));
+    const send = rt.send(SESSION_ID, '--behavior=interrupt');
+    expect(send.delivered).toBe(false);
+    expect(send.error).toBe('invalid message for paseo command');
+    expect(rt.send('--all', 'hi').delivered).toBe(false);
+    expect(
+      rt.send(SESSION_ID, 'hi', 'shout' as unknown as 'queue').delivered,
+    ).toBe(false);
+    expect(rt.resume('--all', 'continue').delivered).toBe(false);
+    expect(rt.resume(SESSION_ID, '-x').delivered).toBe(false);
+    expect(runs).toBe(0);
+  });
+
   test('a send passes its timeout to the call, and nothing else', () => {
     const options: unknown[] = [];
     const rt = createPaseoRuntime((_command, _args, given) => {
@@ -1352,10 +1367,6 @@ describe('the Paseo runtime writes (issue 102)', () => {
     const rt = createPaseoRuntime(() => {
       throw new Error('nothing runs for a refused value');
     });
-    refused(() => rt.send('--all', 'hi'));
-    refused(() => rt.send(SESSION_ID, '--behavior=interrupt'));
-    refused(() => rt.send(SESSION_ID, 'hi', 'shout' as unknown as 'queue'));
-    refused(() => rt.resume('-x', 'continue'));
     refused(() => rt.archive('--force'));
     refused(() => rt.workspace.archive('--all'));
     refused(() => rt.wait(SESSION_ID, 0));

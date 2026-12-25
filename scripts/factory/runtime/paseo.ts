@@ -736,6 +736,18 @@ function ran(args: string[], result: RunResult): void {
 }
 
 /** A message's answer: delivered, or refused with what Paseo said. */
+/** A send's arguments, or the refused Delivery of arguments that would not be safe to run. */
+function refusedOr(
+  build: () => string[],
+): { args: string[] } | { refused: Delivery } {
+  try {
+    return { args: build() };
+  } catch (error) {
+    if (!(error instanceof RuntimeError)) throw error;
+    return { refused: { delivered: false, error: error.message } };
+  }
+}
+
 function delivery(result: RunResult): Delivery {
   return result.code === 0 && !result.signal
     ? { delivered: true }
@@ -1038,9 +1050,9 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
       behavior?: SendBehavior,
       options: SendOptions = {},
     ): Delivery {
-      return delivery(
-        run('paseo', paseoSendArgs(id, message, behavior), runOptions(options)),
-      );
+      const args = refusedOr(() => paseoSendArgs(id, message, behavior));
+      if ('refused' in args) return args.refused;
+      return delivery(run('paseo', args.args, runOptions(options)));
     },
 
     archive(id: string, options: { force?: boolean } = {}): void {
@@ -1051,7 +1063,9 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     resume(id: string, prompt: string): Delivery {
       // A Paseo session that stopped at its limit resumes on its next message,
       // queued behind any turn it still runs.
-      return delivery(run('paseo', paseoSendArgs(id, prompt, 'queue')));
+      const args = refusedOr(() => paseoSendArgs(id, prompt, 'queue'));
+      if ('refused' in args) return args.refused;
+      return delivery(run('paseo', args.args));
     },
 
     wait(id: string, timeoutSeconds: number): void {

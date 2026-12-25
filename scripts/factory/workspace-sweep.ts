@@ -1613,7 +1613,7 @@ function archiveGroup(
     } catch (error) {
       if (!(error instanceof RuntimeError)) throw error;
       deps.out(
-        `could not archive workspace ${ws.workspaceId}: exit ${String(error.code ?? 1)}`,
+        `could not archive workspace ${ws.workspaceId}: ${error.signal ? `stopped by ${error.signal}` : `exit ${String(error.code ?? 1)}`}`,
       );
       continue;
     }

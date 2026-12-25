@@ -53,6 +53,8 @@ import {
 } from '../recycle.ts';
 import { sendBehavior } from '../send.ts';
 import { paseoRunArgs } from '../runtime/paseo.ts';
+import { runtimeFor } from '../runtime/index.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
 import { isBuilderRole } from '../builders.ts';
 import { BEGIN, END, ROW } from '../roster.ts';
 import { saveSeatState } from '../seat-state.ts';
@@ -3108,6 +3110,40 @@ describe('a launch Paseo refused that may still start late', () => {
     expect(t.out.at(-1)).toMatch(
       /^recycle unfinished: 1 step: pending: reviewer: /,
     );
+  });
+
+  test('a start the runtime refuses before running is not waited on as a late start', () => {
+    const t = setup({ checkoutElsewhere: true });
+    const base = runtimeFor(t.deps.run, { root: sharedRoot(t.paths) });
+    let starts = 0;
+    t.deps.runtime = {
+      ...base,
+      start: () => {
+        starts++;
+        throw new RuntimeError('the title would read as a flag', {
+          reason: 'invalid-shape',
+        });
+      },
+    };
+    recycle(t.deps, t.state);
+    expect(starts).toBe(1);
+    const out = t.out.join('\n');
+    expect(out).toContain(
+      'reviewer: the runtime refused the start: the title would read as a flag',
+    );
+    expect(out).not.toContain('paseo run exited');
+    expect(out).not.toContain('may still start late');
+    // No late start is remembered and its new workspace is given back.
+    const lateFile = join(t.paths.root, 'recycle-late-starts.json');
+    expect(
+      existsSync(lateFile) ? JSON.parse(readFileSync(lateFile, 'utf8')) : [],
+    ).toEqual([]);
+    expect(t.calls).toContainEqual([
+      'paseo',
+      'workspace',
+      'archive',
+      NEW_WORKSPACE,
+    ]);
   });
 
   test('a seat found not due within the grace keeps its record: its state can turn back', () => {

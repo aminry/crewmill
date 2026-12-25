@@ -2354,19 +2354,25 @@ function settlePendingArchives(
 function launch(
   deps: Deps,
   spec: SessionSpec,
-  /** Told what a failed start said. */
-  failed: (why: string) => void = () => {},
+  /** Told what a failed start said, and whether the runtime ran anything. */
+  failed: (why: string, ran: boolean) => void = () => {},
 ): string | false | null {
   let started;
   try {
     started = runtimeOf(deps).start(spec);
   } catch (error) {
     if (!(error instanceof RuntimeError)) throw error;
+    // A start refused before running cannot start late: nothing was asked for.
+    if (error.reason !== 'command-failed') {
+      failed(`the runtime refused the start: ${error.message}`, false);
+      return false;
+    }
     // A start stopped by a signal (its timeout included) may still have its
     // create in flight in the runtime: it is waited on as a late start too.
     const tail = errorTail(error);
     failed(
       `${error.signal ? `paseo run was stopped by ${error.signal}` : `paseo run exited ${error.code ?? 1}`}${tail ? `: ${tail}` : ''}`,
+      true,
     );
     return false;
   }
@@ -2580,9 +2586,14 @@ function startSession(
         attempted = true;
         launchedSpec = spec;
         launchedAt = deps.now();
-        return launch(deps, spec, (error) => {
+        return launch(deps, spec, (error, ran) => {
           why = error;
           deps.out(`${role}: ${error}`);
+          // Nothing ran: no pending launch to hold and no late start to wait on.
+          if (!ran) {
+            attempted = false;
+            launchedSpec = undefined;
+          }
         });
       }
       deferred = true;
@@ -2652,7 +2663,7 @@ function startSession(
     }
   }
   if (!created) {
-    const fresh = created === false ? listSessions(deps) : null;
+    const fresh = created === false && attempted ? listSessions(deps) : null;
     if (attempted && !launchedNothing(fresh, workspace, role)) {
       deps.out(
         `FAILED: ${role}: launch unconfirmed; keeping workspace ${workspace} for the next listing`,
