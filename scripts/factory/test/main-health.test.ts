@@ -4479,6 +4479,10 @@ describe('GitHub evidence', () => {
     expect(source.openIssues()).toEqual([]);
     const call = calls.find((one) => one.includes('type: flaky'))!;
     expect(call[call.indexOf('--label') + 1]).toBe('type: flaky');
+    expect(source.findStanding()).toBeNull();
+    const standingCall = calls.find((one) => one.includes('main-red'))!;
+    expect(standingCall[standingCall.indexOf('--state') + 1]).toBe('all');
+    expect(standingCall[standingCall.indexOf('--limit') + 1]).toBe('100');
   });
 
   test('a run that failed only on the Actions budget or artifact quota says nothing of main (issue 4952)', () => {
@@ -4527,9 +4531,9 @@ describe('GitHub evidence', () => {
     source.editStanding(12, 'new', false);
     expect(calls.map((call) => call.slice(1, 5).join(' '))).toEqual([
       'api -X POST repos/o/r/labels',
-      'api -X POST repos/o/r/issues',
-      'api -X POST repos/o/r/issues/5/labels',
-      'api -X PATCH repos/o/r/issues/12',
+      'api --method POST repos/o/r/issues',
+      'api --method POST repos/o/r/issues/5/labels',
+      'api --method PATCH repos/o/r/issues/12',
     ]);
     expect(calls[1]).toContain('labels[]=role:lead');
     expect(calls[3]).toContain('state=closed');
@@ -5000,8 +5004,7 @@ else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []'
 else if (path.includes('/artifacts?')) out({ artifacts: [{ name: 'full-run-test-report', expired: false, size_in_bytes: 300 }] });
 else if (args[0] === 'run') require('node:fs').writeFileSync(args[args.indexOf('-D') + 1] + '/full-run-tests.json', JSON.stringify({ tests: ${JSON.stringify(six.map((test) => ({ ...test, outcome: 'failed' })))} }));
 else if (args[0] === 'issue') out([]);
-else if (args.includes('POST') && path === 'POST') out({ number: 31 });
-else if (args.includes('-X')) out({ number: 31 });
+else if (args.includes('POST') || args.includes('PATCH') || args.includes('-X')) out({ number: 31 });
 else process.exit(1);
 `;
 
@@ -5105,7 +5108,7 @@ else if (path.endsWith('jobs/90/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SP
 else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []');
 else if (path.includes('/artifacts?')) out({ artifacts: [] });
 else if (args[0] === 'issue') out([]);
-else if (args.includes('-X')) out({ number: 31 });
+else if (args.includes('POST') || args.includes('PATCH') || args.includes('-X')) out({ number: 31 });
 else process.exit(1);
 `;
     const f = factory(pushGh, {

@@ -8,6 +8,7 @@ import { CHECKLIST } from './review-checklist.ts';
 import { FINDING_FORMAT, type EarlierVerdict } from './review-findings.ts';
 import { installedGuard, withoutProjectNames } from './public-text.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 import type { OwnChange } from './review-delta.ts';
 import type { ReviewScope } from './review-scope.ts';
 import {
@@ -243,19 +244,19 @@ export function reviewPrompt(
       (pull.changed_files === undefined || diffFiles === pull.changed_files);
   const complete =
     pathsComplete && diff === excerpt && (!delta || change?.diff !== undefined);
+  const store = taskStore(run, { repo: PRODUCT_REPO });
   const criteria = issueRefs(body, repo).map((issue) => {
-    try {
-      const details = json<{ body?: string }>(run, 'gh', [
-        'api',
-        `repos/${PRODUCT_REPO}/issues/${issue}`,
-      ]);
-      return {
-        issue,
-        criteria: bounded(section(details.body ?? '', criteriaHeading), 1_800),
-      };
-    } catch {
+    const details = store.inspect(String(issue));
+    if (
+      details.kind === 'not_found' ||
+      details.kind === 'pull_request' ||
+      (details.kind === 'error' && details.body === undefined)
+    )
       return { issue, criteria: 'Unavailable. Read the issue when needed.' };
-    }
+    return {
+      issue,
+      criteria: bounded(section(details.body ?? '', criteriaHeading), 1_800),
+    };
   });
   let checks: { name: string; result: string; app: string }[] | string =
     'Unavailable. Read checks for the pinned head when needed.';

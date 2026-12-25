@@ -74,6 +74,7 @@ const contract = {
 };
 
 const runContract = process.env.FACTORY_CONTRACT === '1';
+const dedicatedCi = process.env.GITHUB_ACTIONS === 'true';
 
 export default defineConfig({
   test: {
@@ -88,6 +89,11 @@ export default defineConfig({
     ],
     projects: runContract ? [contract] : factory,
     // On the root, for both projects; `--maxWorkers` overrides it.
-    maxWorkers: testWorkers(availableParallelism(), loadavg()[0]!),
+    // Dedicated CI runners keep a floor of 4 (cores - 1 on a 4-core runner);
+    // shared hosts (including `crewmill contract-runs`, which sets `CI=1`
+    // without `GITHUB_ACTIONS`) drop to 1 worker when host load saturates CPUs.
+    maxWorkers: testWorkers(availableParallelism(), loadavg()[0]!, {
+      dedicatedCi,
+    }),
   },
 });

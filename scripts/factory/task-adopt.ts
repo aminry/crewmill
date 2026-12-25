@@ -44,11 +44,8 @@ import {
   sessionGone,
 } from './pr-recovery-state.ts';
 import { hasParent } from './session-caps.ts';
-import {
-  projectScope,
-  scopedListing,
-  type ListingScope,
-} from './session-listing.ts';
+import { projectScope, type ListingScope } from './session-listing.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import { seatOf } from './builders.ts';
 
 interface Pull {
@@ -239,10 +236,19 @@ function readJson(result: ReturnType<Runner>): unknown {
 export function listedSessions(
   run: Runner,
   scope: ListingScope = projectScope(),
+  runtime?: AgentRuntime,
 ): Session[] | null {
   // With this team's sessions in the installation's worktrees that only the
   // global listing shows (a late start; session-listing.ts).
-  const listed = readJson(scopedListing(run, scope, { timeoutMs: 5_000 }));
+  let listed: unknown;
+  try {
+    listed = runtimeFor(run, { runtime }).list({
+      lateStarts: scope,
+      timeoutMs: 5_000,
+    });
+  } catch {
+    return null;
+  }
   if (
     !Array.isArray(listed) ||
     !listed.every(

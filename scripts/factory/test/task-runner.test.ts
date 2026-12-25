@@ -39,6 +39,7 @@ import {
 import { defaultContextDirs } from '../context.ts';
 import type { Entry, Routes } from '../capacity.ts';
 import { emptyState, foldLines } from '../fold.ts';
+import { LockBusyError } from '../lock.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import {
   ownWorkspace,
@@ -54,6 +55,7 @@ import {
 import { KEY, ROW } from '../roster.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import { current, record } from '../state.ts';
+import * as stateModule from '../state.ts';
 import { statusLines } from '../status.ts';
 import { run as drTask } from '../task-main.ts';
 import {
@@ -62,6 +64,8 @@ import {
   isHeldPull,
   openPullStart,
   openTaskPulls,
+  PENDING_OWNER_CLEARS,
+  readPendingOwnerClears,
   releaseTaskClaim,
 } from '../task-idle.ts';
 import {
@@ -7942,6 +7946,1276 @@ describe('a closed session that holds no claim frees its slot (issue 4967)', () 
         expect(text(handedBack.out)).toContain(
           'and clear owner markers on pr:4200',
         );
+      });
+
+      describe('retrying failed owner-marker clears', () => {
+        test.each([
+          ['product PR', false, 4200, 'pr:4200'],
+          ['factory PR', true, 245, 'factory-pr:245'],
+        ])(
+          'a transient PATCH failure on tick 1 persists and is retried and cleared on tick 2 (%s)',
+          (_label, factory, number, ref) => {
+            const repo = factory ? FACTORY.repo : PRODUCT_REPO;
+            const body = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nRefs: issue 4099\n`;
+            let failPatch = true;
+            const lockStates: Record<string, boolean> = {};
+            const t = setup({
+              events: [
+                lapsed,
+                ...(factory ? [] : [draftReview]),
+                seen('2026-12-10T09:30:00Z'),
+                wokeDraft(`${repo}#${number}`),
+              ],
+              sessions: [closed('2026-12-10T09:30:00Z')],
+              rows: { 'backend-a': OLD },
+              startsPerTick: 0,
+              pulls: [
+                {
+                  factory,
+                  number,
+                  branch: 'backend-a/issue-4099-20261210-0800',
+                  owner: OLD,
+                  ownerRole: 'backend-a',
+                  body,
+                  draft: true,
+                },
+              ],
+              unseen: true,
+              cooldowns: only,
+            });
+            const baseRun = t.deps.run;
+            t.deps.run = (command, args, opts) => {
+              if (
+                command === 'gh' &&
+                args[0] === 'api' &&
+                args[1] === '--method' &&
+                args[2] === 'PATCH' &&
+                args[3] === `repos/${repo}/pulls/${number}`
+              ) {
+                if (failPatch)
+                  return { code: 1, stdout: '', stderr: '502 bad gateway' };
+                lockStates.patch = existsSync(t.deps.paths.lock);
+              }
+              if (
+                !failPatch &&
+                command === 'gh' &&
+                args[0] === 'api' &&
+                args[1] === `repos/${repo}/pulls/${number}`
+              ) {
+                lockStates.get = existsSync(t.deps.paths.lock);
+              }
+              return baseRun(command, args, opts);
+            };
+
+            // Tick 1: archives OLD, PATCH fails transiently, persists pending clear.
+            expect(pass(t)).toBe('done');
+            expect(archivedOld(t)).toBe(true);
+            expect(t.pullBodies.get(`${repo}#${number}`)).toBe(body);
+            expect(kept(t.home).hardStops?.[OLD]?.clearedAt).toBeUndefined();
+            expect(readPendingOwnerClears(t.deps.paths)).toEqual([
+              {
+                archivedId: OLD,
+                slot: 'backend-a',
+                issue: '4099',
+                scope: 'pulls',
+                refs: [ref],
+                at: '2026-12-10T10:00:00.000Z',
+              },
+            ]);
+
+            // Tick 2: PATCH succeeds under recordBatch lock, clears markers, updates clearedAt, drops pending record.
+            failPatch = false;
+            t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+            recycle(t.deps, current(t.deps.paths));
+            expect(lockStates).toEqual({ get: true, patch: true });
+            expect(t.pullBodies.get(`${repo}#${number}`)).toBe(
+              `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nRefs: issue 4099\n`,
+            );
+            if (!factory) {
+              expect(
+                current(t.deps.paths).subjects[`pr:${number}`]?.fields.owner,
+              ).toBeUndefined();
+            }
+            expect(kept(t.home).hardStops?.[OLD]?.clearedAt).toBe(
+              '2026-12-10T10:10:00.000Z',
+            );
+            expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+          },
+        );
+
+        test('a transient fresh GET failure on tick 1 is persisted and cleared on tick 2', () => {
+          const body = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          let failGet = true;
+          const t = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun = t.deps.run;
+          t.deps.run = (command, args, opts) => {
+            if (
+              failGet &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === `repos/${PRODUCT_REPO}/pulls/4200`
+            )
+              return { code: 1, stdout: '', stderr: '503 service unavailable' };
+            return baseRun(command, args, opts);
+          };
+
+          expect(pass(t)).toBe('done');
+          expect(archivedOld(t)).toBe(true);
+          expect(patchCalls(t.calls)).toEqual([]);
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([
+            {
+              archivedId: OLD,
+              slot: 'backend-a',
+              issue: '4099',
+              scope: 'pulls',
+              refs: ['pr:4200'],
+              at: '2026-12-10T10:00:00.000Z',
+            },
+          ]);
+
+          failGet = false;
+          t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(
+            current(t.deps.paths).subjects['pr:4200']?.fields.owner,
+          ).toBeUndefined();
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+        });
+
+        test('an unreadable open PR list on tick 1 persists a sweep record and clears on tick 2', () => {
+          const body = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          let failList = true;
+          const t = setup({
+            events: [ready(4099, { blocked_label: true }), draftReview],
+            sessions: [
+              {
+                id: OLD,
+                role: 'backend-a',
+                status: 'idle',
+                task: '4099',
+                updated: '2026-12-10T09:30:00Z',
+              },
+            ],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun = t.deps.run;
+          t.deps.run = (command, args, opts) => {
+            if (
+              failList &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1]?.includes('/pulls?')
+            )
+              return { code: 1, stdout: '', stderr: 'rate limit' };
+            return baseRun(command, args, opts);
+          };
+
+          expect(pass(t)).toBe('done');
+          expect(archivedOld(t)).toBe(true);
+          expect(patchCalls(t.calls)).toEqual([]);
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([
+            {
+              archivedId: OLD,
+              slot: 'backend-a',
+              issue: '4099',
+              scope: 'all',
+              at: '2026-12-10T10:00:00.000Z',
+            },
+          ]);
+
+          failList = false;
+          t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+        });
+
+        test('a pull request adopted by another session before or during retry drops the pending record without patching', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          const adoptedBody = `<!-- factory-owner: ${OTHER} -->\n<!-- factory-owner-role: backend-b -->\n<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`;
+
+          // Case 1: Adopted before tick 2's open PR list read.
+          let failPatch = true;
+          const beforeList = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun1 = beforeList.deps.run;
+          beforeList.deps.run = (command, args, opts) => {
+            if (
+              failPatch &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '500' };
+            return baseRun1(command, args, opts);
+          };
+          expect(pass(beforeList)).toBe('done');
+          expect(readPendingOwnerClears(beforeList.deps.paths)).toHaveLength(1);
+
+          failPatch = false;
+          const patchesBefore = patchCalls(beforeList.calls).length;
+          beforeList.pullBodies.set(`${PRODUCT_REPO}#4200`, adoptedBody);
+          beforeList.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(beforeList.deps, current(beforeList.deps.paths));
+          expect(patchCalls(beforeList.calls).length).toBe(patchesBefore);
+          expect(beforeList.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            adoptedBody,
+          );
+          expect(readPendingOwnerClears(beforeList.deps.paths)).toEqual([]);
+
+          // Case 2: Adopted concurrently between list and locked fresh GET on tick 2.
+          let failPatch2 = true;
+          const raced = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun2 = raced.deps.run;
+          raced.deps.run = (command, args, opts) => {
+            if (
+              failPatch2 &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '500' };
+            if (
+              !failPatch2 &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === `repos/${PRODUCT_REPO}/pulls/4200`
+            ) {
+              raced.pullBodies.set(`${PRODUCT_REPO}#4200`, adoptedBody);
+            }
+            return baseRun2(command, args, opts);
+          };
+          expect(pass(raced)).toBe('done');
+          expect(readPendingOwnerClears(raced.deps.paths)).toHaveLength(1);
+
+          failPatch2 = false;
+          const patchesBefore2 = patchCalls(raced.calls).length;
+          raced.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(raced.deps, current(raced.deps.paths));
+          expect(patchCalls(raced.calls).length).toBe(patchesBefore2);
+          expect(raced.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            adoptedBody,
+          );
+          expect(readPendingOwnerClears(raced.deps.paths)).toEqual([]);
+        });
+
+        test('a pull request closed before or during retry drops the pending record without patching', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+
+          // Case 1: Closed and absent from open PR list on tick 2.
+          let failPatch = true;
+          let closedInList = false;
+          const absent = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun1 = absent.deps.run;
+          absent.deps.run = (command, args, opts) => {
+            if (
+              failPatch &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '500' };
+            if (
+              closedInList &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1]?.includes('/pulls?')
+            )
+              return { code: 0, stdout: '[]', stderr: '' };
+            return baseRun1(command, args, opts);
+          };
+          expect(pass(absent)).toBe('done');
+          expect(readPendingOwnerClears(absent.deps.paths)).toHaveLength(1);
+
+          failPatch = false;
+          closedInList = true;
+          const patchesBefore1 = patchCalls(absent.calls).length;
+          absent.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(absent.deps, current(absent.deps.paths));
+          expect(patchCalls(absent.calls).length).toBe(patchesBefore1);
+          expect(readPendingOwnerClears(absent.deps.paths)).toEqual([]);
+
+          // Case 2: Closed concurrently between list and locked fresh GET on tick 2.
+          let failPatch2 = true;
+          const racedClosed = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun2 = racedClosed.deps.run;
+          racedClosed.deps.run = (command, args, opts) => {
+            if (
+              failPatch2 &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '500' };
+            if (
+              !failPatch2 &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === `repos/${PRODUCT_REPO}/pulls/4200`
+            ) {
+              const reply = baseRun2(command, args, opts);
+              const parsed = JSON.parse(reply.stdout);
+              parsed.state = 'closed';
+              return { ...reply, stdout: JSON.stringify(parsed) };
+            }
+            return baseRun2(command, args, opts);
+          };
+          expect(pass(racedClosed)).toBe('done');
+          expect(readPendingOwnerClears(racedClosed.deps.paths)).toHaveLength(
+            1,
+          );
+
+          failPatch2 = false;
+          const patchesBefore2 = patchCalls(racedClosed.calls).length;
+          racedClosed.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(racedClosed.deps, current(racedClosed.deps.paths));
+          expect(patchCalls(racedClosed.calls).length).toBe(patchesBefore2);
+          expect(readPendingOwnerClears(racedClosed.deps.paths)).toEqual([]);
+        });
+
+        test('a pull request held before retry keeps its markers and drops the pending record; a targeted retry keeps another held PR claim', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          let failPatch = true;
+          const t = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun = t.deps.run;
+          t.deps.run = (command, args, opts) => {
+            if (
+              failPatch &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '500' };
+            return baseRun(command, args, opts);
+          };
+          expect(pass(t)).toBe('done');
+          expect(readPendingOwnerClears(t.deps.paths)).toHaveLength(1);
+
+          // Before tick 2, an owner decision holds issue 4099.
+          expect(
+            record(
+              t.deps.paths,
+              () => ({
+                by: 'backend-a:3c7d9fd3',
+                op: 'ask',
+                subject: 'ask:hold-4099',
+                links: ['issue:4099'],
+                fields: {
+                  for: 'owner',
+                  question: 'Hold this PR?',
+                  answer_kind: 'text',
+                },
+              }),
+              { now: () => new Date('2026-12-10T10:05:00Z') },
+            ).written,
+          ).toBe(true);
+
+          failPatch = false;
+          const patchesBefore = patchCalls(t.calls).length;
+          t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(patchCalls(t.calls).length).toBe(patchesBefore);
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(oldBody);
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+
+          // Targeted retry of factory-pr:245 (issue 4100) must not release a live claim held by held pr:4200 (issue 4099).
+          const liveClaimed: Event = {
+            subject: 'issue:4099',
+            state: 'open',
+            fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+            claimUntil: '2026-12-10T12:00:00Z',
+          };
+          const liveOther: Event = {
+            subject: 'issue:4100',
+            state: 'open',
+            fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+            claimUntil: '2026-12-10T12:00:00Z',
+          };
+          let failFactory = true;
+          const mixed = setup({
+            events: [liveClaimed, liveOther],
+            sessions: [],
+            rows: {},
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+                labels: ['hold'],
+              },
+              {
+                factory: true,
+                number: 245,
+                branch: 'backend-a/issue-4100-factory',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nRefs: issue 4100\n`,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          appendLines(mixed.deps.paths, mixed.lines);
+          const mixedBaseRun = mixed.deps.run;
+          mixed.deps.run = (command, args, opts) => {
+            if (
+              failFactory &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH' &&
+              args[3] === `repos/${FACTORY.repo}/pulls/245`
+            )
+              return { code: 1, stdout: '', stderr: '502' };
+            return mixedBaseRun(command, args, opts);
+          };
+          const cleanup = clearArchivedOwnerPulls(
+            mixed.deps,
+            current(mixed.deps.paths),
+            'backend-a',
+            OLD,
+            '4099',
+            openTaskPulls(mixed.deps.run),
+          );
+          expect(cleanup.held.has('pr:4200')).toBe(true);
+          expect(cleanup.failed.has('factory-pr:245')).toBe(true);
+          expect(
+            current(mixed.deps.paths).subjects['issue:4099']?.fields.claimed_by,
+          ).toBe(OLD_WRITER);
+          expect(
+            current(mixed.deps.paths).subjects['issue:4100']?.fields.claimed_by,
+          ).toBe(OLD_WRITER);
+
+          failFactory = false;
+          mixed.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(mixed.deps, current(mixed.deps.paths));
+          expect(mixed.pullBodies.get(`${FACTORY.repo}#245`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nRefs: issue 4100\n`,
+          );
+          expect(mixed.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(oldBody);
+          expect(
+            current(mixed.deps.paths).subjects['issue:4099']?.fields.claimed_by,
+          ).toBe(OLD_WRITER);
+          expect(
+            current(mixed.deps.paths).subjects['issue:4100']?.fields.claimed_by,
+          ).toBeUndefined();
+          expect(
+            current(mixed.deps.paths).subjects['issue:4100']?.fields
+              .released_claim,
+          ).toBe(OLD_WRITER);
+          expect(readPendingOwnerClears(mixed.deps.paths)).toEqual([]);
+        });
+
+        test('a pending clear naming a live listed session is refused and dropped, and skipIssues survives a scope-all retry', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+
+          // Live-owner session guard: OLD is still listed in Paseo.
+          const live = setup({
+            events: [ready(4099), draftReview],
+            sessions: [
+              {
+                id: OLD,
+                role: 'backend-a',
+                status: 'running',
+                task: '4099',
+              },
+            ],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          writeFileSync(
+            join(live.deps.paths.root, PENDING_OWNER_CLEARS),
+            JSON.stringify([
+              {
+                archivedId: OLD,
+                slot: 'backend-a',
+                issue: '4099',
+                scope: 'pulls',
+                refs: ['pr:4200'],
+                at: '2026-12-10T09:50:00.000Z',
+              },
+            ]) + '\n',
+          );
+          pass(live);
+          expect(patchCalls(live.calls)).toEqual([]);
+          expect(live.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(oldBody);
+          expect(text(live.out)).toContain(
+            'dropped pending owner-marker clear for backend-a (3c7d9fd3): session is still listed',
+          );
+          expect(readPendingOwnerClears(live.deps.paths)).toEqual([]);
+
+          // skipIssues preserved across a scope: 'all' retry.
+          const second = setup({
+            events: [lapsed, draftReview],
+            sessions: [],
+            rows: {},
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          writeFileSync(
+            join(second.deps.paths.root, PENDING_OWNER_CLEARS),
+            JSON.stringify([
+              {
+                archivedId: OLD,
+                slot: 'backend-a',
+                issue: '4099',
+                scope: 'all',
+                skipIssues: ['4099'],
+                at: '2026-12-10T09:50:00.000Z',
+              },
+            ]) + '\n',
+          );
+          pass(second);
+          expect(patchCalls(second.calls)).toEqual([]);
+          expect(second.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(oldBody);
+          expect(readPendingOwnerClears(second.deps.paths)).toEqual([]);
+        });
+
+        test('dry mode leaves pending clears untouched, repeated transient failures retry on tick 3, and malformed entries are ignored', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          let failPatch = true;
+          const t = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const baseRun = t.deps.run;
+          t.deps.run = (command, args, opts) => {
+            if (
+              failPatch &&
+              command === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '--method' &&
+              args[2] === 'PATCH'
+            )
+              return { code: 1, stdout: '', stderr: '502' };
+            return baseRun(command, args, opts);
+          };
+
+          // Tick 1: fails PATCH and persists pending record.
+          expect(pass(t)).toBe('done');
+          const pendingAfterTick1 = readPendingOwnerClears(t.deps.paths);
+          expect(pendingAfterTick1).toHaveLength(1);
+
+          // Dry tick: leaves GitHub and pending record untouched.
+          const patchesBeforeDry = patchCalls(t.calls).length;
+          t.deps.mode = 'dry';
+          t.deps.now = () => new Date('2026-12-10T10:05:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(patchCalls(t.calls).length).toBe(patchesBeforeDry);
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual(
+            pendingAfterTick1,
+          );
+
+          // Tick 2 (live): still fails PATCH -> stays pending.
+          t.deps.mode = 'on';
+          t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual(
+            pendingAfterTick1,
+          );
+
+          // Inject malformed entries alongside the valid one: read ignores malformed entries.
+          writeFileSync(
+            join(t.deps.paths.root, PENDING_OWNER_CLEARS),
+            JSON.stringify([
+              {
+                archivedId: 'not-a-uuid',
+                slot: 'backend-a',
+                issue: null,
+                scope: 'all',
+                at: NOW,
+              },
+              {
+                archivedId: OLD,
+                slot: 'lead',
+                issue: null,
+                scope: 'all',
+                at: NOW,
+              },
+              {
+                archivedId: OLD,
+                slot: 'backend-a',
+                issue: null,
+                scope: 'pulls',
+                refs: ['bad:1'],
+                at: NOW,
+              },
+              ...pendingAfterTick1,
+            ]) + '\n',
+          );
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual(
+            pendingAfterTick1,
+          );
+
+          // Tick 3: PATCH succeeds, clears markers, drops pending record.
+          failPatch = false;
+          t.deps.now = () => new Date('2026-12-10T10:20:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+        });
+
+        test('LockBusyError on recordBatch or releaseArchivedClaim degrades to a next-tick retry without aborting archive or sweep', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          const otherBody = `<!-- factory-owner: ${OTHER} -->\n<!-- factory-owner-role: backend-b -->\n\nCloses #4100\n`;
+
+          // 1a. Tick 1 archive hits LockBusyError inside recordBatch: persists pending clear and hardStop, clears on tick 2.
+          const tick1 = setup({
+            events: [
+              lapsed,
+              draftReview,
+              seen('2026-12-10T09:30:00Z'),
+              wokeDraft(`${PRODUCT_REPO}#4200`),
+            ],
+            sessions: [closed('2026-12-10T09:30:00Z')],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const realRecordBatch = stateModule.recordBatch;
+          let busyOnce = true;
+          const batchSpy1 = vi
+            .spyOn(stateModule, 'recordBatch')
+            .mockImplementation((...args) => {
+              if (busyOnce) {
+                busyOnce = false;
+                throw new LockBusyError('held by adoptPull');
+              }
+              return realRecordBatch(...args);
+            });
+          try {
+            expect(pass(tick1)).toBe('done');
+          } finally {
+            batchSpy1.mockRestore();
+          }
+          expect(archivedOld(tick1)).toBe(true);
+          expect(kept(tick1.home).hardStops?.[OLD]).toMatchObject({
+            kind: 'left',
+            pull: 'pr:4200',
+          });
+          expect(kept(tick1.home).hardStops?.[OLD]?.clearedAt).toBeUndefined();
+          expect(readPendingOwnerClears(tick1.deps.paths)).toEqual([
+            {
+              archivedId: OLD,
+              slot: 'backend-a',
+              issue: '4099',
+              scope: 'pulls',
+              refs: ['pr:4200'],
+              at: '2026-12-10T10:00:00.000Z',
+            },
+          ]);
+
+          tick1.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(tick1.deps, current(tick1.deps.paths));
+          expect(tick1.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(kept(tick1.home).hardStops?.[OLD]?.clearedAt).toBe(
+            '2026-12-10T10:10:00.000Z',
+          );
+          expect(readPendingOwnerClears(tick1.deps.paths)).toEqual([]);
+
+          // 1b. Tick 2 sweep: first entry clears, second hits LockBusyError; clearedAt persists for first and second stays pending.
+          const tick2 = setup({
+            events: [lapsed, draftReview],
+            sessions: [],
+            rows: {},
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+              {
+                number: 4201,
+                branch: 'backend-b/issue-4100-20261210-0800',
+                owner: OTHER,
+                ownerRole: 'backend-b',
+                body: otherBody,
+                draft: true,
+              },
+            ],
+            costs: costs({ [OLD]: leftStop({ pull: 'pr:4200' }) }),
+            unseen: true,
+            cooldowns: only,
+          });
+          writeFileSync(
+            join(tick2.deps.paths.root, PENDING_OWNER_CLEARS),
+            JSON.stringify([
+              {
+                archivedId: OLD,
+                slot: 'backend-a',
+                issue: '4099',
+                scope: 'pulls',
+                refs: ['pr:4200'],
+                at: '2026-12-10T09:50:00.000Z',
+              },
+              {
+                archivedId: OTHER,
+                slot: 'backend-b',
+                issue: '4100',
+                scope: 'pulls',
+                refs: ['pr:4201'],
+                at: '2026-12-10T09:50:00.000Z',
+              },
+            ]) + '\n',
+          );
+          let batchCalls = 0;
+          const batchSpy2 = vi
+            .spyOn(stateModule, 'recordBatch')
+            .mockImplementation((...args) => {
+              batchCalls += 1;
+              if (batchCalls === 2)
+                throw new LockBusyError('held by adoptPull');
+              return realRecordBatch(...args);
+            });
+          try {
+            pass(tick2);
+          } finally {
+            batchSpy2.mockRestore();
+          }
+          expect(tick2.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(kept(tick2.home).hardStops?.[OLD]?.clearedAt).toBe(
+            '2026-12-10T10:00:00.000Z',
+          );
+          expect(tick2.pullBodies.get(`${PRODUCT_REPO}#4201`)).toBe(otherBody);
+          expect(readPendingOwnerClears(tick2.deps.paths)).toEqual([
+            {
+              archivedId: OTHER,
+              slot: 'backend-b',
+              issue: '4100',
+              scope: 'pulls',
+              refs: ['pr:4201'],
+              at: '2026-12-10T09:50:00.000Z',
+            },
+          ]);
+
+          // 1c. LockBusyError on releaseArchivedClaim persists deferred retry and releases claim on the next tick.
+          const claimBusy = setup({
+            events: [
+              {
+                subject: 'issue:4099',
+                state: 'open',
+                fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+                claimUntil: '2026-12-10T12:00:00Z',
+              },
+            ],
+            sessions: [],
+            rows: {},
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          appendLines(claimBusy.deps.paths, claimBusy.lines);
+          const recordSpy = vi
+            .spyOn(stateModule, 'record')
+            .mockImplementation(() => {
+              throw new LockBusyError('held during claim release');
+            });
+          let cleanup: ReturnType<typeof clearArchivedOwnerPulls>;
+          try {
+            cleanup = clearArchivedOwnerPulls(
+              claimBusy.deps,
+              current(claimBusy.deps.paths),
+              'backend-a',
+              OLD,
+              '4099',
+              openTaskPulls(claimBusy.deps.run),
+            );
+          } finally {
+            recordSpy.mockRestore();
+          }
+          expect(cleanup.cleared.has('pr:4200')).toBe(true);
+          expect(cleanup.claimLockBusy).toBe(true);
+          expect(
+            current(claimBusy.deps.paths).subjects['issue:4099']?.fields
+              .claimed_by,
+          ).toBe(OLD_WRITER);
+          expect(readPendingOwnerClears(claimBusy.deps.paths)).toEqual([
+            {
+              archivedId: OLD,
+              slot: 'backend-a',
+              issue: '4099',
+              scope: 'all',
+              at: '2026-12-10T10:00:00.000Z',
+            },
+          ]);
+
+          claimBusy.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(claimBusy.deps, current(claimBusy.deps.paths));
+          expect(
+            current(claimBusy.deps.paths).subjects['issue:4099']?.fields
+              .claimed_by,
+          ).toBeUndefined();
+          expect(
+            current(claimBusy.deps.paths).subjects['issue:4099']?.fields
+              .released_claim,
+          ).toBe(OLD_WRITER);
+          expect(readPendingOwnerClears(claimBusy.deps.paths)).toEqual([]);
+        });
+
+        test.each([
+          ['Fixes: issue N', 'Fixes: issue 4099', undefined],
+          ['Part of issue N', 'Part of issue 4099', undefined],
+          ['plan_id task ref', 'Refs: task:P-1', 'P-1'],
+          ['normalizedIssue fallback', 'No issue number here', undefined],
+        ])(
+          'held and transiently failed PRs preserve linked claims resolved via %s',
+          (_label, bodyNote, planId) => {
+            const heldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\n${bodyNote}\n`;
+            const liveClaimed: Event = {
+              subject: 'issue:4099',
+              state: 'open',
+              fields: {
+                task_role: 'backend',
+                claimed_by: OLD_WRITER,
+                ...(planId ? { plan_id: planId } : {}),
+              },
+              claimUntil: '2026-12-10T12:00:00Z',
+            };
+            const liveOther: Event = {
+              subject: 'issue:4100',
+              state: 'open',
+              fields: { task_role: 'backend', claimed_by: OLD_WRITER },
+              claimUntil: '2026-12-10T12:00:00Z',
+            };
+
+            // Case A: Held PR skipped during targeted retry of factory-pr:245 must keep issue:4099 claimed.
+            let failFactory = true;
+            const heldCase = setup({
+              events: [liveClaimed, liveOther],
+              sessions: [],
+              rows: {},
+              startsPerTick: 0,
+              pulls: [
+                {
+                  number: 4200,
+                  branch: 'backend-a/work-without-number',
+                  owner: OLD,
+                  ownerRole: 'backend-a',
+                  body: heldBody,
+                  draft: true,
+                  labels: ['hold'],
+                },
+                {
+                  factory: true,
+                  number: 245,
+                  branch: 'backend-a/issue-4100-factory',
+                  owner: OLD,
+                  ownerRole: 'backend-a',
+                  body: `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nRefs: issue 4100\n`,
+                  draft: true,
+                },
+              ],
+              unseen: true,
+              cooldowns: only,
+            });
+            appendLines(heldCase.deps.paths, heldCase.lines);
+            const baseHeldRun = heldCase.deps.run;
+            heldCase.deps.run = (command, args, opts) => {
+              if (
+                failFactory &&
+                command === 'gh' &&
+                args[0] === 'api' &&
+                args[1] === '--method' &&
+                args[2] === 'PATCH' &&
+                args[3] === `repos/${FACTORY.repo}/pulls/245`
+              )
+                return { code: 1, stdout: '', stderr: '502' };
+              return baseHeldRun(command, args, opts);
+            };
+            clearArchivedOwnerPulls(
+              heldCase.deps,
+              current(heldCase.deps.paths),
+              'backend-a',
+              OLD,
+              '4099',
+              openTaskPulls(heldCase.deps.run),
+            );
+            expect(
+              current(heldCase.deps.paths).subjects['issue:4099']?.fields
+                .claimed_by,
+            ).toBe(OLD_WRITER);
+
+            failFactory = false;
+            heldCase.deps.now = () => new Date('2026-12-10T10:10:00Z');
+            recycle(heldCase.deps, current(heldCase.deps.paths));
+            expect(
+              current(heldCase.deps.paths).subjects['issue:4099']?.fields
+                .claimed_by,
+            ).toBe(OLD_WRITER);
+            expect(
+              current(heldCase.deps.paths).subjects['issue:4100']?.fields
+                .claimed_by,
+            ).toBeUndefined();
+            expect(readPendingOwnerClears(heldCase.deps.paths)).toEqual([]);
+
+            // Case B: Transiently failed fresh GET on pr:4200 preserves issue:4099 claim on tick 1 and releases it on tick 2.
+            let failGet = true;
+            const failedCase = setup({
+              events: [liveClaimed],
+              sessions: [],
+              rows: {},
+              startsPerTick: 0,
+              pulls: [
+                {
+                  number: 4200,
+                  branch: 'backend-a/work-without-number',
+                  owner: OLD,
+                  ownerRole: 'backend-a',
+                  body: heldBody,
+                  draft: true,
+                },
+              ],
+              unseen: true,
+              cooldowns: only,
+            });
+            appendLines(failedCase.deps.paths, failedCase.lines);
+            const baseFailedRun = failedCase.deps.run;
+            failedCase.deps.run = (command, args, opts) => {
+              if (
+                failGet &&
+                command === 'gh' &&
+                args[0] === 'api' &&
+                args[1] === `repos/${PRODUCT_REPO}/pulls/4200`
+              )
+                return { code: 1, stdout: '', stderr: '503' };
+              return baseFailedRun(command, args, opts);
+            };
+            const first = clearArchivedOwnerPulls(
+              failedCase.deps,
+              current(failedCase.deps.paths),
+              'backend-a',
+              OLD,
+              '4099',
+              openTaskPulls(failedCase.deps.run),
+            );
+            expect(first.failed.has('pr:4200')).toBe(true);
+            expect(
+              current(failedCase.deps.paths).subjects['issue:4099']?.fields
+                .claimed_by,
+            ).toBe(OLD_WRITER);
+
+            failGet = false;
+            failedCase.deps.now = () => new Date('2026-12-10T10:10:00Z');
+            recycle(failedCase.deps, current(failedCase.deps.paths));
+            expect(
+              current(failedCase.deps.paths).subjects['issue:4099']?.fields
+                .claimed_by,
+            ).toBeUndefined();
+            expect(
+              current(failedCase.deps.paths).subjects['issue:4099']?.fields
+                .released_claim,
+            ).toBe(OLD_WRITER);
+            expect(readPendingOwnerClears(failedCase.deps.paths)).toEqual([]);
+          },
+        );
+
+        test('an unread slot defers its pending clear without patching until roster inspection succeeds', () => {
+          const oldBody = `<!-- factory-owner: ${OLD} -->\n<!-- factory-owner-role: backend-a -->\n\nCloses #4099\n`;
+          let failInspect = true;
+          const t = setup({
+            events: [lapsed, draftReview],
+            sessions: [],
+            rows: { 'backend-a': OLD },
+            startsPerTick: 0,
+            pulls: [
+              {
+                number: 4200,
+                branch: 'backend-a/issue-4099-20261210-0800',
+                owner: OLD,
+                ownerRole: 'backend-a',
+                body: oldBody,
+                draft: true,
+              },
+            ],
+            unseen: true,
+            cooldowns: only,
+          });
+          const pendingRecord = [
+            {
+              archivedId: OLD,
+              slot: 'backend-a',
+              issue: '4099',
+              scope: 'pulls' as const,
+              refs: ['pr:4200'],
+              at: '2026-12-10T09:50:00.000Z',
+            },
+          ];
+          writeFileSync(
+            join(t.deps.paths.root, PENDING_OWNER_CLEARS),
+            JSON.stringify(pendingRecord) + '\n',
+          );
+          const baseRun = t.deps.run;
+          t.deps.run = (command, args, opts) => {
+            if (
+              command === 'paseo' &&
+              args[0] === 'inspect' &&
+              args[1] === OLD
+            ) {
+              if (failInspect)
+                return { code: 1, stdout: '', stderr: 'daemon busy' };
+              return {
+                code: 0,
+                stdout: JSON.stringify({
+                  Id: OLD,
+                  Name: 'SHOP backend-a',
+                  Archived: true,
+                  Cwd: join(t.program, 'wt-old'),
+                  CreatedAt: '2026-12-10T08:00:00Z',
+                  UpdatedAt: '2026-12-10T09:30:00Z',
+                }),
+                stderr: '',
+              };
+            }
+            return baseRun(command, args, opts);
+          };
+
+          // Tick 1: roster session for backend-a cannot be inspected (unread) -> defers without patching.
+          pass(t);
+          expect(patchCalls(t.calls)).toEqual([]);
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(oldBody);
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual(pendingRecord);
+
+          // Tick 2: inspect succeeds showing Archived: true -> sweeps, clears marker, drops pending record.
+          failInspect = false;
+          t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+          recycle(t.deps, current(t.deps.paths));
+          expect(t.pullBodies.get(`${PRODUCT_REPO}#4200`)).toBe(
+            `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->\n\nCloses #4099\n`,
+          );
+          expect(readPendingOwnerClears(t.deps.paths)).toEqual([]);
+        });
       });
     });
 

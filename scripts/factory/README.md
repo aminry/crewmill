@@ -683,8 +683,8 @@ Its clocks and receipts are in `seat-handoff.json` in the factory home; an inval
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.
-A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it.
-A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop.
+A message from an agent is queued and one from outside an agent steers, with two exceptions: a review verdict and a message from the current lead session to a builder (including a second seat) steer into the builder's turn, because that turn may be waiting for it.
+A builder's turn can run for hours, and a steered message that the builder has not read is lost if its turn is interrupted, so a stop order still uses `--interrupt`.
 `crewmill send --interrupt <role> "<message>"` (the flag may also follow the role) replaces the running turn with the message, for a stop order.
 Only the owner shell or the current lead session may use it, and it is refused for the lead as a target.
 BLOCKED or DECISION messages to the lead keep the queued delivery.
@@ -928,6 +928,12 @@ The `state` step holds the checks the doctor made before setup had steps: the pr
 It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
 
 To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
+
+## Agent runtimes (`runtime/`)
+
+Session reads go through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
+The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`) with the same argument lists and error handling as before; write operations (`start`, `send`, `archive`, `resume`, workspace create and archive) follow in the next step.
+A boundary test in `test/runtime.test.ts` checks that no factory module outside `runtime/paseo.ts` invokes read-only `paseo` commands directly.
 
 ## Installing
 
@@ -1257,8 +1263,8 @@ A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no
 `nightly-overdue` is an incident after 30 hours without a passing nightly or a recorded release substitute.
 `main-green-overdue` goes to the lead from 12 hours without a green full run on main, and again every 24 hours while it lasts ([Main health](#main-health-stop-the-line)).
 `release-runner-wait` reports release jobs queued without a runner for over ten minutes and lists the run and job IDs occupying the configured release pool.
-`queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
-It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
+`queued-no-runner` goes to the lead once per `queued` or `in_progress` workflow run that has an unassigned `queued` job waiting over an hour whose `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the job starts, a matching runner comes online or the run ends.
+It makes two server-side filtered run-list calls per pass (`status=queued` and `status=in_progress`, each with `created<=now-1h`), skips runs whose latest attempt started within the hour, reads runners at most once per repository and owner per pass (only when a candidate job has waited over an hour), and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (re-reading on a `queued` to `in_progress` transition or before alerting from an unconfirmed cached `in_progress` entry), capped at five uncached job reads per pass across both statuses.
 
 ### Runner pool waits
 
@@ -1684,6 +1690,7 @@ A session left behind (above) is resumed the same way while the pull request it 
 Its prompt says the session closed without its claim rather than that it reached the eight-hour limit, and it names the factory pull request as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
 Until it is resumed, its issue is no slot's ordinary candidate, so no other slot starts it fresh even when its pull request is the factory's, which the collected state does not show.
 Its stop is dropped, with a `recycle.log` line and no notice, once its pull request closes or another session adopts it, once the lead clears an uncleared pull request's owner marker after the desk was told, or on the tick after the desk is told when recycle had already cleared a first stop's markers (`clearedAt`) and same-slot resume did not start (the issue is then any seat's, as one whose pull request no session owns); while a held or non-adoptable pull request waits or the open pull requests cannot be read, nothing is decided and the desk is not paged.
+When clearing an archived builder's owner markers fails transiently on GitHub (an unreadable open pull request list, a failed fresh GET, or an unconfirmed PATCH), recycle persists a pending clear record in `pending-owner-clears.json` and retries it on later ticks under the same `recordBatch` lock, hold, and live-owner guards until each pull request is cleared, closed, held, or adopted by another session.
 The recorded pull request is the session's own (its marker named the session before cleanup) and names its issue, by a reference or its `<slot>/issue-N-` branch; with none, no stop is recorded, and with several, the resume adopts one while `recycle.log` names the others and reports whether their owner markers were cleared for adoption.
 On the next tick with the slot empty, the job opens a workspace on the stopped session's own worktree and starts a fresh session of the same slot on the same issue, ahead of the slot's ordinary candidates and without the usual 30-minute gap or second sighting.
 The prompt names the saved copy of the handover in the factory home's `task-handovers/` directory, and tells the session to run `crewmill-task adopt pr:<n>` first, which moves the pull request's owner marker and the issue's claim to it, so review verdicts and queue notices reach it.

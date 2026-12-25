@@ -35,7 +35,8 @@ import { basename, dirname, join, relative } from 'node:path';
 import { TASK_PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
 import { agentRecord } from './context.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault } from './scratch.ts';
 import { HANDOVER_DIR, readSeatState } from './seat-state.ts';
@@ -52,6 +53,7 @@ const legacyName = (name: string) =>
 export interface SweepDeps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   mode: 'off' | 'dry' | 'on';
   /** The scratch root (scratch.ts) whose direct children are looked at. */
@@ -227,16 +229,18 @@ function handoverText(folder: string, optional = false) {
 }
 
 function gather(deps: SweepDeps): Evidence | string {
-  const listed = deps.run('paseo', ['ls', '--json', '--background', '-g']);
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
   let agents: { id: string; status: string; cwd?: string }[];
   try {
-    agents = JSON.parse(listed.stdout) as typeof agents;
+    agents = runtime.list({ global: true });
   } catch {
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.
-  if (listed.code !== 0 || !Array.isArray(agents) || !agents.length)
-    return 'the session list could not be read';
+  if (!agents.length) return 'the session list could not be read';
   const roster = deps.roster();
   if (!roster) return 'the roster could not be read';
   const running = agents.filter((one) => one.status !== 'closed');

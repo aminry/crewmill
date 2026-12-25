@@ -12,6 +12,7 @@ import { PRODUCT } from './project.ts';
 import type { Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';
 import { issuesClosedBy } from '../train/fixed-issues.ts';
+import { TaskStoreWriteError, taskStore } from './task-store/index.ts';
 
 /** One ruling line: a known rule and three bounded plain tokens. */
 export const RULING =
@@ -160,14 +161,26 @@ export function budgetRulings(deps: RulingDeps): boolean {
       '',
       ...fresh.map((line) => `- \`${line}\``),
     ].join('\n');
-    const comment = api<{ id?: unknown }>(deps.run, [
-      '--method',
-      'POST',
-      `repos/${repo}/issues/${read.target}/comments`,
-      '-f',
-      `body=${body}`,
-    ]);
-    if (!comment || typeof comment.id !== 'number') {
+    let postedOk: boolean;
+    if (read.isIssue) {
+      try {
+        taskStore(deps.run, { repo }).comment(String(read.target), body);
+        postedOk = true;
+      } catch (error) {
+        if (!(error instanceof TaskStoreWriteError)) throw error;
+        postedOk = false;
+      }
+    } else {
+      const comment = api<{ id?: unknown }>(deps.run, [
+        '--method',
+        'POST',
+        `repos/${repo}/issues/${read.target}/comments`,
+        '-f',
+        `body=${body}`,
+      ]);
+      postedOk = Boolean(comment && typeof comment.id === 'number');
+    }
+    if (!postedOk) {
       if (posted.length) entry.posted = posted;
       else delete entry.posted;
       delete entry.done;
@@ -213,7 +226,7 @@ function rulingsOf(
   repo: string,
   number: number,
   head: string,
-): { lines: string[]; target: number } | string {
+): { lines: string[]; target: number; isIssue: boolean } | string {
   const query = new URLSearchParams({
     event: 'pull_request',
     head_sha: head,
@@ -288,7 +301,7 @@ function rulingsOf(
   const body = typeof pull.body === 'string' ? pull.body : '';
   return {
     lines: lines.slice(0, MAX_RULINGS),
-    target: targetOf(run, repo, number, body),
+    ...targetOf(run, repo, number, body),
   };
 }
 
@@ -301,16 +314,14 @@ function targetOf(
   repo: string,
   number: number,
   body: string,
-): number {
+): { target: number; isIssue: boolean } {
   const refs = [
     ...body.matchAll(/^Refs: issue ([1-9]\d{0,6})\.?[ \t]*\r?$/gm),
   ].map((match) => Number(match[1]));
   const issues = [...new Set([...issuesClosedBy(body, repo), ...refs])];
-  if (issues.length !== 1) return number;
-  const issue = api<{ state?: unknown; pull_request?: unknown }>(run, [
-    `repos/${repo}/issues/${issues[0]}`,
-  ]);
-  return issue?.state === 'open' && issue.pull_request === undefined
-    ? issues[0]!
-    : number;
+  if (issues.length !== 1) return { target: number, isIssue: false };
+  const issue = taskStore(run, { repo }).inspect(String(issues[0]));
+  return issue.kind === 'open'
+    ? { target: issues[0]!, isIssue: true }
+    : { target: number, isIssue: false };
 }

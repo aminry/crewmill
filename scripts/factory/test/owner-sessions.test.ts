@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'vitest';
-import { ownerSessions } from '../pr-owner-markers.ts';
+import {
+  OWNER_SESSIONS_TIMEOUT_MS,
+  ownerSessions,
+} from '../pr-owner-markers.ts';
 import type { Runner } from '../runner.ts';
 
 /** A listing that takes `seconds`, ended by the caller's timeout like the real runner. */
@@ -8,6 +11,7 @@ const slowListing =
   (command, args, options) => {
     expect(command).toBe('paseo');
     expect(args).toEqual(['ls', '--global', '--all', '--json']);
+    expect(options?.timeoutMs).toBe(OWNER_SESSIONS_TIMEOUT_MS);
     const limit = options?.timeoutMs ?? 90_000;
     return seconds * 1000 > limit
       ? { code: 124, stdout: '', stderr: 'timed out' }
@@ -29,6 +33,8 @@ describe('ownerSessions', () => {
   });
 
   test('still reports an unreadable listing as unknown', () => {
-    expect(ownerSessions(slowListing(120, []))).toBeNull();
+    expect(
+      ownerSessions(slowListing(OWNER_SESSIONS_TIMEOUT_MS / 1000 + 1, [])),
+    ).toBeNull();
   });
 });

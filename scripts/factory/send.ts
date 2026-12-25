@@ -20,6 +20,11 @@ import {
 } from './project.ts';
 export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
+import {
+  runtimeFor,
+  type AgentRuntime,
+  type SessionDetail,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { isRetiredRole } from './schema.ts';
 
@@ -44,6 +49,17 @@ export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
   return env.PASEO_AGENT_ID ? 'queue' : 'steer';
 }
 
+/** Whether the caller is the roster's current lead session. */
+export function isCurrentLeadSession(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+): boolean {
+  const caller = env.PASEO_AGENT_ID;
+  return Boolean(
+    caller && lead && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead,
+  );
+}
+
 /** Who may replace a running turn: the owner shell, or the roster's current lead session. */
 export function mayInterrupt(
   env: NodeJS.ProcessEnv,
@@ -51,7 +67,7 @@ export function mayInterrupt(
 ): boolean {
   const caller = env.PASEO_AGENT_ID;
   if (!caller) return !env.FACTORY_AGENT_ROLE;
-  return env.FACTORY_AGENT_ROLE === 'lead' && caller === lead;
+  return isCurrentLeadSession(env, lead);
 }
 
 interface Listed {
@@ -166,25 +182,27 @@ export function recipientProblem(
  * already leaves archived sessions out; this is the second look before a
  * message wakes a session, and any doubt refuses.
  */
-export function reloadProblem(run: Runner, id: string): string | null {
-  const answer = run('paseo', ['inspect', id, '--json']);
-  let body: { Id?: unknown; Archived?: unknown } | null = null;
-  if (answer.code === 0) {
-    try {
-      body = JSON.parse(answer.stdout);
-    } catch {
-      // Not JSON: refused below.
-    }
+export function reloadProblem(
+  run: Runner,
+  id: string,
+  runtime?: AgentRuntime,
+): string | null {
+  let body: SessionDetail | null = null;
+  try {
+    body = runtimeFor(run, { runtime }).inspect(id);
+  } catch {
+    // Unreadable or failed: refused below.
   }
-  if (body?.Id !== id || typeof body.Archived !== 'boolean')
+  if (body?.id !== id || typeof body.archived !== 'boolean')
     return `${id.slice(0, 8)} is unloaded, and paseo inspect could not show whether it is archived`;
-  if (body.Archived)
+  if (body.archived)
     return `${id.slice(0, 8)} is archived: a message would revive it`;
   return null;
 }
 
 export interface SendDeps {
   run: Runner;
+  runtime?: AgentRuntime;
   roster: Roster | null;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
@@ -293,14 +311,15 @@ export function sendToRole(
   const named = deps.roster[role];
   if (!named && !askerPrefix)
     return fail(1, `the factory roster has no ${name} in its roster`);
-  const listing = deps.run('paseo', ['ls', '--json', '--background']);
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    env: deps.env,
+  });
   let agents: unknown = null;
-  if (listing.code === 0) {
-    try {
-      agents = JSON.parse(listing.stdout);
-    } catch {
-      // Not JSON: refused below.
-    }
+  try {
+    agents = runtime.list();
+  } catch {
+    // Unreadable or failed: refused below.
   }
   // A decision belongs to the session that asked. A later task in that role
   // must never receive the answer or note.
@@ -325,15 +344,21 @@ export function sendToRole(
     role,
     deps.skipUnloaded
       ? undefined
-      : (unloaded) => reloadProblem(deps.run, unloaded),
+      : (unloaded) => reloadProblem(deps.run, unloaded, runtime),
     deps.env,
   );
   if (problem) return fail(1, `not sent to ${name}: ${problem}`);
   const context =
     role === 'lead' && id === named ? (deps.deskContext?.(id) ?? '') : '';
+  // A verified current lead session's message to a builder (including a second
+  // seat) joins the running turn by default so it reaches a builder waiting
+  // inside its turn; `--interrupt` stays for stop orders, and every other
+  // agent-to-agent send (including messages to the lead) keeps queued delivery.
+  const leadToBuilder =
+    BUILDER_ROLES.has(role) && isCurrentLeadSession(deps.env, deps.roster.lead);
   const behavior = deps.interrupt
     ? 'interrupt'
-    : deps.joinTurn
+    : deps.joinTurn || leadToBuilder
       ? 'steer'
       : sendBehavior(deps.env);
   const sent = deps.run('paseo', [

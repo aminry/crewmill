@@ -4,7 +4,7 @@ import { builderBranch, adoptableState, liveClaim, namedBy } from './claims.ts';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { BUILDER_SEATS } from './builders.ts';
-import { readIssue } from './collectors/backlog.ts';
+import { taskStore } from './task-store/index.ts';
 import { readTail, type Paths } from './log.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import type { FactoryState } from './fold.ts';
@@ -478,9 +478,10 @@ export function recoverPull(
     )
       return null;
     if (pull.labels.some(({ name }) => name === 'queued')) return false;
+    const store = taskStore(run);
     const open: string[] = [];
     for (const issue of issues) {
-      const fresh = readIssue(run, issue);
+      const fresh = store.get(issue);
       if (!fresh) return false;
       if (fresh.state === 'open') open.push(issue);
     }
