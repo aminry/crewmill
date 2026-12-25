@@ -13,6 +13,7 @@ import { checkRunnerExposure } from '../runner-exposure.ts';
 import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
+import { createJobsStep } from '../setup/steps/jobs.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -293,7 +294,7 @@ function git(checkout: string) {
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
   const answers = join(home, 'setup.yml');
-  writeFileSync(answers, 'mergeQueue: none\n');
+  writeFileSync(answers, 'mergeQueue: none\njobs: []\n');
   const run = (...args: string[]) =>
     spawnSync(
       process.execPath,
@@ -314,9 +315,17 @@ test('crewmill setup previews through the command line and changes nothing', () 
   const dry = run('acme/shop', '--dry-run', '--answers', answers);
   expect(dry.stderr).toBe('');
   expect(dry.status).toBe(0);
-  expect(dry.stdout.split('\n')).toEqual([
-    'setup --dry-run: previews only, nothing is changed',
-    `[1/1] state: ${createStateStep().title}`,
+  const lines = dry.stdout.split('\n');
+  expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContain(`[1/2] jobs: ${createJobsStep().title}`);
+  expect(lines).toContainEqual(
+    expect.stringContaining('recycle/install.sh dry'),
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
+  );
+  expect(lines.slice(-7)).toEqual([
+    `[2/2] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -327,7 +336,10 @@ test('crewmill setup previews through the command line and changes nothing', () 
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
   expect(JSON.parse(plan.stdout)).toMatchObject({
-    steps: [{ id: 'state', questions: [], changes: [] }],
+    steps: [
+      { id: 'jobs', questions: [expect.objectContaining({ id: 'jobs' })] },
+      { id: 'state', questions: [], changes: [] },
+    ],
     answers: {},
   });
   expect(run('--plan').status).toBe(2);
