@@ -17,10 +17,39 @@ import {
 } from './project-bootstrap.ts';
 import type {
   BuilderSeat,
+  LandingQueue,
   ProjectFile,
   RegexSpec,
   ReviewPolicy,
 } from './project-types.ts';
+
+/** Default draft branch prefix for GitHub's native merge queue. */
+export const DEFAULT_GITHUB_QUEUE_PREFIX = 'gh-readonly-queue/';
+
+/** Default Mergify settings when `landing.queue.engine` is `mergify`. */
+export const DEFAULT_MERGIFY_QUEUE = {
+  bot: 'mergify[bot]',
+  branchPrefix: 'mergify/merge-queue/',
+  variable: 'MERGE_QUEUE',
+  value: 'mergify',
+} as const;
+
+/** What the schema lets a project file write under `landing.queue`. */
+export type LandingQueueInput =
+  | { engine: 'none' }
+  | {
+      engine: 'github';
+      branchPrefix?: string;
+      freezeVariable?: string;
+    }
+  | {
+      engine: 'mergify';
+      bot?: string;
+      branchPrefix?: string;
+      variable?: string;
+      value?: string;
+      freezeVariable?: string;
+    };
 
 /** How a project is run: `custom` (or no preset) adds no review policy of its own. */
 export const PRESETS = ['solo', 'team', 'custom'] as const;
@@ -65,6 +94,7 @@ type Optional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 export type ProjectFileInput = Optional<
   Omit<
     ProjectFile,
+    | 'landing'
     | 'product'
     | 'builderSeats'
     | 'project'
@@ -83,6 +113,9 @@ export type ProjectFileInput = Optional<
   | 'retiredRoles'
   | 'factory'
 > & {
+  landing?: {
+    queue: LandingQueueInput;
+  };
   product: Optional<
     Omit<ProjectFile['product'], 'labels' | 'workflows'>,
     | 'owner'
@@ -327,6 +360,71 @@ function withoutPolicy(review: ProjectFileInput['review']) {
   return fields as Omit<NonNullable<ProjectFileInput['review']>, 'policy'>;
 }
 
+/** Fill engine-specific defaults on a `landing.queue` declaration. */
+export function normalizeLandingQueue(input: LandingQueueInput): LandingQueue {
+  if (input.engine === 'none') return { engine: 'none' };
+  if (input.engine === 'github') {
+    return {
+      engine: 'github',
+      branchPrefix: input.branchPrefix ?? DEFAULT_GITHUB_QUEUE_PREFIX,
+      ...(input.freezeVariable !== undefined
+        ? { freezeVariable: input.freezeVariable }
+        : {}),
+    };
+  }
+  return {
+    engine: 'mergify',
+    bot: input.bot ?? DEFAULT_MERGIFY_QUEUE.bot,
+    branchPrefix: input.branchPrefix ?? DEFAULT_MERGIFY_QUEUE.branchPrefix,
+    variable: input.variable ?? DEFAULT_MERGIFY_QUEUE.variable,
+    value: input.value ?? DEFAULT_MERGIFY_QUEUE.value,
+    ...(input.freezeVariable !== undefined
+      ? { freezeVariable: input.freezeVariable }
+      : {}),
+  };
+}
+
+/** The effective landing queue of a project file (new `landing.queue` or legacy fallback). */
+export function resolveLandingQueue(config: ProjectFile): LandingQueue {
+  if (config.landing) return config.landing.queue;
+  if (config.factory.mergeQueue)
+    return { engine: 'mergify', ...config.factory.mergeQueue };
+  if (config.product.mergeQueue)
+    return { engine: 'mergify', ...config.product.mergeQueue };
+  return { engine: 'none' };
+}
+
+/** The effective merge-queue configuration for the product repository. */
+export function productLandingQueue(config: ProjectFile): LandingQueue {
+  if (config.landing) return config.landing.queue;
+  if (config.product.mergeQueue)
+    return { engine: 'mergify', ...config.product.mergeQueue };
+  if (
+    config.factory.mergeQueue &&
+    config.product.repo.toLowerCase() === config.factory.repo.toLowerCase()
+  )
+    return { engine: 'mergify', ...config.factory.mergeQueue };
+  return { engine: 'none' };
+}
+
+/**
+ * The effective merge-queue configuration for the factory merge job's
+ * repository (`config.factory.repo`). When `landing.queue` is set and the
+ * factory repository is a separate repository, `landing.queue` applies to the
+ * product repository alone so the separate factory repository stays `none`.
+ */
+export function factoryLandingQueue(config: ProjectFile): LandingQueue {
+  if (config.landing) {
+    return config.factory.repo.toLowerCase() ===
+      config.product.repo.toLowerCase()
+      ? config.landing.queue
+      : { engine: 'none' };
+  }
+  if (config.factory.mergeQueue)
+    return { engine: 'mergify', ...config.factory.mergeQueue };
+  return { engine: 'none' };
+}
+
 /**
  * The project file with every default filled in. The file has passed the
  * schema; what it states stays as it is, and a file that states every field
@@ -365,14 +463,16 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
       start: '=== pr:check v1 ===',
       end: '=== end pr:check ===',
     },
-    // Off until the repository variable MERGE_QUEUE is `mergify`.
-    mergeQueue: given.mergeQueue ?? {
-      bot: 'mergify[bot]',
-      branchPrefix: 'mergify/merge-queue/',
-      variable: 'MERGE_QUEUE',
-      value: 'mergify',
-    },
   };
+
+  const { landing: givenLanding, ...restFile } = file;
+  const hasLegacyQueue =
+    given.mergeQueue !== undefined || file.factory?.mergeQueue !== undefined;
+  const landing: ProjectFile['landing'] = givenLanding
+    ? { queue: normalizeLandingQueue(givenLanding.queue) }
+    : hasLegacyQueue
+      ? undefined
+      : { queue: { engine: 'none' } };
 
   const builderSeats = file.builderSeats.flatMap(expandSeat);
   const team = file.project?.team ?? repositorySlug(repoName);
@@ -399,7 +499,8 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
     );
   const configDir = file.factoryPaths?.configDir ?? FACTORY_CONFIG;
   const config: ProjectFile = {
-    ...file,
+    ...restFile,
+    ...(landing ? { landing } : {}),
     product,
     builderSeats,
     project: {

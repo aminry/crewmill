@@ -58,6 +58,7 @@ export default {
     const { safetyGitHub } = await import('../main-safety-github.ts');
     const { mainSafetyTick, mainSafetyAlerts } =
       await import('../main-safety.ts');
+    const { productQueueEngine } = await import('../merge-queue/index.ts');
     const { readTestAreas } = await import('../main-health-areas.ts');
     const { healthGitHub } = await import('../main-health-github.ts');
     const { fullRunReader } = await import('../main-health-report.ts');
@@ -787,7 +788,7 @@ export default {
                   bugLabel: PRODUCT.labels.bug,
                   mainRedLabel: MAIN_RED_LABEL,
                   standingLabels: MAIN_HEALTH.standingLabels ?? [],
-                  mergeQueue: PRODUCT.mergeQueue,
+                  queueEngine: productQueueEngine(realRunner),
                 },
                 MAIN_HEALTH,
                 new Date(),

@@ -66,7 +66,7 @@ export function testedMembers(
     !isLandingBase(draft.base.ref)
   )
     throw new QueueRuleError(
-      `#${draft.number} is not a closed queue draft of ${queueEngine.bot ?? PRODUCT.mergeQueue.bot}.`,
+      `#${draft.number} is not a closed queue draft of ${queueEngine.bot ?? (PRODUCT.mergeQueue.bot || 'the merge queue')}.`,
     );
   complete(draft.number, 'The queue draft ', draftCommits);
   const contained = new Set(draftCommits.map((commit) => commit.sha));

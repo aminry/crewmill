@@ -6,7 +6,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { withLock } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
-import { OPERATIONS_PATH, PROJECT_DEFAULTS } from './project.ts';
+import {
+  OPERATIONS_PATH,
+  PROJECT_DEFAULTS,
+  PROJECT_DEPRECATIONS,
+} from './project.ts';
 import {
   commitOperations,
   effectiveProjectConfig,
@@ -45,11 +49,15 @@ export function configCommand(
       const deprecated =
         config.task.maxBuilderSessionsWithoutAccount ||
         Object.hasOwn(overrides, 'maxBuilderSessionsWithoutAccount');
+      const warnings = [
+        ...(deprecated ? [LEGACY_CAP_MESSAGE] : []),
+        ...PROJECT_DEPRECATIONS,
+      ];
       out(
         JSON.stringify(
           {
             ...operatingSettings(config, overrides),
-            ...(deprecated ? { warnings: [LEGACY_CAP_MESSAGE] } : {}),
+            ...(warnings.length ? { warnings } : {}),
           },
           null,
           2,

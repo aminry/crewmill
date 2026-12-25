@@ -53,6 +53,7 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | --- | --- |
 | `version` | Required: `1`. |
 | `preset` | `custom`. |
+| `landing` | See below (`landing.queue` defaults to `engine: none`). |
 | `product` | Required: see below. |
 | `builderSeats` | Required: at least one seat. |
 | `project` | See below. |
@@ -112,8 +113,23 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | `product.browserReportJobs` | None. |
 | `product.ci` | No CI job or step names; the schema says what each reader then does. |
 | `product.prCheck` | `=== pr:check v1 ===` and `=== end pr:check ===`. |
-| `product.mergeQueue` | Mergify (`mergify[bot]`, `mergify/merge-queue/`), off until the repository variable `MERGE_QUEUE` is `mergify`. |
+| `product.mergeQueue` | Deprecated: use `landing.queue`. Kept for one release with a deprecation warning; cannot be combined with `landing.queue`. |
 | `product.trainLogIssue` | None: a Mergify landing logs to no issue. |
+
+### `landing`
+
+`landing.queue` picks the merge-queue engine (`none`, `github` or `mergify`) and its settings, replacing the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks.
+A project file that declares both `landing.queue` and either deprecated `mergeQueue` block is rejected.
+
+| Field | Default |
+| --- | --- |
+| `landing.queue` | `{ engine: none }`: the merge job squash-merges an admitted head itself. |
+
+Engine-specific defaults under `landing.queue`:
+
+- `engine: none`: no additional fields.
+- `engine: github`: `branchPrefix` defaults to `gh-readonly-queue/`; optional `freezeVariable` (none by default).
+- `engine: mergify`: `bot` defaults to `mergify[bot]`, `branchPrefix` defaults to `mergify/merge-queue/`, `variable` defaults to `MERGE_QUEUE`, `value` defaults to `mergify`; optional `freezeVariable` (none by default).
 
 ### `builderSeats`
 
@@ -175,7 +191,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `factory.forks` | Off: no pull request from a fork. |
 | `factory.branchUpdatesInFlight` | `2` |
 | `factory.ciSlots` | No cap beyond `factory.branchUpdatesInFlight`. |
-| `factory.mergeQueue` | None: the merge job squash-merges an admitted head itself. |
+| `factory.mergeQueue` | Deprecated: use `landing.queue`. Kept for one release with a deprecation warning; cannot be combined with `landing.queue`. |
 | `factory.landing` | None: the merge job closes no issue from a fix line (GitHub's own closing keywords still apply). |
 
 ### `task`

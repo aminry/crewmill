@@ -242,9 +242,26 @@ function checkProjectConfig(
   data: unknown,
   branch: string,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[] } {
+): { config: ProjectFile; ignored: string[]; deprecations: string[] } {
   const checked = schemaChecked(data, unknownFields);
   const { ignored } = checked;
+  const legacyQueueBlocks = [
+    ...(checked.config.product.mergeQueue !== undefined
+      ? ['product.mergeQueue']
+      : []),
+    ...(checked.config.factory?.mergeQueue !== undefined
+      ? ['factory.mergeQueue']
+      : []),
+  ];
+  if (checked.config.landing !== undefined && legacyQueueBlocks.length)
+    throw new Error(
+      `project.landing.queue cannot be combined with deprecated ${legacyQueueBlocks.join(' and ')}; remove the old ${legacyQueueBlocks.length > 1 ? 'blocks' : 'block'}`,
+    );
+  const deprecations = legacyQueueBlocks.length
+    ? [
+        `${legacyQueueBlocks.join(' and ')} ${legacyQueueBlocks.length > 1 ? 'are' : 'is'} deprecated and will be removed in a future release; use landing.queue instead`,
+      ]
+    : [];
   // What the file leaves out takes its default (project-defaults.ts); the
   // checks below see the settings the factory runs with.
   const config = withProjectDefaults(checked.config);
@@ -460,7 +477,7 @@ function checkProjectConfig(
         'project.watch.routes contains an unknown factory watch kind',
       );
   modelRouteOrder(config);
-  return { config, ignored };
+  return { config, ignored, deprecations };
 }
 
 /**
@@ -470,6 +487,11 @@ function checkProjectConfig(
  * installation of several projects can read a few files that each have one.
  */
 export const FIELDS_WARNED_ENV = 'FACTORY_PROJECT_FIELDS_WARNED';
+/**
+ * The commits of the project files whose deprecated fields this process has
+ * reported, comma-separated, so repeated loads of one commit warn once.
+ */
+export const DEPRECATED_WARNED_ENV = 'FACTORY_PROJECT_DEPRECATED_WARNED';
 const FIELDS_WARNED_LIMIT = 16;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -492,11 +514,24 @@ function warnIgnored(location: string, commit: string, ignored: string[]) {
   );
 }
 
+function warnDeprecated(commit: string, deprecations: string[]) {
+  const warned = fieldsWarned(process.env[DEPRECATED_WARNED_ENV]);
+  if (!deprecations.length || warned.includes(commit)) return;
+  process.env[DEPRECATED_WARNED_ENV] = [...warned, commit]
+    .slice(-FIELDS_WARNED_LIMIT)
+    .join(',');
+  for (const line of deprecations)
+    process.stderr.write(`deprecation: ${line}\n`);
+}
+
 export function loadProjectSnapshot(
   checkout: string,
   candidate?: { branch: string; commit: string },
-  { unknownFields = 'ignore' }: { unknownFields?: UnknownFields } = {},
-): { config: ProjectFile; commit: string } {
+  {
+    unknownFields = 'ignore',
+    warnDeprecations = false,
+  }: { unknownFields?: UnknownFields; warnDeprecations?: boolean } = {},
+): { config: ProjectFile; commit: string; deprecations: string[] } {
   let location = PROJECT_FILE + ' (' + checkout + ')';
   let recovery = '';
   try {
@@ -549,9 +584,14 @@ export function loadProjectSnapshot(
     } catch {
       throw new Error('Invalid YAML: aliases are unsupported');
     }
-    const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+    const { config, ignored, deprecations } = checkProjectConfig(
+      data,
+      branch,
+      unknownFields,
+    );
     warnIgnored(location, commit, ignored);
-    return { config, commit };
+    if (warnDeprecations) warnDeprecated(commit, deprecations);
+    return { config, commit, deprecations };
   } catch (error) {
     throw new Error(
       location +
@@ -566,7 +606,7 @@ export function loadProjectSnapshot(
 export function loadProjectFile(
   checkout: string,
   candidate?: { branch: string; commit: string },
-  options?: { unknownFields?: UnknownFields },
+  options?: { unknownFields?: UnknownFields; warnDeprecations?: boolean },
 ): ProjectFile {
   return loadProjectSnapshot(checkout, candidate, options).config;
 }

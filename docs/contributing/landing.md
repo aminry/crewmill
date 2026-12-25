@@ -95,7 +95,7 @@ The task runner keeps that session through the 15-minute revert window, since th
 
 ## The merge queue
 
-While the repository variable `FACTORY_MERGE_QUEUE` is `mergify` (`factory.mergeQueue` in `.factory/project.yml`), the merge job lands nothing itself and updates no branch.
+While the repository variable `FACTORY_MERGE_QUEUE` is `mergify` (`landing.queue` in `.factory/project.yml`, or the deprecated `factory.mergeQueue` block), the merge job lands nothing itself and updates no branch.
 It is not the product merge-queue variable `MERGE_QUEUE`, which would also start the product's Mergify passes, and this repository has none of the hooks they need.
 Where it would have merged an admitted head, it posts a bare `@mergifyio queue` comment instead, in the same pass for every admitted pull request.
 The head no longer has to contain the current `main`, so approvals stay valid while `main` moves, and only a real conflict needs the builder's merge of `main` and a review of it: the job reads GitHub's mergeability before admitting and tells the owner when the merge would conflict (or the desk when there is no live owner).

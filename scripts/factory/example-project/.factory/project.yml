@@ -1,5 +1,12 @@
 # Example project settings, read by the factory from the default branch.
 version: 1
+landing:
+  queue:
+    engine: mergify
+    bot: mergify[bot]
+    branchPrefix: mergify/merge-queue/
+    variable: MERGE_QUEUE
+    value: mergify
 # A suite of the project's own beside the built-in ones: the same web tests
 # replayed in a second environment, reported as their own suite.
 mainSafety:
@@ -183,11 +190,6 @@ product:
   prCheck:
     start: === pr:check v1 ===
     end: === end pr:check ===
-  mergeQueue:
-    bot: mergify[bot]
-    branchPrefix: mergify/merge-queue/
-    variable: MERGE_QUEUE
-    value: mergify
   trainLogIssue: 1
 builderSeats:
   - role: backend-a

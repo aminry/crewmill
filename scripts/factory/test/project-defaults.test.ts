@@ -127,6 +127,8 @@ test('a solo starter file of a few lines loads and validates, with no placeholde
     mergeMethod: 'squash',
   });
   expect(config.factory).not.toHaveProperty('mergeQueue');
+  expect(config.product).not.toHaveProperty('mergeQueue');
+  expect(config.landing).toEqual({ queue: { engine: 'none' } });
   // The preset's documentation class fills the policy the file left short.
   expect(config.review.policy).toEqual({
     maxRounds: 2,
@@ -413,6 +415,7 @@ test('the reference lists the default of every section and field', () => {
   const fields = Object.keys(top).flatMap((section) => [
     section,
     ...([
+      'landing',
       'product',
       'project',
       'factoryPaths',
@@ -467,6 +470,7 @@ test('a short file exports no runner fleet, input command, worker package or tra
   );
   const project = new URL('../project.ts', import.meta.url).href;
   const landed = new URL('../mergify-landed.ts', import.meta.url).href;
+  const queueIndex = new URL('../merge-queue/index.ts', import.meta.url).href;
   const result = spawnSync(
     process.execPath,
     [
@@ -474,9 +478,10 @@ test('a short file exports no runner fleet, input command, worker package or tra
       '--experimental-strip-types',
       '--input-type=module',
       '-e',
-      `const { PRODUCT, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
+      `const { LANDING_QUEUE, PRODUCT, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
 const { TRAIN_LOG_ISSUE } = await import(${JSON.stringify(landed)});
-process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE }));`,
+const { productQueueEngine, factoryQueueEngine } = await import(${JSON.stringify(queueIndex)});
+process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE, landingQueue: LANDING_QUEUE, productMergeQueue: PRODUCT.mergeQueue, productEngine: productQueueEngine().kind, factoryEngine: factoryQueueEngine().kind }));`,
     ],
     {
       cwd: checkout,
@@ -500,6 +505,69 @@ process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUC
     workerPackage: '',
     trainLogIssue: 0,
     TRAIN_LOG_ISSUE: 0,
+    landingQueue: { engine: 'none' },
+    productMergeQueue: { bot: '', branchPrefix: '', variable: '', value: '' },
+    productEngine: 'none',
+    factoryEngine: 'none',
+  });
+});
+
+test('a same-repository project with landing.queue configures both product and factory engines without running product Mergify passes', () => {
+  const withQueue =
+    SOLO +
+    `landing:
+  queue:
+    engine: mergify
+    variable: FACTORY_MERGE_QUEUE
+    freezeVariable: FACTORY_MERGE_QUEUE_FREEZE
+`;
+  const checkout = projectFixture(
+    testTempDir('project-defaults-landing-queue-'),
+    withQueue,
+  );
+  const project = new URL('../project.ts', import.meta.url).href;
+  const queueIndex = new URL('../merge-queue/index.ts', import.meta.url).href;
+  const landed = new URL('../mergify-landed.ts', import.meta.url).href;
+  const result = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      '--input-type=module',
+      '-e',
+      `const { FACTORY, LANDING_QUEUE } = await import(${JSON.stringify(project)});
+const { configuredQueueEngineForProject, productQueueEngine } = await import(${JSON.stringify(queueIndex)});
+const { queueSince } = await import(${JSON.stringify(landed)});
+const since = queueSince(() => { throw new Error('unexpected gh call'); });
+process.stdout.write(JSON.stringify({ landingQueue: LANDING_QUEUE, factoryMergeQueue: FACTORY.mergeQueue, factoryEngine: configuredQueueEngineForProject(FACTORY)?.kind, productEngine: productQueueEngine().kind, since }));`,
+    ],
+    {
+      cwd: checkout,
+      env: { ...process.env, FACTORY_PRODUCT_DIR: checkout },
+      encoding: 'utf8',
+      timeout: 20_000,
+    },
+  );
+  expect(result.stderr).toBe('');
+  expect(JSON.parse(result.stdout)).toEqual({
+    landingQueue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+    factoryMergeQueue: {
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+    factoryEngine: 'mergify',
+    productEngine: 'mergify',
+    since: null,
   });
 });
 
