@@ -123,7 +123,9 @@ describe('the Codex adapter', () => {
     const refused = (over: Partial<RoleConfig>) =>
       codexAdapter.roleRefusal({ ...noRole, ...over });
     expect(
-      refused({ mcpServers: { old: { type: 'sse', url: 'https://x' } } }),
+      refused({
+        mcpServers: { old: { type: 'sse', url: 'https://example.com/sse' } },
+      }),
     ).toMatch(/Codex takes stdio and http/);
     expect(
       refused({ mcpServers: { odd: { command: 'x', cwd: '/tmp' } } }),
