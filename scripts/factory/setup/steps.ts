@@ -3,6 +3,10 @@
 // A new step goes in its place in the plan's order; `state` checks a project
 // that is already set up, so it stays after the steps that set one up.
 import type { SetupStep } from './step.ts';
+import { githubSettingsStep } from './steps/github-settings.ts';
 import { stateStep } from './steps/state.ts';
 
-export const SETUP_STEPS: readonly SetupStep[] = [stateStep as SetupStep];
+export const SETUP_STEPS: readonly SetupStep[] = [
+  githubSettingsStep as SetupStep,
+  stateStep as SetupStep,
+];
