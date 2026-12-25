@@ -530,6 +530,16 @@ function securityReads(args: readonly string[]) {
   }
 }
 
+/**
+ * The options a `systemctl --user` or `loginctl` read may pass: which
+ * properties to print and how. Any other option (`--host` runs ssh, `--machine`
+ * reaches a container) is refused.
+ */
+const UNIT_READ_OPTION =
+  /^--(property=[A-Za-z]+(,[A-Za-z]+)*|value|no-pager|lines=\d+)$/;
+const unitReadArgs = (args: readonly string[]) =>
+  args.every((arg) => !arg.startsWith('-') || UNIT_READ_OPTION.test(arg));
+
 /** `systemctl --user` reads a job's record or its unit, and nothing it says starts or stops one. */
 function systemctlReads(args: readonly string[]) {
   return (
@@ -537,14 +547,13 @@ function systemctlReads(args: readonly string[]) {
     ['show', 'status', 'cat', 'is-active', 'is-enabled', 'is-failed'].includes(
       args[1] ?? '',
     ) &&
-    args
-      .slice(2)
-      .every(
-        (arg) =>
-          !arg.startsWith('-') ||
-          /^--(property|value|no-pager|lines)\b/.test(arg),
-      )
+    unitReadArgs(args.slice(2))
   );
+}
+
+/** `loginctl show-user` reads whether a user's jobs outlive their logout. */
+function loginctlReads(args: readonly string[]) {
+  return args[0] === 'show-user' && unitReadArgs(args.slice(1));
 }
 
 function paseoReads(args: readonly string[]) {
@@ -633,7 +642,7 @@ export function readsOnly(command: string, args: readonly string[]) {
     case 'systemctl':
       return systemctlReads(args);
     case 'loginctl':
-      return args[0] === 'show-user';
+      return loginctlReads(args);
     case 'security':
       return securityReads(args);
     case 'paseo':

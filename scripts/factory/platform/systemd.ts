@@ -86,6 +86,9 @@ const path = (text: string) => text.replace(/%/g, '%%');
 /** A job's service unit. */
 export function renderUnit(job: JobDefinition, exitRecord: string): string {
   checkJob(job);
+  // A line break would end the setting and start another.
+  if (!exitRecord.startsWith('/') || /[\0\n\r]/.test(exitRecord))
+    throw new Error(`${job.label}: the exit record must be one absolute path`);
   const keepAlive = 'keepAlive' in job.schedule;
   const seconds =
     'every' in job.schedule
@@ -354,9 +357,9 @@ export function systemdScheduler(deps: SchedulerDeps): Scheduler {
           throw new Error(`could not unload ${label}`);
         sleep(500);
       }
-      const record = exitRecord(label);
       rmSync(unitPath(label), { force: true });
-      rmSync(record, { force: true });
+      // Only the record this scheduler writes, never a path a unit file names.
+      rmSync(exitRecordPath(deps.userHome, label), { force: true });
       if (existed) systemctl(['daemon-reload']);
     },
 

@@ -326,6 +326,15 @@ WantedBy=default.target
     expect(unitWords(`"A=b c" X=%%y 'q r'`)).toEqual(['A=b c', 'X=%y', 'q r']);
   });
 
+  test('refuses an exit record that would end its setting and start another', () => {
+    expect(() =>
+      renderUnit(watchJob, '/srv/state/x.exit\nExecStartPre=/bin/evil'),
+    ).toThrow(/one absolute path/);
+    expect(() => renderUnit(watchJob, 'state/x.exit')).toThrow(
+      /one absolute path/,
+    );
+  });
+
   test("reads systemd's record of a pass, and the last exit from the record while a pass runs", () => {
     const show = (fields: Record<string, string>) =>
       Object.entries({
@@ -542,6 +551,32 @@ WantedBy=default.target
       ok: false,
       error: 'io.github.crewmill.watch.service is not loaded',
     });
+  });
+
+  test('a removal deletes only its own exit record, never a file the unit names', () => {
+    const userHome = testTempDir('systemd-');
+    const units = join(userHome, '.config/systemd/user');
+    mkdirSync(units, { recursive: true });
+    const elsewhere = join(userHome, 'keep.txt');
+    writeFileSync(elsewhere, 'kept\n');
+    writeFileSync(
+      join(units, 'io.github.crewmill.watch.service'),
+      renderUnit(watchJob, elsewhere),
+    );
+    const { run } = recorder((command, args) =>
+      args[1] === 'show'
+        ? { ...ok, stdout: 'LoadState=not-found\nActiveState=inactive\n' }
+        : ok,
+    );
+    const scheduler = systemdScheduler({ run, userHome, uid: 1000, env: {} });
+    // A reader takes the record the unit names.
+    expect(scheduler.read(watchJob.label)).toEqual({
+      ok: false,
+      error: 'io.github.crewmill.watch.service is not loaded',
+    });
+    scheduler.remove(watchJob.label);
+    expect(scheduler.defined(watchJob.label)).toBe(false);
+    expect(readFileSync(elsewhere, 'utf8')).toBe('kept\n');
   });
 
   test('createScheduler picks the scheduler FACTORY_SCHEDULER names', () => {
