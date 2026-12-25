@@ -61,7 +61,7 @@ These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contra
 - Run a job by hand from the product checkout, as launchd does: the history collector runs `git log origin/<base>` in its working folder.
 - The review session queue needs `review-sessions.on` in the home: without it, `crewmill review` without `--as` refuses, and with `--as g5` it sends to a roster seat that a fresh installation does not have.
 - A scratch repository owned by an organization needs a `factory` block whose `reviewerLogin` is the login the installation runs with (the block's other required fields too): the default is the repository's owner, so `crewmill verdict` posts its comment and then refuses to record it or tell the builder.
-- The check-result notice reads only a `draft-checks.yml` workflow (issue 204), so with a one-job CI the rehearsal relays the result with `crewmill send`.
+- With a one-job CI and no `draft-checks.yml`, the check-result notice comes from the project's required checks (`product.queueChecks`), so the rehearsal needs no relay with `crewmill send` (issue 204).
 - `crewmill factory-merge --write` paces itself five minutes between writing passes, and its first pass merges `main` into a pull request that is behind, so a landing takes two passes and a CI run.
 
 ## What the code relies on
