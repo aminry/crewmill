@@ -31,7 +31,7 @@ import {
   textOf,
   wire,
 } from './antigravity.ts';
-import type { ModelTotals } from './runtime/standalone/usage.ts';
+import { wholeTotals, type ModelTotals } from './runtime/standalone/usage.ts';
 import {
   createSessionStore,
   type SessionRecord,
@@ -1004,8 +1004,14 @@ export function standaloneUsage(
   for (const [day, models] of Object.entries(record.tokens ?? {})) {
     if (days && !days.includes(day)) continue;
     const usage = emptyUsage();
-    for (const [model, totals] of Object.entries(models))
-      addUsage(usage, modelUsage(model, totals));
+    let read = 0;
+    for (const [model, totals] of Object.entries(models ?? {}))
+      // Counts the record does not hold whole are left out, not read as zero.
+      if (wholeTotals(totals)) {
+        addUsage(usage, modelUsage(model, totals));
+        read++;
+      }
+    if (!read) continue;
     usage.dollars = Math.round(usage.dollars * 1e6) / 1e6;
     byDay[day] = usage;
   }
@@ -1026,8 +1032,8 @@ function standaloneRecords(home: string | undefined): SessionRecord[] {
   });
 }
 
-/** Why a standalone session that ran turns has no tokens: its turns predate their recording, or reported none. */
-export const STANDALONE_MISSING = 'no token counts in its turns';
+/** Why a standalone session that ran turns has no tokens: its turns predate their recording, reported none, or the record's are not whole. */
+export const STANDALONE_MISSING = 'no readable token counts in its turns';
 
 /** A single task's lifetime usage, with the same accounting as the cost report. */
 export function taskUsageReader(dirs: ContextDirs, team: string) {
@@ -1141,7 +1147,11 @@ export function readSessionTokens(
         runtime: 'standalone',
         days: usage,
       };
-    else if (!record.tokens)
+    // No counts kept, or none whole on a day it was active: unknown, not zero.
+    else if (
+      !record.tokens ||
+      activeDays.some((day) => Object.hasOwn(record.tokens!, day))
+    )
       sessions[record.id] = {
         role,
         provider,

@@ -139,6 +139,27 @@ export function sessionAccount(
   return USAGE_ACCOUNT_NAMES.find((name) => name === account) ?? null;
 }
 
+const isTime = (value: unknown): value is string =>
+  typeof value === 'string' && Number.isFinite(Date.parse(value));
+
+/** Whether a record's counts for a model are whole: each a count, the cost a price. */
+export function wholeTotals(value: unknown): value is ModelTotals {
+  if (typeof value !== 'object' || value === null) return false;
+  const totals = value as Record<string, unknown>;
+  return (
+    CLASSES.every(
+      (name) =>
+        typeof totals[name] === 'number' &&
+        Number.isFinite(totals[name]) &&
+        totals[name] >= 0,
+    ) &&
+    (totals.costUsd === undefined ||
+      (typeof totals.costUsd === 'number' &&
+        Number.isFinite(totals.costUsd) &&
+        totals.costUsd >= 0))
+  );
+}
+
 /** A record older than this holds no reading or limit still in force: a weekly window is the longest. */
 export const RECORD_MAX_AGE_MS = 8 * 24 * 60 * 60_000;
 
@@ -165,9 +186,17 @@ export function quotaReadings(store: SessionStore, now: Date): AccountUsage[] {
   for (const record of recentRecords(store, now)) {
     const account = sessionAccount(record);
     const quota = record.quota;
-    if (!account || !quota) continue;
-    for (const window of quota.windows) {
-      if (Date.parse(window.resetsAt) <= now.getTime()) continue;
+    if (!account || !quota || !isTime(quota.observedAt)) continue;
+    for (const window of Array.isArray(quota.windows) ? quota.windows : []) {
+      // A reading the record does not hold whole is no reading.
+      if (
+        (window?.window !== '5-hour' && window?.window !== 'weekly') ||
+        typeof window.usedPct !== 'number' ||
+        !(window.usedPct >= 0 && window.usedPct <= 100) ||
+        !isTime(window.resetsAt) ||
+        Date.parse(window.resetsAt) <= now.getTime()
+      )
+        continue;
       const key = `${account} ${window.window}`;
       const had = newest.get(key);
       if (had && had.observedAt >= quota.observedAt) continue;

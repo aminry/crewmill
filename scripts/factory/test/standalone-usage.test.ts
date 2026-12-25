@@ -37,7 +37,11 @@ import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { Supervisor } from '../runtime/standalone/supervisor.ts';
 import { turnTokens, type ModelTotals } from '../runtime/standalone/usage.ts';
-import { readSessionTokens, taskUsageReader } from '../tokens.ts';
+import {
+  readSessionTokens,
+  STANDALONE_MISSING,
+  taskUsageReader,
+} from '../tokens.ts';
 import { collectUsage, readUsage } from '../usage.ts';
 
 const MODEL = 'claude-haiku-5-5';
@@ -437,6 +441,31 @@ describe('the standalone runtime records each turn for the cost report and routi
     expect(text).toContain('## Tokens by billing class');
     expect(text).toContain(STANDALONE_NOTE);
     expect(text).not.toContain('Not readable');
+
+    // A session whose turns kept no counts (they predate them), or none the
+    // record holds whole, is not readable, never zero.
+    t.store.update(id, (current) => {
+      const next = { ...current };
+      delete next.tokens;
+      return next;
+    });
+    expect(readSessionTokens(t.dirs, [DAY], PROJECT.team)[id]).toEqual({
+      role: 'platform-a',
+      provider: 'claude',
+      runtime: 'standalone',
+      unreadable: { reason: STANDALONE_MISSING, days: [DAY] },
+    });
+    t.store.update(id, (current) => ({
+      ...current,
+      tokens: {
+        [DAY]: {
+          [MODEL]: { ...current.providerUsage![MODEL]!, input: Number.NaN },
+        },
+      },
+    }));
+    expect(
+      readSessionTokens(t.dirs, [DAY], PROJECT.team)[id]?.unreadable,
+    ).toEqual({ reason: STANDALONE_MISSING, days: [DAY] });
   });
 
   test("the account's quota comes from the turns' rate-limit readings, for the collect job's poll", async () => {
@@ -472,6 +501,18 @@ describe('the standalone runtime records each turn for the cost report and routi
       t.runtime,
     );
     expect(readUsage(root, NOW).map((one) => one.usedPct)).toEqual([49, 27]);
+    // A reading the record does not hold whole is no reading.
+    t.store.update(id, (current) => ({
+      ...current,
+      quota: {
+        observedAt: NOW.toISOString(),
+        windows: [
+          { window: '5-hour', usedPct: 140, resetsAt: FIVE_RESET },
+          { window: 'weekly', usedPct: 30, resetsAt: 'soon' },
+        ],
+      },
+    }));
+    expect(t.runtime.usage()).toEqual([]);
     // The cost and usage jobs run on an installation set to the standalone runtime.
     for (const job of ['cost', 'usage'] as const)
       expect(
