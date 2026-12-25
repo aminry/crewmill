@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
+import { resolveProductCheckout } from '../product-checkout.ts';
 import {
   performAll,
   type Change,
@@ -64,7 +65,7 @@ export interface InstallationFacts {
 export interface InstallationStepOptions {
   /** Directory holding `install.sh`; defaults to this checkout's `scripts/factory`. */
   scriptsDir?: string;
-  /** Product checkout to name the repository from; tests. */
+  /** The product checkout (tests); defaults to FACTORY_PRODUCT_DIR or `<home>/product`. */
   checkout?: string;
 }
 
@@ -96,8 +97,13 @@ export function inspectInstallation(
   const installation = installationName(context.env) ?? null;
   const home = context.home;
   const scripts = options.scriptsDir ?? SCRIPTS_DIR;
-  const product = home
-    ? checkoutFacts(context, join(home, 'product'))
+  // The product checkout the installation's commands name: FACTORY_PRODUCT_DIR
+  // (the project's own in an installation of several), else `<home>/product`.
+  const productPath =
+    resolveProductCheckout(context, options.checkout) ??
+    (home ? join(home, 'product') : '');
+  const product = productPath
+    ? checkoutFacts(context, productPath)
     : { path: '', present: false, origin: null };
   const command = join(
     userHome,

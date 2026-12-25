@@ -196,18 +196,23 @@ describe('read-only allowlist and installation settings', () => {
     ).toThrow(/unknown key: extra/);
   });
 
-  test('SETUP_STEPS registers prerequisites, runtime, accounts, project, project-file, github-settings, jobs, lead, first-work and state in order', () => {
+  // `installation` runs install.sh, which reads the project file from the
+  // default branch, so it follows `project-file`; `accounts` loads the project
+  // from the checkout the installation makes, so it follows `installation`.
+  test('SETUP_STEPS registers prerequisites, runtime, project, project-file, installation, accounts, github-settings, jobs, lead, first-work, state and verify in order', () => {
     expect(SETUP_STEPS.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
-      'accounts',
       'project',
       'project-file',
+      'installation',
+      'accounts',
       'github-settings',
       'jobs',
       'lead',
       'first-work',
       'state',
+      'verify',
     ]);
   });
 

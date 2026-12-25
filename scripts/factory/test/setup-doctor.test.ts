@@ -21,11 +21,13 @@ import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createFirstWorkStep } from '../setup/steps/first-work.ts';
+import { createInstallationStep } from '../setup/steps/installation.ts';
 import { createJobsStep } from '../setup/steps/jobs.ts';
 import { createLeadStep } from '../setup/steps/lead.ts';
 import { createProjectFileStep } from '../setup/steps/project-file.ts';
 import { createProjectStep } from '../setup/steps/project.ts';
 import { createStateStep } from '../setup/steps/state.ts';
+import { createVerifyStep } from '../setup/steps/verify.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
 
@@ -404,23 +406,39 @@ esac`,
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
   expect(lines).toContainEqual(
-    expect.stringMatching(/^\[1\/10\] prerequisites:/),
+    expect.stringMatching(/^\[1\/12\] prerequisites:/),
   );
-  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/10\] runtime:/));
-  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/10\] accounts:/));
-  expect(lines).toContain(`[4/10] project: ${createProjectStep().title}`);
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/12\] runtime:/));
+  expect(lines).toContain(`[3/12] project: ${createProjectStep().title}`);
   expect(lines).toContain(
     '    repository acme/shop (as given): organization-owned, private',
   );
   expect(lines).toContain(
-    `[5/10] project-file: ${createProjectFileStep().title}`,
+    `[4/12] project-file: ${createProjectFileStep().title}`,
   );
   // A repository that has its project file is left alone.
   expect(lines).toContain(
     '    project file: .factory/project.yml on main is valid (preset solo); left alone',
   );
+  // The installation step reads the product checkout this run names; the
+  // example project's origin is no GitHub repository, so it plans nothing.
+  const installation = lines.indexOf(
+    `[5/12] installation: ${createInstallationStep().title}`,
+  );
+  expect(installation).toBeGreaterThan(0);
+  expect(lines.slice(installation + 1, installation + 7)).toEqual([
+    '  detected:',
+    `    installation: default (home ${home})`,
+    `    app ${join(home, 'app')}: present`,
+    expect.stringMatching(
+      /^ {4}product checkout \S+: a checkout of a repository whose GitHub origin cannot be read$/,
+    ),
+    `    command ${join(home, '.local', 'bin', 'crewmill')}: missing`,
+    '  changes: none',
+  ]);
+  expect(lines).toContainEqual(expect.stringMatching(/^\[6\/12\] accounts:/));
   expect(lines).toContain(
-    `[6/10] github-settings: ${createGithubSettingsStep().title}`,
+    `[7/12] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -431,7 +449,7 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[7/10] jobs: ${createJobsStep().title}`);
+  expect(lines).toContain(`[8/12] jobs: ${createJobsStep().title}`);
   expect(lines).toContainEqual(
     expect.stringContaining('recycle/install.sh dry'),
   );
@@ -440,9 +458,9 @@ esac`,
   );
   // The lead step previews its seat commands; the dry run starts nothing
   // (the stubbed paseo refuses `run` and `workspace create`).
-  const lead = lines.indexOf(`[8/10] lead: ${createLeadStep().title}`);
+  const lead = lines.indexOf(`[9/12] lead: ${createLeadStep().title}`);
   const firstWork = lines.indexOf(
-    `[9/10] first-work: ${createFirstWorkStep().title}`,
+    `[10/12] first-work: ${createFirstWorkStep().title}`,
   );
   expect(lead).toBeGreaterThan(0);
   expect(firstWork).toBeGreaterThan(lead);
@@ -465,7 +483,9 @@ esac`,
   // builder seats' role labels, its waves and its task label.
   const roles =
     'role:backend, role:frontend, role:platform, role:realtime, role:design';
-  expect(lines.slice(firstWork + 1, lines.length - 7)).toEqual([
+  const state = lines.indexOf(`[11/12] state: ${createStateStep().title}`);
+  expect(state).toBeGreaterThan(firstWork);
+  expect(lines.slice(firstWork + 1, state)).toEqual([
     '  detected:',
     '    repository: acme/shop',
     `    open task issues: none with a builder role label (${roles})`,
@@ -484,12 +504,16 @@ esac`,
     "      gh issue create -R acme/shop --title '<title>' --label role:backend --label wave:factory --label type:task --body-file <file>",
     '  changes: none',
   ]);
-  expect(lines.slice(-7)).toEqual([
-    `[10/10] state: ${createStateStep().title}`,
+  expect(lines.slice(state)).toEqual([
+    `[11/12] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
     expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    `[12/12] verify: ${createVerifyStep().title}`,
+    '  detected:',
+    '    task runner (io.github.crewmill.recycle): not installed',
     '  changes: none',
     '',
   ]);
@@ -502,37 +526,35 @@ esac`,
   expect(parsedPlan.steps.map((step) => step.id)).toEqual([
     'prerequisites',
     'runtime',
-    'accounts',
     'project',
     'project-file',
+    'installation',
+    'accounts',
     'github-settings',
     'jobs',
     'lead',
     'first-work',
     'state',
+    'verify',
   ]);
-  expect(parsedPlan.steps[3]).toMatchObject({
-    id: 'project',
+  const planned = (id: string) =>
+    parsedPlan.steps.find((step) => step.id === id);
+  expect(planned('project')).toMatchObject({ questions: [], changes: [] });
+  expect(planned('project-file')).toMatchObject({
     questions: [],
     changes: [],
   });
-  expect(parsedPlan.steps[4]).toMatchObject({
-    id: 'project-file',
+  expect(planned('installation')).toMatchObject({
     questions: [],
     changes: [],
   });
-  expect(parsedPlan.steps[5]).toMatchObject({
-    id: 'github-settings',
-    questions: [],
-  });
-  expect(parsedPlan.steps[6]).toMatchObject({
-    id: 'jobs',
+  expect(planned('github-settings')).toMatchObject({ questions: [] });
+  expect(planned('jobs')).toMatchObject({
     questions: [expect.objectContaining({ id: 'jobs' })],
   });
   // With no answers file, the lead's route is an open question with the
   // runtime's one account as its suggestion, and no seat change is planned.
-  expect(parsedPlan.steps[7]).toMatchObject({
-    id: 'lead',
+  expect(planned('lead')).toMatchObject({
     questions: [
       expect.objectContaining({
         id: 'lead.model',
@@ -543,16 +565,10 @@ esac`,
     ],
     changes: null,
   });
-  expect(parsedPlan.steps[8]).toMatchObject({
-    id: 'first-work',
-    questions: [],
-    changes: [],
-  });
-  expect(parsedPlan.steps[9]).toMatchObject({
-    id: 'state',
-    questions: [],
-    changes: [],
-  });
+  expect(planned('first-work')).toMatchObject({ questions: [], changes: [] });
+  expect(planned('state')).toMatchObject({ questions: [], changes: [] });
+  // No task runner is installed in this world, so verify asks nothing.
+  expect(planned('verify')).toMatchObject({ questions: [], changes: [] });
   expect(parsedPlan.answers).toEqual({});
   expect(run('--plan').status).toBe(2);
   const missing = run('--answers', join(home, 'nope.yml'));
