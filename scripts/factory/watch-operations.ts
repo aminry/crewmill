@@ -10,7 +10,7 @@ import {
 } from './watch-hook.ts';
 import { holdBudgetAlerts } from './actions-budget.ts';
 import { mergeBypassAlerts } from './mergify-hook.ts';
-import { quotaLines, type WatchState } from './watch-probes.ts';
+import { quotaProbe, type WatchState } from './watch-probes.ts';
 
 export interface MainPushFailure {
   conclusion: string;
@@ -60,6 +60,39 @@ export interface WatchEvidence {
   reviewGates: string[];
   nightly: string[];
 }
+
+/**
+ * The kinds a pass keeps from the push-and-nightly hook: its own lines, the
+ * budget incident its held runs open (actions-budget.ts) and the revert of a
+ * failed push to main. A pass that keeps none of them does not run the hook.
+ */
+export const EVIDENCE_KINDS = [
+  'health-not-ok',
+  'ci-host-unreachable',
+  'staging-push-red',
+  'main-push-red',
+  'main-revert',
+  'actions-budget',
+  'review-gates-red',
+  'nightly-red',
+  'nightly-missing',
+  'nightly-unreadable',
+  'nightly-new-failure',
+] as const;
+
+/**
+ * The kinds the Actions budget judges a pass for (actions-budget.ts): the run
+ * lines it can hold, the nightly class lines and revert held with them, and
+ * its own incident. A pass that keeps none of them neither holds nor reads it.
+ */
+export const BUDGET_KINDS = [
+  'actions-budget',
+  'review-gates-red',
+  'nightly-red',
+  'nightly-new-failure',
+  'main-push-red',
+  'main-revert',
+] as const;
 
 // These lines can reach an agent session. Accept only the grammar of the
 // migrated probes, including the bounded spec name that can come from a log.
@@ -157,6 +190,7 @@ interface Options {
   /**
    * Whether to hold a run's alert because its only failure is the Actions
    * budget or artifact quota (actions-budget.ts), and the incident's lines.
+   * A pass that keeps none of BUDGET_KINDS uses neither.
    */
   budget?: {
     hold: (kind: string, id: number) => boolean;
@@ -167,7 +201,7 @@ interface Options {
 export function watchOperations(
   run: Runner,
   state: WatchState,
-  { all, kinds, hardware, fallback, budget }: Options,
+  { all, kinds, hardware, fallback, budget: offered }: Options,
   getEvidence = readWatchEvidence,
   readBypass = (state: WatchState) =>
     mergeBypassAlerts(
@@ -176,15 +210,25 @@ export function watchOperations(
       !!state.cacheMergeProofs,
     ),
 ) {
+  // With `--only`, a probe runs only when the pass keeps one of its kinds.
+  const wanted = (...names: readonly string[]) =>
+    !kinds || names.some((kind) => kinds.has(kind));
+  const budget = wanted(...BUDGET_KINDS) ? offered : undefined;
+  const hw =
+    !!hardware && (!kinds || [...kinds].some((kind) => kind.startsWith('hw-')));
+  // A --push pass checks reachability only when its --only list names it.
   const checkReachability =
     !!all ||
     !!kinds?.has('health-not-ok') ||
     !!kinds?.has('ci-host-unreachable');
-  const read = getEvidence(state, checkReachability);
+  // --all runs the hardware probe only once the hook's reachability check
+  // found something else answering, so it still asks the hook for that.
+  const asked = wanted(...EVIDENCE_KINDS) || (!!all && hw);
+  const read = asked ? getEvidence(state, checkReachability) : undefined;
   // Held before anything reads it: a held push to main opens no revert.
   const evidence = read && budget ? holdBudgetAlerts(read, budget.hold) : read;
   const pushed =
-    evidence === undefined && (!kinds || kinds.has('main-push-red'))
+    asked && evidence === undefined && wanted('main-push-red')
       ? mainPushLines(run)
       : undefined;
   const main =
@@ -200,24 +244,24 @@ export function watchOperations(
             budget.hold,
           ).main.lines
         : pushed;
-  const bypass =
-    all ||
-    !kinds ||
-    kinds.has('merge-bypass') ||
-    kinds.has('merge-bypass-unreadable');
-  const hw = all
-    ? evidence?.externalAnswered
-    : !kinds || [...kinds].some((kind) => kind.startsWith('hw-'));
+  // Without the hook's answer, GitHub's answer to the free quota read tells
+  // the hardware probe that this Mac is online.
+  const quota =
+    wanted('quota-low') || (hw && !all && !evidence)
+      ? quotaProbe(run)
+      : undefined;
   const lines = [
     ...(evidence?.reachability ?? []),
-    ...quotaLines(run),
+    ...(wanted('quota-low') ? (quota?.lines ?? []) : []),
     ...(evidence?.staging ?? []),
     ...(main ?? []),
     ...(fallback && evidence ? evidence.main.failures.flatMap(fallback) : []),
     ...(evidence?.reviewGates ?? []),
     ...(budget ? budget.lines() : []),
   ];
-  const bypassLines = bypass ? readBypass(state) : [];
+  const bypassLines = wanted('merge-bypass', 'merge-bypass-unreadable')
+    ? readBypass(state)
+    : [];
   return {
     error:
       evidence === null
@@ -230,9 +274,9 @@ export function watchOperations(
       ...lines,
       ...(bypassLines ?? []),
       ...(evidence?.nightly ?? []),
-      ...(hw && hardware
+      ...(hardware && hw && (!all || evidence?.externalAnswered)
         ? hardware(
-            evidence?.externalAnswered ?? false,
+            evidence ? evidence.externalAnswered : !!quota?.answered,
             checkReachability && evidence ? [] : healthUrls,
           )
         : []),

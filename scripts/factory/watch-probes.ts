@@ -20,20 +20,24 @@ const QUOTA_ALERT = 0.3;
  * Every agent and job shares one `gh` login, so a drained limit blinds them
  * all. `rate_limit` costs nothing. The subject is the limit, the state is when
  * it resets (so the line is sent once a window), and the number is the percent
- * left.
+ * left. Whether GitHub answered at all also tells the hardware probe that this
+ * Mac is online when no other probe of the pass asked (watch-operations.ts).
  */
-export function quotaLines(run: Runner): string[] {
+export function quotaProbe(run: Runner): {
+  answered: boolean;
+  lines: string[];
+} {
   const answer = run('gh', ['api', 'rate_limit']);
-  if (answer.code !== 0) return [];
+  if (answer.code !== 0) return { answered: false, lines: [] };
   let resources: Record<string, unknown>;
   try {
     resources = asRecord(
       asRecord(JSON.parse(answer.stdout) as unknown).resources,
     );
   } catch {
-    return [];
+    return { answered: true, lines: [] };
   }
-  return (
+  const lines = (
     [
       ['core', 'rest'],
       ['graphql', 'graphql'],
@@ -48,6 +52,7 @@ export function quotaLines(run: Runner): string[] {
       `ACTION quota-low quota:github-${label} resets-${clock}Z ${Math.floor(share * 100)}`,
     ];
   });
+  return { answered: true, lines };
 }
 
 /** Read the verdict written by update.sh, with no GitHub calls. */
