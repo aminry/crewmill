@@ -4,6 +4,7 @@ import { delimiter, join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { parse, stringify } from 'yaml';
 import {
+  inProgressRunsEndpoint,
   JOB_CACHE_MS,
   MAX_JOB_READS_PER_PASS,
   QUEUED_NO_RUNNER_KIND,
@@ -21,6 +22,8 @@ const REPO = 'acme/shop';
 const NOW = new Date('2026-12-18T08:00:00Z');
 const LEAD = 'db9944b3-7b3c-404d-b1b3-86c34cd21375';
 const QUEUED_RUNS = queuedRunsEndpoint(REPO, NOW);
+const IN_PROGRESS_RUNS = inProgressRunsEndpoint(REPO, NOW);
+const EMPTY_RUNS = { total_count: 0, workflow_runs: [] };
 
 /** Recorded GitHub Actions workflow run shape from `GET /repos/{owner}/{repo}/actions/runs?status=queued`. */
 function recordedRun(overrides: Record<string, unknown> = {}) {
@@ -154,6 +157,23 @@ const CAPTURED_FIXTURE = JSON.parse(
   jobs: { total_count: number; jobs: Record<string, unknown>[] };
   runnersEmpty: { total_count: number; runners: Record<string, unknown>[] };
   runnersOnline: { total_count: number; runners: Record<string, unknown>[] };
+  inProgressWorkflowYaml: string;
+  inProgressRuns: {
+    total_count: number;
+    workflow_runs: Record<string, unknown>[];
+  };
+  inProgressHealthyJobs: {
+    total_count: number;
+    jobs: Record<string, unknown>[];
+  };
+  inProgressStuckJobs: {
+    total_count: number;
+    jobs: Record<string, unknown>[];
+  };
+  inProgressStartedJobs: {
+    total_count: number;
+    jobs: Record<string, unknown>[];
+  };
 };
 
 describe('queuedRunnerWatch', () => {
@@ -174,6 +194,8 @@ describe('queuedRunnerWatch', () => {
         calls.push(endpoint);
         if (endpoint === queuedRunsEndpoint(REPO, now))
           return ok(CAPTURED_FIXTURE.runs);
+        if (endpoint === inProgressRunsEndpoint(REPO, now))
+          return ok(EMPTY_RUNS);
         if (
           endpoint ===
           `repos/${REPO}/actions/runs/10242453035/jobs?filter=latest&per_page=100`
@@ -192,7 +214,10 @@ describe('queuedRunnerWatch', () => {
     // Under one hour: no alert, no jobs or runners calls.
     const recent = replay(underHourNow, CAPTURED_FIXTURE.runnersEmpty);
     expect(recent.result).toEqual({ lines: [], incomplete: false });
-    expect(recent.calls).toEqual([queuedRunsEndpoint(REPO, underHourNow)]);
+    expect(recent.calls).toEqual([
+      queuedRunsEndpoint(REPO, underHourNow),
+      inProgressRunsEndpoint(REPO, underHourNow),
+    ]);
 
     // Past one hour with no matching online runner: emits full alert.
     const stuck = replay(pastHourNow, CAPTURED_FIXTURE.runnersEmpty);
@@ -207,9 +232,98 @@ describe('queuedRunnerWatch', () => {
     const matched = replay(pastHourNow, CAPTURED_FIXTURE.runnersOnline);
     expect(matched.result).toEqual({ lines: [], incomplete: false });
   });
+
+  test('replays recorded in_progress multi-job payloads: healthy run emits no alert, stuck queued job past an hour alerts, and clears when matched or started', () => {
+    const checkoutDir = makeCheckout({
+      'multi-job.yml': CAPTURED_FIXTURE.inProgressWorkflowYaml,
+    });
+    // Runs started at 06:00:00Z; the stuck matrix leg entered queued at 06:10:06Z.
+    const jobUnderHourNow = new Date('2026-12-18T07:05:00Z');
+    const jobPastHourNow = new Date('2026-12-18T07:20:00Z');
+
+    const replay = (
+      now: Date,
+      stuckJobs: typeof CAPTURED_FIXTURE.inProgressStuckJobs,
+      runnersResponse: typeof CAPTURED_FIXTURE.runnersEmpty,
+    ) => {
+      const calls: string[] = [];
+      const run = vi.fn<Runner>((_, args) => {
+        const endpoint = args[1]!;
+        calls.push(endpoint);
+        if (endpoint === queuedRunsEndpoint(REPO, now)) return ok(EMPTY_RUNS);
+        if (endpoint === inProgressRunsEndpoint(REPO, now))
+          return ok(CAPTURED_FIXTURE.inProgressRuns);
+        if (
+          endpoint ===
+          `repos/${REPO}/actions/runs/10242453036/jobs?filter=latest&per_page=100`
+        )
+          return ok(CAPTURED_FIXTURE.inProgressHealthyJobs);
+        if (
+          endpoint ===
+          `repos/${REPO}/actions/runs/10242453037/jobs?filter=latest&per_page=100`
+        )
+          return ok(stuckJobs);
+        if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
+          return ok(runnersResponse);
+        throw new Error(`unexpected call: ${endpoint}`);
+      });
+      return {
+        result: queuedRunnerWatch({ run, repo: REPO, now, checkoutDir }),
+        calls,
+      };
+    };
+
+    // Run is >1h old, but healthy run has no queued jobs and stuck run's needs: job is only 54m old: no alert, no runners call.
+    const beforeJobThreshold = replay(
+      jobUnderHourNow,
+      CAPTURED_FIXTURE.inProgressStuckJobs,
+      CAPTURED_FIXTURE.runnersEmpty,
+    );
+    expect(beforeJobThreshold.result).toEqual({ lines: [], incomplete: false });
+    expect(
+      beforeJobThreshold.calls.some((call) =>
+        call.includes('/actions/runners'),
+      ),
+    ).toBe(false);
+
+    // Stuck needs:/matrix job is past 1h (69 min) with no matching online runner: healthy run stays quiet, stuck run alerts.
+    const stuck = replay(
+      jobPastHourNow,
+      CAPTURED_FIXTURE.inProgressStuckJobs,
+      CAPTURED_FIXTURE.runnersEmpty,
+    );
+    expect(stuck.result).toEqual({
+      incomplete: false,
+      lines: [
+        `ACTION ${QUEUED_NO_RUNNER_KIND} run:10242453037 unmatched 69 repo:${REPO} workflow:multi-job.yml labels:self-hosted,no-such-label concurrency:multi-job-refs/heads/main https://github.com/${REPO}/actions/runs/10242453037`,
+      ],
+    });
+
+    // Matching online runner present: clears both runs cleanly.
+    const matched = replay(
+      jobPastHourNow,
+      CAPTURED_FIXTURE.inProgressStuckJobs,
+      CAPTURED_FIXTURE.runnersOnline,
+    );
+    expect(matched.result).toEqual({ lines: [], incomplete: false });
+
+    // Stuck job starts while the run remains in_progress: no alert and no runners call.
+    const started = replay(
+      jobPastHourNow,
+      CAPTURED_FIXTURE.inProgressStartedJobs,
+      CAPTURED_FIXTURE.runnersEmpty,
+    );
+    expect(started.result).toEqual({ lines: [], incomplete: false });
+    expect(
+      started.calls.some((call) => call.includes('/actions/runners')),
+    ).toBe(false);
+  });
   test('filters runs server-side with created<=now-1h, flags unmatched runs past an hour, and ignores runs under an hour or matched by online runners', () => {
     expect(QUEUED_RUNS).toBe(
       `repos/${REPO}/actions/runs?status=queued&per_page=100&created=%3C%3D2026-12-18T07%3A00%3A00Z`,
+    );
+    expect(IN_PROGRESS_RUNS).toBe(
+      `repos/${REPO}/actions/runs?status=in_progress&per_page=100&created=%3C%3D2026-12-18T07%3A00%3A00Z`,
     );
     const checkoutDir = makeCheckout({
       'review-gates.yml': REVIEW_GATES_WORKFLOW,
@@ -250,6 +364,7 @@ describe('queuedRunnerWatch', () => {
           workflow_runs: [unmatchedRun, matchedRun, recentRerun, exactHourRun],
         });
       }
+      if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
       if (endpoint === `repos/${REPO}/actions/runners?per_page=100`) {
         return ok({
           total_count: 2,
@@ -328,7 +443,7 @@ describe('queuedRunnerWatch', () => {
     expect(calls.some((call) => call.startsWith('orgs/'))).toBe(false);
   });
 
-  test('makes no runners or jobs calls when every queued run is under an hour', () => {
+  test('makes no runners or jobs calls when every queued and in_progress run is under an hour', () => {
     const calls: string[] = [];
     const run = vi.fn<Runner>((_, args) => {
       const endpoint = args[1]!;
@@ -344,6 +459,20 @@ describe('queuedRunnerWatch', () => {
           ],
         });
       }
+      if (endpoint === IN_PROGRESS_RUNS) {
+        return ok({
+          total_count: 1,
+          workflow_runs: [
+            recordedRun({
+              id: 10210004990,
+              status: 'in_progress',
+              run_attempt: 2,
+              created_at: '2026-12-18T05:00:00Z',
+              run_started_at: '2026-12-18T07:20:00Z',
+            }),
+          ],
+        });
+      }
       throw new Error(`unexpected call: ${endpoint}`);
     });
 
@@ -351,12 +480,13 @@ describe('queuedRunnerWatch', () => {
       lines: [],
       incomplete: false,
     });
-    expect(calls).toEqual([QUEUED_RUNS]);
+    expect(calls).toEqual([QUEUED_RUNS, IN_PROGRESS_RUNS]);
   });
 
   test('accepts a matching online organization runner and caches the org runners call across stale runs', () => {
     const orgRepo = 'acme-org/app';
     const orgRuns = queuedRunsEndpoint(orgRepo, NOW);
+    const orgInProgressRuns = inProgressRunsEndpoint(orgRepo, NOW);
     const runA = recordedRun({
       id: 9001,
       repository: {
@@ -378,6 +508,7 @@ describe('queuedRunnerWatch', () => {
       calls.push(endpoint);
       if (endpoint === orgRuns)
         return ok({ total_count: 2, workflow_runs: [runA, runB] });
+      if (endpoint === orgInProgressRuns) return ok(EMPTY_RUNS);
       if (endpoint === `repos/${orgRepo}/actions/runners?per_page=100`)
         return ok({ total_count: 0, runners: [] });
       if (endpoint === 'orgs/acme-org/actions/runners?per_page=100') {
@@ -434,6 +565,7 @@ describe('queuedRunnerWatch', () => {
   test('handles HTTP 403 permission refusals on org and repo runners without pinning preserveKinds, while keeping rate-limit 403 transient', () => {
     const orgRepo = 'acme-org/app';
     const orgRuns = queuedRunsEndpoint(orgRepo, NOW);
+    const orgInProgressRuns = inProgressRunsEndpoint(orgRepo, NOW);
     const orgRun = recordedRun({
       id: 9101,
       repository: {
@@ -458,6 +590,7 @@ describe('queuedRunnerWatch', () => {
             total_count: 2,
             workflow_runs: [orgRun, repoMatchedRun],
           });
+        if (endpoint === orgInProgressRuns) return ok(EMPTY_RUNS);
         if (endpoint === `repos/${orgRepo}/actions/runners?per_page=100`) {
           return ok({
             total_count: 1,
@@ -500,6 +633,7 @@ describe('queuedRunnerWatch', () => {
         const endpoint = args[1]!;
         if (endpoint === QUEUED_RUNS)
           return ok({ total_count: 1, workflow_runs: [recordedRun()] });
+        if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
         if (endpoint.includes('/jobs?'))
           return ok({ total_count: 1, jobs: [recordedJob()] });
         if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
@@ -525,6 +659,7 @@ describe('queuedRunnerWatch', () => {
         const endpoint = args[1]!;
         if (endpoint === orgRuns)
           return ok({ total_count: 1, workflow_runs: [orgRun] });
+        if (endpoint === orgInProgressRuns) return ok(EMPTY_RUNS);
         if (endpoint === `repos/${orgRepo}/actions/runners?per_page=100`)
           return ok({ total_count: 0, runners: [] });
         if (endpoint === 'orgs/acme-org/actions/runners?per_page=100')
@@ -553,6 +688,8 @@ describe('queuedRunnerWatch', () => {
           total_count: queuedRuns.length,
           workflow_runs: queuedRuns,
         });
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`))
+        return ok(EMPTY_RUNS);
       if (endpoint === `repos/${REPO}/actions/runners?per_page=100`) {
         return ok({
           total_count: runnersOnline ? 1 : 0,
@@ -686,6 +823,7 @@ describe('queuedRunnerWatch', () => {
           workflow_runs: [recordedRun({ id: 101 }), recordedRun({ id: 102 })],
         });
       }
+      if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
       if (endpoint === `repos/${REPO}/actions/runners?per_page=100`) {
         return ok({
           total_count: 2,
@@ -787,6 +925,7 @@ jobs:
       const endpoint = args[1]!;
       if (endpoint === QUEUED_RUNS)
         return ok({ total_count: runs.length, workflow_runs: runs });
+      if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
       if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
         return ok({ total_count: 0, runners: [] });
       if (endpoint.includes('/runs/201/jobs')) {
@@ -844,6 +983,7 @@ concurrency:
       const endpoint = args[1]!;
       if (endpoint === QUEUED_RUNS)
         return ok({ total_count: 2, workflow_runs: runs });
+      if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
       if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
         return ok({ total_count: 0, runners: [] });
       if (endpoint.includes('/runs/301/jobs')) {
@@ -896,6 +1036,7 @@ concurrency:
       run: (_, args) => {
         if (args[1] === QUEUED_RUNS)
           return ok({ total_count: 1, workflow_runs: [recordedRun()] });
+        if (args[1] === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
         if (args[1]!.includes('/jobs?'))
           return ok({ total_count: 1, jobs: [recordedJob()] });
         return serverError();
@@ -904,6 +1045,18 @@ concurrency:
       now: NOW,
     });
     expect(failedRunners).toEqual({ lines: [], incomplete: true });
+
+    // Transient failure on status=in_progress also fails closed with incomplete=true.
+    const failedInProgress = queuedRunnerWatch({
+      run: (_, args) => {
+        if (args[1] === QUEUED_RUNS) return ok(EMPTY_RUNS);
+        if (args[1] === IN_PROGRESS_RUNS) return serverError();
+        throw new Error(`unexpected call: ${args[1]}`);
+      },
+      repo: REPO,
+      now: NOW,
+    });
+    expect(failedInProgress).toEqual({ lines: [], incomplete: true });
 
     // When repository.owner.type is omitted and orgs/... returns 404 (personal account), still alerts cleanly.
     const personalWithoutType = queuedRunnerWatch({
@@ -915,6 +1068,7 @@ concurrency:
             workflow_runs: [recordedRun({ repository: undefined })],
           });
         }
+        if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
         if (endpoint.includes('/jobs?'))
           return ok({ total_count: 1, jobs: [recordedJob()] });
         if (endpoint.startsWith(`repos/${REPO}/actions/runners`))
@@ -945,6 +1099,7 @@ concurrency:
             ],
           });
         }
+        if (endpoint === IN_PROGRESS_RUNS) return ok(EMPTY_RUNS);
         if (endpoint.includes('/jobs?'))
           return ok({ total_count: 1, jobs: [recordedJob()] });
         if (endpoint.startsWith(`repos/${REPO}/actions/runners`))
@@ -1070,7 +1225,7 @@ if (mode === 'fail') {
 const path = process.argv[3] ?? '';
 const out = (value) => process.stdout.write(JSON.stringify(value));
 if (path.startsWith('repos/example-org/widgets/actions/runs?status=queued&per_page=100&created=%3C%3D')) {
-  if (mode === 'empty') {
+  if (mode === 'empty' || mode === 'in_progress_stuck' || mode === 'in_progress_started') {
     out({ total_count: 0, workflow_runs: [] });
   } else {
     out({
@@ -1090,6 +1245,27 @@ if (path.startsWith('repos/example-org/widgets/actions/runs?status=queued&per_pa
       }]
     });
   }
+} else if (path.startsWith('repos/example-org/widgets/actions/runs?status=in_progress&per_page=100&created=%3C%3D')) {
+  if (mode === 'in_progress_stuck' || mode === 'in_progress_started') {
+    out({
+      total_count: 1,
+      workflow_runs: [{
+        id: 777002,
+        name: 'Review gates',
+        path: '.github/workflows/review-gates.yml',
+        event: 'pull_request',
+        status: 'in_progress',
+        run_attempt: 1,
+        created_at: ${JSON.stringify(oldTime)},
+        run_started_at: ${JSON.stringify(oldTime)},
+        head_branch: 'backend-a/issue-12',
+        pull_requests: [{ number: 12 }],
+        repository: { full_name: 'example-org/widgets', owner: { login: 'example-org', type: 'User' } }
+      }]
+    });
+  } else {
+    out({ total_count: 0, workflow_runs: [] });
+  }
 } else if (path === 'repos/example-org/widgets/actions/runs/777001/jobs?filter=latest&per_page=100') {
   out({
     total_count: 1,
@@ -1103,8 +1279,39 @@ if (path.startsWith('repos/example-org/widgets/actions/runs?status=queued&per_pa
       labels: ['missing-pool']
     }]
   });
+} else if (path === 'repos/example-org/widgets/actions/runs/777002/jobs?filter=latest&per_page=100') {
+  out({
+    total_count: 2,
+    jobs: [
+      {
+        id: 888002,
+        name: 'Build',
+        status: 'completed',
+        created_at: ${JSON.stringify(oldTime)},
+        runner_id: 1,
+        runner_name: 'runner-1',
+        labels: ['ubuntu-24.04']
+      },
+      {
+        id: 888003,
+        name: 'Review gates',
+        status: mode === 'in_progress_started' ? 'in_progress' : 'queued',
+        created_at: ${JSON.stringify(oldTime)},
+        runner_id: mode === 'in_progress_started' ? 2 : null,
+        runner_name: mode === 'in_progress_started' ? 'runner-2' : null,
+        labels: ['missing-pool']
+      }
+    ]
+  });
 } else if (path === 'repos/example-org/widgets/actions/runners?per_page=100') {
-  out({ total_count: 0, runners: [] });
+  if (mode === 'in_progress_started') {
+    out({
+      total_count: 1,
+      runners: [{ id: 2, name: 'runner-2', status: 'online', busy: true, labels: [{ name: 'missing-pool' }] }]
+    });
+  } else {
+    out({ total_count: 0, runners: [] });
+  }
 } else {
   process.exit(1);
 }
@@ -1122,7 +1329,14 @@ if (args[0] === 'ls') {
     standIn(join(bin, 'paseo'), fakePaseo);
 
     const cli = join(import.meta.dirname, '..', 'factory.ts');
-    const runWatch = (mode: 'stuck' | 'fail' | 'empty') => {
+    const runWatch = (
+      mode:
+        | 'stuck'
+        | 'fail'
+        | 'empty'
+        | 'in_progress_stuck'
+        | 'in_progress_started',
+    ) => {
       writeFileSync(modeFile, mode);
       return spawnSync(
         process.execPath,
@@ -1188,5 +1402,493 @@ if (args[0] === 'ls') {
     const third = runWatch('empty');
     expect(third.status, third.stderr).toBe(0);
     expect(JSON.parse(readFileSync(notifiedPath, 'utf8'))).toEqual({});
+
+    // Tick 4: an in_progress run with a stuck queued job past 1h alerts once and clears when the job starts.
+    const inProgressKey = `${QUEUED_NO_RUNNER_KIND} run:777002 unmatched`;
+    const fourth = runWatch('in_progress_stuck');
+    expect(fourth.status, fourth.stderr).toBe(0);
+    const sendsAfterFourth = readFileSync(sendsFile, 'utf8').trim().split('\n');
+    expect(sendsAfterFourth).toHaveLength(2);
+    expect(sendsAfterFourth[1]).toMatch(
+      /^WATCH: ACTION queued-no-runner run:777002 unmatched 12\d repo:example-org\/widgets workflow:review-gates\.yml labels:missing-pool concurrency:review-gates-12 https:\/\/github\.com\/example-org\/widgets\/actions\/runs\/777002$/,
+    );
+    expect(
+      Object.keys(
+        JSON.parse(readFileSync(notifiedPath, 'utf8')) as Record<
+          string,
+          string
+        >,
+      ),
+    ).toContain(inProgressKey);
+
+    // Tick 5: runner comes online and starts the job -> clears from watch-notified.json while run stays in_progress.
+    const fifth = runWatch('in_progress_started');
+    expect(fifth.status, fifth.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(notifiedPath, 'utf8'))).toEqual({});
+  });
+
+  test('caches healthy in_progress runs, re-checks on queued->in_progress transitions and 1h crossings, deduplicates runs, and caps combined job reads', () => {
+    const stateDir = testTempDir('queued-runner-in-progress-cache-');
+    let queuedRuns: Record<string, unknown>[] = [];
+    let inProgressRuns: Record<string, unknown>[] = [
+      recordedRun({
+        id: 8001,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+      recordedRun({
+        id: 8002,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+    ];
+    const jobsByRun: Record<number, Record<string, unknown>[]> = {
+      // 8001: healthy in_progress run with no unassigned queued jobs.
+      8001: [
+        recordedJob({
+          id: 80011,
+          run_id: 8001,
+          status: 'in_progress',
+          runner_id: 21,
+          runner_name: 'shop-ci-1',
+        }),
+        recordedJob({
+          id: 80012,
+          run_id: 8001,
+          status: 'queued',
+          runner_id: 22,
+          runner_name: 'shop-ci-2',
+          created_at: '2026-12-18T06:05:00Z',
+          labels: ['missing-pool'],
+        }),
+        recordedJob({
+          id: 80013,
+          run_id: 8001,
+          status: 'waiting',
+          created_at: '2026-12-18T06:05:00Z',
+          labels: ['missing-pool'],
+        }),
+        recordedJob({
+          id: 80014,
+          run_id: 8001,
+          status: 'queued',
+          created_at: null,
+          labels: ['missing-pool'],
+        }),
+      ],
+      // 8002: later needs: job queued at 06:50 (40 min old at 07:30, crosses 1h at 07:50).
+      8002: [
+        recordedJob({
+          id: 80021,
+          run_id: 8002,
+          status: 'completed',
+          runner_id: 21,
+          runner_name: 'shop-ci-1',
+        }),
+        recordedJob({
+          id: 80022,
+          run_id: 8002,
+          status: 'queued',
+          created_at: '2026-12-18T06:50:00Z',
+          labels: ['missing-pool'],
+        }),
+      ],
+    };
+    const jobCallsByRun: Record<number, number> = {};
+    let runnerCalls = 0;
+
+    const makeRunner = (): Runner => (_, args) => {
+      const endpoint = args[1]!;
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`)) {
+        return ok({
+          total_count: queuedRuns.length,
+          workflow_runs: queuedRuns,
+        });
+      }
+      if (
+        endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`)
+      ) {
+        return ok({
+          total_count: inProgressRuns.length,
+          workflow_runs: inProgressRuns,
+        });
+      }
+      if (endpoint === `repos/${REPO}/actions/runners?per_page=100`) {
+        runnerCalls++;
+        return ok({ total_count: 0, runners: [] });
+      }
+      const match = /\/runs\/(\d+)\/jobs\?/.exec(endpoint);
+      if (match) {
+        const id = Number(match[1]);
+        jobCallsByRun[id] = (jobCallsByRun[id] ?? 0) + 1;
+        const jobs = jobsByRun[id] ?? [];
+        return ok({ total_count: jobs.length, jobs });
+      }
+      throw new Error(`unexpected call: ${endpoint}`);
+    };
+
+    // Pass 1 at 07:30: reads both runs once, 0 alerts, 0 runner calls.
+    const t0730 = new Date('2026-12-18T07:30:00Z');
+    expect(
+      queuedRunnerWatch({
+        run: makeRunner(),
+        repo: REPO,
+        now: t0730,
+        stateDir,
+      }),
+    ).toEqual({ lines: [], incomplete: false });
+    expect(jobCallsByRun).toEqual({ 8001: 1, 8002: 1 });
+    expect(runnerCalls).toBe(0);
+
+    // Pass 2 at 07:40 (within 30m cache, job 80022 still 50m <= 1h): 0 new job calls, 0 runner calls.
+    const t0740 = new Date('2026-12-18T07:40:00Z');
+    expect(
+      queuedRunnerWatch({
+        run: makeRunner(),
+        repo: REPO,
+        now: t0740,
+        stateDir,
+      }),
+    ).toEqual({ lines: [], incomplete: false });
+    expect(jobCallsByRun).toEqual({ 8001: 1, 8002: 1 });
+    expect(runnerCalls).toBe(0);
+
+    // Pass 3 at 07:52 (job 80022 would cross 1h, still within 30m cache from 07:30):
+    // Suppose job 80022 actually started at 07:45 -> confirmation re-read prevents any false alert!
+    jobsByRun[8002] = [
+      recordedJob({
+        id: 80022,
+        run_id: 8002,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:50:00Z',
+        runner_id: 30,
+        runner_name: 'ephemeral-1',
+        labels: ['missing-pool'],
+      }),
+    ];
+    const t0752 = new Date('2026-12-18T07:52:00Z');
+    expect(
+      queuedRunnerWatch({
+        run: makeRunner(),
+        repo: REPO,
+        now: t0752,
+        stateDir,
+      }),
+    ).toEqual({ lines: [], incomplete: false });
+    expect(jobCallsByRun).toEqual({ 8001: 1, 8002: 2 });
+    expect(runnerCalls).toBe(0);
+
+    // Now test a cached in_progress job that IS still queued when crossing 1h: confirms once and alerts, then reuses cache.
+    inProgressRuns = [
+      recordedRun({
+        id: 8003,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+    ];
+    jobsByRun[8003] = [
+      recordedJob({
+        id: 80031,
+        run_id: 8003,
+        status: 'queued',
+        created_at: '2026-12-18T07:10:00Z',
+        labels: ['missing-pool'],
+      }),
+    ];
+    // Cache at 08:00 (job waited 50m <= 1h).
+    expect(
+      queuedRunnerWatch({ run: makeRunner(), repo: REPO, now: NOW, stateDir }),
+    ).toEqual({ lines: [], incomplete: false });
+    expect(jobCallsByRun[8003]).toBe(1);
+
+    // At 08:12 (job waited 62m > 1h): confirmation re-read confirms still queued -> alerts.
+    const t0812 = new Date('2026-12-18T08:12:00Z');
+    const confirmed = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: t0812,
+      stateDir,
+    });
+    expect(confirmed.incomplete).toBe(false);
+    expect(confirmed.lines).toHaveLength(1);
+    expect(confirmed.lines[0]).toContain('run:8003 unmatched 62');
+    expect(jobCallsByRun[8003]).toBe(2);
+
+    // At 08:14 (2m later): already confirmed past 1h -> 0 new job calls, still alerts.
+    const t0814 = new Date('2026-12-18T08:14:00Z');
+    const cachedAlert = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: t0814,
+      stateDir,
+    });
+    expect(cachedAlert.lines).toHaveLength(1);
+    expect(cachedAlert.lines[0]).toContain('run:8003 unmatched 64');
+    expect(jobCallsByRun[8003]).toBe(2);
+
+    // Transition from queued -> in_progress invalidates the queued cache entry immediately.
+    queuedRuns = [
+      recordedRun({
+        id: 8004,
+        status: 'queued',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+    ];
+    inProgressRuns = [];
+    jobsByRun[8004] = [
+      recordedJob({
+        id: 80041,
+        run_id: 8004,
+        status: 'queued',
+        created_at: '2026-12-18T06:00:05Z',
+        labels: ['missing-pool'],
+      }),
+    ];
+    const whileQueued = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: t0814,
+      stateDir,
+    });
+    expect(whileQueued.lines).toHaveLength(1);
+    expect(jobCallsByRun[8004]).toBe(1);
+
+    // Run 8004 appears in both lists mid-transition as its job starts: deduplicated to in_progress, cache invalidated, alert clears immediately.
+    inProgressRuns = [
+      recordedRun({
+        id: 8004,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:00Z',
+        run_started_at: '2026-12-18T06:00:00Z',
+      }),
+    ];
+    jobsByRun[8004] = [
+      recordedJob({
+        id: 80041,
+        run_id: 8004,
+        status: 'in_progress',
+        created_at: '2026-12-18T06:00:05Z',
+        runner_id: 40,
+        runner_name: 'ephemeral-2',
+        labels: ['missing-pool'],
+      }),
+    ];
+    const afterTransition = queuedRunnerWatch({
+      run: makeRunner(),
+      repo: REPO,
+      now: new Date('2026-12-18T08:16:00Z'),
+      stateDir,
+    });
+    expect(afterTransition).toEqual({ lines: [], incomplete: false });
+    expect(jobCallsByRun[8004]).toBe(2);
+
+    // Combined burst of uncached queued + in_progress runs respects MAX_JOB_READS_PER_PASS across both statuses.
+    const burstDir = testTempDir('queued-runner-combined-burst-');
+    let burstJobCalls = 0;
+    queuedRuns = [
+      recordedRun({
+        id: 9501,
+        status: 'queued',
+        created_at: '2026-12-18T05:00:00Z',
+        run_started_at: '2026-12-18T05:00:00Z',
+      }),
+      recordedRun({
+        id: 9502,
+        status: 'queued',
+        created_at: '2026-12-18T05:05:00Z',
+        run_started_at: '2026-12-18T05:05:00Z',
+      }),
+    ];
+    inProgressRuns = Array.from({ length: MAX_JOB_READS_PER_PASS }, (_, i) =>
+      recordedRun({
+        id: 9600 + i,
+        status: 'in_progress',
+        created_at: new Date(NOW.getTime() - (2 + i) * 3_600_000).toISOString(),
+        run_started_at: new Date(
+          NOW.getTime() - (2 + i) * 3_600_000,
+        ).toISOString(),
+      }),
+    );
+    const burstRunner: Runner = (_, args) => {
+      const endpoint = args[1]!;
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`))
+        return ok({
+          total_count: queuedRuns.length,
+          workflow_runs: queuedRuns,
+        });
+      if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`))
+        return ok({
+          total_count: inProgressRuns.length,
+          workflow_runs: inProgressRuns,
+        });
+      if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
+        return ok({ total_count: 0, runners: [] });
+      if (endpoint.includes('/jobs?')) {
+        burstJobCalls++;
+        return ok({
+          total_count: 1,
+          jobs: [recordedJob({ created_at: '2026-12-18T06:00:00Z' })],
+        });
+      }
+      throw new Error(`unexpected call: ${endpoint}`);
+    };
+    const burst1 = queuedRunnerWatch({
+      run: burstRunner,
+      repo: REPO,
+      now: NOW,
+      stateDir: burstDir,
+    });
+    expect(burstJobCalls).toBe(MAX_JOB_READS_PER_PASS);
+    expect(burst1.lines).toHaveLength(MAX_JOB_READS_PER_PASS);
+    expect(burst1.incomplete).toBe(true);
+
+    const burst2 = queuedRunnerWatch({
+      run: burstRunner,
+      repo: REPO,
+      now: new Date(NOW.getTime() + 2 * 60_000),
+      stateDir: burstDir,
+    });
+    expect(burstJobCalls).toBe(MAX_JOB_READS_PER_PASS + 2);
+    expect(burst2.lines).toHaveLength(MAX_JOB_READS_PER_PASS + 2);
+    expect(burst2.incomplete).toBe(false);
+
+    // Truncated in_progress listing sets incomplete=true and does not prune existing cache entries.
+    const truncated = queuedRunnerWatch({
+      run: (_, args) => {
+        const endpoint = args[1]!;
+        if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`))
+          return ok(EMPTY_RUNS);
+        if (
+          endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`)
+        )
+          return ok({ total_count: 105, workflow_runs: [] });
+        throw new Error(`unexpected call: ${endpoint}`);
+      },
+      repo: REPO,
+      now: new Date(NOW.getTime() + 4 * 60_000),
+      stateDir: burstDir,
+    });
+    expect(truncated).toEqual({ lines: [], incomplete: true });
+    expect(
+      Object.keys(
+        JSON.parse(
+          readFileSync(join(burstDir, 'queued-runner-watch.json'), 'utf8'),
+        ) as Record<string, unknown>,
+      ),
+    ).toHaveLength(MAX_JOB_READS_PER_PASS + 2);
+
+    // Legacy cache entries without `status` are accepted as queued and invalidated on transition to in_progress.
+    const legacyDir = testTempDir('queued-runner-legacy-cache-');
+    writeFileSync(
+      join(legacyDir, 'queued-runner-watch.json'),
+      JSON.stringify({
+        '9701:1': {
+          at: NOW.getTime() - 5 * 60_000,
+          jobs: [
+            {
+              id: 97011,
+              name: 'Legacy job',
+              createdAt: '2026-12-18T06:00:00Z',
+              labels: ['missing-pool'],
+            },
+          ],
+        },
+      }),
+    );
+    let legacyJobCalls = 0;
+    const legacyRun = (status: 'queued' | 'in_progress') =>
+      queuedRunnerWatch({
+        run: (_, args) => {
+          const endpoint = args[1]!;
+          if (endpoint.startsWith(`repos/${REPO}/actions/runs?status=queued`)) {
+            return ok(
+              status === 'queued'
+                ? {
+                    total_count: 1,
+                    workflow_runs: [
+                      recordedRun({ id: 9701, status: 'queued' }),
+                    ],
+                  }
+                : EMPTY_RUNS,
+            );
+          }
+          if (
+            endpoint.startsWith(`repos/${REPO}/actions/runs?status=in_progress`)
+          ) {
+            return ok(
+              status === 'in_progress'
+                ? {
+                    total_count: 1,
+                    workflow_runs: [
+                      recordedRun({ id: 9701, status: 'in_progress' }),
+                    ],
+                  }
+                : EMPTY_RUNS,
+            );
+          }
+          if (endpoint === `repos/${REPO}/actions/runners?per_page=100`)
+            return ok({ total_count: 0, runners: [] });
+          if (endpoint.includes('/jobs?')) {
+            legacyJobCalls++;
+            return ok({ total_count: 0, jobs: [] });
+          }
+          throw new Error(`unexpected call: ${endpoint}`);
+        },
+        repo: REPO,
+        now: NOW,
+        stateDir: legacyDir,
+      });
+    // Still queued -> hits legacy cache without reading jobs.
+    expect(legacyRun('queued').lines).toHaveLength(1);
+    expect(legacyJobCalls).toBe(0);
+    // Moves to in_progress -> invalidates legacy queued entry and re-reads jobs immediately.
+    expect(legacyRun('in_progress')).toEqual({ lines: [], incomplete: false });
+    expect(legacyJobCalls).toBe(1);
+
+    // Fresh in_progress rerun supersedes an older queued entry for the same run ID in one pass.
+    const rerunCalls: string[] = [];
+    const rerunResult = queuedRunnerWatch({
+      run: (_, args) => {
+        const endpoint = args[1]!;
+        rerunCalls.push(endpoint);
+        if (endpoint === QUEUED_RUNS) {
+          return ok({
+            total_count: 1,
+            workflow_runs: [
+              recordedRun({
+                id: 9801,
+                status: 'queued',
+                run_attempt: 1,
+                created_at: '2026-12-18T05:00:00Z',
+                run_started_at: '2026-12-18T05:00:00Z',
+              }),
+            ],
+          });
+        }
+        if (endpoint === IN_PROGRESS_RUNS) {
+          return ok({
+            total_count: 1,
+            workflow_runs: [
+              recordedRun({
+                id: 9801,
+                status: 'in_progress',
+                run_attempt: 2,
+                created_at: '2026-12-18T05:00:00Z',
+                run_started_at: '2026-12-18T07:45:00Z',
+              }),
+            ],
+          });
+        }
+        throw new Error(`unexpected call: ${endpoint}`);
+      },
+      repo: REPO,
+      now: NOW,
+    });
+    expect(rerunResult).toEqual({ lines: [], incomplete: false });
+    expect(rerunCalls).toEqual([QUEUED_RUNS, IN_PROGRESS_RUNS]);
   });
 });
