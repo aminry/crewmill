@@ -1,8 +1,10 @@
 // When the temp folders a test file makes are removed (scripts/testing/temp-dir.ts).
 // The first tests run under the real setup file and read, in a later test,
 // what an earlier one left, so they depend on the file's order.
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, join, relative } from 'node:path';
 import {
   afterEach,
   beforeAll,
@@ -168,5 +170,40 @@ describe('a file of many tests', () => {
     expect(() => createTempDirs().fileTempDir('unregistered-')).toThrow(
       'temp-dir-setup.ts',
     );
+  });
+});
+
+describe('the setup file', () => {
+  // Vitest warns at import of an entry point it deprecated (`vitest/suite` in
+  // 4.1), and a later major may drop it. Every test file loads the setup file,
+  // so the warning would print once per file of every run.
+  test('loads without a Vitest deprecation warning', () => {
+    const root = join(import.meta.dirname, '../../..');
+    const vitest = dirname(
+      createRequire(import.meta.url).resolve('vitest/package.json'),
+    );
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TMPDIR: testTempDir('temp-dir-setup-run-'),
+    };
+    delete env.FACTORY_CONTRACT;
+    // This file, with every test skipped: the setup files still load. The
+    // default reporter prints a file's standard error even when it passes.
+    const run = spawnSync(
+      process.execPath,
+      [
+        join(vitest, 'vitest.mjs'),
+        'run',
+        '--reporter=default',
+        '--project=factory',
+        relative(root, import.meta.filename),
+        '--testNamePattern=no such test',
+      ],
+      { cwd: root, env, encoding: 'utf8' },
+    );
+    const output = run.stdout + run.stderr;
+    expect(run.status, output).toBe(0);
+    expect(output).toContain('skipped');
+    expect(output).not.toMatch(/"vitest\/[\w-]+" is deprecated/);
   });
 });
