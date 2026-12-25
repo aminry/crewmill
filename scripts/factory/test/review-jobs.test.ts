@@ -304,7 +304,7 @@ test('recycle/install.sh on a standalone installation needs the provider CLI on 
   const without = run();
   expect(without.status).toBe(1);
   expect(without.stderr).toContain(
-    'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy)',
+    'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy, gemini)',
   );
   stub(bin, 'claude', 'exit 0');
   const on = run();
