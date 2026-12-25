@@ -52,6 +52,10 @@ crewmill fleet-watchdog [--write]  cancel and re-run Crewmill CI runs stuck queu
 crewmill fleet                 the spot fleet's controller, a minute of passes (FACTORY_FLEET=off|dry|on; fleet/install.sh)
 crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull request to an open issue, which its Fixes: issue N line then closes when it lands)
 crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
+crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice
+crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted
+crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
+crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
@@ -267,6 +271,12 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
+While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
+When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
+A new head that fails again is told again, and a delivery that fails is tried on the next pass.
+A pull request of this project with no live builder as its owner goes to the lead once per head as `ACTION contract-red-unowned`; one of another project is left to that project's pass (`pr-contract-notices.json`).
+Only checked fields reach the notice: the context, a log name of the runs' own shape, a contract test file with a bounded, printable name, and a reason cut to one printable line.
+The task check-in counts such a head as its owner's next step rather than a wait: its wake names the failed suites, and a seat's second session does not take it for a pull request waiting to land.
 For a product draft targeting the default branch, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict and has no Draft checks run for that head.
 It reports the conflict paths it can verify and asks the builder to merge the base, resolve the conflicts and push, with a reminder to re-measure affected caps or shard weights.
 GitHub can start Draft checks after the conflict is resolved.
@@ -756,6 +766,7 @@ Otherwise (for example, `no-task` was added just before merge on an older releas
 The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
 
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
+It also closes a bundle once its members are closed, and a goal once its filed tasks are closed (see "Close a goal" under [Goal mode](#goal-mode-crewmill-goal)).
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
 It reads the issue again first, closes at most 10 a pass, and writes at most once every 30 minutes.
 Stop every write with `touch ~/.local/share/crewmill/close-tasks.off`; remove the file to resume.
@@ -778,6 +789,99 @@ The next collect reads the answer.
 `close-tasks` runs its writing pass at most every 30 minutes, so remove `close-tasks.last` there to run one at once.
 
 Bug and flaky issues have no criteria to prove: the pull request that fixes one carries a `Fixes: issue N` line, and `crewmill landed` closes it when Mergify merges the pull request.
+
+## Goal mode (`crewmill goal`)
+
+Goal mode lets the owner describe an outcome and have the lead plan it in a reviewed design pull request before any builder starts ([the plan](../../docs/plans/easy-setup-and-runtimes.md#goal-mode)).
+The steps are: open the goal, plan it in a design pull request, check the plan, review it, have the owner approve its exact head, file its tasks, and close the goal when its last task closes.
+
+`crewmill goal "<outcome>"` (one quoted argument) or `crewmill goal --from <file>` opens one issue labelled `goal` in the project's repository through the task store, and sends the lead a `GOAL:` message with its link.
+The issue holds the outcome, how the goal is planned and the task block's format.
+It has no role label, so the dispatcher never starts a builder on it.
+Its body starts with a marker made from the outcome, so a second run for the same outcome finds the open goal and tells the lead again instead of opening another; a run that opened the goal but could not tell the lead exits 1 and is run again.
+Only the owner's shell or the roster's current lead session opens a goal; another session is refused and is told to send the outcome to the lead.
+From the lead's own session it opens the goal and sends nothing.
+
+The lead writes the plan as `docs/plans/<slug>.md`, with `Refs: issue <goal>` in the design pull request's body, and ends the plan with one task block:
+
+````markdown
+```crewmill-tasks
+version: 1
+tasks:
+  - key: read-model
+    title: Read the settings through one module
+    role: backend
+    size: M
+    acceptance:
+      - Every settings read goes through the module.
+  - key: settings-page
+    title: Show the settings on one page
+    role: frontend
+    size: S
+    depends: [read-model]
+    acceptance:
+      - The page lists every setting with its source.
+```
+````
+
+[`goal/tasks.schema.json`](goal/tasks.schema.json) is its schema: per task a key, a title, a builder role without its label prefix, one or more acceptance lines, the keys it depends on and a size of `S`, `M` or `L`, at most 50 tasks.
+The block may also name a `wave` and an `epic`, without their label prefixes, which every filed issue carries.
+Beyond the schema, keys are unique, each `depends` key names another task of the block, the dependencies have no cycle, and each role is the label of one of the project's builder seats.
+A block shown inside another fence (as above) is an example, not the plan.
+A plan over 256 KiB is not read, and a message that quotes the plan writes each control character as a `\u` escape.
+
+`crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
+It posts the `Crewmill goal plan` commit status on that head.
+A plan too large to read counts as a plan and fails, a body may name at most 10 issues on `Refs:` lines, and a pull request whose head moved while it was read gets no status and is checked again.
+A plan with an error fails it, with the first error's line in the description and a link to that line, and prints every error as `<file>:<line>: <message>`.
+A valid plan passes it with the estimated cost: the task count times the median finished task's cost from `task-costs.json`, or `cost unknown` while fewer than `task.costSamples` finished tasks have a known cost.
+The lead runs it after each push, since a status belongs to one head; `--dry-run` prints the status without posting it, and `crewmill goal check <plan.md>` checks a local file and posts nothing.
+A project's own CI cannot run this check, since the median is the installation's.
+
+The factory's own CI runs the same checks on its `docs/plans/*.md` (`node scripts/factory/goal/check-plan.ts --if-present docs/plans/*.md`), where a plan written before goal mode has no block and passes.
+
+### Approve a goal (`crewmill goal approve`)
+
+`crewmill goal approve <goal> [--design <pr>] [--dry-run]` approves the goal's design pull request at its current head.
+Without `--design` it takes the one open or merged pull request, among the 300 most recently updated, whose body names the goal on a `Refs:` line, and refuses when there is none or more than one.
+Only the factory's own pull requests count, here and with `--design`: opened by the login `gh` is signed in as, from a branch of the repository itself; a fork's or another account's is refused, since its plan would become the work builders do.
+It reads the design at its head again, with the same checks as `crewmill goal check`, rather than trusting the status, since anyone with write access can post one; a plan with an error is not approved.
+A merged design is read at its head, so the owner can approve before or after it lands.
+
+- **From the owner's shell** (no session identity) the command is the approval.
+- **From the current lead session** it opens an ask for the owner, `ask:goal-<goal>-<first 12 of the head>`, linked to the goal issue and the pull request, with the head, the task count and the estimate in its question.
+  The owner answers it on the dashboard; the lead runs the command again, and it records the approval only when the owner answered `1` (approve) with a verified passkey.
+  An answer the desk relayed is not the owner's own and approves nothing; nor does another answer, a withdrawn ask or one still open.
+- Any other session is refused and is told to ask the lead.
+
+The approval is a comment on the goal issue that names the pull request and the full head, and ends with a `crewmill-goal-approval` marker that `crewmill goal file` reads.
+Only comments posted with the factory's own login (the one `gh` is signed in as, read with `gh api user`) count; GitHub's author association cannot say so, since that login is a `MEMBER`, not the `OWNER`, of a repository an organization owns.
+A push to the design afterwards is a new head that needs a new approval, and from the lead a new ask.
+Every session runs with the owner's login, so the record is the guard, not a permission: an owner who wants a hard guard approves from their own shell.
+
+### File a goal's tasks (`crewmill goal file`)
+
+`crewmill goal file <goal>` shows the issues the approved head files, one line per task with its labels and the tasks it waits for, and files nothing.
+`crewmill goal file <goal> --yes` files them.
+Only the owner's shell or the current lead session runs it.
+
+- It refuses a goal with no approval, and a design whose head is no longer the one the newest approval names.
+- Each task becomes one issue under the goal (a GitHub sub-issue), with the task's title, its acceptance criteria, the labels `role:<role>` and `size:<size>`, the block's `wave` (else the first of `task.startWaves`, else of `task.waveOrder`) and its `epic`, each with the project's label prefixes.
+  It notes a wave that `task.startWaves` does not list, since no builder starts on such an issue.
+- Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those is closed as completed.
+- Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
+  Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
+  A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
+- Once every task is filed, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
+  A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.
+
+The filed issues are task issues like any other: the backlog collector reads their labels and dependencies, and the dispatcher starts builders on them.
+
+### Close a goal
+
+The backlog collector observes every open goal issue, outside the backlog (`goal: true`, `backlog: false`), so no builder takes it.
+`crewmill close-tasks` closes a goal once the collector has seen every issue under it closed: it reads the goal again and closes it as completed only when its newest filed record is for its newest approved head and every issue the record names and every sub-issue is closed, however each was closed.
+A pass with no such goal makes no GitHub call.
 
 ## Main push CI rollback
 
@@ -1024,16 +1128,17 @@ Everything it knows is in the installation home:
 | `sessions/<id>/inbox/`               | Messages waiting for the next turn, one file each.                                                                                                                                                                                  |
 | `sessions/<id>/turns/<n>/`           | A turn's messages, its prompt, and the CLI's stream-json output and standard error.                                                                                                                                                 |
 | `sessions/<id>/mcp.json`             | The role's MCP servers, written before each turn.                                                                                                                                                                                   |
-| `workspaces/<id>.json`, `worktrees/` | Workspaces: a local folder, or a worktree added with `git worktree add -b <branch>`.                                                                                                                                                |
+| `workspaces/<id>.json`, `worktrees/` | Workspaces: a local folder, or a worktree added with `git worktree add -b <branch>` in `worktrees/<slug>`.                                                                                                                          |
 | `runtime-roles.json`                 | Each role's MCP servers, allowed and denied tools and turn limit (`turnMinutes`, default 240), a `default` entry, and `maxTurns` (default 4).                                                                                       |
 
-- `start` writes the record and the first prompt; `send` adds a message with `queue`, `steer` or `interrupt`; `resume` adds a prompt (or "Continue where you left off.") and clears `failed`.
+- `start` writes the record and the first prompt, in an open workspace, a folder, or a new local workspace on a folder, and with `waitSeconds` waits for the first turn to end; `send` adds a message with `queue` (the default), `steer` or `interrupt`; `resume` queues its prompt and clears `failed` and `held`; `wait` returns once no turn runs, starts or waits (an archived or held session counts as done), and fails at its timeout; `describe` names a write for a dry run.
 - The supervisor (`supervisor.ts`, run by `supervisor-main.ts`) starts a turn when a session has waiting messages and no turn runs, with `steer` and `interrupt` messages first, up to `maxTurns` turns at once, giving a free slot to the session whose oldest message has waited longest.
 - A Claude Code turn is `claude -p --output-format stream-json --verbose` with `--session-id` on the first turn and `--resume` after it, the entry's `--model`, `--effort` and `--permission-mode`, `--strict-mcp-config --mcp-config <mcp.json>`, the role's `--allowed-tools` and `--disallowed-tools`, and the prompt on standard input.
 - A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
 - A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds, for the processes SIGTERM reached too when the CLI itself has exited; the interrupt goes in the next turn.
 - A turn that ends without a result (the Mac stopped) hands its messages back to the inbox once, with a note that they may repeat; a turn that fails marks the session `failed` with the CLI's error.
 - A turn that cannot start (no CLI, no folder, an entry the adapter refuses) puts its messages back in the inbox and holds the session's turns (`held`, status `failed`) until `resume`.
+- A turn's cost is what the provider session's reported total (`total_cost_usd`, which counts every earlier turn after `--resume`) grew by since the last result, so a turn stopped by a signal is counted in the next turn's cost and nothing twice.
 - A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
 - `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays, with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
 - `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.

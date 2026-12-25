@@ -446,7 +446,13 @@ export class Supervisor {
       outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
     else if (result) outcome = result.isError ? 'failed' : 'completed';
     else outcome = 'lost';
-    const costUsd = result?.costUsd ?? 0;
+    // The CLI reports its session's total; a turn costs what the total grew by
+    // since the last result, which also counts a stopped turn's cost (it has no
+    // result of its own). A total that went down started again: all of it is new.
+    const before = record.providerCostUsd ?? 0;
+    const total = result?.sessionCostUsd;
+    const costUsd =
+      total === undefined ? 0 : total >= before ? total - before : total;
 
     let error: string | undefined;
     let handedBack = 0;
@@ -493,6 +499,7 @@ export class Supervisor {
           started: current.provider.started || reading.sawInit,
         },
         costUsd: current.costUsd + costUsd,
+        ...(total === undefined ? {} : { providerCostUsd: total }),
         lastTurn: {
           n: turn.n,
           outcome,

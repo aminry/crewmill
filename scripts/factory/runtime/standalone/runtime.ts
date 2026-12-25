@@ -10,7 +10,9 @@ import type { Runner } from '../../runner.ts';
 import {
   RuntimeError,
   type AgentRuntime,
+  type DescribedOperation,
   type Delivery,
+  type NewLocalWorkspace,
   type ListScope,
   type LogMessage,
   type LogsOptions,
@@ -143,8 +145,16 @@ export function createStandaloneRuntime(
   };
 
   const placeWorkspace = (
-    workspace: string,
+    workspace: string | NewLocalWorkspace,
   ): { cwd: string; workspaceId?: string } => {
+    if (typeof workspace !== 'string') {
+      // A new local workspace on the folder, opened with the session.
+      const record = workspaces.create({
+        isolation: 'local',
+        path: workspace.folder,
+      });
+      return { cwd: record.cwd, workspaceId: record.id };
+    }
     if (/^ws-[0-9a-f]{12}$/.test(workspace)) {
       const record = workspaces.read(workspace);
       if (record.archivedAt) refuse(`workspace ${workspace} is archived`);
@@ -156,6 +166,84 @@ export function createStandaloneRuntime(
       refuse(`${workspace} is not a folder`);
     // The real path, as workspace folders are kept, so a session in one is found by its folder.
     return { cwd: realpathSync(workspace) };
+  };
+
+  /** Everything `start` refuses, checked before it writes anything (a dry run's `describe` too). */
+  const checkStart = (spec: SessionSpec) => {
+    const adapter = adapters[spec.entry.provider];
+    if (!adapter)
+      throw new RuntimeError(
+        `the standalone runtime has no ${spec.entry.provider} adapter yet`,
+        { reason: 'not-implemented' },
+      );
+    const refusal = adapter.entryRefusal(spec.entry);
+    if (refusal) refuse(refusal);
+    if (!spec.role) refuse('a session needs a role');
+    if (!spec.prompt.trim()) refuse('a session needs a first prompt');
+    const labels: Record<string, string> = {};
+    for (const [key, value] of Object.entries(spec.labels ?? {})) {
+      if (!LABEL_KEY.test(key)) refuse(`invalid label ${JSON.stringify(key)}`);
+      labels[key] = singleLine(value, `label ${key}`);
+    }
+    const sessionEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(spec.env ?? {})) {
+      if (value === undefined) continue;
+      if (!ENV_NAME.test(name))
+        refuse(`invalid environment variable ${JSON.stringify(name)}`);
+      sessionEnv[name] = value;
+    }
+    if (
+      spec.waitSeconds !== undefined &&
+      (!Number.isInteger(spec.waitSeconds) || spec.waitSeconds <= 0)
+    )
+      refuse('invalid waitSeconds');
+    if (typeof spec.workspace !== 'string') {
+      const { folder } = spec.workspace;
+      if (
+        !isAbsolute(folder) ||
+        !existsSync(folder) ||
+        !statSync(folder).isDirectory()
+      )
+        refuse(`a new local workspace needs an absolute folder: ${folder}`);
+    } else if (/^ws-[0-9a-f]{12}$/.test(spec.workspace)) {
+      if (workspaces.read(spec.workspace).archivedAt)
+        refuse(`workspace ${spec.workspace} is archived`);
+    } else if (!isAbsolute(spec.workspace))
+      refuse('a session needs a standalone workspace ID or an absolute folder');
+    else if (
+      !existsSync(spec.workspace) ||
+      !statSync(spec.workspace).isDirectory()
+    )
+      refuse(`${spec.workspace} is not a folder`);
+    return { labels, sessionEnv };
+  };
+
+  /**
+   * Whether a session has no turn running, starting or waiting; an archived or
+   * held session counts as settled, as no turn runs for it until `resume`.
+   */
+  const settled = (record: SessionRecord) =>
+    record.status === 'archived' ||
+    // Held first: a turn that could not start hands its messages back and holds.
+    !!record.held ||
+    (!record.turn &&
+      !sessions.inbox(record.id).length &&
+      // A turn the supervisor has claimed messages for but not yet recorded.
+      !sessions.turnMessages(record.id, record.turns + 1).length);
+
+  /** Wait for the session's turns to end; a RuntimeError when they have not by the timeout. */
+  const waitFor = (id: string, timeoutSeconds: number) => {
+    if (!Number.isInteger(timeoutSeconds) || timeoutSeconds <= 0)
+      refuse('invalid timeout for wait');
+    const deadline = Date.now() + timeoutSeconds * 1000;
+    for (;;) {
+      if (settled(session(id))) return;
+      if (Date.now() >= deadline)
+        throw new RuntimeError(
+          `session ${id} still has a turn running or waiting after ${timeoutSeconds} s`,
+        );
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250);
+    }
   };
 
   return {
@@ -182,29 +270,7 @@ export function createStandaloneRuntime(
     },
 
     start(spec: SessionSpec): StartedSession {
-      const adapter = adapters[spec.entry.provider];
-      if (!adapter)
-        throw new RuntimeError(
-          `the standalone runtime has no ${spec.entry.provider} adapter yet`,
-          { reason: 'not-implemented' },
-        );
-      const refusal = adapter.entryRefusal(spec.entry);
-      if (refusal) refuse(refusal);
-      if (!spec.role) refuse('a session needs a role');
-      if (!spec.prompt.trim()) refuse('a session needs a first prompt');
-      const labels: Record<string, string> = {};
-      for (const [key, value] of Object.entries(spec.labels ?? {})) {
-        if (!LABEL_KEY.test(key))
-          refuse(`invalid label ${JSON.stringify(key)}`);
-        labels[key] = singleLine(value, `label ${key}`);
-      }
-      const sessionEnv: Record<string, string> = {};
-      for (const [name, value] of Object.entries(spec.env ?? {})) {
-        if (value === undefined) continue;
-        if (!ENV_NAME.test(name))
-          refuse(`invalid environment variable ${JSON.stringify(name)}`);
-        sessionEnv[name] = value;
-      }
+      const { labels, sessionEnv } = checkStart(spec);
       const place = placeWorkspace(spec.workspace);
       const at = now().toISOString();
       const record: SessionRecord = {
@@ -231,6 +297,7 @@ export function createStandaloneRuntime(
         record.id,
         `started: role ${record.role}, ${providerName(record)}, in ${record.cwd}`,
       );
+      if (spec.waitSeconds !== undefined) waitFor(record.id, spec.waitSeconds);
       return {
         id: record.id,
         ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
@@ -257,9 +324,11 @@ export function createStandaloneRuntime(
       });
     },
 
-    send(id: string, message: string, behavior?: SendBehavior): Delivery {
-      // Omitted, a message waits for the running turn to end.
-      behavior ??= 'queue';
+    send(
+      id: string,
+      message: string,
+      behavior: SendBehavior = 'queue',
+    ): Delivery {
       if (!BEHAVIORS.includes(behavior))
         refuse(`unknown send behavior ${JSON.stringify(behavior)}`);
       if (!message.trim()) refuse('a message needs text');
@@ -359,13 +428,16 @@ export function createStandaloneRuntime(
       settleArchivedWorkspace(sessions, workspaces, id);
     },
 
-    resume(id: string, prompt?: string): void {
-      const record = live(id);
-      if (prompt !== undefined && !prompt.trim())
-        refuse('a resume prompt needs text');
-      if (prompt !== undefined) sessions.enqueue(record.id, prompt, 'queue');
-      else if (!record.turn && !sessions.inbox(record.id).length)
-        sessions.enqueue(record.id, 'Continue where you left off.', 'queue');
+    resume(id: string, prompt: string): Delivery {
+      if (!prompt.trim()) refuse('a resume prompt needs text');
+      let record: SessionRecord;
+      try {
+        record = live(id);
+      } catch (error) {
+        return { delivered: false, error: (error as Error).message };
+      }
+      // Queued behind any running turn, as a message after a usage limit is.
+      sessions.enqueue(record.id, prompt, 'queue');
       if (record.status === 'failed' || record.held)
         sessions.update(id, (current) => {
           const next: SessionRecord = {
@@ -377,6 +449,38 @@ export function createStandaloneRuntime(
           return next;
         });
       sessions.log(id, 'resumed');
+      return { delivered: true };
+    },
+
+    wait(id: string, timeoutSeconds: number): void {
+      waitFor(id, timeoutSeconds);
+    },
+
+    describe(operation: DescribedOperation): string {
+      switch (operation.kind) {
+        case 'start': {
+          const { spec } = operation;
+          checkStart(spec);
+          const where =
+            typeof spec.workspace === 'string'
+              ? spec.workspace
+              : `a new local workspace on ${spec.workspace.folder}`;
+          const provider =
+            spec.entry.model === undefined
+              ? spec.entry.provider
+              : `${spec.entry.provider}/${spec.entry.model}`;
+          // The prompt is long and fixed: a dry run names it.
+          return `standalone start: role ${spec.role}, ${provider}, in ${where}, <fixed prompt>`;
+        }
+        case 'workspace.create': {
+          const { spec } = operation;
+          return spec.isolation === 'local'
+            ? `standalone workspace: local on ${spec.path}`
+            : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
+        }
+        case 'workspace.archive':
+          return `standalone workspace archive ${operation.id} (git worktree remove when clean)`;
+      }
     },
 
     workspace: {

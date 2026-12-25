@@ -49,6 +49,11 @@ test('agents/install.sh on loads a kept-alive supervisor from the app, and off r
   expect(text).toContain(`<string>${supervisor}</string>`);
   expect(text).toContain('<key>KeepAlive</key><true/>');
   expect(text).toContain(`<key>FACTORY_HOME</key><string>${home}</string>`);
+  // Every launchd agent names the product checkout beside the app, as the
+  // project contract suites check.
+  expect(text).toContain(
+    `<key>FACTORY_PRODUCT_DIR</key><string>${home}/product</string>`,
+  );
   expect(text).toContain(
     `<key>StandardOutPath</key><string>${home}/agents.log</string>`,
   );

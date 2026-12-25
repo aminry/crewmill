@@ -1,7 +1,10 @@
 // The task check-in's diagnosis (issue 3, rule 6): the wake an idle session
 // gets names each pull request's mover state and the step it asks of it.
-import { describe, expect, test } from 'vitest';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test, vi } from 'vitest';
 import {
+  contractStep,
   diagnosePulls,
   keptPools,
   ownerStep,
@@ -9,6 +12,11 @@ import {
   wakeMessage,
   type PullDiagnosis,
 } from '../check-in-diagnosis.ts';
+import {
+  CONTRACT_RUNS_STATE,
+  CONTRACT_RUNS_SWITCH,
+  emptyContractState,
+} from '../contract-runs.ts';
 import { factoryPaths } from '../log.ts';
 import type { PoolWait } from '../runner-pools.ts';
 import { parseCostBook } from '../task-runner.ts';
@@ -116,6 +124,133 @@ describe('the wake', () => {
     ).toContain(
       '#4007 (draft, head d69d133, in-review for 1m). In the current',
     );
+  });
+});
+
+describe('a red contract run (issue 190)', () => {
+  const factoryPull = {
+    repo: FACTORY.repo,
+    number: 190,
+    head: HEAD,
+    draft: false,
+  };
+  const contracts = (subject: string) => {
+    const state = emptyContractState();
+    state.heads[HEAD] = {
+      subject,
+      pairs: '{}',
+      contexts: ['Contract: project 1', 'Contract: project 2'],
+      results: {
+        'Contract: project 1': { state: 'passed', at: '2026-12-24T09:00:00Z' },
+        'Contract: project 2': {
+          state: 'failed',
+          at: '2026-12-24T09:00:00Z',
+          reason: 'the contract tests failed',
+        },
+      },
+      at: '2026-12-24T09:00:00Z',
+    };
+    return { home: '/factory-home', state };
+  };
+
+  test("on a factory pull request's current head is its owner's next step in the wake", () => {
+    const paths = factoryPaths({
+      FACTORY_HOME: testTempDir('check-in-contract-'),
+    });
+    const facts = diagnosePulls(
+      {
+        paths,
+        run: () => {
+          throw new Error('no runs are read');
+        },
+        limits: { defaultMin: 30, byLabel: {} },
+        readRuns: false,
+        contracts: contracts('pr:190'),
+      },
+      [factoryPull],
+      NOW,
+    );
+    expect(facts).toEqual([
+      { pull: factoryPull, contractRed: ['Contract: project 2'] },
+    ]);
+    expect(wakeMessage(SESSION, '190', facts, NOW)).toContain(
+      `factory #190 (ready, head d69d133, contract-red): ${contractStep(['Contract: project 2'])}.`,
+    );
+    expect(contractStep(['Contract: project 2'])).toBe(
+      'its contract runs failed on this head (Contract: project 2): read the log the contract notice named, fix the cause and push',
+    );
+  });
+
+  test("is read from the home of the installation's factory project while its contract runs are on", () => {
+    const root = testTempDir('check-in-installation-');
+    const factoryHome = join(root, 'projects', 'factory');
+    mkdirSync(factoryHome, { recursive: true });
+    writeFileSync(
+      join(root, 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          { id: 'other', repo: 'example/other', home: 'other', enabled: true },
+          {
+            id: 'factory',
+            repo: FACTORY.repo,
+            home: 'projects/factory',
+            enabled: true,
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(factoryHome, CONTRACT_RUNS_STATE),
+      JSON.stringify(contracts('pr:190').state),
+    );
+    vi.stubEnv('FACTORY_INSTALLATION_HOME', root);
+    try {
+      const paths = factoryPaths({ FACTORY_HOME: join(root, 'other') });
+      const read = () =>
+        diagnosePulls(
+          {
+            paths,
+            run: () => {
+              throw new Error('no runs are read');
+            },
+            limits: { defaultMin: 30, byLabel: {} },
+            readRuns: false,
+          },
+          [factoryPull],
+          NOW,
+        );
+      // Switched off, the results are no fact.
+      expect(read()).toEqual([{ pull: factoryPull }]);
+      writeFileSync(join(factoryHome, CONTRACT_RUNS_SWITCH), '');
+      expect(read()).toEqual([
+        { pull: factoryPull, contractRed: ['Contract: project 2'] },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("is no fact for another pull request's record or a product pull request", () => {
+    const paths = factoryPaths({
+      FACTORY_HOME: testTempDir('check-in-contract-'),
+    });
+    const read = (state: ReturnType<typeof contracts>) =>
+      diagnosePulls(
+        {
+          paths,
+          run: () => {
+            throw new Error('no runs are read');
+          },
+          limits: { defaultMin: 30, byLabel: {} },
+          readRuns: false,
+          contracts: state,
+        },
+        [factoryPull, { ...factoryPull, repo: PRODUCT_REPO }],
+        NOW,
+      );
+    expect(read(contracts('pr:7')).every((one) => !one.contractRed)).toBe(true);
+    expect(read(contracts('pr:190'))[1]!.contractRed).toBeUndefined();
   });
 });
 

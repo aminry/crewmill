@@ -1,5 +1,6 @@
 // `crewmill close-tasks`: the one place the factory writes to a task issue
-// (lead fb98935d). It closes the open issue of a task that is `done` only when
+// (lead fb98935d). It closes a bundle whose members are all closed, a goal
+// whose filed tasks are all closed (goal/close.ts), and the open issue of a task that is `done` only when
 // landed pull requests name every criterion, and a green nightly ran on a main
 // holding the landing that completed them: the landing run defers some proof
 // to the nightly (`product.nightlyDeferredJobs`, G5). Dry unless
@@ -19,6 +20,12 @@ import {
   MAX_BUNDLE_MEMBERS,
   openBundleMembers,
 } from './bundles.ts';
+import {
+  closableGoals,
+  goalClosing,
+  goalClosingComment,
+} from './goal/close.ts';
+import { factoryLogin } from './goal/records.ts';
 import { taskStore, type TaskStore } from './task-store/index.ts';
 
 /** Most issues closed in one pass, and the least time between writing passes. */
@@ -184,7 +191,9 @@ export function closeTasks(options: {
       issue.fields.bundle_total <= MAX_BUNDLE_MEMBERS &&
       openBundleMembers(state, issue.id).length === 0,
   );
-  if (!found.length && !bundles.length) return { lines, failed };
+  const goals = closableGoals(state);
+  if (!found.length && !bundles.length && !goals.length)
+    return { lines, failed };
   const limited = rateProblem(run);
   if (limited) {
     say(limited);
@@ -216,6 +225,36 @@ export function closeTasks(options: {
     } catch {
       failed = true;
       say(`bundle #${bundle.id} left: closing it failed`);
+    }
+  }
+  let login: string | undefined;
+  for (const goal of goals) {
+    if (closed >= CLOSES_PER_PASS) break;
+    try {
+      login ??= factoryLogin(run);
+    } catch {
+      failed = true;
+      say('goals left: the GitHub login could not be read');
+      break;
+    }
+    const closing = goalClosing(store, goal.id, login);
+    if (!closing.close) {
+      if (closing.failed) failed = true;
+      say(`goal #${goal.id} left: ${closing.why}`);
+      continue;
+    }
+    closed++;
+    const refs = closing.issues.map((id) => `#${id}`).join(', ');
+    if (!write) {
+      say(`goal #${goal.id} would close: ${refs}`);
+      continue;
+    }
+    try {
+      store.close(goal.id, 'completed', goalClosingComment(closing.issues));
+      say(`goal #${goal.id} closed: ${refs}`);
+    } catch {
+      failed = true;
+      say(`goal #${goal.id} left: closing it failed`);
     }
   }
   if (!found.length) return { lines, failed };

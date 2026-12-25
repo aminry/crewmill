@@ -55,14 +55,8 @@ const fail = (message: string): never => {
   throw new RuntimeError(message, { reason: 'invalid-shape' });
 };
 
-/** A folder name for a worktree: the branch, made safe, and a short unique suffix. */
-export function worktreeFolderName(branch: string, id: string): string {
-  const safe = branch
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^[-.]+|[-.]+$/g, '')
-    .slice(0, 60);
-  return `${safe || 'worktree'}-${id.slice(3, 9)}`;
-}
+/** A worktree folder's name, as the factory's slugs are. */
+const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** Where the runtime adds its worktrees: `<home>/worktrees`. */
 export const worktreeRoot = (home: string): string => join(home, 'worktrees');
@@ -167,17 +161,21 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
           createdAt: now().toISOString(),
         });
       }
-      if (spec.isolation !== 'worktree')
-        fail(`unknown workspace isolation ${JSON.stringify(spec.isolation)}`);
-      const branch = spec.branch ?? '';
+      const isolation: unknown = (spec as { isolation: unknown }).isolation;
+      if (isolation !== 'worktree')
+        fail(`unknown workspace isolation ${JSON.stringify(isolation)}`);
+      const { branch, base, slug } = spec;
       if (!branch || branch.startsWith('-'))
         fail('a worktree workspace needs a new branch name');
       git(path, ['check-ref-format', '--branch', branch]);
-      const base = spec.base ?? 'HEAD';
-      if (base.startsWith('-')) fail(`invalid base ${JSON.stringify(base)}`);
+      if (!base || base.startsWith('-'))
+        fail(`invalid base ${JSON.stringify(base)}`);
+      if (!SLUG.test(slug ?? ''))
+        fail(`invalid worktree folder name ${JSON.stringify(slug)}`);
       const repository = git(path, ['rev-parse', '--show-toplevel']).trim();
       mkdirSync(worktrees, { recursive: true, mode: 0o700 });
-      const cwd = join(worktrees, worktreeFolderName(branch, id));
+      // The slug keeps the folder inside worktrees/; git refuses a non-empty one there, as it does a branch name taken.
+      const cwd = join(worktrees, slug);
       // A new branch from the base; git refuses a branch name already taken.
       git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
       return save({

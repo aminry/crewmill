@@ -38,6 +38,11 @@ import { writePrivate } from './seat-state.ts';
 import { handoffRefs } from './task-runner.ts';
 import { fixedIssueLines } from '../train/fixed-issues.ts';
 import { ownerRecovery } from './pr-owner-recovery.ts';
+import {
+  CONTRACT_NOTICES,
+  contractNotices,
+  type Contracts,
+} from './contract-notices.ts';
 import type { Paths } from './log.ts';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
@@ -261,6 +266,11 @@ interface Deps {
   checkRequest?: CheckRequestSettings | null;
   /** Tell the lead; true once the message was delivered. */
   notifyLead?: (message: string) => boolean;
+  /**
+   * The installation's contract results for the factory's pull requests
+   * (contract-notices.ts), or null while the contract runs are off here.
+   */
+  contracts?: Contracts | null;
 }
 
 function readDeliveries(file: string): Record<string, Delivery> {
@@ -1010,6 +1020,9 @@ export function prCheckNotices(deps: Deps): boolean {
             (branchCounts.get(pull.headRefName) ?? 0) + 1,
           );
       }
+      // The pull requests whose owner marker repair waits for a later pass:
+      // their stale marker names no owner to tell.
+      const deferred = new Set<number>();
       for (const pull of pulls) {
         if (!pull.foreignHead && recover) {
           const recovered = recover(config.repo, {
@@ -1018,7 +1031,10 @@ export function prCheckNotices(deps: Deps): boolean {
             branch: pull.headRefName,
             head: pull.headRefOid,
           });
-          if (recovered.kind === 'defer') continue;
+          if (recovered.kind === 'defer') {
+            deferred.add(pull.number);
+            continue;
+          }
           if (recovered.kind === 'repaired') {
             pull.body = recovered.pull.body;
             pull.updatedAt = recovered.pull.updated_at ?? pull.updatedAt;
@@ -1406,6 +1422,45 @@ export function prCheckNotices(deps: Deps): boolean {
           }
         }
       }
+      // The contract runs' results on each factory head, from the
+      // installation's own state (issue 190).
+      if (config.repo === FACTORY.repo && deps.contracts)
+        try {
+          const told = contractNotices({
+            contracts: deps.contracts,
+            // A deferred repair is tried again on the next pass, and its
+            // notice with it, so the repaired owner hears rather than the lead.
+            pulls: pulls.filter(({ number }) => !deferred.has(number)),
+            stateFile: join(dirname(deps.stateFile), CONTRACT_NOTICES),
+            ownerOf: (pull) => {
+              const owner = checkOwner(
+                deps,
+                config.repo,
+                pull.headRefName,
+                pull,
+              );
+              return owner && deps.owners.has(owner) ? owner : null;
+            },
+            ours: (pull) => {
+              const project = ownerProjectOf(pull.body);
+              // The factory's own project answers for a pull request that
+              // names none.
+              return project === null
+                ? sharedRepository()
+                : namesTeam(project, PROJECT.team);
+            },
+            asleep: (owner) => deps.sleepers?.has(owner) === true,
+            notify: deps.notify,
+            notifyLead: deps.notifyLead,
+            out: deps.out,
+          });
+          if (!told) ok = false;
+        } catch (error) {
+          ok = false;
+          deps.out(
+            `pr-check-notices: ${config.repo}: could not tell of the contract runs: ${failureReason(error)}`,
+          );
+        }
     } catch (error) {
       ok = false;
       deps.out(`pr-check-notices: ${config.repo}: ${failureReason(error)}`);

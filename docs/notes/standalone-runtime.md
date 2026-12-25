@@ -9,7 +9,8 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
   Check a role's isolation by reading that event in the turn's `output.jsonl`, not only the argument list.
 - `--session-id <uuid>` fixes the provider's session ID on the first turn, so the record holds it before the CLI answers; `--resume` of an ID the CLI never recorded fails with "No conversation found", so a turn resumes only once an `init` event was seen.
 - Claude Code runs its Bash tool in a process group of its own, so a signal to the CLI's group alone does not reach a running tool; the supervisor signals every process below the CLI as well.
-- The `result` event's `total_cost_usd` is that turn's cost; a turn stopped by a signal has no `result`, so its cost is not counted until cost moves to tokens times the price table.
+- The `result` event's `total_cost_usd` is the provider session's cost so far, not the turn's: after `--resume` it counts every earlier turn, a turn stopped by a signal (which has no `result`) included.
+  A turn's cost is what that total grew by since the last result, so a stopped turn's cost shows up in the next turn's, and summing the totals counts it twice.
 
 ## Reviews on it
 

@@ -20,7 +20,11 @@ import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
-import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
+import {
+  RuntimeError,
+  type AgentRuntime,
+  type WorkspaceSpec,
+} from '../runtime/runtime.ts';
 import {
   claudeAdapter,
   claudeTurnArgs,
@@ -71,15 +75,19 @@ if (resume && !known) {
   out({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: id, total_cost_usd: 0, errors: ['No conversation found with session ID: ' + id] });
   process.exit(1);
 }
-fs.writeFileSync(process.env.FAKE_STATE + '/' + id, '');
+// The session's cost so far, as the CLI reports it: every turn adds its own,
+// a turn later stopped by a signal included.
+const costs = { FAIL: 0.002 };
+const spent = (known ? Number(fs.readFileSync(process.env.FAKE_STATE + '/' + id, 'utf8')) || 0 : 0) + (prompt.includes('FAIL') ? costs.FAIL : 0.01);
+fs.writeFileSync(process.env.FAKE_STATE + '/' + id, String(spent));
 const servers = Object.keys((mcp && mcp.mcpServers) || {});
 if (!args.includes('--strict-mcp-config')) servers.push('operator-user-server');
 out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: servers.map((name) => ({ name, status: 'connected' })) });
 out({ type: 'assistant', message: { content: [{ type: 'text', text: 'echo: ' + prompt }] } });
-const finish = () => { out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: 0.01, result: 'done' }); process.exit(0); };
+const finish = () => { out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: spent, result: 'done' }); process.exit(0); };
 if (prompt.includes('CRASH')) process.exit(3);
 if (prompt.includes('FAIL')) {
-  out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: 0.002, result: 'API Error: overloaded' });
+  out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: spent, result: 'API Error: overloaded' });
   process.exit(1);
 }
 if (prompt.includes('TOOL')) {
@@ -212,10 +220,10 @@ describe('the standalone runtime', () => {
       env: { ROLE_VAR: 'yes' },
       prompt: 'first task',
       title: 'Builder one',
-    }).id;
+    }).id!;
     // The record says `starting`; the listing says what the factory reads:
     // its first prompt waits for a turn, so it is running.
-    expect(t.store.read(id!).status).toBe('starting');
+    expect(t.store.read(id).status).toBe('starting');
     expect(t.runtime().list()).toMatchObject([
       { id, status: 'running', labels: { team: 'crew', role: 'builder' } },
     ]);
@@ -296,6 +304,156 @@ describe('the standalone runtime', () => {
     expect(t.lines).toEqual([]);
   });
 
+  test('the interface’s start on a new local workspace, default send, resume, wait and describe', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    // `wait` blocks its process, as a factory command's does: the supervisor
+    // runs beside it as the launchd agent would, from its own entry point.
+    const supervisor = spawn(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        new URL('../runtime/standalone/supervisor-main.ts', import.meta.url)
+          .pathname,
+      ],
+      {
+        env: {
+          ...t.env,
+          PATH: `${join(t.root, 'bin')}:${process.env.PATH}`,
+          FACTORY_HOME: t.home,
+        },
+        stdio: 'ignore',
+      },
+    );
+    const stopped = new Promise((resolve) => supervisor.once('exit', resolve));
+    try {
+      const started = runtime.start({
+        role: 'builder',
+        entry,
+        workspace: { folder: t.work },
+        prompt: 'hello',
+        waitSeconds: 20,
+      });
+      // waitSeconds: the first turn has ended by the time start returns.
+      expect(t.store.read(started.id!)).toMatchObject({
+        status: 'idle',
+        cwd: t.work,
+        workspaceId: started.workspaceId,
+      });
+      expect(runtime.workspace.list()).toEqual([
+        { id: started.workspaceId, cwd: t.work, isolation: 'local' },
+      ]);
+      // No behavior is a queued message.
+      expect(runtime.send(started.id!, 'SLOW next')).toEqual({
+        delivered: true,
+      });
+      runtime.wait(started.id!, 20);
+      expect(t.store.read(started.id!)).toMatchObject({
+        status: 'idle',
+        turns: 2,
+      });
+      runtime.send(started.id!, 'SLEEP', 'queue');
+      expect(() => runtime.wait(started.id!, 1)).toThrow(/still has a turn/);
+      runtime.archive(started.id!, { force: true });
+      expect(runtime.resume(started.id!, 'again')).toMatchObject({
+        delivered: false,
+        error: expect.stringMatching(/archived/),
+      });
+      expect(() => runtime.wait(started.id!, 0)).toThrow(/invalid timeout/);
+      // The supervisor stops the archived session's turn before it goes.
+      const deadline = Date.now() + 20_000;
+      while (t.store.read(started.id!).turn && Date.now() < deadline)
+        await sleep(50);
+      expect(t.store.read(started.id!).turn).toBeUndefined();
+      // The local workspace opened with the session goes with it; its folder stays.
+      expect(runtime.workspace.list()).toEqual([]);
+      expect(existsSync(t.work)).toBe(true);
+    } finally {
+      supervisor.kill('SIGTERM');
+      await stopped;
+    }
+    expect(
+      runtime.describe({
+        kind: 'start',
+        spec: {
+          role: 'lead',
+          entry,
+          workspace: { folder: t.work },
+          prompt: 'long',
+        },
+      }),
+    ).toBe(
+      `standalone start: role lead, claude/claude-opus-5-5, in a new local workspace on ${t.work}, <fixed prompt>`,
+    );
+    // A dry run refuses what the start itself would.
+    for (const spec of [
+      { entry: { provider: 'codex' } },
+      { workspace: 'relative' },
+      { workspace: { folder: join(t.root, 'missing') } },
+      { waitSeconds: 0 },
+    ])
+      expect(() =>
+        runtime.describe({
+          kind: 'start',
+          spec: {
+            role: 'lead',
+            entry,
+            workspace: t.work,
+            prompt: 'p',
+            ...spec,
+          },
+        }),
+      ).toThrow(RuntimeError);
+    expect(() =>
+      runtime.start({
+        role: 'lead',
+        entry,
+        workspace: t.work,
+        prompt: 'p',
+        waitSeconds: 1.5,
+      }),
+    ).toThrow(/invalid waitSeconds/);
+    expect(
+      runtime.describe({
+        kind: 'workspace.create',
+        spec: {
+          isolation: 'worktree',
+          path: '/repo',
+          branch: 'b',
+          base: 'origin/main',
+          slug: 's',
+        },
+      }),
+    ).toBe(
+      'git worktree add -b b -- <home>/worktrees/s origin/main (in the repository of /repo)',
+    );
+    expect(runtime.describe({ kind: 'workspace.archive', id: 'ws-1' })).toMatch(
+      /archive ws-1/,
+    );
+  });
+
+  test('wait does not take a turn the supervisor has claimed but not yet recorded for one that ended', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    expect(() => runtime.wait(id, 1)).toThrow(/still has a turn/);
+    // As startTurn does, between taking the messages and naming the turn.
+    t.store.claim(id, 1);
+    expect(t.store.inbox(id)).toEqual([]);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(() => runtime.wait(id, 1)).toThrow(/still has a turn/);
+    // A held session counts as settled though its messages wait: no turn runs until resume.
+    t.store.unclaim(id, 1);
+    t.store.update(id, (record) => ({ ...record, turns: 1, held: 'no CLI' }));
+    runtime.wait(id, 1);
+  });
+
   test('a supervisor runs on a home with no session yet, and picks up the first one', async () => {
     const t = setup();
     const controller = new AbortController();
@@ -307,7 +465,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'hello',
-    }).id;
+    }).id!;
     const deadline = Date.now() + 20_000;
     while (t.store.read(id).status !== 'idle' && Date.now() < deadline)
       await sleep(50);
@@ -324,7 +482,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLOW work',
-    }).id;
+    }).id!;
     const first = t.supervisor();
     await until(first, () => !!t.store.read(id).turn);
     const pid = t.store.read(id).turn!.pid;
@@ -346,7 +504,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLEEP on it',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
     const turn = t.store.read(id).turn!;
@@ -375,8 +533,14 @@ describe('the standalone runtime', () => {
       lastTurn: { n: 2, outcome: 'completed' },
     });
     expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
-      /turn 1 interrupted/,
+      /turn 1 interrupted, \$0\.0000/,
     );
+    // The CLI reports its session's total: the stopped turn's cost shows up in
+    // the next result, and nothing is counted twice.
+    const record = t.store.read(id);
+    expect(record.costUsd).toBeCloseTo(0.02, 10);
+    expect(record.providerCostUsd).toBeCloseTo(0.02, 10);
+    expect(record.lastTurn!.costUsd).toBeCloseTo(0.02, 10);
     expect(t.lines).toEqual([]);
   });
 
@@ -388,7 +552,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'STUBBORN',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
     const { pid } = t.store.read(id).turn!;
@@ -419,7 +583,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'TOOL',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
     const { pid } = t.store.read(id).turn!;
@@ -439,7 +603,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'hello',
-    }).id;
+    }).id!;
     // Another process now holds the recorded pid, as after a restart.
     const other = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
     try {
@@ -478,7 +642,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLOW start',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => !!t.store.read(id).turn);
     runtime.send(id, 'later one', 'queue');
@@ -509,7 +673,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLEEP long',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
     expect(t.store.read(id).turn!.deadline).toBe('2026-12-25T12:01:00.000Z');
@@ -548,13 +712,13 @@ describe('the standalone runtime', () => {
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'review',
-    }).id;
+    }).id!;
     const builder = runtime.start({
       role: 'builder',
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'build',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () =>
       [reviewer, builder].every((id) => t.store.read(id).status === 'idle'),
@@ -564,7 +728,7 @@ describe('the standalone runtime', () => {
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'quiet',
-    }).id;
+    }).id!;
     await until(supervisor, () => t.store.read(third).status === 'idle');
     const byPrompt = Object.fromEntries(
       t.readCalls().map((call) => [call.prompt, call]),
@@ -609,7 +773,7 @@ describe('the standalone runtime', () => {
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'hello',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'idle');
     expect(t.readCalls()[0]!.mcp).toEqual({ mcpServers: {} });
@@ -634,7 +798,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'keep me',
-    }).id;
+    }).id!;
     t.store.update(id, (record) => ({
       ...record,
       entry: { ...record.entry, thinking: 'huge' },
@@ -659,7 +823,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'first',
-    }).id;
+    }).id!;
     const broken = new Supervisor({
       home: t.home,
       env: t.env,
@@ -682,12 +846,12 @@ describe('the standalone runtime', () => {
     broken.tick();
     expect(t.store.turnNumbers(id)).toEqual([1]);
 
-    runtime.resume(id);
+    runtime.resume(id, 'go on');
     expect(t.store.read(id).held).toBeUndefined();
     const fixed = t.supervisor();
     await until(fixed, () => t.store.read(id).status === 'idle');
     expect(t.readCalls().map((call) => call.prompt)).toEqual([
-      'first\n\n---\n\nsecond',
+      'first\n\n---\n\nsecond\n\n---\n\ngo on',
     ]);
     expect(t.store.read(id).turns).toBe(2);
     expect(t.lines).toEqual([]);
@@ -701,7 +865,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'FAIL now',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'failed');
     expect(t.store.read(id)).toMatchObject({
@@ -726,7 +890,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'CRASH here',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'failed');
     const calls = t.readCalls();
@@ -745,9 +909,12 @@ describe('the standalone runtime', () => {
 
   test('a session the CLI never recorded starts again with --session-id', async () => {
     const t = setup();
-    const id = t
-      .runtime()
-      .start({ role: 'builder', entry, workspace: t.work, prompt: 'hello' }).id;
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
     // No turn has run: the provider session is not started, so even a restart uses --session-id.
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'idle');
@@ -760,7 +927,7 @@ describe('the standalone runtime', () => {
     const ids = ['x', 'y']
       .map(
         (role) =>
-          runtime.start({ role, entry, workspace: t.work, prompt: 'SLOW' }).id,
+          runtime.start({ role, entry, workspace: t.work, prompt: 'SLOW' }).id!,
       )
       .sort();
     // The session that sorts last by ID holds the older message.
@@ -787,13 +954,13 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLOW a',
-    }).id;
+    }).id!;
     const b = runtime.start({
       role: 'b',
       entry,
       workspace: t.work,
       prompt: 'SLOW b',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     supervisor.tick();
     const running = [a, b].filter((id) => t.store.read(id).turn);
@@ -811,7 +978,7 @@ describe('the standalone runtime', () => {
       entry,
       workspace: t.work,
       prompt: 'SLEEP',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
     expect(() => runtime.archive(id)).toThrow(/archive it with force/);
@@ -864,14 +1031,35 @@ describe('standalone workspaces', () => {
       isolation: 'worktree',
       path: repo,
       branch: 'task/clean',
+      base: 'main',
+      slug: 'task-clean',
       title: 'Clean',
     });
     const dirty = runtime.workspace.create({
       isolation: 'worktree',
       path: repo,
       branch: 'task/dirty',
+      base: 'main',
+      slug: 'task-dirty',
     });
-    expect(clean.cwd!.startsWith(join(t.home, 'worktrees'))).toBe(true);
+    expect(clean.cwd).toBe(join(t.home, 'worktrees', 'task-clean'));
+    expect(() =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        branch: 'task/other',
+        base: 'main',
+        slug: '../escape',
+      }),
+    ).toThrow(/invalid worktree folder name/);
+    expect(() =>
+      runtime.workspace.create({
+        isolation: 'worktree',
+        path: repo,
+        branch: 'task/nobase',
+        slug: 'nobase',
+      } as unknown as WorkspaceSpec),
+    ).toThrow(/invalid base/);
     expect(git('worktree', 'list')).toContain(clean.cwd);
     expect(git('branch', '--list', 'task/*')).toMatch(
       /task\/clean[\s\S]*task\/dirty/,
@@ -892,7 +1080,7 @@ describe('standalone workspaces', () => {
     expect(a.workspaceId).toBe(clean.id);
     const supervisor = t.supervisor();
     await until(supervisor, () =>
-      [a.id, b.id].every((id) => t.store.read(id).status === 'idle'),
+      [a.id, b.id].every((id) => t.store.read(id!).status === 'idle'),
     );
     expect(
       t
@@ -902,14 +1090,14 @@ describe('standalone workspaces', () => {
     ).toEqual([clean.cwd, dirty.cwd].sort());
 
     writeFileSync(join(dirty.cwd!, 'work.txt'), 'not committed\n');
-    runtime.archive(a.id);
-    runtime.archive(b.id);
+    runtime.archive(a.id!);
+    runtime.archive(b.id!);
     expect(existsSync(clean.cwd!)).toBe(false);
     expect(git('worktree', 'list')).not.toContain(clean.cwd);
     // The branch and its commits stay; only the folder goes.
     expect(git('branch', '--list', 'task/clean')).toContain('task/clean');
     expect(existsSync(join(dirty.cwd!, 'work.txt'))).toBe(true);
-    expect(t.store.read(b.id)).toMatchObject({
+    expect(t.store.read(b.id!)).toMatchObject({
       status: 'archived',
       workspaceKept: {
         path: dirty.cwd,
@@ -937,9 +1125,9 @@ describe('standalone workspaces', () => {
       '-m',
       'work',
     ]);
-    runtime.archive(b.id);
+    runtime.archive(b.id!);
     expect(existsSync(dirty.cwd!)).toBe(false);
-    expect(t.store.read(b.id).workspaceKept).toBeUndefined();
+    expect(t.store.read(b.id!).workspaceKept).toBeUndefined();
     expect(runtime.workspace.list()).toEqual([]);
   });
 
@@ -951,19 +1139,21 @@ describe('standalone workspaces', () => {
       isolation: 'worktree',
       path: repo,
       branch: 'task/shared',
+      base: 'main',
+      slug: 'task-shared',
     });
     const a = runtime.start({
       role: 'x',
       entry,
       workspace: shared.id!,
       prompt: 'a',
-    }).id;
+    }).id!;
     const b = runtime.start({
       role: 'y',
       entry,
       workspace: shared.id!,
       prompt: 'b',
-    }).id;
+    }).id!;
     // A session started on the worktree's folder itself, not its workspace ID.
     mkdirSync(join(shared.cwd!, 'sub'));
     const c = runtime.start({
@@ -971,7 +1161,7 @@ describe('standalone workspaces', () => {
       entry,
       workspace: join(shared.cwd!, 'sub'),
       prompt: 'c',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () =>
       [a, b, c].every((id) => t.store.read(id).status === 'idle'),
@@ -1001,13 +1191,15 @@ describe('standalone workspaces', () => {
       isolation: 'worktree',
       path: repo,
       branch: 'task/locked',
+      base: 'main',
+      slug: 'task-locked',
     });
     const id = runtime.start({
       role: 'x',
       entry,
       workspace: locked.id!,
       prompt: 'SLOW',
-    }).id;
+    }).id!;
     const supervisor = t.supervisor();
     await until(supervisor, () => !!t.store.read(id).turn);
     git('worktree', 'lock', locked.cwd!);
@@ -1139,7 +1331,7 @@ describe('the Claude Code adapter and the store', () => {
       texts: ['hi'],
       result: {
         isError: true,
-        costUsd: 0.5,
+        sessionCostUsd: 0.5,
         subtype: 'error_during_execution',
         errors: ['boom'],
       },
@@ -1217,6 +1409,28 @@ describe('the Claude Code adapter and the store', () => {
     expect(runtime.list()).toEqual([]);
   });
 
+  test('messages sent in the same millisecond keep their order', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'r',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'm0',
+    }).id!;
+    const frozen = createSessionStore({
+      home: t.home,
+      env: t.env,
+      // After the first message, and one millisecond for all the rest.
+      now: () => new Date('2099-01-01T00:00:00Z'),
+    });
+    const texts = Array.from({ length: 50 }, (_, n) => `m${n + 1}`);
+    for (const text of texts) frozen.enqueue(id, text, 'queue');
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'm0',
+      ...texts,
+    ]);
+  });
+
   test('records and messages are private files, and delivery puts steer and interrupt first', () => {
     const t = setup();
     const id = t.runtime().start({
@@ -1224,7 +1438,7 @@ describe('the Claude Code adapter and the store', () => {
       entry: { provider: 'claude' },
       workspace: t.work,
       prompt: 'one',
-    }).id;
+    }).id!;
     const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
     expect(mode(join(t.home, 'sessions', `${id}.json`))).toBe('600');
     expect(mode(join(t.home, 'sessions'))).toBe('700');

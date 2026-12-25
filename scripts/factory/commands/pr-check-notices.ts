@@ -11,6 +11,8 @@ export default {
     const { PROJECT } = await import('../project.ts');
     const { readRoster } = await import('../product.ts');
     const { prCheckNotices } = await import('../pr-check-notices.ts');
+    const { contractHome, readContracts } =
+      await import('../contract-notices.ts');
     const { budgetRulings } = await import('../budget-rulings.ts');
     const { tellLiveBuilder } = await import('../mergify-landed.ts');
     const { withLock } = await import('../lock.ts');
@@ -84,6 +86,7 @@ export default {
       const noticed = prCheckNotices({
         paths,
         run: realRunner,
+        contracts: readContracts(contractHome(paths)),
         stateFile: join(paths.root, 'pr-check-notices.json'),
         owners,
         sleepers,
