@@ -1152,7 +1152,7 @@ describe('github-settings setup step', () => {
     ).toEqual([{ name: 'FACTORY_MERGE_QUEUE', value: 'mergify' }]);
   });
 
-  test('wildcard ref patterns: excluded base does not count as covered, included wildcard is checked for conflicts', async () => {
+  test('wildcard ref patterns: FNM_PATHNAME (*, ?), globstar (**/) and slash bases', async () => {
     expect(matchesRefPattern('refs/heads/ma*', 'refs/heads/main', 'main')).toBe(
       true,
     );
@@ -1165,8 +1165,35 @@ describe('github-settings setup step', () => {
     expect(
       matchesRefPattern('refs/heads/[!m]ain', 'refs/heads/main', 'main'),
     ).toBe(false);
+    // FNM_PATHNAME: `*`, `?` and `[...]` do not cross `/`.
     expect(
       matchesRefPattern('refs/heads/*', 'refs/heads/release/v1', 'release/v1'),
+    ).toBe(false);
+    expect(matchesRefPattern('refs/heads/a?b', 'refs/heads/a/b', 'a/b')).toBe(
+      false,
+    );
+    expect(
+      matchesRefPattern('refs/heads/a[!x]b', 'refs/heads/a/b', 'a/b'),
+    ).toBe(false);
+    // Globstar `**/` matches zero or more path segments; trailing `**` matches anything.
+    expect(
+      matchesRefPattern('refs/heads/**/*', 'refs/heads/main', 'main'),
+    ).toBe(true);
+    expect(
+      matchesRefPattern(
+        'refs/heads/**/*',
+        'refs/heads/release/v1',
+        'release/v1',
+      ),
+    ).toBe(true);
+    expect(
+      matchesRefPattern('refs/heads/qa/**/*', 'refs/heads/qa/v1', 'qa/v1'),
+    ).toBe(true);
+    expect(
+      matchesRefPattern('refs/heads/qa/**/*', 'refs/heads/main', 'main'),
+    ).toBe(false);
+    expect(
+      matchesRefPattern('refs/heads/**', 'refs/heads/release/v1', 'release/v1'),
     ).toBe(true);
     expect(
       matchesRefPattern('refs/heads/release/*', 'refs/heads/main', 'main'),
@@ -1270,6 +1297,127 @@ describe('github-settings setup step', () => {
     );
     expect(wildcardUpdate.action).toBe('conflict');
     expect(wildcardUpdate.conflicts[0]?.rule).toBe('update');
+
+    // Case (d): `refs/heads/**/*` include with conflicting rules stops with conflict on main.
+    const globstarConflict = planRulesetMerge(
+      [
+        {
+          id: 33,
+          name: 'globstar-merge',
+          target: 'branch',
+          enforcement: 'active',
+          conditions: {
+            ref_name: { include: ['refs/heads/**/*'], exclude: [] },
+          },
+          rules: [
+            { type: 'update' },
+            {
+              type: 'pull_request',
+              parameters: { allowed_merge_methods: ['merge'] },
+            },
+          ],
+        },
+      ],
+      {
+        base: 'main',
+        mergeMethod: 'squash',
+        desiredChecks: [
+          { context: 'CI result', integration_id: GITHUB_ACTIONS_APP_ID },
+        ],
+      },
+    );
+    expect(globstarConflict.action).toBe('conflict');
+    expect(globstarConflict.conflicts.map((c) => c.rule)).toEqual([
+      'update',
+      'pull_request',
+    ]);
+
+    // Case (e): `refs/heads/**/*` in exclude excludes main -> not covered, must create.
+    const globstarExcluded = planRulesetMerge(
+      [
+        {
+          id: 34,
+          name: 'exclude-globstar',
+          target: 'branch',
+          enforcement: 'active',
+          conditions: {
+            ref_name: { include: ['~ALL'], exclude: ['refs/heads/**/*'] },
+          },
+          rules: [
+            { type: 'deletion' },
+            { type: 'non_fast_forward' },
+            {
+              type: 'pull_request',
+              parameters: { allowed_merge_methods: ['squash'] },
+            },
+            {
+              type: 'required_status_checks',
+              parameters: {
+                strict_required_status_checks_policy: false,
+                required_status_checks: [
+                  {
+                    context: 'CI result',
+                    integration_id: GITHUB_ACTIONS_APP_ID,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      {
+        base: 'main',
+        mergeMethod: 'squash',
+        desiredChecks: [
+          { context: 'CI result', integration_id: GITHUB_ACTIONS_APP_ID },
+        ],
+      },
+    );
+    expect(globstarExcluded.action).toBe('create');
+
+    // Case (f): default branch containing a slash (`release/v1`): `refs/heads/*` does NOT
+    // cover it under FNM_PATHNAME, so setup creates a dedicated ruleset instead of reporting ok.
+    const slashBase = planRulesetMerge(
+      [
+        {
+          id: 35,
+          name: 'top-level-only',
+          target: 'branch',
+          enforcement: 'active',
+          conditions: {
+            ref_name: { include: ['refs/heads/*'], exclude: [] },
+          },
+          rules: [
+            { type: 'deletion' },
+            { type: 'non_fast_forward' },
+            {
+              type: 'pull_request',
+              parameters: { allowed_merge_methods: ['squash'] },
+            },
+            {
+              type: 'required_status_checks',
+              parameters: {
+                strict_required_status_checks_policy: false,
+                required_status_checks: [
+                  {
+                    context: 'CI result',
+                    integration_id: GITHUB_ACTIONS_APP_ID,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+      {
+        base: 'release/v1',
+        mergeMethod: 'squash',
+        desiredChecks: [
+          { context: 'CI result', integration_id: GITHUB_ACTIONS_APP_ID },
+        ],
+      },
+    );
+    expect(slashBase.action).toBe('create');
   });
 
   test('setup and doctor agree on repository variables after setup with answers', async () => {
@@ -1334,7 +1482,7 @@ describe('github-settings setup step', () => {
     expect(h.out.join('\n')).toContain('FAILED project file:');
   });
 
-  test('write-time 403 stops with admin-permission diagnostic before creating labels', async () => {
+  test('write-time 403 stops with admin-permission diagnostic before creating labels, without misclassifying rate limits', async () => {
     const project = soloProject();
     const gh = createMockGitHub({
       repo: project.product.repo,
@@ -1353,6 +1501,69 @@ describe('github-settings setup step', () => {
     expect(gh.writes[0]?.method).toBe('PATCH');
     expect(h.err.join('\n')).toContain('requires admin permission');
     expect(h.err.join('\n')).toContain('HTTP 403');
+
+    const ghRateLimit = createMockGitHub({
+      repo: project.product.repo,
+      failEndpoints: {
+        'PATCH repos/acme/widgets': {
+          status: 403,
+          message: 'You have exceeded a secondary rate limit',
+        },
+      },
+    });
+    const hRate = stepHarness(ghRateLimit.run, { projectFile: project });
+    expect(await runSetup(hRate.deps, setupOptions({ yes: true }))).toBe(1);
+    expect(hRate.err.join('\n')).toContain('secondary rate limit');
+    expect(hRate.err.join('\n')).not.toContain('requires admin permission');
+  });
+
+  test('persists positional repo for doctor/resume and refuses a positional repo differing from a local checkout', async () => {
+    const projectYaml = `version: 1
+preset: solo
+product:
+  repo: acme/remote
+  base: main
+  queueChecks: [CI result]
+builderSeats:
+  - role: platform
+    slots: 1
+`;
+    const gh = createMockGitHub({ repo: 'acme/remote', projectYaml });
+    const h = stepHarness(gh.run, {});
+
+    // First setup with positional repo persists `repo` in setup-state.json.
+    expect(
+      await runSetup(
+        h.deps,
+        setupOptions({ yes: true, answers: { repo: 'acme/remote' } }),
+      ),
+    ).toBe(0);
+    expect(loadSetupState(h.home).answers.repo).toBe('acme/remote');
+
+    // Doctor and resumed setup (both with no positional repo) check acme/remote and pass.
+    gh.writes.length = 0;
+    const doc = stepHarness(gh.run, {}, h.home);
+    expect(await runDoctorSteps(doc.deps)).toBe(0);
+    expect(doc.out).toContain('  github-settings: ok');
+    const resumed = stepHarness(gh.run, {}, h.home);
+    expect(await runSetup(resumed.deps, setupOptions({ yes: true }))).toBe(0);
+    expect(gh.writes).toEqual([]);
+
+    // When a local checkout exists, a differing positional repo is refused with zero writes.
+    const ghLocal = createMockGitHub({ repo: 'acme/other' });
+    const hMismatch = stepHarness(ghLocal.run, {
+      checkout: process.env.FACTORY_PRODUCT_DIR!,
+    });
+    expect(
+      await runSetup(
+        hMismatch.deps,
+        setupOptions({ yes: true, answers: { repo: 'acme/other' } }),
+      ),
+    ).toBe(1);
+    expect(ghLocal.writes).toEqual([]);
+    expect(hMismatch.out.join('\n')).toContain(
+      'requested repository (acme/other) does not match local product checkout (acme/shop)',
+    );
   });
 
   test('stops before any writes when a non-branch ruleset already uses protect-<base>', async () => {

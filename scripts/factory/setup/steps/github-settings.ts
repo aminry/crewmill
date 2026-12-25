@@ -457,12 +457,12 @@ function diffVariables(
   return { missing, differing };
 }
 
-/**
- * Iterative (O(n*m), ReDoS-free) fnmatch matcher for GitHub ref_name patterns.
- * Supports `*` / `**` (matching any characters, including `/`, matching GitHub
- * ruleset fnmatch semantics), `?` (single character), `[...]` character classes
- * (with `!`/`^` negation and `a-z` ranges) and `\` literal escapes.
- */
+// Iterative (O(n*m), ReDoS-free) fnmatch matcher for GitHub ref_name patterns,
+// following Ruby `File.fnmatch` with `FNM_PATHNAME` semantics:
+// - `*`, `?` and `[...]` do not match `/`.
+// - `**/` at the start or after `/` matches zero or more path segments (`seg/`).
+// - `**` at the end (at start or after `/`) matches any remaining characters.
+// - `~DEFAULT_BRANCH` matches `refs/heads/<defaultBranch>`, and `~ALL` matches any ref.
 export function matchesRefPattern(
   pattern: string,
   ref: string,
@@ -473,6 +473,8 @@ export function matchesRefPattern(
   if (pattern === '~ALL') return true;
 
   type Token =
+    | { kind: 'globstarDir' }
+    | { kind: 'globstarAny' }
     | { kind: 'star' }
     | { kind: 'any' }
     | { kind: 'char'; value: string }
@@ -487,9 +489,20 @@ export function matchesRefPattern(
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
     if (ch === '*') {
-      // Collapse consecutive `*` (including `**`) into one wildcard token.
-      while (pattern[i + 1] === '*') i++;
-      tokens.push({ kind: 'star' });
+      const atSegmentStart = i === 0 || pattern[i - 1] === '/';
+      let end = i;
+      while (pattern[end + 1] === '*') end++;
+      const isDouble = end > i;
+      if (isDouble && atSegmentStart && pattern[end + 1] === '/') {
+        tokens.push({ kind: 'globstarDir' });
+        i = end + 1;
+      } else if (isDouble && atSegmentStart && end + 1 === pattern.length) {
+        tokens.push({ kind: 'globstarAny' });
+        i = end;
+      } else {
+        tokens.push({ kind: 'star' });
+        i = end;
+      }
     } else if (ch === '?') {
       tokens.push({ kind: 'any' });
     } else if (ch === '\\' && i + 1 < pattern.length) {
@@ -548,9 +561,10 @@ export function matchesRefPattern(
   prev[0] = 1;
 
   const charMatches = (token: Token, value: string): boolean => {
-    if (token.kind === 'any') return true;
+    if (token.kind === 'any') return value !== '/';
     if (token.kind === 'char') return token.value === value;
     if (token.kind === 'class') {
+      if (value === '/') return false;
       const code = value.charCodeAt(0);
       const hit =
         token.chars.has(value) ||
@@ -563,11 +577,29 @@ export function matchesRefPattern(
   for (let i = 0; i < m; i++) {
     const token = tokens[i]!;
     curr.fill(0);
-    if (token.kind === 'star') {
+    if (token.kind === 'globstarAny') {
       let seen = false;
       for (let j = 0; j <= n; j++) {
         if (prev[j]) seen = true;
         if (seen) curr[j] = 1;
+      }
+    } else if (token.kind === 'globstarDir') {
+      let seen = false;
+      for (let j = 0; j <= n; j++) {
+        if (prev[j]) {
+          seen = true;
+          curr[j] = 1;
+        }
+        if (seen && j > 0 && ref[j - 1] === '/') {
+          curr[j] = 1;
+        }
+      }
+    } else if (token.kind === 'star') {
+      let active = false;
+      for (let j = 0; j <= n; j++) {
+        if (j > 0 && ref[j - 1] === '/') active = false;
+        if (prev[j]) active = true;
+        if (active) curr[j] = 1;
       }
     } else {
       for (let j = 1; j <= n; j++) {
@@ -1259,12 +1291,20 @@ function inspectGithubSettings(
       try {
         const loaded = loadProjectFile(checkout, ownProjectRevision(checkout));
         if (
-          !requestedRepo ||
-          loaded.product.repo.toLowerCase() === requestedRepo.toLowerCase()
+          requestedRepo &&
+          loaded.product.repo.toLowerCase() !== requestedRepo.toLowerCase()
         ) {
-          config = loaded;
-          projectSource = 'checkout';
+          const error = `requested repository (${requestedRepo}) does not match local product checkout (${loaded.product.repo})`;
+          return {
+            facts: emptyFacts({
+              repo: requestedRepo,
+              projectError: error,
+            }),
+            lines: [`repository mismatch: ${error}`],
+          };
         }
+        config = loaded;
+        projectSource = 'checkout';
       } catch (error) {
         localError = (error as Error).message;
       }
@@ -1807,8 +1847,10 @@ export function createGithubSettingsStep(
           await context.perform(change);
         } catch (error) {
           const message = (error as Error).message;
+          const isRateLimit = /rate limit|abuse detection/i.test(message);
           if (
             change.kind === 'github' &&
+            !isRateLimit &&
             (/\bHTTP (?:401|403)\b/.test(message) ||
               /Must have admin rights|Resource not accessible/i.test(message))
           ) {

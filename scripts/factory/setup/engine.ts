@@ -3,7 +3,7 @@
 // verify only). The engine owns every effect: detect, plan and verify get a
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
@@ -16,15 +16,16 @@ import {
 // state-file.ts loads the project's settings (through log.ts), so it is
 // imported only by setup: the doctor must run when they do not load.
 import type { SetupState } from './state-file.ts';
-import type {
-  AnswerValue,
-  Answers,
-  Change,
-  Check,
-  Detected,
-  Question,
-  SetupContext,
-  SetupStep,
+import {
+  isAnswerValue,
+  type AnswerValue,
+  type Answers,
+  type Change,
+  type Check,
+  type Detected,
+  type Question,
+  type SetupContext,
+  type SetupStep,
 } from './step.ts';
 
 export interface SetupIo {
@@ -574,6 +575,11 @@ async function setupRun(
       );
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    if (
+      typeof options.answers.repo === 'string' &&
+      !answering.secretIds.has('repo')
+    )
+      state.answers.repo = options.answers.repo;
     answering.save();
   }
   if (options.planJson) {
@@ -600,9 +606,33 @@ function publicAnswers(answering: Answering) {
   );
 }
 
+/** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
+function readDoctorAnswers(home: string): Answers | undefined {
+  if (!home) return undefined;
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(home, 'setup-state.json'), 'utf8'),
+    ) as { version?: unknown; answers?: unknown } | null;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw.version === 1 &&
+      raw.answers &&
+      typeof raw.answers === 'object' &&
+      !Array.isArray(raw.answers) &&
+      isAnswerValue(raw.answers)
+    )
+      return raw.answers as Answers;
+  } catch {
+    // Missing or unreadable setup state: doctor continues without stored answers.
+  }
+  return undefined;
+}
+
 /** `crewmill doctor`: every step's detect and verify, and nothing else. */
 export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
   const { io } = deps;
+  const storedAnswers = readDoctorAnswers(deps.home);
   const failed: string[] = [];
   for (const step of deps.steps) {
     io.out(`${step.id}: ${step.title}`);
@@ -611,7 +641,7 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
-        readContext(deps, `${step.id} detect`),
+        readContext(deps, `${step.id} detect`, storedAnswers),
       );
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
@@ -620,7 +650,9 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     }
     try {
       checks.push(
-        ...(await step.verify(readContext(deps, `${step.id} verify`))),
+        ...(await step.verify(
+          readContext(deps, `${step.id} verify`, storedAnswers),
+        )),
       );
     } catch (error) {
       checks.push(thrown(`${step.id} verify`, error));
