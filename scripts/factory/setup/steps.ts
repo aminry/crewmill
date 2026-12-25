@@ -4,8 +4,10 @@
 // that is already set up, so it stays after the steps that set one up.
 import type { SetupStep } from './step.ts';
 import { accountsStep } from './steps/accounts.ts';
+import { firstWorkStep } from './steps/first-work.ts';
 import { githubSettingsStep } from './steps/github-settings.ts';
 import { jobsStep } from './steps/jobs.ts';
+import { leadStep } from './steps/lead.ts';
 import { prerequisitesStep } from './steps/prerequisites.ts';
 import { projectFileStep } from './steps/project-file.ts';
 import { projectStep } from './steps/project.ts';
@@ -20,5 +22,7 @@ export const SETUP_STEPS: readonly SetupStep[] = [
   projectFileStep as SetupStep,
   githubSettingsStep as SetupStep,
   jobsStep as SetupStep,
+  leadStep as SetupStep,
+  firstWorkStep as SetupStep,
   stateStep as SetupStep,
 ];

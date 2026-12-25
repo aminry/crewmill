@@ -18,7 +18,7 @@ Either way, nothing is deleted when a project leaves: its home and event log sta
 
 - A repository you can read with the GitHub CLI (`gh auth status`), with an initial commit.
 - The factory installed on this Mac, so `crewmill` exists, and for a separate installation a checkout of the factory whose `install.sh` you run (the command finds it).
-- To seat a project's first Lead, use the owner shell and a Paseo session with that project's team label.
+- To seat a project's first Lead, use the owner shell and a Paseo session with that project's team label, or let `crewmill --project <id> setup --only lead` start and seat one.
 
 ## Join an installation
 
@@ -44,6 +44,7 @@ The parts run in this order, and a part that is done is left alone, so a command
    The command keeps an existing project Lead when no replacement is requested.
    Use `--skip seat` to register the project before its Lead session is ready.
    For a new project with no legacy program, initialize its private seat state once with `crewmill --project <id> seat init` before recycling runs (existing seat state is never overwritten).
+   `crewmill --project <id> setup --only lead` does both: it initializes a missing seat state, keeps a seated Lead, seats a Lead session that already runs, or starts one through the runtime (`crewmill seat launch lead --model <route>`) and seats it.
    The project's reviewers and builders are seated afterwards, from its own sessions, with `crewmill --project <id> seat assign g5|g6 <session>` and the roster job.
 
 Give each project of one installation its own `project.team` in `.factory/project.yml`, or the session cap cannot tell their builders apart; `crewmill project each -- true` says so.
@@ -64,7 +65,7 @@ The parts are `settings` as above, then:
 - `install`: `FACTORY_INSTALLATION=<name> install.sh`, which makes the home, the jobs, `crewmill-<name>` and `crewmill-task-<name>`.
 - `dashboard`: the dashboard installer, with the next free ports from `crewmill installations`.
 
-The separate installation has its own desk: start its Lead session in the Paseo workspace the new `crewmill-<name>` commands use, then run `crewmill-<name> seat assign lead <session>` and `crewmill-<name> seat init`.
+The separate installation has its own desk: run `crewmill-<name> setup --only lead`, which initializes its seat state and starts and seats its Lead session, or start that session by hand in the Paseo workspace the new `crewmill-<name>` commands use and run `crewmill-<name> seat assign lead <session>` and `crewmill-<name> seat init`.
 
 ## Leave out a part, or check one
 
