@@ -12,7 +12,11 @@
 // Interactive collection reads only. The released tick also reports the
 // private-fork security fallback from the same open PR metadata.
 import { closesPartial } from '../closing-keywords.ts';
-import { productQueueEngine } from '../merge-queue/index.ts';
+import {
+  collectedQueueEntry,
+  productQueueEngine,
+  type QueueSnapshot,
+} from '../merge-queue/index.ts';
 import { checkRequestFacts, type RequestedChecks } from '../check-request.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import {
@@ -1422,6 +1426,25 @@ const trainOf = (branch: string, number: number) =>
     ? `q${number}`
     : /^train\/(\d+)$/.exec(branch)?.[1];
 
+/**
+ * An open pull request's `queueEntry` field from the pass's read of the queue:
+ * none written when that read failed, so the last reading stays, and null
+ * (none recorded) when the engine has no queue read or the pull request is
+ * not on the base the queue serves.
+ */
+function queueEntryField(
+  read: QueueSnapshot | undefined,
+  pull: Pick<ListedPull, 'number' | 'baseRefName'>,
+): { queueEntry?: string | null } {
+  if (read && !read.ok) return {};
+  return {
+    queueEntry:
+      read && pull.baseRefName === PRODUCT.base
+        ? collectedQueueEntry(read.entries, pull.number)
+        : null,
+  };
+}
+
 /** GitHub's REST pull request, as far as the member rule reads it. */
 interface RestPull extends QueuePull {
   user?: unknown;
@@ -1500,6 +1523,14 @@ function collectGithub(
     ...issuesClosedBy(body, REPO).map((issue) => `issue:${issue}`),
   ]);
 
+  // An engine whose pull request fields do not show the queue (`github`) is
+  // read once, after the list, as the merge job reads it, so every reader of
+  // the state sees a pull request in the queue (`queueEntry`).
+  const queueRead = productQueueEngine(run).readQueue?.();
+  if (queueRead && !queueRead.ok)
+    console.error(
+      `github collector: ${queueRead.error}; queue entries keep their last reading`,
+    );
   const observations: Observation[] = [];
   const openNow = new Set(pulls.map((pull) => pull.number));
 
@@ -2196,6 +2227,7 @@ function collectGithub(
         branch: branchForEvent(pull.headRefName),
         foreign_head: pull.foreignHead,
         train: train ?? null,
+        ...queueEntryField(queueRead, pull),
         blockHead: null,
         blockMain: null,
         blockResult: null,

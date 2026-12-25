@@ -163,7 +163,12 @@ function pullSignals(subject: SubjectState) {
       JSON.stringify(fields.reviewCarry ?? null),
     ].join(' '),
     checks: fields.ci,
-    queue: [fields.train, trackedPullLabels(fields.labels)].join(' '),
+    // GitHub's queue shows in no label: the collector's read of it does.
+    queue: [
+      fields.train,
+      trackedPullLabels(fields.labels),
+      fields.queueEntry === 'none' ? undefined : fields.queueEntry,
+    ].join(' '),
     landing: ['closed', 'landed'].includes(subject.state ?? '')
       ? subject.state
       : undefined,
