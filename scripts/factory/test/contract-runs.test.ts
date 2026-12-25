@@ -18,6 +18,7 @@ import {
   contractPlan,
   contractProblem,
   contractRuns,
+  firstFailingTest,
   emptyContractState,
   FORK_READS_PER_PASS,
   FORK_TRACK_LIMIT,
@@ -157,6 +158,8 @@ interface World {
   pace?: PaceSample[];
   /** How `pnpm typecheck:contract` exits; 0 by default. */
   typeCode?: number;
+  /** What `pnpm test:contract` prints, in place of its default line. */
+  testOutput?: string;
 }
 let world: World;
 let factoryRef = '';
@@ -270,7 +273,7 @@ const run: Runner = (command, args, options) => {
     (world.testedAt ??= []).push(Date.now());
     return {
       code: world.testCode,
-      stdout: `${SECRET_NAME} test output`,
+      stdout: world.testOutput ?? `${SECRET_NAME} test output`,
       stderr: '',
     };
   }
@@ -558,6 +561,60 @@ describe('a pass', () => {
     world.calls = [];
     pass();
     expect(testRuns()).toEqual([]);
+  });
+
+  test('a failed suite keeps the first test Vitest reported failing, for the contract notices', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.testCode = 1;
+    world.testOutput = [
+      ' RUN  v4.1.9 /scratch/factory',
+      ' ❯ |contract| scripts/factory/contract/hooks.test.ts (3 tests | 2 failed) 4ms',
+      '',
+      ' FAIL  |contract| scripts/factory/contract/hooks.test.ts > hooks > runs the hook',
+      'AssertionError: expected 1 to be 2',
+      ' FAIL  |contract| scripts/factory/contract/hooks.test.ts > hooks > runs it again',
+    ].join('\n');
+    pass();
+    expect(
+      readContractState(root).heads[HEAD]!.results['Contract: project 1'],
+    ).toMatchObject({
+      state: 'failed',
+      reason: 'the contract tests failed',
+      test: 'scripts/factory/contract/hooks.test.ts > hooks > runs the hook',
+    });
+  });
+
+  test('the first failing test is a contract test file and a bounded, printable name, or nothing', () => {
+    const fail = (rest: string) => ` FAIL  |contract| ${rest}`;
+    // A file that failed to load is named alone, and colour codes go.
+    expect(
+      firstFailingTest(
+        fail(
+          'scripts/factory/contract/a.test.ts [ scripts/factory/contract/a.test.ts ]',
+        ),
+      ),
+    ).toBe('scripts/factory/contract/a.test.ts');
+    expect(
+      firstFailingTest(
+        '\x1b[31m FAIL  \x1b[39m|contract| scripts/factory/contract/c.test.ts > c',
+      ),
+    ).toBe('scripts/factory/contract/c.test.ts > c');
+    // Only a contract test file, never one outside it or with `..`.
+    expect(firstFailingTest(fail('docs/x.test.ts > x'))).toBeUndefined();
+    expect(
+      firstFailingTest(fail('scripts/factory/contract/../../x.test.ts > x')),
+    ).toBeUndefined();
+    // A name with a control character is left out; a long one is cut.
+    expect(
+      firstFailingTest(fail('scripts/factory/contract/d.test.ts > d\u0007e')),
+    ).toBe('scripts/factory/contract/d.test.ts');
+    expect(
+      firstFailingTest(
+        fail(`scripts/factory/contract/e.test.ts > ${'n'.repeat(400)}`),
+      ),
+    ).toBe(`scripts/factory/contract/e.test.ts > ${'n'.repeat(157)}...`);
+    expect(firstFailingTest('all passed')).toBeUndefined();
   });
 
   /** 30 samples in a row, each slice taking `slowdown` times its CPU time. */

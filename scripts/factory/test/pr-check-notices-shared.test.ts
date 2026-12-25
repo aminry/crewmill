@@ -14,6 +14,8 @@ import {
   failureReason,
   prCheckNotices,
 } from '../pr-check-notices.ts';
+import type { Contracts } from '../contract-notices.ts';
+import { emptyContractState } from '../contract-runs.ts';
 import { FACTORY, FACTORY_CI } from '../project.ts';
 import type { Runner } from '../runner.ts';
 
@@ -92,6 +94,10 @@ function fixture() {
     onList: (): void => undefined,
     /** Called as a pull request's runs are read. */
     onRuns: (n: number): void => void n,
+    /** The installation's contract results, while its contract runs are on. */
+    contracts: null as Contracts | null,
+    /** The body of the pull requests beside #64. */
+    otherBody: `<!-- factory-owner: ${owner} -->`,
   };
   writes.fail = false;
   const headOf = (n: number) =>
@@ -115,7 +121,8 @@ function fixture() {
       draft: true,
       mergeable: true,
       title: 'A draft',
-      body: `<!-- factory-owner: ${owner} -->`,
+      body:
+        n === number ? `<!-- factory-owner: ${owner} -->` : github.otherBody,
       labels: [],
       base: {
         sha: 'b'.repeat(40),
@@ -188,6 +195,7 @@ function fixture() {
       },
       out: (line) => output.push(line),
       checkRequest: null,
+      contracts: github.contracts,
     });
   const saved = (key = subject) =>
     (JSON.parse(readFileSync(stateFile, 'utf8')) as Record<string, object>)[
@@ -453,4 +461,52 @@ test('a reason is one bounded printable line, withheld when it looks like a secr
   expect(
     failureReason(new Error(`token=${'ghp_'}${'A1'.repeat(15)} rejected`)),
   ).toBe('the error is withheld, since it looks like it holds a GitHub token');
+});
+
+test('a red contract run on a head tells its owner once beside the check notice, and the lead for a pull request with no live owner (issue 190)', () => {
+  const { github, notices, output, tick, told } = fixture();
+  const other = 65;
+  github.others = [other];
+  // The second pull request's owner is no session of this project.
+  github.otherBody =
+    '<!-- factory-owner: 00000000-0000-4000-8000-000000000000 -->';
+  const state = emptyContractState();
+  const red = (n: number, at: string) => {
+    state.heads[at] = {
+      subject: `pr:${n}`,
+      pairs: '{}',
+      contexts: ['Contract: project 1'],
+      results: {
+        'Contract: project 1': {
+          state: 'failed',
+          at: '2026-12-25T10:00:00Z',
+          reason: 'the contract tests failed',
+          test: 'scripts/factory/contract/hooks.test.ts > hooks > runs',
+          log: `${at.slice(0, 12)}-p1-abcdef.log`,
+        },
+      },
+      at: '2026-12-25T10:00:00Z',
+    };
+  };
+  red(number, head);
+  const otherHead = other.toString(16).padStart(40, 'e');
+  red(other, otherHead);
+  github.contracts = { home: '/factory-home', state };
+  expect(tick()).toBe(true);
+  expect(output).toEqual([]);
+  expect(notices).toEqual([
+    green,
+    `Contract runs red for ${subject} at ${head}: Contract: project 1: the contract tests failed, first failing test scripts/factory/contract/hooks.test.ts > hooks > runs, log /factory-home/contract-runs/${head.slice(0, 12)}-p1-abcdef.log. The merge job does not land this head until every contract suite passes on it: read the log, fix the cause and push; a new head runs again. https://github.com/${FACTORY.repo}/pull/${number}`,
+  ]);
+  expect(told).toEqual([
+    expect.stringMatching(
+      new RegExp(
+        `^ACTION contract-red-unowned: ${FACTORY.repo}#${other} at eeeeeeee has no live builder session as its owner`,
+      ),
+    ),
+  ]);
+  // The next pass tells nobody again.
+  expect(tick()).toBe(true);
+  expect(notices).toHaveLength(2);
+  expect(told).toHaveLength(1);
 });

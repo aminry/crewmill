@@ -73,6 +73,12 @@ import {
   type BuilderRole,
 } from './builders.ts';
 import { factoryWait, sessionWait } from './second-session.ts';
+import {
+  contractFailures,
+  contractHome,
+  readContracts,
+  type Contracts,
+} from './contract-notices.ts';
 import { queueGateFailures } from './auto-queue.ts';
 import {
   GATES,
@@ -3976,8 +3982,22 @@ function waitingSession(
   } catch {
     return null;
   }
+  let contracts: Contracts | null = null;
+  try {
+    contracts = readContracts(contractHome(deps.paths));
+  } catch {
+    // Unread: a contract run's result is no fact here.
+  }
   const why = sessionWait(
-    { run: deps.run, subjects: state.subjects, reviews, gateFailures },
+    {
+      run: deps.run,
+      subjects: state.subjects,
+      reviews,
+      gateFailures,
+      contractRed: (number, head) =>
+        contracts !== null &&
+        contractFailures(contracts.state, number, head).length > 0,
+    },
     pulls,
     agent.id,
     slot,

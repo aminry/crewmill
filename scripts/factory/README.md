@@ -271,6 +271,12 @@ The reason is the factory's own words for the kind of difference the gate names,
 A refusal whose reviewer has since approved the head itself is left out.
 The note is best effort: the carry check is read once, when the notice goes out, so a check the gate finishes after CI turns green is not in that notice and no second notice follows; `crewmill status` still shows it.
 Wait for this notice before requesting final review.
+While the installation runs the contract suites (`contract-runs.on` in the factory project's home, [Contract runs on the installation](../../docs/contributing/ci.md#contract-runs-on-the-installation)), the same pass reads their results for each open factory pull request's current head from that project's `contract-runs.json` (`contract-notices.ts`), with no GitHub read.
+When a suite failed on the head, the live builder that owns the pull request hears once per head which `Contract: project <n>` failed and why, the first test Vitest reported failing and the run's log in `contract-runs/` of that home, since the merge job refuses the head until every suite passes.
+A new head that fails again is told again, and a delivery that fails is tried on the next pass.
+A pull request of this project with no live builder as its owner goes to the lead once per head as `ACTION contract-red-unowned`; one of another project is left to that project's pass (`pr-contract-notices.json`).
+Only checked fields reach the notice: the context, a log name of the runs' own shape, a contract test file with a bounded, printable name, and a reason cut to one printable line.
+The task check-in counts such a head as its owner's next step rather than a wait: its wake names the failed suites, and a seat's second session does not take it for a pull request waiting to land.
 For a product draft targeting the default branch, the check watcher sends `pr-conflict` once per head to the marked live owner when GitHub confirms a conflict and has no Draft checks run for that head.
 It reports the conflict paths it can verify and asks the builder to merge the base, resolve the conflicts and push, with a reminder to re-measure affected caps or shard weights.
 GitHub can start Draft checks after the conflict is resolved.
