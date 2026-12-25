@@ -1,6 +1,6 @@
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { checksWait } from '../check-request.ts';
 import { candidates, claimAlive, landedBy } from '../claims.ts';
 import { collect } from '../collect.ts';
@@ -38,6 +38,17 @@ import { COLLECTOR_FIELDS, stamp } from '../schema.ts';
 import { current, record } from '../state.ts';
 import { run as task } from '../task-main.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import {
+  isQueueRead,
+  onGitHubQueue,
+  queueAnswer,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const REPO_RE = escapeRegExp(PRODUCT_REPO);
 
@@ -115,6 +126,8 @@ interface FakePull {
   closedAt?: string;
   /** Open, but the open list does not show it yet (listed before it was opened). */
   unlisted?: boolean;
+  /** Its entry in GitHub's merge queue (`QUEUED`, `AWAITING_CHECKS`), or unreadable. */
+  queueEntry?: string;
 }
 
 const job = (name: string, conclusion = 'SUCCESS') => ({
@@ -263,6 +276,18 @@ function fakeGitHub(
           stdout: '',
           stderr: 'gh: Could not resolve to a Repository',
         };
+      if (isQueueRead(args)) {
+        calls.push('gh api graphql mergeQueue');
+        if (pulls.some((pull) => pull.queueEntry === 'unreadable'))
+          return { code: 1, stdout: '', stderr: 'HTTP 502' };
+        return queueAnswer(
+          Object.fromEntries(
+            pulls.flatMap((pull) =>
+              pull.queueEntry ? [[pull.number, pull.queueEntry]] : [],
+            ),
+          ),
+        );
+      }
       const query =
         args.find((arg) => arg.startsWith('query='))?.slice('query='.length) ??
         '';
@@ -4385,4 +4410,81 @@ test('a requested head whose label read came before the heavy run is read again 
   ];
   expect(pass()).toBe(true);
   expect(fields().requestedChecks).toBe('success');
+});
+
+describe("GitHub's merge queue, which shows in no pull request field the list reads (issue 166)", () => {
+  const pulls = (): FakePull[] => [
+    { number: 10, head: sha('a') },
+    { number: 11, head: sha('b') },
+    { number: 12, head: sha('c'), base: 'release/1' },
+  ];
+  const fields = (number: number) =>
+    current(paths).subjects[`pr:${number}`]!.fields;
+
+  test('with the Mergify engine the queue is not read and no entry is recorded', () => {
+    const fake = fakeGitHub(pulls());
+    pass(fake.run);
+    expect(fake.calls).not.toContain('gh api graphql mergeQueue');
+    expect(fields(10)).not.toHaveProperty('queueEntry');
+  });
+
+  describe('with the github engine', () => {
+    onGitHubQueue();
+
+    test('each open pull request on the base gets its entry from one read of the queue a pass, and an unreadable queue keeps the last reading', () => {
+      const open = pulls();
+      const fake = fakeGitHub(open);
+      pass(fake.run);
+      expect(
+        fake.calls.filter((call) => call === 'gh api graphql mergeQueue'),
+      ).toHaveLength(1);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'none',
+        'none',
+      ]);
+      // The queue serves the base alone: another base records no entry.
+      expect(fields(12)).not.toHaveProperty('queueEntry');
+      expect(current(paths).subjects['pr:10']!.prActivity).toBeUndefined();
+
+      open[0]!.queueEntry = 'QUEUED';
+      open[1]!.queueEntry = 'AWAITING_CHECKS';
+      open[2]!.queueEntry = 'QUEUED';
+      pass(fake.run);
+      expect([
+        fields(10).queueEntry,
+        fields(11).queueEntry,
+        fields(12).queueEntry,
+      ]).toEqual(['queued', 'checking', undefined]);
+      // Entering the queue is a change its waiting builder sees.
+      expect(current(paths).subjects['pr:10']!.prActivity?.changes).toEqual([
+        'queue',
+      ]);
+
+      open[1]!.queueEntry = 'unreadable';
+      const lines = linesIn();
+      pass(fake.run);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'queued',
+        'checking',
+      ]);
+      expect(linesIn()).toBe(lines);
+
+      open[0]!.queueEntry = undefined;
+      open[1]!.queueEntry = undefined;
+      pass(fake.run);
+      expect([fields(10).queueEntry, fields(11).queueEntry]).toEqual([
+        'none',
+        'none',
+      ]);
+      // Only the collector writes it: an agent's word is dropped.
+      expect(COLLECTOR_FIELDS.has('queueEntry')).toBe(true);
+      record(paths, () => ({
+        by: 'lead:88f005b3',
+        op: 'set',
+        subject: 'pr:10',
+        fields: { queueEntry: 'queued' },
+      }));
+      expect(fields(10).queueEntry).toBe('none');
+    });
+  });
 });
