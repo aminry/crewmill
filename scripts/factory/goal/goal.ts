@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { partialIssues } from '../closing-keywords.ts';
 import { json, type Runner } from '../runner.ts';
+import { isCurrentLeadSession } from '../send.ts';
 import type { Task, TaskStore } from '../task-store/store.ts';
 import {
   checkPlan,
@@ -25,6 +26,8 @@ export const GOAL_STATUS = 'Crewmill goal plan';
 /** The longest outcome a goal issue holds, well inside GitHub's body limit. */
 export const MAX_OUTCOME = 20_000;
 const MAX_TITLE = 100;
+/** How many open goals a run reads to find the one its outcome already opened. */
+const OPEN_GOALS_READ = 500;
 /** A commit status description's limit. */
 const MAX_DESCRIPTION = 140;
 
@@ -47,6 +50,20 @@ export function outcomeProblem(outcome: string): string | null {
   if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(outcome))
     return 'the outcome holds a control character';
   return null;
+}
+
+/**
+ * Why this caller may not open a goal, or null. A goal is the owner's: the
+ * owner's shell (no session identity) or the roster's current lead session
+ * opens one, and a builder or reviewer session asks the lead instead.
+ */
+export function goalCallerProblem(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+): string | null {
+  if (!env.PASEO_AGENT_ID && !env.FACTORY_AGENT_ROLE) return null;
+  if (isCurrentLeadSession(env, lead)) return null;
+  return "a goal is opened from the owner's shell or by the current lead session; from another session, send the outcome to the lead";
 }
 
 /** The marker that lets a second run find the goal the first one opened. */
@@ -142,7 +159,12 @@ export interface OpenGoalDeps {
 function openGoalWith(store: TaskStore, marker: string): Task | undefined {
   const digest = MARKER.exec(marker)![1];
   return store
-    .list({ state: 'open', label: GOAL_LABEL, limit: 100, direction: 'desc' })
+    .list({
+      state: 'open',
+      label: GOAL_LABEL,
+      limit: OPEN_GOALS_READ,
+      direction: 'desc',
+    })
     .find((task) => MARKER.exec(task.body ?? '')?.[1] === digest);
 }
 

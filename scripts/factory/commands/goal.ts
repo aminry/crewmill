@@ -54,9 +54,14 @@ async function open(rest: string[]): Promise<number> {
   const { realRunner } = await import('../runner.ts');
   const { isCurrentLeadSession, sendToRole } = await import('../send.ts');
   const { taskStore } = await import('../task-store/index.ts');
-  const { openGoal } = await import('../goal/goal.ts');
+  const { goalCallerProblem, openGoal } = await import('../goal/goal.ts');
   await commandPaths();
   const roster = readRoster();
+  const refused = goalCallerProblem(process.env, roster?.lead);
+  if (refused) {
+    process.stderr.write(`crewmill goal: ${refused}\n`);
+    return 1;
+  }
   const out = (line: string) => process.stdout.write(`${line}\n`);
   return openGoal(
     {

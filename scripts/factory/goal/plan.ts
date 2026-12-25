@@ -16,7 +16,28 @@ export const TASK_FENCE = 'crewmill-tasks';
 /** Where a goal's design plan lives in the project's repository. */
 export const PLAN_DIRECTORY = 'docs/plans/';
 
+/** The longest plan the check reads, in characters. */
+export const MAX_PLAN = 256 * 1024;
+/** The longest error message, since one may quote what the plan holds. */
+const MAX_MESSAGE = 300;
+
 export type TaskSize = 'S' | 'M' | 'L';
+
+/**
+ * An error message as a terminal and a commit status may show it: it can
+ * quote a field name or key from the plan, so each control or line-breaking
+ * character is written as a \\u escape, and it is cut at MAX_MESSAGE.
+ */
+export function printable(text: string): string {
+  const safe = text.replace(
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+  return safe.length <= MAX_MESSAGE
+    ? safe
+    : `${safe.slice(0, MAX_MESSAGE - 3)}...`;
+}
 
 export interface PlanTask {
   key: string;
@@ -173,6 +194,17 @@ export function checkPlan(
   markdown: string,
   options: PlanCheckOptions = {},
 ): PlanCheck {
+  if (markdown.length > MAX_PLAN)
+    return {
+      block: null,
+      tasks: [],
+      errors: [
+        {
+          line: 1,
+          message: `the plan has ${markdown.length} characters; a plan holds at most ${MAX_PLAN}`,
+        },
+      ],
+    };
   const lines = markdown.split(/\r?\n/);
   const blocks = fences(lines).filter((fence) => fence.info === TASK_FENCE);
   if (!blocks.length)
@@ -189,7 +221,8 @@ export function checkPlan(
   const [fence] = blocks;
   const block = { start: fence!.open + 1, end: fence!.close + 1 };
   const errors: PlanError[] = [];
-  const fail = (line: number, message: string) => {
+  const fail = (line: number, text: string) => {
+    const message = printable(text);
     if (!errors.some((one) => one.line === line && one.message === message))
       errors.push({ line, message });
   };

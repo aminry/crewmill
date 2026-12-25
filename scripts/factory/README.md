@@ -791,6 +791,7 @@ Approving a goal and filing its tasks (`crewmill goal approve` and `crewmill goa
 The issue holds the outcome, how the goal is planned and the task block's format.
 It has no role label, so the dispatcher never starts a builder on it.
 Its body starts with a marker made from the outcome, so a second run for the same outcome finds the open goal and tells the lead again instead of opening another; a run that opened the goal but could not tell the lead exits 1 and is run again.
+Only the owner's shell or the roster's current lead session opens a goal; another session is refused and sends the outcome to the lead instead.
 From the lead's own session it opens the goal and sends nothing.
 
 The lead writes the plan as `docs/plans/<slug>.md`, with `Refs: issue <goal>` in the design pull request's body, and ends the plan with one task block:
@@ -818,6 +819,7 @@ tasks:
 [`goal/tasks.schema.json`](goal/tasks.schema.json) is its schema: per task a key, a title, a builder role without its label prefix, one or more acceptance lines, the keys it depends on and a size of `S`, `M` or `L`, at most 50 tasks.
 Beyond the schema, keys are unique, each `depends` key names another task of the block, the dependencies have no cycle, and each role is the label of one of the project's builder seats.
 A block shown inside another fence (as above) is an example, not the plan.
+A plan over 256 KiB is not read, and a message that quotes the plan writes each control character as a `\u` escape.
 
 `crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
 It posts the `Crewmill goal plan` commit status on that head.

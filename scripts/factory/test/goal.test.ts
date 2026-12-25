@@ -7,6 +7,7 @@ import { describe, expect, test } from 'vitest';
 import {
   checkDesignPull,
   goalBody,
+  goalCallerProblem,
   goalMarker,
   goalMessage,
   goalTitle,
@@ -517,5 +518,44 @@ describe('crewmill goal check', () => {
     expect(parsePullRef('acme/shop#0')).toBeNull();
     expect(parsePullRef('acme/..#7')).toBeNull();
     expect(parsePullRef('docs/plans/settings.md')).toBeNull();
+  });
+});
+
+describe('who opens a goal', () => {
+  const LEAD = '11111111-2222-4333-8444-555555555555';
+  test("the owner's shell and the current lead session may; any other session may not", () => {
+    expect(goalCallerProblem({}, LEAD)).toBeNull();
+    expect(
+      goalCallerProblem(
+        { PASEO_AGENT_ID: LEAD, FACTORY_AGENT_ROLE: 'lead' },
+        LEAD,
+      ),
+    ).toBeNull();
+    const refusal =
+      "a goal is opened from the owner's shell or by the current lead session; from another session, send the outcome to the lead";
+    // A builder, a lead session the roster no longer names, a role with no
+    // session identity, and a session with no roster.
+    expect(
+      goalCallerProblem(
+        { PASEO_AGENT_ID: LEAD, FACTORY_AGENT_ROLE: 'backend-a' },
+        LEAD,
+      ),
+    ).toBe(refusal);
+    expect(
+      goalCallerProblem(
+        {
+          PASEO_AGENT_ID: '99999999-2222-4333-8444-555555555555',
+          FACTORY_AGENT_ROLE: 'lead',
+        },
+        LEAD,
+      ),
+    ).toBe(refusal);
+    expect(goalCallerProblem({ FACTORY_AGENT_ROLE: 'g6' }, LEAD)).toBe(refusal);
+    expect(
+      goalCallerProblem(
+        { PASEO_AGENT_ID: LEAD, FACTORY_AGENT_ROLE: 'lead' },
+        undefined,
+      ),
+    ).toBe(refusal);
   });
 });

@@ -11,6 +11,7 @@ import {
   estimateLine,
   estimatePlan,
   isPlanPath,
+  MAX_PLAN,
 } from '../goal/plan.ts';
 import schema from '../goal/tasks.schema.json' with { type: 'json' };
 
@@ -229,6 +230,54 @@ describe('the task block', () => {
         'tasks[1].depends names nothing, which no task of the block has',
       ],
     ]);
+  });
+
+  test('what the plan quotes in a message cannot reach a terminal as a control character', () => {
+    const result = checkPlan(
+      plan([
+        ...TASKS.slice(0, 6),
+        '    "own\\e[2Jer": x',
+        ...TASKS.slice(6, 12),
+        '    depends: ["read-model\\nfake: line"]',
+        ...TASKS.slice(13),
+      ]),
+    );
+    const messages = result.errors.map((error) => error.message);
+    expect(messages).toContain(
+      'tasks[0] has an unknown field own\\u001b[2Jer (the fields are key, title, role, acceptance, depends, size)',
+    );
+    expect(messages).toContain(
+      'tasks[1].depends names read-model\\u000afake: line, which no task of the block has',
+    );
+    for (const message of messages)
+      // eslint-disable-next-line no-control-regex
+      expect(message).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
+  test('a title or acceptance line with a control character fails', () => {
+    const result = checkPlan(
+      plan(replace(3, '    title: "Ring \\a the bell"')),
+    );
+    expect(result.errors).toEqual([
+      {
+        line: line(3),
+        message: 'tasks[0].title must be one line with text on it',
+      },
+    ]);
+  });
+
+  test('a plan over the size limit is not read', () => {
+    const result = checkPlan(`${plan()}${' '.repeat(MAX_PLAN)}`);
+    expect(result).toEqual({
+      block: null,
+      tasks: [],
+      errors: [
+        {
+          line: 1,
+          message: `the plan has ${plan().length + MAX_PLAN} characters; a plan holds at most ${MAX_PLAN}`,
+        },
+      ],
+    });
   });
 
   test('roles are not checked when none are given (the factory CI)', () => {
