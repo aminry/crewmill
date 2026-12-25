@@ -176,18 +176,17 @@ switch (process.argv[2]) {
   }
   case 'runtime-tools': {
     // The commands an agent runtime runs, which its jobs need on their PATH:
-    // `paseo`, or the standalone runtime's provider CLIs. The installation's
-    // runtime, or the one named.
+    // `paseo`, or the standalone runtime's provider CLIs on this PATH. The
+    // installation's runtime, or the one named.
     const { configuredRuntimeKind, isRuntimeKind } =
       await import('./runtime/settings.ts');
-    const { runtimeCommands } =
-      await import('./runtime/standalone/adapters.ts');
+    const { neededCommands } = await import('./runtime/standalone/adapters.ts');
     try {
       const named = process.argv[3];
       if (named !== undefined && !isRuntimeKind(named))
         throw new Error(`not a runtime: ${named}`);
       process.stdout.write(
-        `${runtimeCommands(named ?? configuredRuntimeKind()).join(' ')}\n`,
+        `${neededCommands(named ?? configuredRuntimeKind(), process.env.PATH ?? '').join(' ')}\n`,
       );
     } catch (error) {
       process.stderr.write(`${(error as Error).message}\n`);

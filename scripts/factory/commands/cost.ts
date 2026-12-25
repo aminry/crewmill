@@ -37,7 +37,9 @@ export default {
       }
     }
     const state = current(paths);
-    const dirs = defaultContextDirs();
+    const { sharedRoot } = await import('../log.ts');
+    // The standalone runtime's sessions are in the installation home.
+    const dirs = { ...defaultContextDirs(), standaloneHome: sharedRoot(paths) };
     if (rest[0] === 'reviews') {
       try {
         if (rest.length !== 3) throw new Error();

@@ -9,12 +9,26 @@ import {
 } from '../model-routes.ts';
 import type { Runner } from '../runner.ts';
 import { probePaseo, type PaseoDetection } from '../runtime/paseo.ts';
+import { knownVersion } from '../runtime/standalone/adapter.ts';
+import { hasAntigravityLogin } from '../runtime/standalone/antigravity.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 
 export { probePaseo, type PaseoDetection };
 
-export const PROVIDER_CLIS = ['claude', 'codex', 'gemini'] as const;
+export const PROVIDER_CLIS = ['claude', 'codex', 'agy', 'gemini'] as const;
 export type ProviderCli = (typeof PROVIDER_CLIS)[number];
+
+/**
+ * The standalone runtime's provider each CLI runs, or null for one it has no
+ * adapter for yet: Antigravity's `agy` runs the factory's Gemini entries, and
+ * the Gemini CLI (`gemini`) has no adapter.
+ */
+export const CLI_PROVIDER: Record<ProviderCli, string | null> = {
+  claude: 'claude',
+  codex: 'codex',
+  agy: 'antigravity',
+  gemini: null,
+};
 
 export interface ProviderCliDetection {
   cli: ProviderCli;
@@ -22,6 +36,20 @@ export interface ProviderCliDetection {
   version: string | null;
   loggedIn: boolean;
   detail: string;
+  /** The standalone provider this CLI runs, or null when no adapter runs it. */
+  provider: string | null;
+  /**
+   * Whether the standalone adapter was checked against this version's
+   * `major.minor` line; null when no adapter runs the CLI or its version is unread.
+   */
+  knownVersion: boolean | null;
+  /** The `major.minor` lines the adapter knows, empty without one. */
+  knownVersions: string[];
+  /**
+   * Why the standalone adapter runs no turn of this CLI on this Mac (the
+   * adapter's host refusal), or null when it can or no adapter runs it.
+   */
+  standaloneRefusal: string | null;
 }
 
 export interface RuntimeProbe {
@@ -79,13 +107,39 @@ function hasClaudeState(env: NodeJS.ProcessEnv, userHome: string): boolean {
   );
 }
 
-/** Detect one provider CLI (`claude`, `codex` or `gemini`) and whether it is logged in. */
+/** Detect one provider CLI (`claude`, `codex`, `agy` or `gemini`) and whether it is logged in. */
 export function probeProviderCli(
   cli: ProviderCli,
   run: Runner,
   env: NodeJS.ProcessEnv,
   userHome: string,
 ): ProviderCliDetection {
+  const detection = detectProviderCli(cli, run, env, userHome);
+  const provider = CLI_PROVIDER[cli];
+  const adapter = provider ? STANDALONE_ADAPTERS[provider] : undefined;
+  const version =
+    adapter && detection.version ? adapter.version(detection.version) : null;
+  return {
+    ...detection,
+    provider: adapter ? provider : null,
+    knownVersion: adapter && version ? knownVersion(adapter, version) : null,
+    knownVersions: adapter ? [...adapter.knownVersions] : [],
+    standaloneRefusal:
+      adapter && detection.installed
+        ? adapter.hostRefusal({ ...env, HOME: userHome })
+        : null,
+  };
+}
+
+function detectProviderCli(
+  cli: ProviderCli,
+  run: Runner,
+  env: NodeJS.ProcessEnv,
+  userHome: string,
+): Omit<
+  ProviderCliDetection,
+  'provider' | 'knownVersion' | 'knownVersions' | 'standaloneRefusal'
+> {
   const versionResult = run(cli, ['--version'], { timeoutMs: 10_000 });
   if (versionResult.code !== 0)
     return {
@@ -143,6 +197,32 @@ export function probeProviderCli(
         detail: loggedIn ? 'logged in' : 'not logged in (run `codex login`)',
       };
     }
+    case 'agy': {
+      // `agy usage` writes Antigravity's state folders into a home with no
+      // sign-in, so it runs only when the sign-in token is there.
+      if (!hasAntigravityLogin(userHome))
+        return {
+          cli,
+          installed: true,
+          version,
+          loggedIn: false,
+          detail: 'not logged in (run `agy` to sign in)',
+        };
+      // It reads the account's quota, and asks to sign in without one.
+      const usage = run('agy', ['usage'], { timeoutMs: 30_000 });
+      const text = `${usage.stdout}\n${usage.stderr}`;
+      const loggedIn =
+        usage.code === 0 &&
+        /Limit Remaining/i.test(text) &&
+        !/sign in/i.test(text);
+      return {
+        cli,
+        installed: true,
+        version,
+        loggedIn,
+        detail: loggedIn ? 'logged in' : 'not logged in (run `agy` to sign in)',
+      };
+    }
     case 'gemini': {
       const hasEnvKey = Boolean(
         env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim(),
@@ -179,8 +259,21 @@ export function probeRuntimes(
   return {
     paseo,
     clis,
-    standaloneUsable: standaloneAccountsFor(clis).length > 0,
+    standaloneUsable: clis.some(standaloneRuns),
   };
+}
+
+/**
+ * Whether the standalone runtime can run this CLI's sessions: it has an
+ * adapter, is installed and logged in, and its adapter refuses nothing here.
+ */
+export function standaloneRuns(one: ProviderCliDetection): boolean {
+  return (
+    one.provider !== null &&
+    one.installed &&
+    one.loggedIn &&
+    one.standaloneRefusal === null
+  );
 }
 
 /** Crewmill quota accounts available through Paseo's enabled providers. */
@@ -202,16 +295,16 @@ export function paseoAccountsFor(providers: readonly string[]): string[] {
 }
 
 /**
- * Crewmill quota accounts available through logged-in standalone CLIs: those
- * the standalone runtime has an adapter for (runtime/standalone/adapters.ts).
+ * Crewmill quota accounts available through logged-in standalone CLIs: a CLI
+ * with no adapter (`gemini`) or one its adapter refuses gives none, and `agy`
+ * gives both Antigravity pools.
  */
 export function standaloneAccountsFor(
   clis: readonly ProviderCliDetection[],
 ): string[] {
-  const commands = new Set(
-    Object.values(STANDALONE_ADAPTERS).map((adapter) => adapter.command),
+  return paseoAccountsFor(
+    clis.flatMap((one) =>
+      standaloneRuns(one) && one.provider ? [one.provider] : [],
+    ),
   );
-  return clis
-    .filter((one) => one.installed && one.loggedIn && commands.has(one.cli))
-    .map((one) => one.cli);
 }

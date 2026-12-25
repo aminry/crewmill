@@ -26,8 +26,8 @@ import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
 import { SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
+import { UUID, type ProviderAdapter, type TurnReading } from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
-import type { ProviderAdapter } from './claude.ts';
 import {
   mcpConfigText,
   readRolesFile,
@@ -43,6 +43,7 @@ import {
   type SessionStore,
   type TurnOutcome,
 } from './store.ts';
+import { addTokens, costGrowth, turnTokens } from './usage.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
 
 /**
@@ -177,6 +178,26 @@ function exists(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+/**
+ * The provider session after a turn: an ID the turn's output named fills one
+ * the runtime could not fix up front, and the session counts as recorded by
+ * the CLI once its output showed it started and the ID is known.
+ */
+export function providerAfter(
+  provider: SessionRecord['provider'],
+  reading: Pick<TurnReading, 'sawInit' | 'providerSessionId'>,
+): SessionRecord['provider'] {
+  const sessionId =
+    provider.sessionId ||
+    (reading.providerSessionId && UUID.test(reading.providerSessionId)
+      ? reading.providerSessionId
+      : '');
+  return {
+    sessionId,
+    started: sessionId !== '' && (provider.started || reading.sawInit),
+  };
 }
 
 /** One turn's prompt from the messages it took, in delivery order. */
@@ -369,10 +390,17 @@ export class Supervisor {
     }
   }
 
-  /** Whether the turn's CLI still runs: its pid is alive and is still that CLI. */
+  /**
+   * Whether the turn's CLI still runs: its pid is alive and is still that CLI,
+   * whose command line names a file in the session's folder (every adapter's
+   * turn does: Claude Code's MCP config, Codex's last message, Antigravity's
+   * log), since a provider's own session ID is not known before a first turn.
+   */
   private leaderAlive(record: SessionRecord, turn: ActiveTurn): boolean {
     if (!exists(turn.pid)) return false;
-    return this.processCommand(turn.pid).includes(record.provider.sessionId);
+    return this.processCommand(turn.pid).includes(
+      `${this.store.folder(record.id)}/`,
+    );
   }
 
   private stopTurn(
@@ -443,6 +471,7 @@ export class Supervisor {
     const adapter = this.adapters[record.entry.provider];
     const reading = adapter?.readOutput(
       readText(join(folder, 'output.jsonl')),
+      record.entry,
     ) ?? {
       sawInit: false,
       texts: [],
@@ -454,13 +483,24 @@ export class Supervisor {
       outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
     else if (result) outcome = result.isError ? 'failed' : 'completed';
     else outcome = 'lost';
-    // The CLI reports its session's total; a turn costs what the total grew by
+    // A CLI that reports its turn's tokens gives the turn's own cost. Claude
+    // Code reports its session's total; a turn costs what the total grew by
     // since the last result, which also counts a stopped turn's cost (it has no
-    // result of its own). A total that went down started again: all of it is new.
+    // result of its own). A total that went down started again: all of it is
+    // new, unless it is the same total in different last digits (costGrowth).
     const before = record.providerCostUsd ?? 0;
-    const total = result?.sessionCostUsd;
+    const total =
+      reading.turnCostUsd === undefined ? result?.sessionCostUsd : undefined;
     const costUsd =
-      total === undefined ? 0 : total >= before ? total - before : total;
+      reading.turnCostUsd ??
+      (total === undefined ? 0 : costGrowth(before, total));
+    // The tokens by billing class, counted the same way, per model.
+    const models = result?.modelUsage;
+    const tokens = models ? turnTokens(record.providerUsage, models) : {};
+    // A turn the provider refused at the usage limit, by its own word; a turn
+    // that still completed (on overage) is no limit, as Paseo reads limits
+    // only from failed sessions.
+    const limit = outcome === 'failed' ? reading.quota?.rejected : undefined;
 
     let error: string | undefined;
     let handedBack = 0;
@@ -488,38 +528,91 @@ export class Supervisor {
         error = `turn ${turn.n} ended without a result${stderr ? `: ${stderr}` : ''}`;
     }
 
+    // A resumed session the CLI says it never recorded would fail every later
+    // turn the same way: forget its ID and hold its turns, with all of the
+    // turn's messages back in the inbox (a lost turn's once-redelivered ones
+    // too: the CLI kept none of them, so nothing can repeat), so `resume`
+    // starts a new provider session knowingly, without the old one's history.
+    const forgotten =
+      outcome !== 'completed' &&
+      record.provider.started &&
+      !!record.provider.sessionId &&
+      !!adapter?.sessionUnknown?.(
+        [stderr, ...(result?.errors ?? [])].join('\n'),
+        record.provider.sessionId,
+      );
+    if (forgotten) {
+      error = `${adapter!.command} has no record of its session ${record.provider.sessionId}, so the session starts a new one at its next turn${error ? `: ${error}` : ''}`;
+      // The lost branch above already handed back those not yet redelivered.
+      const lost = outcome === 'lost';
+      if (record.status !== 'archived')
+        for (const message of this.store.turnMessages(record.id, turn.n))
+          if (!lost || (message.redelivered ?? 0) >= 1) {
+            this.store.enqueue(record.id, message.text, message.behavior, {
+              redelivered: (message.redelivered ?? 0) + 1,
+            });
+            handedBack++;
+          }
+    }
+
     for (const text of reading.texts)
       this.store.log(record.id, `assistant: ${text}`);
     this.store.log(
       record.id,
-      `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${error ? `: ${error}` : ''}`,
+      `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${limit ? `, at the usage limit${limit.resetsAt ? ` until ${limit.resetsAt}` : ''}` : ''}${error ? `: ${error}` : ''}`,
     );
     const endedAt = this.now().toISOString();
+    const day = endedAt.slice(0, 10);
+    const quota = reading.quota && {
+      observedAt: reading.quota.observedAt ?? endedAt,
+      windows: reading.quota.windows,
+    };
     const ended = this.store.update(record.id, (current) => {
       if (current.turn?.n !== turn.n) return current;
       const rest = { ...current };
       delete rest.turn;
       const failed = outcome === 'failed' || outcome === 'timed-out' || !!error;
+      const newerQuota =
+        quota?.windows.length &&
+        (!current.quota || current.quota.observedAt <= quota.observedAt);
       return {
         ...rest,
-        provider: {
-          sessionId: current.provider.sessionId,
-          started: current.provider.started || reading.sawInit,
-        },
+        provider: forgotten
+          ? { sessionId: '', started: false }
+          : providerAfter(current.provider, reading),
         costUsd: current.costUsd + costUsd,
         ...(total === undefined ? {} : { providerCostUsd: total }),
+        // A model a result leaves out keeps its totals, so its next turn
+        // counts from them and not from zero.
+        ...(models
+          ? { providerUsage: { ...current.providerUsage, ...models } }
+          : {}),
+        ...(Object.keys(tokens).length
+          ? {
+              tokens: {
+                ...current.tokens,
+                [day]: addTokens(current.tokens?.[day], tokens),
+              },
+            }
+          : {}),
+        ...(newerQuota ? { quota } : {}),
         lastTurn: {
           n: turn.n,
           outcome,
           endedAt,
           costUsd,
           ...(error ? { error } : {}),
+          ...(limit ? { limit } : {}),
         },
         lastActivityAt: endedAt,
         ...(current.status === 'archived'
           ? {}
           : failed
-            ? { status: 'failed' as const, reason: error }
+            ? {
+                status: 'failed' as const,
+                reason: error,
+                ...(forgotten ? { held: error } : {}),
+              }
             : { status: 'idle' as const, reason: undefined }),
       };
     });
@@ -551,7 +644,16 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    // The CLI's own environment, the session's variables (`HOME` included)
+    // over the supervisor's, is what decides what it loads.
+    const env = turnEnvironment(adapter, this.env, record);
+    const hostRefusal = adapter.hostRefusal(env);
+    if (hostRefusal) return this.hold(record, hostRefusal);
+    const roleRefusal = adapter.roleRefusal(role);
+    if (roleRefusal)
+      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
     const mcpConfigPath = this.store.mcpConfigPath(record.id);
+    const folder = this.store.turnPath(record.id, n);
     // Everything that can refuse comes before the messages leave the inbox.
     let args: string[];
     try {
@@ -561,17 +663,30 @@ export class Supervisor {
         entry: record.entry,
         ...(record.title ? { title: record.title } : {}),
         mcpConfigPath,
+        turnFolder: folder,
         role,
       });
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
+    const marker = `${this.store.folder(record.id)}/`;
+    if (!args.some((arg) => arg.includes(marker)))
+      return this.hold(
+        record,
+        `the ${adapter.provider} adapter's turn names no file in the session folder, so its CLI could not be told from another process`,
+      );
     writeWhole(mcpConfigPath, mcpConfigText(role));
     const messages = this.store.claim(record.id, n);
     if (!messages.length) return false;
-    const folder = this.store.turnPath(record.id, n);
-    writeWhole(join(folder, 'prompt.txt'), turnPrompt(messages));
-    const input = openSync(join(folder, 'prompt.txt'), 'r');
+    const prompt = turnPrompt(messages);
+    writeWhole(join(folder, 'prompt.txt'), prompt);
+    // The CLI's standard input: the prompt, or the adapter's framing of it.
+    const stdin = adapter.turnInput(prompt);
+    if (stdin !== prompt) writeWhole(join(folder, 'input.txt'), stdin);
+    const input = openSync(
+      join(folder, stdin === prompt ? 'prompt.txt' : 'input.txt'),
+      'r',
+    );
     const output = openSync(join(folder, 'output.jsonl'), 'a', 0o600);
     const errors = openSync(join(folder, 'stderr.log'), 'a', 0o600);
     let pid: number | undefined;
@@ -579,7 +694,7 @@ export class Supervisor {
     try {
       const child = spawn(this.command(adapter), args, {
         cwd: record.cwd,
-        env: turnEnvironment(adapter, this.env, record),
+        env,
         detached: true,
         stdio: [input, output, errors],
       });

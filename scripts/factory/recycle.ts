@@ -4638,6 +4638,12 @@ function reconcileTaskSession(
   return 'done';
 }
 
+/** Where a task's tokens are read: the harnesses' own records, and the standalone runtime's. */
+const taskUsageDirs = (paths: Paths): ContextDirs => ({
+  ...defaultContextDirs(),
+  standaloneHome: sharedRoot(paths),
+});
+
 function saveFinishedTask(
   deps: Deps,
   book: CostBook,
@@ -4649,7 +4655,7 @@ function saveFinishedTask(
   inspected: Inspected,
   now: Date,
   readTaskUsage = taskUsageReader(
-    deps.taskUsageDirs ?? defaultContextDirs(),
+    deps.taskUsageDirs ?? taskUsageDirs(deps.paths),
     TEAM,
   ),
 ) {
@@ -5517,7 +5523,7 @@ function runTasks(
   const emptied = new Set<string>();
   const archived = new Set<string>();
   const readTaskUsage = taskUsageReader(
-    deps.taskUsageDirs ?? defaultContextDirs(),
+    deps.taskUsageDirs ?? taskUsageDirs(deps.paths),
     TEAM,
   );
   if (!startsOnly && deps.mode === 'on')

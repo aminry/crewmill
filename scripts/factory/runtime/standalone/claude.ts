@@ -4,74 +4,31 @@
 // the prompt on standard input, the provider session fixed with
 // `--session-id` on the first turn and resumed with `--resume` after it, and
 // only the role's MCP servers (`--strict-mcp-config --mcp-config <file>`).
-import type { Runner } from '../../runner.ts';
-import { RuntimeError, type SessionEntrySpec } from '../runtime.ts';
-import type { RoleConfig } from './roles.ts';
+import type { SessionEntrySpec } from '../runtime.ts';
+import {
+  detailOf,
+  isObject,
+  jsonLine,
+  jsonLines,
+  MODEL,
+  refuse,
+  UUID,
+  versionIn,
+  withoutNesting,
+  type FeedItem,
+  type ProviderAdapter,
+  type TurnInput,
+  type TurnReading,
+} from './adapter.ts';
+import type { ModelTotals, QuotaReading, QuotaWindow } from './usage.ts';
 
-export interface TurnInput {
-  /** The provider's session ID, fixed by the runtime when the session starts. */
-  providerSessionId: string;
-  /** Whether the CLI has recorded the session, so the turn resumes it. */
-  resume: boolean;
-  entry: SessionEntrySpec;
-  title?: string;
-  /** The role's `--mcp-config` file. */
-  mcpConfigPath: string;
-  role: RoleConfig;
-}
-
-export interface TurnResult {
-  isError: boolean;
-  /**
-   * The provider session's cost so far (`total_cost_usd`): after `--resume`
-   * it counts every earlier turn too, a stopped one's included.
-   */
-  sessionCostUsd: number;
-  subtype?: string;
-  text?: string;
-  errors: string[];
-}
-
-/** What a turn's output says, read from its stream of JSON lines. */
-export interface TurnReading {
-  /** The CLI started the session (its `init` event), so it has recorded it. */
-  sawInit: boolean;
-  providerSessionId?: string;
-  /** The MCP servers the CLI loaded, by name, from its `init` event. */
-  mcpServers?: string[];
-  /** The turn's `result` event, or none when the CLI ended before it. */
-  result?: TurnResult;
-  /** The assistant's text, in order. */
-  texts: string[];
-}
-
-/** What one line of a turn's output shows a person following the session. */
-export type FeedItem =
-  | { kind: 'text'; text: string }
-  | { kind: 'tool'; name: string; detail?: string };
-
-export interface Availability {
-  available: boolean;
-  reason?: string;
-}
-
-/** One provider CLI as the supervisor runs it. */
-export interface ProviderAdapter {
-  readonly provider: string;
-  readonly command: string;
-  /** Why this CLI cannot run an entry, or null when it can. */
-  entryRefusal(entry: SessionEntrySpec): string | null;
-  turnArgs(input: TurnInput): string[];
-  readOutput(text: string): TurnReading;
-  /** What one complete output line shows as it streams (`crewmill chat`). */
-  feedItems(line: string): FeedItem[];
-  /** The environment of a turn, from the supervisor's own and the session's. */
-  turnEnv(
-    base: NodeJS.ProcessEnv,
-    session: Record<string, string>,
-  ): NodeJS.ProcessEnv;
-  available(run: Runner): Availability;
-}
+export type {
+  Availability,
+  ProviderAdapter,
+  TurnInput,
+  TurnReading,
+  TurnResult,
+} from './adapter.ts';
 
 /** Claude Code's `--permission-mode` choices, and the old name of `manual`. */
 const PERMISSION_MODES: Record<string, string> = {
@@ -85,22 +42,6 @@ const PERMISSION_MODES: Record<string, string> = {
 };
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MODEL = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,99}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-/**
- * Variables that tell a Claude Code process it runs inside another one; a
- * supervisor started from a Claude Code shell must not pass them on.
- */
-const NESTING = [
-  'CLAUDECODE',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_SSE_PORT',
-];
-
-function refuse(message: string): never {
-  throw new RuntimeError(message, { reason: 'invalid-shape' });
-}
 
 /** Why Claude Code cannot run an entry, or null when it can. */
 export function claudeEntryRefusal(entry: SessionEntrySpec): string | null {
@@ -148,21 +89,118 @@ export function claudeTurnArgs(input: TurnInput): string[] {
   ];
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+const tokenCount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
+    ? value
+    : null;
+
+/**
+ * `modelUsage` by model: each model's tokens by billing class and cost. A
+ * model whose counts are not whole numbers is left out, not counted as zero.
+ */
+export function readModelUsage(
+  value: unknown,
+): Record<string, ModelTotals> | undefined {
+  if (!isObject(value)) return undefined;
+  const models: Record<string, ModelTotals> = {};
+  for (const [model, raw] of Object.entries(value)) {
+    if (!isObject(raw) || !model) continue;
+    const input = tokenCount(raw.inputTokens);
+    const output = tokenCount(raw.outputTokens);
+    const cacheRead = tokenCount(raw.cacheReadInputTokens);
+    const written = tokenCount(raw.cacheCreationInputTokens ?? 0);
+    if (input === null || output === null || cacheRead === null) continue;
+    if (written === null) continue;
+    const write1h = tokenCount(raw.cacheCreationEphemeral1hInputTokens ?? 0);
+    const split5m = tokenCount(raw.cacheCreationEphemeral5mInputTokens);
+    if (write1h === null || write1h > written) continue;
+    // Without the split, a cache write is priced as the 5-minute one.
+    const write5m =
+      split5m === null ? written - write1h : Math.min(split5m, written);
+    const cost = raw.costUSD;
+    models[model] = {
+      input,
+      cacheWrite5m: write5m,
+      cacheWrite1h: write1h,
+      cacheRead,
+      output,
+      ...(typeof cost === 'number' && Number.isFinite(cost) && cost >= 0
+        ? { costUsd: cost }
+        : {}),
+    };
+  }
+  return models;
+}
+
+/** Claude Code's names of the account-wide windows; a per-model one gives no quota reading. */
+const WINDOWS: Record<string, QuotaWindow['window']> = {
+  five_hour: '5-hour',
+  seven_day: 'weekly',
+};
+
+const epochTime = (value: unknown): string | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? new Date(value * 1000).toISOString()
+    : undefined;
+
+/** A `rate_limit_event`'s windows and refusal; null when it names none. */
+export function readRateLimit(
+  info: unknown,
+  observedAt?: string,
+): QuotaReading | null {
+  if (!isObject(info)) return null;
+  const windows: QuotaWindow[] = [];
+  const add = (name: unknown, used: unknown, resets: unknown) => {
+    const window = typeof name === 'string' ? WINDOWS[name] : undefined;
+    const resetsAt = epochTime(resets);
+    if (
+      !window ||
+      !resetsAt ||
+      typeof used !== 'number' ||
+      !Number.isFinite(used) ||
+      used < 0 ||
+      windows.some((one) => one.window === window)
+    )
+      return;
+    // The CLI gives a share (0.49); a reading keeps a percentage, to 0.1.
+    windows.push({
+      window,
+      usedPct: Math.round(Math.min(used, 1) * 1000) / 10,
+      resetsAt,
+    });
+  };
+  if (isObject(info.unifiedWindows))
+    for (const [name, one] of Object.entries(info.unifiedWindows))
+      if (isObject(one)) add(name, one.utilization, one.resetsAt);
+  // Every refusal binds the account until its reset, whatever window it names
+  // (a per-model one such as `seven_day_opus`, or one the factory does not
+  // know): the same refusal's wording binds it on Paseo, and a refusal read
+  // as room would start sessions only to be refused. Only an account-wide
+  // window gives a quota reading.
+  const rejected = info.status === 'rejected';
+  const refused =
+    rejected && typeof info.rateLimitType === 'string'
+      ? WINDOWS[info.rateLimitType]
+      : undefined;
+  // A refusal at a window's limit is that window used up.
+  if (refused) {
+    const at = windows.findIndex((one) => one.window === refused);
+    if (at >= 0) windows.splice(at, 1);
+    add(info.rateLimitType, 1, info.resetsAt);
+  } else add(info.rateLimitType, info.utilization, info.resetsAt);
+  if (!windows.length && !rejected) return null;
+  const resetsAt = epochTime(info.resetsAt);
+  return {
+    ...(observedAt ? { observedAt } : {}),
+    windows,
+    ...(rejected ? { rejected: resetsAt ? { resetsAt } : {} } : {}),
+  };
+}
 
 /** Read a turn's stream-json output; a line that is not JSON is skipped. */
 export function readClaudeOutput(text: string): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let event: unknown;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isObject(event)) continue;
+  for (const event of jsonLines(text)) {
     if (event.type === 'system' && event.subtype === 'init') {
       reading.sawInit = true;
       if (typeof event.session_id === 'string')
@@ -173,6 +211,14 @@ export function readClaudeOutput(text: string): TurnReading {
             ? [server.name]
             : [],
         );
+    } else if (event.type === 'rate_limit_event') {
+      const at =
+        typeof event.written_at === 'string' &&
+        Number.isFinite(Date.parse(event.written_at))
+          ? new Date(event.written_at).toISOString()
+          : undefined;
+      const quota = readRateLimit(event.rate_limit_info, at);
+      if (quota) reading.quota = quota;
     } else if (event.type === 'assistant' && isObject(event.message)) {
       const content = event.message.content;
       if (Array.isArray(content))
@@ -188,10 +234,12 @@ export function readClaudeOutput(text: string): TurnReading {
       if (typeof event.session_id === 'string' && reading.sawInit)
         reading.providerSessionId = event.session_id;
       const cost = event.total_cost_usd;
+      const models = readModelUsage(event.modelUsage);
       reading.result = {
         isError: event.is_error === true,
         sessionCostUsd:
           typeof cost === 'number' && Number.isFinite(cost) ? cost : 0,
+        ...(models ? { modelUsage: models } : {}),
         ...(typeof event.subtype === 'string'
           ? { subtype: event.subtype }
           : {}),
@@ -207,22 +255,18 @@ export function readClaudeOutput(text: string): TurnReading {
   return reading;
 }
 
-/** The input field a tool call is best named by, in order. */
+/** The input keys that say what a Claude Code tool call is about, in order. */
 const TOOL_DETAIL = ['command', 'file_path', 'path', 'pattern', 'url', 'query'];
 
 /**
  * What one stream-json line shows as it streams: each assistant text block,
- * and each tool call by its name and its main input (a Bash command, a file).
+ * and each tool call by its name and main input. Claude Code writes a whole
+ * message per line, so the reader keeps no state.
  */
 export function claudeFeedItems(line: string): FeedItem[] {
-  let event: unknown;
-  try {
-    event = JSON.parse(line);
-  } catch {
-    return [];
-  }
+  const event = jsonLine(line);
   if (
-    !isObject(event) ||
+    !event ||
     event.type !== 'assistant' ||
     !isObject(event.message) ||
     !Array.isArray(event.message.content)
@@ -237,10 +281,7 @@ export function claudeFeedItems(line: string): FeedItem[] {
     )
       return [{ kind: 'text', text: block.text }];
     if (block.type !== 'tool_use' || typeof block.name !== 'string') return [];
-    const input = isObject(block.input) ? block.input : {};
-    const detail = TOOL_DETAIL.map((key) => input[key]).find(
-      (value): value is string => typeof value === 'string' && !!value.trim(),
-    );
+    const detail = detailOf(block.input, TOOL_DETAIL);
     return [{ kind: 'tool', name: block.name, ...(detail ? { detail } : {}) }];
   });
 }
@@ -248,15 +289,17 @@ export function claudeFeedItems(line: string): FeedItem[] {
 export const claudeAdapter: ProviderAdapter = {
   provider: 'claude',
   command: 'claude',
+  version: versionIn,
+  knownVersions: ['2.1'],
+  fixesSessionId: true,
   entryRefusal: claudeEntryRefusal,
+  roleRefusal: () => null,
+  hostRefusal: () => null,
   turnArgs: claudeTurnArgs,
+  turnInput: (prompt) => prompt,
   readOutput: readClaudeOutput,
-  feedItems: claudeFeedItems,
-  turnEnv(base, session) {
-    const env: NodeJS.ProcessEnv = { ...base, ...session };
-    for (const name of NESTING) delete env[name];
-    return env;
-  },
+  feedReader: () => claudeFeedItems,
+  turnEnv: withoutNesting,
   available(run) {
     const result = run('claude', ['auth', 'status'], { timeoutMs: 30_000 });
     if (result.code !== 0 && !result.stdout.trim())

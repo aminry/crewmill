@@ -38,6 +38,7 @@ import {
   type FirstWorkLabels,
 } from '../setup/steps/first-work.ts';
 import { loadSetupState } from '../setup/state-file.ts';
+import { issueBodyDependencies } from '../task-store/index.ts';
 import { createLeadStep } from '../setup/steps/lead.ts';
 import { scripts, stub } from './product-pin-fixture.ts';
 
@@ -1107,6 +1108,31 @@ describe('the first-work step', () => {
     expect(issueTemplate('o/r', { ...labels, waves: [] }).at(-1)).toBe(
       "  gh issue create -R o/r --title '<title>' --label role:platform --label type:task --body-file <file>",
     );
+  });
+
+  test('a body filled in from the template holds the task on the issues it names', () => {
+    const template = issueTemplate('o/r', labels);
+    // The body lines as written to the body file: below "body:", without the
+    // listing's indent, with the placeholder filled in.
+    const body = template
+      .slice(template.indexOf('  body:') + 1)
+      .filter((line) => line.startsWith('    '))
+      .map((line) => line.slice(4))
+      .join('\n')
+      .replaceAll('<N>', '12');
+    expect(body).toBe(
+      '## Acceptance criteria\n- what is true once it is done, one line each\nDepends on: #12',
+    );
+    expect(issueBodyDependencies(body)).toEqual(['12']);
+    // The note's form for several issues, written on the same line.
+    const several = /name several as (#\d+(?:, #\d+)+)/.exec(
+      template.join('\n'),
+    )?.[1];
+    expect(several).toBe('#12, #34');
+    expect(issueBodyDependencies(body.replace('#12', several!))).toEqual([
+      '12',
+      '34',
+    ]);
   });
 
   /** Each builder role label's open issues; a role not named has none. */

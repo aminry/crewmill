@@ -1,8 +1,13 @@
 // The `runtime` setup step (docs/plans/easy-setup-and-runtimes.md, "The
 // steps"): detects Paseo and its daemon plus each provider CLI (`claude`,
-// `codex`, `gemini`) with its login, offers only the runtimes usable on this
+// `codex`, `agy`, `gemini`) with its login and whether the standalone
+// runtime's adapter knows its version, offers only the runtimes usable on this
 // Mac (suggesting Paseo when it is already running), and records the chosen
-// runtime in `<home>/installation-settings.json`.
+// runtime in `<home>/installation-settings.json`. On the standalone runtime,
+// verify (and so the doctor) fails for a logged-in CLI whose version its
+// adapter was not checked against (or could not be read), and for one its
+// adapter refuses to run on this Mac (such as Antigravity with the operator's
+// own MCP servers configured).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
@@ -16,6 +21,7 @@ import {
 } from '../../runtime/runtime.ts';
 import {
   probeRuntimes,
+  standaloneRuns,
   type PaseoDetection,
   type ProviderCliDetection,
 } from '../probes.ts';
@@ -67,9 +73,7 @@ function detectRuntime(
       ? readInstallationSettings(context.home).runtime
       : null;
 
-  const loggedInClis = probe.clis
-    .filter((one) => one.installed && one.loggedIn)
-    .map((one) => one.cli);
+  const loggedInClis = probe.clis.filter(standaloneRuns).map((one) => one.cli);
   const lines: string[] = [
     probe.paseo.installed
       ? probe.paseo.running
@@ -78,7 +82,7 @@ function detectRuntime(
       : 'paseo: not installed',
     ...probe.clis.map((one) =>
       one.installed
-        ? `${one.cli}: ${one.version ?? 'installed'}, ${one.detail}`
+        ? `${one.cli}: ${one.version ?? 'installed'}, ${one.detail}${adapterNote(one)}`
         : `${one.cli}: not installed`,
     ),
     ...(probe.standaloneUsable && !implemented.includes('standalone')
@@ -104,12 +108,86 @@ function detectRuntime(
   };
 }
 
+/** What the standalone runtime makes of an installed CLI, as the end of its line. */
+function adapterNote(one: ProviderCliDetection): string {
+  if (one.provider === null)
+    return `; the standalone runtime has no ${one.cli} adapter yet`;
+  const notes: string[] = [];
+  if (one.knownVersion === false)
+    notes.push(
+      `the standalone ${one.provider} adapter does not know this version (it knows ${one.knownVersions.join(', ')})`,
+    );
+  if (one.standaloneRefusal) notes.push(one.standaloneRefusal);
+  return notes.map((note) => `; ${note}`).join('');
+}
+
+/** The command that checks an adapter against the installed CLI. */
+export const CLI_CONTRACT_COMMAND =
+  'CREWMILL_CLI_CONTRACT=<provider> pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts';
+
+/**
+ * Each installed CLI's version against its standalone adapter. It fails only
+ * on the standalone runtime, for a logged-in CLI whose version the adapter was
+ * not checked against: flags and output may have changed under it.
+ */
+export function cliVersionsCheck(facts: RuntimeFacts): Check {
+  const standalone = facts.recorded === 'standalone';
+  const lines: string[] = [];
+  const unknown: string[] = [];
+  const refused: string[] = [];
+  for (const one of facts.clis) {
+    if (!one.installed) continue;
+    const named = one.version ? `${one.cli}: ${one.version},` : `${one.cli}:`;
+    if (one.provider === null) {
+      lines.push(
+        `${named} the standalone runtime has no ${one.cli} adapter yet${one.cli === 'gemini' ? ' (the factory’s Gemini entries run on Antigravity’s agy)' : ''}`,
+      );
+      continue;
+    }
+    if (one.standaloneRefusal) {
+      lines.push(`${named} ${one.standaloneRefusal}`);
+      if (one.loggedIn) refused.push(one.cli);
+    }
+    if (one.knownVersion === null) {
+      // An unread version is one the adapter was not checked against either.
+      lines.push(
+        `${one.cli}: version not read, so not known to the standalone ${one.provider} adapter`,
+      );
+      if (one.loggedIn) unknown.push(one.provider);
+    } else if (one.knownVersion)
+      lines.push(`${named} known to the standalone ${one.provider} adapter`);
+    else {
+      lines.push(
+        `${named} not a version the standalone ${one.provider} adapter knows (it knows ${one.knownVersions.join(', ')})`,
+      );
+      if (one.loggedIn) unknown.push(one.provider);
+    }
+  }
+  const ok = !standalone || (unknown.length === 0 && refused.length === 0);
+  const fixes = [
+    ...(refused.length
+      ? [
+          `clear what ${refused.join(', ')} names above, or route its entries to another CLI`,
+        ]
+      : []),
+    ...(unknown.length
+      ? [
+          `run ${CLI_CONTRACT_COMMAND.replace('<provider>', unknown.join(','))} from a factory checkout, then add the version's line to the adapter's knownVersions`,
+        ]
+      : []),
+  ];
+  return {
+    name: 'provider CLIs',
+    ok,
+    lines: lines.length ? lines : ['no provider CLI installed'],
+    ...(ok ? {} : { fix: fixes.join('; ') }),
+  };
+}
+
 function runtimeOptionLabel(kind: RuntimeKind, facts: RuntimeFacts): string {
   if (kind === 'paseo')
     return `Paseo daemon (providers: ${facts.paseo.providers.join(', ')})`;
-  const loggedIn = facts.clis
-    .filter((one) => one.installed && one.loggedIn)
-    .map((one) => one.cli);
+  const loggedIn = facts.clis.filter(standaloneRuns).map((one) => one.cli);
   return `Standalone provider CLIs (logged in: ${loggedIn.join(', ')})`;
 }
 
@@ -181,7 +259,7 @@ export function createRuntimeStep(
     async verify(context) {
       const { facts } = detectRuntime(context, options);
       const fix = facts.implementedRuntimes.includes('standalone')
-        ? 'start Paseo (`paseo start`) with an available provider, or install and sign in to `claude`, `codex` or `gemini`'
+        ? 'start Paseo (`paseo start`) with an available provider, or install and sign in to `claude`, `codex` or `agy`'
         : 'install and start Paseo (`paseo start`) with an available provider';
       if (facts.recorded !== null) {
         const ok = facts.usableRuntimes.includes(facts.recorded);
@@ -195,7 +273,7 @@ export function createRuntimeStep(
           ],
           ...(ok ? {} : { fix }),
         };
-        return [check];
+        return [check, cliVersionsCheck(facts)];
       }
       const ok = facts.usableRuntimes.length > 0;
       return [
@@ -209,6 +287,7 @@ export function createRuntimeStep(
           ],
           ...(ok ? {} : { fix }),
         },
+        cliVersionsCheck(facts),
       ];
     },
   };

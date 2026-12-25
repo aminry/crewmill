@@ -26,12 +26,13 @@ import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import { recycle, sessionSpec } from '../recycle.ts';
 import { reviewProjectId } from '../review-runner.ts';
-import type { Runner, RunResult } from '../runner.ts';
+import { realRunner, type Runner, type RunResult } from '../runner.ts';
 import { projectFixture } from './project-fixture.ts';
 import {
   configuredRuntimeKind,
   createPaseoRuntime,
   createRuntime,
+  createStandaloneRuntime,
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
@@ -62,7 +63,7 @@ import {
   type SessionLogs,
 } from '../runtime/index.ts';
 import { reloadProblem, sendToRole } from '../send.ts';
-import { initSeatState } from '../seat-state.ts';
+import { initSeatState, rosterPath } from '../seat-state.ts';
 import { projectWorktrees } from '../session-listing.ts';
 import { sweep } from '../sweep.ts';
 import { listedSessions } from '../task-adopt.ts';
@@ -721,14 +722,8 @@ describe('installation settings name the runtime and default to paseo', () => {
       throw new Error(`unexpected ${command} ${args.join(' ')}`);
     };
     const installPaths = factoryPaths({ FACTORY_HOME: installRoot });
-    const standalone = runtimeFor(neverCalled, { root: installRoot });
-    standalone.start({
-      role: 'backend-a',
-      entry: { provider: 'claude', model: 'claude-sonnet-4-6' },
-      workspace: installRoot,
-      labels: { team: PROJECT.team, role: 'backend-a' },
-      prompt: 'work',
-    });
+    // The cost snapshot, the quota poll and the limit resume read the
+    // standalone runtime's records there (step D8), and never ask Paseo.
     expect(
       takeSnapshot({
         paths: installPaths,
@@ -738,30 +733,27 @@ describe('installation settings name the runtime and default to paseo', () => {
           agentsDir: join(installRoot, 'agents'),
           projectsDir: join(installRoot, 'claude'),
           codexSessionsDir: join(installRoot, 'codex'),
+          standaloneHome: installRoot,
         },
       }).agents,
     ).toEqual({});
-    const usageLines: string[] = [];
     collectUsage(
       installRoot,
       neverCalled,
       () => new Date('2026-12-24T12:00:00.000Z'),
       () => true,
-      (line) => usageLines.push(line),
+      () => undefined,
     );
-    expect(usageLines).toEqual([
-      'subscription usage: keeping readings until their resets because the standalone runtime has no usage readings yet',
-    ]);
-    const resumed: string[] = [];
+    expect(
+      readUsage(installRoot, new Date('2026-12-24T12:00:00.000Z')),
+    ).toEqual([]);
     resumeLimited({
       run: neverCalled,
       now: new Date('2026-12-24T12:00:00.000Z'),
       root: installRoot,
-      env: { FACTORY_HOME: installRoot, HOME: installRoot },
-      conversations: [],
-      out: (line) => resumed.push(line),
+      env: { FACTORY_HOME: installRoot },
+      out: () => undefined,
     });
-    expect(resumed).toEqual([]);
     // The recycle pass runs the builders there, and never asks Paseo.
     initSeatState(installRoot);
     expect(() =>
@@ -904,11 +896,23 @@ describe('installation settings name the runtime and default to paseo', () => {
   });
 
   test('a factory command runs on an installation set to standalone without calling paseo', () => {
-    // The cost tick failed closed here until every job ran on the standalone
-    // runtime (step D6): it now takes its snapshot from the runtime's records.
-    const root = testTempDir('runtime-cost-tick-');
+    // pr-check-notices failed closed here until the builders' task job moved
+    // to the standalone runtime (step D5), the cost tick until the cost job did
+    // (step D8), and seat assignment until the lead did (step D6): it now seats
+    // a session of the runtime's own records.
+    const root = testTempDir('runtime-seat-assign-');
     const checkout = projectFixture(join(root, 'product'));
     writeInstallationSettings(root, { runtime: 'standalone' });
+    const lead = createStandaloneRuntime({ home: root, run: realRunner }).start(
+      {
+        role: 'lead',
+        entry: { provider: 'claude', model: 'claude-sonnet-4-6' },
+        workspace: { folder: checkout },
+        labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+        prompt: 'You are the lead.',
+        interactive: true,
+      },
+    ).id!;
     // A `paseo` first on the PATH that only records that it ran.
     const bin = join(root, 'bin');
     mkdirSync(bin);
@@ -920,7 +924,7 @@ describe('installation settings name the runtime and default to paseo', () => {
     const cli = resolve(import.meta.dirname, '../factory.ts');
     const result = spawnSync(
       process.execPath,
-      ['--experimental-strip-types', cli, 'cost', 'tick'],
+      ['--experimental-strip-types', cli, 'seat', 'assign', 'lead', lead],
       {
         encoding: 'utf8',
         env: {
@@ -935,9 +939,11 @@ describe('installation settings name the runtime and default to paseo', () => {
       },
     );
     expect(result.stderr + result.stdout).not.toMatch(/not implemented/i);
-    expect(result.status).toBe(0);
+    expect(result.status, result.stderr).toBe(0);
     expect(existsSync(join(root, 'paseo-called'))).toBe(false);
-    expect(existsSync(join(root, 'cost-snapshots.jsonl'))).toBe(true);
+    expect(readFileSync(rosterPath(root), 'utf8')).toContain(
+      `| Lead | ${lead} |`,
+    );
   });
 });
 

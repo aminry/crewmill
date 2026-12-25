@@ -112,7 +112,11 @@ export function takeSnapshot(deps: Deps): Snapshot {
   });
   let listed: ListedAgent[];
   try {
-    listed = runtime.list() as ListedAgent[];
+    // The standalone runtime leaves an archived session out of its listing at
+    // once, so its last turn's cost is read with the archived ones (once each).
+    listed = runtime.list(
+      runtime.kind === 'standalone' ? { includeArchived: true } : {},
+    ) as ListedAgent[];
   } catch (error) {
     if (
       error instanceof RuntimeError &&
@@ -260,6 +264,8 @@ export interface DayTokens {
   >;
   /** Sessions whose tokens could not be read, by role and reason: agent IDs. */
   unreadable: Record<string, Record<string, string[]>>;
+  /** Of the sessions read, those of the standalone runtime. */
+  standalone?: number;
 }
 
 /** One session's cost on the days of a report: one task, once each task has its own session. */
@@ -305,7 +311,7 @@ export function dayTokens(
 ): DayTokens {
   const read = new Map<
     string,
-    { role: string; provider: string; usage: Usage }
+    { role: string; provider: string; usage: Usage; standalone: boolean }
   >();
   const unread = new Map<string, { role: string; reason: string }>();
   let recorded = false;
@@ -319,6 +325,7 @@ export function dayTokens(
           role: session.role,
           provider: session.provider ?? 'claude',
           usage,
+          standalone: session.runtime === 'standalone',
         });
       else if (session.unreadable?.days.includes(day))
         unread.set(id, {
@@ -333,7 +340,9 @@ export function dayTokens(
   const estimated: Record<string, number> = {};
   const estimatedByProvider: Record<string, number> = {};
   const bySession: DayTokens['bySession'] = {};
-  for (const [id, { role, provider, usage }] of read) {
+  let standalone = 0;
+  for (const [id, { role, provider, usage, standalone: own }] of read) {
+    if (own) standalone += 1;
     // Role totals are a seat's, both of its sessions; a session keeps its role.
     const seat = seatOf(role);
     const priced = provider !== 'claude' && !paid.has(id);
@@ -365,6 +374,7 @@ export function dayTokens(
     estimatedByProvider,
     bySession,
     unreadable,
+    ...(standalone ? { standalone } : {}),
   };
 }
 
@@ -601,6 +611,10 @@ const PROVIDER_NOTES: Record<string, string> = {
     "Antigravity: each model call's usage from the conversation's database under ~/.gemini/antigravity-cli/conversations, its subagents' conversations included. Paseo reports $0 for Antigravity and the account is a subscription, so its dollars are a list-price estimate at Google's Gemini API prices (Claude models at Anthropic's), not a bill. Antigravity records no cache writes: a Claude model's writes are in its uncached input, priced as input.",
 };
 
+/** What the numbers of the standalone runtime's sessions are, when the report has any. */
+export const STANDALONE_NOTE =
+  "Standalone runtime: a session's tokens by billing class are its CLI's own counts in its JSON output, on the UTC day each turn ended (a stopped turn's in the next turn's), and its dollars in the Paseo dollars column are the CLI's reported list-price cost, not Paseo's.";
+
 /** What the report says of a harness with no usage record it reads. */
 const unrecorded = (provider: string, sessions: number) =>
   `${provider}: ${plural(sessions, 'session')} with no token usage this report can read. Paseo records none for ${sessions === 1 ? 'it' : 'them'} (\`paseo inspect\` has no usage), and the factory has no reader for ${provider}'s own files, so ${sessions === 1 ? 'its' : 'their'} tokens and dollars are unknown, not zero.`;
@@ -623,7 +637,9 @@ function renderTokens(reports: Report[]): string[] {
   const dollars = new Map<string, number>();
   const landed = new Map<string, number>();
   const unreadable = new Map<string, Map<string, Set<string>>>();
+  let standalone = 0;
   for (const report of recorded) {
+    standalone += report.tokens.standalone ?? 0;
     for (const [role, one] of Object.entries(report.tokens.byRole))
       usage.set(role, addUsage(usage.get(role) ?? emptyUsage(), one));
     for (const [provider, roles] of Object.entries(report.tokens.byProvider))
@@ -794,6 +810,7 @@ function renderTokens(reports: Report[]): string[] {
       `Not readable, so not in the tokens (unknown, not zero): ${listed.join('; ')}.`,
     );
   }
+  if (standalone) lines.push(STANDALONE_NOTE);
   if (all.unpriced)
     lines.push(
       `${plural(all.unpriced, 'request')} on a model or tier with no list price here: in the tokens, not in the list-price dollars.`,
@@ -802,7 +819,8 @@ function renderTokens(reports: Report[]): string[] {
     lines.push(
       `Tokens not recorded on ${missing.map((report) => report.day).join(', ')}: those days are left out of this section, Paseo dollars included.`,
     );
-  if (unreadable.size || all.unpriced || missing.length) lines.push('');
+  if (unreadable.size || standalone || all.unpriced || missing.length)
+    lines.push('');
   return lines;
 }
 

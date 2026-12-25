@@ -31,6 +31,11 @@ import {
   textOf,
   wire,
 } from './antigravity.ts';
+import { wholeTotals, type ModelTotals } from './runtime/standalone/usage.ts';
+import {
+  createSessionStore,
+  type SessionRecord,
+} from './runtime/standalone/store.ts';
 import {
   agentRecord,
   agentRecords,
@@ -40,6 +45,16 @@ import {
   harnessSession,
   type ContextDirs,
 } from './context.ts';
+import { listPrice, standardListPrice, type RequestTokens } from './prices.ts';
+
+export {
+  listPrice,
+  PRICES,
+  standardListPrice,
+  type Price,
+  type Rates,
+  type RequestTokens,
+} from './prices.ts';
 
 /** One session-day's (or one role's) tokens by billing class. */
 export interface Usage {
@@ -78,179 +93,6 @@ export function addUsage(into: Usage, from: Usage): Usage {
 export function cacheReadShare(usage: Usage): number | null {
   const all = usage.input + usage.cacheWrite + usage.cacheRead;
   return all > 0 ? usage.cacheRead / all : null;
-}
-
-interface Rates {
-  input: number;
-  output: number;
-  /** A short cache write: Anthropic's 5-minute one, OpenAI's 30-minute one. */
-  cacheWrite5m: number;
-  /** A long cache write: Anthropic's 1-hour one, OpenAI's 12-hour one. */
-  cacheWrite1h: number;
-  cacheRead: number;
-}
-
-interface Price extends Rates {
-  /** A second rate card for prompts over `over` tokens. */
-  long?: Rates & { over: number };
-}
-
-/**
- * List prices in dollars per million tokens, standard tier, for the models the
- * team runs, from each provider's own price list.
- *
- * Anthropic (the claude-api skill's model table and migration notes, cached
- * 2026-11-03): a 5-minute cache write is 1.25x input and a 1-hour one 2x;
- * cache reads are 0.05x on Claude Opus 5.5 and Claude Sonnet 5.5, 0.025x on
- * Claude Fable 5.2, and 0.1x on Claude Haiku 5.5, whose prompts over 100k
- * tokens cost 5x.
- *
- * Google (aistudio.google.com/docs/pricing, read 2026-12-10): Gemini 4 output
- * includes thinking; implicit caching only, so there is no cache write price
- * and no storage price, and no long-prompt tier on the standard table.
- *
- * OpenAI (developers.openai.com/api/docs/pricing, read 2026-12-10): prompts
- * over 272k tokens are on the long-context card. `codex-auto-review`, the
- * model of Codex's own approval reviews, is not on the list.
- */
-export const PRICES: Record<string, Price> = {
-  'claude-fable-5-2': {
-    input: 8,
-    output: 40,
-    cacheWrite5m: 10,
-    cacheWrite1h: 16,
-    cacheRead: 0.2,
-  },
-  'claude-opus-5-5': {
-    input: 4,
-    output: 20,
-    cacheWrite5m: 5,
-    cacheWrite1h: 8,
-    cacheRead: 0.2,
-  },
-  'claude-sonnet-5-5': {
-    input: 2,
-    output: 10,
-    cacheWrite5m: 2.5,
-    cacheWrite1h: 4,
-    cacheRead: 0.1,
-  },
-  'claude-haiku-5-5': {
-    input: 0.1,
-    output: 0.5,
-    cacheWrite5m: 0.125,
-    cacheWrite1h: 0.2,
-    cacheRead: 0.01,
-    long: {
-      over: 100_000,
-      input: 0.5,
-      output: 2.5,
-      cacheWrite5m: 0.625,
-      cacheWrite1h: 1,
-      cacheRead: 0.05,
-    },
-  },
-  'gemini-4-neon': {
-    input: 3,
-    output: 15,
-    cacheWrite5m: 3,
-    cacheWrite1h: 3,
-    cacheRead: 0.15,
-  },
-  'gemini-4-carbon': {
-    input: 4,
-    output: 20,
-    cacheWrite5m: 4,
-    cacheWrite1h: 4,
-    cacheRead: 0.2,
-  },
-  'gemini-4-hydrogen': {
-    input: 1.5,
-    output: 7.5,
-    cacheWrite5m: 1.5,
-    cacheWrite1h: 1.5,
-    cacheRead: 0.075,
-  },
-  'gpt-6.2-sol': {
-    input: 2,
-    output: 10,
-    cacheWrite5m: 2.5,
-    cacheWrite1h: 5,
-    cacheRead: 0.1,
-    long: {
-      over: 272_000,
-      input: 4,
-      output: 15,
-      cacheWrite5m: 5,
-      cacheWrite1h: 10,
-      cacheRead: 0.2,
-    },
-  },
-  'gpt-6.1-sol': {
-    input: 2,
-    output: 10,
-    cacheWrite5m: 2.5,
-    cacheWrite1h: 5,
-    cacheRead: 0.1,
-    long: {
-      over: 272_000,
-      input: 4,
-      output: 15,
-      cacheWrite5m: 5,
-      cacheWrite1h: 10,
-      cacheRead: 0.2,
-    },
-  },
-};
-
-/**
- * The list price of a model as a harness names it: Antigravity names a Claude
- * model with its effort (`claude-opus-5-5-high`), which is priced as the model.
- */
-function priceOf(model: string): Price | undefined {
-  if (Object.hasOwn(PRICES, model)) return PRICES[model];
-  const base = /^(.+)-(?:low|medium|high|xhigh|max)$/.exec(model)?.[1];
-  return base && Object.hasOwn(PRICES, base) ? PRICES[base] : undefined;
-}
-
-export interface RequestTokens {
-  input: number;
-  write5m: number;
-  write1h: number;
-  read: number;
-  output: number;
-}
-
-function priceAtRates(rates: Rates, tokens: RequestTokens): number {
-  return (
-    (tokens.input * rates.input +
-      tokens.write5m * rates.cacheWrite5m +
-      tokens.write1h * rates.cacheWrite1h +
-      tokens.read * rates.cacheRead +
-      tokens.output * rates.output) /
-    1_000_000
-  );
-}
-
-/** One request's list price in dollars, or null when the model has none here. */
-export function listPrice(model: string, tokens: RequestTokens): number | null {
-  const price = priceOf(model);
-  if (!price) return null;
-  const prompt = tokens.input + tokens.write5m + tokens.write1h + tokens.read;
-  const rates = price.long && prompt > price.long.over ? price.long : price;
-  return priceAtRates(rates, tokens);
-}
-
-/**
- * Cumulative token list price on the standard rate card, or null when the model
- * has none here: multi-turn session totals must not trigger per-request long-context tiers.
- */
-export function standardListPrice(
-  model: string,
-  tokens: RequestTokens,
-): number | null {
-  const price = priceOf(model);
-  return price ? priceAtRates(price, tokens) : null;
 }
 
 const DAY = /^\d{4}-\d{2}-\d{2}T/;
@@ -434,6 +276,8 @@ export interface SessionTokens {
   role: string;
   /** The session's harness: `claude`, `codex`, `antigravity`, `devin` ... Absent in readings before 2026-12-10: Claude. */
   provider?: string;
+  /** Read from the standalone runtime's records, not Paseo's; absent for Paseo's. */
+  runtime?: 'standalone';
   /** Usage by UTC day; a day with no request is absent. */
   days?: Record<string, Usage>;
   /** Not readable: the harness with no usage record here (devin ...) or the record that is missing, and the days it was active. */
@@ -961,15 +805,96 @@ function sessionUsageReader(dirs: ContextDirs) {
   };
 }
 
+// The standalone runtime. Its supervisor keeps each session's tokens by
+// billing class in the session's record, per UTC day of the turn that
+// reported them and by model, from the CLI's own counts (its JSON output),
+// with the CLI's list-price cost of them when it gave one; this prices the
+// rest from the price table.
+
+/** One model's tokens on a day as Usage: the CLI's cost of them, or their list price. */
+function modelUsage(model: string, totals: ModelTotals): Usage {
+  const tokens = {
+    input: totals.input,
+    write5m: totals.cacheWrite5m,
+    write1h: totals.cacheWrite1h,
+    read: totals.cacheRead,
+    output: totals.output,
+  };
+  // A day's sum of many requests: the standard card, as for a session total.
+  const dollars = totals.costUsd ?? standardListPrice(model, tokens);
+  return {
+    input: totals.input,
+    cacheWrite: totals.cacheWrite5m + totals.cacheWrite1h,
+    cacheRead: totals.cacheRead,
+    output: totals.output,
+    dollars: dollars ?? 0,
+    unpriced: dollars === null ? 1 : 0,
+  };
+}
+
+/** A standalone session's tokens on each of `days` (UTC), or on every day it has with none given. */
+export function standaloneUsage(
+  record: Pick<SessionRecord, 'tokens'>,
+  days: string[] | null,
+): Record<string, Usage> {
+  const byDay: Record<string, Usage> = {};
+  for (const [day, models] of Object.entries(record.tokens ?? {})) {
+    if (days && !days.includes(day)) continue;
+    const usage = emptyUsage();
+    let read = 0;
+    for (const [model, totals] of Object.entries(models ?? {}))
+      // Counts the record does not hold whole are left out, not read as zero.
+      if (wholeTotals(totals)) {
+        addUsage(usage, modelUsage(model, totals));
+        read++;
+      }
+    if (!read) continue;
+    usage.dollars = Math.round(usage.dollars * 1e6) / 1e6;
+    byDay[day] = usage;
+  }
+  return byDay;
+}
+
+/** The standalone runtime's session records in `home` that parse, archived ones included. */
+function standaloneRecords(home: string | undefined): SessionRecord[] {
+  if (!home) return [];
+  const store = createSessionStore({ home });
+  return store.ids().flatMap((id) => {
+    try {
+      return [store.read(id)];
+    } catch {
+      // Being written, or not a record.
+      return [];
+    }
+  });
+}
+
+/** Why a standalone session that ran turns has no tokens: its turns predate their recording, reported none, or the record's are not whole. */
+export const STANDALONE_MISSING = 'no readable token counts in its turns';
+
 /** A single task's lifetime usage, with the same accounting as the cost report. */
 export function taskUsageReader(dirs: ContextDirs, team: string) {
   const read = sessionUsageReader(dirs);
+  const standalone = dirs.standaloneHome
+    ? createSessionStore({ home: dirs.standaloneHome })
+    : null;
   return (
     id: string,
     provider: string | null,
     created: number,
   ): Usage | null => {
     if (!UUID.test(id) || !Number.isFinite(created)) return null;
+    if (standalone?.exists(id)) {
+      try {
+        const own = standalone.read(id);
+        if (own.labels.team !== team || own.entry.provider !== provider)
+          return null;
+        const usage = Object.values(standaloneUsage(own, null));
+        return usage.length ? usage.reduce(addUsage, emptyUsage()) : null;
+      } catch {
+        return null;
+      }
+    }
     const record = agentRecord(id, dirs.agentsDir);
     if (
       !record ||
@@ -990,9 +915,9 @@ export function taskUsageReader(dirs: ContextDirs, team: string) {
 }
 
 /**
- * Every session of `team` (its Paseo `team` label) active on any of `days` (UTC, in any order), from
- * Paseo's stored agent records, with its tokens on those days, or why they
- * cannot be read. Claude Code's transcripts, Codex's rollouts and
+ * Every session of `team` (its `team` label) active on any of `days` (UTC, in
+ * any order), from Paseo's stored agent records and the standalone runtime's
+ * session records, with its tokens on those days, or why they cannot be read. Claude Code's transcripts, Codex's rollouts and
  * Antigravity's conversation databases are read; any other harness is listed
  * as unreadable by its name. A readable session with no request on those days
  * is left out. Keyed by agent ID.
@@ -1039,6 +964,37 @@ export function readSessionTokens(
     // A session that made no request on those days adds nothing: left out.
     if (Object.keys(usage).length)
       sessions[id] = { role, provider, days: usage };
+  }
+  for (const record of standaloneRecords(dirs.standaloneHome)) {
+    if (record.labels.team !== team || !record.turns) continue;
+    const created = Date.parse(record.createdAt) || 0;
+    const active = Date.parse(record.lastActivityAt) || Infinity;
+    const activeDays = ordered.filter((day) => {
+      const start = Date.parse(`${day}T00:00:00Z`);
+      return created < start + 86_400_000 && active >= start;
+    });
+    if (!activeDays.length) continue;
+    const role = record.labels.role || 'unlabelled';
+    const provider = record.entry.provider;
+    const usage = standaloneUsage(record, ordered);
+    if (Object.keys(usage).length)
+      sessions[record.id] = {
+        role,
+        provider,
+        runtime: 'standalone',
+        days: usage,
+      };
+    // No counts kept, or none whole on a day it was active: unknown, not zero.
+    else if (
+      !record.tokens ||
+      activeDays.some((day) => Object.hasOwn(record.tokens!, day))
+    )
+      sessions[record.id] = {
+        role,
+        provider,
+        runtime: 'standalone',
+        unreadable: { reason: STANDALONE_MISSING, days: activeDays },
+      };
   }
   return sessions;
 }

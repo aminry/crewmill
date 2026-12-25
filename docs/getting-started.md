@@ -19,7 +19,7 @@ The factory runs on macOS.
 Setup checks everything it needs and says how to install what is missing, but it starts from four things it cannot install for you:
 
 - Git, the Node version in [`.nvmrc`](../.nvmrc) or newer, and pnpm, which the setup script itself runs on.
-- Something to run the agent sessions: [Paseo](https://github.com/getpaseo/paseo) with its daemon running and at least one provider account signed in (Claude or Codex), or the Claude Code CLI (`claude`) signed in, which the factory's own standalone runtime runs without Paseo.
+- Something to run the agent sessions: [Paseo](https://github.com/getpaseo/paseo) with its daemon running and at least one provider account signed in (Claude or Codex), or a provider CLI signed in (Claude Code's `claude`, Codex's `codex` or Antigravity's `agy`), which the factory's own standalone runtime runs without Paseo.
   The `runtime` step suggests Paseo when its daemon runs, and the standalone runtime otherwise.
 - A GitHub account with admin access to the repository, since setup writes its labels, branch ruleset and merge settings.
 - A repository with an initial commit and a CI workflow that runs on its pull requests.

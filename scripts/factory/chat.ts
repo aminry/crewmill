@@ -17,7 +17,11 @@ import { readRoster } from './product.ts';
 import type { Roster } from './product.ts';
 import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import { STANDALONE_ADAPTERS } from './runtime/standalone/adapters.ts';
-import type { FeedItem, ProviderAdapter } from './runtime/standalone/claude.ts';
+import type {
+  FeedItem,
+  FeedReader,
+  ProviderAdapter,
+} from './runtime/standalone/adapter.ts';
 import {
   createSessionStore,
   type SessionRecord,
@@ -60,6 +64,8 @@ interface TurnView {
   partial: string;
   /** Whether how the turn ended has been shown. */
   ended: boolean;
+  /** The adapter's reader of this turn's output, made at its first line. */
+  reader?: FeedReader;
 }
 
 export interface ChatFeedOptions {
@@ -146,9 +152,10 @@ export function createChatFeed(options: ChatFeedOptions) {
     if (final) view.partial = '';
     const adapter = adapters[record.entry.provider];
     if (!adapter) return [];
+    const reader = (view.reader ??= adapter.feedReader());
     return lines
       .filter((line) => line.trim())
-      .flatMap((line) => adapter.feedItems(line).map(itemEntry));
+      .flatMap((line) => reader(line).map(itemEntry));
   };
 
   return {

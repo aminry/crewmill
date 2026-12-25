@@ -214,6 +214,57 @@ describe('the chat feed', () => {
     expect(feed.poll()).toEqual([]);
   });
 
+  test('reads a turn by its session’s provider, one reader across polls', () => {
+    const t = installation();
+    t.store.update(t.lead, (record) => ({
+      ...record,
+      entry: { provider: 'codex', model: 'gpt-6.2-sol', mode: 'auto' },
+    }));
+    const feed = createChatFeed({
+      store: t.store,
+      id: t.lead,
+      name: 'lead',
+      sent: [],
+    });
+    t.store.claim(t.lead, 1);
+    t.store.update(t.lead, (record) => ({
+      ...record,
+      status: 'running',
+      turn: {
+        n: 1,
+        pid: 1,
+        startedAt: '2026-12-25T10:00:00Z',
+        deadline: '2026-12-25T14:00:00Z',
+      },
+    }));
+    const output = join(t.store.turnPath(t.lead, 1), 'output.jsonl');
+    const command = {
+      id: 'item_1',
+      type: 'command_execution',
+      command: 'gh pr list',
+    };
+    writeFileSync(
+      output,
+      line({ type: 'thread.started', thread_id: 'x' }) +
+        line({ type: 'item.started', item: command }),
+    );
+    expect(feed.poll().slice(-1)).toEqual([
+      { kind: 'tool', lines: ['  · command_execution gh pr list'] },
+    ]);
+    // The same command completing is not shown again.
+    appendFileSync(
+      output,
+      line({ type: 'item.completed', item: { ...command, exit_code: 0 } }) +
+        line({
+          type: 'item.completed',
+          item: { id: 'item_2', type: 'agent_message', text: 'Two pulls.' },
+        }),
+    );
+    expect(feed.poll()).toEqual([
+      { kind: 'text', lines: ['lead: Two pulls.'] },
+    ]);
+  });
+
   test('Claude Code’s stream shows its text and its tool calls by their main input', () => {
     expect(
       claudeFeedItems(

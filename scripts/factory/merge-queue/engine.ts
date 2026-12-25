@@ -63,6 +63,33 @@ export interface QueueEntrySnapshot {
   state: 'queued' | 'checking';
 }
 
+/**
+ * A pull request's place in the engine's queue as the collector records it in
+ * the pull request's `queueEntry` field: `none` when its read of the queue
+ * found no entry. The field is absent when the engine has no queue read.
+ */
+export type CollectedQueueEntry = QueueEntrySnapshot['state'] | 'none';
+
+/** The collector's `queueEntry` field for one pull request, from a read of the queue. */
+export function collectedQueueEntry(
+  entries: ReadonlyMap<number, QueueEntrySnapshot>,
+  number: number,
+): CollectedQueueEntry {
+  return entries.get(number)?.state ?? 'none';
+}
+
+/**
+ * A collected `queueEntry` field as `PullRef.queueEntry`: the entry, null when
+ * the read found none, and undefined when no read was recorded.
+ */
+export function queueEntryFromField(
+  value: unknown,
+): QueueEntrySnapshot | null | undefined {
+  if (value === 'queued' || value === 'checking') return { state: value };
+  if (value === 'none') return null;
+  return undefined;
+}
+
 /** Every entry of the engine's queue for the base, by pull request number. */
 export type QueueSnapshot =
   | { ok: true; entries: ReadonlyMap<number, QueueEntrySnapshot> }

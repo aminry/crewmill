@@ -17,6 +17,7 @@ import { factoryPaths } from '../log.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import { REVIEW_JOB_SECONDS } from '../review-dispatch.ts';
 import { withReviews } from '../review-request.ts';
+import { runtimeCommands } from '../runtime/standalone/adapters.ts';
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -281,8 +282,9 @@ test('recycle/install.sh on a standalone installation needs the provider CLI on 
       }).stdout.trim(),
       join(tools, tool),
     );
-  // The fixture stands in for every runtime's command: here neither is there.
-  for (const tool of ['paseo', 'claude']) rmSync(join(bin, tool));
+  // The fixture stands in for every runtime's command: here none is there.
+  for (const tool of ['paseo', ...runtimeCommands('standalone')])
+    rmSync(join(bin, tool));
   const path = `${bin}:${tools}:/usr/bin:/bin:/usr/sbin:/sbin`;
   const run = () =>
     spawnSync(
@@ -301,7 +303,9 @@ test('recycle/install.sh on a standalone installation needs the provider CLI on 
     );
   const without = run();
   expect(without.status).toBe(1);
-  expect(without.stderr).toContain('recycle/install.sh: claude is not on PATH');
+  expect(without.stderr).toContain(
+    'no provider CLI the standalone runtime runs is on PATH (claude, codex, agy)',
+  );
   stub(bin, 'claude', 'exit 0');
   const on = run();
   expect([on.status, on.stderr]).toEqual([0, '']);
