@@ -18,6 +18,7 @@ import {
   beforeAll,
   describe,
   expect,
+  onTestFinished,
   test,
   vi,
 } from 'vitest';
@@ -5985,6 +5986,24 @@ describe('reviews on the standalone runtime', () => {
       now: f.now,
       say: () => undefined,
     });
+    // The supervisor runs its loop, holding its lock, as the `agents` launchd
+    // agent does: the review job starts no review without one.
+    let stop: (() => Promise<void>) | undefined;
+    const startSupervisor = () => {
+      const controller = new AbortController();
+      const running = supervisor.run({
+        intervalMs: 20,
+        signal: controller.signal,
+      });
+      stop = async () => {
+        controller.abort();
+        await running;
+        stop = undefined;
+      };
+    };
+    const stopSupervisor = async () => stop?.();
+    startSupervisor();
+    onTestFinished(stopSupervisor);
     // What the review job's own runtime reads: the same records.
     const runtime = createStandaloneRuntime({ home: root, run: f.run, env });
     const sessions = createSessionStore({ home: root, env });
@@ -6009,7 +6028,15 @@ describe('reviews on the standalone runtime', () => {
               env: Record<string, string | undefined>;
             },
         );
-    return { root, runtime, sessions, turn, readCalls };
+    return {
+      root,
+      runtime,
+      sessions,
+      turn,
+      readCalls,
+      startSupervisor,
+      stopSupervisor,
+    };
   };
 
   test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', async () => {
@@ -6102,6 +6129,84 @@ describe('reviews on the standalone runtime', () => {
     expect(s.runtime.workspace.list()).toEqual([]);
     expect(existsSync(folder)).toBe(true);
     expect(f.launches).toEqual([]);
+  });
+
+  test('with the supervisor not running, the review job says so and starts no review, until one runs again', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    const limits = { reviewLimits: { g5: 3, g6: 1 } };
+    expect(f.ask(PRODUCT_REPO, 4706, 'g5')).toBe(0);
+    f.tick({}, 'on', limits);
+    const [first] = readReviews(f.paths);
+    expect(first).toMatchObject({ status: 'active' });
+    expect(s.runtime.supervisor!()).toEqual({
+      alive: true,
+      detail: `pid ${process.pid} holds sessions/.supervisor.lock`,
+    });
+
+    // The `agents` agent stops with the review's first turn waiting: the
+    // session still lists as `running`, and keeps its slot.
+    await s.stopSupervisor();
+    expect(s.runtime.list()).toMatchObject([
+      { id: first!.agent, status: 'running' },
+    ]);
+    expect(f.ask(PRODUCT_REPO, 4707, 'g5')).toBe(0);
+    const supervisorLines = () =>
+      f.warnings.filter((line) => line.includes('standalone supervisor'));
+    const statuses = () => readReviews(f.paths).map((row) => row.status);
+    // The first pass holds the start; a supervisor launchd is restarting is
+    // down for seconds, so the line waits until it stays down.
+    const downSince = f.now().toISOString();
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'queued']);
+    expect(readDispatch(f.paths).supervisorDown).toBe(downSince);
+    expect(supervisorLines()).toEqual([]);
+    f.advance(2);
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'queued']);
+    expect(supervisorLines()).toEqual([
+      `REVIEW ACTION: the standalone supervisor is not running (no process holds sessions/.supervisor.lock) since ${downSince}: 1 review session(s) wait for a turn and 1 queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+    ]);
+    expect(f.status(limits.reviewLimits)).toContain(
+      `  G5 queue (waiting: the standalone supervisor is not running, since ${downSince.slice(11, 19)}Z): 1. ${PRODUCT_REPO.slice(PRODUCT_REPO.indexOf('/') + 1)}#4707 (2 min, full)`,
+    );
+    // The lead's queued-review notice names the reason once it settles.
+    expect(reviewQueuedWatch(f.paths, f.now(), 1, true).lines).toEqual([]);
+    // Said no more often than other review trouble: once an hour.
+    f.advance(30);
+    f.tick({}, 'on', limits);
+    expect(supervisorLines()).toHaveLength(1);
+    expect(statuses()).toEqual(['active', 'queued']);
+    const [queued] = reviewQueuedWatch(f.paths, f.now(), 1, true).lines;
+    expect(queued).toMatch(
+      /^ACTION review-queued review:\S+ supervisor 32 g5 /,
+    );
+    expect(reviewQueuedHint(queued!)).toContain(
+      'the standalone supervisor is not running, so no review session starts',
+    );
+    f.advance(31);
+    f.jobPass(limits);
+    expect(supervisorLines()).toHaveLength(2);
+    expect(statuses()).toEqual(['active', 'queued']);
+
+    // A supervisor runs again: the next pass starts the held review and
+    // records no wait, and the waiting session gets its turn.
+    s.startSupervisor();
+    f.tick({}, 'on', limits);
+    expect(statuses()).toEqual(['active', 'active']);
+    expect(readDispatch(f.paths).supervisorDown).toBeUndefined();
+    expect(f.status(limits.reviewLimits).join('\n')).not.toContain(
+      'supervisor',
+    );
+    f.advance(61);
+    f.tick({}, 'on', limits);
+    expect(supervisorLines()).toHaveLength(2);
+    await s.turn(first!.agent!);
+    expect(s.runtime.list()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: first!.agent, status: 'idle' }),
+      ]),
+    );
   });
 
   test('a finished standalone review whose folder is gone is still archived', async () => {

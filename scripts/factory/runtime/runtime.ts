@@ -311,6 +311,13 @@ export type DescribedOperation =
   | { kind: 'workspace.create'; spec: WorkspaceSpec }
   | { kind: 'workspace.archive'; id: string };
 
+/** Whether the runtime's own process that runs sessions' turns is running. */
+export interface SupervisorHealth {
+  alive: boolean;
+  /** What the runtime read, for a line that says so: the holder's pid, or why none runs. */
+  detail: string;
+}
+
 /**
  * Every read and write fails with a RuntimeError; `send` and `resume` answer a
  * Delivery instead, since a refused message is an expected outcome.
@@ -351,4 +358,11 @@ export interface AgentRuntime {
   schedules(): RuntimeSchedule[];
   /** What a write would run, in the runtime's own terms, for a dry run's log. */
   describe(operation: DescribedOperation): string;
+  /**
+   * Whether the factory's own process that runs the turns is up: the
+   * standalone runtime's supervisor, without which a session waiting for a
+   * turn lists as `running` and never gets one. A runtime that runs turns in
+   * a process of its own (Paseo's daemon, whose absence fails `list`) has none.
+   */
+  supervisor?(): SupervisorHealth;
 }

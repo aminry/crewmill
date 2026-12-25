@@ -18,9 +18,10 @@
 //   that restarts finds each running turn by its pid (checked against its
 //   command line, so a reused pid is never taken for it), waits for it, and
 //   reads its output when it ends. A turn that died with the Mac hands its
-//   messages back to the inbox once.
+//   messages back to the inbox once, and so does a turn whose messages a
+//   supervisor took but stopped before recording, when the next one starts.
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, openSync, readFileSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
@@ -347,10 +348,11 @@ export class Supervisor {
   ): Promise<void> {
     // A new installation's home has no sessions folder until its first start.
     this.store.ensureRoot();
-    const release = takeLock(join(this.store.root, '.supervisor.lock'), {
+    const release = takeLock(this.store.supervisorLock, {
       timeoutMs: 15_000,
     });
     try {
+      this.handBackOrphanedClaims();
       while (!options.signal?.aborted && !options.stopWhen?.()) {
         try {
           this.tick();
@@ -371,6 +373,36 @@ export class Supervisor {
       }
     } finally {
       release();
+    }
+  }
+
+  /**
+   * Put back in the inbox the messages a supervisor claimed for a turn and
+   * then stopped before recording it (the short span around the CLI's
+   * spawn): run once a supervisor holds the lock, when no other can be
+   * claiming. Left there, they would list the session as `running` with no
+   * turn ever coming. A turn whose CLI wrote output may have seen them, so
+   * they come back marked as redelivered, as a lost turn's do; the turn's
+   * folder moves aside, so the turn that takes them starts in a clean one.
+   */
+  private handBackOrphanedClaims(): void {
+    for (const id of this.store.ids()) {
+      try {
+        const record = this.store.read(id);
+        if (record.turn || record.status === 'archived') continue;
+        const n = record.turns + 1;
+        const folder = this.store.turnPath(id, n);
+        const ran = readText(join(folder, 'output.jsonl')).trim() !== '';
+        const moved = this.store.unclaim(id, n, ran);
+        if (!moved) continue;
+        renameSync(folder, `${folder}.orphaned-${this.now().getTime()}`);
+        this.store.log(
+          id,
+          `turn ${n} took ${moved} message(s) and was never recorded (the supervisor stopped before its CLI was tracked): back in the inbox${ran ? ', marked as redelivered, since its CLI wrote output' : ''}`,
+        );
+      } catch (error) {
+        this.say(`session ${id}: ${(error as Error).message}`);
+      }
     }
   }
 
