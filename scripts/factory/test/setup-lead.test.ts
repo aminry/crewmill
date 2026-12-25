@@ -88,6 +88,16 @@ function paseoReads(
   };
 }
 
+/** Paseo's reads with its project list, which `paseo project create` adds to. */
+function paseoWithProjects(projects: { projectId: string; path: string }[]) {
+  const reads = paseoReads([]);
+  const run: Runner = (command, args, options) =>
+    command === 'paseo' && args.join(' ') === 'project ls --json'
+      ? ok(projects)
+      : reads(command, args, options);
+  return { run, projects };
+}
+
 function harness(steps: SetupStep[], run: Runner, home = testTempDir('lead-')) {
   const out: string[] = [];
   const err: string[] = [];
@@ -240,6 +250,125 @@ describe('the lead step', () => {
         by: LEAD,
       }),
     ]);
+  });
+
+  test('registers a checkout that no Paseo project has as its folder before it starts the lead there', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_other1', path: testTempDir('lead-other-') },
+    ]);
+    const step = createLeadStep({
+      factoryCli: CLI,
+      checkout,
+      paseoProjectId: '',
+    });
+    const t = harness([step], paseo.run);
+    const answers = { 'lead.model': 'opus' };
+    expect(await runSetup(t.deps, t.options({ planJson: true, answers }))).toBe(
+      0,
+    );
+    const [planned] = JSON.parse(t.out.join('\n')).steps;
+    expect(planned.detected.lines).toContain(
+      `Paseo project: none has ${checkout} as its folder`,
+    );
+    expect(planned.changes.map((change: Change) => change.summary)).toEqual([
+      'initialize the private seat state',
+      `register ${checkout} as a Paseo project, which the lead and the task runner start their sessions in`,
+      'start the lead session on claude/claude-opus-5-5 and seat it',
+    ]);
+    expect(planned.changes[1]).toMatchObject({
+      command: 'paseo',
+      args: ['project', 'create', checkout],
+    });
+
+    // Registered: nothing more to create, and the check passes.
+    paseo.projects.push({ projectId: 'prj_made1', path: checkout });
+    const again = harness([step], paseo.run, t.home);
+    expect(
+      await runSetup(again.deps, again.options({ planJson: true, answers })),
+    ).toBe(0);
+    const [next] = JSON.parse(again.out.join('\n')).steps;
+    expect(next.detected.lines).toContain(
+      `Paseo project: prj_made1 has ${checkout} as its folder`,
+    );
+    expect(
+      next.changes.some((change: Change) =>
+        change.summary.startsWith('register'),
+      ),
+    ).toBe(false);
+  });
+
+  test('two Paseo projects on the checkout: it starts no lead and names the fix', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_one1', path: checkout },
+      { projectId: 'prj_two2', path: checkout },
+    ]);
+    const t = harness(
+      [createLeadStep({ factoryCli: CLI, checkout, paseoProjectId: '' })],
+      paseo.run,
+    );
+    saveSeatState(t.home, []);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(1);
+    expect(t.made).toEqual([]);
+    expect(t.out).toContain(
+      `  FAILED Paseo project: set product.paseoProjectId in .factory/project.yml to the one to use (paseo project delete <project-id> removes another, with all of its workspaces)`,
+    );
+  });
+
+  test('a placeholder product.paseoProjectId, which the launch refuses, starts no lead and fails the check', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_one1', path: checkout },
+    ]);
+    const t = harness(
+      [
+        createLeadStep({
+          factoryCli: CLI,
+          checkout,
+          paseoProjectId: 'prj_0000000000000000',
+        }),
+      ],
+      paseo.run,
+    );
+    saveSeatState(t.home, []);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(1);
+    expect(t.made).toEqual([]);
+    expect(t.out).toContain(
+      '    Paseo project: product.paseoProjectId is the placeholder prj_0000000000000000, which the lead launch and the task runner refuse',
+    );
+    expect(t.out).toContainEqual(
+      expect.stringMatching(
+        /^ {2}FAILED Paseo project: set product\.paseoProjectId/,
+      ),
+    );
+  });
+
+  test('a configured product.paseoProjectId needs no Paseo project lookup', async () => {
+    const t = harness(
+      [createLeadStep({ factoryCli: CLI, checkout: testTempDir('lead-') })],
+      paseoReads([]),
+    );
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ planJson: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(0);
+    const [step] = JSON.parse(t.out.join('\n')).steps;
+    expect(step.detected.lines).toContain(
+      `Paseo project: ${PRODUCT.paseoProjectId} (product.paseoProjectId)`,
+    );
   });
 
   test('suggests the accounts step’s lead account and refuses a route the runtime has no account for', async () => {

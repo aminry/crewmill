@@ -201,8 +201,13 @@ for tool in python3 node gh paseo git curl pnpm; do
   }
   path="$(dirname "$found"):$path"
 done
-# The dashboard's browser check and the staging resets use the product's packages.
-pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+# The dashboard's browser check and the staging resets use the product's packages;
+# a product with no pnpm lockfile (no Node packages, or another package manager) has none to install.
+if [[ -f $product/pnpm-lock.yaml ]]; then
+  pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+else
+  echo "install.sh: $product has no pnpm-lock.yaml, so no product packages are installed"
+fi
 # Older worktrees whose heavy.sh predates the machine-wide root count slots
 # under ${TMPDIR:-/tmp}; launchd gives none, so set TMPDIR to the per-user
 # temporary directory that current heavy.sh and agents share.

@@ -211,13 +211,29 @@ export interface MakeDeps {
   waitForPerson: (change: Extract<Change, { kind: 'manual' }>) => Promise<void>;
 }
 
-function check(result: ReturnType<Runner>, what: string) {
+/**
+ * Throws why a call failed. A `gh` call puts its reason on its first line; a
+ * command (an installer that prints its progress first) on its last
+ * (docs/notes/maintenance.md, "Keep the reason a child command failed").
+ */
+function check(
+  result: ReturnType<Runner>,
+  what: string,
+  reasonLine: 'first' | 'last' = 'first',
+) {
   if (result.code !== 0) {
     // Shorten the command, not the failure reason, so long paths never hide why it failed.
     const label = what.length > 160 ? `${what.slice(0, 157)}...` : what;
+    const line = (text: string) => {
+      const lines = text
+        .trim()
+        .split('\n')
+        .filter((one) => one.trim() !== '');
+      return (reasonLine === 'first' ? lines[0] : lines.at(-1))?.trim() ?? '';
+    };
     const detail = (
-      result.stderr.trim().split('\n')[0] ||
-      result.stdout.trim().split('\n')[0] ||
+      line(result.stderr) ||
+      line(result.stdout) ||
       `exit ${result.code}`
     ).slice(0, 220);
     throw new Error(`setup: ${label} failed: ${detail}`);
@@ -311,6 +327,7 @@ export async function makeChange(change: Change, deps: MakeDeps) {
           ...(deps.env ? { env: deps.env } : {}),
         }),
         shellLine(change.command, change.args),
+        'last',
       );
       return;
     case 'manual':
@@ -527,7 +544,7 @@ function paseoReads(args: readonly string[]) {
     return true;
   if (
     args.length === 3 &&
-    (args[0] === 'provider' || args[0] === 'usage') &&
+    (args[0] === 'provider' || args[0] === 'usage' || args[0] === 'project') &&
     args[1] === 'ls' &&
     args[2] === '--json'
   )

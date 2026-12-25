@@ -1,10 +1,14 @@
 // The `crewmill setup` and `crewmill doctor` front ends: the arguments, the
 // answers file, and the terminal's prompts.
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { Writable } from 'node:stream';
 import { parse } from 'yaml';
+import { installationName, withName } from '../installation.ts';
+import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
 import { realRunner } from '../runner.ts';
 import {
   callerFrom,
@@ -198,11 +202,62 @@ export function realSetupIo(interactive: boolean): SetupIo {
   };
 }
 
-/** Where the setup state is kept: the installation home. */
-async function installationHome() {
+/**
+ * The environment of a first install: a run from a checkout of the factory
+ * with no product checkout beside it (a Git checkout at PRODUCT_DIR) and none
+ * named (`scripts/setup.sh` on a fresh clone). It acts for the installation it is about to make, so it gets
+ * that installation's home and product checkout as the installed commands set
+ * them (install-commands.sh); null when the environment already names one.
+ */
+export function firstInstallEnv(
+  env: NodeJS.ProcessEnv,
+  userHome: string,
+  productDir = PRODUCT_DIR,
+): NodeJS.ProcessEnv | null {
+  // A product folder beside the clone counts only when it is a Git checkout.
+  if (env.FACTORY_PRODUCT_DIR || existsSync(join(productDir, '.git')))
+    return null;
+  const name = installationName(env);
+  const home = resolve(
+    env.FACTORY_HOME ||
+      join(userHome, name ? withName(FACTORY_HOME, name) : FACTORY_HOME),
+  );
+  return {
+    ...env,
+    FACTORY_HOME: home,
+    FACTORY_PRODUCT_DIR: join(home, 'product'),
+  };
+}
+
+/**
+ * The product checkout is named once, when the process starts
+ * (project-bootstrap.ts), and the steps after `installation` load the project
+ * from it in this process, so a first install runs again with its environment.
+ */
+export type Rerun = (env: NodeJS.ProcessEnv) => number;
+
+const realRerun: Rerun = (env) =>
+  spawnSync(
+    process.execPath,
+    [...process.execArgv, resolve(process.argv[1]!), ...process.argv.slice(2)],
+    { env, stdio: 'inherit' },
+  ).status ?? 1;
+
+/**
+ * Where the setup state is kept: the installation home. Before the installation
+ * has a product checkout (a first install, see firstInstallEnv) the project's
+ * settings do not load yet, so the home is the one the environment names.
+ */
+async function installationHome(env: NodeJS.ProcessEnv) {
+  if (
+    env.FACTORY_HOME &&
+    env.FACTORY_PRODUCT_DIR &&
+    !existsSync(env.FACTORY_PRODUCT_DIR)
+  )
+    return resolve(env.FACTORY_INSTALLATION_HOME || env.FACTORY_HOME);
   const { commandPaths } = await import('../command-registry.ts');
   const { sharedRoot } = await import('../log.ts');
-  return sharedRoot(await commandPaths(false));
+  return sharedRoot(await commandPaths(false), env);
 }
 
 /** The caller, the lead read from the project's roster. */
@@ -232,7 +287,7 @@ export async function realEngineDeps(
 ): Promise<EngineDeps> {
   let home: string;
   try {
-    home = await installationHome();
+    home = await installationHome(process.env);
   } catch (error) {
     if (!forDoctor) throw error;
     home = '';
@@ -253,17 +308,47 @@ export async function realEngineDeps(
   };
 }
 
+/** The first install's environment, null, or the exit status of a bad installation name. */
+/** Where a command runs: its environment, the user's home and the product checkout it would use. */
+export interface CommandPlace {
+  env: NodeJS.ProcessEnv;
+  userHome: string;
+  productDir: string;
+}
+
+const thisPlace = (): CommandPlace => ({
+  env: process.env,
+  userHome: homedir(),
+  productDir: PRODUCT_DIR,
+});
+
+function firstInstallEnvOrStop(
+  place: CommandPlace,
+): NodeJS.ProcessEnv | null | number {
+  try {
+    return firstInstallEnv(place.env, place.userHome, place.productDir);
+  } catch (error) {
+    process.stderr.write(`setup: ${(error as Error).message}\n`);
+    return 2;
+  }
+}
+
 /** `crewmill setup`: the exit status. */
 export async function setupCommand(
   args: readonly string[],
   depsFor: (io: SetupIo) => Promise<EngineDeps> = realEngineDeps,
   interactive = process.stdin.isTTY === true,
+  rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
 ): Promise<number> {
   const parsed = parseSetupArgs(args);
   if (typeof parsed === 'string') {
     process.stderr.write(`setup: ${parsed}\nusage: ${SETUP_USAGE}\n`);
     return 2;
   }
+  const first = firstInstallEnvOrStop(place);
+  if (typeof first === 'number') return first;
+  if (first) return rerun(first);
   const { runSetup } = await import('./engine.ts');
   let answers: Answers;
   try {
@@ -292,11 +377,16 @@ export async function doctorCommand(
   args: readonly string[],
   depsFor: (io: SetupIo) => Promise<EngineDeps> = (io) =>
     realEngineDeps(io, true),
+  rerun: Rerun = realRerun,
+  place: CommandPlace = thisPlace(),
 ): Promise<number> {
   if (args.length > 0) {
     process.stderr.write('usage: crewmill doctor\n');
     return 2;
   }
+  const first = firstInstallEnvOrStop(place);
+  if (typeof first === 'number') return first;
+  if (first) return rerun(first);
   const { runDoctorSteps } = await import('./engine.ts');
   return runDoctorSteps(await depsFor(realSetupIo(false)));
 }
