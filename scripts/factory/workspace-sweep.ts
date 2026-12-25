@@ -1603,19 +1603,25 @@ function archiveGroup(
   }
   // Paseo removes the worktree with the last record on it, so the members
   // are archived one after another with no new look at the worktree between.
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
   for (const ws of live.members) {
-    const res = deps.run('paseo', ['workspace', 'archive', ws.workspaceId]);
-    if (res.code === 0 && !res.signal) {
-      tally.archived += 1;
-      tally.archivedIds.add(ws.workspaceId);
+    try {
+      runtime.workspace.archive(ws.workspaceId);
+    } catch (error) {
+      if (!(error instanceof RuntimeError)) throw error;
       deps.out(
-        `archived workspace ${ws.workspaceId} (${wsLabel(ws)}): ${one.reason}`,
+        `could not archive workspace ${ws.workspaceId}: ${error.signal ? `stopped by ${error.signal}` : `exit ${String(error.code ?? 1)}`}`,
       );
-    } else {
-      deps.out(
-        `could not archive workspace ${ws.workspaceId}: exit ${String(res.code)}`,
-      );
+      continue;
     }
+    tally.archived += 1;
+    tally.archivedIds.add(ws.workspaceId);
+    deps.out(
+      `archived workspace ${ws.workspaceId} (${wsLabel(ws)}): ${one.reason}`,
+    );
   }
   return 'archived';
 }

@@ -20,6 +20,7 @@ import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';
 import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { Router } from './router.ts';
+import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
 import {
@@ -81,11 +82,13 @@ import {
   type ProjectCaps,
 } from './session-caps.ts';
 import {
+  RuntimeError,
   runtimeFor,
   type AgentRuntime,
   type SessionDetail,
+  type SessionSpec,
 } from './runtime/index.ts';
-import { json, type Runner } from './runner.ts';
+import type { Runner } from './runner.ts';
 import { sendBehavior } from './send.ts';
 import { ensureScratchRoot } from './scratch.ts';
 import { readSeatState, readStoppedRoles } from './seat-state.ts';
@@ -156,18 +159,13 @@ export const REWORD_PROMPT =
   'Your verdict was not posted: it named a project, and the factory\'s repository is public. Reword the verdict file so it names no project, its repository or a check name that holds one (say "a project" or "the first registered project"), keep every finding, and run the same crewmill verdict command again. Then end the turn.';
 
 /** Ask the session once to reword its refused verdict; false when the message did not go. */
-function askToReword(run: Runner, agent: string) {
-  return (
-    run('paseo', [
-      'send',
-      agent,
-      REWORD_PROMPT,
-      '--behavior',
-      // From the job, with no agent sender, Paseo takes `steer` (send.ts).
-      sendBehavior(process.env),
-      '--no-wait',
-    ]).code === 0
-  );
+function askToReword(runtime: AgentRuntime, agent: string) {
+  return runtime.send(
+    agent,
+    REWORD_PROMPT,
+    // From the job, with no agent sender, Paseo takes `steer` (send.ts).
+    sendBehavior(process.env),
+  ).delivered;
 }
 
 const occupant = (agent: Agent, review: ReviewRequest) =>
@@ -201,6 +199,48 @@ export function reviewProjectId(
   return paseoProjectIdAt(runtimeFor(run, { runtime }).projects(), checkout);
 }
 
+/** What a review session starts with: the gate's entry, the review's labels and environment, and its prompt. */
+export function reviewSessionSpec({
+  review,
+  role,
+  entry,
+  title,
+  workspace,
+  scratch,
+  home,
+  prompt,
+}: {
+  review: Pick<ReviewRequest, 'id' | 'reviewer'>;
+  role: string;
+  entry: Entry;
+  title: string;
+  workspace: string;
+  scratch: string;
+  home: string;
+  prompt: string;
+}): SessionSpec {
+  return {
+    role,
+    title,
+    entry,
+    workspace,
+    labels: {
+      team: TASK_PROJECT.team,
+      role,
+      [REVIEW_LABEL]: review.id,
+    },
+    env: {
+      FACTORY_AGENT_ROLE: review.reviewer,
+      FACTORY_SCRATCH: scratch,
+      FACTORY_HOME: home,
+      ...(process.env.FACTORY_PROJECT_ID
+        ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
+        : {}),
+    },
+    prompt,
+  };
+}
+
 /** Exported for its test; `configured` is the project file's or installation's ID. */
 export function openWorkspace(
   deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
@@ -232,23 +272,16 @@ export function openWorkspace(
         runtime,
       );
   if (!known[0] && !project) return;
-  const workspace =
-    known[0] ??
-    json<Workspace>(deps.run, 'paseo', [
-      'workspace',
-      'create',
-      '--isolation',
-      'local',
-      '--path',
-      cwd,
-      '--project',
-      project,
-      '--title',
-      title,
-      '--json',
-    ]);
-  return WORKSPACE.test(workspace.workspaceId) && workspace.cwd === cwd
-    ? workspace.workspaceId
+  const workspace = known[0]
+    ? { id: known[0].workspaceId, cwd: known[0].cwd }
+    : runtime.workspace.create({
+        isolation: 'local',
+        path: cwd,
+        project,
+        title,
+      });
+  return workspace.id && WORKSPACE.test(workspace.id) && workspace.cwd === cwd
+    ? workspace.id
     : undefined;
 }
 
@@ -503,54 +536,34 @@ function startReview(
     return { outcome: 'held' };
   }
   const launchAgent = (): StartOutcome => {
-    const env = { ...process.env };
-    delete env.PASEO_AGENT_ID;
-    const started = deps.run(
-      'paseo',
-      [
-        'run',
-        '--no-wait',
-        '--title',
-        title,
-        '--provider',
-        `${entry.provider}/${entry.model}`,
-        '--thinking',
-        entry.thinking,
-        '--mode',
-        entry.mode,
-        '--workspace',
-        workspace,
-        '--label',
-        `team=${TASK_PROJECT.team}`,
-        '--label',
-        `role=${role}`,
-        '--label',
-        `${REVIEW_LABEL}=${review.id}`,
-        '--env',
-        `FACTORY_AGENT_ROLE=${review.reviewer}`,
-        '--env',
-        `FACTORY_SCRATCH=${root.root}`,
-        '--env',
-        `FACTORY_HOME=${deps.paths.root}`,
-        ...(process.env.FACTORY_PROJECT_ID
-          ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
-          : []),
-        '--json',
-        prompt,
-      ],
-      { env },
-    );
-    // If the response was lost, the next pass adopts the agent by its unique label and workspace.
-    if (started.code !== 0) {
-      capGuard?.recordLaunch(undefined, role);
-      return { outcome: 'unconfirmed' };
+    let agent: string | undefined;
+    try {
+      agent = runtimeFor(deps.run, {
+        runtime: deps.runtime,
+        root: sharedRoot(deps.paths),
+      }).start(
+        reviewSessionSpec({
+          review,
+          role,
+          entry,
+          title,
+          workspace,
+          scratch: root.root,
+          home: deps.paths.root,
+          prompt,
+        }),
+      ).id;
+    } catch (error) {
+      if (!(error instanceof RuntimeError)) throw error;
+      // A start refused before running asked for nothing: the row goes back
+      // to the queue as a failed start, with no unconfirmed launch to hold.
+      if (error.reason !== 'command-failed') {
+        rollbackStart();
+        throw error;
+      }
+      agent = undefined;
     }
-    const result = JSON.parse(started.stdout) as {
-      id?: string;
-      agentId?: string;
-      Id?: string;
-    };
-    const agent = result.agentId ?? result.id ?? result.Id;
+    // If the response was lost, the next pass adopts the agent by its unique label and workspace.
     if (!agent || !UUID.test(agent)) {
       capGuard?.recordLaunch(undefined, role);
       return { outcome: 'unconfirmed' };
@@ -689,24 +702,28 @@ function retireReview(
     }
     if (
       !inspected.archived &&
-      deps.run('paseo', [
-        'archive',
-        review.agent,
-        ...(force ? ['--force'] : []),
-      ]).code !== 0
+      !written(() => runtime.archive(review.agent!, { force }))
     )
       return;
   }
-  if (
-    known &&
-    deps.run('paseo', ['workspace', 'archive', known.workspaceId]).code !== 0
-  )
+  if (known && !written(() => runtime.workspace.archive(known.workspaceId)))
     return;
   edit(review, (current, save) => {
     if (current.archivedAt) return;
     current.archivedAt = now;
     save();
   });
+}
+
+/** Whether a runtime write was made; a refused one is tried again on the next pass. */
+function written(write: () => void): boolean {
+  try {
+    write();
+    return true;
+  } catch (error) {
+    if (error instanceof RuntimeError) return false;
+    throw error;
+  }
 }
 
 export function tickReviews(deps: Deps) {
@@ -735,6 +752,15 @@ export function tickReviews(deps: Deps) {
           now: deps.now(),
           inactiveRoles: deps.inactiveRoles,
           state: fold(),
+          providers: () =>
+            currentProviders(
+              runtimeFor(deps.run, {
+                runtime: deps.runtime,
+                root: sharedRoot(deps.paths),
+              }),
+              sharedRoot(deps.paths),
+              deps.now(),
+            ),
         }),
     ));
   // The urgency of the due reviews comes from the same fold as the router's,
@@ -968,7 +994,13 @@ export function tickReviews(deps: Deps) {
                   save();
                   return true;
                 }) &&
-                askToReword(deps.run, agent.id)
+                askToReword(
+                  runtimeFor(deps.run, {
+                    runtime: deps.runtime,
+                    root: sharedRoot(deps.paths),
+                  }),
+                  agent.id,
+                )
               ) {
                 deps.out(
                   `REVIEW: asked ${review.reviewer} ${reviewTarget(review)} to reword a verdict that named a project`,
