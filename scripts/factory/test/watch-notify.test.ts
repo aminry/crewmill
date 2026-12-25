@@ -305,6 +305,7 @@ test('only the kinds in the table are ever sent', () => {
     'review-queued': 'lead',
     escalate: 'lead',
     'review-self-check': 'owner',
+    'pr-stalled': 'lead',
     'pr-deadline': 'owner',
     'pr-unrouted': 'lead',
     'merge-base': 'owner',
@@ -1470,6 +1471,81 @@ test('an approved pull request conflicting past its limit tells its live builder
   expect(unlisted.sends[0]![2]).toContain(
     'Could not list the conflicting files.',
   );
+});
+
+test('a pull request the mover has no action left on reaches the lead once per head and state, as a decision', () => {
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const line = `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:error(2),ask:lost`;
+  expect(t.send([line], 0)).toEqual([line.replace('ACTION', 'DECISION')]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      `WATCH: DECISION pr-stalled pr:1585 review-owed:${head} 20 ask:error(2),ask:lost | https://github.com/${PRODUCT.repo}/pull/1585 has been review-owed for 20 min at aaaaaaaaa, and the factory has no action left on it (tried ask:error(2), ask:lost): hand it to a seat, rule on it, or hold it.`,
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Its age grows; it is still the same report.
+  t.send([line.replace(' 20 ', ' 80 ')], 60);
+  expect(t.sends).toHaveLength(1);
+  // Another state of the same head is another report.
+  t.send([`ACTION pr-stalled pr:1585 review-blocked:${head} 30 tell:done`], 61);
+  expect(t.sends).toHaveLength(2);
+  // A line the pattern refuses sends nothing.
+  const bad = setup();
+  bad.send(
+    [
+      `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:refused extra`,
+      `ACTION pr-stalled pr:1585 review-owed:${head.slice(1)} 20 ask:refused`,
+    ],
+    0,
+  );
+  expect(bad.sends).toEqual([]);
+});
+
+test('each message delivered to the lead is counted with its kinds, and no other', () => {
+  const counted: string[][] = [];
+  const t = setup();
+  const head = 'a'.repeat(40);
+  const lines = [
+    `ACTION pr-stalled pr:1585 review-owed:${head} 20 ask:refused`,
+    'INCIDENT fleet-readiness-stale fleet:ci stale 0',
+    GREEN,
+  ];
+  notifyRoutes(lines, {
+    ownerRoles: () => ['frontendA'],
+    run: (_command, args) =>
+      args[0] === 'ls'
+        ? { code: 0, stdout: LISTED, stderr: '' }
+        : { code: 0, stdout: '', stderr: '' },
+    now: at(0),
+    stateFile: t.stateFile,
+    jobFile: t.jobFile,
+    roster,
+    leadMessage: (kinds) => counted.push(kinds),
+    out: () => {},
+  });
+  // One message to the lead with its two lines; the owner's is not counted.
+  expect(counted).toEqual([['pr-stalled', 'fleet-readiness-stale']]);
+  // A send that fails is not counted.
+  const failed: string[][] = [];
+  const f = setup(1);
+  notifyRoutes([lines[1]!], {
+    run: (_command, args) =>
+      args[0] === 'ls'
+        ? { code: 0, stdout: LISTED, stderr: '' }
+        : { code: 1, stdout: '', stderr: 'no' },
+    now: at(0),
+    stateFile: f.stateFile,
+    jobFile: f.jobFile,
+    roster,
+    leadMessage: (kinds) => failed.push(kinds),
+    out: () => {},
+  });
+  expect(failed).toEqual([]);
 });
 
 test('a stale fleet readiness incident reaches the lead and is deduplicated', () => {
