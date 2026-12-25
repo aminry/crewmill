@@ -711,6 +711,13 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(createRuntime({ run: dummyRun, root: projectRoot }).kind).toBe(
       'paseo',
     );
+    // The review job runs on it (step D4); every other job still fails closed.
+    expect(
+      createRuntime({ run: dummyRun, root: installRoot, job: 'reviews' }).kind,
+    ).toBe('standalone');
+    expect(
+      runtimeFor(dummyRun, { root: installRoot, job: 'reviews' }).list(),
+    ).toEqual([]);
 
     // Callers read the installation setting before running Paseo.
     const neverCalled: Runner = (command, args) => {

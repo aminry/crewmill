@@ -32,6 +32,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { FACTORY_HOME, hasInstalledFactory } from './project-bootstrap.ts';
 import { installationName, withName } from './installation.ts';
 import { withLock } from './lock.ts';
+import { callerSessionId } from './runtime/runtime.ts';
 import {
   COLLECT_START_FLOOR_MS,
   parseCollectSchedule,
@@ -510,7 +511,7 @@ function activeReviewAgentIds(home: string): 'unreadable' | Set<string> {
 
 /**
  * The single project whose roster or active review sessions seat the caller's
- * Paseo agent (`PASEO_AGENT_ID`), or null when none does. Throws RegistryError
+ * runtime session (`callerSessionId`: a Paseo agent or a standalone session), or null when none does. Throws RegistryError
  * when the agent is seated in more than one project or when any registered
  * project's seat files cannot be read to prove uniqueness.
  */
@@ -519,7 +520,7 @@ export function seatProject(
   root: string,
   env: NodeJS.ProcessEnv,
 ): ProjectEntry | null {
-  const id = env.PASEO_AGENT_ID;
+  const id = callerSessionId(env);
   if (!id || !AGENT_ID.test(id)) return null;
   const matches: ProjectEntry[] = [];
   const unreadable: string[] = [];
@@ -558,7 +559,7 @@ export interface Selection {
 /**
  * The project a command belongs to, in this order: the command line, the
  * project a job or session was started for (FACTORY_PROJECT_ID), the project
- * whose roster or active review sessions seat PASEO_AGENT_ID, the project
+ * whose roster or active review sessions seat the caller's session, the project
  * whose repository the current folder belongs to, and the project whose home
  * FACTORY_HOME names (what the command wrappers set). Null when none does.
  */
