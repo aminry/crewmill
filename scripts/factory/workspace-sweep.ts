@@ -27,9 +27,13 @@
 //     other guard would let go, is told to the lead once per lock reason;
 //   - one pass at a time: the CLI holds workspace-sweep.lock;
 //   - a quick lane: a group whose every agent is archived and whose worktree
-//     HEAD is the head of a merged or closed pull request is judged on every
-//     hourly tick with a 1 h unchanged window, and archived by the next quick
-//     pass (45 min or more later) if unchanged, once the sweep has armed;
+//     HEAD is the head of a merged or closed pull request, or inside it, is
+//     judged on every hourly tick with a 1 h unchanged window, and archived by
+//     the next quick pass (45 min or more later) if unchanged, once the sweep
+//     has armed;
+//   - a HEAD inside a merged or closed pull request (an ancestor of its final
+//     head, which GitHub keeps as refs/pull/<n>/head) counts as safe, like
+//     its head;
 //   - the finished workspaces still waiting, with why, for `crewmill status`.
 import { PRODUCT } from './project.ts';
 import { paseoWorktreesIn } from './local-settings.ts';
@@ -266,12 +270,28 @@ interface Stray {
   fingerprint: string;
 }
 
+/**
+ * A merged or closed pull request is `inside` when HEAD is not its final head
+ * but an ancestor of it: GitHub keeps `refs/pull/<n>/head` after the branch is
+ * deleted, so every commit of HEAD is still on GitHub.
+ */
 type PrCheck =
-  | { kind: 'merged'; number: number }
-  | { kind: 'closed'; number: number }
+  | { kind: 'merged'; number: number; inside?: boolean }
+  | { kind: 'closed'; number: number; inside?: boolean }
   | { kind: 'open'; number: number }
   | { kind: 'none' }
-  | { kind: 'error' };
+  | { kind: 'error'; why?: string };
+
+/** Kept: a detached HEAD that is on no origin branch and in no merged or closed pull request. */
+export const KEEP_DETACHED =
+  'detached HEAD is not on origin or a merged/closed PR';
+/** Kept: a branch's HEAD that is on no origin branch and in no merged or closed pull request. */
+export const KEEP_NO_PR = 'HEAD is not on origin or a merged/closed PR';
+/** Waiting reasons only a person can settle, which `crewmill status` names one by one. */
+export const REVIEW_REASONS: ReadonlyMap<string, string> = new Map([
+  [KEEP_DETACHED, 'detached HEAD'],
+  [KEEP_NO_PR, 'no pull request'],
+]);
 
 interface WorktreeCandidate {
   entry: WorktreeEntry;
@@ -836,6 +856,59 @@ function walkWorktree(
   return { newest };
 }
 
+/**
+ * Whether `head` is an ancestor of pull request `number`'s final head
+ * `prHead`, fetching `refs/pull/<number>/head` (no ref or FETCH_HEAD written)
+ * only when that commit is not here yet.
+ */
+function insidePrHead(
+  deps: WorkspaceSweepDeps,
+  head: string,
+  number: number,
+  prHead: string,
+): 'yes' | 'no' | 'error' {
+  const have = () => {
+    const found = deps.run('git', [
+      '-C',
+      deps.repo,
+      'cat-file',
+      '-e',
+      `${prHead}^{commit}`,
+    ]);
+    return found.code === 0 && !found.signal;
+  };
+  if (!have()) {
+    const fetch = deps.run('git', [
+      '-C',
+      deps.repo,
+      'fetch',
+      '--quiet',
+      '--no-tags',
+      '--no-write-fetch-head',
+      'origin',
+      `refs/pull/${String(number)}/head`,
+    ]);
+    if (fetch.code !== 0 || fetch.signal || !have()) return 'error';
+  }
+  const ancestor = deps.run('git', [
+    '-C',
+    deps.repo,
+    'merge-base',
+    '--is-ancestor',
+    head,
+    prHead,
+  ]);
+  if (ancestor.signal) return 'error';
+  if (ancestor.code === 0) return 'yes';
+  if (ancestor.code === 1) return 'no';
+  return 'error';
+}
+
+/**
+ * The pull request HEAD is the final head of, else the merged or closed one
+ * HEAD is inside: GitHub lists every pull request that holds a commit, not
+ * only the one it heads.
+ */
 function checkHeadPr(
   deps: WorkspaceSweepDeps,
   evidence: Evidence,
@@ -843,6 +916,10 @@ function checkHeadPr(
 ): PrCheck {
   const cached = evidence.prCache.get(head);
   if (cached) return cached;
+  const done = (result: PrCheck) => {
+    evidence.prCache.set(head, result);
+    return result;
+  };
   const run = deps.run('gh', [
     'api',
     `repos/${deps.repoSlug}/commits/${head}/pulls?per_page=100`,
@@ -851,45 +928,67 @@ function checkHeadPr(
   try {
     parsed = JSON.parse(run.stdout);
   } catch {
-    const result: PrCheck = { kind: 'error' };
-    evidence.prCache.set(head, result);
-    return result;
+    return done({ kind: 'error' });
   }
-  if (run.code !== 0 || !Array.isArray(parsed)) {
-    const result: PrCheck = { kind: 'error' };
-    evidence.prCache.set(head, result);
-    return result;
-  }
+  if (run.code !== 0 || !Array.isArray(parsed)) return done({ kind: 'error' });
   let merged: number | null = null;
   let closed: number | null = null;
+  const holding: { kind: 'merged' | 'closed'; number: number; sha: string }[] =
+    [];
   for (const item of parsed) {
     if (!isRecord(item)) continue;
     const prHead = isRecord(item.head) ? item.head.sha : undefined;
-    if (prHead !== head) continue;
     const number =
       typeof item.number === 'number' && Number.isSafeInteger(item.number)
         ? item.number
         : 0;
-    if (item.state === 'open') {
-      const result: PrCheck = { kind: 'open', number };
-      evidence.prCache.set(head, result);
-      return result;
+    const kind =
+      typeof item.merged_at === 'string' && item.merged_at.length > 0
+        ? 'merged'
+        : 'closed';
+    if (prHead !== head) {
+      if (
+        item.state === 'closed' &&
+        number > 0 &&
+        typeof prHead === 'string' &&
+        COMMIT_SHA.test(prHead)
+      )
+        holding.push({ kind, number, sha: prHead });
+      continue;
     }
+    if (item.state === 'open') return done({ kind: 'open', number });
     if (item.state === 'closed') {
-      if (typeof item.merged_at === 'string' && item.merged_at.length > 0)
-        merged = merged ?? number;
+      if (kind === 'merged') merged = merged ?? number;
       else closed = closed ?? number;
     }
   }
-  const result: PrCheck =
-    merged !== null
-      ? { kind: 'merged', number: merged }
-      : closed !== null
-        ? { kind: 'closed', number: closed }
-        : { kind: 'none' };
-  evidence.prCache.set(head, result);
-  return result;
+  if (merged !== null) return done({ kind: 'merged', number: merged });
+  if (closed !== null) return done({ kind: 'closed', number: closed });
+
+  // A merged pull request first; one whose head cannot be read keeps HEAD.
+  holding.sort(
+    (a, b) => Number(a.kind === 'closed') - Number(b.kind === 'closed'),
+  );
+  let unreadable: (typeof holding)[number] | null = null;
+  for (const one of holding) {
+    const inside = insidePrHead(deps, head, one.number, one.sha);
+    if (inside === 'yes')
+      return done({ kind: one.kind, number: one.number, inside: true });
+    if (inside === 'error') unreadable = unreadable ?? one;
+  }
+  if (unreadable)
+    return done({
+      kind: 'error',
+      why: `the head of ${unreadable.kind} PR #${String(unreadable.number)} could not be read`,
+    });
+  return done({ kind: 'none' });
 }
+
+const prPlace = (pr: {
+  kind: 'merged' | 'closed';
+  number: number;
+  inside?: boolean;
+}) => `HEAD ${pr.inside ? 'inside' : 'of'} ${pr.kind} PR #${String(pr.number)}`;
 
 /** What a worktree judgement may leave out: the group's own workspaces and agents. */
 interface WorktreeExclude {
@@ -1048,14 +1147,14 @@ function judgeWorktree(
   if (!entry.head || !COMMIT_SHA.test(entry.head))
     return { keep: 'HEAD could not be read' };
 
-  // The quick lane is only for the head of a merged or closed pull request.
+  // The quick lane is only for a HEAD in a merged or closed pull request.
   let quickPr: PrCheck | null = null;
   if (lane.quick) {
     quickPr = checkHeadPr(deps, evidence, entry.head);
     if (quickPr.kind === 'error')
-      return { keep: 'PR status could not be checked' };
+      return { keep: quickPr.why ?? 'PR status could not be checked' };
     if (quickPr.kind !== 'merged' && quickPr.kind !== 'closed')
-      return { keep: 'HEAD is not the head of a merged or closed PR' };
+      return { keep: 'HEAD is not in a merged or closed PR' };
   }
 
   // `--no-optional-locks` keeps the read-only check from refreshing `.git/index`
@@ -1093,7 +1192,7 @@ function judgeWorktree(
   let reason: string;
   const unchanged = `clean, unchanged ${lane.window}+`;
   if (quickPr?.kind === 'merged' || quickPr?.kind === 'closed') {
-    reason = `${unchanged}, HEAD of ${quickPr.kind} PR #${String(quickPr.number)}`;
+    reason = `${unchanged}, ${prPlace(quickPr)}`;
   } else {
     const remote = deps.run('git', [
       '-C',
@@ -1113,15 +1212,13 @@ function judgeWorktree(
       reason = `${unchanged}, HEAD on origin`;
     } else {
       const pr = checkHeadPr(deps, evidence, entry.head);
-      if (pr.kind === 'merged')
-        reason = `${unchanged}, HEAD of merged PR #${String(pr.number)}`;
-      else if (pr.kind === 'closed')
-        reason = `${unchanged}, HEAD of closed PR #${String(pr.number)}`;
+      if (pr.kind === 'merged' || pr.kind === 'closed')
+        reason = `${unchanged}, ${prPlace(pr)}`;
       else if (pr.kind === 'open')
         return { keep: `HEAD belongs to open PR #${String(pr.number)}` };
       else if (pr.kind === 'error')
-        return { keep: 'PR status could not be checked' };
-      else return { keep: 'HEAD is not on origin or a merged/closed PR' };
+        return { keep: pr.why ?? 'PR status could not be checked' };
+      else return { keep: entry.branch ? KEEP_NO_PR : KEEP_DETACHED };
     }
   }
 
@@ -1264,8 +1361,8 @@ function groupEntry(
 
 /**
  * The quick lane's cheap test: every agent of every member archived, and the
- * worktree an unlocked registered one whose HEAD is the head of a merged or
- * closed pull request. Needs no open-file evidence.
+ * worktree an unlocked registered one whose HEAD is the head of, or inside, a
+ * merged or closed pull request. Needs no open-file evidence.
  */
 function quickEligible(
   deps: WorkspaceSweepDeps,
@@ -1737,7 +1834,7 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   for (const group of quickGroups)
     for (const ws of group.members)
       deps.out(
-        `left to the quick lane: workspace ${ws.workspaceId} (${wsLabel(ws)}): every agent archived, HEAD of a merged or closed PR`,
+        `left to the quick lane: workspace ${ws.workspaceId} (${wsLabel(ws)}): every agent archived, HEAD in a merged or closed PR`,
       );
   const wsFound = judged.candidates;
 
@@ -2021,9 +2118,9 @@ function dailyPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
 
 /**
  * The quick lane, on every tick: groups whose every agent is archived and
- * whose worktree HEAD is the head of a merged or closed pull request. It
- * touches no daily-lane state, acts only once the daily lane has armed, and
- * tells the lead nothing: the daily summary counts what it did.
+ * whose worktree HEAD is the head of, or inside, a merged or closed pull
+ * request. It touches no daily-lane state, acts only once the daily lane has
+ * armed, and tells the lead nothing: the daily summary counts what it did.
  */
 function quickPass(deps: WorkspaceSweepDeps, ctx: Ctx): WorkspaceSweepResult {
   const { state, now } = ctx;
@@ -2272,6 +2369,8 @@ export function readWorkspaceSweepWaiting(root: string): {
   at: string;
   count: number;
   reasons: [string, number][];
+  /** The workspaces kept for a reason only a person can settle, by its label. */
+  review: [string, string[]][];
 } | null {
   try {
     const parsed: unknown = JSON.parse(
@@ -2281,15 +2380,22 @@ export function readWorkspaceSweepWaiting(root: string): {
     const { at } = parsed.waiting;
     if (typeof at !== 'string') return null;
     const reasons = new Map<string, number>();
-    const all = Object.values(strings(parsed.waiting.workspaces));
-    for (const reason of all)
+    const review = new Map<string, string[]>();
+    const all = Object.entries(strings(parsed.waiting.workspaces));
+    for (const [id, reason] of all) {
       reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+      const label = REVIEW_REASONS.get(reason);
+      if (label) review.set(label, [...(review.get(label) ?? []), id]);
+    }
     return {
       at,
       count: all.length,
       reasons: [...reasons].sort(
         (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
       ),
+      review: [...REVIEW_REASONS.values()]
+        .filter((label) => review.has(label))
+        .map((label) => [label, review.get(label)!.sort()]),
     };
   } catch {
     return null;

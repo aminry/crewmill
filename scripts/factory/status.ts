@@ -134,6 +134,8 @@ export interface StatusInput {
     at: string;
     count: number;
     reasons: readonly (readonly [string, number])[];
+    /** Workspaces kept for a reason only a person can settle, by its label. */
+    review?: readonly (readonly [string, readonly string[]])[];
   } | null;
   /** Override the active review policy in tests. */
   reviewPolicy?: CompiledReviewPolicy;
@@ -1063,6 +1065,16 @@ export function statusLines(input: StatusInput): string[] {
               : ''
           }`,
     );
+    // Kept until a person looks: no pull request holds HEAD.
+    if (sweep?.review?.length)
+      lines.push(
+        `Finished workspaces to review: ${sweep.review
+          .map(
+            ([label, ids]) =>
+              `${label} ${ids.length} (${ids.slice(0, 5).join(', ')}${ids.length > 5 ? `, ${ids.length - 5} more` : ''})`,
+          )
+          .join('; ')} (workspace-sweep.log says why)`,
+      );
   }
 
   // Capacity: the accounts on one line, and which entry each role starts on.
