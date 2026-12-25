@@ -10,16 +10,16 @@
 // - `github`: a pull request that adds `merge_group` to every workflow whose
 //   check a landing needs and names the engine in the project file; once it
 //   has landed, the merge queue rule in the default branch ruleset, then a
-//   test pull request that lands a file nothing reads through the queue while
-//   the factory's admission is frozen.
+//   test pull request that lands a file nothing reads through the queue,
+//   which the merge job recognizes and leaves there (merge-queue/setup-test.ts).
 // - `mergify`: the app's installation as a manual change, a pull request with
 //   a starter `.mergify.yml` and the engine in the project file, and, once it
 //   has landed and Mergify has reported its checks on a pull request, the
 //   queue variable.
 //
-// Switching away from a queue that is on freezes the factory's admission,
-// waits for the queue to empty, turns the queue off and unfreezes, all inside
-// one apply; the merge job then lands directly until the new engine is set up.
+// Switching away from a queue that is on freezes the factory's admission
+// (unless something else already froze it, which stays), waits for the queue
+// to empty, turns the queue off and unfreezes, all inside one apply; the merge job then lands directly until the new engine is set up.
 // Every change goes through a pull request or the API as a previewed record,
 // and a run plans nothing once the step's outcome is in place.
 import { fileURLToPath } from 'node:url';
@@ -393,25 +393,28 @@ export function createMergeQueueStep(
       if (changes.length) scripts.set(JSON.stringify(changes), script);
       return changes;
     };
-    /** Freezes admission with a variable, and lifts it at the end (or when a wait gives up). */
+    /**
+     * Freezes admission with a variable, and lifts it at the end (or when a
+     * wait gives up). A freeze already on is somebody else's, the owner's
+     * during an incident say: it is neither set nor lifted.
+     */
     const freezing = (
       freeze: { variable: string; exists: boolean; on: boolean },
       why: string,
     ) => {
-      const set = freeze.on ? null : changes.length;
-      if (!freeze.on)
-        changes.push(
-          variableChange(
-            repo,
-            freeze.variable,
-            freeze.exists,
-            'on',
-            `freeze the factory's admission ${why} (${freeze.variable}=on)`,
-          ),
-        );
+      if (freeze.on) return () => {};
+      const set = changes.length;
+      changes.push(
+        variableChange(
+          repo,
+          freeze.variable,
+          freeze.exists,
+          'on',
+          `freeze the factory's admission ${why} (${freeze.variable}=on)`,
+        ),
+      );
       return () => {
-        if (set !== null)
-          script.release.push({ after: set, undo: changes.length });
+        script.release.push({ after: set, undo: changes.length });
         changes.push(
           deleteVariable(
             repo,
@@ -543,13 +546,8 @@ export function createMergeQueueStep(
       }
       if (facts.proof) return record();
       // The test: a pull request that lands a file nothing reads, through
-      // the queue, while admission is frozen so the merge job leaves it there.
-      const unfreeze = queue.freeze
-        ? freezing(
-            queue.freeze,
-            "while the test pull request is in GitHub's merge queue",
-          )
-        : null;
+      // the queue. The merge job recognizes it (merge-queue/setup-test.ts)
+      // and leaves it there, so admission stays as it is.
       let branch: string;
       if (facts.testPull) branch = facts.testPull.ref;
       else {
@@ -585,7 +583,7 @@ export function createMergeQueueStep(
             base,
             body: [
               "`crewmill setup` opened this pull request to test GitHub's merge queue: it lands a file nothing reads.",
-              "The factory's admission stays frozen while it is in the queue, so the merge job leaves it there.",
+              'The merge job recognizes it by its branch and its one file, and leaves it in the queue.',
               '',
             ].join('\n'),
           },
@@ -622,7 +620,6 @@ export function createMergeQueueStep(
         branch,
         timeoutMs,
       });
-      unfreeze?.();
       return record();
     }
     if (chosen === 'mergify') {
@@ -662,7 +659,9 @@ export function createMergeQueueStep(
         else state = `${size} pull requests still in the queue`;
       } else {
         const open = readOpenPulls(context.run, wait.repo, wait.base);
-        const pull = open.rows.find((row) => row.ref === wait.branch);
+        const pull = open.rows.find(
+          (row) => row.sameRepo && row.ref === wait.branch,
+        );
         if (wait.kind === 'checks') {
           // A pull request just opened can take a moment to be listed.
           if (!pull) state = `waiting for the pull request from ${wait.branch}`;
@@ -683,7 +682,7 @@ export function createMergeQueueStep(
             wait.repo,
             wait.base,
             now() - DAY_MS,
-          ).rows.find((row) => row.ref === wait.branch);
+          ).rows.find((row) => row.sameRepo && row.ref === wait.branch);
           const number = merged?.number ?? pull?.number;
           if (number === undefined)
             state = `waiting for the pull request from ${wait.branch}`;
@@ -741,6 +740,12 @@ export function createMergeQueueStep(
 
     async apply(changes, context) {
       const script = scripts.get(JSON.stringify(changes));
+      // The waits gate the changes (a switch drains its queue before turning
+      // it off): a plan this step did not make here runs none of them.
+      if (!script && changes.length)
+        throw new Error(
+          'setup: merge-queue: these changes were not planned by this run, so their waits are unknown; run crewmill setup again',
+        );
       const made = new Set<number>();
       try {
         for (const [index, change] of changes.entries()) {

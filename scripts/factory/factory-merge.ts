@@ -110,6 +110,10 @@ import {
 } from './review-request.ts';
 import type { Runner } from './runner.ts';
 import {
+  isSetupTestBranch,
+  onlySetupMarker,
+} from './merge-queue/setup-test.ts';
+import {
   foldInCount,
   foldInNotice,
   foldInReason,
@@ -1569,6 +1573,38 @@ export function factoryMerge(deps: MergeDeps): {
     const status = queueEngine.status(pullRefOf(pull));
     return status.kind === 'queued' || status.kind === 'checking';
   };
+  /**
+   * Whether a pull request is the merge-queue setup step's test
+   * (merge-queue/setup-test.ts): the queue tests and lands it, and the job
+   * neither holds, dequeues nor audits it. Only a same-repository pull request
+   * from a test branch costs a read of its files, once a head; a string is why
+   * that read failed.
+   */
+  const setupTests = new Map<string, boolean>();
+  const setupTest = (pull: Pull): boolean | string => {
+    if (
+      !queueEngine ||
+      pull.head?.repo?.full_name !== project.repo ||
+      !isSetupTestBranch(pull.head?.ref) ||
+      !pull.head?.sha
+    )
+      return false;
+    const key = `${pull.number}:${pull.head.sha}`;
+    const known = setupTests.get(key);
+    if (known !== undefined) return known;
+    try {
+      const pages = api<unknown>(
+        `pulls/${pull.number}/files?per_page=100`,
+        true,
+      );
+      const test = onlySetupMarker(Array.isArray(pages) ? pages.flat() : null);
+      setupTests.set(key, test);
+      return test;
+    } catch (error) {
+      if (!(error instanceof Unreadable)) throw error;
+      return error.message;
+    }
+  };
   const queue = (state.queue[repo] ??= {});
   const dequeues = (state.dequeues[repo] ??= {});
   const landedQueue = (state.landedQueue[repo] ??= {});
@@ -1805,6 +1841,12 @@ export function factoryMerge(deps: MergeDeps): {
           )
         )
           continue;
+        // The setup step's test stays in the queue; one whose files cannot be
+        // read is held as any other.
+        if (setupTest(pull) === true) {
+          say(`#${pull.number}: the merge queue setup test, left in the queue`);
+          continue;
+        }
         const added = !held.includes(pull.number);
         if (added) {
           held.push(pull.number);
@@ -2363,6 +2405,17 @@ export function factoryMerge(deps: MergeDeps): {
       })
     )
       continue;
+    // The setup step's test is the queue's to land, never admitted or taken out.
+    const test = setupTest(pull);
+    if (typeof test === 'string') {
+      failTell(number, `${at}: not judged, could not read ${test}`);
+      continue;
+    }
+    if (test) {
+      resolveRefusal(number);
+      tell(number, `${at}: the merge queue setup test, left to the queue`);
+      continue;
+    }
     const problem = pullProblem(project, pull, undefined, forks);
     if (problem) {
       if (
@@ -3256,6 +3309,18 @@ export function factoryMerge(deps: MergeDeps): {
         const number = String(pull.number);
         if (alerts[`closed:${number}`] || pendingLandingAlert.has(number))
           continue;
+        // The setup step's test lands only a file nothing reads: no audit.
+        const test = setupTest(pull);
+        if (typeof test === 'string') {
+          failed = true;
+          say(`#${number}: could not audit the closed pull request: ${test}`);
+          continue;
+        }
+        if (test) {
+          alerts[`closed:${number}`] = now.toISOString();
+          save();
+          continue;
+        }
         const admitted = landedQueue[number]?.head ?? queue[number]?.head;
         const bypassNeeded =
           mode.kind === 'on' &&

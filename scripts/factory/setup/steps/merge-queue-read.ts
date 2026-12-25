@@ -8,6 +8,11 @@ import { DEFAULT_GITHUB_QUEUE_PREFIX } from '../../project-defaults.ts';
 import type { LandingQueue, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
 import { createGitHubEngine } from '../../merge-queue/github.ts';
+import { QUEUED_LABEL } from '../../merge-queue/mergify.ts';
+import {
+  isSetupTestBranch,
+  SETUP_TEST_BRANCH_PREFIX,
+} from '../../merge-queue/setup-test.ts';
 import { readVariable, type Variable } from '../../merge-queue/variables.ts';
 import {
   checkProjectText,
@@ -59,7 +64,7 @@ const PROOF_SAMPLES = 3;
 
 /** Branches the step opens its pull requests from, each named by the base's head. */
 export const ENGINE_BRANCH_PREFIX = 'factory/merge-queue-';
-export const TEST_BRANCH_PREFIX = 'factory/merge-queue-test-';
+export const TEST_BRANCH_PREFIX = SETUP_TEST_BRANCH_PREFIX;
 export const ENGINE_PULL_TITLE = 'Set up the merge queue';
 export const TEST_PULL_TITLE = "Test GitHub's merge queue";
 /** Where Mergify reads its configuration, in its own order. */
@@ -78,7 +83,7 @@ export const testBranch = (head: string) =>
   `${TEST_BRANCH_PREFIX}${short(head)}`;
 export const isEngineBranch = (ref: string) =>
   ref.startsWith(ENGINE_BRANCH_PREFIX) && !ref.startsWith(TEST_BRANCH_PREFIX);
-export const isTestBranch = (ref: string) => ref.startsWith(TEST_BRANCH_PREFIX);
+export const isTestBranch = isSetupTestBranch;
 
 export interface PullFacts {
   number: number;
@@ -421,7 +426,7 @@ export function readQueueSize(
     'api',
     '--paginate',
     '--slurp',
-    `repos/${repo}/issues?state=open&labels=queued&per_page=100`,
+    `repos/${repo}/issues?state=open&labels=${QUEUED_LABEL}&per_page=100`,
   ]);
   if (!labelled.ok || !Array.isArray(labelled.data))
     return `queued pull requests are unreadable (${labelled.ok ? 'unexpected response' : labelled.error})`;

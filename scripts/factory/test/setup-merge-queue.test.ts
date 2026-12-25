@@ -5,6 +5,7 @@ import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PULL_QUERY, QUEUE_QUERY } from '../merge-queue/github.ts';
 import type { RunResult, Runner } from '../runner.ts';
+import type { SetupCaller } from '../setup/approval.ts';
 import { readsOnly } from '../setup/changes.ts';
 import {
   runDoctorSteps,
@@ -766,7 +767,11 @@ function mockGitHub(options: MockOptions = {}) {
 
 function harness(
   gh: ReturnType<typeof mockGitHub>,
-  options: { interactive?: boolean; typed?: string[] } = {},
+  options: {
+    interactive?: boolean;
+    typed?: string[];
+    caller?: SetupCaller;
+  } = {},
 ) {
   const home = testTempDir('setup-merge-queue-');
   const out: string[] = [];
@@ -805,7 +810,7 @@ function harness(
     userHome: home,
     uid: 501,
     env: { FACTORY_HOME: home },
-    caller: { kind: 'owner' },
+    caller: options.caller ?? { kind: 'owner' },
     run: gh.run,
     io,
   };
@@ -1401,7 +1406,7 @@ describe('the merge-queue step', () => {
     );
   });
 
-  test('github: a pull request with merge_group, then the rule and a test that lands through the queue while admission is frozen', async () => {
+  test('github: a pull request with merge_group, then the rule and a test that lands through the queue, admission left as it is', async () => {
     const gh = mockGitHub({ landings: { count: 28, minutes: 70 } });
     const first = harness(gh);
     // The first run opens the pull request and stops until it is merged.
@@ -1436,7 +1441,6 @@ describe('the merge-queue step', () => {
     expect(await runSetup(second.deps, answering('github'))).toBe(0);
     expect(writesOf(gh)).toEqual([
       'PUT repos/acme/shop/rulesets/7',
-      'POST repos/acme/shop/actions/variables',
       'POST repos/acme/shop/git/refs',
       `PUT repos/acme/shop/contents/${TEST_MARKER_PATH}`,
       'POST repos/acme/shop/pulls',
@@ -1444,7 +1448,6 @@ describe('the merge-queue step', () => {
         new RegExp(`^admit ${TEST_BRANCH_PREFIX}[0-9a-f]{12}$`),
       ),
       'MUTATION enqueuePullRequest',
-      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
     ]);
     // Admitted as the merge job admits a head: at the head it read.
     const testPull = gh.pulls.find((one) =>
@@ -1490,7 +1493,7 @@ describe('the merge-queue step', () => {
     expect(third.out).toContain('doctor: ok (1 step)');
   });
 
-  test('github: a test that leaves the queue stops the run, and admission is unfrozen', async () => {
+  test('github: a test that leaves the queue stops the run, with admission as it was', async () => {
     const gh = mockGitHub({
       projectFile: STARTER.replace(
         'engine: none',
@@ -1510,9 +1513,10 @@ describe('the merge-queue step', () => {
       "left GitHub's merge queue (failed checks)",
     );
     expect(gh.variables.has('MERGE_QUEUE_FREEZE')).toBe(false);
-    expect(writesOf(gh).at(-1)).toBe(
-      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+    expect(writesOf(gh).some((write) => write.includes('/variables'))).toBe(
+      false,
     );
+    expect(writesOf(gh).at(-1)).toBe('MUTATION enqueuePullRequest');
   });
 
   test('github: a test whose own checks fail stops before it is queued', async () => {
@@ -1756,6 +1760,92 @@ describe('the merge-queue step', () => {
     );
   });
 
+  test("from the lead session its changes need the owner's recorded yes to the plan", async () => {
+    const lead: SetupCaller = { kind: 'lead', session: 'lead-session-1' };
+    const gh = mockGitHub();
+    const plan = harness(gh, { caller: lead });
+    expect(
+      await runSetup(plan.deps, answering('github', { planJson: true })),
+    ).toBe(0);
+    const { approval } = (
+      JSON.parse(plan.out.join('\n')) as {
+        steps: {
+          approval: { reason: string; digest: string; required: boolean };
+        }[];
+      }
+    ).steps[0]!;
+    expect(approval).toEqual({
+      reason:
+        'changes the default branch ruleset and repository variables for the merge queue',
+      digest: expect.stringMatching(/^[0-9a-f]{16}$/),
+      required: true,
+    });
+
+    const refused = harness(gh, { caller: lead });
+    expect(await runSetup(refused.deps, answering('github'))).toBe(2);
+    expect(gh.writes).toEqual([]);
+    expect(refused.err.join('\n')).toContain(
+      `--approve merge-queue=${approval.digest}`,
+    );
+
+    const approved = harness(gh, { caller: lead });
+    await runSetup(
+      approved.deps,
+      answering('github', {
+        approvals: [{ step: 'merge-queue', digest: approval.digest }],
+        ownerWords: 'Yes, set up the merge queue.',
+      }),
+    );
+    expect(writesOf(gh)).toContain('POST repos/acme/shop/pulls');
+  });
+
+  test('a freeze already on is left on: a switch neither sets nor lifts it', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: mergify\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify', MERGE_QUEUE_FREEZE: 'incident' },
+      mergifyQueued: 1,
+      drainAfterPolls: 2,
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    expect(writesOf(gh).slice(0, 2)).toEqual([
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE',
+      'POST repos/acme/shop/git/refs',
+    ]);
+    expect(
+      writesOf(gh).some((write) => write.endsWith('/MERGE_QUEUE_FREEZE')),
+    ).toBe(false);
+    expect(gh.variables.get('MERGE_QUEUE_FREEZE')?.value).toBe('incident');
+    expect(h.out.join('\n')).toContain(
+      'admission: frozen (MERGE_QUEUE_FREEZE is set), so the merge job admits nothing',
+    );
+  });
+
+  test('apply refuses changes this run did not plan, since it would make them without their waits', async () => {
+    const step = createMergeQueueStep({ checkout: '/nonexistent' });
+    const change: Change = {
+      kind: 'github',
+      summary: 'turn Mergify off: delete the variable MERGE_QUEUE',
+      method: 'DELETE',
+      path: 'repos/acme/shop/actions/variables/MERGE_QUEUE',
+    };
+    const performed: Change[] = [];
+    await expect(
+      step.apply([change], {
+        run: mockGitHub().run,
+        perform: async (one: Change) => {
+          performed.push(one);
+        },
+      } as unknown as Parameters<typeof step.apply>[1]),
+    ).rejects.toThrow('these changes were not planned by this run');
+    expect(performed).toEqual([]);
+  });
+
   test('previews every change and makes none with --dry-run', async () => {
     const gh = mockGitHub({ landings: { count: 28, minutes: 70 } });
     const h = harness(gh);
@@ -1776,6 +1866,34 @@ describe('the merge-queue step', () => {
         (call) => call.length > 1 || readsOnly('gh', ['api', call[0]!]),
       ),
     ).toBe(true);
+
+    // A switch away from a queue that is on previews its freeze, the queue
+    // turned off and the unfreeze, and waits for nothing.
+    const live = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: mergify\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify' },
+      mergifyQueued: 2,
+      drainAfterPolls: Number.POSITIVE_INFINITY,
+    });
+    const s = harness(live);
+    expect(await runSetup(s.deps, answering('none', { dryRun: true }))).toBe(0);
+    expect(live.writes).toEqual([]);
+    expect(s.slept()).toBe(0);
+    expect(s.out.filter((line) => /^ {4}\d+\. /.test(line))).toEqual([
+      "    1. GitHub POST repos/acme/shop/actions/variables: freeze the factory's admission while Mergify's queue empties (MERGE_QUEUE_FREEZE=on)",
+      '    2. GitHub DELETE repos/acme/shop/actions/variables/MERGE_QUEUE: turn Mergify off: delete the variable MERGE_QUEUE',
+      "    3. GitHub DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE: unfreeze the factory's admission (MERGE_QUEUE_FREEZE)",
+      expect.stringMatching(
+        /^ {4}4\. GitHub POST repos\/acme\/shop\/git\/refs: /,
+      ),
+      expect.stringMatching(/^ {4}5\. commit \.factory\/project\.yml /),
+      expect.stringMatching(/^ {4}6\. GitHub POST repos\/acme\/shop\/pulls: /),
+    ]);
   });
 
   test('stops with the reason when the project file is not on the base yet', async () => {

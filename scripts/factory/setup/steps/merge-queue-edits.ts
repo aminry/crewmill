@@ -11,6 +11,7 @@ import {
   factoryLandingQueue,
   productLandingQueue,
 } from '../../project-defaults.ts';
+import { SETUP_TEST_MARKER_PATH } from '../../merge-queue/setup-test.ts';
 import type { LandingQueue, ProjectFile } from '../../project-types.ts';
 import type { AnswerValue } from '../step.ts';
 
@@ -423,7 +424,7 @@ export function mergeQueueRule(input: {
 }
 
 /** The file the test pull request lands: nothing reads it. */
-export const TEST_MARKER_PATH = '.github/merge-queue-test.md';
+export const TEST_MARKER_PATH = SETUP_TEST_MARKER_PATH;
 
 export function testMarker(base: string, head: string): string {
   return [
