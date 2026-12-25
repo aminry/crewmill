@@ -574,6 +574,24 @@ describe('standalone workspaces as the task runner uses them', () => {
     expect(existsSync(worktree)).toBe(false);
   });
 
+  test('a folder where an archived worktree was opens a workspace of its own', () => {
+    const t = setup();
+    const id = builder(t, 'backend-a', '4099');
+    const worktree = t.runtime.inspect(id).cwd!;
+    const workspace = t.runtime
+      .list()
+      .find((one) => one.id === id)!.workspaceId;
+    t.runtime.archive(id);
+    expect(existsSync(worktree)).toBe(false);
+    mkdirSync(worktree);
+    const opened = t.runtime.workspace.create({
+      isolation: 'local',
+      path: worktree,
+    });
+    expect(opened.id).not.toBe(workspace);
+    expect(opened).toMatchObject({ isolation: 'local', cwd: worktree });
+  });
+
   test('a local folder that is no worktree of the runtime still opens a workspace of its own', () => {
     const t = setup();
     const opened = t.runtime.workspace.create({
