@@ -210,6 +210,46 @@ const entry = {
 };
 
 describe('the standalone runtime', () => {
+  test('the listing names a session as the factory reads it: running with work in hand, error when failed or held, idle otherwise', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+    }).id!;
+    const status = () => runtime.list()[0]!.status;
+    // The first prompt waits in the inbox.
+    expect(status()).toBe('running');
+    // Claimed for turn 1 by the supervisor, which has not recorded the turn yet.
+    t.store.claim(id, 1);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(status()).toBe('running');
+    expect(runtime.inspect(id).status).toBe('running');
+    // The turn ended: nothing waits.
+    t.store.update(id, (record) => ({ ...record, turns: 1, status: 'idle' }));
+    expect(status()).toBe('idle');
+    // It failed: the factory reads `error`.
+    t.store.update(id, (record) => ({ ...record, status: 'failed' }));
+    expect(status()).toBe('error');
+    // Held until resume with its messages back in the inbox: still `error`,
+    // not `running`, since no turn starts for it.
+    t.store.enqueue(id, 'review again', 'queue');
+    t.store.update(id, (record) => ({ ...record, held: 'no claude CLI' }));
+    expect(status()).toBe('error');
+    expect(runtime.inspect(id).status).toBe('error');
+    // A failed session that is sent a message has work in hand again.
+    t.store.update(id, (record) => {
+      const next = { ...record };
+      delete next.held;
+      return next;
+    });
+    expect(status()).toBe('running');
+    runtime.archive(id);
+    expect(runtime.list({ includeArchived: true })[0]!.status).toBe('closed');
+  });
+
   test('a session survives a supervisor restart and resumes its provider session on the next message', async () => {
     const t = setup();
     const id = t.runtime().start({

@@ -6104,7 +6104,26 @@ describe('reviews on the standalone runtime', () => {
     expect(f.launches).toEqual([]);
   });
 
-  test('a standalone review session that the Paseo variable names cannot post as it', async () => {
+  test('a finished standalone review whose folder is gone is still archived', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    f.tick();
+    const [row] = readReviews(f.paths);
+    await s.turn(row!.agent!);
+    f.controls.verdictEnv = (actor) => ({ CREWMILL_SESSION_ID: actor });
+    expect(f.verdict(row!.agent!, PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    // The scratch sweep took the folder; the scratch root is reached
+    // through a link (`/var` on macOS), as the runtime's record is not.
+    rmSync(join(f.scratch, `review-${row!.id}`), { recursive: true });
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      { archivedAt: expect.any(String) },
+    ]);
+    expect(s.runtime.workspace.list()).toEqual([]);
+  });
+
+  test("another session's ID cannot post for a standalone review", async () => {
     const f = fixture();
     const s = standalone(f);
     expect(f.ask(PRODUCT_REPO, 4701, 'g5')).toBe(0);
