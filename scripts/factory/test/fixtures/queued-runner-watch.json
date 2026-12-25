@@ -75,5 +75,234 @@
         ]
       }
     ]
+  },
+  "inProgressWorkflowYaml": "name: Multi-job release\non:\n  workflow_dispatch:\nconcurrency:\n  group: multi-job-${{ github.ref }}\n  cancel-in-progress: false\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo build\n  deploy:\n    needs: build\n    strategy:\n      matrix:\n        arch: [linux, arm64]\n    runs-on: [self-hosted, '${{ matrix.arch }}']\n    steps:\n      - run: echo deploy\n",
+  "inProgressRuns": {
+    "total_count": 2,
+    "workflow_runs": [
+      {
+        "id": 10242453036,
+        "name": "Multi-job release",
+        "path": ".github/workflows/multi-job.yml",
+        "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": null,
+        "workflow_id": 458891943,
+        "run_attempt": 1,
+        "head_branch": "main",
+        "head_sha": "0000000000000000000000000000000000000002",
+        "created_at": "2026-12-18T06:00:00Z",
+        "run_started_at": "2026-12-18T06:00:00Z",
+        "updated_at": "2026-12-18T06:10:05Z",
+        "html_url": "https://github.com/acme/shop/actions/runs/10242453036",
+        "pull_requests": [],
+        "repository": {
+          "full_name": "acme/shop",
+          "owner": {
+            "login": "acme",
+            "type": "User"
+          }
+        }
+      },
+      {
+        "id": 10242453037,
+        "name": "Multi-job release",
+        "path": ".github/workflows/multi-job.yml",
+        "event": "workflow_dispatch",
+        "status": "in_progress",
+        "conclusion": null,
+        "workflow_id": 458891943,
+        "run_attempt": 1,
+        "head_branch": "main",
+        "head_sha": "0000000000000000000000000000000000000003",
+        "created_at": "2026-12-18T06:00:00Z",
+        "run_started_at": "2026-12-18T06:00:00Z",
+        "updated_at": "2026-12-18T06:10:06Z",
+        "html_url": "https://github.com/acme/shop/actions/runs/10242453037",
+        "pull_requests": [],
+        "repository": {
+          "full_name": "acme/shop",
+          "owner": {
+            "login": "acme",
+            "type": "User"
+          }
+        }
+      }
+    ]
+  },
+  "inProgressHealthyJobs": {
+    "total_count": 2,
+    "jobs": [
+      {
+        "id": 154958084310,
+        "run_id": 10242453036,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000002",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-18T06:00:04Z",
+        "started_at": "2026-12-18T06:00:08Z",
+        "completed_at": "2026-12-18T06:10:00Z",
+        "name": "Build",
+        "steps": [],
+        "labels": ["ubuntu-24.04"],
+        "runner_id": 1000038794,
+        "runner_name": "GitHub Actions 1000038794",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 154958084311,
+        "run_id": 10242453036,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000002",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-12-18T06:10:05Z",
+        "started_at": "2026-12-18T06:10:09Z",
+        "completed_at": null,
+        "name": "deploy (linux)",
+        "steps": [],
+        "labels": ["self-hosted", "linux"],
+        "runner_id": 21,
+        "runner_name": "acme-runner-1",
+        "runner_group_id": 1,
+        "runner_group_name": "Default"
+      }
+    ]
+  },
+  "inProgressStuckJobs": {
+    "total_count": 3,
+    "jobs": [
+      {
+        "id": 154958084320,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-18T06:00:04Z",
+        "started_at": "2026-12-18T06:00:08Z",
+        "completed_at": "2026-12-18T06:10:00Z",
+        "name": "Build",
+        "steps": [],
+        "labels": ["ubuntu-24.04"],
+        "runner_id": 1000038794,
+        "runner_name": "GitHub Actions 1000038794",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 154958084321,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-12-18T06:10:05Z",
+        "started_at": "2026-12-18T06:10:09Z",
+        "completed_at": null,
+        "name": "deploy (linux)",
+        "steps": [],
+        "labels": ["self-hosted", "linux"],
+        "runner_id": 21,
+        "runner_name": "acme-runner-1",
+        "runner_group_id": 1,
+        "runner_group_name": "Default"
+      },
+      {
+        "id": 154958084322,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "queued",
+        "conclusion": null,
+        "created_at": "2026-12-18T06:10:06Z",
+        "started_at": null,
+        "completed_at": null,
+        "name": "deploy (arm64)",
+        "steps": [],
+        "labels": ["self-hosted", "no-such-label"],
+        "runner_id": null,
+        "runner_name": null,
+        "runner_group_id": null,
+        "runner_group_name": null
+      }
+    ]
+  },
+  "inProgressStartedJobs": {
+    "total_count": 3,
+    "jobs": [
+      {
+        "id": 154958084320,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-18T06:00:04Z",
+        "started_at": "2026-12-18T06:00:08Z",
+        "completed_at": "2026-12-18T06:10:00Z",
+        "name": "Build",
+        "steps": [],
+        "labels": ["ubuntu-24.04"],
+        "runner_id": 1000038794,
+        "runner_name": "GitHub Actions 1000038794",
+        "runner_group_id": 0,
+        "runner_group_name": "GitHub Actions"
+      },
+      {
+        "id": 154958084321,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": "2026-12-18T06:10:05Z",
+        "started_at": "2026-12-18T06:10:09Z",
+        "completed_at": "2026-12-18T06:40:00Z",
+        "name": "deploy (linux)",
+        "steps": [],
+        "labels": ["self-hosted", "linux"],
+        "runner_id": 21,
+        "runner_name": "acme-runner-1",
+        "runner_group_id": 1,
+        "runner_group_name": "Default"
+      },
+      {
+        "id": 154958084322,
+        "run_id": 10242453037,
+        "workflow_name": "Multi-job release",
+        "head_branch": "main",
+        "run_attempt": 1,
+        "head_sha": "0000000000000000000000000000000000000003",
+        "status": "in_progress",
+        "conclusion": null,
+        "created_at": "2026-12-18T06:10:06Z",
+        "started_at": "2026-12-18T07:25:00Z",
+        "completed_at": null,
+        "name": "deploy (arm64)",
+        "steps": [],
+        "labels": ["self-hosted", "no-such-label"],
+        "runner_id": 22,
+        "runner_name": "acme-arm64-1",
+        "runner_group_id": 1,
+        "runner_group_name": "Default"
+      }
+    ]
   }
 }
