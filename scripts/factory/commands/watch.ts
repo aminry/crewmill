@@ -301,18 +301,7 @@ export default {
         { ...nightly, cacheMergeProofs: notify },
         {
           kinds: onlySet,
-          budget:
-            !onlySet ||
-            [
-              'actions-budget',
-              'review-gates-red',
-              'nightly-red',
-              'nightly-new-failure',
-              'main-push-red',
-              'main-revert',
-            ].some((kind) => onlySet.has(kind))
-              ? budgetWatch(now)
-              : undefined,
+          budget: budgetWatch(now),
           hardware: hardware(
             !notify && (!onlySet || onlySet.has('hw-battery-acked')),
           ),

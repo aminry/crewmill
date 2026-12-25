@@ -11,8 +11,10 @@ import {
   projectFixture,
 } from './project-fixture.ts';
 import {
+  BUDGET_KINDS,
   EVIDENCE_KINDS,
   watchOperations,
+  watchSettings,
   type WatchEvidence,
 } from '../watch-operations.ts';
 
@@ -239,6 +241,101 @@ test('a --push pass without --only asks the hook for its push runs, not reachabi
     () => [],
   );
   expect(asked).toEqual([false]);
+});
+
+/** One pass of `watchOperations` with every probe a spy. */
+function spiedPass(
+  options: { all?: boolean; kinds?: ReadonlySet<string> },
+  evidence: WatchEvidence | null | undefined = undefined,
+  rateLimit = { code: 1, stdout: '', stderr: '' },
+) {
+  const called: string[] = [];
+  const result = watchOperations(
+    (command, args) => {
+      called.push([command, ...args].join(' '));
+      return rateLimit;
+    },
+    { now: new Date('2026-12-25T13:05:00Z'), stateFile: '/none/watch' },
+    {
+      ...options,
+      hardware: (online, urls = []) => {
+        called.push(`hardware ${online} ${urls.length}`);
+        return [];
+      },
+      budget: {
+        hold: () => {
+          called.push('budget hold');
+          return false;
+        },
+        lines: () => {
+          called.push('budget lines');
+          return [];
+        },
+      },
+    },
+    () => {
+      called.push('hook');
+      return evidence;
+    },
+    () => {
+      called.push('bypass');
+      return [];
+    },
+  );
+  return { called, result };
+}
+
+test('--all --only reads the merge bypass and the budget only for their kinds', () => {
+  const quiet = {
+    reachability: [],
+    externalAnswered: true,
+    staging: [],
+    main: {
+      lines: [
+        'ACTION main-push-red run:6 failed 0 landings since the last green run: unknown',
+      ],
+      failures: [],
+    },
+    reviewGates: [],
+    nightly: [],
+  } satisfies WatchEvidence;
+  expect(
+    spiedPass({ all: true, kinds: new Set(['quota-low']) }, quiet).called,
+  ).toEqual(['gh api rate_limit']);
+  for (const kind of ['merge-bypass', 'merge-bypass-unreadable'])
+    expect(
+      spiedPass({ all: true, kinds: new Set([kind]) }, quiet).called,
+    ).toEqual(['bypass']);
+  for (const kind of BUDGET_KINDS) {
+    const { called } = spiedPass({ all: true, kinds: new Set([kind]) }, quiet);
+    expect(called, kind).toContain('budget lines');
+    expect(called, kind).toContain('budget hold');
+  }
+  // Without --only, --all reads every one of them.
+  expect(spiedPass({ all: true }, quiet).called).toEqual([
+    'hook',
+    'budget hold',
+    'gh api rate_limit',
+    'budget lines',
+    'bypass',
+    'hardware true 0',
+  ]);
+});
+
+test("a --push hardware pass whose hook failed takes GitHub's answer for whether this Mac is online", () => {
+  const kinds = new Set(['main-push-red', 'hw-psu-ac']);
+  // The probe checks the product's health itself: the hook did not.
+  const urls = Object.keys(watchSettings.health ?? {}).length;
+  const up = spiedPass({ kinds }, null, { code: 0, stdout: '{}', stderr: '' });
+  expect(up.result.error).toBe('Push and nightly hook failed');
+  expect(up.called).toContain('gh api rate_limit');
+  expect(up.called.filter((call) => call.startsWith('hardware'))).toEqual([
+    `hardware true ${urls}`,
+  ]);
+  const down = spiedPass({ kinds }, null);
+  expect(down.called.filter((call) => call.startsWith('hardware'))).toEqual([
+    `hardware false ${urls}`,
+  ]);
 });
 
 test('--push --only quota-low reads the quota and nothing else', () => {

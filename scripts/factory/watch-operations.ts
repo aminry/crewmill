@@ -80,6 +80,20 @@ export const EVIDENCE_KINDS = [
   'nightly-new-failure',
 ] as const;
 
+/**
+ * The kinds the Actions budget judges a pass for (actions-budget.ts): the run
+ * lines it can hold, the nightly class lines and revert held with them, and
+ * its own incident. A pass that keeps none of them neither holds nor reads it.
+ */
+export const BUDGET_KINDS = [
+  'actions-budget',
+  'review-gates-red',
+  'nightly-red',
+  'nightly-new-failure',
+  'main-push-red',
+  'main-revert',
+] as const;
+
 // These lines can reach an agent session. Accept only the grammar of the
 // migrated probes, including the bounded spec name that can come from a log.
 const reachabilityAlert =
@@ -176,6 +190,7 @@ interface Options {
   /**
    * Whether to hold a run's alert because its only failure is the Actions
    * budget or artifact quota (actions-budget.ts), and the incident's lines.
+   * A pass that keeps none of BUDGET_KINDS uses neither.
    */
   budget?: {
     hold: (kind: string, id: number) => boolean;
@@ -186,7 +201,7 @@ interface Options {
 export function watchOperations(
   run: Runner,
   state: WatchState,
-  { all, kinds, hardware, fallback, budget }: Options,
+  { all, kinds, hardware, fallback, budget: offered }: Options,
   getEvidence = readWatchEvidence,
   readBypass = (state: WatchState) =>
     mergeBypassAlerts(
@@ -198,6 +213,7 @@ export function watchOperations(
   // With `--only`, a probe runs only when the pass keeps one of its kinds.
   const wanted = (...names: readonly string[]) =>
     !kinds || names.some((kind) => kinds.has(kind));
+  const budget = wanted(...BUDGET_KINDS) ? offered : undefined;
   const hw =
     !!hardware && (!kinds || [...kinds].some((kind) => kind.startsWith('hw-')));
   // A --push pass checks reachability only when its --only list names it.
