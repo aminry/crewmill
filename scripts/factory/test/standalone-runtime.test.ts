@@ -401,9 +401,13 @@ describe('the standalone runtime', () => {
         error: expect.stringMatching(/archived/),
       });
       expect(() => runtime.wait(started.id!, 0)).toThrow(/invalid timeout/);
-      // The supervisor stops the archived session's turn before it goes.
+      // The supervisor stops the archived session's turn before it goes, and
+      // settles its workspace just after the turn's end is recorded (issue 201).
       const deadline = Date.now() + 20_000;
-      while (t.store.read(started.id!).turn && Date.now() < deadline)
+      while (
+        (t.store.read(started.id!).turn || runtime.workspace.list().length) &&
+        Date.now() < deadline
+      )
         await sleep(50);
       expect(t.store.read(started.id!).turn).toBeUndefined();
       // The local workspace opened with the session goes with it; its folder stays.
@@ -428,7 +432,9 @@ describe('the standalone runtime', () => {
     );
     // A dry run refuses what the start itself would.
     for (const spec of [
-      { entry: { provider: 'codex' } },
+      { entry: { provider: 'gemini' } },
+      { entry: { provider: 'codex', mode: 'plan' } },
+      { entry: { provider: 'antigravity', thinking: 'huge' } },
       { workspace: 'relative' },
       { workspace: { folder: join(t.root, 'missing') } },
       { waitSeconds: 0 },
@@ -1305,6 +1311,7 @@ describe('the Claude Code adapter and the store', () => {
       providerSessionId: '11111111-2222-4333-8444-555555555555',
       resume: true,
       mcpConfigPath: '/h/mcp.json',
+      turnFolder: '/h/turns/1',
       role: {
         mcpServers: {},
         allowedTools: [],
@@ -1378,23 +1385,31 @@ describe('the Claude Code adapter and the store', () => {
     });
   });
 
-  test('providers says whether claude is logged in and which providers have no adapter yet', () => {
+  test('providers says whether each CLI is logged in, and that gemini has no adapter yet', () => {
     const t = setup();
+    // Antigravity's sign-in token, without which agy is not asked.
+    mkdirSync(join(t.root, '.gemini', 'antigravity-cli'), { recursive: true });
+    writeFileSync(
+      join(t.root, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'token',
+    );
     const answer =
-      (stdout: string, code = 0): Runner =>
-      () => ({ code, stdout, stderr: '' });
+      (claude: string, code = 0): Runner =>
+      (command) =>
+        command === 'claude'
+          ? { code, stdout: claude, stderr: '' }
+          : command === 'codex'
+            ? { code: 0, stdout: '', stderr: 'Logged in using ChatGPT\n' }
+            : {
+                code: 0,
+                stdout:
+                  'Gemini Models\tWeekly Limit Remaining\t79%\t2026-12-30T18:05:16Z\n',
+                stderr: '',
+              };
     expect(t.runtime(answer('{"loggedIn": true}')).providers()).toEqual([
       { provider: 'claude', available: true },
-      {
-        provider: 'codex',
-        available: false,
-        reason: 'the standalone runtime has no codex adapter yet',
-      },
-      {
-        provider: 'antigravity',
-        available: false,
-        reason: 'the standalone runtime has no antigravity adapter yet',
-      },
+      { provider: 'codex', available: true },
+      { provider: 'antigravity', available: true },
       {
         provider: 'gemini',
         available: false,
@@ -1408,11 +1423,14 @@ describe('the Claude Code adapter and the store', () => {
       reason: 'the claude CLI is not logged in',
     });
     expect(
-      claudeAdapter.available(() => ({
-        code: 127,
-        stdout: '',
-        stderr: 'not found',
-      })),
+      claudeAdapter.available(
+        () => ({
+          code: 127,
+          stdout: '',
+          stderr: 'not found',
+        }),
+        {},
+      ),
     ).toEqual({
       available: false,
       reason: 'the claude CLI is not installed',
@@ -1420,11 +1438,11 @@ describe('the Claude Code adapter and the store', () => {
     expect(() =>
       t.runtime().start({
         role: 'r',
-        entry: { provider: 'codex' },
+        entry: { provider: 'gemini' },
         workspace: t.work,
         prompt: 'x',
       }),
-    ).toThrow(/no codex adapter/);
+    ).toThrow(/no gemini adapter/);
     // No turn has read the account's quota yet.
     expect(t.runtime().usage()).toEqual([]);
   });

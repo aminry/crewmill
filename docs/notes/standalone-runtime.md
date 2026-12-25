@@ -17,6 +17,30 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
 - Every turn writes a `rate_limit_event` with the account's `five_hour` and `seven_day` utilization (a share, 0.49) and reset times (epoch seconds) under `unifiedWindows`, before the model answers.
 - At the limit, the CLI's refusal carries `status: rejected`, the `rateLimitType` and its `resetsAt`, and the turn's result text is the same "You've hit your weekly limit · resets ..." line Paseo records as the session's error.
 
+## What Codex and Antigravity showed
+
+These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contract test (`scripts/factory/test/standalone-cli-contract.test.ts`) checks them again on a new version.
+
+- Neither CLI takes a session ID before its first turn: Codex names its thread in `thread.started`, Antigravity its conversation in `init`, so the record's provider ID is empty until a turn ends, and the supervisor finds a running turn by the session folder on its command line, not by that ID.
+- `codex exec resume` has no `--sandbox` flag, so modes go as `-c sandbox_mode=...`, `-c approval_policy=...` and `-c approvals_reviewer="auto_review"` (what `--approve-for-me` sets); Codex rejects an unknown value of those three at config load, but not an unknown reasoning effort.
+- `--ignore-user-config` also drops the operator's default model, so a resumed Codex thread runs on another model unless every turn passes `-m`; the entry's model goes on every turn.
+- `-c mcp_servers={...}` starts exactly the servers in the table (a marker server proved it); the value is parsed as TOML, and one that does not parse becomes a plain string that Codex rejects.
+- `codex exec resume` of a thread Codex never recorded prints `no rollout found` on standard error and exits 1 with no JSON, so that turn reads as lost and hands its messages back once.
+- A Codex account at its usage limit fails a turn in about three seconds with `turn.failed` and the reset time in its message, after `thread.started`: the thread exists and resumes once the limit resets.
+- `turn.completed` usage is that turn's own (summed within the process, per the Codex source), `input_tokens` holds the cached input, and a turn stopped by a signal writes none.
+- `agy -p` takes its prompt as the flag's value: `-p -` sends the text `-`, and a plain `-p` takes the next flag as its prompt.
+  `-p=` with `--input-format stream-json` reads `{"event":"user","message":{"role":"user","content":"..."}}` from standard input instead, which keeps the prompt off the command line.
+- `--mode accept-edits|auto|plan` sets the agent's mode and leaves its permission mode `request-review`; only `--dangerously-skip-permissions` gives `always-proceed`.
+  In print mode a shell command ran in `request-review` with no one to ask.
+- Antigravity runs a tool in a process group of its own, as Claude Code does; on SIGTERM it stops the tool and still writes a `result` (status `ERROR`, error `interrupted`) with the turn's usage, and the next `--conversation` turn may carry on with the interrupted task before it answers.
+- Antigravity's usage is the turn's own, and its `input_tokens` holds the `cache_read_tokens`.
+- Antigravity has no flag or setting that replaces the operator's global `~/.gemini/config/mcp_config.json` for one turn (`--settings` refuses `mcpServers`), so the adapter refuses a role with its own servers.
+  Its turns would also load every server the operator's global and plugin `mcp_config.json` files name, with the operator's credentials, so the adapter runs no turn while any of them names a server, and fails closed on a file it cannot read.
+  Whether `--settings '{"allowedMcpServers":[]}'` keeps those servers out was not checked, since that needs the operator's login in a scratch home or a change to the operator's config; if it does, the adapter could pass it and drop the refusal.
+- With `--ignore-user-config`, a marker server named in the workspace's own `.codex/config.toml` did not start (Codex warns `Untrusted project-local configuration is disabled`); the contract test checks it again on a new version.
+- Any `agy` command but `--version` writes `~/.gemini/antigravity-cli` and `~/.gemini/config` into an empty home, so the probes run `agy usage` only when the sign-in token file (`~/.gemini/antigravity-cli/antigravity-oauth-token`) is there.
+- The Gemini CLI (`gemini`) is a different CLI from Antigravity's `agy` and has no adapter yet; the factory's Gemini entries run on Antigravity.
+
 ## Reviews on it
 
 - A G5 review ran end to end on a scratch installation set to `standalone`, with the real `claude` CLI, the supervisor run by hand from the worktree, and a throwaway draft pull request in a disposable repository: the review job opened a standalone workspace and session, the supervisor ran one turn (`--permission-mode auto`, no MCP server loaded), the reviewer read the pull request with `gh`, ran its tests, and posted its verdict with `crewmill verdict`, and the next pass archived the session and its workspace and recorded the turn's cost.

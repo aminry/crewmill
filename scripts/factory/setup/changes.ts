@@ -577,6 +577,13 @@ function codexReads(args: readonly string[]) {
   );
 }
 
+function agyReads(args: readonly string[]) {
+  return (
+    (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!)) ||
+    (args.length === 1 && args[0] === 'usage')
+  );
+}
+
 function brewReads(args: readonly string[]) {
   return (
     args.length === 1 &&
@@ -613,6 +620,8 @@ export function readsOnly(command: string, args: readonly string[]) {
       return claudeReads(args);
     case 'codex':
       return codexReads(args);
+    case 'agy':
+      return agyReads(args);
     case 'brew':
       return brewReads(args);
     default:

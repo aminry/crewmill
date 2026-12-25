@@ -4,72 +4,28 @@
 // the prompt on standard input, the provider session fixed with
 // `--session-id` on the first turn and resumed with `--resume` after it, and
 // only the role's MCP servers (`--strict-mcp-config --mcp-config <file>`).
-import type { Runner } from '../../runner.ts';
-import { RuntimeError, type SessionEntrySpec } from '../runtime.ts';
-import type { RoleConfig } from './roles.ts';
+import type { SessionEntrySpec } from '../runtime.ts';
+import {
+  isObject,
+  jsonLines,
+  MODEL,
+  refuse,
+  UUID,
+  versionIn,
+  withoutNesting,
+  type ProviderAdapter,
+  type TurnInput,
+  type TurnReading,
+} from './adapter.ts';
 import type { ModelTotals, QuotaReading, QuotaWindow } from './usage.ts';
 
-export interface TurnInput {
-  /** The provider's session ID, fixed by the runtime when the session starts. */
-  providerSessionId: string;
-  /** Whether the CLI has recorded the session, so the turn resumes it. */
-  resume: boolean;
-  entry: SessionEntrySpec;
-  title?: string;
-  /** The role's `--mcp-config` file. */
-  mcpConfigPath: string;
-  role: RoleConfig;
-}
-
-export interface TurnResult {
-  isError: boolean;
-  /**
-   * The provider session's cost so far (`total_cost_usd`): after `--resume`
-   * it counts every earlier turn too, a stopped one's included.
-   */
-  sessionCostUsd: number;
-  /** The provider session's tokens so far by model, when the CLI reports them. */
-  modelUsage?: Record<string, ModelTotals>;
-  subtype?: string;
-  text?: string;
-  errors: string[];
-}
-
-/** What a turn's output says, read from its stream of JSON lines. */
-export interface TurnReading {
-  /** The CLI started the session (its `init` event), so it has recorded it. */
-  sawInit: boolean;
-  providerSessionId?: string;
-  /** The MCP servers the CLI loaded, by name, from its `init` event. */
-  mcpServers?: string[];
-  /** The turn's `result` event, or none when the CLI ended before it. */
-  result?: TurnResult;
-  /** The assistant's text, in order. */
-  texts: string[];
-  /** The turn's last quota reading, when the CLI gave one. */
-  quota?: QuotaReading;
-}
-
-export interface Availability {
-  available: boolean;
-  reason?: string;
-}
-
-/** One provider CLI as the supervisor runs it. */
-export interface ProviderAdapter {
-  readonly provider: string;
-  readonly command: string;
-  /** Why this CLI cannot run an entry, or null when it can. */
-  entryRefusal(entry: SessionEntrySpec): string | null;
-  turnArgs(input: TurnInput): string[];
-  readOutput(text: string): TurnReading;
-  /** The environment of a turn, from the supervisor's own and the session's. */
-  turnEnv(
-    base: NodeJS.ProcessEnv,
-    session: Record<string, string>,
-  ): NodeJS.ProcessEnv;
-  available(run: Runner): Availability;
-}
+export type {
+  Availability,
+  ProviderAdapter,
+  TurnInput,
+  TurnReading,
+  TurnResult,
+} from './adapter.ts';
 
 /** Claude Code's `--permission-mode` choices, and the old name of `manual`. */
 const PERMISSION_MODES: Record<string, string> = {
@@ -83,22 +39,6 @@ const PERMISSION_MODES: Record<string, string> = {
 };
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MODEL = /^[A-Za-z0-9][A-Za-z0-9._[\]-]{0,99}$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-/**
- * Variables that tell a Claude Code process it runs inside another one; a
- * supervisor started from a Claude Code shell must not pass them on.
- */
-const NESTING = [
-  'CLAUDECODE',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_SSE_PORT',
-];
-
-function refuse(message: string): never {
-  throw new RuntimeError(message, { reason: 'invalid-shape' });
-}
 
 /** Why Claude Code cannot run an entry, or null when it can. */
 export function claudeEntryRefusal(entry: SessionEntrySpec): string | null {
@@ -145,9 +85,6 @@ export function claudeTurnArgs(input: TurnInput): string[] {
     ...tools('--disallowed-tools', role.disallowedTools),
   ];
 }
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
 
 const tokenCount = (value: unknown): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0
@@ -260,15 +197,7 @@ export function readRateLimit(
 /** Read a turn's stream-json output; a line that is not JSON is skipped. */
 export function readClaudeOutput(text: string): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    let event: unknown;
-    try {
-      event = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (!isObject(event)) continue;
+  for (const event of jsonLines(text)) {
     if (event.type === 'system' && event.subtype === 'init') {
       reading.sawInit = true;
       if (typeof event.session_id === 'string')
@@ -326,14 +255,16 @@ export function readClaudeOutput(text: string): TurnReading {
 export const claudeAdapter: ProviderAdapter = {
   provider: 'claude',
   command: 'claude',
+  version: versionIn,
+  knownVersions: ['2.1'],
+  fixesSessionId: true,
   entryRefusal: claudeEntryRefusal,
+  roleRefusal: () => null,
+  hostRefusal: () => null,
   turnArgs: claudeTurnArgs,
+  turnInput: (prompt) => prompt,
   readOutput: readClaudeOutput,
-  turnEnv(base, session) {
-    const env: NodeJS.ProcessEnv = { ...base, ...session };
-    for (const name of NESTING) delete env[name];
-    return env;
-  },
+  turnEnv: withoutNesting,
   available(run) {
     const result = run('claude', ['auth', 'status'], { timeoutMs: 30_000 });
     if (result.code !== 0 && !result.stdout.trim())
