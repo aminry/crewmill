@@ -188,8 +188,18 @@ export function starterProjectFile(input: StarterInput): string {
   ].join('\n');
 }
 
-const codeList = (items: readonly string[]) =>
-  items.map((item) => `\`${item}\``).join(', ');
+/** Markdown code: a fence longer than any run of backticks in the text. */
+export function code(text: string) {
+  const longest = Math.max(
+    0,
+    ...[...text.matchAll(/`+/g)].map(([run]) => run.length),
+  );
+  const fence = '`'.repeat(longest + 1);
+  const pad = longest ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
+}
+
+const codeList = (items: readonly string[]) => items.map(code).join(', ');
 
 /** Starter agent rules, for a repository with neither AGENTS.md nor CLAUDE.md. */
 export function starterAgentRules(checks: readonly string[]): string {
@@ -527,10 +537,18 @@ function detectChecks(
       ? pulls.data.flatMap((row): { number: number; sha: string }[] => {
           if (!isPlainObject(row) || !isPlainObject(row.head)) return [];
           const { sha, ref } = row.head;
+          // A fork's pull request runs the fork's own workflow files, so its
+          // check names are an outsider's choice: only this repository's own
+          // branches are read.
+          const from = isPlainObject(row.head.repo)
+            ? row.head.repo.full_name
+            : null;
           return typeof row.number === 'number' &&
             typeof sha === 'string' &&
             SHA.test(sha) &&
-            ref !== ONBOARD_BRANCH
+            ref !== ONBOARD_BRANCH &&
+            typeof from === 'string' &&
+            from.toLowerCase() === repository.repo.toLowerCase()
             ? [{ number: row.number, sha }]
             : [];
         })

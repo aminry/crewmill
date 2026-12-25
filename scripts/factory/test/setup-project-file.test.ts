@@ -17,6 +17,7 @@ import {
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
 import type { Change, SetupContext, SetupStep } from '../setup/step.ts';
 import {
+  code,
   createProjectFileStep,
   ONBOARD_BRANCH,
   starterAgentRules,
@@ -43,6 +44,7 @@ const pathOf = (check: CheckRun) => check.path ?? '.github/workflows/ci.yml';
 
 interface MockPull {
   number: number;
+  fork?: boolean;
   branch: string;
   head: string;
   state: 'open' | 'closed';
@@ -72,7 +74,7 @@ function mockGitHub(
     labels?: string[];
     push?: boolean;
     empty?: boolean;
-    pulls?: { number: number; checks: CheckRun[] }[];
+    pulls?: { number: number; checks: CheckRun[]; fork?: boolean }[];
   } = {},
 ) {
   let counter = 0;
@@ -110,6 +112,7 @@ function mockGitHub(
       const head = commit(new Map(commits.get(main)!));
       pulls.push({
         number: pull.number,
+        fork: pull.fork,
         branch: `topic-${pull.number}`,
         head,
         state: 'closed',
@@ -250,7 +253,7 @@ function mockGitHub(
           head: {
             sha: pull.head,
             ref: pull.branch,
-            repo: { full_name: REPO },
+            repo: { full_name: pull.fork ? 'outsider/shop' : REPO },
           },
         })),
       );
@@ -661,6 +664,27 @@ describe('project and project-file setup steps', () => {
     );
   });
 
+  test("read no check names from a fork's pull request", async () => {
+    const gh = mockGitHub({
+      pulls: [
+        { number: 5, checks: [{ name: 'CI result', appId: ACTIONS }] },
+        {
+          number: 6,
+          fork: true,
+          checks: [{ name: 'always green', appId: ACTIONS }],
+        },
+      ],
+    });
+    const h = harness(gh.run);
+    expect(
+      await runSetup(
+        h.deps,
+        options({ dryRun: true, answers: { repo: REPO, preset: 'solo' } }),
+      ),
+    ).toBe(0);
+    expect(h.out).toContain('    checks: CI result (on pull request #5)');
+  });
+
   test('read the checks of the default branch when no pull request has any', async () => {
     const gh = mockGitHub({
       pulls: [{ number: 3, checks: [] }],
@@ -952,6 +976,12 @@ describe('project and project-file setup steps', () => {
       [],
     );
   });
+});
+
+test('quote any check name as Markdown code', () => {
+  expect(code('CI result')).toBe('`CI result`');
+  expect(code('a`b')).toBe('`` a`b ``');
+  expect(code('``x')).toBe('``` ``x ```');
 });
 
 describe('the repo-file change', () => {
