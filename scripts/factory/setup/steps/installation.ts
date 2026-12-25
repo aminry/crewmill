@@ -17,7 +17,7 @@
 // half way is finished with `install.sh`, and one that serves another
 // repository stops the step with the two ways on: join it (`crewmill
 // onboard`) or make one of its own (`FACTORY_INSTALLATION`).
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { installationName, withName } from '../../installation.ts';
@@ -139,18 +139,44 @@ export function checkoutPath(
   return isAbsolute(path) ? resolve(path) : null;
 }
 
+/**
+ * A path with its links followed: the nearest folder that exists, resolved,
+ * and the rest of the path below it, so a link into a refused folder is seen.
+ */
+function followed(path: string): string {
+  const rest: string[] = [];
+  let at = path;
+  for (;;) {
+    try {
+      return join(realpathSync(at), ...rest.reverse());
+    } catch {
+      const parent = dirname(at);
+      if (parent === at) return path;
+      rest.push(basename(at));
+      at = parent;
+    }
+  }
+}
+
 /** Why a path cannot hold the project's checkout, or undefined. */
 function refuseCheckout(
   value: AnswerValue,
   facts: Pick<InstallationFacts, 'userHome' | 'scratch' | 'home'>,
 ): string | undefined {
-  const path = checkoutPath(value, facts.userHome);
-  if (path === null) return 'the answer is an absolute path (or one under ~/)';
-  if (inside(path, facts.scratch) || inside(facts.scratch, path))
+  const given = checkoutPath(value, facts.userHome);
+  if (given === null) return 'the answer is an absolute path (or one under ~/)';
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(given))
+    return 'the path has a control character';
+  const path = followed(given);
+  const scratch = followed(facts.scratch);
+  if (inside(path, scratch) || inside(scratch, path))
     return `the checkout cannot be in or above the factory scratch root ${facts.scratch}, whose sweep would refuse it`;
-  if (facts.home && (inside(path, facts.home) || inside(facts.home, path)))
+  const home = facts.home ? followed(facts.home) : '';
+  if (home && (inside(path, home) || inside(home, path)))
     return `the checkout cannot be in or above the installation home ${facts.home}, whose product checkout each update cleans`;
-  if (path === facts.userHome) return 'the checkout cannot be your home folder';
+  if (path === followed(facts.userHome))
+    return 'the checkout cannot be your home folder';
   return undefined;
 }
 

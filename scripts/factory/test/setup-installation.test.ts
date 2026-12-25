@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -348,6 +348,26 @@ describe('installation setup step', () => {
       ),
     ).not.toBe(0);
     expect(w.out.join('\n')).toContain(reason);
+    expect(commands(w)).toEqual([]);
+  });
+
+  test('a link into the scratch root, or a path with a control character, is refused too', async () => {
+    const w = world();
+    mkdirSync(w.scratch, { recursive: true });
+    const link = join(w.beside, 'scratch-link');
+    symlinkSync(w.scratch, link);
+    for (const path of [join(link, 'widgets'), join(w.beside, 'a\nb')]) {
+      w.out.length = 0;
+      expect(
+        await runSetup(
+          w.deps,
+          setupOptions({ answers: { repo: REPO, [CHECKOUT_QUESTION]: path } }),
+        ),
+      ).toBe(2);
+      expect(w.out.join('\n')).toMatch(
+        /factory scratch root|control character/,
+      );
+    }
     expect(commands(w)).toEqual([]);
   });
 
