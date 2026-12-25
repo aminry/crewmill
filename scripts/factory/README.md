@@ -109,6 +109,7 @@ crewmill watch --watch-job --notify  (the separate tick that checks the watcher 
 crewmill watch [--all]            (ACTION lines for the Haiku watcher; --all adds the probes and prints OK when clear)
 crewmill watch [--push] --only <kind,...|routed> [--notify]   (a job's: those kinds, `routed` = every kind in ROUTES, --push adds the staging and main push-run probes; --notify sends the routed ones to their agent, each kind at most once per its interval)
 crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
+crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 ```
 
 <!-- END COMMAND REFERENCE -->
@@ -1211,7 +1212,7 @@ On an installation set to `standalone`, the lead and the other standing seats ru
   Every line it shows is printable, as setup's output is (`printable.ts`): a model's text and the messages it quotes cannot reach the terminal as escape sequences.
   From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line and waits until the session settles, ending at once when the session is held or archived (naming the lines no turn took), and exits 1 when a line was refused or not taken, the session is held or archived, or its last turn failed.
   On a Paseo installation it refuses and points at the Paseo app.
-- `crewmill workspace-sweep` stands down with one line: its rules are about Paseo's workspaces, and a worktree the standalone runtime keeps (uncommitted changes, a hard-stopped task's) stays until a sweep of its own exists (issue 199).
+- `crewmill workspace-sweep` runs a pass of its own over the runtime's records, which cleans up the worktrees and records archiving kept ([Workspace sweep](#on-the-standalone-runtime)).
 
 #### Cost and usage on the standalone runtime
 
@@ -2092,6 +2093,22 @@ With `on`, the first pass is dry and logs what it would archive or remove; the n
 `workspace-sweep.off` in the factory home stops it.
 A pass holds `workspace-sweep.lock` in the factory home, and a run that finds it held skips its pass.
 Every archive, removal and stop is logged with its reason, and one summary line a day is sent to the lead only when at least one workspace or worktree was removed or one process stopped.
+
+### On the standalone runtime
+
+On an installation set to `standalone`, the same job runs a pass of its own (`workspace-sweep-standalone.ts`) over the runtime's records in the installation home (`workspaces/` and `sessions/`) instead of Paseo's, once a day with no quick lane, keeping its state in `workspace-sweep-standalone.json`.
+It cleans up what archiving a session left: a worktree kept with uncommitted changes, a hard-stopped task's worktree archived with `keepWorkspace` that no session took over, and a record whose folder is gone.
+A worktree record is judged together with the local records inside its folder (a replacement's, or a resumed task's), as the runtime settles them together; any other local record is judged alone, and only its record is archived, never its folder.
+A group is kept while any live session works in it, by its record or from a folder inside the worktree (a successor that took the task over), while a turn of its sessions is still stopping, when one of its sessions is the lead's or on the roster or labelled `purpose=owner-brainstorm`, and for 48 hours after the newest of its records' creation and its sessions' activity and archive, the window in which a hard-stopped task is resumed in its worktree.
+A worktree goes only when it is in the runtime's `worktrees/` folder, this user's own real folder, registered in its repository, not locked or prunable, open in no process, clean (`git status --porcelain=v1 --untracked-files=all`) and unchanged for 48 hours in it and its gitdir.
+It is removed by the runtime's own archive: its sessions drop `keepWorkspace`, the last one archived settles the workspace as its own archive would have (`git worktree remove`, never `--force`), and the session records' `workspaceKept` is cleared; the branch keeps its commits, so a worktree whose changes are committed is removed whether or not they were pushed.
+A record whose folder is gone is archived the same way, after git forgets the worktree (`git worktree prune`).
+The first pass is dry, a later armed pass acts only on a group listed by the previous pass with the same fingerprint (its records, its sessions' states, and the worktree's `HEAD`, branch and newest change) after gathering every record again, a listed group used again before arming holds the sweep until a person removes `workspace-sweep-standalone.json`, and an unreadable record, roster, worktree list or `lsof` refuses the pass, as on Paseo.
+
+A finished worktree that only its uncommitted changes keep is told to the lead once per state of its changes, and stays until they are committed or discarded, or until the owner releases it.
+`crewmill workspace-sweep release <workspace>`, run with the owner's OK, records the changes as they are; a later pass whose every other guard lets the worktree go lists it, and the next one copies the changes into `kept-changes/<workspace>-<time>/` in the installation home (mode `0700`: `changes.patch` from `git diff --binary HEAD`, the untracked files under `untracked/`, and `kept.json` with the branch and `HEAD`), then removes the worktree with `git worktree remove --force` (once, so a locked worktree still stays) and archives its records.
+Any change to the changes after the release makes it lapse, and the worktree stays until it is released again.
+Ignored files go with a removed worktree, as with every `git worktree remove`.
 
 ## Program folder backup
 

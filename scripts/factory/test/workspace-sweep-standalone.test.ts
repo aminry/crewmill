@@ -1,0 +1,576 @@
+// The workspace sweep on an installation set to `standalone` (issue 199): the
+// runtime's kept worktrees (uncommitted changes, a hard-stopped task's) and
+// records whose folders are gone, under the Paseo sweep's two-pass,
+// fingerprinted, dry-first rules. Real git worktrees, real session and
+// workspace records in a scratch installation home; only lsof is a stand-in.
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { realRunner, type Runner } from '../runner.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import {
+  createSessionStore,
+  type SessionRecord,
+} from '../runtime/standalone/store.ts';
+import { createWorkspaceStore } from '../runtime/standalone/workspaces.ts';
+import {
+  PASS_EVERY_MS,
+  readWorkspaceSweepWaiting,
+  workspaceSweep,
+  WORKTREE_UNCHANGED_MS,
+  type WorkspaceSweepDeps,
+} from '../workspace-sweep.ts';
+import {
+  KEPT_CHANGES,
+  RECENT_MS,
+  releaseStandaloneWorktree,
+  STANDALONE_SWEEP_STATE,
+} from '../workspace-sweep-standalone.ts';
+
+// 72 h ahead of the wall clock, so the real change times of files made now
+// are older than the 48 h window, as in workspace-sweep.test.ts.
+const BASE_TIME = Date.now() + 72 * 3_600_000;
+const OLD_TIME = BASE_TIME - WORKTREE_UNCHANGED_MS - 3_600_000;
+const DAY = PASS_EVERY_MS;
+
+function git(cwd: string, ...args: string[]): string {
+  const res = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  if (res.status !== 0)
+    throw new Error(`git ${args.join(' ')} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+/** Backdate a folder and everything in it. */
+function age(root: string, ms: number) {
+  const sec = ms / 1000;
+  const walk = (path: string) => {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return;
+    if (stat.isDirectory())
+      for (const name of readdirSync(path)) walk(join(path, name));
+    utimesSync(path, sec, sec);
+  };
+  walk(root);
+}
+
+function fixture() {
+  const base = realpathSync(testTempDir('standalone-sweep-'));
+  const home = join(base, 'home');
+  const install = join(base, 'installation');
+  const repo = join(base, 'product');
+  const origin = join(base, 'origin.git');
+  const cwd = join(base, 'runner-cwd');
+  for (const dir of [home, install, repo, origin, cwd])
+    mkdirSync(dir, { recursive: true });
+  writeInstallationSettings(install, { runtime: 'standalone' });
+  git(origin, 'init', '--bare', '-q');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.email', 'test@example.com');
+  git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'remote', 'add', 'origin', origin);
+  writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+  writeFileSync(join(repo, 'README.md'), 'hello\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'init');
+  git(repo, 'push', '-q', '-u', 'origin', 'main');
+
+  let nowMs = BASE_TIME;
+  const now = () => new Date(nowMs);
+  const sessions = createSessionStore({ home: install, now });
+  const runtime = createStandaloneRuntime({
+    home: install,
+    run: realRunner,
+    now,
+  });
+  const logs: string[] = [];
+  const told: string[] = [];
+  const removes: string[][] = [];
+  let open: string[] = [];
+
+  const run: Runner = (command, args, options) => {
+    if (command === 'lsof')
+      return {
+        code: 0,
+        stdout: [cwd, ...open].map((path) => `p1\nfcwd\nn${path}`).join('\n'),
+        stderr: '',
+      };
+    if (
+      command === 'git' &&
+      args.includes('worktree') &&
+      args.includes('remove')
+    )
+      removes.push(args);
+    return realRunner(command, args, options);
+  };
+
+  /** A session record as the runtime writes it. */
+  const session = (
+    fields: Partial<SessionRecord> & { cwd: string },
+  ): SessionRecord => {
+    const at = new Date(OLD_TIME).toISOString();
+    return sessions.create({
+      version: 1,
+      id: randomUUID(),
+      role: 'builder',
+      labels: { role: 'backend-a' },
+      entry: { provider: 'claude' },
+      env: {},
+      provider: { sessionId: randomUUID(), started: true },
+      status: 'idle',
+      costUsd: 0,
+      turns: 1,
+      createdAt: at,
+      updatedAt: at,
+      lastActivityAt: at,
+      ...fields,
+    });
+  };
+
+  // The lead works in a local workspace on the product checkout.
+  const leadWorkspace = createWorkspaceStore({
+    home: install,
+    run: realRunner,
+    now: () => new Date(OLD_TIME),
+  }).create({ isolation: 'local', path: repo });
+  const lead = session({
+    cwd: leadWorkspace.cwd,
+    workspaceId: leadWorkspace.id,
+    role: 'lead',
+    labels: { role: 'lead' },
+  });
+
+  /** A builder's worktree workspace, made 50 h ago, aged past the window. */
+  const worktree = (slug: string) => {
+    const record = createWorkspaceStore({
+      home: install,
+      run: realRunner,
+      now: () => new Date(OLD_TIME),
+    }).create({
+      isolation: 'worktree',
+      path: repo,
+      branch: `task/${slug}`,
+      base: 'main',
+      slug,
+    });
+    return record;
+  };
+  const backdate = (path: string) => {
+    age(path, OLD_TIME);
+    age(git(path, 'rev-parse', '--absolute-git-dir'), OLD_TIME);
+  };
+  /** A session archived 50 h ago, as the task runner archives a builder. */
+  const archived = (
+    workspace: { id: string; cwd: string },
+    options: { keepWorkspace?: boolean } = {},
+  ) => {
+    const one = session({ cwd: workspace.cwd, workspaceId: workspace.id });
+    const was = nowMs;
+    nowMs = OLD_TIME;
+    runtime.archive(one.id, options);
+    nowMs = was;
+    return one.id;
+  };
+
+  const deps = (
+    overrides: Partial<WorkspaceSweepDeps> = {},
+  ): WorkspaceSweepDeps => ({
+    paths: {
+      root: install,
+      log: join(install, 'events.jsonl'),
+      lock: join(install, 'lock'),
+      state: join(install, 'state.json'),
+    },
+    run,
+    now,
+    mode: 'on',
+    scratchRoot: join(base, 'scratch'),
+    paseoWorktrees: join(home, '.paseo', 'worktrees', 'none'),
+    productCheckout: repo,
+    home,
+    repo,
+    repoSlug: 'example/product',
+    roster: () => ({ lead: lead.id }),
+    cwd,
+    uid: process.getuid!(),
+    lstat: (path) => lstatSync(path),
+    out: (line) => logs.push(line),
+    tell: (message) => {
+      told.push(message);
+      return true;
+    },
+    ...overrides,
+  });
+  const pass = (overrides?: Partial<WorkspaceSweepDeps>) => {
+    const result = workspaceSweep(deps(overrides));
+    nowMs += DAY;
+    return result;
+  };
+  const record = (id: string) =>
+    JSON.parse(
+      readFileSync(join(install, 'workspaces', `${id}.json`), 'utf8'),
+    ) as { archivedAt?: string; kept?: unknown };
+
+  return {
+    base,
+    install,
+    repo,
+    sessions,
+    runtime,
+    logs,
+    told,
+    removes,
+    lead,
+    session,
+    worktree,
+    backdate,
+    archived,
+    deps,
+    pass,
+    record,
+    setOpen: (paths: string[]) => {
+      open = paths;
+    },
+    at: (ms: number) => {
+      nowMs = ms;
+    },
+  };
+}
+
+describe('the workspace sweep on the standalone runtime', () => {
+  test('a dirty kept worktree stays, is told to the lead once, and goes once its changes are committed', () => {
+    const f = fixture();
+    const ws = f.worktree('dirty');
+    writeFileSync(join(ws.cwd, 'work.txt'), 'not committed\n');
+    const id = f.archived(ws);
+    expect(f.sessions.read(id).workspaceKept?.reason).toMatch(
+      /1 uncommitted change/,
+    );
+    f.backdate(ws.cwd);
+
+    expect(f.pass()).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      `kept workspace ${ws.id} ("${ws.cwd}"): has 1 uncommitted change`,
+    );
+    expect(f.told).toHaveLength(1);
+    expect(f.told[0]).toContain(
+      `${ws.id}, branch task/dirty) has 1 uncommitted change`,
+    );
+    expect(f.told[0]).toContain('crewmill workspace-sweep release');
+    expect(readWorkspaceSweepWaiting(f.install)).toMatchObject({
+      count: 1,
+      reasons: [['has 1 uncommitted change', 1]],
+    });
+
+    // Armed passes keep it, and tell the lead nothing more.
+    expect(f.pass()).toBe('swept');
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.told).toHaveLength(1);
+    expect(f.removes).toEqual([]);
+
+    // Committed: listed on one pass, removed on the next, by the runtime's
+    // own archive, never with --force; the branch keeps the commit.
+    git(ws.cwd, 'add', '-A');
+    git(
+      ws.cwd,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-qm',
+      'work',
+    );
+    f.backdate(ws.cwd);
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(
+      `would remove worktree "${ws.cwd}" (${ws.id}): clean, unchanged 48 h+; branch task/dirty keeps its commits`,
+    );
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(false);
+    expect(f.removes).toEqual([
+      ['-C', f.repo, 'worktree', 'remove', '--', ws.cwd],
+    ]);
+    expect(git(f.repo, 'log', '-1', '--format=%s', 'task/dirty')).toBe('work');
+    expect(f.record(ws.id).archivedAt).toBeDefined();
+    expect(f.sessions.read(id).workspaceKept).toBeUndefined();
+    expect(f.told.at(-1)).toMatch(/removed 1 standalone worktrees/);
+    expect(readWorkspaceSweepWaiting(f.install)?.count).toBe(0);
+  });
+
+  test('a released dirty worktree has its changes saved, then goes; a change after the release makes it lapse', () => {
+    const f = fixture();
+    const ws = f.worktree('released');
+    writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
+    mkdirSync(join(ws.cwd, 'notes'));
+    writeFileSync(join(ws.cwd, 'notes', 'draft.txt'), 'draft\n');
+    const id = f.archived(ws);
+    f.backdate(ws.cwd);
+
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.logs.at(-1)).toMatch(/released ws-.*2 uncommitted changes/);
+    // An edit after the release: it lapses, and nothing is removed.
+    writeFileSync(join(ws.cwd, 'notes', 'draft.txt'), 'draft, longer\n');
+    f.backdate(ws.cwd);
+    expect(f.pass()).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      'has 2 uncommitted changes, changed since the owner released it',
+    );
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(true);
+
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(
+      `would remove worktree "${ws.cwd}" (${ws.id}): released by the owner with 2 uncommitted changes`,
+    );
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(false);
+    expect(f.removes).toEqual([
+      ['-C', f.repo, 'worktree', 'remove', '--force', '--', ws.cwd],
+    ]);
+    const [saved] = readdirSync(join(f.install, KEPT_CHANGES));
+    const folder = join(f.install, KEPT_CHANGES, saved!);
+    expect(saved).toMatch(new RegExp(`^${ws.id}-`));
+    expect(readFileSync(join(folder, 'changes.patch'), 'utf8')).toContain(
+      '+edited',
+    );
+    expect(
+      readFileSync(join(folder, 'untracked', 'notes', 'draft.txt'), 'utf8'),
+    ).toBe('draft, longer\n');
+    expect(
+      JSON.parse(readFileSync(join(folder, 'kept.json'), 'utf8')),
+    ).toMatchObject({
+      workspace: ws.id,
+      branch: 'task/released',
+      untracked: ['notes/draft.txt'],
+    });
+    expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+    expect(f.record(ws.id).archivedAt).toBeDefined();
+    expect(f.sessions.read(id).workspaceKept).toBeUndefined();
+    const state = JSON.parse(
+      readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+    ) as { released: Record<string, unknown> };
+    expect(state.released).toEqual({});
+  });
+
+  test('release refuses a worktree a live session works in, and a clean one', () => {
+    const f = fixture();
+    const ws = f.worktree('busy');
+    writeFileSync(join(ws.cwd, 'work.txt'), 'x\n');
+    const live = f.session({ cwd: ws.cwd, workspaceId: ws.id });
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(1);
+    expect(f.logs.at(-1)).toContain(`used by live session ${live.id}`);
+    const clean = f.worktree('clean');
+    f.archived(clean, { keepWorkspace: true });
+    expect(releaseStandaloneWorktree(f.deps(), clean.id)).toBe(1);
+    expect(f.logs.at(-1)).toContain('it has no uncommitted changes');
+    expect(releaseStandaloneWorktree(f.deps(), 'ws-nothere')).toBe(1);
+  });
+
+  test("a hard-stopped task's worktree that a successor took over is never touched", () => {
+    const f = fixture();
+    const ws = f.worktree('taken');
+    const stopped = f.archived(ws, { keepWorkspace: true });
+    // The successor works in a local workspace of its own on the worktree.
+    const own = f.runtime.workspace.create({
+      isolation: 'local',
+      path: ws.cwd,
+    });
+    const successor = f.session({ cwd: own.cwd!, workspaceId: own.id });
+    f.backdate(ws.cwd);
+    for (let n = 0; n < 3; n += 1) f.pass();
+    expect(f.logs.join('\n')).toContain(
+      `kept workspace ${ws.id} ("${ws.cwd}"): left to session ${successor.id}, which took its task over`,
+    );
+    expect(f.logs.join('\n')).not.toMatch(/would (remove|archive)/);
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.removes).toEqual([]);
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+    expect(f.sessions.read(stopped).keepWorkspace).toBe(true);
+  });
+
+  test("a hard-stopped task's worktree no session took waits out the resume window, then goes", () => {
+    const f = fixture();
+    const ws = f.worktree('orphan');
+    // Archived 30 h before the first pass: its task may still resume.
+    const one = f.session({ cwd: ws.cwd, workspaceId: ws.id });
+    f.at(BASE_TIME - 30 * 3_600_000);
+    f.runtime.archive(one.id, { keepWorkspace: true });
+    f.at(BASE_TIME);
+    f.backdate(ws.cwd);
+    expect(f.pass()).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      'archived with its workspace kept within 48 h: its task may still resume in it',
+    );
+    expect(existsSync(ws.cwd)).toBe(true);
+    // A day later, 54 h after the archive, it is listed, and the next pass
+    // removes it.
+    expect(RECENT_MS).toBe(48 * 3_600_000);
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(`would remove worktree "${ws.cwd}"`);
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(false);
+    expect(f.sessions.read(one.id).keepWorkspace).toBeUndefined();
+    expect(f.record(ws.id).archivedAt).toBeDefined();
+    expect(git(f.repo, 'branch', '--list', 'task/orphan')).toContain(
+      'task/orphan',
+    );
+  });
+
+  test('a record whose folder is gone is archived on the second pass', () => {
+    const f = fixture();
+    const ws = f.worktree('gone');
+    writeFileSync(join(ws.cwd, 'work.txt'), 'x\n');
+    const id = f.archived(ws);
+    rmSync(ws.cwd, { recursive: true, force: true });
+    const local = createWorkspaceStore({
+      home: f.install,
+      run: realRunner,
+      now: () => new Date(OLD_TIME),
+    }).create({ isolation: 'local', path: f.base });
+    expect(f.pass()).toBe('dry');
+    expect(f.logs.join('\n')).toContain(
+      `would archive workspace ${ws.id} ("${ws.cwd}"): every session archived 48 h+; its folder is gone`,
+    );
+    expect(f.logs.join('\n')).toContain(
+      `would archive workspace ${local.id} ("${f.base}"): every session archived 48 h+; the folder stays`,
+    );
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+    expect(f.pass()).toBe('swept');
+    expect(f.record(ws.id).archivedAt).toBeDefined();
+    expect(f.record(local.id).archivedAt).toBeDefined();
+    expect(existsSync(f.base)).toBe(true);
+    // The lead's record on a folder inside it is not in its group.
+    expect(f.record(f.lead.workspaceId!).archivedAt).toBeUndefined();
+    expect(git(f.repo, 'worktree', 'list')).not.toContain(ws.cwd);
+    expect(f.sessions.read(id).workspaceKept).toBeUndefined();
+    expect(f.told.at(-1)).toMatch(/archived 2 workspace records/);
+  });
+
+  test('a listed worktree used again before arming holds the sweep, and one changed between passes stays', () => {
+    const f = fixture();
+    const ws = f.worktree('used');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    expect(f.pass({ mode: 'dry' })).toBe('dry');
+    expect(f.logs.join('\n')).toContain(`would remove worktree "${ws.cwd}"`);
+    // A session starts in it before the sweep is armed.
+    const again = f.session({ cwd: ws.cwd, workspaceId: ws.id });
+    expect(f.pass()).toBe('held');
+    expect(f.logs.join('\n')).toContain(
+      `used again since it was listed: workspace:${ws.id} (used by live session ${again.id})`,
+    );
+    expect(f.pass()).toBe('held');
+    expect(existsSync(ws.cwd)).toBe(true);
+
+    // Armed: a worktree changed between its listing and the next pass stays.
+    const g = fixture();
+    expect(g.pass()).toBe('dry');
+    expect(g.pass()).toBe('swept');
+    const other = g.worktree('changed');
+    g.archived(other, { keepWorkspace: true });
+    g.backdate(other.cwd);
+    expect(g.pass()).toBe('swept');
+    expect(g.logs.join('\n')).toContain(`would remove worktree "${other.cwd}"`);
+    utimesSync(
+      join(other.cwd, 'README.md'),
+      (OLD_TIME + 1000) / 1000,
+      (OLD_TIME + 1000) / 1000,
+    );
+    expect(g.pass()).toBe('swept');
+    expect(existsSync(other.cwd)).toBe(true);
+    expect(g.removes).toEqual([]);
+    expect(g.pass()).toBe('swept');
+    expect(existsSync(other.cwd)).toBe(false);
+  });
+
+  test("keeps a worktree a process has open, a locked one, a roster seat's and the lead's", () => {
+    const f = fixture();
+    const seat = f.worktree('seat');
+    const seated = f.archived(seat, { keepWorkspace: true });
+    f.backdate(seat.cwd);
+    const held = f.worktree('open');
+    f.archived(held, { keepWorkspace: true });
+    f.backdate(held.cwd);
+    f.setOpen([join(held.cwd, 'README.md')]);
+    const locked = f.worktree('locked');
+    f.archived(locked, { keepWorkspace: true });
+    git(f.repo, 'worktree', 'lock', locked.cwd);
+    f.backdate(locked.cwd);
+    const roster = () => ({ lead: f.lead.id, backendA: seated });
+    for (let n = 0; n < 3; n += 1) f.pass({ roster });
+    const log = f.logs.join('\n');
+    expect(log).toContain(
+      `kept workspace ${held.id} ("${held.cwd}"): a process has it open`,
+    );
+    expect(log).toContain(
+      `kept workspace ${seat.id} ("${seat.cwd}"): holds a roster session`,
+    );
+    expect(log).toContain(
+      `kept workspace ${locked.id} ("${locked.cwd}"): worktree is locked`,
+    );
+    expect(log).toContain(`("${f.repo}"): used by live session ${f.lead.id}`);
+    expect(log).not.toMatch(/would (remove|archive)/);
+    expect(existsSync(held.cwd)).toBe(true);
+    expect(existsSync(locked.cwd)).toBe(true);
+    expect(existsSync(seat.cwd)).toBe(true);
+    expect(f.removes).toEqual([]);
+  });
+
+  test('refuses on unreadable evidence and changes nothing', () => {
+    const f = fixture();
+    const ws = f.worktree('refused');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    expect(workspaceSweep(f.deps({ roster: () => null }))).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      'REFUSED: the roster could not be read; nothing was removed',
+    );
+    writeFileSync(join(f.install, 'sessions', `${randomUUID()}.json`), '{');
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      'REFUSED: a session record could not be read; nothing was removed',
+    );
+    expect(existsSync(join(f.install, STANDALONE_SWEEP_STATE))).toBe(false);
+    expect(existsSync(ws.cwd)).toBe(true);
+  });
+
+  test('crewmill status reads the waiting list of whichever sweep passed last', () => {
+    const f = fixture();
+    const write = (file: string, at: string, reason: string) =>
+      writeFileSync(
+        join(f.install, file),
+        JSON.stringify({ waiting: { at, workspaces: { a: reason } } }),
+      );
+    write('workspace-sweep.json', '2026-12-01T00:00:00.000Z', 'paseo');
+    write(STANDALONE_SWEEP_STATE, '2026-12-02T00:00:00.000Z', 'standalone');
+    expect(readWorkspaceSweepWaiting(f.install)?.reasons).toEqual([
+      ['standalone', 1],
+    ]);
+    write('workspace-sweep.json', '2026-12-03T00:00:00.000Z', 'paseo');
+    expect(readWorkspaceSweepWaiting(f.install)?.reasons).toEqual([
+      ['paseo', 1],
+    ]);
+  });
+});
