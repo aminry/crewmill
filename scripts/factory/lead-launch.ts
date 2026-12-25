@@ -4,7 +4,8 @@
 // `lead` setup step plans this command (setup/steps/lead.ts).
 //
 // The session starts as the recycle job's desk restart starts one: a local
-// workspace on the product checkout in the team's Paseo project, an entry of
+// workspace on the product checkout (in the team's Paseo project on Paseo; a
+// standalone workspace is its folder alone), an entry of
 // the reviewed route table for the desk role, and the team and role labels.
 // A lead the roster already names, while its session is listed, is kept; a
 // live session that already runs as the lead is never started beside.
@@ -31,7 +32,11 @@ import {
 import { programDirectory, readRoster } from './product.ts';
 import { PRODUCT, PROJECT_CONFIG, TASK_PROJECT } from './project.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
-import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import {
+  runtimeFor,
+  WORKSPACE_ID,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { RuntimeSession } from './runtime/runtime.ts';
 import type { Runner } from './runner.ts';
 import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
@@ -50,7 +55,6 @@ export const PLACEHOLDER_PROJECT = /^prj_0+$/;
 /** How often, and how far apart, the listing is read for the new session. */
 const LISTING_TRIES = 5;
 const LISTING_PAUSE_MS = 2_000;
-const WORKSPACE = /^wks_[0-9a-f]+$/;
 /** recycle.ts's LATE_START_GRACE_MS: how long a launch may still start late. */
 export const LEAD_LAUNCH_GRACE_MS = 10 * 60_000;
 export const LEAD_LAUNCH_FILE = 'lead-launch.json';
@@ -76,7 +80,7 @@ export function readLeadLaunch(root: string): LeadLaunch | null {
   return typeof body?.at === 'string' &&
     Number.isFinite(Date.parse(body.at)) &&
     typeof body.workspace === 'string' &&
-    WORKSPACE.test(body.workspace) &&
+    WORKSPACE_ID.test(body.workspace) &&
     (body.session === undefined ||
       (typeof body.session === 'string' && SESSION.test(body.session)))
     ? {
@@ -273,14 +277,17 @@ export function launchLead(deps: LaunchDeps, route: string): number {
       out('REFUSED: the product checkout could not be found');
       return 1;
     }
-    const configured = deps.paseoProjectId ?? PRODUCT.paseoProjectId;
-    const project =
-      configured || paseoProjectIdAt(runtime.projects(), checkout);
-    if (!project || PLACEHOLDER_PROJECT.test(project)) {
-      out(
-        `REFUSED: no one Paseo project has ${checkout} as its folder, and no product.paseoProjectId is set: add the checkout as a Paseo project first`,
-      );
-      return 1;
+    // A Paseo workspace opens in a Paseo project; a standalone one is its folder alone.
+    let project: string | undefined;
+    if (runtime.kind === 'paseo') {
+      const configured = deps.paseoProjectId ?? PRODUCT.paseoProjectId;
+      project = configured || paseoProjectIdAt(runtime.projects(), checkout);
+      if (!project || PLACEHOLDER_PROJECT.test(project)) {
+        out(
+          `REFUSED: no one Paseo project has ${checkout} as its folder, and no product.paseoProjectId is set: add the checkout as a Paseo project first`,
+        );
+        return 1;
+      }
     }
     const made = ensureScratchRoot(
       deps.env.FACTORY_SCRATCH ?? defaultScratchRoot(),
@@ -296,7 +303,7 @@ export function launchLead(deps: LaunchDeps, route: string): number {
       workspace = runtime.workspace.create({
         isolation: 'local',
         path: checkout,
-        project,
+        ...(project ? { project } : {}),
         title: `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
       }).id!;
     } catch (error) {
@@ -326,6 +333,8 @@ export function launchLead(deps: LaunchDeps, route: string): number {
             : {}),
         },
         prompt: firstLeadPrompt(root),
+        // The owner talks to the lead: its turns never wait behind the others'.
+        interactive: true,
       }).id;
     } catch (error) {
       out(

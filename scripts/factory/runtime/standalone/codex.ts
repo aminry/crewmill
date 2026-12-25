@@ -21,7 +21,9 @@ import { join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
 import {
+  detailOf,
   isObject,
+  jsonLine,
   jsonLines,
   MODEL,
   refuse,
@@ -30,6 +32,8 @@ import {
   UUID,
   versionIn,
   withoutNesting,
+  type FeedItem,
+  type FeedReader,
   type ProviderAdapter,
   type TurnInput,
   type TurnReading,
@@ -244,6 +248,64 @@ export function readCodexOutput(
   return reading;
 }
 
+/** The keys of a Codex tool item that say what it is about, in order. */
+const CODEX_DETAIL = ['command', 'query', 'path'];
+
+/**
+ * A reader of a Codex turn's `--json` events as they stream: each agent
+ * message once complete, and each command, file change, MCP tool call or
+ * web search as it starts (or, for one seen only complete, then).
+ */
+export function codexFeedReader(): FeedReader {
+  const shown = new Set<string>();
+  return (line) => {
+    const event = jsonLine(line);
+    if (
+      !event ||
+      (event.type !== 'item.started' && event.type !== 'item.completed') ||
+      !isObject(event.item)
+    )
+      return [];
+    const { item } = event;
+    if (item.type === 'agent_message')
+      return event.type === 'item.completed' &&
+        typeof item.text === 'string' &&
+        item.text.trim()
+        ? [{ kind: 'text', text: item.text }]
+        : [];
+    // Reasoning is not shown, and an error item is a warning the turn's own
+    // result reports when it matters.
+    if (
+      item.type === 'reasoning' ||
+      item.type === 'error' ||
+      typeof item.type !== 'string'
+    )
+      return [];
+    const id = typeof item.id === 'string' ? item.id : undefined;
+    if (id && shown.has(id)) return [];
+    if (id) shown.add(id);
+    const name =
+      item.type === 'mcp_tool_call' &&
+      typeof item.server === 'string' &&
+      typeof item.tool === 'string'
+        ? `${item.server}.${item.tool}`
+        : item.type;
+    const changed = Array.isArray(item.changes)
+      ? item.changes
+          .map((change) => (isObject(change) ? change.path : undefined))
+          .filter((path): path is string => typeof path === 'string')
+          .join(', ')
+      : '';
+    const detail = detailOf(item, CODEX_DETAIL) ?? (changed || undefined);
+    const shownItem: FeedItem = {
+      kind: 'tool',
+      name,
+      ...(detail ? { detail } : {}),
+    };
+    return [shownItem];
+  };
+}
+
 export const codexAdapter: ProviderAdapter = {
   provider: 'codex',
   command: 'codex',
@@ -258,6 +320,7 @@ export const codexAdapter: ProviderAdapter = {
   turnArgs: codexTurnArgs,
   turnInput: (prompt) => prompt,
   readOutput: readCodexOutput,
+  feedReader: codexFeedReader,
   turnEnv: withoutNesting,
   available(run) {
     const result = run('codex', ['login', 'status'], { timeoutMs: 30_000 });

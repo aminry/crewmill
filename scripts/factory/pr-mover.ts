@@ -19,8 +19,9 @@
 // Build step 3 routes a fix that waits on its owner, on a draft or a ready
 // pull request: a CHANGES verdict on the head, or rule 1's stale head. A
 // live owner gets a deadline once its time is up; when the deadline passes
-// an idle builder seat takes the fix from it (rule 3: the owner hears to stop
-// before the hand-off is recorded), or the lead hears when none is idle. A
+// an idle builder seat, one the task runner could start now (start-room.ts),
+// takes the fix from it (rule 3: the owner hears to stop before the hand-off
+// is recorded), or the lead hears when none is idle. A
 // gone owner's fix goes to a seat at once (`routeFix` below). A live owner
 // the check-in found silent (`RouteDeps.silent`, check-in-diagnosis.ts)
 // counts as past its deadline.
@@ -92,6 +93,11 @@ import {
   sharedRepository,
 } from './project.ts';
 import { sessionVerdicts, spentRereview } from './review-cap.ts';
+import {
+  startLimits,
+  takeoverRefusal,
+  type StartLimits,
+} from './start-room.ts';
 import {
   isHeadLineItem,
   selfCheckMissing,
@@ -565,24 +571,38 @@ export interface ListedSession {
 
 /**
  * The configured builder seats with no listed session of this project, first
- * or second, that can take every one of these issues: a seat the task runner
- * may start for a hand-off now.
+ * or second, that can take every one of these issues, and that the task
+ * runner could start now (`refusal`, start-room.ts): seats the runner may
+ * start for a hand-off now (`idle`), and the rest of the free ones by why
+ * the runner could not (`refused`, `<seat>, <seat>: <why>` a reason).
  */
 export function idleSeats(
   state: FactoryState,
   sessions: readonly ListedSession[],
   issues: readonly SubjectState[],
-): string[] {
-  return SEATS.filter((seat) => {
+  refusal: (seat: string) => string | null = () => null,
+): { idle: string[]; refused: string[] } {
+  const idle: string[] = [];
+  const refused = new Map<string, string[]>();
+  for (const seat of SEATS) {
     const roles = [seat.role, pairedRole(seat.role)];
-    return (
-      !sessions.some(
+    if (
+      sessions.some(
         ({ labels }) =>
           labels?.team === PROJECT.team &&
           roles.includes(labels.role as string),
-      ) && issues.every((issue) => slotCanTake(state, issue, seat.role))
-    );
-  }).map(({ role }) => role);
+      ) ||
+      !issues.every((issue) => slotCanTake(state, issue, seat.role))
+    )
+      continue;
+    const why = refusal(seat.role);
+    if (why) refused.set(why, [...(refused.get(why) ?? []), seat.role]);
+    else idle.push(seat.role);
+  }
+  return {
+    idle,
+    refused: [...refused].map(([why, seats]) => `${seats.join(', ')}: ${why}`),
+  };
 }
 
 /**
@@ -821,6 +841,8 @@ export interface RouteDeps {
    * is.
    */
   silent?: () => ReadonlyMap<string, string>;
+  /** The caps a takeover's seat start counts against (start-room.ts); the project's and the environment's when absent. */
+  startLimits?: StartLimits;
 }
 
 /** A deadline's end, to the minute, rounded up. */
@@ -1429,8 +1451,28 @@ function pass(deps: MoverDeps): string[] {
       }
       if (handed) return toLead('missed');
       if (!issues.length) return toLead('no-issue');
-      if (!idleSeats(deps.state, listed, issues).length)
+      // A seat counts as idle only when the task runner could start it now
+      // (start-room.ts): one it could not would leave the fix with nobody,
+      // which is worse than leaving it with its owner.
+      const limits = route.startLimits ?? startLimits(process.env);
+      const seats = idleSeats(deps.state, listed, issues, (slot) =>
+        takeoverRefusal({
+          paths: deps.paths,
+          state: deps.state,
+          now: deps.now,
+          sessions: listed,
+          slot,
+          issues,
+          limits,
+        }),
+      );
+      if (!seats.idle.length) {
+        if (seats.refused.length)
+          deps.out(
+            `pr-mover: no idle builder seat can be started for the ${cause} fix of ${PRODUCT_REPO}#${number} at ${head}: ${seats.refused.join('; ')}`,
+          );
         return toLead('no-seat');
+      }
       hand(
         owner,
         silentNow ? 'it stayed silent after its check-in' : undefined,

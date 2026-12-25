@@ -19,7 +19,8 @@ The factory runs on macOS.
 Setup checks everything it needs and says how to install what is missing, but it starts from four things it cannot install for you:
 
 - Git, the Node version in [`.nvmrc`](../.nvmrc) or newer, and pnpm, which the setup script itself runs on.
-- [Paseo](https://github.com/getpaseo/paseo) with its daemon running and at least one provider account signed in (Claude or Codex), which runs the agent sessions.
+- Something to run the agent sessions: [Paseo](https://github.com/getpaseo/paseo) with its daemon running and at least one provider account signed in (Claude or Codex), or a provider CLI signed in (Claude Code's `claude`, Codex's `codex` or Antigravity's `agy`), which the factory's own standalone runtime runs without Paseo.
+  The `runtime` step suggests Paseo when its daemon runs, and the standalone runtime otherwise.
 - A GitHub account with admin access to the repository, since setup writes its labels, branch ruleset and merge settings.
 - A repository with an initial commit and a CI workflow that runs on its pull requests.
 
@@ -67,13 +68,21 @@ The run goes through the remaining steps:
 | `accounts` | Asks which provider accounts serve the builders, the reviewers and the lead, from a routing preset. |
 | `github-settings` | Creates the labels, sets the merge method, writes the default branch ruleset and the repository variables, and on a public repository makes every outside contributor's fork pull request wait for approval before its workflows run. |
 | `merge-queue` | Suggests how pull requests land (no queue, GitHub's merge queue or Mergify) from the repository's last 14 days, and sets that up. |
-| `lead` | Registers your project's checkout as a Paseo project when it is not one yet, then starts the lead session (the desk you talk to) there on the model you choose, seats it and initializes the seat state. |
+| `lead` | On Paseo, registers your project's checkout as a Paseo project when it is not one yet; then starts the lead session (the desk you talk to) on the checkout on the model you choose, seats it and initializes the seat state. |
 | `first-work` | Lists the open task issues, or prints a template for the first one. |
-| `jobs` | Installs the factory's launchd jobs for the preset, with the task runner `dry`. |
+| `jobs` | Installs the factory's launchd jobs for the preset, with the task runner `dry`; on the standalone runtime, first the supervisor that runs every session's turns. |
 | `state` | Checks the product checkout, the owner keys and the runner exposure of a public repository. |
 | `verify` | Waits for the task runner's first dry pass and shows what it logged. |
 
 From here on the `crewmill` command exists: `crewmill setup` runs setup again and `crewmill doctor` checks every step without changing anything.
+
+Talk to the lead in the Paseo app, or, on the standalone runtime, in a terminal:
+
+```sh
+crewmill chat
+```
+
+Each line you type goes to the lead, and its replies show as they come; Ctrl-D leaves.
 
 ## 5. Switch the task runner on
 

@@ -30,7 +30,9 @@ import { join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
 import {
+  detailOf,
   isObject,
+  jsonLine,
   jsonLines,
   MODEL,
   refuse,
@@ -39,6 +41,8 @@ import {
   UUID,
   versionIn,
   withoutNesting,
+  type FeedItem,
+  type FeedReader,
   type ProviderAdapter,
   type TurnInput,
   type TurnReading,
@@ -258,6 +262,41 @@ export function hasAntigravityLogin(home: string | undefined): boolean {
   }
 }
 
+/**
+ * A reader of an Antigravity turn's stream-json events as they stream: each
+ * agent response once its step is done (its text comes in deltas), and each
+ * tool step by its tool's name as it starts.
+ */
+export function antigravityFeedReader(): FeedReader {
+  const pending = new Map<number, string>();
+  const tools = new Set<number>();
+  return (line) => {
+    const event = jsonLine(line);
+    if (!event || event.event !== 'step_update' || !isObject(event.step_update))
+      return [];
+    const step = event.step_update;
+    const index = typeof step.step_index === 'number' ? step.step_index : -1;
+    if (step.step_type === 'agent_response') {
+      if (typeof step.text_delta === 'string')
+        pending.set(index, (pending.get(index) ?? '') + step.text_delta);
+      if (step.state !== 'DONE') return [];
+      const said = pending.get(index)?.trim();
+      pending.delete(index);
+      return said ? [{ kind: 'text', text: said }] : [];
+    }
+    if (step.step_type !== 'tool' || tools.has(index)) return [];
+    tools.add(index);
+    const name = typeof step.tool_name === 'string' ? step.tool_name : 'tool';
+    const detail = detailOf(step, ['command', 'path', 'query']);
+    const item: FeedItem = {
+      kind: 'tool',
+      name,
+      ...(detail ? { detail } : {}),
+    };
+    return [item];
+  };
+}
+
 export const antigravityAdapter: ProviderAdapter = {
   provider: 'antigravity',
   command: 'agy',
@@ -272,6 +311,7 @@ export const antigravityAdapter: ProviderAdapter = {
   turnArgs: antigravityTurnArgs,
   turnInput: antigravityTurnInput,
   readOutput: readAntigravityOutput,
+  feedReader: antigravityFeedReader,
   turnEnv: withoutNesting,
   available(run, env) {
     const refusal = antigravityServersRefusal(env.HOME);

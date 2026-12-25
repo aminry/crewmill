@@ -175,17 +175,13 @@ const occupant = (agent: Agent, review: ReviewRequest) =>
   agent.workspaceId === review.workspace &&
   UUID.test(agent.id);
 
-/**
- * The installation's runtime as the review job: Paseo, or the standalone
- * runtime, which runs reviews before any other job (runtime/index.ts).
- */
+/** The installation's runtime: Paseo, or the standalone runtime. */
 const reviewRuntime = (
   deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
 ): AgentRuntime =>
   runtimeFor(deps.run, {
     runtime: deps.runtime,
     ...(deps.paths ? { root: sharedRoot(deps.paths) } : {}),
-    job: 'reviews',
   });
 
 /**
@@ -224,10 +220,7 @@ export function reviewProjectId(
   runtime?: AgentRuntime,
 ) {
   if (configured) return configured;
-  return paseoProjectIdAt(
-    runtimeFor(run, { runtime, job: 'reviews' }).projects(),
-    checkout,
-  );
+  return paseoProjectIdAt(runtimeFor(run, { runtime }).projects(), checkout);
 }
 
 /** What a review session starts with: the gate's entry, the review's labels and environment, and its prompt. */

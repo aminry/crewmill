@@ -527,25 +527,48 @@ export function startsWhileRed(
 }
 
 /**
- * Fresh starts follow claim order, restricted to allowed waves and safe issue
- * IDs, and while main is red to what still starts then.
+ * What holds a fresh start on an issue now, read once for every issue it is
+ * asked of: why the task runner starts no session on it (not an issue id,
+ * its waves, or main health's pause), or null. `recovery` asks of the issue
+ * as a pull request's recovery would have it (a takeover the mover is about
+ * to record), which main health's pause lets through as work under way.
  */
-export function slotIssues(state: FactoryState, slot: string, now: Date) {
+export function freshStartHolds(state: FactoryState, now: Date) {
   const paused = startsPaused(state, now);
   const scope = paused
     ? checkedPauseScope(state.subjects[HEALTH_SUBJECT]?.fields.pause_scope)
     : null;
+  return (subject: SubjectState, recovery = false): string | null => {
+    if (!ISSUE.test(subject.id)) return 'its id is not an issue number';
+    if (!issueAllowsTaskStart(subject.fields))
+      return TASK_PROJECT.startWaves?.length
+        ? 'its wave is not in task.startWaves'
+        : 'task.startWaves is empty, so no fresh task session starts';
+    if (
+      paused &&
+      !recovery &&
+      !startsWhileRed(state, subject) &&
+      !(
+        disjointFromPause(scope, subject.fields.labels) &&
+        (subject.fields.bundle !== true ||
+          openBundleMembers(state, subject.id).every((member) =>
+            disjointFromPause(scope, member.fields.labels),
+          ))
+      )
+    )
+      return 'main health paused fresh starts and it is outside what still starts';
+    return null;
+  };
+}
+
+/**
+ * Fresh starts follow claim order, restricted to allowed waves and safe issue
+ * IDs, and while main is red to what still starts then.
+ */
+export function slotIssues(state: FactoryState, slot: string, now: Date) {
+  const held = freshStartHolds(state, now);
   return candidates(state, slot, now).filter(
-    (subject) =>
-      ISSUE.test(subject.id) &&
-      issueAllowsTaskStart(subject.fields) &&
-      (!paused ||
-        startsWhileRed(state, subject) ||
-        (disjointFromPause(scope, subject.fields.labels) &&
-          (subject.fields.bundle !== true ||
-            openBundleMembers(state, subject.id).every((member) =>
-              disjointFromPause(scope, member.fields.labels),
-            )))),
+    (subject) => held(subject) === null,
   );
 }
 

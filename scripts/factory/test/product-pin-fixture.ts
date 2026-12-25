@@ -14,6 +14,8 @@ import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { expect } from 'vitest';
+import { RUNTIME_KINDS } from '../runtime/runtime.ts';
+import { runtimeCommands } from '../runtime/standalone/adapters.ts';
 import { defaultProjectYaml, writeProjectYaml } from './project-fixture.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { fileTempDir, testTempDir } from '../../testing/temp-dir.ts';
@@ -45,15 +47,30 @@ const BASE_GIT_ENV = {
   GIT_COMMITTER_EMAIL: 'test@example.test',
 };
 
+/**
+ * The tools one installer's `for tool in ...; do` loops look up. The agent
+ * runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
+ * count as every runtime's, since an installation may run on either.
+ */
+export function installerTools(text: string): string[] {
+  const runtime = RUNTIME_KINDS.flatMap((kind) => runtimeCommands(kind));
+  return [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(
+    ([, tools]) =>
+      tools!
+        .trim()
+        .split(/\s+/)
+        .flatMap((tool) =>
+          tool === '"${runtime_commands[@]}"' ? runtime : [tool],
+        ),
+  );
+}
+
 function scanTools(paths: string[]): string[] {
   const found = new Set<string>();
   for (const path of paths)
-    for (const [, tools] of readFileSync(path, 'utf8').matchAll(
-      /^\s*for tool in ([^;]+); do$/gm,
-    ))
-      for (const tool of tools!.trim().split(/\s+/))
-        if (/^[a-z0-9][a-z0-9._-]*$/i.test(tool) && !HOST_TOOLS.has(tool))
-          found.add(tool);
+    for (const tool of installerTools(readFileSync(path, 'utf8')))
+      if (/^[a-z0-9][a-z0-9._-]*$/i.test(tool) && !HOST_TOOLS.has(tool))
+        found.add(tool);
   return [...found];
 }
 

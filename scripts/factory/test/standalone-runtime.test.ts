@@ -1016,6 +1016,46 @@ describe('the standalone runtime', () => {
     );
   });
 
+  test("an interactive session's turn starts even when the turn cap is full", async () => {
+    const t = setup({ roles: { version: 1, maxTurns: 1 } });
+    const runtime = t.runtime();
+    const builder = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW builder',
+    }).id!;
+    const other = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW other',
+    }).id!;
+    const supervisor = t.supervisor();
+    supervisor.tick();
+    expect([builder, other].filter((id) => t.store.read(id).turn)).toHaveLength(
+      1,
+    );
+    // The owner writes to the lead while the one slot is taken.
+    const lead = runtime.start({
+      role: 'lead',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW owner line',
+      interactive: true,
+    }).id!;
+    expect(t.store.read(lead).interactive).toBe(true);
+    supervisor.tick();
+    expect(t.store.read(lead).turn).toBeDefined();
+    // The cap still holds for the rest: the other builder waits.
+    expect([builder, other].filter((id) => t.store.read(id).turn)).toHaveLength(
+      1,
+    );
+    await until(supervisor, () =>
+      [builder, other, lead].every((id) => t.store.read(id).status === 'idle'),
+    );
+  });
+
   test('archive needs force while a turn runs, stops it, and the supervisor settles it', async () => {
     const t = setup();
     const runtime = t.runtime();
