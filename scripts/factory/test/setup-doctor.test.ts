@@ -317,7 +317,7 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
   *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
   *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","permissions":{"admin":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
-  "issue list -R acme/shop --state open --label "*" --limit 100 --json number,title") echo '[]' ;;
+  "issue list --repo acme/shop --label "*" --state open --limit 100 --json number,title,body,labels,state") echo '[]' ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );

@@ -156,46 +156,24 @@ async function detectFirstWork(
   // page and hide the tasks.
   const found = new Map<number, string>();
   let more = false;
+  const { taskStore } = await import('../../task-store/index.ts');
+  const store = taskStore(context.run, { repo });
   for (const role of labels.roles) {
-    const listed = context.run('gh', [
-      'issue',
-      'list',
-      '-R',
-      repo,
-      '--state',
-      'open',
-      '--label',
-      role,
-      '--limit',
-      String(ISSUE_PAGE),
-      '--json',
-      'number,title',
-    ]);
-    let issues: unknown = null;
-    if (listed.code === 0) {
-      try {
-        issues = JSON.parse(listed.stdout);
-      } catch {
-        issues = null;
-      }
-    }
-    if (!Array.isArray(issues)) {
-      facts.issuesError =
-        listed.code === 0
-          ? 'gh issue list did not return a list'
-          : listed.stderr.trim().split('\n')[0] || `gh exited ${listed.code}`;
+    let tasks;
+    try {
+      tasks = store.list({
+        state: 'open',
+        label: role,
+        limit: ISSUE_PAGE,
+        direction: 'desc',
+      });
+    } catch (error) {
+      facts.issuesError = (error as Error).message.split('\n')[0]!;
       lines.push(`open task issues: unreadable (${facts.issuesError})`);
       return { facts, lines };
     }
-    if (issues.length >= ISSUE_PAGE) more = true;
-    for (const issue of issues) {
-      const { number, title } = (issue ?? {}) as {
-        number?: unknown;
-        title?: unknown;
-      };
-      if (typeof number === 'number' && typeof title === 'string')
-        found.set(number, title);
-    }
+    if (tasks.length >= ISSUE_PAGE) more = true;
+    for (const task of tasks) found.set(Number(task.id), task.title);
   }
   facts.openTasks = [...found]
     .sort(([a], [b]) => b - a)

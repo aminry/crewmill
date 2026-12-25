@@ -747,21 +747,21 @@ describe('the first-work step', () => {
     asked: string[] = [],
   ): Runner {
     return (command, args) => {
-      const role = args[7]!;
+      const role = args[5]!;
       expect([command, ...args]).toEqual([
         'gh',
         'issue',
         'list',
-        '-R',
+        '--repo',
         PRODUCT.repo,
-        '--state',
-        'open',
         '--label',
         role,
+        '--state',
+        'open',
         '--limit',
         '100',
         '--json',
-        'number,title',
+        'number,title,body,labels,state',
       ]);
       asked.push(role);
       if ('code' in byRole) return byRole as RunResult;
