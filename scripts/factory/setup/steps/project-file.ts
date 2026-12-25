@@ -77,7 +77,12 @@ export interface OnboardingPull {
 }
 
 export type ExistingFile =
-  | { state: 'valid'; preset: Preset | null }
+  | {
+      state: 'valid';
+      preset: Preset | null;
+      /** Where it has a field this factory version does not know, which startup ignores. */
+      ignored: string[];
+    }
   | { state: 'invalid'; problem: string };
 
 export interface DetectedChecks {
@@ -283,8 +288,19 @@ export function starterFiles(
   return files;
 }
 
-/** Every path the step may write: the branch is read at each. */
-const WRITABLE = [PROJECT_FILE_PATH, AGENT_RULES, AREAS_INDEX];
+/**
+ * The paths the step writes, given what the default branch has: the same
+ * whatever the answers, so a reused branch is judged against exactly them.
+ */
+export function plannedPaths(
+  facts: Pick<ProjectFileFacts, 'rules' | 'areasIndex'>,
+): string[] {
+  return [
+    PROJECT_FILE_PATH,
+    ...(!facts.rules.agents && !facts.rules.claude ? [AGENT_RULES] : []),
+    ...(!facts.areasIndex ? [AREAS_INDEX] : []),
+  ];
+}
 
 export function onboardingBody(
   repository: RepositoryFacts,
@@ -604,9 +620,14 @@ function existingFile(
     read.text,
     repository.repo,
     repository.defaultBranch,
+    'ignore',
   );
   return checked.error === null
-    ? { state: 'valid', preset: checked.config.preset ?? null }
+    ? {
+        state: 'valid',
+        preset: checked.config.preset ?? null,
+        ignored: checked.ignored,
+      }
     : { state: 'invalid', problem: checked.error };
 }
 
@@ -624,6 +645,7 @@ export function inspectProjectFile(
     repository.repo,
     repository.head,
     PROJECT_FILE_PATH,
+    { regular: true },
   );
   if (base.state === 'unreadable') {
     facts.error = `${PROJECT_FILE_PATH} on ${repository.defaultBranch} is unreadable (${base.error})`;
@@ -680,10 +702,13 @@ export function inspectProjectFile(
       facts.error = changed.error;
       return facts;
     }
+    // Any change the plan would not write, an agent rules file the default
+    // branch already has among them, would reach the pull request unpreviewed.
+    const planned = plannedPaths(facts);
     facts.branchOtherFiles = changed.files.filter(
-      (file) => !WRITABLE.includes(file),
+      (file) => !planned.includes(file),
     );
-    for (const path of WRITABLE) {
+    for (const path of planned) {
       const read = readRepoFile(
         context.run,
         repository.repo,
@@ -727,7 +752,7 @@ function detectionLines(facts: ProjectFileFacts): string[] {
   if (facts.existing)
     return [
       facts.existing.state === 'valid'
-        ? `project file: ${PROJECT_FILE_PATH} on ${branch} is valid${facts.existing.preset ? ` (preset ${facts.existing.preset})` : ''}; left alone`
+        ? `project file: ${PROJECT_FILE_PATH} on ${branch} is valid${facts.existing.preset ? ` (preset ${facts.existing.preset})` : ''}; left alone${ignoredNote(facts.existing.ignored)}`
         : `project file: ${PROJECT_FILE_PATH} on ${branch} does not validate (${facts.existing.problem}); left alone`,
     ];
   if (facts.error) return [`project file: ${facts.error}`];
@@ -880,6 +905,11 @@ function planFor(facts: ProjectFileFacts, answers: Answers): Change[] {
   return changes;
 }
 
+const ignoredNote = (ignored: readonly string[]) =>
+  ignored.length
+    ? ` (this factory version does not know a field in ${ignored.join(', ')} and ignores it, as startup does)`
+    : '';
+
 function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
   const repository = facts.project.repository;
   if (!repository || !repository.head)
@@ -891,7 +921,9 @@ function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
         ? {
             name: 'project file',
             ok: true,
-            lines: [`project file: ${PROJECT_FILE_PATH} on ${branch} is valid`],
+            lines: [
+              `project file: ${PROJECT_FILE_PATH} on ${branch} is valid${ignoredNote(facts.existing.ignored)}`,
+            ],
           }
         : {
             name: 'project file',
@@ -899,7 +931,7 @@ function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
             lines: [
               `project file: ${PROJECT_FILE_PATH} on ${branch} does not validate: ${facts.existing.problem}`,
             ],
-            fix: `Fix ${PROJECT_FILE_PATH} on ${branch} of ${repository.repo} (it is never overwritten), then run crewmill setup again`,
+            fix: `Fix ${PROJECT_FILE_PATH} on ${branch} of ${repository.repo}, which the factory cannot load (setup never overwrites it), then run crewmill setup again`,
           },
     ];
   if (facts.error)
@@ -917,7 +949,10 @@ function verifyFor(context: SetupContext, facts: ProjectFileFacts): Check[] {
       repository.repo,
       facts.pull.head,
       PROJECT_FILE_PATH,
+      { regular: true },
     );
+    // A file about to land is checked strictly, as `crewmill init` and
+    // `project-cli.ts validate` check one: no field this factory does not know.
     const problem =
       read.state === 'file'
         ? checkProjectText(read.text, repository.repo, branch).error

@@ -274,6 +274,7 @@ export async function makeChange(change: Change, deps: MakeDeps) {
       // file now, so a file changed since the preview is never overwritten.
       check(
         deps.run('gh', ['api', '--method', 'PUT', path, '--input', '-'], {
+          ...(deps.env ? { env: deps.env } : {}),
           input: JSON.stringify({
             message: change.message,
             content: Buffer.from(change.content, 'utf8').toString('base64'),

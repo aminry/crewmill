@@ -230,6 +230,19 @@ function schemaChecked(
   return { config: copy, ignored: [...dropped].sort() };
 }
 
+/**
+ * Checks a whole project file as `loadProjectSnapshot` does, unknown fields
+ * rejected or ignored, and returns the paths of the objects that lost a field.
+ */
+export function checkProjectData(
+  data: unknown,
+  branch: string,
+  unknownFields: UnknownFields,
+): { config: ProjectFile; ignored: string[] } {
+  const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+  return { config, ignored };
+}
+
 /** Checks a whole project file and rejects a field this app does not know. */
 export function validateProjectConfig(
   data: unknown,

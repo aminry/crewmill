@@ -331,6 +331,7 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
   *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
   *"repos/acme/shop/branches/main"*) echo '{"name":"main","commit":{"sha":"${'a'.repeat(40)}"}}' ;;
+  *"repos/acme/shop/contents/.factory?"*) echo '[{"name":"project.yml","type":"file"}]' ;;
   *"repos/acme/shop/contents/.factory/project.yml"*) echo '{"type":"file","sha":"${'b'.repeat(40)}","encoding":"base64","content":"${Buffer.from(STARTER).toString('base64')}"}' ;;
   *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","owner":{"type":"Organization"},"visibility":"private","permissions":{"admin":true,"push":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;

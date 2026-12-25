@@ -454,9 +454,10 @@ function refuseSecrets(
 
 /** `crewmill setup`: the exit status. */
 export async function runSetup(
-  deps: EngineDeps,
+  given: EngineDeps,
   options: SetupOptions,
 ): Promise<number> {
+  const deps = printing(given);
   const { io } = deps;
   try {
     if (options.dryRun || options.planJson)
@@ -489,6 +490,41 @@ export async function runSetup(
     io.err((error as Error).message);
     return 1;
   }
+}
+
+/**
+ * Characters a terminal acts on rather than shows: the C0 controls but tab
+ * (escape sequences, carriage return, newline), DEL, the C1 controls (CSI
+ * among them), the line separators and the bidirectional overrides and
+ * isolates, which reorder what is shown.
+ */
+const UNPRINTABLE = /[\p{Cc}\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+
+/** A line as text: each character a terminal would act on, as a `\u` escape. */
+export function printable(line: string) {
+  return line.replace(UNPRINTABLE, (char) =>
+    char === '\t'
+      ? char
+      : `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+/**
+ * The engine's output, made printable. Detections, previews and checks hold
+ * text from GitHub and the repository (file names, file contents, labels),
+ * so a collaborator could otherwise put escape sequences in a preview that
+ * hide or rewrite the lines a person confirms.
+ */
+function printing(deps: EngineDeps): EngineDeps {
+  const { io } = deps;
+  return {
+    ...deps,
+    io: {
+      ...io,
+      out: (line) => io.out(printable(line)),
+      err: (line) => io.err(printable(line)),
+    },
+  };
 }
 
 /** Held by a setup run that may change something. */
@@ -596,13 +632,15 @@ async function setupRun(
     answering.save();
   }
   if (options.planJson) {
-    io.out(
-      JSON.stringify(
-        { steps: plans, answers: publicAnswers(answering) },
-        null,
-        2,
-      ),
-    );
+    // One line at a time, as every other output: JSON escapes the C0
+    // controls itself, and `printing` writes the rest as `\u` escapes,
+    // which are JSON too.
+    for (const line of JSON.stringify(
+      { steps: plans, answers: publicAnswers(answering) },
+      null,
+      2,
+    ).split('\n'))
+      io.out(line);
     return 0;
   }
   if (options.dryRun) return 0;
@@ -644,7 +682,8 @@ function readDoctorAnswers(home: string): Answers | undefined {
 }
 
 /** `crewmill doctor`: every step's detect and verify, and nothing else. */
-export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
+export async function runDoctorSteps(given: EngineDeps): Promise<number> {
+  const deps = printing(given);
   const { io } = deps;
   const storedAnswers = readDoctorAnswers(deps.home);
   const failed: string[] = [];

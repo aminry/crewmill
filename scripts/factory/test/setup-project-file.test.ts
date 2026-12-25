@@ -73,7 +73,10 @@ function mockGitHub(
     mainChecks?: CheckRun[];
     labels?: string[];
     push?: boolean;
+    archived?: boolean;
     empty?: boolean;
+    /** Paths the default branch has as links to a file. */
+    symlinks?: string[];
     pulls?: { number: number; checks: CheckRun[]; fork?: boolean }[];
   } = {},
 ) {
@@ -160,7 +163,7 @@ function mockGitHub(
         default_branch: 'main',
         owner: { type: 'User' },
         visibility: 'public',
-        archived: false,
+        archived: options.archived === true,
         permissions: {
           admin: options.push !== false,
           push: options.push !== false,
@@ -197,7 +200,11 @@ function mockGitHub(
       return ok(
         names.map((name) => ({
           name,
-          type: files.has(prefix + name) ? 'file' : 'dir',
+          type: options.symlinks?.includes(prefix + name)
+            ? 'symlink'
+            : files.has(prefix + name)
+              ? 'file'
+              : 'dir',
         })),
       );
     }
@@ -731,7 +738,161 @@ describe('project and project-file setup steps', () => {
     expect(broken.writes).toEqual([]);
     expect(b.out.join('\n')).toContain('does not validate');
     expect(b.out.join('\n')).toContain(
-      `FAILED project file: Fix .factory/project.yml on main of ${REPO} (it is never overwritten), then run crewmill setup again`,
+      `FAILED project file: Fix .factory/project.yml on main of ${REPO}, which the factory cannot load (setup never overwrites it), then run crewmill setup again`,
+    );
+  });
+
+  test('load an existing file as startup does: a field this version does not know is ignored and named, a link is refused', async () => {
+    const newer = mockGitHub({
+      files: {
+        '.factory/project.yml': SOLO_FILE.replace(
+          'product:\n',
+          'product:\n  futureField: on\n',
+        ),
+      },
+    });
+    const h = harness(newer.run);
+    expect(
+      await runSetup(h.deps, options({ yes: true, answers: { repo: REPO } })),
+    ).toBe(0);
+    expect(newer.writes).toEqual([]);
+    expect(h.out).toContain(
+      '    project file: .factory/project.yml on main is valid (preset solo); left alone (this factory version does not know a field in project.product and ignores it, as startup does)',
+    );
+
+    const linked = mockGitHub({
+      files: { '.factory/project.yml': SOLO_FILE },
+      symlinks: ['.factory/project.yml'],
+    });
+    const l = harness(linked.run);
+    expect(
+      await runSetup(l.deps, options({ yes: true, answers: { repo: REPO } })),
+    ).toBe(1);
+    expect(linked.writes).toEqual([]);
+    expect(l.out.join('\n')).toContain(
+      '.factory/project.yml is not a regular file (symlink)',
+    );
+  });
+
+  test.each([
+    ['no push permission', { push: false }, 'FAILED write permission'],
+    ['an archived repository', { archived: true }, 'FAILED repository'],
+  ])(
+    'write nothing for %s, even when the project step is skipped',
+    async (_name, settings, failure) => {
+      const gh = mockGitHub(settings);
+      const h = harness(gh.run);
+      expect(
+        await runSetup(
+          h.deps,
+          options({
+            yes: true,
+            only: 'project-file',
+            answers: {
+              repo: REPO,
+              preset: 'solo',
+              builderRoles: ['platform'],
+              queueChecks: ['CI result'],
+            },
+          }),
+        ),
+      ).toBe(1);
+      expect(gh.writes).toEqual([]);
+      expect(h.out.join('\n')).toContain(failure);
+    },
+  );
+
+  test('leave a branch alone that changes agent rules the default branch has, which the plan would not write', async () => {
+    const gh = mockGitHub({
+      files: { 'AGENTS.md': '# Rules\n', 'docs/agents/README.md': '# Notes\n' },
+    });
+    const files = new Map(gh.commits.get(gh.branches.get('main')!)!);
+    files.set('AGENTS.md', '# Rewritten rules\n');
+    const sha = 'f'.repeat(40);
+    gh.commits.set(sha, files);
+    gh.branches.set(ONBOARD_BRANCH, sha);
+    const h = harness(gh.run);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: {
+            repo: REPO,
+            preset: 'solo',
+            builderRoles: ['platform'],
+            queueChecks: ['CI result'],
+          },
+        }),
+      ),
+    ).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      'changes AGENTS.md besides the starter files; left alone',
+    );
+  });
+
+  test('print what the repository names as text: no escape sequence reaches the terminal', async () => {
+    const gh = mockGitHub({
+      files: {
+        'README.md': '# Shop\n',
+        '.github/workflows/ci\u001b[2K\rci.yml': 'name: CI\n',
+        'AGENTS.md': '# Rules\n',
+        'docs/agents/README.md': '# Notes\n',
+      },
+    });
+    gh.branches.set(ONBOARD_BRANCH, gh.branches.get('main')!);
+    gh.run(
+      'gh',
+      [
+        'api',
+        '--method',
+        'PUT',
+        `repos/${REPO}/contents/.factory/project.yml`,
+        '--input',
+        '-',
+      ],
+      {
+        input: JSON.stringify({
+          message: 'x',
+          content: Buffer.from('hidden\u001b[1A\u009b2K\u202eline\n').toString(
+            'base64',
+          ),
+          branch: ONBOARD_BRANCH,
+        }),
+      },
+    );
+    gh.writes.length = 0;
+    const h = harness(gh.run);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          dryRun: true,
+          answers: {
+            repo: REPO,
+            preset: 'solo',
+            builderRoles: ['platform'],
+            queueChecks: ['CI result'],
+          },
+        }),
+      ),
+    ).toBe(0);
+    // Each line holds no character a terminal acts on but tab.
+    const unprintable = (line: string) =>
+      /[\p{Cc}\u202e]/u.test(line.replaceAll('\t', ''));
+    expect(h.out.filter(unprintable)).toEqual([]);
+    expect(h.out).toContain('    CI workflows: ci\\u001b[2K\\u000dci.yml');
+    expect(h.out).toContain('       -hidden\\u001b[1A\\u009b2K\\u202eline');
+
+    const plan = harness(gh.run);
+    await runSetup(
+      plan.deps,
+      options({ planJson: true, answers: { repo: REPO, preset: 'solo' } }),
+    );
+    expect(plan.out.filter(unprintable)).toEqual([]);
+    expect(JSON.stringify(JSON.parse(plan.out.join('\n')))).toContain(
+      'ci\\u001b[2K\\rci.yml',
     );
   });
 
@@ -1047,6 +1208,46 @@ describe('the repo-file change', () => {
         },
       ),
     ).rejects.toThrow(message);
+  });
+
+  test.each([
+    [{ repo: 'acme/..' }, 'is not a GitHub owner/repository'],
+    [{ previous: { sha: 'nope', content: '' } }, 'has no blob SHA'],
+  ])('refuses %o', async (fields, message) => {
+    await expect(
+      makeChange(
+        { ...change, ...fields },
+        {
+          run: () => {
+            throw new Error('ran');
+          },
+          userHome: '/home',
+          uid: 501,
+          waitForPerson: async () => {},
+        },
+      ),
+    ).rejects.toThrow(message);
+  });
+
+  test('passes the environment it is given to gh, and stops on a refused write', async () => {
+    const seen: (NodeJS.ProcessEnv | undefined)[] = [];
+    await expect(
+      makeChange(change, {
+        run: (_command, _args, runOptions) => {
+          seen.push(runOptions?.env);
+          return {
+            code: 1,
+            stdout: '',
+            stderr: 'gh: does not match (HTTP 409)\n',
+          };
+        },
+        userHome: '/home',
+        uid: 501,
+        env: { GH_TOKEN_SOURCE: 'test' },
+        waitForPerson: async () => {},
+      }),
+    ).rejects.toThrow(`GitHub PUT repos/${REPO}/contents/AGENTS.md failed`);
+    expect(seen).toEqual([{ GH_TOKEN_SOURCE: 'test' }]);
   });
 
   test('refuses a branch name that is not one', async () => {

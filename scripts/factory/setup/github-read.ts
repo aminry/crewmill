@@ -2,7 +2,7 @@
 // a JSON read that reports its HTTP status, a repository name check, and a
 // project file read from a repository branch and checked as startup checks it.
 import { parseDocument } from 'yaml';
-import { validateProjectConfig } from '../project-file.ts';
+import { checkProjectData, type UnknownFields } from '../project-file.ts';
 import type { ProjectFile } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 
@@ -96,7 +96,10 @@ export function readRepoFile(
   repo: string,
   ref: string,
   path: string,
-  limit = MAX_PROJECT_FILE_BYTES,
+  {
+    limit = MAX_PROJECT_FILE_BYTES,
+    regular = false,
+  }: { limit?: number; regular?: boolean } = {},
 ): FileRead {
   const read = readJson(run, [
     'api',
@@ -127,19 +130,49 @@ export function readRepoFile(
       state: 'unreadable',
       error: `${path} exceeds ${Math.round(limit / 1024)} KiB`,
     };
+  if (regular) {
+    // The contents API follows a link to a file and answers `file`, where
+    // startup takes only a regular blob: the parent folder's entry says.
+    const slash = path.lastIndexOf('/');
+    const folder = slash < 0 ? '' : path.slice(0, slash);
+    const listing = readJson(run, [
+      'api',
+      `${folder ? contentsPath(repo, folder) : `repos/${repo}/contents`}?ref=${encodeURIComponent(ref)}`,
+    ]);
+    if (!listing.ok || !Array.isArray(listing.data))
+      return {
+        state: 'unreadable',
+        error: `${folder || 'the root'} is unreadable (${listing.ok ? 'not a folder' : listing.error})`,
+      };
+    const name = path.slice(slash + 1);
+    const entry = listing.data.find(
+      (item) => isPlainObject(item) && item.name === name,
+    ) as Record<string, unknown> | undefined;
+    if (entry?.type !== 'file')
+      return {
+        state: 'unreadable',
+        error: `${path} is not a regular file (${typeof entry?.type === 'string' ? entry.type : 'not listed'})`,
+      };
+  }
   return { state: 'file', sha: read.data.sha, text: bytes.toString('utf8') };
 }
 
 /**
- * A project file's text checked as startup checks it (the YAML options of
- * `loadProjectSnapshot`, then `validateProjectConfig`, which rejects a field
- * this factory does not know), for the repository and branch it is on.
+ * A project file's text checked as the factory checks it: the YAML options of
+ * `loadProjectSnapshot`, then the schema and the checks across fields. With
+ * `reject` (the default, as `crewmill init` and `project-cli.ts validate`
+ * check a file) a field this factory does not know fails; with `ignore`, as
+ * startup loads the default branch's file, it is left out and its object's
+ * path returned in `ignored`.
  */
 export function checkProjectText(
   text: string,
   repo: string,
   base: string,
-): { config: ProjectFile; error: null } | { config: null; error: string } {
+  unknownFields: UnknownFields = 'reject',
+):
+  | { config: ProjectFile; ignored: string[]; error: null }
+  | { config: null; error: string } {
   if (Buffer.byteLength(text) > MAX_PROJECT_FILE_BYTES)
     return { config: null, error: 'exceeds 256 KiB' };
   const document = parseDocument(text, { schema: 'core', uniqueKeys: true });
@@ -152,8 +185,9 @@ export function checkProjectText(
     return { config: null, error: 'uses unsupported YAML aliases' };
   }
   let config: ProjectFile;
+  let ignored: string[];
   try {
-    config = validateProjectConfig(parsed, base);
+    ({ config, ignored } = checkProjectData(parsed, base, unknownFields));
   } catch (error) {
     return { config: null, error: (error as Error).message };
   }
@@ -162,5 +196,5 @@ export function checkProjectText(
       config: null,
       error: `project.product.repo (${config.product.repo}) does not match ${repo}`,
     };
-  return { config, error: null };
+  return { config, ignored, error: null };
 }
