@@ -13,11 +13,15 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  chmodSync,
+  renameSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
+import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
 import { writeInstallationSettings } from '../runtime/settings.ts';
@@ -322,6 +326,12 @@ describe('the workspace sweep on the standalone runtime', () => {
     writeFileSync(join(ws.cwd, 'notes', 'draft.txt'), 'draft\n');
     const id = f.archived(ws);
     f.backdate(ws.cwd);
+    // A diff command the repository configures is never run: the saved
+    // patch is git's own.
+    const marker = join(f.base, 'external-diff-ran');
+    const external = join(f.base, 'external-diff');
+    standIn(external, `#!/bin/sh\ntouch '${marker}'\necho not-a-patch\n`);
+    git(f.repo, 'config', 'diff.external', external);
 
     expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
     expect(f.logs.at(-1)).toMatch(/released ws-.*2 uncommitted changes/);
@@ -350,6 +360,7 @@ describe('the workspace sweep on the standalone runtime', () => {
     const [saved] = readdirSync(join(f.install, KEPT_CHANGES));
     const folder = join(f.install, KEPT_CHANGES, saved!);
     expect(saved).toMatch(new RegExp(`^${ws.id}-`));
+    expect(existsSync(marker)).toBe(false);
     expect(readFileSync(join(folder, 'changes.patch'), 'utf8')).toContain(
       '+edited',
     );
@@ -572,5 +583,52 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(readWorkspaceSweepWaiting(f.install)?.reasons).toEqual([
       ['paseo', 1],
     ]);
+  });
+
+  test("refuses when the runtime's worktree folder is a link or others can write it", () => {
+    const f = fixture();
+    const ws = f.worktree('rooted');
+    f.archived(ws, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    const root = join(f.install, 'worktrees');
+    chmodSync(root, 0o777);
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      `REFUSED: the worktree folder can be written by others (${root}); nothing was looked at`,
+    );
+    chmodSync(root, 0o700);
+    renameSync(root, join(f.base, 'moved'));
+    symlinkSync(join(f.base, 'moved'), root);
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      `REFUSED: the worktree folder is a link (${root}); nothing was looked at`,
+    );
+    expect(existsSync(join(f.base, 'moved', 'rooted'))).toBe(true);
+    expect(existsSync(join(f.install, STANDALONE_SWEEP_STATE))).toBe(false);
+  });
+
+  test("never removes a worktree a record places outside the runtime's worktree folder", () => {
+    const f = fixture();
+    const ws = f.worktree('placed');
+    f.archived(ws, { keepWorkspace: true });
+    // The record now names a registered worktree elsewhere.
+    const elsewhere = join(f.base, 'elsewhere');
+    git(f.repo, 'worktree', 'add', '-q', '-b', 'task/elsewhere', elsewhere);
+    f.backdate(elsewhere);
+    const file = join(f.install, 'workspaces', `${ws.id}.json`);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...JSON.parse(readFileSync(file, 'utf8')),
+        cwd: elsewhere,
+      }),
+    );
+    for (let n = 0; n < 3; n += 1) f.pass();
+    expect(f.logs.join('\n')).toContain(
+      `kept workspace ${ws.id} ("${elsewhere}"): its folder is outside the runtime's worktree folder`,
+    );
+    expect(existsSync(elsewhere)).toBe(true);
+    expect(f.removes).toEqual([]);
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(1);
   });
 });

@@ -87,6 +87,18 @@ export const KEPT_CHANGES = 'kept-changes';
 export const RECENT_MS = 48 * 60 * 60_000;
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
+/**
+ * The uncommitted changes as a patch `git apply` takes: git's own diff, never
+ * a configured external diff or text conversion, which would run a command
+ * of the repository's choosing and write something else.
+ */
+const PATCH = [
+  'diff',
+  '--no-ext-diff',
+  '--no-textconv',
+  '--binary',
+  'HEAD',
+] as const;
 const WINDOW = '48 h';
 
 interface Release {
@@ -317,14 +329,7 @@ function dirtyState(
   if (status.code !== 0 || status.signal) return 'git status could not be read';
   const lines = status.stdout.split('\n').filter((line) => line.trim());
   if (!lines.length) return null;
-  const diff = deps.run('git', [
-    '--no-optional-locks',
-    '-C',
-    path,
-    'diff',
-    '--binary',
-    'HEAD',
-  ]);
+  const diff = deps.run('git', ['--no-optional-locks', '-C', path, ...PATCH]);
   if (diff.code !== 0 || diff.signal) return 'git diff could not be read';
   const untracked = untrackedFiles(deps, path);
   if (typeof untracked === 'string') return untracked;
@@ -670,7 +675,7 @@ function saveChanges(
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     chmodSync(parent, 0o700);
     mkdirSync(folder, { mode: 0o700 });
-    const diff = deps.run('git', ['-C', path, 'diff', '--binary', 'HEAD']);
+    const diff = deps.run('git', ['-C', path, ...PATCH]);
     if (diff.code !== 0 || diff.signal)
       return { failed: 'git diff could not be read' };
     writeFileSync(join(folder, 'changes.patch'), diff.stdout, {
