@@ -2499,6 +2499,21 @@ interface LaunchCapGuard {
 }
 
 /**
+ * Why the runtime does not start this role's session, or null: the standalone
+ * runtime runs builders and reviews, and the lead and the other standing seats
+ * move to it in step D6 of the runtimes plan.
+ */
+function standaloneRefusal(deps: Deps, role: string): string | null {
+  return !(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)
+    ? 'the standalone runtime starts builder sessions only, until the standing seats run on it'
+    : null;
+}
+
+/** Why startSession refused a role's new session, for the pass's summary. */
+const refusedWhy = (deps: Deps, role: string): string =>
+  standaloneRefusal(deps, role) ?? 'the launch cap refused its new session';
+
+/**
  * Start one session in a workspace of its own: the workspace first, then the
  * run in it. A workspace with an uncertain launch stays for reconciliation.
  * An unconfirmed builder launch prevents further builder starts this tick. The old
@@ -2522,12 +2537,9 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
-  // The standalone runtime runs builders and reviews; the lead and the other
-  // standing seats move to it in step D6 of the runtimes plan.
-  if (!(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)) {
-    deps.out(
-      `REFUSED: ${role}: the standalone runtime starts builder sessions only, until the standing seats run on it`,
-    );
+  const unsupported = standaloneRefusal(deps, role);
+  if (unsupported) {
+    deps.out(`REFUSED: ${role}: ${unsupported}`);
     return 'refused';
   }
   // The scratch root the session is told of; one that cannot be made is said
@@ -6973,7 +6985,7 @@ function recycleDesk(
     );
     if (started === 'deferred') return 'idle';
     if (started === 'refused')
-      return fail(deps, `${role}: the launch cap refused its new session`);
+      return fail(deps, `${role}: ${refusedWhy(deps, role)}`);
     if (!started || typeof started === 'string') return 'failed';
     const next = listing();
     const busy = quiet(
@@ -8178,7 +8190,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     );
     if (started === 'deferred') continue;
     if (started === 'refused')
-      fail(deps, `${role}: the launch cap refused its new session`, false);
+      fail(deps, `${role}: ${refusedWhy(deps, role)}`, false);
     if (!started || typeof started === 'string') {
       deps.out(`FAILED: ${role}: the new session did not start`);
       results.push('failed');

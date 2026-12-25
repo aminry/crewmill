@@ -142,25 +142,17 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const id = `ws-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const title =
         spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
-      if (spec.isolation === 'local') {
-        // A folder that is a worktree this runtime made opens as that
-        // workspace, so the worktree goes when its last session does, as
-        // Paseo removes a worktree with its last workspace (a replacement or
-        // a resumed task goes on in its predecessor's worktree).
-        const folder = realpathSync(path);
-        const worktree = store
-          .list()
-          .find((one) => one.isolation === 'worktree' && one.cwd === folder);
-        if (worktree) return worktree;
+      // A local workspace on a worktree this runtime made is a record of its
+      // own: the worktree goes with the last session working in it (archive.ts).
+      if (spec.isolation === 'local')
         return save({
           version: 1,
           id,
           isolation: 'local',
-          cwd: folder,
+          cwd: realpathSync(path),
           ...(title ? { title } : {}),
           createdAt: now().toISOString(),
         });
-      }
       const isolation: unknown = (spec as { isolation: unknown }).isolation;
       if (isolation !== 'worktree')
         fail(`unknown workspace isolation ${JSON.stringify(isolation)}`);
