@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { refuseRealFactoryHome } from '../log.ts';
+import type { HomeGuard } from './home-guard.ts';
 import { isAnswerValue, QUESTION_ID, type AnswerValue } from './step.ts';
 
 export const SETUP_STATE = 'setup-state.json';
@@ -84,6 +84,8 @@ export function saveSetupState(
   state: SetupState,
   secretIds: ReadonlySet<string>,
   now: Date,
+  /** Refuses the real factory home under a test (home-guard.ts). */
+  guard: HomeGuard,
 ) {
   const leaked = Object.keys(state.answers).filter((id) => secretIds.has(id));
   if (leaked.length)
@@ -91,7 +93,7 @@ export function saveSetupState(
       `setup: refusing to write the secret answer to ${leaked.join(', ')} to the setup state`,
     );
   const path = setupStatePath(home);
-  refuseRealFactoryHome(path);
+  guard(path);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const temporary = `${path}.${process.pid}.tmp`;
   const next: SetupState = { ...state, updatedAt: now.toISOString() };

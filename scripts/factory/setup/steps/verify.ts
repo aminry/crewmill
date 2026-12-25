@@ -1,0 +1,304 @@
+// The `verify` setup step (docs/plans/easy-setup-and-runtimes.md, "The
+// steps", step 13): the task runner's first dry pass, then the task runner on
+// once the owner says yes. The `jobs` step installs the task runner (`recycle`)
+// `dry`, and launchd runs its first pass as it loads it (RunAtLoad), so this
+// step reads that pass rather than making one: launchd's run count and last
+// exit status for the agent, and the end of its log. While the first pass
+// still runs it waits for it, up to a few minutes.
+//
+// Switching the task runner on starts paid builder sessions, so it is an
+// approval: the `taskRunner` question has no yes suggestion and is asked on
+// every run (`remember: false`), and only a yes in this run, at the prompt or
+// in the answers file, plans `recycle/install.sh on`.
+import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  performAll,
+  type Change,
+  type Check,
+  type Detected,
+  type Question,
+  type SetupContext,
+  type SetupStep,
+} from '../step.ts';
+import {
+  createJobsStep,
+  jobsStep,
+  type JobsStepOptions,
+} from './jobs.ts';
+
+export const TASK_RUNNER_QUESTION = 'taskRunner';
+/** How long detect waits for the first dry pass to finish. */
+const WAIT_MS = 5 * 60_000;
+const POLL_MS = 5_000;
+const LOG_TAIL_LINES = 20;
+const LOG_TAIL_BYTES = 64 * 1024;
+
+export interface RunnerPass {
+  /** launchd's `runs` for the agent: how many passes it started. */
+  runs: number | null;
+  /** The last pass's exit status; null before one exits. */
+  lastExit: number | null;
+  /** Whether a pass runs now. */
+  running: boolean;
+}
+
+export interface VerifyFacts {
+  label: string;
+  plist: string;
+  plistPresent: boolean;
+  loaded: boolean;
+  /** FACTORY_RECYCLE in the agent's property list: off, dry or on. */
+  mode: string | null;
+  pass: RunnerPass | null;
+  log: string;
+  /** The last lines of the task runner's log. */
+  logTail: string[];
+  scriptsDir: string;
+  appPresent: boolean;
+  /** Whether detect stopped waiting for a first pass that had not finished. */
+  waited: boolean;
+}
+
+export interface VerifyStepOptions {
+  jobs?: JobsStepOptions;
+  waitMs?: number;
+  pollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** launchd's record of an agent's passes, from `launchctl print`. */
+export function parseLaunchctlPrint(text: string): RunnerPass {
+  const runs = /^\s*runs = (\d+)\s*$/m.exec(text);
+  const exit = /^\s*last exit code = (-?\d+)\b/m.exec(text);
+  const state = /^\s*state = ([a-z ]+?)\s*$/m.exec(text);
+  return {
+    runs: runs ? Number(runs[1]) : null,
+    lastExit: exit ? Number(exit[1]) : null,
+    running: state?.[1] === 'running',
+  };
+}
+
+function readTail(path: string): string[] {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return [];
+    const text = readFileSync(path, 'utf8');
+    return text
+      .slice(Math.max(0, text.length - LOG_TAIL_BYTES))
+      .split('\n')
+      .filter((line) => line.trim() !== '')
+      .slice(-LOG_TAIL_LINES);
+  } catch {
+    return [];
+  }
+}
+
+/** Whether the first dry pass finished, and how. */
+function passState(facts: VerifyFacts): 'passed' | 'failed' | 'pending' {
+  const pass = facts.pass;
+  if (!pass || !pass.runs || pass.lastExit === null) return 'pending';
+  return pass.lastExit === 0 ? 'passed' : 'failed';
+}
+
+async function inspect(
+  context: SetupContext,
+  options: VerifyStepOptions,
+  wait: boolean,
+): Promise<VerifyFacts> {
+  const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
+  const uid = context.uid ?? process.getuid?.() ?? 0;
+  const sleep =
+    options.sleep ??
+    ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
+  const deadline = Date.now() + (options.waitMs ?? WAIT_MS);
+  let waited = false;
+  for (;;) {
+    const { facts } = await jobs.detect(context);
+    const agent = facts.jobs.recycle.agents[0]!;
+    let pass: RunnerPass | null = null;
+    if (agent.loaded) {
+      const printed = context.run(
+        'launchctl',
+        ['print', `gui/${uid}/${agent.label}`],
+        { env: context.env },
+      );
+      if (printed.code === 0) pass = parseLaunchctlPrint(printed.stdout);
+    }
+    const log = join(context.home, 'recycle.log');
+    const found: VerifyFacts = {
+      label: agent.label,
+      plist: agent.plist,
+      plistPresent: agent.plistPresent,
+      loaded: agent.loaded,
+      mode: agent.mode,
+      pass,
+      log,
+      logTail: context.home ? readTail(log) : [],
+      scriptsDir: facts.scriptsDir,
+      appPresent: facts.appPresent,
+      waited,
+    };
+    const pending =
+      found.loaded && found.mode === 'dry' && passState(found) === 'pending';
+    if (!wait || !pending || Date.now() >= deadline) {
+      found.waited = waited && pending;
+      return found;
+    }
+    waited = true;
+    await sleep(options.pollMs ?? POLL_MS);
+  }
+}
+
+function passLine(facts: VerifyFacts): string {
+  const pass = facts.pass;
+  if (!pass) return 'passes: unknown (launchctl print did not answer)';
+  const runs = pass.runs ?? 0;
+  const exit =
+    pass.lastExit === null ? 'none finished yet' : `last exit ${pass.lastExit}`;
+  return `passes: ${runs} started, ${exit}${pass.running ? ', one running now' : ''}`;
+}
+
+function detectionLines(facts: VerifyFacts): string[] {
+  if (!facts.plistPresent && !facts.loaded)
+    return [`task runner (${facts.label}): not installed`];
+  const lines = [
+    `task runner (${facts.label}): ${facts.loaded ? 'loaded' : 'not loaded'}, FACTORY_RECYCLE=${facts.mode ?? 'unknown'}`,
+  ];
+  if (facts.loaded) lines.push(passLine(facts));
+  if (facts.mode === 'dry' && facts.logTail.length) {
+    lines.push(`last lines of ${facts.log}:`);
+    lines.push(...facts.logTail.map((line) => `  ${line}`));
+  } else if (facts.mode === 'dry' && passState(facts) === 'passed')
+    lines.push(
+      `${facts.log}: empty (the dry pass found nothing to start: no open task issue a builder seat can take)`,
+    );
+  return lines;
+}
+
+const recycleInstaller = (facts: VerifyFacts) =>
+  join(facts.scriptsDir, 'recycle', 'install.sh');
+
+function questionsFor(facts: VerifyFacts): Question[] {
+  if (!facts.loaded || facts.mode !== 'dry' || passState(facts) !== 'passed')
+    return [];
+  return [
+    {
+      id: TASK_RUNNER_QUESTION,
+      prompt:
+        'Switch the task runner on? It starts a builder session for each open task issue a seat can take, and the review job, on the accounts above (paid sessions)',
+      kind: 'boolean',
+      suggestion: false,
+      reason: 'Enter keeps it dry; only a yes switches it on',
+      remember: false,
+    },
+  ];
+}
+
+function planFor(
+  facts: VerifyFacts,
+  answers: Readonly<Record<string, unknown>>,
+): Change[] {
+  if (questionsFor(facts).length === 0) return [];
+  if (answers[TASK_RUNNER_QUESTION] !== true) return [];
+  return [
+    {
+      kind: 'command',
+      summary: 'switch the task runner on, with the review job',
+      command: 'bash',
+      args: [recycleInstaller(facts), 'on'],
+      detail: [
+        `label: ${facts.label}`,
+        `plist: ${facts.plist}`,
+        'switch: FACTORY_RECYCLE=on (every 10 minutes it starts the builder sessions the dry pass would start), and the review job every 20 seconds',
+      ],
+    },
+  ];
+}
+
+function verifyFor(facts: VerifyFacts): Check[] {
+  const installer = recycleInstaller(facts);
+  if (!facts.plistPresent || !facts.loaded || !facts.mode)
+    return [
+      {
+        name: 'task runner',
+        ok: false,
+        lines: detectionLines(facts),
+        fix: 'run crewmill setup --only jobs, which installs the task runner dry',
+      },
+    ];
+  if (facts.mode === 'on')
+    return [
+      {
+        name: 'task runner',
+        ok: true,
+        lines: [`task runner (${facts.label}): on`],
+      },
+    ];
+  if (facts.mode !== 'dry')
+    return [
+      {
+        name: 'task runner',
+        ok: false,
+        lines: detectionLines(facts),
+        fix: `run ${installer} dry, then crewmill setup --only verify`,
+      },
+    ];
+  const state = passState(facts);
+  if (state === 'pending')
+    return [
+      {
+        name: 'dry pass',
+        ok: false,
+        lines: [
+          `task runner (${facts.label}): dry, ${facts.pass ? passLine(facts).replace(/^passes: /, '') : 'its passes unknown'}${facts.waited ? ', after waiting for it' : ''}`,
+        ],
+        fix: `wait for its first pass (launchd starts one at load and every 10 minutes), then run crewmill setup --only verify; ${facts.log} shows it`,
+      },
+    ];
+  if (state === 'failed')
+    return [
+      {
+        name: 'dry pass',
+        ok: false,
+        lines: detectionLines(facts),
+        fix: `read ${facts.log}, fix what its last pass reports, then run crewmill setup --only verify`,
+      },
+    ];
+  return [
+    {
+      name: 'dry pass',
+      ok: true,
+      lines: [
+        `task runner (${facts.label}): dry, its first pass finished with exit 0; crewmill setup --only verify asks again to switch it on`,
+      ],
+    },
+  ];
+}
+
+export function createVerifyStep(
+  options: VerifyStepOptions = {},
+): SetupStep<VerifyFacts> {
+  return {
+    id: 'verify',
+    title:
+      "The task runner's first dry pass, then the task runner on once you say yes",
+
+    async detect(context): Promise<Detected<VerifyFacts>> {
+      const facts = await inspect(context, options, true);
+      return { lines: detectionLines(facts), facts };
+    },
+
+    questions: ({ facts }) => questionsFor(facts),
+
+    plan: ({ facts }, answers) => planFor(facts, answers),
+
+    apply: performAll,
+
+    async verify(context) {
+      return verifyFor(await inspect(context, options, false));
+    },
+  };
+}
+
+export const verifyStep = createVerifyStep();

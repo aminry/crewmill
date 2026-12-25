@@ -60,6 +60,13 @@ export interface Question {
    * kind that names the secret by question ID and is previewed without it.
    */
   secret?: boolean;
+  /**
+   * `false`: an approval asked again on every run. Its answer is taken from
+   * the answers file or the person in this run, and never written to or read
+   * from the setup state, so a yes given once cannot make the change again in
+   * a later run after someone undid it.
+   */
+  remember?: false;
   /** A reason the value is refused, or undefined when it is acceptable. */
   validate?: (value: AnswerValue) => string | undefined;
 }
