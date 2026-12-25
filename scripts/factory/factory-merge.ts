@@ -1346,7 +1346,8 @@ export function factoryMerge(deps: MergeDeps): {
         continue;
       const targetStore = taskStore(run, { repo: at });
       const read = targetStore.inspect(String(issue));
-      if (read.kind === 'error') throw new Unreadable('issue state');
+      if (read.kind === 'error' || read.kind === 'not_found')
+        throw new Unreadable('issue state');
       if (read.kind !== 'closed') continue;
       try {
         targetStore.update(String(issue), { state: 'open' });

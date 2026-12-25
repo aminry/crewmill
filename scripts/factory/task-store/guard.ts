@@ -139,6 +139,12 @@ export function guardedTaskStore(
 
     update(id: string, change: TaskChange): void {
       assertTaskId(id);
+      if (
+        change.state !== undefined &&
+        change.state !== 'open' &&
+        change.state !== 'closed'
+      )
+        throw new Error(`invalid task state: ${String(change.state)}`);
       const addLabels = normalizeTaskLabels(change.addLabels);
       const removeLabels = normalizeTaskLabels(change.removeLabels);
       const conflict = addLabels.find((label) => removeLabels.includes(label));

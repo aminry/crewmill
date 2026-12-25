@@ -227,7 +227,15 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       const sort = filter.sort ?? 'created';
       const direction = filter.direction ?? 'asc';
       const maxPages = filter.maxPages ?? MAX_PAGES;
+      if (
+        !Number.isSafeInteger(maxPages) ||
+        maxPages < 1 ||
+        maxPages > MAX_PAGES
+      )
+        throw new Error(`invalid maxPages: ${String(maxPages)}`);
       const limit = filter.limit;
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
+        throw new Error(`invalid limit: ${String(limit)}`);
       const byNumber = new Map<number, Task>();
       for (let page = 1; page <= maxPages; page += 1) {
         const params = [
@@ -270,6 +278,12 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
     },
 
     listChanges(since: string, maxPages: number): TaskChangePage {
+      if (
+        !Number.isSafeInteger(maxPages) ||
+        maxPages < 1 ||
+        maxPages > MAX_PAGES
+      )
+        throw new Error(`invalid maxPages: ${String(maxPages)}`);
       let cursor = since;
       let page = 1;
       let complete = false;
@@ -661,7 +675,8 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           if (
             !Number.isSafeInteger(issue) ||
             issue <= 0 ||
-            typeof at !== 'string'
+            typeof at !== 'string' ||
+            !isValidRepo(at)
           )
             return null;
           tasks.push({ repo: at, id: String(issue) });
