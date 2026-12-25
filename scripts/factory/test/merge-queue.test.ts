@@ -19,7 +19,6 @@ import {
 import {
   factoryLandingQueue,
   productLandingQueue,
-  resolveLandingQueue,
 } from '../project-defaults.ts';
 import { loadProjectSnapshot } from '../project-file.ts';
 import { FACTORY, PRODUCT, type Project } from '../project.ts';
@@ -1551,14 +1550,6 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     expect(deprecations).toEqual([
       'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
     ]);
-    expect(resolveLandingQueue(crewmillConfig)).toEqual({
-      engine: 'mergify',
-      bot: 'mergify[bot]',
-      branchPrefix: 'mergify/merge-queue/',
-      variable: 'FACTORY_MERGE_QUEUE',
-      value: 'mergify',
-      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
-    });
     expect(factoryLandingQueue(crewmillConfig)).toEqual({
       engine: 'mergify',
       bot: 'mergify[bot]',

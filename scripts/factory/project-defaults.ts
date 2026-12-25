@@ -384,16 +384,6 @@ export function normalizeLandingQueue(input: LandingQueueInput): LandingQueue {
   };
 }
 
-/** The effective landing queue of a project file (new `landing.queue` or legacy fallback). */
-export function resolveLandingQueue(config: ProjectFile): LandingQueue {
-  if (config.landing) return config.landing.queue;
-  if (config.factory.mergeQueue)
-    return { engine: 'mergify', ...config.factory.mergeQueue };
-  if (config.product.mergeQueue)
-    return { engine: 'mergify', ...config.product.mergeQueue };
-  return { engine: 'none' };
-}
-
 /** The effective merge-queue configuration for the product repository. */
 export function productLandingQueue(config: ProjectFile): LandingQueue {
   if (config.landing) return config.landing.queue;

@@ -33,7 +33,6 @@ import {
   factoryLandingQueue,
   NO_RUNNER_FLEET,
   productLandingQueue,
-  resolveLandingQueue,
 } from './project-defaults.ts';
 export { GITHUB_ACTIONS_APP_ID } from './project-file.ts';
 import { deriveProjectRoles, withSecondSeats } from './project-roles.ts';
@@ -193,7 +192,6 @@ export const PRODUCT_CI = {
 export const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export const LANDING_QUEUE: LandingQueue = resolveLandingQueue(config);
 export const PRODUCT_LANDING_QUEUE: LandingQueue = productLandingQueue(config);
 export const FACTORY_LANDING_QUEUE: LandingQueue = factoryLandingQueue(config);
 

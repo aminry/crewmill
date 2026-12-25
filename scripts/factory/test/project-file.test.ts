@@ -17,9 +17,9 @@ import { effectiveProjectConfig } from '../project-operations.ts';
 import {
   FACTORY,
   G6_EXEMPT,
-  LANDING_QUEUE,
   OPS_HOOKS,
   PRODUCT,
+  PRODUCT_LANDING_QUEUE,
   PROJECT,
   TASK_PROJECT,
   USAGE_POLICY,
@@ -808,7 +808,7 @@ test('the real product file supplies task policy, review gates, reset config and
   const config = parse(defaultProjectYaml()) as ProjectFile;
   expect(loadProjectFile(PRODUCT_DIR)).toStrictEqual(config);
   expect(PRODUCT).toMatchObject(config.product);
-  expect(LANDING_QUEUE).toEqual(config.landing!.queue);
+  expect(PRODUCT_LANDING_QUEUE).toEqual(config.landing!.queue);
   expect(PRODUCT.mergeQueue).toEqual({
     bot: 'mergify[bot]',
     branchPrefix: 'mergify/merge-queue/',

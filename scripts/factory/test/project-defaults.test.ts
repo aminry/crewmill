@@ -499,10 +499,10 @@ test('a short file exports empty optional values, keeps legacy product queue def
         '--experimental-strip-types',
         '--input-type=module',
         '-e',
-        `const { FACTORY, LANDING_QUEUE, PRODUCT, PROJECT_DEPRECATIONS, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
+        `const { FACTORY, FACTORY_LANDING_QUEUE, PRODUCT, PRODUCT_LANDING_QUEUE, PROJECT_DEPRECATIONS, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
 const { TRAIN_LOG_ISSUE } = await import(${JSON.stringify(landed)});
 const { configuredQueueEngineForProject, productQueueEngine, factoryQueueEngine } = await import(${JSON.stringify(queueIndex)});
-process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE, landingQueue: LANDING_QUEUE, productMergeQueue: PRODUCT.mergeQueue, factoryMergeQueue: FACTORY.mergeQueue ?? null, factoryLandingQueue: FACTORY.landingQueue ?? null, productEngine: productQueueEngine().kind, configuredFactoryEngine: configuredQueueEngineForProject(FACTORY)?.kind ?? null, factoryEngine: factoryQueueEngine().kind, deprecations: PROJECT_DEPRECATIONS }));`,
+process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE, productLandingQueue: PRODUCT_LANDING_QUEUE, factoryLandingQueue: FACTORY_LANDING_QUEUE, productMergeQueue: PRODUCT.mergeQueue, factoryMergeQueue: FACTORY.mergeQueue ?? null, factoryProjectLandingQueue: FACTORY.landingQueue ?? null, productEngine: productQueueEngine().kind, configuredFactoryEngine: configuredQueueEngineForProject(FACTORY)?.kind ?? null, factoryEngine: factoryQueueEngine().kind, deprecations: PROJECT_DEPRECATIONS }));`,
       ],
       {
         cwd: dir,
@@ -528,7 +528,14 @@ process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUC
     workerPackage: '',
     trainLogIssue: 0,
     TRAIN_LOG_ISSUE: 0,
-    landingQueue: { engine: 'none' },
+    productLandingQueue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    },
+    factoryLandingQueue: { engine: 'none' },
     productMergeQueue: {
       bot: 'mergify[bot]',
       branchPrefix: 'mergify/merge-queue/',
@@ -536,7 +543,7 @@ process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUC
       value: 'mergify',
     },
     factoryMergeQueue: null,
-    factoryLandingQueue: null,
+    factoryProjectLandingQueue: null,
     productEngine: 'mergify',
     configuredFactoryEngine: null,
     factoryEngine: 'none',
@@ -561,10 +568,11 @@ process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUC
     workerPackage: '',
     trainLogIssue: 0,
     TRAIN_LOG_ISSUE: 0,
-    landingQueue: { engine: 'none' },
+    productLandingQueue: { engine: 'none' },
+    factoryLandingQueue: { engine: 'none' },
     productMergeQueue: { bot: '', branchPrefix: '', variable: '', value: '' },
     factoryMergeQueue: null,
-    factoryLandingQueue: null,
+    factoryProjectLandingQueue: null,
     productEngine: 'none',
     configuredFactoryEngine: null,
     factoryEngine: 'none',
@@ -718,11 +726,11 @@ test('a same-repository project with landing.queue configures both product and f
       '--experimental-strip-types',
       '--input-type=module',
       '-e',
-      `const { FACTORY, LANDING_QUEUE } = await import(${JSON.stringify(project)});
+      `const { FACTORY, FACTORY_LANDING_QUEUE, PRODUCT_LANDING_QUEUE } = await import(${JSON.stringify(project)});
 const { configuredQueueEngineForProject, productQueueEngine } = await import(${JSON.stringify(queueIndex)});
 const { queueSince } = await import(${JSON.stringify(landed)});
 const since = queueSince(() => { throw new Error('unexpected gh call'); });
-process.stdout.write(JSON.stringify({ landingQueue: LANDING_QUEUE, factoryMergeQueue: FACTORY.mergeQueue, factoryEngine: configuredQueueEngineForProject(FACTORY)?.kind, productEngine: productQueueEngine().kind, since }));`,
+process.stdout.write(JSON.stringify({ productLandingQueue: PRODUCT_LANDING_QUEUE, factoryLandingQueue: FACTORY_LANDING_QUEUE, factoryMergeQueue: FACTORY.mergeQueue, factoryEngine: configuredQueueEngineForProject(FACTORY)?.kind, productEngine: productQueueEngine().kind, since }));`,
     ],
     {
       cwd: checkout,
@@ -733,7 +741,15 @@ process.stdout.write(JSON.stringify({ landingQueue: LANDING_QUEUE, factoryMergeQ
   );
   expect(result.stderr).toBe('');
   expect(JSON.parse(result.stdout)).toEqual({
-    landingQueue: {
+    productLandingQueue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+    factoryLandingQueue: {
       engine: 'mergify',
       bot: 'mergify[bot]',
       branchPrefix: 'mergify/merge-queue/',
