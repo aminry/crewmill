@@ -72,10 +72,39 @@ export interface ListScope {
   env?: NodeJS.ProcessEnv;
 }
 
+/**
+ * The variables a runtime sets in its sessions to name the session a process
+ * runs in: Paseo's `PASEO_AGENT_ID`, the standalone runtime's
+ * `CREWMILL_SESSION_ID` (standalone/supervisor.ts).
+ */
+export const SESSION_ID_VARIABLES = [
+  'PASEO_AGENT_ID',
+  'CREWMILL_SESSION_ID',
+] as const;
+
+/** The runtime session a factory command runs in, or undefined outside one. */
+export function callerSessionId(env: NodeJS.ProcessEnv): string | undefined {
+  for (const name of SESSION_ID_VARIABLES) if (env[name]) return env[name];
+  return undefined;
+}
+
+/**
+ * A workspace ID any runtime hands out: Paseo's `wks_<hex>`, or the
+ * standalone runtime's `ws-<12 hex>` (standalone/workspaces.ts).
+ */
+export const WORKSPACE_ID = /^(?:wks_[0-9a-f]+|ws-[0-9a-f]{12})$/;
+
 export interface RuntimeSession {
   id: string;
   name?: string;
   provider?: string;
+  /**
+   * What the session is doing, in Paseo's names, which every runtime reports
+   * and the factory reads: `running` (a turn runs, or work waits for one),
+   * `idle` (between turns), `error` (its last turn failed), `closed` (no
+   * process loaded, or archived). A runtime may report a name of its own
+   * (Paseo's `initializing`), which the factory reads as none of these.
+   */
   status: string;
   cwd?: string;
   workspaceId?: string | null;

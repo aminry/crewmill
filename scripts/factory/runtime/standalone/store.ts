@@ -331,6 +331,18 @@ export function createSessionStore(options: SessionStoreOptions) {
       return message;
     },
 
+    /** Whether any message waits in the inbox, without reading one. */
+    waiting(id: string): boolean {
+      try {
+        return readdirSync(inboxPath(id)).some((name) =>
+          MESSAGE_FILE.test(name),
+        );
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
+    },
+
     /** The waiting messages, in arrival order. */
     inbox(id: string): { file: string; message: InboxMessage }[] {
       let names: string[];
