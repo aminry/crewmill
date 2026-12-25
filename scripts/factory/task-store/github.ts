@@ -238,6 +238,21 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       throw new Error(`invalid GitHub issue number: ${JSON.stringify(id)}`);
   };
 
+  /** Link an issue (by its internal ID) under a parent; true when GitHub took it. */
+  const postSubIssue = (parentId: string, subIssueId: number) =>
+    run(
+      'gh',
+      [
+        'api',
+        '--method',
+        'POST',
+        `repos/${repo}/issues/${parentId}/sub_issues`,
+        '-F',
+        `sub_issue_id=${subIssueId}`,
+      ],
+      { timeoutMs: 10_000 },
+    ).code === 0;
+
   const store: TaskStore = {
     kind: 'github-issues',
     target: repo,
@@ -529,19 +544,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           throw new TaskStoreWriteError(
             `GitHub did not return an internal ID to attach #${created.number} to #${task.parentId}`,
           );
-        const attach = run(
-          'gh',
-          [
-            'api',
-            '--method',
-            'POST',
-            `repos/${repo}/issues/${task.parentId}/sub_issues`,
-            '-F',
-            `sub_issue_id=${created.id}`,
-          ],
-          { timeoutMs: 10_000 },
-        );
-        if (attach.code !== 0)
+        if (!postSubIssue(task.parentId, created.id!))
           throw new TaskStoreWriteError(
             `could not attach #${created.number} to parent #${task.parentId}`,
           );
@@ -850,6 +853,21 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       } catch {
         return null;
       }
+    },
+
+    attachSubTask(parentId: string, childId: string): boolean {
+      assertIssueId(parentId);
+      assertIssueId(childId);
+      let subIssueId = dbIds.get(childId);
+      if (subIssueId === undefined) {
+        store.get(childId);
+        subIssueId = dbIds.get(childId);
+      }
+      if (!Number.isSafeInteger(subIssueId) || subIssueId! <= 0) return false;
+      if (postSubIssue(parentId, subIssueId!)) return true;
+      // GitHub refuses a link it already holds: one an earlier try made, or a
+      // call whose answer was lost.
+      return store.get(childId)?.parentId === parentId;
     },
 
     detachSubTask(parentId: string, childId: string): boolean {
