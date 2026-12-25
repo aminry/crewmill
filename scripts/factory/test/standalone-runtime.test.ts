@@ -210,6 +210,46 @@ const entry = {
 };
 
 describe('the standalone runtime', () => {
+  test('the listing names a session as the factory reads it: running with work in hand, error when failed or held, idle otherwise', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+    }).id!;
+    const status = () => runtime.list()[0]!.status;
+    // The first prompt waits in the inbox.
+    expect(status()).toBe('running');
+    // Claimed for turn 1 by the supervisor, which has not recorded the turn yet.
+    t.store.claim(id, 1);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(status()).toBe('running');
+    expect(runtime.inspect(id).status).toBe('running');
+    // The turn ended: nothing waits.
+    t.store.update(id, (record) => ({ ...record, turns: 1, status: 'idle' }));
+    expect(status()).toBe('idle');
+    // It failed: the factory reads `error`.
+    t.store.update(id, (record) => ({ ...record, status: 'failed' }));
+    expect(status()).toBe('error');
+    // Held until resume with its messages back in the inbox: still `error`,
+    // not `running`, since no turn starts for it.
+    t.store.enqueue(id, 'review again', 'queue');
+    t.store.update(id, (record) => ({ ...record, held: 'no claude CLI' }));
+    expect(status()).toBe('error');
+    expect(runtime.inspect(id).status).toBe('error');
+    // A failed session that is sent a message has work in hand again.
+    t.store.update(id, (record) => {
+      const next = { ...record };
+      delete next.held;
+      return next;
+    });
+    expect(status()).toBe('running');
+    runtime.archive(id);
+    expect(runtime.list({ includeArchived: true })[0]!.status).toBe('closed');
+  });
+
   test('a session survives a supervisor restart and resumes its provider session on the next message', async () => {
     const t = setup();
     const id = t.runtime().start({
@@ -221,8 +261,11 @@ describe('the standalone runtime', () => {
       prompt: 'first task',
       title: 'Builder one',
     }).id!;
+    // The record says `starting`; the listing says what the factory reads:
+    // its first prompt waits for a turn, so it is running.
+    expect(t.store.read(id).status).toBe('starting');
     expect(t.runtime().list()).toMatchObject([
-      { id, status: 'starting', labels: { team: 'crew', role: 'builder' } },
+      { id, status: 'running', labels: { team: 'crew', role: 'builder' } },
     ]);
 
     const first = t.supervisor();
@@ -260,9 +303,14 @@ describe('the standalone runtime', () => {
 
     // A new supervisor and a new runtime: only the records carry the session.
     const second = t.supervisor();
-    expect(t.runtime().send(id, 'second task', 'queue')).toEqual({
+    // A message with no behavior waits for the running turn, as `queue`.
+    expect(t.runtime().send(id!, 'second task')).toEqual({
       delivered: true,
     });
+    expect(t.store.inbox(id!)).toMatchObject([
+      { message: { behavior: 'queue', text: 'second task' } },
+    ]);
+    expect(t.runtime().list()).toMatchObject([{ id, status: 'running' }]);
     await until(
       second,
       () => t.store.read(id).turns === 2 && !t.store.read(id).turn,

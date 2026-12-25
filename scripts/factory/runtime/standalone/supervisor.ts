@@ -23,6 +23,7 @@ import { closeSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
+import { SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import { claudeAdapter, type ProviderAdapter } from './claude.ts';
 import {
@@ -41,6 +42,32 @@ import {
   type TurnOutcome,
 } from './store.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
+
+/**
+ * Variables that name a session of another runtime (a supervisor started
+ * from a Paseo agent's shell has them): a turn must not pass for that
+ * session, so a `crewmill verdict` it runs names its own (`CREWMILL_SESSION_ID`).
+ */
+const FOREIGN_SESSION = [
+  ...SESSION_ID_VARIABLES.filter((name) => name !== 'CREWMILL_SESSION_ID'),
+  'PASEO_AGENT_CWD',
+  'PASEO_WORKSPACE_ID',
+];
+
+/** A turn's environment: the adapter's, with only this session's identity. */
+export function turnEnvironment(
+  adapter: ProviderAdapter,
+  base: NodeJS.ProcessEnv,
+  record: Pick<SessionRecord, 'id' | 'env'>,
+): NodeJS.ProcessEnv {
+  const env = adapter.turnEnv(base, {
+    ...record.env,
+    CREWMILL_RUNTIME: 'standalone',
+    CREWMILL_SESSION_ID: record.id,
+  });
+  for (const name of FOREIGN_SESSION) delete env[name];
+  return env;
+}
 
 /** How long a stopped turn's group gets between SIGTERM and SIGKILL. */
 export const STOP_GRACE_MS = 10_000;
@@ -544,11 +571,7 @@ export class Supervisor {
     try {
       const child = spawn(this.command(adapter), args, {
         cwd: record.cwd,
-        env: adapter.turnEnv(this.env, {
-          ...record.env,
-          CREWMILL_RUNTIME: 'standalone',
-          CREWMILL_SESSION_ID: record.id,
-        }),
+        env: turnEnvironment(adapter, this.env, record),
         detached: true,
         stdio: [input, output, errors],
       });

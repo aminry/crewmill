@@ -19,7 +19,7 @@ import {
   rewordAdvice,
   type PublicTextGuard,
 } from './public-text.ts';
-import type { AgentRuntime } from './runtime/index.ts';
+import { callerSessionId, type AgentRuntime } from './runtime/index.ts';
 import { json, type Runner } from './runner.ts';
 import { ownerReadable } from './pr-owner-markers.ts';
 import { BUILDER_ROLES, sendToRole } from './send.ts';
@@ -136,7 +136,8 @@ export function postVerdict(args: string[], deps: Deps): number {
     return fail(USAGE, 2);
 
   const { role } = REVIEW_ROLES[reviewer];
-  const actor = deps.env.PASEO_AGENT_ID;
+  // The review session posting: a Paseo agent, or a standalone session.
+  const actor = callerSessionId(deps.env);
   const sessions = deps.reviewSessions;
   const assignedTo = (row: ReviewRequest | undefined) =>
     !!row &&
