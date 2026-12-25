@@ -288,6 +288,25 @@ describe("a takeover's seat start", () => {
     );
   });
 
+  test("a start wave list without the issue's wave holds its takeover, and one with it does not", () => {
+    const waves = vi.spyOn(TASK_PROJECT, 'startWaves', 'get');
+    waves.mockReturnValue(['alpha']);
+    expect(refusal([builder(1, first!)])).toBe(
+      'issue 40 gets no fresh start: its wave is not in task.startWaves',
+    );
+    foldLines(state, [
+      JSON.stringify({
+        v: 1,
+        ts: STAMP,
+        by: 'collector:backlog',
+        op: 'set',
+        subject: 'issue:40',
+        fields: { wave: 'alpha' },
+      }),
+    ]);
+    expect(refusal([builder(1, first!)])).toBe(null);
+  });
+
   test("the installation's cap reads the sessions Paseo lists and the review reserve", () => {
     writeFileSync(join(paths.root, REVIEW_ROLLOUT), '');
     const sessions = [builder(1, first!)];

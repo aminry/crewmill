@@ -2,9 +2,10 @@
 // runTasks), shared with the pull request mover's takeover (pr-mover.ts,
 // issue 121), so a seat counts as free for a takeover only when the runner
 // could start it: no cap reached (the builder cap, the project's, the
-// installation's with the room it keeps for reviews, the second-session
-// limit) and nothing holding a fresh start on the issue (its waves, main
-// health's pause).
+// installation's with the room it keeps for reviews) and nothing holding a
+// fresh start on the issue (its waves, main health's pause). The runner's
+// second-session limit is here too, but a takeover never meets it: the
+// mover offers only a seat with no session in either of its roles.
 //
 // What only lasts one tick of the runner (the most starts a tick makes, a
 // launch lock found busy, an unconfirmed launch) is the runner's own: the
