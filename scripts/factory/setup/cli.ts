@@ -245,7 +245,11 @@ export async function realEngineDeps(
     env: process.env,
     run: realRunner,
     io,
-    caller: await setupCaller(process.env),
+    // The doctor applies nothing, so it reads no roster: it runs even when
+    // the project's settings do not load.
+    caller: forDoctor
+      ? callerFrom(process.env, () => undefined)
+      : await setupCaller(process.env),
   };
 }
 

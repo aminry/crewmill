@@ -222,7 +222,7 @@
           ]
         },
         "required": {
-          "description": "Whether this caller makes these changes only with the owner's recorded yes (--approve with --owner-words): true from a session when there is something to change.",
+          "description": "Whether this caller makes these changes only with the owner's recorded yes: true from any session when there is something to change. Only the lead session records a yes (--approve <step>=<digest> --owner-words <words>); any other session is refused the step's changes.",
           "type": "boolean"
         }
       }
