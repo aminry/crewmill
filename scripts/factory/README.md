@@ -52,6 +52,8 @@ crewmill fleet-watchdog [--write]  cancel and re-run Crewmill CI runs stuck queu
 crewmill fleet                 the spot fleet's controller, a minute of passes (FACTORY_FLEET=off|dry|on; fleet/install.sh)
 crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull request to an open issue, which its Fixes: issue N line then closes when it lands)
 crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
+crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice
+crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
@@ -778,6 +780,53 @@ The next collect reads the answer.
 `close-tasks` runs its writing pass at most every 30 minutes, so remove `close-tasks.last` there to run one at once.
 
 Bug and flaky issues have no criteria to prove: the pull request that fixes one carries a `Fixes: issue N` line, and `crewmill landed` closes it when Mergify merges the pull request.
+
+## Goal mode (`crewmill goal`)
+
+Goal mode lets the owner describe an outcome and have the lead plan it in a reviewed design pull request before any builder starts ([the plan](../../docs/plans/easy-setup-and-runtimes.md#goal-mode)).
+This release has its first half: opening the goal and checking the design pull request.
+Approving a goal and filing its tasks (`crewmill goal approve` and `crewmill goal file`) come next.
+
+`crewmill goal "<outcome>"` (one quoted argument) or `crewmill goal --from <file>` opens one issue labelled `goal` in the project's repository through the task store, and sends the lead a `GOAL:` message with its link.
+The issue holds the outcome, how the goal is planned and the task block's format.
+It has no role label, so the dispatcher never starts a builder on it.
+Its body starts with a marker made from the outcome, so a second run for the same outcome finds the open goal and tells the lead again instead of opening another; a run that opened the goal but could not tell the lead exits 1 and is run again.
+From the lead's own session it opens the goal and sends nothing.
+
+The lead writes the plan as `docs/plans/<slug>.md`, with `Refs: issue <goal>` in the design pull request's body, and ends the plan with one task block:
+
+````markdown
+```crewmill-tasks
+version: 1
+tasks:
+  - key: read-model
+    title: Read the settings through one module
+    role: backend
+    size: M
+    acceptance:
+      - Every settings read goes through the module.
+  - key: settings-page
+    title: Show the settings on one page
+    role: frontend
+    size: S
+    depends: [read-model]
+    acceptance:
+      - The page lists every setting with its source.
+```
+````
+
+[`goal/tasks.schema.json`](goal/tasks.schema.json) is its schema: per task a key, a title, a builder role without its label prefix, one or more acceptance lines, the keys it depends on and a size of `S`, `M` or `L`, at most 50 tasks.
+Beyond the schema, keys are unique, each `depends` key names another task of the block, the dependencies have no cycle, and each role is the label of one of the project's builder seats.
+A block shown inside another fence (as above) is an example, not the plan.
+
+`crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
+It posts the `Crewmill goal plan` commit status on that head.
+A plan with an error fails it, with the first error's line in the description and a link to that line, and prints every error as `<file>:<line>: <message>`.
+A valid plan passes it with the estimated cost: the task count times the median finished task's cost from `task-costs.json`, or `cost unknown` while fewer than `task.costSamples` finished tasks have a known cost.
+The lead runs it after each push, since a status belongs to one head; `--dry-run` prints the status without posting it, and `crewmill goal check <plan.md>` checks a local file and posts nothing.
+A project's own CI cannot run this check, since the median is the installation's.
+
+The factory's own CI runs the same checks on its `docs/plans/*.md` (`node scripts/factory/goal/check-plan.ts --if-present docs/plans/*.md`), where a plan written before goal mode has no block and passes.
 
 ## Main push CI rollback
 

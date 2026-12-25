@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "The task block of a goal's design plan",
+  "description": "Version 1 of the machine-readable task block a goal's design plan (docs/plans/<slug>.md) ends with, as the YAML inside its crewmill-tasks fence. Each task becomes one issue once the owner approves the goal. scripts/factory/goal/plan.ts checks it against this schema, then checks that keys are unique, that every depends key names another task, that the dependencies have no cycle, and that each role is a builder role the project declares.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "tasks"],
+  "properties": {
+    "version": {
+      "description": "The version of this block; a change that would break a reader raises it.",
+      "const": 1
+    },
+    "tasks": {
+      "description": "The tasks, in the order they are filed. A goal with more tasks than this is split into goals.",
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "items": {
+        "$ref": "#/$defs/task"
+      }
+    }
+  },
+  "$defs": {
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "title", "role", "acceptance", "size"],
+      "properties": {
+        "key": {
+          "description": "The task's key within this plan, which depends names and the filed issue's marker keeps.",
+          "$ref": "#/$defs/key"
+        },
+        "title": {
+          "description": "The issue title: one outcome a builder can finish in one pull request.",
+          "type": "string",
+          "$ref": "#/$defs/text",
+          "maxLength": 120
+        },
+        "role": {
+          "description": "The builder role that takes it, without the project's role label prefix (backend, not role:backend).",
+          "$ref": "#/$defs/role"
+        },
+        "acceptance": {
+          "description": "The acceptance criteria: what is true once it is done, one line each.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "$ref": "#/$defs/text",
+            "maxLength": 300
+          }
+        },
+        "depends": {
+          "description": "The keys of the tasks of this plan that must close before this one starts.",
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/key"
+          }
+        },
+        "size": {
+          "description": "Its size, filed as the project's size label: smaller tasks start first.",
+          "enum": ["S", "M", "L"]
+        }
+      }
+    },
+    "key": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "role": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "text": {
+      "type": "string",
+      "pattern": "^(?=[^\\r\\n\\u2028\\u2029]*\\S)[^\\r\\n\\u2028\\u2029]+$"
+    }
+  }
+}
