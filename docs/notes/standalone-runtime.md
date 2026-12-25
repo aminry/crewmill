@@ -11,6 +11,11 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
 - Claude Code runs its Bash tool in a process group of its own, so a signal to the CLI's group alone does not reach a running tool; the supervisor signals every process below the CLI as well.
 - The `result` event's `total_cost_usd` is the provider session's cost so far, not the turn's: after `--resume` it counts every earlier turn, a turn stopped by a signal (which has no `result`) included.
   A turn's cost is what that total grew by since the last result, so a stopped turn's cost shows up in the next turn's, and summing the totals counts it twice.
+- The `result` event's `modelUsage` counts the same way: per model, the session's tokens by billing class and its `costUSD` so far, every earlier turn's included after `--resume`.
+  `model_usage_since_last_result` holds only this process's, so a stopped turn's tokens would be lost with it; the supervisor counts the growth of `modelUsage` instead.
+- `modelUsage` counts more than the assistant events show (Claude Code 2.1.358 made a second call of its own in a one-word turn), and its `costUSD` matched the factory's price table to the micro-dollar on two real turns: read the tokens from it, not from the assistant events.
+- Every turn writes a `rate_limit_event` with the account's `five_hour` and `seven_day` utilization (a share, 0.49) and reset times (epoch seconds) under `unifiedWindows`, before the model answers.
+- At the limit, the CLI's refusal carries `status: rejected`, the `rateLimitType` and its `resetsAt`, and the turn's result text is the same "You've hit your weekly limit · resets ..." line Paseo records as the session's error.
 
 ## Reviews on it
 

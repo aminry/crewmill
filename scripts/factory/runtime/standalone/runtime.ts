@@ -31,6 +31,7 @@ import {
   type ProviderAdapter,
 } from './claude.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
+import { quotaReadings } from './usage.ts';
 import { createWorkspaceStore } from './workspaces.ts';
 
 /** The providers the factory routes to that this runtime has no adapter for yet. */
@@ -518,10 +519,8 @@ export function createStandaloneRuntime(
     },
 
     usage() {
-      throw new RuntimeError(
-        'the standalone runtime does not read provider usage yet',
-        { reason: 'not-implemented' },
-      );
+      // What the sessions' turns last read of each account's quota (usage.ts).
+      return quotaReadings(sessions, now());
     },
 
     projects() {

@@ -1425,7 +1425,8 @@ describe('the Claude Code adapter and the store', () => {
         prompt: 'x',
       }),
     ).toThrow(/no codex adapter/);
-    expect(() => t.runtime().usage()).toThrow(RuntimeError);
+    // No turn has read the account's quota yet.
+    expect(t.runtime().usage()).toEqual([]);
   });
 
   test('start refuses a relative folder, bad labels and an empty prompt', () => {
