@@ -19,6 +19,7 @@ import {
   type TaskComment,
   type TaskFilter,
   type TaskInspection,
+  type TaskSearchOptions,
   type TaskState,
   type TaskStateReason,
   type TaskStore,
@@ -44,6 +45,13 @@ function isValidRepo(repo: string): boolean {
 
 const MAX_PAGES = 20;
 const BLOCKER_PAGE = 100;
+const VALID_STATES = new Set(['open', 'closed', 'all']);
+const VALID_SORTS = new Set(['created', 'updated']);
+const VALID_DIRECTIONS = new Set(['asc', 'desc']);
+const CLI_CLOSE_REASON: Record<CloseReason, string> = {
+  completed: 'completed',
+  not_planned: 'not planned',
+};
 
 interface RestIssue {
   id?: number;
@@ -135,9 +143,11 @@ function toTask(
     item.parent_issue_url,
     repoUrl,
   );
+  const lowerState =
+    typeof item.state === 'string' ? item.state.toLowerCase() : '';
   const state: TaskState =
-    item.state === 'open' || item.state === 'closed'
-      ? item.state
+    lowerState === 'open' || lowerState === 'closed'
+      ? lowerState
       : fallbackState;
   return {
     id: String(item.number),
@@ -226,6 +236,12 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       const state = filter.state ?? 'open';
       const sort = filter.sort ?? 'created';
       const direction = filter.direction ?? 'asc';
+      if (!VALID_STATES.has(state))
+        throw new Error(`invalid state filter: ${String(state)}`);
+      if (!VALID_SORTS.has(sort))
+        throw new Error(`invalid sort filter: ${String(sort)}`);
+      if (!VALID_DIRECTIONS.has(direction))
+        throw new Error(`invalid direction filter: ${String(direction)}`);
       const maxPages = filter.maxPages ?? MAX_PAGES;
       if (
         !Number.isSafeInteger(maxPages) ||
@@ -272,9 +288,54 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
         }
         if (listed.length < 100) return [...byNumber.values()];
       }
-      if (limit !== undefined) return [...byNumber.values()];
       const scope = filter.label ? `${state} ${filter.label}` : state;
       throw new Error(`${scope} issues did not fit in ${maxPages} REST pages`);
+    },
+
+    search(query: string, options: TaskSearchOptions = {}): Task[] {
+      const state = options.state ?? 'open';
+      if (!VALID_STATES.has(state))
+        throw new Error(`invalid state filter: ${String(state)}`);
+      const limit = options.limit ?? 30;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100)
+        throw new Error(`invalid limit: ${String(limit)}`);
+      const stateQualifier = state === 'all' ? '' : ` is:${state}`;
+      const response = run('gh', [
+        'api',
+        '-X',
+        'GET',
+        'search/issues',
+        '-f',
+        `q=repo:${repo} is:issue${stateQualifier} ${query}`,
+        '-f',
+        `per_page=${limit}`,
+      ]);
+      if (response.code !== 0)
+        throw new Error(
+          `issue search failed: ${response.stderr.trim() || `exit ${response.code}`}`,
+        );
+      let parsed: { items?: RestIssue[] };
+      try {
+        parsed = JSON.parse(response.stdout) as { items?: RestIssue[] };
+      } catch {
+        throw new Error('issue search returned invalid JSON');
+      }
+      if (!Array.isArray(parsed?.items))
+        throw new Error('issue search returned no items list');
+      const tasks: Task[] = [];
+      for (const item of parsed.items) {
+        if (
+          item.pull_request !== undefined ||
+          !Number.isSafeInteger(item.number) ||
+          item.number < 1
+        )
+          continue;
+        rememberDbId(item);
+        tasks.push(
+          toTask(item, repoUrl, state === 'closed' ? 'closed' : 'open'),
+        );
+      }
+      return tasks;
     },
 
     listChanges(since: string, maxPages: number): TaskChangePage {
@@ -389,7 +450,14 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
         throw new TaskStoreWriteError(
           `could not create issue in ${repo}: ${result.stderr.trim() || `exit ${result.code}`}`,
         );
-      const created = JSON.parse(result.stdout) as RestIssue;
+      let created: RestIssue;
+      try {
+        created = JSON.parse(result.stdout) as RestIssue;
+      } catch {
+        throw new TaskStoreWriteError(
+          `GitHub returned invalid JSON when creating issue in ${repo}`,
+        );
+      }
       if (!Number.isSafeInteger(created?.number) || created.number < 1)
         throw new TaskStoreWriteError(
           `GitHub did not return an issue number for ${repo}`,
@@ -490,6 +558,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
         if (result.code !== 0)
           throw new TaskStoreWriteError(
             `could not remove label ${label} from ${repo}#${id}: ${result.stderr.trim() || `exit ${result.code}`}`,
+            { notFound: result.stderr.includes('HTTP 404') },
           );
       }
     },
@@ -524,7 +593,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           '--repo',
           repo,
           '--reason',
-          reason,
+          CLI_CLOSE_REASON[reason],
           '--comment',
           note,
         ]);
@@ -813,14 +882,14 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
         if (
           !comment ||
           typeof comment !== 'object' ||
-          (comment.id !== undefined && !Number.isSafeInteger(comment.id)) ||
+          !Number.isSafeInteger(comment.id) ||
+          (comment.id as number) < 1 ||
           typeof comment.body !== 'string' ||
-          (comment.author_association !== undefined &&
-            typeof comment.author_association !== 'string')
+          typeof comment.author_association !== 'string'
         )
           throw new Error('invalid issue comments');
         return {
-          id: Number.isSafeInteger(comment.id) ? (comment.id as number) : 0,
+          id: comment.id as number,
           body: comment.body,
           isOwner: comment.author_association === 'OWNER',
           ...(typeof comment.user?.login === 'string'

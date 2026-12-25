@@ -43,6 +43,12 @@ export interface TaskFilter {
   limit?: number;
 }
 
+/** Options for searching tasks by text within a store. */
+export interface TaskSearchOptions {
+  state?: 'open' | 'closed' | 'all';
+  limit?: number;
+}
+
 /** Result of an incremental changed-tasks read (e.g. the escapes collector). */
 export interface TaskChangePage {
   tasks: Task[];
@@ -136,8 +142,11 @@ export interface TaskStore {
   /** Store target (for GitHub Issues, `owner/repo`). */
   readonly target: string;
 
-  /** List tasks matching the filter. Fails closed on truncation unless `limit` is set. */
+  /** List tasks matching the filter. Fails closed on truncation unless `limit` is reached before `maxPages`. */
   list(filter: TaskFilter): Task[];
+
+  /** Search tasks by store-native query text (e.g. matching a spec filename). */
+  search(query: string, options?: TaskSearchOptions): Task[];
 
   /** Read changed tasks incrementally from `since`, up to `maxPages` pages. */
   listChanges(since: string, maxPages: number): TaskChangePage;
@@ -193,9 +202,11 @@ export interface TaskStore {
 
 /** Thrown when a TaskStore write fails or is refused by policy. */
 export class TaskStoreWriteError extends Error {
-  constructor(message: string) {
+  readonly notFound: boolean;
+  constructor(message: string, options?: { notFound?: boolean }) {
     super(message);
     this.name = 'TaskStoreWriteError';
+    this.notFound = options?.notFound === true;
   }
 }
 

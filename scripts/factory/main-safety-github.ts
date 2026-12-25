@@ -11,6 +11,7 @@ import {
   escapeRegExp,
 } from './project.ts';
 import { json, type Runner } from './runner.ts';
+import { taskStore } from './task-store/index.ts';
 import { parse } from 'yaml';
 
 export const fullTitle = 'Main CI safety net';
@@ -596,67 +597,43 @@ export function safetyGitHub(run: Runner, product: string) {
     },
     /** Open issues that mention a spec file, or null when GitHub did not say. */
     openIssues: (file: string): RedIssue[] | null => {
-      const response = read('gh', [
-        'api',
-        '-X',
-        'GET',
-        'search/issues',
-        '-f',
-        `q=repo:${PRODUCT.repo} is:issue is:open in:title,body "${file}"`,
-        '-f',
-        'per_page=30',
-      ]);
-      if (response.code !== 0) return null;
-      let items:
-        | {
-            number: number;
-            title: string;
-            body: string | null;
-            labels: { name: string }[];
-          }[]
-        | undefined;
       try {
-        ({ items } = JSON.parse(response.stdout));
+        return taskStore(read, { repo: PRODUCT.repo })
+          .search(`in:title,body "${file}"`, { state: 'open', limit: 30 })
+          .map((task) => ({
+            number: Number(task.id),
+            title: task.title,
+            body: task.body ?? '',
+            labels: task.labels,
+          }));
       } catch {
         return null;
       }
-      return (
-        items
-          ?.filter(({ number }) => validId(number))
-          .map((item) => ({
-            number: item.number,
-            title: item.title,
-            body: item.body ?? '',
-            labels: item.labels.map(({ name }) => name),
-          })) ?? null
-      );
     },
     /** Whether an issue already has a comment carrying this marker, or null when GitHub did not say. */
     hasComment: (issue: number, marker: string): boolean | null => {
       if (!validId(issue)) return false;
-      const response = read('gh', [
-        'api',
-        '--paginate',
-        `repos/${PRODUCT.repo}/issues/${issue}/comments`,
-        '--jq',
-        '.[].body',
-      ]);
-      return response.code === 0 ? response.stdout.includes(marker) : null;
+      try {
+        return taskStore(read, { repo: PRODUCT.repo })
+          .comments(String(issue), { all: true })
+          .some(({ body }) => body.includes(marker));
+      } catch {
+        return null;
+      }
     },
-    comment: (issue: number, body: string) =>
-      validId(issue) &&
-      run(
-        'gh',
-        [
-          'api',
-          '--method',
-          'POST',
-          `repos/${PRODUCT.repo}/issues/${issue}/comments`,
-          '-f',
-          `body=${body}`,
-        ],
-        { timeoutMs: 20_000 },
-      ).code === 0,
+    comment: (issue: number, body: string) => {
+      if (!validId(issue)) return false;
+      try {
+        taskStore(
+          (command, args, opts) =>
+            run(command, args, { ...opts, timeoutMs: 20_000 }),
+          { repo: PRODUCT.repo },
+        ).comment(String(issue), body);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     outcomes: (id: number, specs: Spec[]): Outcome[] | null => {
       const report = logEvidence(id, 'replay', 'MAIN_SAFETY_REPLAY');
       if (!report?.length) return null;

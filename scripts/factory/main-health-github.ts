@@ -37,6 +37,7 @@ import {
   type CIRun,
 } from './release-ci.ts';
 import type { Runner } from './runner.ts';
+import { TaskStoreWriteError, taskStore } from './task-store/index.ts';
 
 /**
  * The line the full-run coverage job logs with what failed, also read by the
@@ -335,6 +336,10 @@ export function healthGitHub(
   readReport?: ReportReader,
 ): HealthGitHub {
   const { repo, base } = project;
+  const store = taskStore(
+    (command, args, opts) => run(command, args, { timeoutMs: 20_000, ...opts }),
+    { repo },
+  );
   const read = (args: string[]) => run('gh', args, { timeoutMs: 20_000 });
   const api = <T>(args: string[]): T | null => {
     const answer = read(['api', ...args]);
@@ -940,35 +945,6 @@ export function healthGitHub(
     return result;
   }
 
-  function issues(query: string[]): OpenIssue[] | null {
-    const answer = read([
-      'issue',
-      'list',
-      '-R',
-      repo,
-      ...query,
-      '--json',
-      'number,title,body,labels,state',
-    ]);
-    if (answer.code !== 0) return null;
-    try {
-      return (
-        JSON.parse(answer.stdout) as (Omit<OpenIssue, 'labels'> & {
-          labels: { name: string }[];
-          state: string;
-        })[]
-      ).map(({ number, title, body, labels, state }) => ({
-        number,
-        title,
-        body,
-        state,
-        labels: labels.map(({ name }) => name),
-      }));
-    } catch {
-      return null;
-    }
-  }
-
   // Once is enough: GitHub refuses a label that exists, which is fine.
   let ensured = false;
   const ensureLabel = () => {
@@ -1188,85 +1164,98 @@ export function healthGitHub(
     openIssues: () => {
       const found = new Map<number, OpenIssue>();
       for (const label of [...project.flakyLabels, project.bugLabel]) {
-        const list = issues([
-          '--state',
-          'open',
-          '--label',
-          label,
-          '--limit',
-          '300',
-        ]);
-        if (!list) return null;
-        for (const issue of list) found.set(issue.number, issue);
+        let listed;
+        try {
+          listed = store.list({ state: 'open', label, limit: 300 });
+        } catch {
+          return null;
+        }
+        for (const task of listed) {
+          const number = Number(task.id);
+          found.set(number, {
+            number,
+            title: task.title,
+            body: task.body ?? '',
+            labels: task.labels,
+          });
+        }
       }
       return [...found.values()];
     },
     addLabels: (issue, labels) => {
       if (labels.includes(project.mainRedLabel)) ensureLabel();
-      return write(
-        'POST',
-        `issues/${issue}/labels`,
-        ...labels.map((label) => `labels[]=${label}`),
-      );
+      try {
+        store.update(String(issue), { addLabels: labels });
+        return true;
+      } catch {
+        return false;
+      }
     },
     removeLabel: (issue, label) => {
-      const answer = read([
-        'api',
-        '-X',
-        'DELETE',
-        `repos/${repo}/issues/${issue}/labels/${encodeURIComponent(label)}`,
-      ]);
-      // A label someone already took off is gone either way.
-      return answer.code === 0 || answer.stderr.includes('HTTP 404');
+      try {
+        store.update(String(issue), { removeLabels: [label] });
+        return true;
+      } catch (error) {
+        // A label someone already took off is gone either way.
+        return error instanceof TaskStoreWriteError && error.notFound;
+      }
     },
     findStanding: () => {
-      const list = issues([
-        '--state',
-        'all',
-        '--label',
-        project.mainRedLabel,
-        '--limit',
-        '100',
-      ]) as (OpenIssue & { state: string })[] | null;
-      if (!list) return undefined;
-      const found = list.find(
-        (issue) =>
-          issue.title === STANDING_TITLE &&
-          issue.body.startsWith(STANDING_MARKER),
+      let listed;
+      try {
+        listed = store.list({
+          state: 'all',
+          label: project.mainRedLabel,
+          limit: 100,
+        });
+      } catch {
+        return undefined;
+      }
+      const found = listed.find(
+        (task) =>
+          task.title === STANDING_TITLE &&
+          (task.body ?? '').startsWith(STANDING_MARKER),
       );
       return found
         ? {
-            number: found.number,
-            open: found.state.toUpperCase() === 'OPEN',
-            body: found.body,
+            number: Number(found.id),
+            open: found.state === 'open',
+            body: found.body ?? '',
           }
         : null;
     },
     createStanding: (body) => {
       ensureLabel();
-      const created = api<{ number: number }>([
-        '-X',
-        'POST',
-        `repos/${repo}/issues`,
-        '-f',
-        `title=${STANDING_TITLE}`,
-        '-f',
-        `body=${body}`,
-        ...[project.mainRedLabel, ...project.standingLabels].flatMap(
-          (label) => ['-f', `labels[]=${label}`],
-        ),
-      ]);
-      return created?.number ?? null;
+      try {
+        const created = store.create({
+          title: STANDING_TITLE,
+          body,
+          labels: [project.mainRedLabel, ...project.standingLabels],
+        });
+        return Number(created.id);
+      } catch {
+        return null;
+      }
     },
-    editStanding: (number, body, open) =>
-      write(
-        'PATCH',
-        `issues/${number}`,
-        `body=${body}`,
-        `state=${open ? 'open' : 'closed'}`,
-      ),
-    comment: (number, body) =>
-      write('POST', `issues/${number}/comments`, `body=${body}`),
+    editStanding: (number, body, open) => {
+      try {
+        store.update(String(number), {
+          body,
+          state: open ? 'open' : 'closed',
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    comment: (number, body) => {
+      try {
+        store.comment(String(number), body);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     runUrl: (id) => `https://github.com/${repo}/actions/runs/${id}`,
   };
 }

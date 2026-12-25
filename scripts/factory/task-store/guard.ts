@@ -31,9 +31,19 @@ function hasControlChar(text: string): boolean {
   return false;
 }
 
+/** Whether a task ID is safe above the store: non-empty, no path segments or option prefixes. */
+export function isSafeTaskId(id: string): boolean {
+  return (
+    typeof id === 'string' &&
+    SAFE_TASK_ID.test(id) &&
+    !id.includes('..') &&
+    id !== '.'
+  );
+}
+
 /** Validate a task ID above the store: non-empty, no path segments or option prefixes. */
 export function assertTaskId(id: string): string {
-  if (!SAFE_TASK_ID.test(id) || id.includes('..'))
+  if (!isSafeTaskId(id))
     throw new Error(`invalid task id: ${JSON.stringify(id)}`);
   return id;
 }
@@ -50,6 +60,8 @@ export function normalizeTaskLabels(
     const label = raw.trim();
     if (
       !label ||
+      label === '.' ||
+      label === '..' ||
       label.length > MAX_LABEL_LENGTH ||
       hasControlChar(label) ||
       label.startsWith('-')
@@ -106,8 +118,20 @@ export function guardedTaskStore(
     target: inner.target,
 
     list(filter) {
-      if (filter.label !== undefined) normalizeTaskLabels([filter.label]);
-      return inner.list(filter);
+      const label =
+        filter.label !== undefined
+          ? normalizeTaskLabels([filter.label])[0]
+          : undefined;
+      return inner.list({
+        ...filter,
+        ...(label !== undefined ? { label } : {}),
+      });
+    },
+
+    search(query, options) {
+      if (typeof query !== 'string' || !query.trim() || hasControlChar(query))
+        throw new Error('invalid task search query');
+      return inner.search(query, options);
     },
 
     listChanges(since, maxPages) {
@@ -115,10 +139,12 @@ export function guardedTaskStore(
     },
 
     get(id) {
+      if (!isSafeTaskId(id)) return undefined;
       return inner.get(id);
     },
 
     inspect(id) {
+      if (!isSafeTaskId(id)) return { kind: 'error', error: 'invalid task id' };
       return inner.inspect(id);
     },
 
@@ -145,6 +171,10 @@ export function guardedTaskStore(
         change.state !== 'closed'
       )
         throw new Error(`invalid task state: ${String(change.state)}`);
+      const title =
+        change.title !== undefined ? change.title.trim() : undefined;
+      if (title !== undefined && !title)
+        throw new Error('task title must not be empty');
       const addLabels = normalizeTaskLabels(change.addLabels);
       const removeLabels = normalizeTaskLabels(change.removeLabels);
       const conflict = addLabels.find((label) => removeLabels.includes(label));
@@ -154,11 +184,11 @@ export function guardedTaskStore(
         );
       assertPublicText(
         inner.target,
-        [change.title, change.body, ...addLabels, ...removeLabels],
+        [title, change.body, ...addLabels, ...removeLabels],
         guard,
       );
       inner.update(id, {
-        ...(change.title !== undefined ? { title: change.title } : {}),
+        ...(title !== undefined ? { title } : {}),
         ...(change.body !== undefined ? { body: change.body } : {}),
         ...(change.state !== undefined ? { state: change.state } : {}),
         ...(addLabels.length ? { addLabels } : {}),
@@ -194,10 +224,12 @@ export function guardedTaskStore(
     },
 
     blockers(task) {
+      assertTaskId(task.id);
       return inner.blockers(task);
     },
 
     subTasks(parent, maxMembers) {
+      if (!isSafeTaskId(parent.id)) return null;
       return inner.subTasks(parent, maxMembers);
     },
 
@@ -213,6 +245,7 @@ export function guardedTaskStore(
     },
 
     getComment(commentId) {
+      if (!isSafeTaskId(commentId)) return undefined;
       return inner.getComment(commentId);
     },
 

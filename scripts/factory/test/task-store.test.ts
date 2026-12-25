@@ -24,6 +24,7 @@ import {
   type TaskBlockers,
   type TaskChange,
   type TaskComment,
+  type TaskFilter,
   type TaskStore,
 } from '../task-store/index.ts';
 
@@ -56,6 +57,8 @@ function memoryStore(
   );
   const commentsByTask = new Map<string, TaskComment[]>();
   const writes: string[] = [];
+  const reads: string[] = [];
+  const filters: TaskFilter[] = [];
   let nextId = Math.max(0, ...initial.map((t) => Number(t.id) || 0)) + 1;
   let nextCommentId = 1;
 
@@ -63,6 +66,7 @@ function memoryStore(
     kind: 'memory',
     target,
     list(filter) {
+      filters.push({ ...filter });
       const state = filter.state ?? 'open';
       return [...tasks.values()]
         .filter((task) => {
@@ -72,14 +76,23 @@ function memoryStore(
         })
         .sort((a, b) => Number(a.id) - Number(b.id));
     },
+    search(query, options) {
+      const state = options?.state ?? 'open';
+      return [...tasks.values()].filter((task) => {
+        if (state !== 'all' && task.state !== state) return false;
+        return `${task.title}\n${task.body ?? ''}`.includes(query);
+      });
+    },
     listChanges(since) {
       return { tasks: [...tasks.values()], nextSince: since, complete: true };
     },
     get(id) {
+      reads.push(`get:${id}`);
       const found = tasks.get(id);
       return found ? structuredClone(found) : undefined;
     },
     inspect(id) {
+      reads.push(`inspect:${id}`);
       const found = tasks.get(id);
       if (!found) return { kind: 'not_found' };
       return { kind: found.state, body: found.body };
@@ -134,9 +147,11 @@ function memoryStore(
       return [];
     },
     blockers(task) {
+      reads.push(`blockers:${task.id}`);
       return blockerMap[task.id] ?? { ids: [], completed: new Map() };
     },
     subTasks(parent) {
+      reads.push(`subTasks:${parent.id}`);
       return [...tasks.values()].filter((task) => task.parentId === parent.id);
     },
     detachSubTask(parentId, childId) {
@@ -149,6 +164,7 @@ function memoryStore(
       return commentsByTask.get(id) ?? [];
     },
     getComment(commentId) {
+      reads.push(`getComment:${commentId}`);
       for (const list of commentsByTask.values()) {
         const found = list.find((c) => String(c.id) === commentId);
         if (found) return found;
@@ -162,7 +178,7 @@ function memoryStore(
     },
   };
 
-  return { raw, writes, tasks, commentsByTask };
+  return { raw, writes, reads, filters, tasks, commentsByTask };
 }
 
 describe('rules above the TaskStore interface (public text guard and label rules)', () => {
@@ -233,7 +249,7 @@ describe('rules above the TaskStore interface (public text guard and label rules
     expect(mem.writes).toEqual([`create:Fix ${NAME} checkout`, 'comment:1']);
   });
 
-  test('label and ID rules normalize, deduplicate and refuse malformed inputs above the store', () => {
+  test('label, title, filter and ID rules normalize, deduplicate and reject malformed inputs above the store', () => {
     const mem = memoryStore(
       'acme/shop',
       [
@@ -267,22 +283,66 @@ describe('rules above the TaskStore interface (public text guard and label rules
     expect(created.title).toBe('Task with messy labels');
     expect(created.labels).toEqual(['role:backend', 'wave:factory']);
 
+    // `list(filter)` forwards the trimmed label to the underlying store.
+    store.list({ state: 'open', label: '  role:backend  ' });
+    expect(mem.filters.at(-1)?.label).toBe('role:backend');
+
+    // `update` trims valid titles and rejects whitespace-only titles.
+    store.update('7', { title: '  Renamed work  ' });
+    expect(mem.tasks.get('7')?.title).toBe('Renamed work');
+    expect(() => store.update('7', { title: '   ' })).toThrow(/title/);
+
     expect(() => store.create({ title: '   ', body: 'Empty title' })).toThrow(
       /title/,
     );
-    expect(() =>
-      store.create({ title: 'Bad label', body: '', labels: ['--repo'] }),
-    ).toThrow(/invalid task label/);
-    expect(() =>
-      store.create({ title: 'Bad label', body: '', labels: ['line\nbreak'] }),
-    ).toThrow(/invalid task label/);
+    // `.` and `..` labels are refused so label URLs can never traverse paths.
+    for (const badLabel of ['--repo', 'line\nbreak', '.', '..', '  ..  '])
+      expect(() =>
+        store.create({ title: 'Bad label', body: '', labels: [badLabel] }),
+      ).toThrow(/invalid task label/);
+    expect(() => store.update('7', { removeLabels: ['..'] })).toThrow(
+      /invalid task label/,
+    );
     expect(() =>
       store.update('7', { addLabels: ['blocked'], removeLabels: ['blocked'] }),
     ).toThrow(/both add and remove/);
+
+    // Write and read methods refuse unsafe IDs above the seam without calling `inner`.
     expect(() => store.comment('../9', 'hi')).toThrow(/invalid task id/);
     expect(() => store.update('-1', { state: 'open' })).toThrow(
       /invalid task id/,
     );
+    mem.reads.length = 0;
+    expect(store.get('../9')).toBeUndefined();
+    expect(store.get('..')).toBeUndefined();
+    expect(store.inspect('../9')).toMatchObject({ kind: 'error' });
+    expect(store.getComment('../9')).toBeUndefined();
+    expect(
+      store.subTasks(
+        {
+          id: '../9',
+          title: 'Bad',
+          body: null,
+          state: 'open',
+          stateReason: null,
+          labels: [],
+          parentId: null,
+        },
+        5,
+      ),
+    ).toBeNull();
+    expect(() =>
+      store.blockers({
+        id: '../9',
+        title: 'Bad',
+        body: null,
+        state: 'open',
+        stateReason: null,
+        labels: [],
+        parentId: null,
+      }),
+    ).toThrow(/invalid task id/);
+    expect(mem.reads).toEqual([]);
 
     // Dependencies combine body `Depends on:` lines and store blockers above the store.
     expect(store.dependencies('7')).toEqual(['2', '3', '4']);
@@ -360,6 +420,7 @@ describe('GitHubTaskStore implementation', () => {
     });
     store.comment('42', 'A note.');
     store.close('42', 'completed', 'Done.');
+    store.close('42', 'not_planned', 'Superseded.');
     store.close('42', 'not_planned');
     expect(store.detachSubTask('40', '42')).toBe(true);
     expect(store.closedBy({ repo, number: 7, head: 'a'.repeat(40) })).toEqual([
@@ -437,6 +498,18 @@ describe('GitHubTaskStore implementation', () => {
       ],
       [
         'gh',
+        'issue',
+        'close',
+        '42',
+        '--repo',
+        repo,
+        '--reason',
+        'not planned',
+        '--comment',
+        'Superseded.',
+      ],
+      [
+        'gh',
         'api',
         '--method',
         'PATCH',
@@ -469,6 +542,31 @@ describe('GitHubTaskStore implementation', () => {
         'number=7',
       ],
     ]);
+  });
+
+  test('comments fail closed when id or author_association is missing', () => {
+    const missingAssoc = createGitHubTaskStore(
+      () => ok([{ id: 1, body: 'hi', created_at: '2026-12-24T00:00:00Z' }]),
+      repo,
+    );
+    expect(() => missingAssoc.comments('42', { perPage: 1, page: 1 })).toThrow(
+      'invalid issue comments',
+    );
+
+    const missingId = createGitHubTaskStore(
+      () =>
+        ok([
+          {
+            body: 'hi',
+            author_association: 'OWNER',
+            created_at: '2026-12-24T00:00:00Z',
+          },
+        ]),
+      repo,
+    );
+    expect(() => missingId.comments('42', { perPage: 1, page: 1 })).toThrow(
+      'invalid issue comments',
+    );
   });
 
   test('inspect distinguishes open, closed, not_found, pull_request and error', () => {
@@ -504,7 +602,7 @@ describe('GitHubTaskStore implementation', () => {
     expect(store.inspect('5')).toMatchObject({ kind: 'error' });
   });
 
-  test('list enforces limit without throwing and rejects invalid repository names', () => {
+  test('list validates filter fields, enforces limit, fails closed on maxPages exhaustion, and rejects invalid repos', () => {
     for (const bad of ['--bad', '../other', 'owner/..', 'a/b/c'])
       expect(() => createGitHubTaskStore(() => ok([]), bad)).toThrow(
         /invalid GitHub repository/,
@@ -532,6 +630,64 @@ describe('GitHubTaskStore implementation', () => {
     expect(
       store.list({ state: 'open', label: 'flaky', limit: 101 }),
     ).toHaveLength(101);
+
+    // Exhausting maxPages with a full last page and fewer than `limit` tasks throws (fails closed).
+    expect(() =>
+      store.list({ state: 'open', label: 'flaky', limit: 101, maxPages: 1 }),
+    ).toThrow(/did not fit in 1 REST pages/);
+
+    // Invalid query filter values are rejected before URL interpolation.
+    expect(() => store.list({ state: 'open&per_page=1' as 'open' })).toThrow(
+      /invalid state filter/,
+    );
+    expect(() => store.list({ sort: 'created&x=1' as 'created' })).toThrow(
+      /invalid sort filter/,
+    );
+    expect(() => store.list({ direction: 'asc&x=1' as 'asc' })).toThrow(
+      /invalid direction filter/,
+    );
+  });
+
+  test('search reads matching tasks and fails closed on errors or malformed JSON', () => {
+    const store = createGitHubTaskStore(
+      () =>
+        ok({
+          items: [
+            {
+              number: 77,
+              title: 'Spec flake',
+              body: null,
+              labels: [{ name: 'flaky' }],
+            },
+            { number: 78, title: 'PR', pull_request: {}, labels: [] },
+            { number: -1, title: 'Bad', labels: [] },
+          ],
+        }),
+      repo,
+    );
+    expect(store.search('in:title,body "spec.ts"')).toEqual([
+      {
+        id: '77',
+        title: 'Spec flake',
+        body: null,
+        state: 'open',
+        stateReason: null,
+        labels: ['flaky'],
+        parentId: null,
+      },
+    ]);
+    expect(() =>
+      createGitHubTaskStore(
+        () => ({ code: 1, stdout: '', stderr: 'HTTP 403' }),
+        repo,
+      ).search('spec.ts'),
+    ).toThrow(/issue search failed/);
+    expect(() =>
+      createGitHubTaskStore(
+        () => ({ code: 0, stdout: '<html>bad</html>', stderr: '' }),
+        repo,
+      ).search('spec.ts'),
+    ).toThrow(/invalid JSON/);
   });
 });
 
