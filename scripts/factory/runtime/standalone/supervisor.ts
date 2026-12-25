@@ -42,6 +42,7 @@ import {
   type SessionStore,
   type TurnOutcome,
 } from './store.ts';
+import { addTokens, costGrowth, turnTokens } from './usage.ts';
 import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
 
 /**
@@ -478,13 +479,21 @@ export class Supervisor {
     // A CLI that reports its turn's tokens gives the turn's own cost. Claude
     // Code reports its session's total; a turn costs what the total grew by
     // since the last result, which also counts a stopped turn's cost (it has no
-    // result of its own). A total that went down started again: all of it is new.
+    // result of its own). A total that went down started again: all of it is
+    // new, unless it is the same total in different last digits (costGrowth).
     const before = record.providerCostUsd ?? 0;
     const total =
       reading.turnCostUsd === undefined ? result?.sessionCostUsd : undefined;
     const costUsd =
       reading.turnCostUsd ??
-      (total === undefined ? 0 : total >= before ? total - before : total);
+      (total === undefined ? 0 : costGrowth(before, total));
+    // The tokens by billing class, counted the same way, per model.
+    const models = result?.modelUsage;
+    const tokens = models ? turnTokens(record.providerUsage, models) : {};
+    // A turn the provider refused at the usage limit, by its own word; a turn
+    // that still completed (on overage) is no limit, as Paseo reads limits
+    // only from failed sessions.
+    const limit = outcome === 'failed' ? reading.quota?.rejected : undefined;
 
     let error: string | undefined;
     let handedBack = 0;
@@ -543,14 +552,22 @@ export class Supervisor {
       this.store.log(record.id, `assistant: ${text}`);
     this.store.log(
       record.id,
-      `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${error ? `: ${error}` : ''}`,
+      `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${limit ? `, at the usage limit${limit.resetsAt ? ` until ${limit.resetsAt}` : ''}` : ''}${error ? `: ${error}` : ''}`,
     );
     const endedAt = this.now().toISOString();
+    const day = endedAt.slice(0, 10);
+    const quota = reading.quota && {
+      observedAt: reading.quota.observedAt ?? endedAt,
+      windows: reading.quota.windows,
+    };
     const ended = this.store.update(record.id, (current) => {
       if (current.turn?.n !== turn.n) return current;
       const rest = { ...current };
       delete rest.turn;
       const failed = outcome === 'failed' || outcome === 'timed-out' || !!error;
+      const newerQuota =
+        quota?.windows.length &&
+        (!current.quota || current.quota.observedAt <= quota.observedAt);
       return {
         ...rest,
         provider: forgotten
@@ -558,12 +575,27 @@ export class Supervisor {
           : providerAfter(current.provider, reading),
         costUsd: current.costUsd + costUsd,
         ...(total === undefined ? {} : { providerCostUsd: total }),
+        // A model a result leaves out keeps its totals, so its next turn
+        // counts from them and not from zero.
+        ...(models
+          ? { providerUsage: { ...current.providerUsage, ...models } }
+          : {}),
+        ...(Object.keys(tokens).length
+          ? {
+              tokens: {
+                ...current.tokens,
+                [day]: addTokens(current.tokens?.[day], tokens),
+              },
+            }
+          : {}),
+        ...(newerQuota ? { quota } : {}),
         lastTurn: {
           n: turn.n,
           outcome,
           endedAt,
           costUsd,
           ...(error ? { error } : {}),
+          ...(limit ? { limit } : {}),
         },
         lastActivityAt: endedAt,
         ...(current.status === 'archived'

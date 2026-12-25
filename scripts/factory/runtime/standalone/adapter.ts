@@ -6,6 +6,7 @@
 import type { Runner } from '../../runner.ts';
 import { RuntimeError, type SessionEntrySpec } from '../runtime.ts';
 import type { RoleConfig } from './roles.ts';
+import type { ModelTotals, QuotaReading } from './usage.ts';
 
 export interface TurnInput {
   /**
@@ -37,6 +38,12 @@ export interface TurnResult {
    * a stopped one's included. Absent for a CLI that reports its turn's tokens.
    */
   sessionCostUsd?: number;
+  /**
+   * The provider session's tokens so far by model, by billing class, for a
+   * CLI that reports them (Claude Code's `modelUsage`): like the session's
+   * cost, they count every earlier turn after a resume.
+   */
+  modelUsage?: Record<string, ModelTotals>;
   subtype?: string;
   text?: string;
   errors: string[];
@@ -58,6 +65,8 @@ export interface TurnReading {
   turnCostUsd?: number;
   /** The assistant's text, in order. */
   texts: string[];
+  /** The turn's last quota reading, when the CLI gave one (Claude Code's `rate_limit_event`). */
+  quota?: QuotaReading;
 }
 
 export interface Availability {
