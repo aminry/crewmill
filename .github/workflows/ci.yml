@@ -93,6 +93,10 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm typecheck
+      # A goal's design plan ends with a crewmill-tasks block (README, "Goal
+      # mode"); a plan written before goal mode has none and passes.
+      - name: Check the task blocks of design plans
+        run: node scripts/factory/goal/check-plan.ts --if-present docs/plans/*.md
       - run: pnpm test
       - &report-slot-use
         name: Report factory slot resource use
