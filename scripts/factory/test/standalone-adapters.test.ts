@@ -1024,28 +1024,43 @@ describe('the supervisor with a role these CLIs cannot serve', () => {
     // and so is the thread it named, which Codex never wrote.
     const turn = t.store.read(id).turn!;
     const tool = Number(readFileSync(join(t.state, 'tool'), 'utf8'));
-    for (const pid of [-turn.pid, tool])
+    const kill = (pid: number) => {
       try {
         process.kill(pid, 'SIGKILL');
       } catch {
         // Gone already.
       }
-    await until(supervisor, () => !alive(turn.pid));
-    for (const name of readdirSync(t.state))
-      if (name !== 'tool') rmSync(join(t.state, name));
-    // The lost turn handed its message back once; the resume of the thread
-    // its output named is lost too, and the session is held with it kept.
-    await until(supervisor, () => !!t.store.read(id).held);
-    const calls = t.readCalls();
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.args.slice(0, 2)).toEqual(['exec', 'resume']);
-    expect(t.store.read(id)).toMatchObject({
-      provider: { sessionId: '', started: false },
-      held: expect.stringMatching(/has no record of its session/),
-    });
-    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
-      'SLEEP on it',
-    ]);
+    };
+    const started = [turn.pid];
+    try {
+      kill(-turn.pid);
+      kill(tool);
+      // No tick until the thread is gone too: a tick that saw the CLI gone
+      // would start the resume at once, and it would find the thread.
+      for (const name of readdirSync(t.state))
+        if (name !== 'tool') rmSync(join(t.state, name));
+      // The lost turn handed its message back once; the resume of the thread
+      // its output named is lost too, and the session is held with it kept.
+      await until(supervisor, () => {
+        const pid = t.store.read(id).turn?.pid;
+        if (pid && !started.includes(pid)) started.push(pid);
+        return !!t.store.read(id).held;
+      });
+      const calls = t.readCalls();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.args.slice(0, 2)).toEqual(['exec', 'resume']);
+      expect(t.store.read(id)).toMatchObject({
+        provider: { sessionId: '', started: false },
+        held: expect.stringMatching(/has no record of its session/),
+      });
+      expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+        'SLEEP on it',
+      ]);
+    } finally {
+      // Ours to end if an assertion failed with a turn still running.
+      for (const pid of started) kill(-pid);
+      kill(Number(readFileSync(join(t.state, 'tool'), 'utf8')));
+    }
   });
 
   test('a turn whose pid now runs another program is ended from its output, and nothing is signalled', async () => {
