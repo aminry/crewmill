@@ -17,7 +17,10 @@ import {
   parsePullRef,
   type DesignCheckDeps,
 } from '../goal/goal.ts';
-import { checkPlan } from '../goal/plan.ts';
+import { checkPlan, MAX_PLAN } from '../goal/plan.ts';
+
+const clipped = (text: string) =>
+  text.length <= 140 ? text : `${text.slice(0, 137)}...`;
 import type { PublicTextGuard } from '../public-text.ts';
 import type { Runner } from '../runner.ts';
 import { taskStore } from '../task-store/index.ts';
@@ -64,6 +67,9 @@ function github() {
     removed: [] as string[],
     statuses: [] as Record<string, string>[],
     statusFails: false,
+    /** The head a later read of the pull request sees: a push while it was read. */
+    movedTo: null as string | null,
+    pullReads: 0,
     calls: [] as string[][],
   };
   const run: Runner = (command, args) => {
@@ -105,7 +111,14 @@ function github() {
       const found = world.issues.get(Number(issue[1]));
       return found ? ok(found) : failed('HTTP 404: Not Found');
     }
-    if (endpoint === `repos/${REPO}/pulls/7`) return ok(world.pull);
+    if (endpoint === `repos/${REPO}/pulls/7`) {
+      world.pullReads += 1;
+      return ok(
+        world.pullReads > 1 && world.movedTo
+          ? { ...world.pull, head: { sha: world.movedTo } }
+          : world.pull,
+      );
+    }
     if (endpoint === `repos/${REPO}/pulls/7/files?per_page=100`) {
       expect(args).toContain('--paginate');
       return ok(
@@ -270,10 +283,18 @@ describe('crewmill goal', () => {
     expect(openGoal(deps, ' \n\t\n')).toBe(1);
     expect(openGoal(deps, 'x'.repeat(20_001))).toBe(1);
     expect(openGoal(deps, 'ring \u0007 the bell')).toBe(1);
+    // C1 controls (U+009B is a terminal's CSI) and Unicode line breaks too,
+    // as the task block's text and printable() refuse them.
+    expect(openGoal(deps, 'clear \u009b2J the screen')).toBe(1);
+    expect(openGoal(deps, 'one\u2028line')).toBe(1);
+    expect(openGoal(deps, 'one\u2029paragraph')).toBe(1);
     expect(world.calls).toEqual([]);
     expect(out).toEqual([
       'crewmill goal: the outcome is empty',
       'crewmill goal: the outcome has 20001 characters; a goal holds at most 20000',
+      'crewmill goal: the outcome holds a control character',
+      'crewmill goal: the outcome holds a control character',
+      'crewmill goal: the outcome holds a control character',
       'crewmill goal: the outcome holds a control character',
     ]);
   });
@@ -487,6 +508,57 @@ describe('crewmill goal check', () => {
       expect.objectContaining({ state: 'failure', description }),
     ]);
     expect(out).toContain(`  ${description}`);
+  });
+
+  test('an oversized plan counts as a plan and fails with its size', () => {
+    const big = `${PLAN}${' '.repeat(MAX_PLAN)}`;
+    const alone = design();
+    alone.world.files.set('docs/plans/settings-page.md', big);
+    expect(checkDesignPull(alone.deps, REPO, 7)).toBe(1);
+    expect(alone.world.statuses).toEqual([
+      expect.objectContaining({
+        state: 'failure',
+        description: `line 1: the plan has ${big.length} characters; a plan holds at most ${MAX_PLAN}`,
+      }),
+    ]);
+    // Beside a valid plan it is a second plan, never a pass for the first.
+    const beside = design();
+    beside.world.files.set('docs/plans/notes.md', big);
+    expect(checkDesignPull(beside.deps, REPO, 7)).toBe(1);
+    expect(beside.world.statuses[0]!.description).toBe(
+      clipped(
+        '2 plans carry a crewmill-tasks block (docs/plans/settings-page.md, docs/plans/notes.md): a design pull request has one',
+      ),
+    );
+  });
+
+  test('a pull request that moved while it was read posts nothing', () => {
+    const { world, out, deps } = design();
+    world.movedTo = 'd'.repeat(40);
+    expect(checkDesignPull(deps, REPO, 7)).toBe(1);
+    expect(world.statuses).toEqual([]);
+    expect(out).toEqual([
+      `crewmill goal check: ${REPO}#7 moved from cccccccc while it was read; run the check again`,
+    ]);
+  });
+
+  test('a body naming more than 10 issues fails, and reads only 10', () => {
+    const { world, deps } = design();
+    world.pull.body = Array.from(
+      { length: 12 },
+      (_, at) => `Refs: issue ${at + 30}`,
+    ).join('\n');
+    expect(checkDesignPull(deps, REPO, 7)).toBe(1);
+    expect(world.statuses[0]!.description).toBe(
+      clipped(
+        'the body names 12 issues on Refs lines; a design pull request names its goal and at most 10 in all',
+      ),
+    );
+    expect(
+      world.calls.filter((args) =>
+        /^repos\/acme\/shop\/issues\/\d+$/.test(args[1] ?? ''),
+      ),
+    ).toHaveLength(10);
   });
 
   test('--dry-run prints the status it would post and posts none', () => {

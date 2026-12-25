@@ -28,6 +28,8 @@ export const MAX_OUTCOME = 20_000;
 const MAX_TITLE = 100;
 /** How many open goals a run reads to find the one its outcome already opened. */
 const OPEN_GOALS_READ = 500;
+/** The most issues a design pull request's body may name on `Refs:` lines, each one read. */
+const MAX_REFS = 10;
 /** A commit status description's limit. */
 const MAX_DESCRIPTION = 140;
 
@@ -47,7 +49,7 @@ export function outcomeProblem(outcome: string): string | null {
   if (outcome.length > MAX_OUTCOME)
     return `the outcome has ${outcome.length} characters; a goal holds at most ${MAX_OUTCOME}`;
   // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(outcome))
+  if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(outcome))
     return 'the outcome holds a control character';
   return null;
 }
@@ -292,7 +294,12 @@ export function readDesign(
 
   const goals: string[] = [];
   const unread: number[] = [];
-  for (const id of [...partialIssues(pull.body)].sort((a, b) => a - b)) {
+  const named = [...partialIssues(pull.body)].sort((a, b) => a - b);
+  if (named.length > MAX_REFS)
+    result.problems.push(
+      `the body names ${named.length} issues on Refs lines; a design pull request names its goal and at most ${MAX_REFS} in all`,
+    );
+  for (const id of named.slice(0, MAX_REFS)) {
     const task = deps.store.get(String(id));
     if (!task) unread.push(id);
     else if (task.labels.includes(GOAL_LABEL)) {
@@ -335,9 +342,20 @@ export function readDesign(
       throw new Error(
         `${path} could not be read at ${head.slice(0, 8)}: ${read.stderr.trim().split('\n')[0] ?? ''}`,
       );
+    // A plan too large to read may hold a block, so it counts as one.
     const check = checkPlan(read.stdout);
-    if (check.block) plans.push({ path, text: read.stdout });
+    if (check.block || check.oversized) plans.push({ path, text: read.stdout });
   }
+  // The files were listed from the pull request as it is now: a push since the
+  // head was read could have listed another head's plans.
+  const again = json<RestPull>(deps.run, 'gh', [
+    'api',
+    `repos/${repo}/pulls/${number}`,
+  ]);
+  if (again.head?.sha !== head)
+    throw new Error(
+      `${repo}#${number} moved from ${head.slice(0, 8)} while it was read; run the check again`,
+    );
   if (plans.length > 1)
     result.problems.push(
       `${plans.length} plans carry a ${TASK_FENCE} block (${plans.map((one) => one.path).join(', ')}): a design pull request has one`,

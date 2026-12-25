@@ -277,6 +277,7 @@ describe('the task block', () => {
           message: `the plan has ${plan().length + MAX_PLAN} characters; a plan holds at most ${MAX_PLAN}`,
         },
       ],
+      oversized: true,
     });
   });
 
@@ -422,6 +423,24 @@ describe('check-plan.ts, the CI check', () => {
       '1 plan with no crewmill-tasks block skipped',
     ]);
     expect(checkPlanFiles([none], () => {}, false)).toBe(1);
+  });
+
+  test('--if-present fails an oversized plan, which may hold a block', () => {
+    const { good } = files();
+    const big = join(testTempDir('goal-plan-big-'), 'big.md');
+    writeFileSync(big, `# No block shown\n${' '.repeat(MAX_PLAN)}`);
+    const out: string[] = [];
+    expect(
+      checkPlanFiles(
+        ['--if-present', good, big],
+        (one) => out.push(one),
+        false,
+      ),
+    ).toBe(1);
+    expect(out).toEqual([
+      `${good}: 2 tasks, valid`,
+      `${big}:1: the plan has ${MAX_PLAN + 17} characters; a plan holds at most ${MAX_PLAN}`,
+    ]);
   });
 
   test('--roles checks each role', () => {

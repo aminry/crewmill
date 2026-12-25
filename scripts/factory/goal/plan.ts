@@ -62,6 +62,8 @@ export interface PlanCheck {
   /** The tasks, only when the block has no error. */
   tasks: PlanTask[];
   errors: PlanError[];
+  /** Set when the plan is over MAX_PLAN and was not read: it may hold a block. */
+  oversized?: true;
 }
 
 export interface PlanCheckOptions {
@@ -204,6 +206,7 @@ export function checkPlan(
           message: `the plan has ${markdown.length} characters; a plan holds at most ${MAX_PLAN}`,
         },
       ],
+      oversized: true,
     };
   const lines = markdown.split(/\r?\n/);
   const blocks = fences(lines).filter((fence) => fence.info === TASK_FENCE);

@@ -46,7 +46,8 @@ export function checkPlanFiles(
       continue;
     }
     const result = checkPlan(text, roles ? { roles } : {});
-    if (!result.block && ifPresent) {
+    // An oversized plan was not read, so it may hold a block: it fails.
+    if (!result.block && !result.oversized && ifPresent) {
       skipped += 1;
       continue;
     }

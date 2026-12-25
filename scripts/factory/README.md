@@ -791,7 +791,7 @@ Approving a goal and filing its tasks (`crewmill goal approve` and `crewmill goa
 The issue holds the outcome, how the goal is planned and the task block's format.
 It has no role label, so the dispatcher never starts a builder on it.
 Its body starts with a marker made from the outcome, so a second run for the same outcome finds the open goal and tells the lead again instead of opening another; a run that opened the goal but could not tell the lead exits 1 and is run again.
-Only the owner's shell or the roster's current lead session opens a goal; another session is refused and sends the outcome to the lead instead.
+Only the owner's shell or the roster's current lead session opens a goal; another session is refused and is told to send the outcome to the lead.
 From the lead's own session it opens the goal and sends nothing.
 
 The lead writes the plan as `docs/plans/<slug>.md`, with `Refs: issue <goal>` in the design pull request's body, and ends the plan with one task block:
@@ -823,6 +823,7 @@ A plan over 256 KiB is not read, and a message that quotes the plan writes each 
 
 `crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
 It posts the `Crewmill goal plan` commit status on that head.
+A plan too large to read counts as a plan and fails, a body may name at most 10 issues on `Refs:` lines, and a pull request whose head moved while it was read gets no status and is checked again.
 A plan with an error fails it, with the first error's line in the description and a link to that line, and prints every error as `<file>:<line>: <message>`.
 A valid plan passes it with the estimated cost: the task count times the median finished task's cost from `task-costs.json`, or `cost unknown` while fewer than `task.costSamples` finished tasks have a known cost.
 The lead runs it after each push, since a status belongs to one head; `--dry-run` prints the status without posting it, and `crewmill goal check <plan.md>` checks a local file and posts nothing.
