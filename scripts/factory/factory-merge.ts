@@ -2050,7 +2050,8 @@ export function factoryMerge(deps: MergeDeps): {
           continue;
         }
         if (live.kind === 'queued' || live.kind === 'checking') {
-          if (live.kind === 'queued' && live.acked && !entry.acked) {
+          const confirmed = live.kind === 'checking' || live.acked === true;
+          if (confirmed && !entry.acked) {
             entry.acked = true;
             delete entry.retryDue;
             save();
@@ -2807,6 +2808,7 @@ export function factoryMerge(deps: MergeDeps): {
       if (
         baseRefusal &&
         !refused.length &&
+        activeEngine.updateBranch &&
         change.status === 'diverged' &&
         Number.isSafeInteger(change.behind_by) &&
         change.behind_by! > 0 &&
@@ -3004,17 +3006,32 @@ export function factoryMerge(deps: MergeDeps): {
           delete pendingNotices[`${kind}:${number}:${head}`];
         save();
         const admitted = activeEngine.admit(pullRefOf(reread), head);
-        if (admitted.kind === 'failed') {
+        if (admitted.kind !== 'queued') {
           if (prior) queue[number] = prior;
           else delete queue[number];
           save();
-          failTell(
-            number,
-            `${at}: not queued, GitHub did not confirm the queue command: ${admitted.error}`,
-          );
+          if (admitted.kind === 'moved') {
+            delete refusals[number];
+            tell(number, `${at}: not queued, ${admitted.reason}`);
+          } else if (admitted.kind === 'landed') {
+            delete refusals[number];
+            merged = number;
+            alerts[`closed:${number}`] = now.toISOString();
+            tell(number, `${at}: merged (${why})`);
+            if (landingRules) {
+              followups[number] ??= {};
+              save();
+              settle(String(number), followups[number]!, true);
+            }
+          } else {
+            failTell(
+              number,
+              `${at}: not queued, GitHub did not confirm the queue command: ${admitted.error}`,
+            );
+          }
           continue;
         }
-        if (admitted.kind === 'queued' && admitted.commentId !== undefined)
+        if (admitted.commentId !== undefined)
           queue[number].comment = admitted.commentId;
         delete refusals[number];
         save();
@@ -3044,6 +3061,13 @@ export function factoryMerge(deps: MergeDeps): {
       if (admitted.kind === 'moved') {
         delete refusals[number];
         tell(number, `${at}: not merged, ${admitted.reason}`);
+        continue;
+      }
+      if (admitted.kind === 'queued') {
+        failTell(
+          number,
+          `${at}: not merged, engine returned queued while direct-merging`,
+        );
         continue;
       }
       if (admitted.kind === 'failed') {
@@ -3161,7 +3185,9 @@ export function factoryMerge(deps: MergeDeps): {
               : undefined;
           return current !== undefined;
         };
-        const update = activeEngine.updateBranch!({
+        const updateBranch = activeEngine.updateBranch;
+        if (!updateBranch) continue;
+        const update = updateBranch({
           scratch: deps.scratch ?? process.env.FACTORY_SCRATCH,
           base,
           branch,

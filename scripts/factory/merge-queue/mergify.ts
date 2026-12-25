@@ -10,6 +10,8 @@ import {
   firstLine,
   noOpRunner,
   plainReason,
+  validateEngineTarget,
+  validEngineRepo,
   type AdmitResult,
   type DequeueResult,
   type DraftRef,
@@ -247,6 +249,7 @@ export const queueNotices: QueueNotices = {
 };
 
 function matchesBot(author: string, bot: string): boolean {
+  if (!bot) return false;
   if (author === bot) return true;
   if (bot.endsWith('[bot]') && author === `app/${bot.slice(0, -5)}`)
     return true;
@@ -333,9 +336,18 @@ export function createMergifyEngine(
   const { config } = options;
   const checks = [...options.requiredChecks];
 
-  const postCommand = (pull: PullRef, command: string): AdmitResult => {
-    const targetRepo = pull.repo || options.repo;
-    const posted = postComment(run, targetRepo, pull.number, command);
+  const postCommand = (
+    pull: PullRef,
+    command: string,
+    head?: string,
+  ): AdmitResult => {
+    const invalid = validateEngineTarget(
+      options.repo,
+      pull,
+      head !== undefined ? { head } : undefined,
+    );
+    if (invalid) return { kind: 'failed', error: invalid };
+    const posted = postComment(run, options.repo, pull.number, command);
     if ('error' in posted) return { kind: 'failed', error: posted.error };
     return {
       kind: 'queued',
@@ -353,17 +365,27 @@ export function createMergifyEngine(
     branchPrefix: config.branchPrefix,
     notices: queueNotices,
 
-    admit(pull: PullRef): AdmitResult {
-      return postCommand(pull, QUEUE_COMMAND);
+    admit(pull: PullRef, head: string): AdmitResult {
+      return postCommand(pull, QUEUE_COMMAND, head);
     },
 
     requeue(pull: PullRef): AdmitResult {
-      return postCommand(pull, REQUEUE_COMMAND);
+      return postCommand(pull, REQUEUE_COMMAND, pull.head);
     },
 
     dequeue(pull: PullRef): DequeueResult {
-      const targetRepo = pull.repo || options.repo;
-      const posted = postComment(run, targetRepo, pull.number, DEQUEUE_COMMAND);
+      const invalid = validateEngineTarget(
+        options.repo,
+        pull,
+        pull.head !== undefined ? { head: pull.head } : undefined,
+      );
+      if (invalid) return { ok: false, error: invalid };
+      const posted = postComment(
+        run,
+        options.repo,
+        pull.number,
+        DEQUEUE_COMMAND,
+      );
       if ('error' in posted) return { ok: false, error: posted.error };
       return { ok: true, commentId: posted.id };
     },
@@ -372,7 +394,7 @@ export function createMergifyEngine(
       if (pull.merged === true) {
         return {
           kind: 'landed',
-          byEngine: pull.mergedBy === config.bot,
+          byEngine: Boolean(config.bot) && pull.mergedBy === config.bot,
           head: pull.head,
           sha: pull.mergeCommitSha,
           mergedBy: pull.mergedBy,
@@ -391,18 +413,25 @@ export function createMergifyEngine(
         return { kind: 'absent' };
       }
 
-      const targetRepo = pull.repo || options.repo;
-      const since = statusOptions.since ?? 0;
+      const invalid = validateEngineTarget(options.repo, pull);
+      if (invalid) return { kind: 'unreadable', error: invalid };
+      const since = statusOptions.since;
+      if (typeof since !== 'number' || !Number.isFinite(since))
+        return {
+          kind: 'unreadable',
+          error: 'missing or invalid admission timestamp',
+        };
       let acked = Boolean(statusOptions.acked);
 
       if (!acked) {
         const events = readPaginated<QueueEvent>(
           run,
-          targetRepo,
+          options.repo,
           `issues/${pull.number}/events?per_page=100`,
         );
         if (!events.ok) return { kind: 'unreadable', error: events.error };
         if (
+          Boolean(config.bot) &&
           events.data
             .flat()
             .some(
@@ -421,17 +450,19 @@ export function createMergifyEngine(
 
       const comments = readPaginated<BotComment>(
         run,
-        targetRepo,
+        options.repo,
         `issues/${pull.number}/comments?since=${new Date(since - 60_000).toISOString()}&per_page=100`,
       );
       if (!comments.ok)
         return { kind: 'unreadable', error: comments.error, acked };
-      const reply = botReply(
-        comments.data.flat(),
-        config.bot,
-        since,
-        statusOptions.afterCommentId,
-      );
+      const reply = config.bot
+        ? botReply(
+            comments.data.flat(),
+            config.bot,
+            since,
+            statusOptions.afterCommentId,
+          )
+        : ({ kind: 'silent' } as const);
       if (reply.kind === 'dequeued')
         return { kind: 'left', reason: reply.reason };
       return { kind: 'absent', acked };
@@ -439,6 +470,7 @@ export function createMergifyEngine(
 
     isDraft(ref: DraftRef): boolean {
       if (
+        !config.branchPrefix ||
         typeof ref.branch !== 'string' ||
         !ref.branch.startsWith(config.branchPrefix)
       )
@@ -455,6 +487,8 @@ export function createMergifyEngine(
     },
 
     freeze(on: boolean): FreezeResult {
+      if (!validEngineRepo(options.repo))
+        return { ok: false, error: 'engine repository name is invalid' };
       if (!config.freezeVariable)
         return {
           ok: false,

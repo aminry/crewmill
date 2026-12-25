@@ -530,7 +530,7 @@ function queueReply(
       comment.user?.login === login &&
       positiveId(comment.id) &&
       comment.id > request.id &&
-      engine.parseCommand?.(comment.body ?? '') !== null,
+      Boolean(engine.parseCommand?.(comment.body ?? '')),
   );
   if (overridden) return 'superseded';
   return replied || acknowledged(run, request) ? 'acknowledged' : 'unanswered';

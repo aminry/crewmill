@@ -10,6 +10,7 @@ import {
   noOpRunner,
   plainReason,
   serverError,
+  validateEngineTarget,
   type AdmitOptions,
   type AdmitResult,
   type EngineBranchUpdateOptions,
@@ -85,7 +86,15 @@ export function createNoneEngine(options: NoneEngineOptions): MergeQueueEngine {
       head: string,
       admitOptions?: AdmitOptions,
     ): AdmitResult {
-      const targetRepo = pull.repo || options.repo;
+      const invalid = validateEngineTarget(options.repo, pull, { head });
+      if (invalid) {
+        return {
+          kind: 'failed',
+          error: invalid,
+          serverError: false,
+          tries: 0,
+        };
+      }
       const maxTries = admitOptions?.maxTries ?? MERGE_TRIES;
       const retryWaitMs = admitOptions?.retryWaitMs ?? MERGE_RETRY_WAIT_MS;
       const wait = admitOptions?.wait ?? sleep;
@@ -95,7 +104,7 @@ export function createNoneEngine(options: NoneEngineOptions): MergeQueueEngine {
           'merge',
           String(pull.number),
           '--repo',
-          targetRepo,
+          options.repo,
           `--${options.mergeMethod}`,
           '--match-head-commit',
           head,
@@ -147,7 +156,13 @@ export function createNoneEngine(options: NoneEngineOptions): MergeQueueEngine {
       return [...checks];
     },
 
-    freeze() {
+    freeze(on: boolean) {
+      if (on) {
+        return {
+          ok: false,
+          error: 'the none engine does not support freezing direct merges',
+        };
+      }
       return { ok: true };
     },
 
