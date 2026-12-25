@@ -216,6 +216,7 @@ import {
   TASK_LABEL,
   taskCostsPath,
   closedSince,
+  taskLanded,
   taskOf,
   writer,
   type CostBook,
@@ -3176,7 +3177,17 @@ function writeCosts(deps: Deps, book: CostBook, now: Date) {
       {
         finished,
         told,
-        backstops: book.backstops,
+        // A notice the desk has is kept while its session may still be
+        // listed, so the check-in is not sent twice: a session lives a day.
+        backstops:
+          book.backstops &&
+          Object.fromEntries(
+            Object.entries(book.backstops).filter(
+              ([, notice]) =>
+                !notice.deskAt ||
+                !(now.getTime() - Date.parse(notice.deskAt) >= TOLD_KEEP_MS),
+            ),
+          ),
         hardStops:
           book.hardStops &&
           Object.fromEntries(
@@ -3413,6 +3424,7 @@ function checkInWithTask(
     !/^[1-9]\d{0,6}$/.test(issue) ||
     elapsedMs < TASK_PROJECT.taskBackstopMs ||
     book.backstops?.[agent.id] ||
+    taskLanded(state, slot, issue, agent.id, startedAtMs) ||
     (noticesOf(deps).skipBackstopOnProgress &&
       handoverInProgress(
         join(deps.program, HANDOVER_DIR, `${slot}.md`),
@@ -3761,6 +3773,23 @@ function tellDeskOfBackstops(
     }
     if (notice.deskAt) continue;
     const { slot, issue, startedAt, checkedAt } = notice;
+    // A task that landed has no blocked builder to report: recycle archives
+    // its session once `finished` lets it go (issue 200).
+    if (taskLanded(state, slot, issue, id, Date.parse(startedAt))) {
+      if (deps.mode === 'dry') {
+        deps.out(
+          `DRY: would drop the check-in on ${slot} for issue ${issue}: its task landed`,
+        );
+        continue;
+      }
+      dropDigestItem(book, `backstop:${id}`);
+      delete book.backstops![id];
+      writeCosts(deps, book, now);
+      deps.out(
+        `dropped the check-in on ${slot} for issue ${issue}: its task landed`,
+      );
+      continue;
+    }
     const handover = join(deps.program, HANDOVER_DIR, `${slot}.md`);
     const answer = taskBackstopAnswer(handover, id);
     const task = book.finished[id];

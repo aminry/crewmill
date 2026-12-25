@@ -12935,7 +12935,11 @@ describe('the soft cost limit', () => {
         : result;
     };
     recycle(t.deps, t.state);
-    t.state.subjects['issue:4099']!.state = 'closed';
+    // It hands the issue back unlanded: the issue stays open (issue 200).
+    const task = t.state.subjects['issue:4099']!.fields;
+    delete task.claimed_by;
+    delete task.claimed_at;
+    delete task.claim_until;
     recycle(t.deps, t.state);
     expect(archives(t.calls).map((call) => call[2])).toEqual([OLD]);
     expect(kept(t.home).backstops?.[OLD]?.deskAt).toBeUndefined();
@@ -12946,6 +12950,115 @@ describe('the soft cost limit', () => {
     expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
     recycle(t.deps, t.state);
     expect(sends(t.calls)).toHaveLength(3);
+  });
+
+  describe('a check-in on a task that landed (issue 200)', () => {
+    const landing = (home: string, at: string) =>
+      writeFileSync(
+        join(home, 'factory-merge.json'),
+        JSON.stringify({
+          followups: {
+            [FACTORY.repo]: {
+              83: { landing: { owner: OLD, at: Date.parse(at) } },
+            },
+          },
+        }),
+      );
+    const overdue = () =>
+      setup({
+        events: [claimed],
+        sessions: [
+          {
+            id: OLD,
+            role: 'backend-a',
+            task: '4099',
+            created: '2026-12-10T06:00:00Z',
+          },
+        ],
+        cooldowns: only,
+      });
+
+    test('reaches no desk once its issue closed by the landing, before and after the archive', () => {
+      const t = overdue();
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      // It lands without answering and waits out the revert window.
+      landing(t.deps.paths.root, '2026-12-10T10:05:00Z');
+      t.state.subjects['issue:4099']!.state = 'closed';
+      t.deps.now = () => new Date('2026-12-10T10:15:00Z');
+      recycle(t.deps, t.state);
+      expect(archives(t.calls)).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+      expect(text(t.out)).toContain(
+        'dropped the check-in on backend-a for issue 4099: its task landed',
+      );
+      t.deps.now = () => new Date('2026-12-10T10:25:00Z');
+      recycle(t.deps, t.state);
+      expect(archives(t.calls).map((call) => call[2])).toEqual([OLD]);
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+    });
+
+    test('is not sent to a session waiting out its landing revert window', () => {
+      const t = overdue();
+      landing(t.deps.paths.root, '2026-12-10T09:55:00Z');
+      t.state.subjects['issue:4099']!.state = 'closed';
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain(
+        'factory PR #83 landed under 15 minutes ago',
+      );
+      expect(sends(t.calls)).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+    });
+
+    test('reaches no desk when its fixing pull request landed before its issue reads closed', () => {
+      const t = overdue();
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      foldLines(t.state, [
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-10T10:05:00Z',
+          op: 'set',
+          by: 'collector:github',
+          subject: 'pr:4007',
+          state: 'landed',
+          fields: { fixedIssues: [4099], landed_at: '2026-12-10T10:05:00Z' },
+        }),
+      ]);
+      t.deps.now = () => new Date('2026-12-10T10:15:00Z');
+      recycle(t.deps, t.state);
+      expect(archives(t.calls).map((call) => call[2])).toEqual([OLD]);
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+    });
+
+    test('a landing from before the session started leaves its check-in to the desk', () => {
+      const t = overdue();
+      foldLines(t.state, [
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-10T05:00:00Z',
+          op: 'set',
+          by: 'collector:github',
+          subject: 'pr:4006',
+          state: 'landed',
+          fields: { fixedIssues: [4099], landed_at: '2026-12-10T05:00:00Z' },
+        }),
+      ]);
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      t.deps.now = () => new Date('2026-12-10T10:10:00Z');
+      recycle(t.deps, t.state);
+      t.deps.now = () => new Date('2026-12-10T10:20:00Z');
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD, OLD, LEAD]);
+      expect(sends(t.calls)[2]![3]).toContain(
+        'Session idle, woken 10m ago with no answer. It has no open pull request.',
+      );
+    });
   });
 
   test('Paseo measures Claude sessions only: its $0 for Codex and Antigravity is unknown', () => {
@@ -13446,6 +13559,41 @@ describe('the soft cost limit', () => {
     expect(readdirSync(t.home).filter((name) => name.endsWith('.tmp'))).toEqual(
       [],
     );
+  });
+
+  test('task-costs.json forgets a check-in the desk has had for 30 days', () => {
+    const t = setup({
+      events: [closed],
+      sessions: [{ id: OLD, role: 'backend-a', task: '4099', cost: 7.5 }],
+      cooldowns: only,
+    });
+    const notice = (deskAt?: string) => ({
+      slot: 'backend-a',
+      issue: '4100',
+      startedAt: '2026-11-01T06:00:00Z',
+      checkedAt: '2026-11-01T09:00:00Z',
+      ...(deskAt ? { deskAt } : {}),
+    });
+    const kept30 = '11111111-2222-4333-8444-000000000001';
+    const old = '11111111-2222-4333-8444-000000000002';
+    const pending = '11111111-2222-4333-8444-000000000003';
+    writeFileSync(
+      join(t.home, 'task-costs.json'),
+      JSON.stringify({
+        ...book([]),
+        backstops: {
+          [kept30]: notice('2026-11-10T10:00:01Z'),
+          [old]: notice('2026-11-10T10:00:00Z'),
+          [pending]: notice(),
+        },
+      }),
+    );
+    recycle(t.deps, t.state);
+    expect(kept(t.home).finished[OLD]?.cost).toBe(7.5);
+    expect(Object.keys(kept(t.home).backstops ?? {}).sort()).toEqual([
+      kept30,
+      pending,
+    ]);
   });
 
   const validBackstop = {

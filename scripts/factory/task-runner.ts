@@ -321,6 +321,28 @@ export function pullsOf(
   );
 }
 
+/**
+ * Whether a session's task has landed: its issue is closed, or a pull request
+ * of its slot or task that fixes the issue landed at or after the session
+ * started (an earlier landing is another session's work on the issue).
+ * Recycle owns such a session's end, so the elapsed-time check-in neither
+ * asks it nor reports it to the desk (issue 200), even while `finished` still
+ * keeps it for a revert window, a heartbeat or a handoff.
+ */
+export function taskLanded(
+  state: FactoryState,
+  slot: string,
+  issue: string,
+  sessionId: string,
+  created: number,
+): boolean {
+  if (state.subjects[`issue:${issue}`]?.state === 'closed') return true;
+  return pullsOf(state, slot, issue, sessionId).some(
+    (pr) =>
+      pr.state === 'landed' && fixesIssue(pr, issue) && landedAt(pr) >= created,
+  );
+}
+
 /** Whether a slot's session is finished with its task, and why, in fixed words and numbers. */
 export interface FactoryLanding {
   number: number;
