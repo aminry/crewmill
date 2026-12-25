@@ -1,6 +1,8 @@
 import {
   legacyInstallation,
   loadLegacyInstallation,
+  resolveJobPrefix,
+  selectLegacyInstallation,
 } from './legacy-installation.ts';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -18,16 +20,10 @@ import {
 import {
   FACTORY_CI,
   FACTORY_CONFIG,
-  FACTORY_HOME,
   PRODUCT_DIR,
-  factoryJobPrefixes,
   ownProjectRevision,
 } from './project-bootstrap.ts';
-import {
-  installationName,
-  jobPrefixWithName,
-  pathsWithName,
-} from './installation.ts';
+import { installationName, pathsWithName } from './installation.ts';
 import { loadProjectSnapshot } from './project-file.ts';
 import {
   factoryLandingQueue,
@@ -73,20 +69,18 @@ if (legacy?.repo === defaults.product.repo.toLowerCase())
   throw new Error(
     'The legacy factory repository must differ from the product repository',
   );
-const legacyHome = legacy && resolve(homedir(), legacy.home);
-const legacyPaths =
-  legacy &&
-  legacyHome &&
-  !installationName() &&
-  defaults.factoryPaths.home === FACTORY_HOME &&
-  (process.env.FACTORY_HOME
-    ? resolve(process.env.FACTORY_HOME) === legacyHome
-    : PRODUCT_DIR === resolve(legacyHome, 'product'))
-    ? legacy
-    : undefined;
 // A named installation (FACTORY_INSTALLATION) puts its name on every path it
 // owns, so it shares nothing with the default one (installation.ts).
 const installation = installationName();
+const legacyPaths = selectLegacyInstallation({
+  legacy,
+  productRepo: defaults.product.repo,
+  configuredHome: defaults.factoryPaths.home,
+  installation,
+  userHome: homedir(),
+  factoryHome: process.env.FACTORY_HOME,
+  checkout: PRODUCT_DIR,
+});
 const basePaths = legacyPaths
   ? {
       ...defaults.factoryPaths,
@@ -385,19 +379,10 @@ export function pullOfProject(
   return project === null ? !shared : namesTeam(project, team);
 }
 
-function jobPrefix(configured: string, legacyPrefix?: string) {
-  const basePrefix =
-    legacyPrefix && factoryJobPrefixes().includes(configured)
-      ? legacyPrefix
-      : configured;
-  return installation
-    ? jobPrefixWithName(basePrefix, installation)
-    : basePrefix;
-}
-export const FACTORY_JOB_PREFIX = jobPrefix(
-  config.factoryJobPrefix,
-  legacyPaths?.jobPrefix,
-);
+export const FACTORY_JOB_PREFIX = resolveJobPrefix(config.factoryJobPrefix, {
+  legacyPrefix: legacyPaths?.jobPrefix,
+  installation,
+});
 
 /** Scheduled installation-wide jobs use the root product's reviewed settings,
  * exactly as the installer does. A secondary project can have its own prefix. */
@@ -411,15 +396,19 @@ export function installationJobPrefix(root: string): string | undefined {
     const legacy = loadLegacyInstallation(checkout);
     if (legacy?.repo === rootConfig.product.repo.toLowerCase())
       return undefined;
-    const useLegacy =
-      legacy &&
-      !installation &&
-      rootConfig.factoryPaths.home === FACTORY_HOME &&
-      home === resolve(homedir(), legacy.home);
-    return jobPrefix(
-      rootConfig.factoryJobPrefix,
-      useLegacy ? legacy.jobPrefix : undefined,
-    );
+    const selected = selectLegacyInstallation({
+      legacy,
+      productRepo: rootConfig.product.repo,
+      configuredHome: rootConfig.factoryPaths.home,
+      installation,
+      userHome: homedir(),
+      factoryHome: home,
+      checkout,
+    });
+    return resolveJobPrefix(rootConfig.factoryJobPrefix, {
+      legacyPrefix: selected?.jobPrefix,
+      installation,
+    });
   } catch {
     // An unreadable root configuration cannot establish a live shared job.
     return undefined;

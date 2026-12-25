@@ -105,6 +105,8 @@ export type Change =
       summary: string;
       command: string;
       args: string[];
+      /** Extra preview lines shown under the command heading (for example, launchd labels and plists). */
+      detail?: string[];
     }
   | {
       /** Needs a person: printed with its link and choices, then awaited. */
@@ -135,6 +137,10 @@ export interface Applied {
 export interface SetupContext {
   /** The installation's home, where the setup state is kept. */
   home: string;
+  /** The user's home folder, for ~/Library/LaunchAgents. */
+  userHome?: string;
+  /** The launchd domain's user ID. */
+  uid?: number;
   env: NodeJS.ProcessEnv;
   /** Non-secret answers known so far (CLI arguments, answers file, setup state). */
   answers?: Answers;
