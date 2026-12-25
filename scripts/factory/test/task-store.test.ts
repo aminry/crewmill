@@ -154,6 +154,12 @@ function memoryStore(
       reads.push(`subTasks:${parent.id}`);
       return [...tasks.values()].filter((task) => task.parentId === parent.id);
     },
+    attachSubTask(parentId, childId) {
+      const child = tasks.get(childId);
+      if (!child) return false;
+      child.parentId = parentId;
+      return true;
+    },
     detachSubTask(parentId, childId) {
       const child = tasks.get(childId);
       if (!child || child.parentId !== parentId) return false;
@@ -361,6 +367,62 @@ describe('GitHubTaskStore implementation', () => {
     code: 0,
     stdout: JSON.stringify(data),
     stderr: '',
+  });
+
+  test('attachSubTask links an issue by its internal ID, and a refused link GitHub already holds counts', () => {
+    const calls: string[][] = [];
+    let linked = false;
+    let refuse = false;
+    const run: Runner = (command, args) => {
+      calls.push(args);
+      if (args[1] === `repos/${repo}/issues/43`)
+        return ok({
+          id: 9043,
+          number: 43,
+          title: 'Filed task',
+          body: '',
+          state: 'open',
+          labels: [],
+          repository_url: repoUrl,
+          ...(linked ? { parent_issue_url: `${repoUrl}/issues/40` } : {}),
+        });
+      if (args[3] === `repos/${repo}/issues/40/sub_issues`) {
+        if (refuse)
+          return {
+            code: 1,
+            stdout: '',
+            stderr: 'HTTP 422: already a sub-issue',
+          };
+        linked = true;
+        return ok({ id: 9043 });
+      }
+      return { code: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` };
+    };
+    const store = taskStore(run, { repo, guard: GUARD });
+    expect(store.attachSubTask('40', '43')).toBe(true);
+    expect(calls).toEqual([
+      ['api', `repos/${repo}/issues/43`],
+      [
+        'api',
+        '--method',
+        'POST',
+        `repos/${repo}/issues/40/sub_issues`,
+        '-F',
+        'sub_issue_id=9043',
+      ],
+    ]);
+    // A second try GitHub refuses because the link exists reads it back.
+    refuse = true;
+    calls.length = 0;
+    expect(store.attachSubTask('40', '43')).toBe(true);
+    expect(calls.map((call) => call.at(-1))).toEqual([
+      'sub_issue_id=9043',
+      `repos/${repo}/issues/43`,
+    ]);
+    // Refused and not linked: false.
+    linked = false;
+    expect(store.attachSubTask('40', '43')).toBe(false);
+    expect(() => store.attachSubTask('40', '../1')).toThrow(/invalid/);
   });
 
   test('create, update, comment, close, detachSubTask and closedBy issue exact GitHub calls', () => {
