@@ -7,6 +7,7 @@ They are exact and complete rather than introductory; read [How the factory work
 | --- | --- |
 | [Factory reference](../../scripts/factory/README.md) | Every `crewmill` and `crewmill-task` command (the generated [command reference](../../scripts/factory/README.md#command-reference)), the event log, collectors, reviews, the task runner, the watcher, main health, staging resets, the release command and the sweeps. |
 | [Project file schema](../../scripts/factory/project.schema.json) | Every field of `.factory/project.yml`, with what the factory does when it is absent. |
+| [Project file defaults](project-file-defaults.md) | The default of every section and field a project file leaves out, and the presets. |
 | [Example project](../../scripts/factory/example-project/.factory/project.yml) | A complete project file, the one the factory's own tests run against. |
 | [Contract suites](../../scripts/factory/contract/README.md) | How a project's contract suite runs its hooks against the factory, and the versioned formats a project publishes (fleet spend, test areas). |
 | [Dashboard](../../scripts/factory/dashboard/README.md) | The owner's live view, its several-project mode and passkey access. |

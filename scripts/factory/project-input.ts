@@ -7,8 +7,21 @@ import { labelsNeedG6 } from './review-facts.ts';
 
 type Input = 'plans' | 'guarded-paths' | 'guarded-config' | 'staging-budget';
 
+/**
+ * What each input reads for a project that declares no input command: no
+ * plans, every path guarded (so a change owes G6 wherever the command would
+ * have been asked), and no staging.
+ */
+const WITHOUT_COMMAND: Readonly<Record<Input, unknown>> = {
+  plans: [],
+  'guarded-paths': true,
+  'guarded-config': true,
+  'staging-budget': null,
+};
+
 /** Read JSON from the project's declared command in its trusted checkout. */
 function readInput<T>(input: Input, args: string[] = []): T {
+  if (!PRODUCT.inputScript) return structuredClone(WITHOUT_COMMAND[input]) as T;
   const script = productPath(PRODUCT.inputScript);
   const result = spawnSync(
     process.execPath,

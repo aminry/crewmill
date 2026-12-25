@@ -1224,7 +1224,7 @@ A failed send is not recorded, so the next run tries again; a line that disappea
 `watch/install.sh --uninstall` removes the job.
 
 Before it sends, the job runs `crewmill nightly`.
-With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>`.
+With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>` (empty for a project with no `runner`).
 An active freeze, a release-candidate run (a `Full CI` dispatch on the base or any branch, or any dispatch of the CI workflow on a `release/*` branch or a `release-*` tag, whatever its title), or an active main CI safety net defers it until the hold clears.
 The factory runs at most one heavy full run at a time: a release run first, then the safety net, then the nightly.
 While the project's release tool keeps `release-window.json` in the factory home (name, branch, opened, expires; written on cut, refreshed on each release step, removed on deploy or `window close`), the nightly and the main CI safety net both wait, until its `expires` and never more than 12 hours after the file was last written.

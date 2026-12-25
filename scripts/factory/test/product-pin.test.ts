@@ -86,6 +86,7 @@ describe('a product inside the app', () => {
       'legacy-installation.ts',
       'installation.ts',
       'project-file.ts',
+      'project-defaults.ts',
       'project-operations.ts',
       'local-settings.ts',
       'model-routes.ts',

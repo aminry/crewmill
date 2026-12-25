@@ -85,7 +85,8 @@ Review and merge it, then install the factory's jobs as [Getting started](docs/g
 
 The project owns one file on its default branch, `.factory/project.yml`, in the format of [`project.schema.json`](scripts/factory/project.schema.json).
 It declares the repository and its CI, the builder seats, the review policy, the task rules, usage limits and the project's own operations hooks.
-The factory reads it from the reviewed default branch, validates it on every start, and stops rather than guess when anything is missing or invalid.
+Every section a project does not need has a [documented default](docs/reference/project-file-defaults.md), so a one-person repository's file is about a dozen lines.
+The factory reads it from the reviewed default branch, validates it on every start, and stops rather than guess when a required field is missing or any field is invalid.
 [Configure a project](docs/guides/project-file.md) walks through every part.
 
 ## Documentation
