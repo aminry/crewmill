@@ -16,7 +16,9 @@
 //   - a head that changes only documentation or GitHub settings is "not
 //     affected" and runs nothing;
 //   - a suite that fails while the host starved it (host-pace.ts) is not
-//     judged: it runs again, up to STARVED_RERUNS times.
+//     judged: it runs again, up to STARVED_RERUNS times; a queue draft's at
+//     once and only while the rerun fits before the merge queue's check
+//     timeout (rerunSlack), else it is judged on its starved run.
 //
 // It posts a commit status per project with only the context and one word
 // (running, passed, failed, not affected), never log text, the project's name
@@ -91,6 +93,17 @@ const TEST_TIMEOUT_MS = 20 * 60_000;
  * keeps starving is judged on its last run, with the starving in its reason.
  */
 export const STARVED_RERUNS = 2;
+/**
+ * The merge queue's `checks_timeout` (.mergify.yml, every queue rule): Mergify
+ * takes a draft whose checks are still pending this long after it opened out
+ * of the queue, without a reason anyone can act on.
+ */
+export const QUEUE_CHECKS_TIMEOUT_MS = 60 * 60_000;
+/**
+ * Kept free before a draft's check timeout beyond its runs' own length: the
+ * status reaching Mergify, and a run somewhat slower than the last.
+ */
+export const QUEUE_TIMEOUT_MARGIN_MS = 5 * 60_000;
 const TYPECHECK_TIMEOUT_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 
@@ -140,6 +153,12 @@ export interface HeadRecord {
   held?: string;
   /** By context: the runs that failed while the host starved them. */
   starved?: Record<string, number>;
+  /**
+   * By context: the last run the host starved, until the context has a
+   * result: its result, judged as it is when no rerun fits before a queue
+   * draft's check timeout, and how long it took.
+   */
+  lastStarved?: Record<string, { result: ContractResult; ms: number }>;
   at: string;
 }
 
@@ -336,6 +355,44 @@ export function contractProblem(
   return null;
 }
 
+/** A queue draft as rerunSlack sees it. */
+export interface DraftDue {
+  /** When its check timeout takes it out of the queue (ms). */
+  deadline: number;
+  /** The runs it still owes before every target has a result. */
+  runsOwed: number;
+}
+
+/**
+ * How much time a rerun of a queue draft's starved suite leaves over, in ms,
+ * with each run taking `runMs`, as long as the starved run took. `drafts`
+ * holds, in the order they run, the draft itself, whose `runsOwed` counts the
+ * rerun, then the drafts behind it. The draft's own runs must end
+ * QUEUE_TIMEOUT_MARGIN_MS before its check timeout, and so must the runs of
+ * each draft behind it that owes runs which would end in time without it: a
+ * rerun never pushes another draft past its timeout. A rerun starts only
+ * while this is above zero, and waits for its turn no longer than this;
+ * otherwise the suite is judged on its starved run, before Mergify's timeout
+ * would take a draft out with nothing to say why.
+ */
+export function rerunSlack(
+  now: number,
+  runMs: number,
+  drafts: readonly DraftDue[],
+): number {
+  let end = now;
+  let slack = Infinity;
+  drafts.forEach(({ deadline, runsOwed }, index) => {
+    end += runsOwed * runMs;
+    const left = deadline - QUEUE_TIMEOUT_MARGIN_MS - end;
+    // One behind that owes no run, or misses its timeout even without the
+    // rerun, loses nothing to it.
+    if (index === 0 || (runsOwed > 0 && left + runMs >= 0))
+      slack = Math.min(slack, left);
+  });
+  return slack;
+}
+
 /** Markdown the factory's own scripts read (review.scriptReadMarkdown, the command reference). */
 const SCRIPT_READ_MARKDOWN =
   /^(?:AGENTS\.md|CLAUDE\.md|README\.md|scripts\/.*\.md)$/;
@@ -491,6 +548,11 @@ interface WorkItem {
    */
   kind: 'pull' | 'queue' | 'base';
   /**
+   * For a queue draft, when it opened (ms), from which its check timeout
+   * runs; missing when GitHub did not say.
+   */
+  opened?: number;
+  /**
    * For a queue draft, the pull requests it holds, whose pair lines it runs
    * with: a member's body, `null` when it cannot be read or closed without
    * merging, and `merged` once it is on the base branch.
@@ -547,10 +609,13 @@ export const isQueueDraft = (pull: OpenPull) =>
   pull.author.is_bot === true;
 
 /**
- * The heads to run, most urgent first: the merge queue's drafts, ready pull
- * requests, then draft pull requests, each most recently updated first, and
- * the base branch last. contractRuns moves the base branch to the front of a
- * pulls pass until it has a complete result. A fork's pull request, and a
+ * The heads to run, most urgent first: the merge queue's drafts in queue
+ * order, then ready pull requests and draft pull requests, each most recently
+ * updated first, and the base branch last. Mergify opens a draft for each
+ * place in the queue in turn, so the lowest number is the front one: its
+ * check timeout comes first, the drafts behind it hold its pull requests, and
+ * they cannot land before it. contractRuns moves the base branch to the front
+ * of a pulls pass until it has a complete result. A fork's pull request, and a
  * queue draft holding one, is held unless `forkHolds` clears its head (null):
  * G6 approved it and the lead released it (fork-release.ts). Mergify's other
  * branches are left out.
@@ -577,6 +642,7 @@ export function workItems(
   own.sort(
     (a, b) =>
       Number(queued(b)) - Number(queued(a)) ||
+      (queued(a) && queued(b) ? a.number - b.number : 0) ||
       Number(a.isDraft) - Number(b.isDraft) ||
       Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
       a.number - b.number,
@@ -591,6 +657,9 @@ export function workItems(
           // Its own body lists the batch; its members' bodies pair it.
           body: '',
           kind: 'queue' as const,
+          ...(Number.isFinite(Date.parse(pull.createdAt ?? ''))
+            ? { opened: Date.parse(pull.createdAt!) }
+            : {}),
           members: queueDraftMembers(pull.title ?? '', pull.body ?? '').map(
             (number) => {
               const member = pulls.find((other) => other.number === number);
@@ -886,6 +955,18 @@ export function contractRuns(deps: ContractRunDeps): boolean {
   };
   // The heads this pass started runs for.
   const startedHeads = new Set<string>();
+  /**
+   * When a queue draft's check timeout takes it out: from when it opened, or
+   * when this lane first planned its head, or now.
+   */
+  const deadlineOf = (item: WorkItem) => {
+    const planned = Date.parse(state.heads[item.head]?.at ?? '');
+    return (
+      (item.opened ??
+        (Number.isFinite(planned) ? planned : deps.now().getTime())) +
+      QUEUE_CHECKS_TIMEOUT_MS
+    );
+  };
 
   const postStatus = (
     item: WorkItem,
@@ -1001,6 +1082,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     const at = () => deps.now().toISOString();
     const finish = (context: string, result: ContractResult) => {
       record.results[context] = result;
+      delete record.lastStarved?.[context];
       post(context, result.state, result.reason);
       save();
     };
@@ -1064,86 +1146,216 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         }
       }
     }
-    for (const target of deps.targets) {
-      if (record.results[target.context]) continue;
-      if (!writes) {
-        out(
-          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: would run ${target.context}`,
-        );
-        continue;
-      }
+    // A queue draft's check timeout (.mergify.yml): a rerun of its starved
+    // suite runs only while it fits before it, and before those of the drafts
+    // behind it (rerunSlack).
+    const deadline = item.kind === 'queue' ? deadlineOf(item) : undefined;
+    const slackOf = (context: string) => {
+      const last = record.lastStarved?.[context];
+      // A length the state does not hold as a number gates nothing, so the
+      // turn's wait never becomes NaN, which would wait forever.
+      if (deadline === undefined || !Number.isFinite(last?.ms)) return Infinity;
+      const behind = items
+        .slice(items.indexOf(item) + 1)
+        .filter((other) => !other.held && !unread.has(other.head))
+        .map((other) => {
+          // A record of another plan (one `hold` left, other pair lines) is
+          // planned again when its draft runs, which then owes every run.
+          const stored = state.heads[other.head];
+          const members = other.members ?? [];
+          const planned =
+            stored &&
+            (samePlan(stored, batchPlan(members, deps.targets)) ||
+              samePlan(
+                stored,
+                batchPlan(members, deps.targets, { keepMerged: true }),
+              ))
+              ? stored
+              : undefined;
+          return {
+            deadline: deadlineOf(other),
+            // One with a failed suite runs nothing more.
+            runsOwed: !planned
+              ? deps.targets.length
+              : planned.contexts.some(
+                    (one) => planned.results[one]?.state === 'failed',
+                  )
+                ? 0
+                : planned.contexts.filter((one) => !planned.results[one])
+                    .length,
+          };
+        });
+      return rerunSlack(deps.now().getTime(), last!.ms, [
+        {
+          deadline,
+          runsOwed: contexts.filter((one) => !record.results[one]).length,
+        },
+        ...behind,
+      ]);
+    };
+    /** Judged on its last starved run: no rerun is left, or none fits. */
+    const judgeStarved = (context: string) => {
+      const count = record.starved?.[context] ?? 0;
+      const { result } = record.lastStarved![context]!;
+      const reason = `the contract tests failed while the host starved them, in ${count} run${count === 1 ? '' : 's'}${count > STARVED_RERUNS ? '' : ", with no time left for another before the merge queue's check timeout"}`;
+      finish(context, { ...result, reason, at: at() });
+      out(
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context} failed, ${reason}`,
+      );
+    };
+    /**
+     * Whether GitHub says the queue draft is no longer open at this head (the
+     * list is up to a pass old). Not knowing counts as still open.
+     */
+    const draftGone = () => {
+      const now = run('gh', [
+        'api',
+        `repos/${repo}/pulls/${item.number}`,
+        '--jq',
+        '.state + " " + .head.sha',
+      ]);
+      const seen = now.stdout.trim();
+      return (
+        now.code === 0 &&
+        /^[a-z]+ [0-9a-f]{40}$/.test(seen) &&
+        seen !== `open ${item.head}`
+      );
+    };
+    // Until the target has a result: a queue draft's starved suite runs again
+    // here, at once.
+    targets: for (const target of deps.targets) {
+      // A queue draft with a failed suite cannot land: its other suites would
+      // only hold back its `Contract runs` failure, maybe past its check
+      // timeout, and take the turn from the drafts behind it.
       if (
-        lane === 'pulls' &&
-        !startedHeads.has(item.head) &&
-        startedHeads.size >= PULL_HEADS_PER_PASS
-      ) {
-        out(
-          `contract-runs: ${PULL_HEADS_PER_PASS} heads this pass; the next one goes on`,
-        );
-        save();
-        stopped = true;
-        return record;
-      }
-      if (deps.now().getTime() - started > PASS_BUDGET_MS) {
-        out('contract-runs: the pass is out of time; the next one goes on');
-        save();
-        stopped = true;
-        return record;
-      }
-      const release = takeTurn(root, lane, { waitMs: deps.turnWaitMs });
-      if (!release && lane === 'pulls') {
-        out(
-          'contract-runs: a queue draft has the next turn; the next pass goes on',
-        );
-        save();
-        stopped = true;
-        return record;
-      }
-      if (!release) {
-        // The pass ends: a later draft waiting again would run before this
-        // one, from a list read long before.
-        out(
-          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, another contract run still has the turn`,
-        );
-        save();
-        stopped = true;
-        return record;
-      }
-      let outcome: Outcome;
-      try {
-        startedHeads.add(item.head);
-        post(target.context, 'running');
-        save();
-        outcome = runOne(deps, item, target, pairs[target.context] ?? '');
-      } finally {
-        release();
-      }
-      if (outcome.state === 'waiting') {
-        out(
-          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, ${outcome.reason}`,
-        );
-        save();
+        item.kind === 'queue' &&
+        contexts.some((one) => record.results[one]?.state === 'failed')
+      )
         break;
-      }
-      const { starved: starvedPace, ...result } = outcome;
-      if (starvedPace) {
-        const runs = (record.starved ??= {});
-        const count = (runs[target.context] ?? 0) + 1;
-        runs[target.context] = count;
-        if (count <= STARVED_RERUNS) {
-          // Not judged: a later pass runs it again, as a waiting head.
+      // An at-once rerun, which the pass budget does not stop: the slack
+      // bounds it, and the turn stays taken from a pulls run.
+      let again = false;
+      while (!record.results[target.context]) {
+        if (!writes) {
           out(
-            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} runs again, its tests failed while the host starved them (${starvedPace}; ${result.log})`,
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: would run ${target.context}`,
           );
-          save();
           break;
         }
-        result.reason = `the contract tests failed while the host starved them, in ${count} runs`;
+        if (
+          lane === 'pulls' &&
+          !startedHeads.has(item.head) &&
+          startedHeads.size >= PULL_HEADS_PER_PASS
+        ) {
+          out(
+            `contract-runs: ${PULL_HEADS_PER_PASS} heads this pass; the next one goes on`,
+          );
+          save();
+          stopped = true;
+          return record;
+        }
+        if (!again && deps.now().getTime() - started > PASS_BUDGET_MS) {
+          out('contract-runs: the pass is out of time; the next one goes on');
+          save();
+          stopped = true;
+          return record;
+        }
+        const slack = slackOf(target.context);
+        if (slack <= 0) {
+          judgeStarved(target.context);
+          break;
+        }
+        const turnWait = deps.turnWaitMs ?? QUEUE_TURN_WAIT_MS;
+        const release = takeTurn(root, lane, {
+          waitMs: Math.min(turnWait, slack),
+        });
+        if (!release && lane === 'pulls') {
+          out(
+            'contract-runs: a queue draft has the next turn; the next pass goes on',
+          );
+          save();
+          stopped = true;
+          return record;
+        }
+        if (!release && slack < turnWait) {
+          // It waited for all the time a rerun had left.
+          judgeStarved(target.context);
+          break;
+        }
+        if (!release) {
+          // The pass ends: a later draft waiting again would run before this
+          // one, from a list read long before.
+          out(
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, another contract run still has the turn`,
+          );
+          save();
+          stopped = true;
+          return record;
+        }
+        let outcome: Outcome;
+        const runFrom = deps.now().getTime();
+        let gone = false;
+        try {
+          startedHeads.add(item.head);
+          post(target.context, 'running');
+          save();
+          outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+          // Asked while the turn is held, so no pulls run gets in before an
+          // at-once rerun while GitHub answers.
+          if (
+            deadline !== undefined &&
+            outcome.state !== 'waiting' &&
+            outcome.starved &&
+            (record.starved?.[target.context] ?? 0) < STARVED_RERUNS
+          )
+            gone = draftGone();
+        } finally {
+          release();
+        }
+        if (outcome.state === 'waiting') {
+          out(
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} waits, ${outcome.reason}`,
+          );
+          save();
+          break targets;
+        }
+        const { starved: starvedPace, ...result } = outcome;
+        if (starvedPace) {
+          const runs = (record.starved ??= {});
+          const count = (runs[target.context] ?? 0) + 1;
+          runs[target.context] = count;
+          (record.lastStarved ??= {})[target.context] = {
+            result: { ...result, at: at() },
+            ms: deps.now().getTime() - runFrom,
+          };
+          if (count <= STARVED_RERUNS && slackOf(target.context) > 0) {
+            // Not judged: it runs again, as a waiting head.
+            out(
+              `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} runs again, its tests failed while the host starved them (${starvedPace}; ${result.log})`,
+            );
+            save();
+            // A pull request's in a later pass. A queue draft's at once: before
+            // the drafts behind it, which hold its pull requests and cannot
+            // land before it, and before a pulls run can take the turn between
+            // two ticks; unless Mergify closed or rebuilt it meanwhile.
+            if (deadline === undefined) break targets;
+            if (gone) {
+              out(
+                `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: no longer open at this head, so ${target.context} does not run again`,
+              );
+              break targets;
+            }
+            again = true;
+            continue;
+          }
+          judgeStarved(target.context);
+          break;
+        }
+        finish(target.context, { ...result, at: at() });
+        out(
+          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${result.state}${result.reason ? `, ${result.reason}` : ''}`,
+        );
       }
-      finish(target.context, { ...result, at: at() });
-      out(
-        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${result.state}${result.reason ? `, ${result.reason}` : ''}`,
-      );
     }
     return record;
   };
