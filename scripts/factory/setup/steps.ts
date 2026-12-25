@@ -7,6 +7,8 @@ import { accountsStep } from './steps/accounts.ts';
 import { githubSettingsStep } from './steps/github-settings.ts';
 import { jobsStep } from './steps/jobs.ts';
 import { prerequisitesStep } from './steps/prerequisites.ts';
+import { projectFileStep } from './steps/project-file.ts';
+import { projectStep } from './steps/project.ts';
 import { runtimeStep } from './steps/runtime.ts';
 import { stateStep } from './steps/state.ts';
 
@@ -14,6 +16,8 @@ export const SETUP_STEPS: readonly SetupStep[] = [
   prerequisitesStep as SetupStep,
   runtimeStep as SetupStep,
   accountsStep as SetupStep,
+  projectStep as SetupStep,
+  projectFileStep as SetupStep,
   githubSettingsStep as SetupStep,
   jobsStep as SetupStep,
   stateStep as SetupStep,

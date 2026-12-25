@@ -228,6 +228,7 @@ function createMockGitHub(initial: Partial<MockGitHubState> = {}) {
       if (state.projectYaml === undefined) return fail(404, 'Not Found');
       return okJson({
         type: 'file',
+        sha: '1'.repeat(40),
         encoding: 'base64',
         content: Buffer.from(state.projectYaml, 'utf8').toString('base64'),
       });
