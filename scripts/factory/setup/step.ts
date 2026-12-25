@@ -142,7 +142,7 @@ export interface SetupContext {
   /** The launchd domain's user ID. */
   uid?: number;
   env: NodeJS.ProcessEnv;
-  /** Non-secret answers known so far (command line, answers file, setup state). */
+  /** Non-secret answers known so far (CLI arguments, answers file, setup state). */
   answers?: Answers;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;

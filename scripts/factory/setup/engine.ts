@@ -579,6 +579,11 @@ async function setupRun(
       );
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    if (
+      typeof options.answers.repo === 'string' &&
+      !answering.secretIds.has('repo')
+    )
+      state.answers.repo = options.answers.repo;
     answering.save();
   }
   if (options.planJson) {
@@ -605,7 +610,7 @@ function publicAnswers(answering: Answering) {
   );
 }
 
-/** Read stored non-secret answers for `crewmill doctor` without importing log.ts. */
+/** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
 function readDoctorAnswers(home: string): Answers | undefined {
   if (!home) return undefined;
   try {
@@ -624,7 +629,7 @@ function readDoctorAnswers(home: string): Answers | undefined {
     )
       return raw.answers as Answers;
   } catch {
-    // Missing or unreadable state is ignored by the doctor.
+    // Missing or unreadable setup state: doctor continues without stored answers.
   }
   return undefined;
 }
@@ -632,7 +637,7 @@ function readDoctorAnswers(home: string): Answers | undefined {
 /** `crewmill doctor`: every step's detect and verify, and nothing else. */
 export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
   const { io } = deps;
-  const doctorAnswers = readDoctorAnswers(deps.home);
+  const storedAnswers = readDoctorAnswers(deps.home);
   const failed: string[] = [];
   for (const step of deps.steps) {
     io.out(`${step.id}: ${step.title}`);
@@ -641,7 +646,7 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
-        readContext(deps, `${step.id} detect`, doctorAnswers),
+        readContext(deps, `${step.id} detect`, storedAnswers),
       );
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
@@ -651,7 +656,7 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     try {
       checks.push(
         ...(await step.verify(
-          readContext(deps, `${step.id} verify`, doctorAnswers),
+          readContext(deps, `${step.id} verify`, storedAnswers),
         )),
       );
     } catch (error) {
