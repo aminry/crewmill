@@ -3,7 +3,7 @@
 // verify only). The engine owns every effect: detect, plan and verify get a
 // read-only runner, and apply makes a change only through `perform`, which
 // takes nothing the step's plan did not return.
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
 import {
@@ -16,15 +16,16 @@ import {
 // state-file.ts loads the project's settings (through log.ts), so it is
 // imported only by setup: the doctor must run when they do not load.
 import type { SetupState } from './state-file.ts';
-import type {
-  AnswerValue,
-  Answers,
-  Change,
-  Check,
-  Detected,
-  Question,
-  SetupContext,
-  SetupStep,
+import {
+  isAnswerValue,
+  type AnswerValue,
+  type Answers,
+  type Change,
+  type Check,
+  type Detected,
+  type Question,
+  type SetupContext,
+  type SetupStep,
 } from './step.ts';
 
 export interface SetupIo {
@@ -80,10 +81,15 @@ export class SetupStop extends Error {
 const indent = (lines: readonly string[], by = '  ') =>
   lines.map((line) => by + line);
 
-function readContext(deps: EngineDeps, phase: string): SetupContext {
+function readContext(
+  deps: EngineDeps,
+  phase: string,
+  answers?: Answers,
+): SetupContext {
   return {
     home: deps.home,
     env: deps.env,
+    ...(answers ? { answers } : {}),
     run: readOnlyRunner(deps.run, phase),
     perform: async (change) => {
       throw new Error(
@@ -344,6 +350,7 @@ async function applyPlanned(
   deps: EngineDeps,
   step: SetupStep,
   planned: readonly Change[],
+  answers?: Answers,
 ) {
   const left = new Map<string, number>();
   for (const change of planned) {
@@ -353,7 +360,7 @@ async function applyPlanned(
   const made: Change[] = [];
   const make = deps.make ?? makeChange;
   const context: SetupContext = {
-    ...readContext(deps, `${step.id} apply`),
+    ...readContext(deps, `${step.id} apply`, answers),
     perform: async (change) => {
       const key = changeKey(change);
       const count = left.get(key) ?? 0;
@@ -510,7 +517,9 @@ async function setupRun(
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
-    const detected = await step.detect(readContext(deps, `${step.id} detect`));
+    const detected = await step.detect(
+      readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+    );
     const settled = await answering.settle(step, detected, !changesNothing);
     const changes = settled.open.length
       ? null
@@ -542,9 +551,11 @@ async function setupRun(
         if (!(await io.confirm(`Make these ${changes.length} changes?`)))
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
-      await applyPlanned(deps, step, changes);
+      await applyPlanned(deps, step, changes, publicAnswers(answering));
       // The outcome holds once the step, detecting afresh, plans nothing more.
-      const after = await step.detect(readContext(deps, `${step.id} detect`));
+      const after = await step.detect(
+        readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+      );
       const more = step.plan(after, answering.all());
       if (more.length)
         throw new SetupStop(
@@ -552,7 +563,9 @@ async function setupRun(
           1,
         );
     }
-    const checks = await step.verify(readContext(deps, `${step.id} verify`));
+    const checks = await step.verify(
+      readContext(deps, `${step.id} verify`, publicAnswers(answering)),
+    );
     reportChecks(io, checks, '  ');
     const failed = checks.filter((check) => !check.ok);
     if (failed.length)
@@ -562,6 +575,11 @@ async function setupRun(
       );
     io.out(`  ${step.id}: done`);
     if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    if (
+      typeof options.answers.repo === 'string' &&
+      !answering.secretIds.has('repo')
+    )
+      state.answers.repo = options.answers.repo;
     answering.save();
   }
   if (options.planJson) {
@@ -588,9 +606,33 @@ function publicAnswers(answering: Answering) {
   );
 }
 
+/** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
+function readDoctorAnswers(home: string): Answers | undefined {
+  if (!home) return undefined;
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(home, 'setup-state.json'), 'utf8'),
+    ) as { version?: unknown; answers?: unknown } | null;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw.version === 1 &&
+      raw.answers &&
+      typeof raw.answers === 'object' &&
+      !Array.isArray(raw.answers) &&
+      isAnswerValue(raw.answers)
+    )
+      return raw.answers as Answers;
+  } catch {
+    // Missing or unreadable setup state: doctor continues without stored answers.
+  }
+  return undefined;
+}
+
 /** `crewmill doctor`: every step's detect and verify, and nothing else. */
 export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
   const { io } = deps;
+  const storedAnswers = readDoctorAnswers(deps.home);
   const failed: string[] = [];
   for (const step of deps.steps) {
     io.out(`${step.id}: ${step.title}`);
@@ -599,7 +641,7 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
-        readContext(deps, `${step.id} detect`),
+        readContext(deps, `${step.id} detect`, storedAnswers),
       );
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
@@ -608,7 +650,9 @@ export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
     }
     try {
       checks.push(
-        ...(await step.verify(readContext(deps, `${step.id} verify`))),
+        ...(await step.verify(
+          readContext(deps, `${step.id} verify`, storedAnswers),
+        )),
       );
     } catch (error) {
       checks.push(thrown(`${step.id} verify`, error));
