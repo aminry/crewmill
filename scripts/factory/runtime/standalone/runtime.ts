@@ -2,7 +2,7 @@
 // section "The standalone runtime"). It runs provider CLIs directly: this
 // side writes session records, workspaces and inbox messages in the
 // installation home, and the supervisor (supervisor.ts, the `agents` launchd
-// agent) runs the turns. Claude Code is its first adapter.
+// agent) runs the turns, with one adapter per provider CLI (adapters.ts).
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -25,16 +25,12 @@ import {
   type StartedSession,
 } from '../runtime.ts';
 import { sessionsIn, settleArchivedWorkspace } from './archive.ts';
-import {
-  claudeAdapter,
-  readClaudeOutput,
-  type ProviderAdapter,
-} from './claude.ts';
+import type { ProviderAdapter } from './adapter.ts';
+import { NO_ADAPTER_YET, STANDALONE_ADAPTERS } from './adapters.ts';
+import { readClaudeOutput } from './claude.ts';
+import { readRolesFile, roleConfig } from './roles.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { createWorkspaceStore } from './workspaces.ts';
-
-/** The providers the factory routes to that this runtime has no adapter for yet. */
-const NO_ADAPTER_YET = ['codex', 'antigravity', 'gemini'];
 
 const LABEL_KEY = /^[A-Za-z0-9_.-]{1,64}$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -120,7 +116,7 @@ export function createStandaloneRuntime(
     env,
     now,
   });
-  const adapters = options.adapters ?? { claude: claudeAdapter };
+  const adapters = options.adapters ?? STANDALONE_ADAPTERS;
 
   const session = (id: string): SessionRecord => {
     if (!SESSION_ID.test(id) || !sessions.exists(id))
@@ -185,6 +181,18 @@ export function createStandaloneRuntime(
     const refusal = adapter.entryRefusal(spec.entry);
     if (refusal) refuse(refusal);
     if (!spec.role) refuse('a session needs a role');
+    // A role this CLI cannot give its servers or tools would hold at its first
+    // turn; a roles file that does not parse holds every turn, so it is the
+    // supervisor's to report.
+    let roles: ReturnType<typeof readRolesFile> | undefined;
+    try {
+      roles = readRolesFile(options.home);
+    } catch {
+      roles = undefined;
+    }
+    const roleRefusal =
+      roles && adapter.roleRefusal(roleConfig(roles, spec.role));
+    if (roleRefusal) refuse(`role ${spec.role}: ${roleRefusal}`);
     if (!spec.prompt.trim()) refuse('a session needs a first prompt');
     const labels: Record<string, string> = {};
     for (const [key, value] of Object.entries(spec.labels ?? {})) {
@@ -258,7 +266,7 @@ export function createStandaloneRuntime(
     providers(): ProviderInfo[] {
       return [
         ...Object.values(adapters).map((adapter): ProviderInfo => {
-          const availability = adapter.available(options.run);
+          const availability = adapter.available(options.run, env);
           return {
             provider: adapter.provider,
             available: availability.available,
@@ -289,7 +297,13 @@ export function createStandaloneRuntime(
         cwd: place.cwd,
         ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
         env: sessionEnv,
-        provider: { sessionId: randomUUID(), started: false },
+        // A CLI that takes no session ID up front names it in its first turn.
+        provider: {
+          sessionId: adapters[spec.entry.provider]!.fixesSessionId
+            ? randomUUID()
+            : '',
+          started: false,
+        },
         status: 'starting',
         costUsd: 0,
         turns: 0,
@@ -381,7 +395,10 @@ export function createStandaloneRuntime(
           });
         const reading = (
           adapters[record.entry.provider]?.readOutput ?? readClaudeOutput
-        )(readText(join(sessions.turnPath(record.id, n), 'output.jsonl')));
+        )(
+          readText(join(sessions.turnPath(record.id, n), 'output.jsonl')),
+          record.entry,
+        );
         reading.texts.forEach((text, index) =>
           messages.push({
             id: `${n}-${index}`,

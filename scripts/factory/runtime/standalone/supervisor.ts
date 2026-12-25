@@ -25,7 +25,8 @@ import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
 import { SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
-import { claudeAdapter, type ProviderAdapter } from './claude.ts';
+import { UUID, type ProviderAdapter, type TurnReading } from './adapter.ts';
+import { STANDALONE_ADAPTERS } from './adapters.ts';
 import {
   mcpConfigText,
   readRolesFile,
@@ -177,6 +178,26 @@ function exists(pid: number): boolean {
   }
 }
 
+/**
+ * The provider session after a turn: an ID the turn's output named fills one
+ * the runtime could not fix up front, and the session counts as recorded by
+ * the CLI once its output showed it started and the ID is known.
+ */
+export function providerAfter(
+  provider: SessionRecord['provider'],
+  reading: Pick<TurnReading, 'sawInit' | 'providerSessionId'>,
+): SessionRecord['provider'] {
+  const sessionId =
+    provider.sessionId ||
+    (reading.providerSessionId && UUID.test(reading.providerSessionId)
+      ? reading.providerSessionId
+      : '');
+  return {
+    sessionId,
+    started: sessionId !== '' && (provider.started || reading.sawInit),
+  };
+}
+
 /** One turn's prompt from the messages it took, in delivery order. */
 export function turnPrompt(messages: readonly InboxMessage[]): string {
   const texts = messages.map((message) => message.text);
@@ -243,7 +264,7 @@ export class Supervisor {
       env: this.env,
       now: this.now,
     });
-    this.adapters = options.adapters ?? { claude: claudeAdapter };
+    this.adapters = options.adapters ?? STANDALONE_ADAPTERS;
     this.command = options.command ?? ((adapter) => adapter.command);
     this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
     this.processCommand = options.processCommand ?? processCommand;
@@ -361,10 +382,17 @@ export class Supervisor {
     }
   }
 
-  /** Whether the turn's CLI still runs: its pid is alive and is still that CLI. */
+  /**
+   * Whether the turn's CLI still runs: its pid is alive and is still that CLI,
+   * whose command line names a file in the session's folder (every adapter's
+   * turn does: Claude Code's MCP config, Codex's last message, Antigravity's
+   * log), since a provider's own session ID is not known before a first turn.
+   */
   private leaderAlive(record: SessionRecord, turn: ActiveTurn): boolean {
     if (!exists(turn.pid)) return false;
-    return this.processCommand(turn.pid).includes(record.provider.sessionId);
+    return this.processCommand(turn.pid).includes(
+      `${this.store.folder(record.id)}/`,
+    );
   }
 
   private stopTurn(
@@ -435,6 +463,7 @@ export class Supervisor {
     const adapter = this.adapters[record.entry.provider];
     const reading = adapter?.readOutput(
       readText(join(folder, 'output.jsonl')),
+      record.entry,
     ) ?? {
       sawInit: false,
       texts: [],
@@ -446,13 +475,16 @@ export class Supervisor {
       outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
     else if (result) outcome = result.isError ? 'failed' : 'completed';
     else outcome = 'lost';
-    // The CLI reports its session's total; a turn costs what the total grew by
+    // A CLI that reports its turn's tokens gives the turn's own cost. Claude
+    // Code reports its session's total; a turn costs what the total grew by
     // since the last result, which also counts a stopped turn's cost (it has no
     // result of its own). A total that went down started again: all of it is new.
     const before = record.providerCostUsd ?? 0;
-    const total = result?.sessionCostUsd;
+    const total =
+      reading.turnCostUsd === undefined ? result?.sessionCostUsd : undefined;
     const costUsd =
-      total === undefined ? 0 : total >= before ? total - before : total;
+      reading.turnCostUsd ??
+      (total === undefined ? 0 : total >= before ? total - before : total);
 
     let error: string | undefined;
     let handedBack = 0;
@@ -494,10 +526,7 @@ export class Supervisor {
       const failed = outcome === 'failed' || outcome === 'timed-out' || !!error;
       return {
         ...rest,
-        provider: {
-          sessionId: current.provider.sessionId,
-          started: current.provider.started || reading.sawInit,
-        },
+        provider: providerAfter(current.provider, reading),
         costUsd: current.costUsd + costUsd,
         ...(total === undefined ? {} : { providerCostUsd: total }),
         lastTurn: {
@@ -543,7 +572,11 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    const roleRefusal = adapter.roleRefusal(role);
+    if (roleRefusal)
+      return this.hold(record, `role ${record.role}: ${roleRefusal}`);
     const mcpConfigPath = this.store.mcpConfigPath(record.id);
+    const folder = this.store.turnPath(record.id, n);
     // Everything that can refuse comes before the messages leave the inbox.
     let args: string[];
     try {
@@ -553,17 +586,30 @@ export class Supervisor {
         entry: record.entry,
         ...(record.title ? { title: record.title } : {}),
         mcpConfigPath,
+        turnFolder: folder,
         role,
       });
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
+    const marker = `${this.store.folder(record.id)}/`;
+    if (!args.some((arg) => arg.includes(marker)))
+      return this.hold(
+        record,
+        `the ${adapter.provider} adapter's turn names no file in the session folder, so its CLI could not be told from another process`,
+      );
     writeWhole(mcpConfigPath, mcpConfigText(role));
     const messages = this.store.claim(record.id, n);
     if (!messages.length) return false;
-    const folder = this.store.turnPath(record.id, n);
-    writeWhole(join(folder, 'prompt.txt'), turnPrompt(messages));
-    const input = openSync(join(folder, 'prompt.txt'), 'r');
+    const prompt = turnPrompt(messages);
+    writeWhole(join(folder, 'prompt.txt'), prompt);
+    // The CLI's standard input: the prompt, or the adapter's framing of it.
+    const stdin = adapter.turnInput(prompt);
+    if (stdin !== prompt) writeWhole(join(folder, 'input.txt'), stdin);
+    const input = openSync(
+      join(folder, stdin === prompt ? 'prompt.txt' : 'input.txt'),
+      'r',
+    );
     const output = openSync(join(folder, 'output.jsonl'), 'a', 0o600);
     const errors = openSync(join(folder, 'stderr.log'), 'a', 0o600);
     let pid: number | undefined;
