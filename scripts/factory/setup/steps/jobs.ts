@@ -424,6 +424,7 @@ export function createJobsStep(
   return {
     id: 'jobs',
     title: 'the installation launchd jobs',
+    approval: 'installs or switches launchd jobs',
 
     async detect(context): Promise<Detected<JobsFacts>> {
       const userHome = context.userHome ?? context.env.HOME ?? homedir();

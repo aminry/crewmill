@@ -38,6 +38,7 @@ import {
   errorTail,
   failureSummary,
   promptFor,
+  setupNote,
   ROUTES,
   readLateStarts,
   recycle,
@@ -656,6 +657,19 @@ describe('who is due', () => {
     expect(runArgs('reviewer', '/p', 'N').at(-1)).toBe(
       promptFor('reviewer', '/p'),
     );
+  });
+
+  test("the desk's prompt points to the lead-led setup note", () => {
+    const prompt = promptFor('lead', '/p');
+    const note = new URL('../../../docs/notes/setup.md', import.meta.url)
+      .pathname;
+    expect(setupNote()).toBe(note);
+    expect(prompt).toContain(
+      `To set a repository up under the factory for the owner, follow ${note}.`,
+    );
+    expect(readFileSync(note, 'utf8')).toContain('crewmill setup');
+    // A builder's prompt does not carry it.
+    expect(promptFor('backend-a', '/p')).not.toContain('setup.md');
   });
 
   test.each([

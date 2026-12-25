@@ -1,0 +1,413 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "crewmill setup --plan --json",
+  "description": "Version 1 of what crewmill setup --plan --json prints: every step's detection, its questions with their suggestions and reasons, the exact changes it would make with their previews, and whether those changes need the owner's recorded yes. It changes nothing, the setup state included. Every string has each character a terminal acts on written as a \\u escape.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "caller", "steps", "answers"],
+  "properties": {
+    "version": {
+      "description": "The version of this output; a change that would break a reader raises it.",
+      "const": 1
+    },
+    "caller": {
+      "description": "Who ran it: the owner's shell (no session identity), the project's seated lead session, or another agent session. Approval steps need a recorded owner yes from a session.",
+      "enum": ["owner", "lead", "session"]
+    },
+    "steps": {
+      "description": "The steps the run covers, in the order setup runs them (one with --only).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    },
+    "answers": {
+      "description": "The answers known so far, from the setup state, the answers file and the command line, keyed by question ID; never a secret's.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/questionId"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/answer"
+      }
+    }
+  },
+  "$defs": {
+    "questionId": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"
+    },
+    "stepId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "digest": {
+      "description": "The first 16 hex digits of the SHA-256 of the step's change records as JSON.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "answer": {
+      "description": "Plain JSON data: a string, number, boolean, null, list or mapping."
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "title",
+        "detected",
+        "questions",
+        "changes",
+        "previews",
+        "approval"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/stepId"
+        },
+        "title": {
+          "description": "One line: what the step sets up and checks.",
+          "type": "string"
+        },
+        "detected": {
+          "description": "What the step found in place.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["lines", "facts"],
+          "properties": {
+            "lines": {
+              "description": "The detection as the readable preview prints it.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "facts": {
+              "description": "The step's own facts, which its plan reads; their shape is the step's and may change with it."
+            }
+          }
+        },
+        "questions": {
+          "description": "Every question the step asks, answered or not.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/question"
+          }
+        },
+        "changes": {
+          "description": "The exact changes the step would make, which apply makes and nothing else; null while a question is open.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/change"
+              }
+            }
+          ]
+        },
+        "previews": {
+          "description": "Each change as the readable preview prints it, in the same order; null while a question is open.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/preview"
+              }
+            }
+          ]
+        },
+        "approval": {
+          "description": "Null for a step whose changes need no approval; otherwise why they do and the plan an owner yes would approve.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/approval"
+            }
+          ]
+        }
+      }
+    },
+    "question": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "prompt", "kind", "open"],
+      "properties": {
+        "id": {
+          "description": "Unique across every step: the answers file and the setup state key by it.",
+          "$ref": "#/$defs/questionId"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "choice: one of options; text: a line of text; boolean: true or false; list: a list of strings.",
+          "enum": ["choice", "text", "boolean", "list"]
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "label"],
+            "properties": {
+              "value": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "suggestion": {
+          "description": "The suggested answer; never given for a secret.",
+          "$ref": "#/$defs/answer"
+        },
+        "reason": {
+          "description": "Why the suggestion, as one line.",
+          "type": "string"
+        },
+        "secret": {
+          "description": "A key or token: answered only at a hidden prompt in the owner's terminal, never in an answers file.",
+          "const": true
+        },
+        "open": {
+          "description": "Whether the question still needs an answer.",
+          "type": "boolean"
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["heading", "detail"],
+      "properties": {
+        "heading": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "digest", "required"],
+      "properties": {
+        "reason": {
+          "description": "Why the owner's yes is needed, as a phrase: changes GitHub repository settings, installs or switches launchd jobs, starts paid sessions.",
+          "type": "string"
+        },
+        "digest": {
+          "description": "The digest of this plan, which --approve <step>=<digest> names; null while a question is open or when there is nothing to change.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/digest"
+            }
+          ]
+        },
+        "required": {
+          "description": "Whether this caller makes these changes only with the owner's recorded yes (--approve with --owner-words): true from a session when there is something to change.",
+          "type": "boolean"
+        }
+      }
+    },
+    "change": {
+      "description": "One effect, exactly as apply makes it.",
+      "oneOf": [
+        {
+          "description": "A GitHub API call.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "summary", "method", "path"],
+          "properties": {
+            "kind": {
+              "const": "github"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "method": {
+              "enum": ["POST", "PUT", "PATCH", "DELETE"]
+            },
+            "path": {
+              "description": "The API path, as gh api takes it.",
+              "type": "string"
+            },
+            "body": {
+              "$ref": "#/$defs/answer"
+            }
+          }
+        },
+        {
+          "description": "A file written on this Mac.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "summary", "path", "content"],
+          "properties": {
+            "kind": {
+              "const": "file"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "path": {
+              "description": "An absolute path.",
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "mode": {
+              "description": "The file mode; 0o600 when absent.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "description": "A file committed to a branch of a GitHub repository.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "summary",
+            "repo",
+            "branch",
+            "path",
+            "content",
+            "message"
+          ],
+          "properties": {
+            "kind": {
+              "const": "repo-file"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "previous": {
+              "description": "The file the branch has there now, which this replaces; absent for a new one.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sha", "content"],
+              "properties": {
+                "sha": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "A launchd agent loaded with its property list.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "summary", "label", "plist"],
+          "properties": {
+            "kind": {
+              "const": "launchd"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "plist": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "A command run with its arguments.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "summary", "command", "args"],
+          "properties": {
+            "kind": {
+              "const": "command"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "command": {
+              "type": "string"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "requireYes": {
+              "description": "Run only with --yes; otherwise printed for a person to run.",
+              "type": "boolean"
+            },
+            "detail": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        {
+          "description": "A change a person makes by hand.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "summary", "instructions"],
+          "properties": {
+            "kind": {
+              "const": "manual"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "instructions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
