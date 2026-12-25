@@ -1150,7 +1150,9 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     const deadline = item.kind === 'queue' ? deadlineOf(item) : undefined;
     const slackOf = (context: string) => {
       const last = record.lastStarved?.[context];
-      if (deadline === undefined || !last) return Infinity;
+      // A length the state does not hold as a number gates nothing, so the
+      // turn's wait never becomes NaN, which would wait forever.
+      if (deadline === undefined || !Number.isFinite(last?.ms)) return Infinity;
       const behind = items
         .slice(items.indexOf(item) + 1)
         .filter((other) => !other.held && !unread.has(other.head))
@@ -1163,7 +1165,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
               : deps.targets.length,
           };
         });
-      return rerunSlack(deps.now().getTime(), last.ms, [
+      return rerunSlack(deps.now().getTime(), last!.ms, [
         {
           deadline,
           runsOwed: contexts.filter((one) => !record.results[one]).length,

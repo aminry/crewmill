@@ -961,6 +961,38 @@ describe('a pass', () => {
       );
     });
 
+    test('a starved run whose length the state does not hold as a number runs again as before', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(MINUTE, () => 0);
+      const context = 'Contract: project 1';
+      writeFileSync(
+        join(root, stateFile('queue')),
+        JSON.stringify({
+          version: 1,
+          heads: {
+            [sha('1')]: {
+              subject: 'queue:30',
+              pairs: batchPlan(
+                [{ number: 7, body: '', isCrossRepository: false }],
+                targets,
+              ).pairs,
+              contexts: [context],
+              results: {},
+              starved: { [context]: 1 },
+              lastStarved: {
+                [context]: { result: { state: 'failed', at: '' }, ms: 'x' },
+              },
+              at: new Date(OPENED).toISOString(),
+            },
+          },
+        }),
+      );
+      queuePass();
+      expect(runs).toHaveLength(1);
+      expect(resultOf(30)).toMatchObject({ state: 'passed' });
+    });
+
     test('a rerun waits for its turn no longer than the time it has left, then is judged on its starved run', () => {
       switchOn();
       world.pulls = drafts(1);
