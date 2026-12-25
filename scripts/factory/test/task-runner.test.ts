@@ -1203,7 +1203,7 @@ describe('a priority issue dispatch skips (issue 505)', () => {
           subject: 'pr:900',
           state: 'landed',
           by: 'collector:github',
-          fields: { fixedIssues: [4200], landed_at: '2026-12-01T00:00:00Z' },
+          fields: { fixedIssues: [4200], landed_at: NOW },
         },
       ],
     ],
