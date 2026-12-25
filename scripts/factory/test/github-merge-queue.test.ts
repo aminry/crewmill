@@ -360,6 +360,84 @@ describe('github merge-queue engine: admit and dequeue', () => {
   });
 });
 
+describe("github merge-queue engine: GitHub's answers in the live proof", () => {
+  /** Answers each request with the next recorded response of its kind. */
+  const replay = (answers: Record<string, string[]>) => {
+    const left = Object.fromEntries(
+      Object.entries(answers).map(([kind, files]) => [kind, [...files]]),
+    );
+    const kindOf = (args: string[]) => {
+      const query = args.find((arg) => arg.startsWith('query=')) ?? '';
+      const path = args.find((arg) => arg.startsWith('repos/')) ?? '';
+      if (query.includes('enqueuePullRequest')) return 'enqueue';
+      if (query.includes('dequeuePullRequest')) return 'dequeue';
+      if (query.includes('mergeQueue(branch')) return 'queue';
+      if (query.includes('pullRequest(number')) return 'pull';
+      if (path.includes('/rules/branches/')) return 'rules';
+      if (path.includes('/rulesets/')) return 'ruleset';
+      return 'other';
+    };
+    return (args: string[]): RunResult => {
+      const kind = kindOf(args);
+      // No freeze variable is set in the proof's repository.
+      if (kind === 'other') return fail('gh: Not Found (HTTP 404)');
+      const file = left[kind]?.shift();
+      return file ? ok(recorded(file)) : fail(`no recorded ${kind} answer`);
+    };
+  };
+
+  test('admit, the queue holding it, dequeue and the manual removal', () => {
+    const since = Date.parse('2026-12-25T08:12:31Z');
+    const { engine, graphqlCalls, variable } = model({
+      answer: replay({
+        pull: [
+          'pull-open.json',
+          'pull-queued.json',
+          'pull-queued.json',
+          'pull-left-manual.json',
+        ],
+        enqueue: ['enqueue.json'],
+        queue: ['queue-one.json'],
+        dequeue: ['dequeue.json'],
+      }),
+    });
+    const head = '9e'.repeat(20);
+    expect(engine.admit({ repo: REPO, number: 3 }, head)).toEqual({
+      kind: 'queued',
+      createdAt: '2026-12-25T08:12:32Z',
+    });
+    expect(
+      variable(graphqlCalls('enqueuePullRequest')[0]!.slice(1), 'id'),
+    ).toBe('PR_kwDOAAAAAA88AAAABAAAANA');
+    expect(engine.readQueue!()).toEqual({
+      ok: true,
+      entries: new Map([[3, { state: 'queued' }]]),
+    });
+    expect(
+      engine.status({ repo: REPO, number: 3 }, { inspect: true, since }),
+    ).toEqual({ kind: 'queued', acked: true });
+    expect(engine.dequeue({ repo: REPO, number: 3 }, 'proof')).toEqual({
+      ok: true,
+    });
+    expect(graphqlCalls('dequeuePullRequest')).toHaveLength(1);
+    // GitHub names a dequeue through the API `manual`.
+    expect(
+      engine.status({ repo: REPO, number: 3 }, { inspect: true, since }),
+    ).toEqual({ kind: 'left', reason: 'manual' });
+  });
+
+  test("the queue is on from the recorded rules and ruleset of the proof's base", () => {
+    const { engine } = model({
+      answer: replay({ rules: ['rules.json'], ruleset: ['ruleset.json'] }),
+    });
+    expect(engine.mode()).toEqual({
+      kind: 'on',
+      since: Date.parse('2026-12-25T00:07:46.312-08:00'),
+      freeze: { kind: 'off' },
+    });
+  });
+});
+
 describe('github merge-queue engine: the queue and a pull request in it', () => {
   test('readQueue reads every entry, by pull request, in one request a page', () => {
     const { engine, graphqlCalls } = model({

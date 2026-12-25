@@ -1,0 +1,11 @@
+{
+  "data": {
+    "enqueuePullRequest": {
+      "mergeQueueEntry": {
+        "state": "QUEUED",
+        "enqueuedAt": "2026-12-25T08:12:32Z",
+        "headCommit": null
+      }
+    }
+  }
+}

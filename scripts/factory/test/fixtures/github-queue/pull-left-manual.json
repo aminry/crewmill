@@ -1,0 +1,33 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "id": "PR_kwDOAAAAAA88AAAABAAAANA",
+        "number": 3,
+        "state": "OPEN",
+        "merged": false,
+        "mergedAt": null,
+        "mergedBy": null,
+        "headRefOid": "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e",
+        "mergeCommit": null,
+        "mergeQueueEntry": null,
+        "timelineItems": {
+          "nodes": [
+            {
+              "__typename": "AddedToMergeQueueEvent",
+              "createdAt": "2026-12-25T08:12:32Z",
+              "actor": { "login": "dev-one" }
+            },
+            {
+              "__typename": "RemovedFromMergeQueueEvent",
+              "createdAt": "2026-12-25T08:12:37Z",
+              "reason": "manual",
+              "actor": { "login": "dev-one" },
+              "beforeCommit": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}
