@@ -11,6 +11,14 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
 - Claude Code runs its Bash tool in a process group of its own, so a signal to the CLI's group alone does not reach a running tool; the supervisor signals every process below the CLI as well.
 - The `result` event's `total_cost_usd` is that turn's cost; a turn stopped by a signal has no `result`, so its cost is not counted until cost moves to tokens times the price table.
 
+## Reviews on it
+
+- A G5 review ran end to end on a scratch installation set to `standalone`, with the real `claude` CLI, the supervisor run by hand from the worktree, and a throwaway draft pull request in a disposable repository: the review job opened a standalone workspace and session, the supervisor ran one turn (`--permission-mode auto`, no MCP server loaded), the reviewer read the pull request with `gh`, ran its tests, and posted its verdict with `crewmill verdict`, and the next pass archived the session and its workspace and recorded the turn's cost.
+- That `crewmill verdict` exits 1 after posting (`comment posted, but the notice failed`), since the builder's notice cannot go on this runtime yet; the reviewer read it as posted and ended its turn.
+- A supervisor started from an agent's shell has that agent's `PASEO_AGENT_ID`; a turn that kept it would post as that agent, and `crewmill verdict` would refuse it, so turns drop another runtime's session variables.
+- Give the supervisor the installation's own `crewmill` command first on its `PATH`: the installed wrapper sets `FACTORY_HOME` to its own installation, so another installation's wrapper would post for that one.
+- The factory reads a project's file from its checkout's `origin` default branch, not the working tree: to rehearse on a scratch installation with a project file of its own, make the product's `origin` a local bare clone with the file committed on its default branch.
+
 ## What the code relies on
 
 - On macOS, `kill(-pgid)` answers EPERM when the group's only member has exited and is not yet reaped; treat it as nothing left to signal.

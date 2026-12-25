@@ -1014,7 +1014,7 @@ A reading that cannot be taken stands in from the kept one for 30 minutes, and t
 ### The standalone runtime (`runtime/standalone/`)
 
 The standalone runtime runs provider CLIs directly, with Claude Code as its first adapter (`claude.ts`); `createStandaloneRuntime` builds it on an installation home.
-`createRuntime` does not choose it yet, so the factory's jobs still fail closed on an installation set to `standalone` until reviews, builders and the lead run on it.
+`createRuntime` chooses it only for the jobs in `STANDALONE_JOBS` (the review job, `job: 'reviews'`), so every other job still fails closed with `not-implemented` on an installation set to `standalone`, until builders and the lead run on it.
 Everything it knows is in the installation home:
 
 | Path                                 | What it holds                                                                                                                                                                                                                       |
@@ -1037,6 +1037,20 @@ Everything it knows is in the installation home:
 - A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
 - `archive` needs `force` while a turn runs, and the supervisor then stops the turn; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session runs in it (by workspace or by a folder inside it), and otherwise stays, with the reason (git's own refusal included) in the record's `workspaceKept`; archiving again tries again.
 - `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.
+- `list` and `inspect` report a session's status in the names the factory reads (`RuntimeSession.status`): `running` while a turn runs or a message waits for one, `error` once a turn failed or turns are held, `closed` once archived, and `idle` otherwise; the record keeps its own.
+- A turn names its session with `CREWMILL_SESSION_ID` (and `CREWMILL_RUNTIME=standalone`), and never passes on another runtime's session variables (`PASEO_AGENT_ID`, `PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID`), so a supervisor started from a Paseo agent's shell does not lend it that agent's identity; `callerSessionId` reads either runtime's variable.
+
+#### Reviews on the standalone runtime
+
+On an installation set to `standalone`, the review job (`crewmill reviews`, `recycle/reviews-tick.sh`) starts, counts and retires its review sessions on the standalone runtime; the recycle pass, which also dispatches reviews, fails closed with the rest until builders run there, so the review job alone dispatches them.
+
+- A review's workspace is a standalone local workspace on `review-<id>` in the scratch root, with no Paseo project; folders are compared by real path, since the runtime keeps a folder's real path.
+- The session gets the same `reviewSessionSpec` as on Paseo (the gate's routed entry, the `team`, `role` and `review` labels, `FACTORY_AGENT_ROLE`, `FACTORY_SCRATCH` and `FACTORY_HOME`), and the reviewer role's MCP servers, tools and turn limit come from `runtime-roles.json` under its role label (`reviewer`, `security`), with none by default.
+- The supervisor runs its turn; its `crewmill verdict` names the session by `CREWMILL_SESSION_ID`, so the verdict is checked against the review row as a Paseo agent's is.
+- The verdict notice to the builder does not go yet, since `crewmill send` fails closed there: the verdict is posted and recorded, and the command says `comment posted, but the notice failed`.
+- Review slots count the review rows as on Paseo, and the installation cap counts the runtime's listing, which holds every session of the installation's projects in its home, by their labels; the supervisor's `maxTurns` also caps the turns running at once, and a review waiting for a turn lists as `running`.
+- Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the folder stays for the scratch sweep), and records the cost the CLI reported for its turns.
+- The supervisor must run (`agents/install.sh on`), with the installation's `crewmill` command on its `PATH`, since a review session runs `crewmill verdict`.
 
 ## Installing
 
