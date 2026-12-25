@@ -4476,6 +4476,15 @@ describe("GitHub's merge queue, which shows in no pull request field the list re
         'none',
         'none',
       ]);
+      // Only the collector writes it: an agent's word is dropped.
+      expect(COLLECTOR_FIELDS.has('queueEntry')).toBe(true);
+      record(paths, () => ({
+        by: 'lead:88f005b3',
+        op: 'set',
+        subject: 'pr:10',
+        fields: { queueEntry: 'queued' },
+      }));
+      expect(fields(10).queueEntry).toBe('none');
     });
   });
 });

@@ -1427,10 +1427,10 @@ const trainOf = (branch: string, number: number) =>
     : /^train\/(\d+)$/.exec(branch)?.[1];
 
 /**
- * An open pull request's `queueEntry` field from the pass's read of the queue:
- * none written when that read failed, so the last reading stays, and null
- * (none recorded) when the engine has no queue read or the pull request is
- * not on the base the queue serves.
+ * An open pull request's `queueEntry` field from the pass's read of the queue.
+ * A failed read writes no field, so the last reading stays; null removes the
+ * field when the engine has no queue read or the pull request is not on the
+ * base the queue serves.
  */
 function queueEntryField(
   read: QueueSnapshot | undefined,
