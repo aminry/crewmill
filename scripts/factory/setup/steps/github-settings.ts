@@ -16,7 +16,11 @@ import {
   ownProjectRevision,
   productDirectory,
 } from '../../project-bootstrap.ts';
-import { GITHUB_ACTIONS_APP_ID } from '../../project-defaults.ts';
+import {
+  factoryLandingQueue,
+  GITHUB_ACTIONS_APP_ID,
+  productLandingQueue,
+} from '../../project-defaults.ts';
 import { loadProjectFile, validateProjectConfig } from '../../project-file.ts';
 import type { Project, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
@@ -96,7 +100,7 @@ export interface RulesetMergeResult {
 
 export interface VariableSource {
   factoryMergeQueue: { variable: string; value: string } | null;
-  productMergeQueue: { variable: string; value: string };
+  productMergeQueue: { variable: string; value: string } | null;
   extra?: Record<string, string>;
 }
 
@@ -353,18 +357,23 @@ function variableSourceFor(
 ): VariableSource {
   const sameRepo =
     config.factory.repo.toLowerCase() === config.product.repo.toLowerCase();
+  const factoryQueue = factoryLandingQueue(config);
+  const productQueue = productLandingQueue(config);
   return {
     factoryMergeQueue:
-      sameRepo && config.factory.mergeQueue
+      sameRepo && factoryQueue.engine === 'mergify'
         ? {
-            variable: config.factory.mergeQueue.variable,
-            value: config.factory.mergeQueue.value,
+            variable: factoryQueue.variable,
+            value: factoryQueue.value,
           }
         : null,
-    productMergeQueue: {
-      variable: config.product.mergeQueue.variable,
-      value: config.product.mergeQueue.value,
-    },
+    productMergeQueue:
+      productQueue.engine === 'mergify'
+        ? {
+            variable: productQueue.variable,
+            value: productQueue.value,
+          }
+        : null,
     ...(extra ? { extra: { ...extra } } : {}),
   };
 }
@@ -390,7 +399,7 @@ export function resolveDesiredVariables(
       source.factoryMergeQueue.value,
     );
     if (err) return { desired: [], error: err };
-  } else if (mergeQueueAnswer === 'mergify') {
+  } else if (mergeQueueAnswer === 'mergify' && source.productMergeQueue) {
     const err = put(
       source.productMergeQueue.variable,
       source.productMergeQueue.value,

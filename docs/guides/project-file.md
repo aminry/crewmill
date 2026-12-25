@@ -12,7 +12,8 @@ A field the installed factory version does not know is left out with one warning
 
 The file declares:
 
-- **Repository and workflows**: the repository, base branch, labels, the CI workflows, the review-gates check name and the app that publishes it, and the merge queue bot.
+- **Repository and workflows**: the repository, base branch, labels, the CI workflows, and the review-gates check name and the app that publishes it.
+- **Landing queue** (`landing.queue`): the merge-queue engine (`none`, `github` or `mergify`) and its settings, replacing the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks.
 - **Builder seats**: one entry per builder role, with its number of seats (`slots`), and optionally its roster row, key and issue label, which default from the role.
   A new builder is one entry.
 - **Reviews**: how G5 and G6 verdict comments look, which paths are exempt from G6 (docs, tests, report-only code) and which Markdown files a script reads and so needs G6.
