@@ -1159,7 +1159,19 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         .slice(items.indexOf(item) + 1)
         .filter((other) => !other.held && !unread.has(other.head))
         .map((other) => {
-          const planned = state.heads[other.head];
+          // A record of another plan (one `hold` left, other pair lines) is
+          // planned again when its draft runs, which then owes every run.
+          const stored = state.heads[other.head];
+          const members = other.members ?? [];
+          const planned =
+            stored &&
+            (samePlan(stored, batchPlan(members, deps.targets)) ||
+              samePlan(
+                stored,
+                batchPlan(members, deps.targets, { keepMerged: true }),
+              ))
+              ? stored
+              : undefined;
           return {
             deadline: deadlineOf(other),
             // One with a failed suite runs nothing more.
@@ -1290,8 +1302,13 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           outcome = runOne(deps, item, target, pairs[target.context] ?? '');
           // Asked while the turn is held, so no pulls run gets in before an
           // at-once rerun while GitHub answers.
-          if (deadline !== undefined && outcome.state !== 'waiting')
-            gone = !!outcome.starved && draftGone();
+          if (
+            deadline !== undefined &&
+            outcome.state !== 'waiting' &&
+            outcome.starved &&
+            (record.starved?.[target.context] ?? 0) < STARVED_RERUNS
+          )
+            gone = draftGone();
         } finally {
           release();
         }

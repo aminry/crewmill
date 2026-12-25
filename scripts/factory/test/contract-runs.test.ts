@@ -1115,7 +1115,13 @@ describe('a pass', () => {
         one.number === 31
           ? { ...one, createdAt: new Date(OPENED - 25 * MINUTE).toISOString() }
           : one;
-      for (const behind of ['held', 'unread', 'failed', 'owing'] as const) {
+      for (const behind of [
+        'held',
+        'unread',
+        'failed',
+        'owing',
+        'released',
+      ] as const) {
         root = testTempDir('contract-runs-');
         scratch = join(root, 'scratch');
         mkdirSync(scratch);
@@ -1133,6 +1139,25 @@ describe('a pass', () => {
           // say what it is now.
           .filter((one) => behind !== 'unread' || one.number !== 8);
         if (behind === 'unread') world.memberViewDown = true;
+        // Released: held in an earlier pass, so its record is the one `hold`
+        // left, and no longer held now; it owes its run.
+        if (behind === 'released')
+          writeFileSync(
+            join(root, stateFile('queue')),
+            JSON.stringify({
+              version: 1,
+              heads: {
+                [sha('2')]: {
+                  subject: 'queue:31',
+                  pairs: 'held',
+                  contexts: [],
+                  results: {},
+                  held: 'fork #8: not released',
+                  at: new Date(OPENED).toISOString(),
+                },
+              },
+            }),
+          );
         if (behind === 'failed')
           writeFileSync(
             join(root, stateFile('queue')),
@@ -1160,7 +1185,7 @@ describe('a pass', () => {
           behind,
           // The control: one that still owes its run stops the rerun, and
           // then runs it.
-          behind === 'owing' ? [30, 31] : [30, 30, 30],
+          behind === 'owing' || behind === 'released' ? [30, 31] : [30, 30, 30],
         ]);
       }
     });
