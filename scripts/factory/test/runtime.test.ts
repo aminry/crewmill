@@ -23,6 +23,7 @@ import { factoryPaths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
+import { recycle } from '../recycle.ts';
 import { reviewProjectId } from '../review-runner.ts';
 import type { Runner, RunResult } from '../runner.ts';
 import { projectFixture } from './project-fixture.ts';
@@ -58,6 +59,7 @@ import {
   type SessionLogs,
 } from '../runtime/index.ts';
 import { reloadProblem, sendToRole } from '../send.ts';
+import { initSeatState } from '../seat-state.ts';
 import { projectWorktrees } from '../session-listing.ts';
 import { sweep } from '../sweep.ts';
 import { listedSessions } from '../task-adopt.ts';
@@ -564,6 +566,23 @@ describe('installation settings name the runtime and default to paseo', () => {
         () => new Date('2026-12-24T12:00:00.000Z'),
         () => true,
         () => undefined,
+      ),
+    ).toThrow(/standalone.*not implemented/i);
+    initSeatState(installRoot);
+    expect(() =>
+      recycle(
+        {
+          paths: installPaths,
+          run: neverCalled,
+          now: () => new Date('2026-12-24T12:00:00.000Z'),
+          mode: 'dry',
+          program: installRoot,
+          roots: [installRoot],
+          checkout: installRoot,
+          scratch: installRoot,
+          out: () => undefined,
+        },
+        emptyState(),
       ),
     ).toThrow(/standalone.*not implemented/i);
   });

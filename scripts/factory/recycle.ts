@@ -1820,8 +1820,9 @@ const runtimeOf = (deps: Deps) =>
 
 /** One `paseo project ls --json`, or null when the command failed or did not answer with a list. */
 function listProjects(deps: Deps): { projectId?: unknown }[] | null {
+  const runtime = runtimeOf(deps);
   try {
-    return runtimeOf(deps).projects();
+    return runtime.projects();
   } catch {
     return null;
   }
@@ -1831,8 +1832,9 @@ function listProjects(deps: Deps): { projectId?: unknown }[] | null {
 function listSessions(deps: Deps): PaseoAgent[] | null {
   // The plain listing also takes this team's sessions in the installation's
   // worktrees that only the global one shows (session-listing.ts).
+  const runtime = runtimeOf(deps);
   try {
-    return runtimeOf(deps).list({
+    return runtime.list({
       lateStarts: {
         team: TEAM,
         roots: deps.listingRoots ?? deps.roots,
@@ -1845,8 +1847,9 @@ function listSessions(deps: Deps): PaseoAgent[] | null {
 
 /** What `paseo inspect` says of one session, or null when it failed or answered without the facts the job judges by. */
 function inspect(deps: Deps, id: string): Inspected | null {
+  const runtime = runtimeOf(deps);
   try {
-    const detail = runtimeOf(deps).inspect(id);
+    const detail = runtime.inspect(id);
     if (
       typeof detail.archived !== 'boolean' ||
       typeof detail.cwd !== 'string' ||
@@ -3026,8 +3029,9 @@ export function staleWorkspace(
 
 /** Each workspace's folder from `paseo workspace ls --json`, or null when it cannot be read. */
 function workspaceFolders(deps: Deps): Map<string, string> | null {
+  const runtime = runtimeOf(deps);
   try {
-    const body = runtimeOf(deps).workspace.list();
+    const body = runtime.workspace.list();
     return new Map(
       body.flatMap((one) =>
         typeof one.id === 'string' && typeof one.cwd === 'string'
@@ -7499,7 +7503,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           const afterMessages = recentMessages(
             deps.run,
             agent.id,
-            deps.runtime,
+            runtimeOf(deps),
           );
           const latestAssistant = afterMessages
             ?.filter((item) => item.type === 'assistant_message')
