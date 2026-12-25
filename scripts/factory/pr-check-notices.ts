@@ -60,11 +60,13 @@ const failedOnItsOwn = new Set(['failure', 'timed_out']);
 
 const draftCheck = 'Draft checks';
 const draftInputs = 'Draft inputs';
+const draftCoveragePreflight = 'Draft criterion preflight';
 const draftUnitTests = 'Draft unit tests';
 const draftBundles = 'Draft bundles';
 const draftCoverage = 'Draft criterion coverage';
 const preQueueCheck = 'Pre-queue checks';
 const downloadDraftInputs = 'Download the draft inputs';
+const slotGuards = ['Require a draft slot', 'Require a secret slot'];
 /** The project's Draft workflow file, whose jobs this pass reports. */
 export const draftWorkflow = 'draft-checks.yml';
 const REVIEW_RECHECK_MS = 10 * 60_000;
@@ -95,6 +97,7 @@ const factoryContractJob = 'Factory contract / Factory contract tests';
 const productJobs = [
   draftCheck,
   draftInputs,
+  draftCoveragePreflight,
   draftUnitTests,
   draftBundles,
   factoryContractJob,
@@ -308,8 +311,9 @@ function failedOnlyAt(
  *   fails at Download the draft inputs; Draft unit tests also runs its test
  *   step on !cancelled(), which fails reading the missing inputs before any
  *   test runs.
- * - Draft criterion coverage runs after Draft unit tests and Draft inputs and,
- *   without unit-test reports, can fail at Check acceptance criteria.
+ * - Draft criterion coverage runs after Draft criterion preflight, Draft unit
+ *   tests and Draft inputs and, without unit-test reports, can fail at Check
+ *   acceptance criteria.
  */
 function followedRefusal(job: Job, refused: Job) {
   if (job.name === preQueueCheck)
@@ -324,7 +328,9 @@ function followedRefusal(job: Job, refused: Job) {
   }
   return (
     job.name === draftCoverage &&
-    (refused.name === draftUnitTests || refused.name === draftInputs) &&
+    (refused.name === draftUnitTests ||
+      refused.name === draftInputs ||
+      refused.name === draftCoveragePreflight) &&
     failedOnlyAt(job, 'Check acceptance criteria')
   );
 }
@@ -339,7 +345,7 @@ function isDraftSlotRefusal(jobs: Job[]) {
     (job) =>
       productJobs.includes(job.name) &&
       !job.name.includes(' / ') &&
-      failedOnlyAt(job, 'Require a draft slot'),
+      slotGuards.some((guard) => failedOnlyAt(job, guard)),
   );
   const [only] = refused;
   return (
