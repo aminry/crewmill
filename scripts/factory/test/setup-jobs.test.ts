@@ -8,6 +8,11 @@ import {
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import {
+  resolveJobPrefix,
+  selectLegacyInstallation,
+  type LegacyInstallation,
+} from '../legacy-installation.ts';
 import { realRunner, type RunResult, type Runner } from '../runner.ts';
 import { launchdPlistPath } from '../setup/changes.ts';
 import {
@@ -75,6 +80,7 @@ function mockWorld(
     interactive?: boolean;
     typed?: string[];
     confirm?: boolean;
+    appPresent?: boolean;
   } = {},
 ): MockWorld {
   const root = testTempDir('setup-jobs-');
@@ -82,6 +88,8 @@ function mockWorld(
   const userHome = join(root, 'user-home');
   mkdirSync(home, { recursive: true });
   mkdirSync(userHome, { recursive: true });
+  if (options.appPresent !== false)
+    mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const uid = 501;
   const prefix = options.prefix ?? 'io.github.crewmill.';
   const loaded = new Set<string>();
@@ -389,6 +397,39 @@ describe('jobs setup step previews', () => {
 });
 
 describe('jobs already installed are left alone and task runner stays dry', () => {
+  test('plans nothing when <home>/app is missing and fails verify pointing to install.sh', async () => {
+    const w = mockWorld({ appPresent: false });
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ dryRun: true, answers: { preset: 'team' } }),
+      ),
+    ).toBe(0);
+    const dryOut = w.out.join('\n');
+    expect(dryOut).toContain(`app checkout ${join(w.home, 'app')}: missing`);
+    expect(dryOut).toContain('  changes: none');
+    expect(dryOut).not.toContain('watch/install.sh');
+    expect(dryOut).not.toContain('recycle/install.sh dry');
+    expect(w.ran).toEqual([]);
+
+    // Applying runs zero installers and verify fails naming install.sh.
+    w.out.length = 0;
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({ yes: true, answers: { preset: 'solo', jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(w.ran).toEqual([]);
+    const applyOut = w.out.join('\n');
+    expect(applyOut).toContain(
+      `FAILED app: run ${join(SCRIPTS_DIR, 'install.sh')} to install the installation and io.github.crewmill.collect`,
+    );
+    expect(applyOut).toContain(
+      `FAILED collect: run ${join(SCRIPTS_DIR, 'install.sh')} to install the installation and io.github.crewmill.collect`,
+    );
+  });
+
   test('leaves missing collect to install.sh and fails verify pointing to it', async () => {
     const w = mockWorld();
     expect(
@@ -522,6 +563,30 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     );
     expect(output).not.toContain(
       'FAILED sweep: run crewmill setup --only jobs',
+    );
+
+    // Also leave an orphan loaded sweep agent without a plist on disk untouched.
+    const orphan = mockWorld();
+    for (const [name, env] of [
+      ['collect', {}],
+      ['watch', {}],
+      ['recycle', { FACTORY_RECYCLE: 'dry' }],
+      ['workspace-sweep', { FACTORY_WORKSPACE_SWEEP: 'on' }],
+    ] as const) {
+      const label = `io.github.crewmill.${name}`;
+      writePlist(orphan.userHome, label, env);
+      orphan.loaded.add(label);
+    }
+    orphan.loaded.add('io.github.crewmill.sweep');
+    expect(
+      await runSetup(
+        orphan.deps,
+        setupOptions({ yes: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(1);
+    expect(orphan.ran.filter((call) => call.command === 'bash')).toEqual([]);
+    expect(orphan.out.join('\n')).toContain(
+      'sweep (io.github.crewmill.sweep): loaded without plist',
     );
   });
 
@@ -995,5 +1060,194 @@ describe('jobs validation and crewmill doctor', () => {
       expect(await runDoctorSteps(w.deps)).toBe(0);
       expect(w.out).toContain('  jobs: ok');
     }
+  });
+
+  test('selectLegacyInstallation and resolveJobPrefix cover legacy, named, custom-home and same-repo cases', () => {
+    const userHome = '/tmp/legacy-test-user';
+    const legacy: LegacyInstallation = {
+      home: '.local/share/old-factory',
+      configDir: '.config/old-factory',
+      jobPrefix: 'io.example.old.',
+      repo: 'acme/old-repo',
+    };
+    const legacyHome = resolve(userHome, legacy.home);
+
+    // 1. FACTORY_HOME set and matching the legacy home (vs another home).
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/crewmill',
+        installation: undefined,
+        userHome,
+        factoryHome: legacyHome,
+        checkout: '/tmp/elsewhere',
+      }),
+    ).toEqual(legacy);
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/crewmill',
+        installation: undefined,
+        userHome,
+        factoryHome: resolve(userHome, '.local/share/crewmill'),
+        checkout: resolve(legacyHome, 'product'),
+      }),
+    ).toBeUndefined();
+
+    // 2. FACTORY_HOME unset with checkout under the legacy home (vs elsewhere).
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/crewmill',
+        installation: undefined,
+        userHome,
+        factoryHome: undefined,
+        checkout: resolve(legacyHome, 'product'),
+      }),
+    ).toEqual(legacy);
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/crewmill',
+        installation: undefined,
+        userHome,
+        factoryHome: undefined,
+        checkout: '/tmp/other/product',
+      }),
+    ).toBeUndefined();
+
+    // 3. Named installation never takes the legacy prefix, and adds its name.
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/crewmill',
+        installation: 'demo',
+        userHome,
+        factoryHome: legacyHome,
+        checkout: resolve(legacyHome, 'product'),
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveJobPrefix('io.github.crewmill.', {
+        legacyPrefix: legacy.jobPrefix,
+      }),
+    ).toBe('io.example.old.');
+    expect(
+      resolveJobPrefix('io.github.crewmill.', { installation: 'demo' }),
+    ).toBe('io.github.crewmill-demo.');
+    expect(
+      resolveJobPrefix('io.custom.app.', { legacyPrefix: legacy.jobPrefix }),
+    ).toBe('io.custom.app.');
+
+    // 4. Non-default configured home keeps its own prefix.
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'acme/shop',
+        configuredHome: '.local/share/custom-home',
+        installation: undefined,
+        userHome,
+        factoryHome: legacyHome,
+        checkout: resolve(legacyHome, 'product'),
+      }),
+    ).toBeUndefined();
+
+    // 5. Legacy repo equal to product repo is rejected.
+    expect(
+      selectLegacyInstallation({
+        legacy,
+        productRepo: 'ACME/Old-Repo',
+        configuredHome: '.local/share/crewmill',
+        installation: undefined,
+        userHome,
+        factoryHome: legacyHome,
+        checkout: resolve(legacyHome, 'product'),
+      }),
+    ).toBeUndefined();
+  });
+
+  test('jobs preview uses the legacy job prefix when the installation lives at the legacy home', async () => {
+    const root = testTempDir('setup-jobs-legacy-');
+    const userHome = join(root, 'user');
+    const legacyHome = join(userHome, '.local', 'share', 'old-factory');
+    mkdirSync(join(legacyHome, 'app', '.git'), { recursive: true });
+    const checkout = projectFixture(join(legacyHome, 'product'));
+    writeFileSync(
+      join(checkout, '.factory', 'project.yml'),
+      [
+        'version: 1',
+        'preset: solo',
+        'product:',
+        '  repo: acme/shop',
+        '  base: main',
+        '  queueChecks: [CI result]',
+        'builderSeats:',
+        '  - role: platform',
+      ].join('\n') + '\n',
+    );
+    writeFileSync(
+      join(checkout, '.factory', 'legacy-installation.json'),
+      JSON.stringify({
+        home: '.local/share/old-factory',
+        configDir: '.config/old-factory',
+        jobPrefix: 'io.example.old.',
+        repo: 'acme/old-repo',
+      }),
+    );
+    fixtureGit(
+      checkout,
+      'add',
+      '.factory/project.yml',
+      '.factory/legacy-installation.json',
+    );
+    fixtureGit(checkout, 'commit', '-m', 'Add legacy installation declaration');
+    fixtureGit(
+      checkout,
+      'update-ref',
+      'refs/remotes/origin/main',
+      fixtureGit(checkout, 'rev-parse', 'HEAD'),
+    );
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const deps: EngineDeps = {
+      steps: [createJobsStep({ scriptsDir: SCRIPTS_DIR })],
+      home: legacyHome,
+      userHome,
+      uid: 501,
+      env: { HOME: userHome, FACTORY_HOME: legacyHome },
+      run: () => fail,
+      io: {
+        out: (line) => out.push(line),
+        err: (line) => err.push(line),
+        interactive: false,
+        ask: async () => {
+          throw new Error('non-interactive');
+        },
+        confirm: async () => true,
+        waitForPerson: async () => {},
+        now: () => new Date('2026-12-25T06:00:00Z'),
+      },
+    };
+    expect(
+      await runSetup(
+        deps,
+        setupOptions({ dryRun: true, answers: { jobs: [] } }),
+      ),
+    ).toBe(0);
+    const preview = out.join('\n');
+    expect(preview).toContain(
+      'installation: default (job prefix io.example.old.)',
+    );
+    expect(preview).toContain('label: io.example.old.watch');
+    expect(preview).toContain(
+      `plist: ${launchdPlistPath(userHome, 'io.example.old.watch')}`,
+    );
+    expect(preview).toContain('label: io.example.old.recycle');
   });
 });

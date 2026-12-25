@@ -192,6 +192,8 @@ export interface JobsFacts {
   userHome: string;
   agentsDir: string;
   scriptsDir: string;
+  /** Whether `<home>/app/.git` exists so job installers can run. */
+  appPresent: boolean;
   detectedPreset: Preset | null;
   jobs: Record<JobId, DetectedJob>;
 }
@@ -435,6 +437,8 @@ export function createJobsStep(
       );
       const agentsDir = join(userHome, 'Library', 'LaunchAgents');
       const agentsDirPresent = existsSync(agentsDir);
+      const appDir = context.home ? join(context.home, 'app') : '';
+      const appPresent = Boolean(appDir) && existsSync(join(appDir, '.git'));
       const scriptsDir = resolveScriptsDir(context, options.scriptsDir);
       const jobs = {} as Record<JobId, DetectedJob>;
 
@@ -445,10 +449,10 @@ export function createJobsStep(
           const plistPresent = isRegularFile(plist);
           let loaded = false;
           let mode: string | null = null;
-          // Probe `reviews` whenever LaunchAgents exists so an orphaned loaded
-          // reviews agent without a plist is never silently booted out by
-          // `recycle/install.sh dry`.
-          if (plistPresent || (spec.id === 'reviews' && agentsDirPresent)) {
+          // Probe launchctl whenever a plist or LaunchAgents folder exists so
+          // loaded agents without a plist (such as orphan reviews or a job
+          // loaded from elsewhere) are detected and never silently overwritten.
+          if (plistPresent || agentsDirPresent) {
             const printed = context.run(
               'launchctl',
               ['print', `gui/${uid}/${label}`],
@@ -491,12 +495,17 @@ export function createJobsStep(
         userHome,
         agentsDir,
         scriptsDir,
+        appPresent,
         detectedPreset,
         jobs,
       };
       const recycleAgent = jobs.recycle.agents[0]!;
+      const appLine = appPresent
+        ? `app checkout ${appDir}: present`
+        : `app checkout ${appDir || '<home>/app'}: missing (run ${join(scriptsDir, 'install.sh')} first)`;
       const lines = [
         `installation: ${installation ?? 'default'} (job prefix ${prefix})`,
+        appLine,
         `preset: ${detectedPreset ?? 'custom (default)'}`,
         ...JOB_SPECS.map((spec) =>
           detectJobLine(spec, jobs[spec.id], recycleAgent),
@@ -509,8 +518,16 @@ export function createJobsStep(
       const { facts } = detected;
       const allInstallablePresent = JOB_SPECS.filter(
         (spec) => spec.installer !== null,
-      ).every((spec) => hasExistingPlist(facts.jobs[spec.id]));
-      if (allInstallablePresent && !Object.hasOwn(answers, 'jobs')) return [];
+      ).every(
+        (spec) =>
+          hasExistingPlist(facts.jobs[spec.id]) ||
+          facts.jobs[spec.id].agents.some((agent) => agent.loaded),
+      );
+      if (
+        (!facts.appPresent || allInstallablePresent) &&
+        !Object.hasOwn(answers, 'jobs')
+      )
+        return [];
       const preset = effectivePreset(facts, answers);
       return [
         {
@@ -526,6 +543,8 @@ export function createJobsStep(
 
     plan(detected, answers): Change[] {
       const { facts } = detected;
+      // Every job installer requires `<home>/app` created by top-level `install.sh`.
+      if (!facts.appPresent) return [];
       const optional = selectedOptionalJobs(facts, answers);
       const reviewsAgent = facts.jobs.reviews.agents[0]!;
       const changes: Change[] = [];
@@ -538,9 +557,14 @@ export function createJobsStep(
         )
           continue;
         const state = facts.jobs[spec.id];
-        // Leave alone any job already installed or with an existing plist on
-        // disk so an owner's mode switch (such as dry) or bootout is preserved.
-        if (state.installed || hasExistingPlist(state)) continue;
+        // Leave alone any job already installed, loaded, or with an existing
+        // plist on disk so an owner's switch (such as dry) or bootout stays intact.
+        if (
+          state.installed ||
+          hasExistingPlist(state) ||
+          state.agents.some((agent) => agent.loaded)
+        )
+          continue;
         // `recycle/install.sh dry` boots out and deletes `reviews`, so never
         // run it while `reviews` exists on disk or is loaded in launchd.
         if (
@@ -579,6 +603,18 @@ export function createJobsStep(
       const uid = context.uid ?? process.getuid?.() ?? 0;
       const { facts } = await this.detect(context);
       const checks: Check[] = [];
+      if (!facts.appPresent) {
+        const collectLabel = facts.jobs.collect.agents[0]!.label;
+        const installerPath = join(facts.scriptsDir, 'install.sh');
+        checks.push({
+          name: 'app',
+          ok: false,
+          lines: [
+            `app checkout ${context.home ? join(context.home, 'app') : '<home>/app'}: missing`,
+          ],
+          fix: `run ${installerPath} to install the installation and ${collectLabel}`,
+        });
+      }
       const recycleAgent = facts.jobs.recycle.agents[0]!;
       const reviewsAgent = facts.jobs.reviews.agents[0]!;
       const explicitOptional =
@@ -654,8 +690,10 @@ export function createJobsStep(
 
         if (spec.category === 'optional') {
           const selected = explicitOptional.has(spec.id as OptionalJobId);
-          const anyPlist = hasExistingPlist(state);
-          if (!selected && !anyPlist) continue;
+          const anyPresentOrLoaded =
+            hasExistingPlist(state) ||
+            state.agents.some((agent) => agent.loaded);
+          if (!selected && !anyPresentOrLoaded) continue;
         }
 
         if (spec.id === 'recycle') {
@@ -694,6 +732,7 @@ export function createJobsStep(
         const ok = state.installed;
         const line = detectJobLine(spec, state, recycleAgent);
         const anyPlist = hasExistingPlist(state);
+        const anyLoaded = state.agents.some((agent) => agent.loaded);
         const existingMode =
           state.agents.length === 1 ? state.agents[0]!.mode : null;
         const installerArgs =
@@ -706,7 +745,9 @@ export function createJobsStep(
         ].join(' ');
         let fix: string | undefined;
         if (!ok) {
-          if (anyPlist) {
+          if (!facts.appPresent) {
+            fix = `run ${join(facts.scriptsDir, 'install.sh')} first, then crewmill setup --only jobs`;
+          } else if (anyPlist || anyLoaded) {
             const unloaded = state.agents.filter(
               (agent) => agent.plistPresent && !agent.loaded,
             );

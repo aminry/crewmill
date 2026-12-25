@@ -1,5 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -295,6 +301,7 @@ function git(checkout: string) {
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
   const bin = testTempDir('setup-cli-bin-');
+  mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const answers = join(home, 'setup.yml');
   writeFileSync(answers, 'mergeQueue: none\njobs: []\n');
   stub(
