@@ -296,7 +296,7 @@ flowchart LR
 3. The design pull request goes through the review policy like any other change, and shows an estimated cost from the factory's median task cost.
 4. The owner approves the goal: `crewmill goal approve <goal>` from the owner shell, or the owner's decision on the dashboard.
    Approval is recorded on the goal issue with the exact design head it approved.
-5. `crewmill goal file <goal>` files one issue per task through the task store, with the project's wave, epic and role labels, `Depends on: issue N` lines, and the goal as their parent.
+5. `crewmill goal file <goal>` files one issue per task through the task store, with the project's wave, epic and role labels, `Depends on: #N, #M` lines, and the goal as their parent.
    It runs `--dry-run` first and shows the issues it would file.
    Each filed issue carries a marker with the goal and the task key, so a second run files only what is missing.
 6. The dispatcher picks the issues up as it does today, and the goal closes when its last task closes.
