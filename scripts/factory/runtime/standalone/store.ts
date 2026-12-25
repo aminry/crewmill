@@ -11,6 +11,7 @@
 //   sessions/<id>/turns/<n>/         a turn: its messages, prompt and CLI output
 //   sessions/<id>/mcp.json           the role's MCP servers, written at each turn
 //   sessions/<id>.lock               the record's writer lock (lock.ts)
+//   sessions/.supervisor.lock        the supervisor's lock: one supervisor per home
 import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
@@ -280,6 +281,8 @@ export function createSessionStore(options: SessionStoreOptions) {
     ensureRoot,
     folder,
     turnPath,
+    /** The lock the running supervisor holds (lock.ts), which tells whether one runs. */
+    supervisorLock: join(root, '.supervisor.lock'),
     mcpConfigPath: (id: string) => join(folder(id), 'mcp.json'),
     logPath: (id: string) => join(root, `${requireId(id)}.log`),
 
@@ -421,8 +424,12 @@ export function createSessionStore(options: SessionStoreOptions) {
       return deliveryOrder(taken);
     },
 
-    /** Put back in the inbox every message turn `n` took, for a turn that never started. */
-    unclaim(id: string, n: number): number {
+    /**
+     * Put back in the inbox every message turn `n` took, for a turn that never
+     * started, under their own names so they keep their place; `redelivered`
+     * counts one more delivery on each, for a turn whose CLI may have seen them.
+     */
+    unclaim(id: string, n: number, redelivered = false): number {
       const source = join(turnPath(id, n), 'messages');
       let names: string[];
       try {
@@ -433,7 +440,17 @@ export function createSessionStore(options: SessionStoreOptions) {
       }
       let moved = 0;
       for (const name of names.filter((one) => MESSAGE_FILE.test(one))) {
-        renameSync(join(source, name), join(inboxPath(id), name));
+        if (redelivered) {
+          const message = parseMessage(
+            readJson(join(source, name), `message ${name}`),
+            name,
+          );
+          writeWhole(
+            join(inboxPath(id), name),
+            `${JSON.stringify({ ...message, redelivered: (message.redelivered ?? 0) + 1 }, null, 2)}\n`,
+          );
+          rmSync(join(source, name));
+        } else renameSync(join(source, name), join(inboxPath(id), name));
         moved++;
       }
       return moved;

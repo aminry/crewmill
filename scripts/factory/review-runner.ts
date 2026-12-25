@@ -145,6 +145,8 @@ const TURN_GRACE = 15 * 60_000;
 const SETTLED_FOR = 10 * 60_000;
 /** How often a session that stays unreconcilable is named again. */
 const TROUBLE_REPEAT = 60 * 60_000;
+/** How long the standalone supervisor stays down before a pass says so. */
+const SUPERVISOR_DOWN_GRACE = 2 * 60_000;
 const LAUNCH_ATTEMPTS = REVIEW_START_ATTEMPTS;
 const START_RETRY = 5 * 60_000;
 
@@ -866,12 +868,18 @@ export function tickReviews(deps: Deps) {
       }
       const baseDispatch = (): Pick<
         Dispatch,
-        'job' | 'recycle' | 'compactTroubleLoggedAt'
+        | 'job'
+        | 'recycle'
+        | 'compactTroubleLoggedAt'
+        | 'supervisorTroubleLoggedAt'
       > => ({
         ...(dispatch.job ? { job: dispatch.job } : {}),
         ...(dispatch.recycle ? { recycle: dispatch.recycle } : {}),
         ...(dispatch.compactTroubleLoggedAt
           ? { compactTroubleLoggedAt: dispatch.compactTroubleLoggedAt }
+          : {}),
+        ...(dispatch.supervisorTroubleLoggedAt
+          ? { supervisorTroubleLoggedAt: dispatch.supervisorTroubleLoggedAt }
           : {}),
       });
       if (rows.every((row) => row.archivedAt)) {
@@ -1055,6 +1063,48 @@ export function tickReviews(deps: Deps) {
             tellLost(review);
       }
 
+      // A runtime whose turns its own supervisor runs (the standalone one):
+      // with that down, every review session waits for a turn that never
+      // comes, still listed as `running` and holding its slot, so the pass
+      // says so and starts none until it runs again.
+      const supervisor = runtime.supervisor?.();
+      const waitingOnSupervisor =
+        supervisor && !supervisor.alive
+          ? rows.filter(
+              (row) =>
+                !row.archivedAt &&
+                (row.status === 'queued' ||
+                  row.status === 'starting' ||
+                  row.status === 'active') &&
+                !row.proofPlan,
+            )
+          : [];
+      // Since when the passes have found it down, kept while it stays down.
+      let supervisorDown: string | undefined;
+      if (waitingOnSupervisor.length) {
+        const now = deps.now();
+        supervisorDown = dispatch.supervisorDown ?? now.toISOString();
+        // A supervisor launchd is restarting (a new app release) is down for
+        // seconds: only one that stays down is trouble.
+        if (
+          now.getTime() - Date.parse(supervisorDown) >= SUPERVISOR_DOWN_GRACE &&
+          !(
+            now.getTime() -
+              Date.parse(dispatch.supervisorTroubleLoggedAt ?? '') <
+            TROUBLE_REPEAT
+          )
+        ) {
+          dispatch.supervisorTroubleLoggedAt = now.toISOString();
+          const queued = waitingOnSupervisor.filter(
+            (row) => row.status === 'queued',
+          ).length;
+          const sessions = waitingOnSupervisor.length - queued;
+          deps.out(
+            `REVIEW ACTION: the standalone supervisor is not running (${supervisor!.detail}), first found down at ${supervisorDown}: ${sessions} review session(s) wait for a turn and ${queued} queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+          );
+        }
+      }
+
       const reviewLimits = deps.reviewLimits ?? REVIEW_SESSION_LIMITS;
       const caps = deps.projectCaps ?? projectCapsOf(process.env);
       let liveListed = listed.filter((agent) => !retiredAgents.has(agent.id));
@@ -1125,7 +1175,7 @@ export function tickReviews(deps: Deps) {
       let installationCap: InstallationCapWait | undefined;
       let launchLockUnavailable = false;
       for (const reviewer of ['g5', 'g6'] as const) {
-        if (launchLockUnavailable) break;
+        if (launchLockUnavailable || supervisorDown) break;
         const currentRows = step('read review queue', () =>
           withReviews(deps.paths, (stored) => stored, queueLock),
         );
@@ -1266,6 +1316,7 @@ export function tickReviews(deps: Deps) {
           ...(atInstallationCap.length && installationCap
             ? { atInstallationCap, installationCap }
             : {}),
+          ...(supervisorDown ? { supervisorDown } : {}),
         }),
       );
     } catch (error) {
