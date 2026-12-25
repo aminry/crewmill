@@ -70,6 +70,8 @@ export interface LeadFacts {
 export interface LeadStepOptions {
   factoryCli?: string;
   userHome?: string;
+  /** Why the lead may not start on an account; defaults to the usage policy's `accountExclusion`. */
+  exclusion?: (account: string, role: string, now: Date) => string | null;
 }
 
 const short = (id: string) => id.slice(0, 8);
@@ -197,7 +199,7 @@ async function detectLead(
     facts.routes = launch.leadRoutes().map((route) => {
       const entry = routes.MODEL_ENTRIES[route];
       const account = routes.accountOf(entry.provider, entry.model);
-      const excluded = capacity.accountExclusion(
+      const excluded = (options.exclusion ?? capacity.accountExclusion)(
         account,
         launch.leadRole(),
         new Date(),

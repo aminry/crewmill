@@ -156,6 +156,8 @@ export interface LaunchDeps {
   paseoProjectId?: string;
   /** Waits between listing reads; tests pass a no-op. */
   pause?: (ms: number) => void;
+  /** Why the lead may not start on an account; defaults to the usage policy's `accountExclusion`. */
+  exclusion?: (account: string, role: string, now: Date) => string | null;
 }
 
 const sleep = (ms: number) =>
@@ -225,7 +227,7 @@ export function launchLead(deps: LaunchDeps, route: string): number {
       out(`REFUSED: the private seat state is unreadable: ${firstLine(error)}`);
       return 1;
     }
-    const excluded = accountExclusion(
+    const excluded = (deps.exclusion ?? accountExclusion)(
       accountOf(entry.provider, entry.model),
       TASK_PROJECT.desk,
       now(),

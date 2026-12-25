@@ -242,6 +242,49 @@ describe('the lead step', () => {
     expect(refused.made).toEqual([]);
   });
 
+  test('offers no route whose account the usage policy keeps from the lead', async () => {
+    const providers = [
+      { provider: 'claude', available: true, error: null },
+      { provider: 'codex', available: true, error: null },
+    ];
+    const exclusion = (account: string, role: string) =>
+      account === 'claude' && role === 'lead'
+        ? 'subscription ended at 2026-12-01T00:00:00Z'
+        : null;
+    const t = harness(
+      [createLeadStep({ factoryCli: CLI, exclusion })],
+      paseoReads([], providers),
+    );
+    expect(await runSetup(t.deps, t.options({ planJson: true }))).toBe(0);
+    const [step] = JSON.parse(t.out.join('\n')).steps;
+    expect(step.detected.lines).toContain(
+      'lead routes: antigravity-opus (antigravity/claude-opus-5-5, no account), opus (claude/claude-opus-5-5, subscription ended at 2026-12-01T00:00:00Z), astra (codex/gpt-6.2-astra)',
+    );
+    expect(step.questions).toEqual([
+      expect.objectContaining({
+        id: 'lead.model',
+        options: [{ value: 'astra', label: 'astra: codex/gpt-6.2-astra' }],
+        suggestion: 'astra',
+      }),
+    ]);
+
+    // An answer naming the excluded route is refused, and nothing is planned.
+    const refused = harness(
+      [createLeadStep({ factoryCli: CLI, exclusion })],
+      paseoReads([], providers),
+    );
+    expect(
+      await runSetup(
+        refused.deps,
+        refused.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(2);
+    expect(refused.err.join('\n')).toContain(
+      'question lead.model (lead): the answer is one of astra',
+    );
+    expect(refused.made).toEqual([]);
+  });
+
   test('seats a lead session that already runs instead of starting another', async () => {
     const t = harness(
       [createLeadStep({ factoryCli: CLI })],
@@ -586,7 +629,7 @@ describe('crewmill seat launch', () => {
     expect(readLeadLaunch(t.home)?.session).toBe(STARTED);
   });
 
-  test('refuses before opening anything without a seat state, a Paseo project or a checkout', () => {
+  test('refuses before opening anything without a seat state, a Paseo project, a checkout or an account the lead may use', () => {
     const cases: [Parameters<typeof direct>[1], string][] = [
       [
         { paseoProjectId: 'prj_0000000000000000' },
@@ -597,6 +640,15 @@ describe('crewmill seat launch', () => {
       [
         { home: testTempDir('seat-launch-no-state-') },
         'REFUSED: the private seat state is missing: run crewmill seat init first',
+      ],
+      [
+        {
+          exclusion: (account, role) =>
+            account === 'claude' && role === 'lead'
+              ? 'reserved for reviewer, security'
+              : null,
+        },
+        "REFUSED: the opus route's account is not for the lead: reserved for reviewer, security",
       ],
     ];
     for (const [overrides, message] of cases) {
