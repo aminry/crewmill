@@ -29,7 +29,9 @@ export interface LeadRoute {
   /** `provider/model`. */
   entry: string;
   account: string;
-  /** Whether the runtime has the route's account. */
+  /** Why the lead may not use the route's account (`reserved for ...`), or null. */
+  excluded: string | null;
+  /** Whether the runtime has the route's account and the lead may use it. */
   available: boolean;
 }
 
@@ -56,6 +58,13 @@ export interface LeadFacts {
   routes: LeadRoute[];
   /** Why the runtime's accounts could not be read, or null. */
   accountsError: string | null;
+  /** A launch that may still start late, and when its grace ends. */
+  pendingLaunch: {
+    at: string;
+    workspace: string;
+    session?: string;
+    until: string;
+  } | null;
 }
 
 export interface LeadStepOptions {
@@ -83,6 +92,7 @@ async function detectLead(
     unseated: [],
     routes: [],
     accountsError: null,
+    pendingLaunch: null,
   };
   // These read the project's settings, which may refuse to load.
   let modules;
@@ -93,6 +103,7 @@ async function detectLead(
       seats: await import('../../seat-state.ts'),
       launch: await import('../../lead-launch.ts'),
       routes: await import('../../model-routes.ts'),
+      capacity: await import('../../capacity.ts'),
       runtime: await import('../../runtime/index.ts'),
       probes: await import('../probes.ts'),
     };
@@ -103,7 +114,8 @@ async function detectLead(
       lines: [`project: unknown (${facts.projectError})`],
     };
   }
-  const { log, product, seats, launch, routes, runtime, probes } = modules;
+  const { log, product, seats, launch, routes, capacity, runtime, probes } =
+    modules;
   const root = log.factoryPaths(context.env).root;
   facts.root = root;
   const lines = [`project home: ${root}`];
@@ -156,8 +168,21 @@ async function detectLead(
   for (const one of facts.unseated)
     lines.push(`unseated lead session: ${sessionText(one)}`);
 
-  // A route is asked only when a session has to start.
+  // A launch that may still start late holds off another (lead-launch.ts).
   if (!facts.seated && !facts.listingError && facts.unseated.length === 0) {
+    facts.pendingLaunch = launch.pendingLeadLaunch(root, new Date());
+    if (facts.pendingLaunch)
+      lines.push(
+        `lead launch: started at ${facts.pendingLaunch.at} in ${facts.pendingLaunch.workspace}${facts.pendingLaunch.session ? ` as ${facts.pendingLaunch.session}` : ''}, not listed yet; it may still start late until ${facts.pendingLaunch.until}`,
+      );
+  }
+  // A route is asked only when a session has to start.
+  if (
+    !facts.seated &&
+    !facts.listingError &&
+    facts.unseated.length === 0 &&
+    !facts.pendingLaunch
+  ) {
     let accounts: string[] = [];
     try {
       const probe = probes.probeRuntimes(
@@ -172,11 +197,17 @@ async function detectLead(
     facts.routes = launch.leadRoutes().map((route) => {
       const entry = routes.MODEL_ENTRIES[route];
       const account = routes.accountOf(entry.provider, entry.model);
+      const excluded = capacity.accountExclusion(
+        account,
+        launch.leadRole(),
+        new Date(),
+      );
       return {
         route,
         entry: `${entry.provider}/${entry.model}`,
         account,
-        available: accounts.includes(account),
+        excluded,
+        available: accounts.includes(account) && !excluded,
       };
     });
     lines.push(
@@ -184,7 +215,7 @@ async function detectLead(
         facts.routes
           .map(
             (one) =>
-              `${one.route} (${one.entry}${one.available ? '' : ', no account'})`,
+              `${one.route} (${one.entry}${one.excluded ? `, ${one.excluded}` : one.available ? '' : ', no account'})`,
           )
           .join(', ') || 'none'
       }`,
@@ -358,9 +389,11 @@ export function createLeadStep(
         ? 'start the agent runtime (paseo start) and run crewmill setup --only lead'
         : facts.unseated.length
           ? `seat one with crewmill setup --only lead (or crewmill seat assign lead <session>)`
-          : !facts.seated && available.length === 0
-            ? `enable a provider for one of the lead's routes (${facts.routes.map((one) => one.entry).join(', ')}) and run crewmill setup --only lead`
-            : 'run crewmill setup --only lead';
+          : facts.pendingLaunch
+            ? `wait for the lead launch in ${facts.pendingLaunch.workspace} to be listed, or until ${facts.pendingLaunch.until}, then run crewmill setup --only lead`
+            : !facts.seated && available.length === 0
+              ? `enable a provider for one of the lead's routes (${facts.routes.map((one) => one.entry).join(', ')}) and run crewmill setup --only lead`
+              : 'run crewmill setup --only lead';
       const lead: Check = {
         name: 'lead',
         ok: facts.seated,

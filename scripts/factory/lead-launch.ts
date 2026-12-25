@@ -8,12 +8,20 @@
 // the reviewed route table for the desk role, and the team and role labels.
 // A lead the roster already names, while its session is listed, is kept; a
 // live session that already runs as the lead is never started beside.
+//
+// Paseo can give up on a start and make the session minutes later, so a
+// launch records itself (`lead-launch.json`) before `paseo run`, and no new
+// launch starts within the grace recycle gives a late start
+// (LATE_START_GRACE_MS): the late session is then seated, not doubled.
+import { readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { accountExclusion } from './capacity.ts';
 import { withLock } from './lock.ts';
 import { sharedRoot, type Paths } from './log.ts';
 import { paseoProjectIdAt } from './local-settings.ts';
 import {
+  accountOf,
   MODEL_ENTRIES,
   modelRouteOrder,
   type ModelRoute,
@@ -25,7 +33,12 @@ import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { RuntimeSession } from './runtime/runtime.ts';
 import type { Runner } from './runner.ts';
 import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
-import { rosterLockPath, rosterPath } from './seat-state.ts';
+import {
+  readSeatState,
+  rosterLockPath,
+  rosterPath,
+  writePrivate,
+} from './seat-state.ts';
 import { hasParent } from './session-caps.ts';
 import { projectScope } from './session-listing.ts';
 
@@ -35,6 +48,58 @@ const PLACEHOLDER_PROJECT = /^prj_0+$/;
 /** How often, and how far apart, the listing is read for the new session. */
 const LISTING_TRIES = 5;
 const LISTING_PAUSE_MS = 2_000;
+const WORKSPACE = /^wks_[0-9a-f]+$/;
+/** recycle.ts's LATE_START_GRACE_MS: how long a launch may still start late. */
+export const LEAD_LAUNCH_GRACE_MS = 10 * 60_000;
+export const LEAD_LAUNCH_FILE = 'lead-launch.json';
+
+/** A lead launch that ran: its session may start late until `at` plus the grace. */
+export interface LeadLaunch {
+  at: string;
+  workspace: string;
+  /** The session `paseo run` named, when it named one. */
+  session?: string;
+}
+
+const launchPath = (root: string) => join(root, LEAD_LAUNCH_FILE);
+
+/** The last lead launch, or null; an unreadable or malformed record reads as none. */
+export function readLeadLaunch(root: string): LeadLaunch | null {
+  let body: Partial<LeadLaunch> | null;
+  try {
+    body = JSON.parse(readFileSync(launchPath(root), 'utf8')) as typeof body;
+  } catch {
+    return null;
+  }
+  return typeof body?.at === 'string' &&
+    Number.isFinite(Date.parse(body.at)) &&
+    typeof body.workspace === 'string' &&
+    WORKSPACE.test(body.workspace) &&
+    (body.session === undefined ||
+      (typeof body.session === 'string' && SESSION.test(body.session)))
+    ? {
+        at: body.at,
+        workspace: body.workspace,
+        ...(body.session ? { session: body.session } : {}),
+      }
+    : null;
+}
+
+/** The launch still within its grace at `now`, and when the grace ends. */
+export function pendingLeadLaunch(root: string, now: Date) {
+  const launch = readLeadLaunch(root);
+  if (!launch) return null;
+  const until = Date.parse(launch.at) + LEAD_LAUNCH_GRACE_MS;
+  return now.getTime() < until
+    ? { ...launch, until: new Date(until).toISOString() }
+    : null;
+}
+
+const forgetLeadLaunch = (root: string) =>
+  rmSync(launchPath(root), { force: true });
+
+/** The lead's role label: the project's desk. */
+export const leadRole = () => TASK_PROJECT.desk;
 
 /** The desk role's reviewed routes, in the project's order. */
 export function leadRoutes(): ModelRoute[] {
@@ -84,8 +149,11 @@ export interface LaunchDeps {
   run: Runner;
   out: (line: string) => void;
   runtime?: AgentRuntime;
-  /** The product checkout the lead works in; defaults to the program's. */
-  checkout?: string;
+  now?: () => Date;
+  /** The product checkout the lead works in; defaults to the program's, and null is none found. */
+  checkout?: string | null;
+  /** The Paseo project; defaults to `product.paseoProjectId`. */
+  paseoProjectId?: string;
   /** Waits between listing reads; tests pass a no-op. */
   pause?: (ms: number) => void;
 }
@@ -95,8 +163,11 @@ const sleep = (ms: number) =>
 
 function productCheckout(env: NodeJS.ProcessEnv) {
   const program = programDirectory(env);
-  return program ? join(program, PRODUCT.checkoutFromProgram) : undefined;
+  return program ? join(program, PRODUCT.checkoutFromProgram) : null;
 }
+
+const firstLine = (error: unknown) =>
+  ((error as Error).message ?? String(error)).split('\n')[0]!.slice(0, 200);
 
 /** Start and seat the project's first lead on a route of the desk's table: the exit status. */
 export function launchLead(deps: LaunchDeps, route: string): number {
@@ -117,6 +188,7 @@ export function launchLead(deps: LaunchDeps, route: string): number {
   });
   const listing = () =>
     runtime.list({ lateStarts: projectScope() }) as RuntimeSession[];
+  const now = deps.now ?? (() => new Date());
   return withLock(rosterLockPath(root), () => {
     const seated = readRoster(rosterPath(root))?.lead;
     const sessions = listing();
@@ -124,6 +196,7 @@ export function launchLead(deps: LaunchDeps, route: string): number {
       seated &&
       sessions.some((one) => one.id === seated && leadLabelled(one))
     ) {
+      forgetLeadLaunch(root);
       out(`kept: the roster's lead ${seated} is listed`);
       return 0;
     }
@@ -134,13 +207,44 @@ export function launchLead(deps: LaunchDeps, route: string): number {
       );
       return 1;
     }
-    const checkout = deps.checkout ?? productCheckout(deps.env);
+    const pending = pendingLeadLaunch(root, now());
+    if (pending) {
+      out(
+        `REFUSED: the lead launch at ${pending.at} (workspace ${pending.workspace}${pending.session ? `, session ${pending.session}` : ''}) may still start late: no new launch before ${pending.until}; once it is listed, crewmill setup --only lead seats it`,
+      );
+      return 1;
+    }
+    try {
+      if (!readSeatState(root)) {
+        out(
+          'REFUSED: the private seat state is missing: run crewmill seat init first',
+        );
+        return 1;
+      }
+    } catch (error) {
+      out(`REFUSED: the private seat state is unreadable: ${firstLine(error)}`);
+      return 1;
+    }
+    const excluded = accountExclusion(
+      accountOf(entry.provider, entry.model),
+      TASK_PROJECT.desk,
+      now(),
+    );
+    if (excluded) {
+      out(
+        `REFUSED: the ${route} route's account is not for the lead: ${excluded}`,
+      );
+      return 1;
+    }
+    const checkout =
+      deps.checkout === undefined ? productCheckout(deps.env) : deps.checkout;
     if (!checkout) {
       out('REFUSED: the product checkout could not be found');
       return 1;
     }
+    const configured = deps.paseoProjectId ?? PRODUCT.paseoProjectId;
     const project =
-      PRODUCT.paseoProjectId || paseoProjectIdAt(runtime.projects(), checkout);
+      configured || paseoProjectIdAt(runtime.projects(), checkout);
     if (!project || PLACEHOLDER_PROJECT.test(project)) {
       out(
         `REFUSED: no one Paseo project has ${checkout} as its folder, and no product.paseoProjectId is set: add the checkout as a Paseo project first`,
@@ -154,41 +258,71 @@ export function launchLead(deps: LaunchDeps, route: string): number {
     if ('refused' in made)
       out(`the lead starts without a scratch root: ${made.refused}`);
     const role = TASK_PROJECT.desk;
-    const workspace = runtime.workspace.create({
-      isolation: 'local',
-      path: checkout,
-      project,
-      title: `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
-    });
-    const started = runtime.start({
-      role,
-      entry,
-      workspace: workspace.id!,
-      title: `${TASK_PROJECT.name} lead`,
-      labels: { team: TASK_PROJECT.team, role, phase: '2' },
-      env: {
-        FACTORY_AGENT_ROLE: role,
-        ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
-        ...(deps.env.FACTORY_PROJECT_ID
-          ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
-          : {}),
-      },
-      prompt: firstLeadPrompt(root),
-    });
+    let workspace: string;
+    try {
+      workspace = runtime.workspace.create({
+        isolation: 'local',
+        path: checkout,
+        project,
+        title: `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
+      }).id!;
+    } catch (error) {
+      out(`FAILED: the lead's workspace did not open: ${firstLine(error)}`);
+      return 1;
+    }
+    // Recorded before the start, so a start that fails, times out or stops
+    // this process still holds off a second launch while it may start late.
+    const record = (launch: LeadLaunch) =>
+      writePrivate(launchPath(root), `${JSON.stringify(launch)}\n`);
+    const at = now().toISOString();
+    record({ at, workspace });
+    const retry = new Date(Date.parse(at) + LEAD_LAUNCH_GRACE_MS).toISOString();
+    let started: string;
+    try {
+      started = runtime.start({
+        role,
+        entry,
+        workspace,
+        title: `${TASK_PROJECT.name} lead`,
+        labels: { team: TASK_PROJECT.team, role, phase: '2' },
+        env: {
+          FACTORY_AGENT_ROLE: role,
+          ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),
+          ...(deps.env.FACTORY_PROJECT_ID
+            ? { FACTORY_PROJECT_ID: deps.env.FACTORY_PROJECT_ID }
+            : {}),
+        },
+        prompt: firstLeadPrompt(root),
+      }).id;
+    } catch (error) {
+      out(
+        `FAILED: the lead's start in workspace ${workspace} was not confirmed (${firstLine(error)}): it may still start late, so no new launch before ${retry}; once it is listed, crewmill setup --only lead seats it`,
+      );
+      return 1;
+    }
+    record({ at, workspace, session: started });
     out(
-      `started lead ${started.id} on ${entry.provider}/${entry.model} in ${workspace.id}`,
+      `started lead ${started} on ${entry.provider}/${entry.model} in ${workspace}`,
     );
+    const later = `once it is listed, run crewmill seat assign lead ${started}`;
     for (let attempt = 0; attempt < LISTING_TRIES; attempt++) {
       if (attempt) (deps.pause ?? sleep)(LISTING_PAUSE_MS);
-      const agents = listing() as PaseoAgent[];
-      if (!agents.some((one) => one.id === started.id)) continue;
-      assignRoster(root, 'lead', started.id, agents);
+      let agents: PaseoAgent[];
+      try {
+        agents = listing() as PaseoAgent[];
+      } catch (error) {
+        out(
+          `REFUSED: the sessions could not be read (${firstLine(error)}): ${later}`,
+        );
+        return 1;
+      }
+      if (!agents.some((one) => one.id === started)) continue;
+      assignRoster(root, 'lead', started, agents);
+      forgetLeadLaunch(root);
       out(`assigned lead in the private factory roster`);
       return 0;
     }
-    out(
-      `REFUSED: ${started.id} is not listed yet: once it is, run crewmill seat assign lead ${started.id}`,
-    );
+    out(`REFUSED: ${started} is not listed yet: ${later}`);
     return 1;
   });
 }

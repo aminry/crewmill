@@ -90,7 +90,10 @@ export function seatCommand(
       return 2;
     }
     ensureRoot(paths);
-    return launchLead({ paths, env, run, out, runtime }, reason);
+    return launchLead(
+      { paths, env, run, out, runtime, now: () => now },
+      reason,
+    );
   }
   const role = name && commandRole(name);
   if (action === 'assign' && role && third && args.length === 3) {

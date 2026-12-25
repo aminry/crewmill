@@ -46,6 +46,8 @@ export interface FirstWorkStepOptions {
 }
 
 const MAX_LISTED = 5;
+/** The issues one role label's query reads. */
+const ISSUE_PAGE = 100;
 const MAX_TITLE = 60;
 
 /** A title cut to fit one listing line, at a word where it can be. */
@@ -150,58 +152,58 @@ async function detectFirstWork(
   facts.labels = labels;
   const lines = [`repository: ${repo}`];
 
-  const listed = context.run('gh', [
-    'issue',
-    'list',
-    '-R',
-    repo,
-    '--state',
-    'open',
-    '--limit',
-    '200',
-    '--json',
-    'number,title,labels',
-  ]);
-  let issues: unknown = null;
-  if (listed.code === 0) {
-    try {
-      issues = JSON.parse(listed.stdout);
-    } catch {
-      issues = null;
+  // One query per role label, so open issues of other kinds cannot fill the
+  // page and hide the tasks.
+  const found = new Map<number, string>();
+  let more = false;
+  for (const role of labels.roles) {
+    const listed = context.run('gh', [
+      'issue',
+      'list',
+      '-R',
+      repo,
+      '--state',
+      'open',
+      '--label',
+      role,
+      '--limit',
+      String(ISSUE_PAGE),
+      '--json',
+      'number,title',
+    ]);
+    let issues: unknown = null;
+    if (listed.code === 0) {
+      try {
+        issues = JSON.parse(listed.stdout);
+      } catch {
+        issues = null;
+      }
+    }
+    if (!Array.isArray(issues)) {
+      facts.issuesError =
+        listed.code === 0
+          ? 'gh issue list did not return a list'
+          : listed.stderr.trim().split('\n')[0] || `gh exited ${listed.code}`;
+      lines.push(`open task issues: unreadable (${facts.issuesError})`);
+      return { facts, lines };
+    }
+    if (issues.length >= ISSUE_PAGE) more = true;
+    for (const issue of issues) {
+      const { number, title } = (issue ?? {}) as {
+        number?: unknown;
+        title?: unknown;
+      };
+      if (typeof number === 'number' && typeof title === 'string')
+        found.set(number, title);
     }
   }
-  if (!Array.isArray(issues)) {
-    facts.issuesError =
-      listed.code === 0
-        ? 'gh issue list did not return a list'
-        : listed.stderr.trim().split('\n')[0] || `gh exited ${listed.code}`;
-    lines.push(`open task issues: unreadable (${facts.issuesError})`);
-    return { facts, lines };
-  }
-  const roles = new Set(labels.roles);
-  facts.openTasks = issues.flatMap((issue: unknown) => {
-    const {
-      number,
-      title,
-      labels: named,
-    } = (issue ?? {}) as {
-      number?: unknown;
-      title?: unknown;
-      labels?: unknown;
-    };
-    if (typeof number !== 'number' || typeof title !== 'string') return [];
-    const names = Array.isArray(named)
-      ? named.flatMap((label: unknown) => {
-          const name = (label as { name?: unknown } | null)?.name;
-          return typeof name === 'string' ? [name] : [];
-        })
-      : [];
-    return names.some((name) => roles.has(name)) ? [{ number, title }] : [];
-  });
+  facts.openTasks = [...found]
+    .sort(([a], [b]) => b - a)
+    .map(([number, title]) => ({ number, title }));
   const open = facts.openTasks;
   if (open.length) {
     lines.push(
-      `open task issues: ${open.length} (${open
+      `open task issues: ${open.length}${more ? ' or more' : ''} (${open
         .slice(0, MAX_LISTED)
         .map((one) => `#${one.number} ${clip(one.title)}`)
         .join('; ')}${open.length > MAX_LISTED ? '; ...' : ''})`,

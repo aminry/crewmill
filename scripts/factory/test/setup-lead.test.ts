@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factoryPaths } from '../log.ts';
-import { firstLeadPrompt, launchLead } from '../lead-launch.ts';
+import { firstLeadPrompt, launchLead, readLeadLaunch } from '../lead-launch.ts';
 import { readRoster } from '../product.ts';
 import { PRODUCT, PROJECT, TASK_PROJECT } from '../project.ts';
 import { workspaceArgs } from '../recycle.ts';
@@ -311,7 +311,10 @@ describe('the lead step', () => {
 });
 
 describe('crewmill seat launch', () => {
-  function fakeRuntime(listings: RuntimeSession[][]) {
+  function fakeRuntime(
+    listings: (RuntimeSession[] | Error)[],
+    starts: (string | Error)[] = [STARTED],
+  ) {
     const calls: { workspaces: WorkspaceSpec[]; starts: SessionSpec[] } = {
       workspaces: [],
       starts: [],
@@ -319,7 +322,11 @@ describe('crewmill seat launch', () => {
     let listed = 0;
     const runtime = {
       kind: 'paseo',
-      list: () => listings[Math.min(listed++, listings.length - 1)]!,
+      list: () => {
+        const next = listings[Math.min(listed++, listings.length - 1)]!;
+        if (next instanceof Error) throw next;
+        return next;
+      },
       projects: () => [],
       workspace: {
         create: (spec: WorkspaceSpec) => {
@@ -329,10 +336,39 @@ describe('crewmill seat launch', () => {
       },
       start: (spec: SessionSpec) => {
         calls.starts.push(spec);
-        return { id: STARTED, workspaceId: spec.workspace };
+        const next = starts[Math.min(calls.starts.length, starts.length) - 1]!;
+        if (next instanceof Error) throw next;
+        return { id: next, workspaceId: spec.workspace };
       },
     } as unknown as AgentRuntime;
     return { runtime, calls };
+  }
+
+  /** `launchLead` on a home with its seat state, at `now`. */
+  function direct(
+    runtime: AgentRuntime,
+    overrides: Partial<Parameters<typeof launchLead>[0]> & {
+      home?: string;
+      now?: () => Date;
+    } = {},
+  ) {
+    const home = overrides.home ?? testTempDir('seat-launch-direct-');
+    if (!overrides.home) saveSeatState(home, []);
+    const out: string[] = [];
+    const code = launchLead(
+      {
+        paths: factoryPaths({ FACTORY_HOME: home }),
+        env: { FACTORY_SCRATCH: join(home, 'scratch') },
+        run: () => ok(),
+        out: (line) => out.push(line),
+        runtime,
+        checkout: home,
+        pause: () => {},
+        ...overrides,
+      },
+      'opus',
+    );
+    return { code, out, home };
   }
 
   function launch(
@@ -341,6 +377,7 @@ describe('crewmill seat launch', () => {
     env: NodeJS.ProcessEnv = {},
   ) {
     const home = testTempDir('seat-launch-');
+    saveSeatState(home, []);
     const paths = factoryPaths({ FACTORY_HOME: home });
     const out: string[] = [];
     const code = seatCommand(
@@ -446,28 +483,131 @@ describe('crewmill seat launch', () => {
 
   test('a session not listed in time is named for a later seat assign', () => {
     const { runtime } = fakeRuntime([[]]);
-    const home = testTempDir('seat-launch-late-');
-    const out: string[] = [];
     const pauses: number[] = [];
-    expect(
-      launchLead(
-        {
-          paths: factoryPaths({ FACTORY_HOME: home }),
-          env: { FACTORY_SCRATCH: join(home, 'scratch') },
-          run: () => ok(),
-          out: (line) => out.push(line),
-          runtime,
-          checkout: home,
-          pause: (ms) => pauses.push(ms),
-        },
-        'opus',
-      ),
-    ).toBe(1);
+    const t = direct(runtime, { pause: (ms) => pauses.push(ms) });
+    expect(t.code).toBe(1);
     expect(pauses).toEqual([2_000, 2_000, 2_000, 2_000]);
-    expect(out.at(-1)).toBe(
-      `REFUSED: ${STARTED} is not listed yet: once it is, run crewmill seat assign lead ${STARTED}`,
+    expect(t.out.at(-1)).toBe(
+      `REFUSED: ${STARTED} is not listed yet: once it is listed, run crewmill seat assign lead ${STARTED}`,
     );
-    expect(existsSync(rosterPath(home))).toBe(false);
+    expect(existsSync(rosterPath(t.home))).toBe(false);
+    expect(readLeadLaunch(t.home)).toEqual({
+      at: expect.any(String),
+      workspace: 'wks_0a1b',
+      session: STARTED,
+    });
+  });
+
+  test('a start that is not confirmed holds off a second launch for the late-start grace', () => {
+    const at = new Date('2026-12-25T10:00:00.000Z');
+    const minutes = (n: number) => () => new Date(at.getTime() + n * 60_000);
+    const failed = fakeRuntime([[]], [new Error('paseo run timed out')]);
+    const first = direct(failed.runtime, { now: minutes(0) });
+    expect(first.code).toBe(1);
+    expect(first.out).toEqual([
+      "FAILED: the lead's start in workspace wks_0a1b was not confirmed (paseo run timed out): it may still start late, so no new launch before 2026-12-25T10:10:00.000Z; once it is listed, crewmill setup --only lead seats it",
+    ]);
+    expect(readLeadLaunch(first.home)).toEqual({
+      at: '2026-12-25T10:00:00.000Z',
+      workspace: 'wks_0a1b',
+    });
+
+    // A relaunch within the grace starts nothing.
+    const again = fakeRuntime([[]]);
+    const second = direct(again.runtime, { home: first.home, now: minutes(1) });
+    expect(second.code).toBe(1);
+    expect(second.out).toEqual([
+      'REFUSED: the lead launch at 2026-12-25T10:00:00.000Z (workspace wks_0a1b) may still start late: no new launch before 2026-12-25T10:10:00.000Z; once it is listed, crewmill setup --only lead seats it',
+    ]);
+    expect(again.calls.workspaces).toEqual([]);
+    expect(again.calls.starts).toEqual([]);
+
+    // The step plans no launch meanwhile, and verify says how long to wait.
+    const step = harness(
+      [createLeadStep({ factoryCli: CLI })],
+      paseoReads([]),
+      first.home,
+    );
+    const pending = readLeadLaunch(first.home)!;
+    writeFileSync(
+      join(first.home, 'lead-launch.json'),
+      JSON.stringify({ ...pending, at: new Date().toISOString() }),
+    );
+    return runSetup(
+      step.deps,
+      step.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+    ).then((code) => {
+      expect(code).toBe(1);
+      expect(step.made).toEqual([]);
+      expect(step.out).toContainEqual(
+        expect.stringMatching(
+          /^ {4}lead launch: started at \S+ in wks_0a1b, not listed yet; it may still start late until \S+$/,
+        ),
+      );
+      expect(step.out).toContainEqual(
+        expect.stringMatching(
+          /^ {2}FAILED lead: wait for the lead launch in wks_0a1b to be listed, or until \S+, then run crewmill setup --only lead$/,
+        ),
+      );
+
+      // Past the grace, with nothing started late, it launches again and
+      // clears the record once seated.
+      const late = fakeRuntime([
+        [],
+        [session(STARTED, { team: PROJECT.team, role: 'lead', phase: '2' })],
+      ]);
+      writeFileSync(
+        join(first.home, 'lead-launch.json'),
+        JSON.stringify({ ...pending }),
+      );
+      const third = direct(late.runtime, {
+        home: first.home,
+        now: minutes(11),
+      });
+      expect(third.code).toBe(0);
+      expect(late.calls.starts).toHaveLength(1);
+      expect(readRoster(rosterPath(first.home))?.lead).toBe(STARTED);
+      expect(existsSync(join(first.home, 'lead-launch.json'))).toBe(false);
+    });
+  });
+
+  test('a listing that fails after the start names the session for a later seat assign', () => {
+    const { runtime } = fakeRuntime([
+      [],
+      new Error('Cannot connect to daemon'),
+    ]);
+    const t = direct(runtime);
+    expect(t.code).toBe(1);
+    expect(t.out).toEqual([
+      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+      `REFUSED: the sessions could not be read (Cannot connect to daemon): once it is listed, run crewmill seat assign lead ${STARTED}`,
+    ]);
+    expect(existsSync(rosterPath(t.home))).toBe(false);
+    expect(readLeadLaunch(t.home)?.session).toBe(STARTED);
+  });
+
+  test('refuses before opening anything without a seat state, a Paseo project or a checkout', () => {
+    const cases: [Parameters<typeof direct>[1], string][] = [
+      [
+        { paseoProjectId: 'prj_0000000000000000' },
+        'add the checkout as a Paseo project first',
+      ],
+      [{ paseoProjectId: '' }, 'add the checkout as a Paseo project first'],
+      [{ checkout: null }, 'REFUSED: the product checkout could not be found'],
+      [
+        { home: testTempDir('seat-launch-no-state-') },
+        'REFUSED: the private seat state is missing: run crewmill seat init first',
+      ],
+    ];
+    for (const [overrides, message] of cases) {
+      const { runtime, calls } = fakeRuntime([[]]);
+      const t = direct(runtime, overrides);
+      expect(t.code).toBe(1);
+      expect(t.out).toEqual([expect.stringContaining(message)]);
+      expect(calls.workspaces).toEqual([]);
+      expect(calls.starts).toEqual([]);
+      expect(existsSync(join(t.home, 'lead-launch.json'))).toBe(false);
+    }
   });
 });
 
@@ -601,8 +741,13 @@ describe('the first-work step', () => {
     );
   });
 
-  function issues(result: RunResult): Runner {
+  /** Each builder role label's open issues; a role not named has none. */
+  function issues(
+    byRole: Record<string, RunResult> | RunResult = {},
+    asked: string[] = [],
+  ): Runner {
     return (command, args) => {
+      const role = args[7]!;
       expect([command, ...args]).toEqual([
         'gh',
         'issue',
@@ -611,46 +756,76 @@ describe('the first-work step', () => {
         PRODUCT.repo,
         '--state',
         'open',
+        '--label',
+        role,
         '--limit',
-        '200',
+        '100',
         '--json',
-        'number,title,labels',
+        'number,title',
       ]);
-      return result;
+      asked.push(role);
+      if ('code' in byRole) return byRole as RunResult;
+      return (byRole as Record<string, RunResult>)[role] ?? ok([]);
     };
   }
 
-  test('lists the open task issues and prints no template once there is one', async () => {
+  test('lists the open task issues of every builder role and prints no template once there is one', async () => {
+    const asked: string[] = [];
+    const long =
+      'Show the cart total with taxes and shipping on every page of the checkout';
     const t = harness(
       [createFirstWorkStep()],
       issues(
-        ok([
-          { number: 7, title: 'An epic', labels: [{ name: 'type:epic' }] },
-          {
-            number: 9,
-            title: 'Add the first page',
-            labels: [{ name: 'role:frontend' }],
-          },
-          {
-            number: 10,
-            title:
-              'Show the cart total with taxes and shipping on every page of the checkout',
-            labels: [{ name: 'role:backend' }, { name: 'wave:alpha' }],
-          },
-        ]),
+        {
+          'role:frontend': ok([{ number: 9, title: 'Add the first page' }]),
+          'role:backend': ok([
+            { number: 10, title: long },
+            { number: 9, title: 'Add the first page' },
+          ]),
+        },
+        asked,
       ),
     );
     expect(await runSetup(t.deps, t.options())).toBe(0);
+    // Detect, then verify detecting afresh: each builder role label once each.
+    const roles = [
+      'role:backend',
+      'role:frontend',
+      'role:platform',
+      'role:realtime',
+      'role:design',
+    ];
+    expect(asked).toEqual([...roles, ...roles]);
+    // An issue with two role labels counts once; the newest comes first.
     expect(t.out).toContain(
-      '    open task issues: 2 (#9 Add the first page; #10 Show the cart total with taxes and shipping on every...)',
+      '    open task issues: 2 (#10 Show the cart total with taxes and shipping on every...; #9 Add the first page)',
     );
     expect(t.out.join('\n')).not.toContain('file each task as one issue');
     expect(t.out).toContain('  open task issues: 2');
     expect(t.out).toContain('  first-work: done');
+
+    // A full page says there may be more.
+    const full = harness(
+      [createFirstWorkStep()],
+      issues({
+        'role:platform': ok(
+          Array.from({ length: 100 }, (_, index) => ({
+            number: index + 1,
+            title: `Task ${index + 1}`,
+          })),
+        ),
+      }),
+    );
+    expect(await runSetup(full.deps, full.options())).toBe(0);
+    expect(full.out).toContainEqual(
+      expect.stringMatching(
+        /^ {4}open task issues: 100 or more \(#100 Task 100;/,
+      ),
+    );
   });
 
   test('refuses goal mode until it exists, and fails verify when the issues cannot be read', async () => {
-    const goal = harness([createFirstWorkStep()], issues(ok([])));
+    const goal = harness([createFirstWorkStep()], issues());
     expect(
       await runSetup(
         goal.deps,
@@ -660,7 +835,7 @@ describe('the first-work step', () => {
     expect(goal.err.join('\n')).toContain(
       'question firstWork (first-work): the answer is one of template, not "goal"',
     );
-    const template = harness([createFirstWorkStep()], issues(ok([])));
+    const template = harness([createFirstWorkStep()], issues());
     expect(
       await runSetup(
         template.deps,
@@ -670,7 +845,7 @@ describe('the first-work step', () => {
 
     const offered = harness(
       [createFirstWorkStep({ goalMode: true })],
-      issues(ok([])),
+      issues(),
     );
     expect(
       await runSetup(offered.deps, offered.options({ planJson: true })),
@@ -687,7 +862,13 @@ describe('the first-work step', () => {
 
     const down = harness(
       [createFirstWorkStep()],
-      issues({ code: 1, stdout: '', stderr: 'HTTP 401: Bad credentials' }),
+      issues({
+        'role:frontend': {
+          code: 1,
+          stdout: '',
+          stderr: 'HTTP 401: Bad credentials',
+        },
+      }),
     );
     expect(await runSetup(down.deps, down.options())).toBe(1);
     expect(down.out).toContain(
