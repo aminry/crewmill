@@ -13,6 +13,7 @@ import { checkRunnerExposure } from '../runner-exposure.ts';
 import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
+import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -292,8 +293,21 @@ function git(checkout: string) {
 
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
+  const bin = testTempDir('setup-cli-bin-');
   const answers = join(home, 'setup.yml');
   writeFileSync(answers, 'mergeQueue: none\n');
+  stub(
+    bin,
+    'gh',
+    `case "$*" in
+  *"repos/acme/shop/labels"*) echo '[]' ;;
+  *"repos/acme/shop/rulesets"*) echo '[]' ;;
+  *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
+  *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
+  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","permissions":{"admin":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac`,
+  );
   const run = (...args: string[]) =>
     spawnSync(
       process.execPath,
@@ -305,7 +319,12 @@ test('crewmill setup previews through the command line and changes nothing', () 
         ...args,
       ],
       {
-        env: { ...process.env, HOME: home, FACTORY_HOME: home },
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: home,
+          FACTORY_HOME: home,
+        },
         encoding: 'utf8',
         timeout: 20_000,
       },
@@ -314,9 +333,22 @@ test('crewmill setup previews through the command line and changes nothing', () 
   const dry = run('acme/shop', '--dry-run', '--answers', answers);
   expect(dry.stderr).toBe('');
   expect(dry.status).toBe(0);
-  expect(dry.stdout.split('\n')).toEqual([
-    'setup --dry-run: previews only, nothing is changed',
-    `[1/1] state: ${createStateStep().title}`,
+  const lines = dry.stdout.split('\n');
+  expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContain(
+    `[1/2] github-settings: ${createGithubSettingsStep().title}`,
+  );
+  expect(lines).toContain(
+    '    repository: acme/shop (default branch: main, admin: yes)',
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/labels:'),
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
+  );
+  expect(lines.slice(-7)).toEqual([
+    `[2/2] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -327,7 +359,10 @@ test('crewmill setup previews through the command line and changes nothing', () 
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
   expect(JSON.parse(plan.stdout)).toMatchObject({
-    steps: [{ id: 'state', questions: [], changes: [] }],
+    steps: [
+      { id: 'github-settings', questions: [] },
+      { id: 'state', questions: [], changes: [] },
+    ],
     answers: {},
   });
   expect(run('--plan').status).toBe(2);

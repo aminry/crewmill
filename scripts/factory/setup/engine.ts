@@ -80,10 +80,15 @@ export class SetupStop extends Error {
 const indent = (lines: readonly string[], by = '  ') =>
   lines.map((line) => by + line);
 
-function readContext(deps: EngineDeps, phase: string): SetupContext {
+function readContext(
+  deps: EngineDeps,
+  phase: string,
+  answers?: Answers,
+): SetupContext {
   return {
     home: deps.home,
     env: deps.env,
+    ...(answers ? { answers } : {}),
     run: readOnlyRunner(deps.run, phase),
     perform: async (change) => {
       throw new Error(
@@ -344,6 +349,7 @@ async function applyPlanned(
   deps: EngineDeps,
   step: SetupStep,
   planned: readonly Change[],
+  answers?: Answers,
 ) {
   const left = new Map<string, number>();
   for (const change of planned) {
@@ -353,7 +359,7 @@ async function applyPlanned(
   const made: Change[] = [];
   const make = deps.make ?? makeChange;
   const context: SetupContext = {
-    ...readContext(deps, `${step.id} apply`),
+    ...readContext(deps, `${step.id} apply`, answers),
     perform: async (change) => {
       const key = changeKey(change);
       const count = left.get(key) ?? 0;
@@ -510,7 +516,9 @@ async function setupRun(
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
-    const detected = await step.detect(readContext(deps, `${step.id} detect`));
+    const detected = await step.detect(
+      readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+    );
     const settled = await answering.settle(step, detected, !changesNothing);
     const changes = settled.open.length
       ? null
@@ -542,9 +550,11 @@ async function setupRun(
         if (!(await io.confirm(`Make these ${changes.length} changes?`)))
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
-      await applyPlanned(deps, step, changes);
+      await applyPlanned(deps, step, changes, publicAnswers(answering));
       // The outcome holds once the step, detecting afresh, plans nothing more.
-      const after = await step.detect(readContext(deps, `${step.id} detect`));
+      const after = await step.detect(
+        readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+      );
       const more = step.plan(after, answering.all());
       if (more.length)
         throw new SetupStop(
@@ -552,7 +562,9 @@ async function setupRun(
           1,
         );
     }
-    const checks = await step.verify(readContext(deps, `${step.id} verify`));
+    const checks = await step.verify(
+      readContext(deps, `${step.id} verify`, publicAnswers(answering)),
+    );
     reportChecks(io, checks, '  ');
     const failed = checks.filter((check) => !check.ok);
     if (failed.length)
