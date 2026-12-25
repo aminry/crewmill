@@ -62,6 +62,25 @@ interface Pull {
   merge_commit_sha?: string;
 }
 
+/**
+ * How the queue engine accounts for a merged pull request. It asks with
+ * `inspect`, since an engine may tell its own landing only from GitHub's
+ * record of the queue (`github`), not from who merged it.
+ */
+function landedStatus(run: Runner, landing: Pull) {
+  return productQueueEngine(run).status(
+    {
+      repo: PRODUCT.repo,
+      number: landing.number,
+      merged: Boolean(landing.merged_at),
+      mergedBy: landing.merged_by?.login ?? null,
+      mergeCommitSha: landing.merge_commit_sha ?? null,
+      mergedAt: landing.merged_at ?? null,
+    },
+    { inspect: true },
+  );
+}
+
 interface State {
   since: number;
   ownerTold?: boolean;
@@ -604,12 +623,7 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
     read<Pull>(`pulls/${linked.number}`),
     PRODUCT.repo,
   );
-  const landed = productQueueEngine(run).status({
-    repo: PRODUCT.repo,
-    number: landing.number,
-    merged: Boolean(landing.merged_at),
-    mergedBy: landing.merged_by?.login ?? null,
-  });
+  const landed = landedStatus(run, landing);
   if (
     landing.number !== linked.number ||
     !(landed.kind === 'landed' && landed.byEngine) ||
@@ -629,7 +643,7 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
   if (ownerRole && !state.ownerTold) {
     const told = notify(
       ownerRole,
-      `INCIDENT: ${PRODUCT.name} main push CI run ${id} failed on Mergify landing #${landing.number} at ${sha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
+      `INCIDENT: ${PRODUCT.name} main push CI run ${id} failed on merge queue landing #${landing.number} at ${sha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
       owner && ID.test(owner) ? owner : undefined,
     );
     if (told === true) {
@@ -729,12 +743,7 @@ function autoSafetyRevert(
   if (!elapsed) return false;
 
   const landing = ownerReadable(read<Pull>(`pulls/${number}`), PRODUCT.repo);
-  const landed = productQueueEngine(run).status({
-    repo: PRODUCT.repo,
-    number: landing.number,
-    merged: Boolean(landing.merged_at),
-    mergedBy: landing.merged_by?.login ?? null,
-  });
+  const landed = landedStatus(run, landing);
   if (
     landing.number !== number ||
     !(landed.kind === 'landed' && landed.byEngine) ||

@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { emptyState } from '../fold.ts';
 import { G6_APPROVAL, PRODUCT } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
@@ -15,6 +15,13 @@ import {
 } from '../status.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { HEAD, subject, world, input } from './status-fixture.ts';
+import { onGitHubQueue } from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 test('status lists open builder pull requests with no owner marker (issue 4337)', () => {
   const state = emptyState();
@@ -670,4 +677,51 @@ test('an approval that lists fold-in items reads as approved, fold-ins pending u
   )[0]!.foldInsDeferred = true;
   expect(report()).not.toContain('fold-ins pending');
   expect(report()).toContain('#4130 G5 APPROVE 11:19 UTC');
+});
+
+describe("on GitHub's merge queue, which shows in no label or draft (issue 166)", () => {
+  onGitHubQueue();
+
+  test("a pull request in the collector's read of the queue stands in the merge queue, and says where", () => {
+    const state = emptyState();
+    const [key, pull] = subject(
+      'pr:4127',
+      'ready',
+      { sha: HEAD },
+      {
+        draft: false,
+        g5Head: HEAD,
+        g5Verdict: 'APPROVE',
+        labels: [],
+        queueEntry: 'queued',
+      },
+    );
+    state.subjects[key] = pull;
+    const report = () => statusLines(input({ state })).join('\n');
+    expect(pullKind(pull)).toBe('queued');
+    expect(report()).toContain(
+      'in the merge queue: #4127 2 h ago (waiting its turn)',
+    );
+    pull.fields.queueEntry = 'checking';
+    expect(pullKind(pull)).toBe('queued');
+    expect(report()).toContain(
+      'in the merge queue: #4127 2 h ago (tested or merging)',
+    );
+    expect(pullTrouble(pull)).toBeNull();
+    // A queued pull request a reviewer has not approved still names them.
+    pull.fields.reviewGuarded = true;
+    expect(report()).toContain(
+      'in the merge queue: #4127 2 h ago (waiting for G6)',
+    );
+    pull.fields.reviewGuarded = false;
+    // Out of the queue, or no read of it recorded: where its reviews put it.
+    for (const entry of ['none', undefined]) {
+      pull.fields.queueEntry = entry;
+      expect(pullKind(pull)).toBe('approved');
+      expect(report()).not.toContain('in the merge queue: #4127');
+    }
+    // A label says nothing of GitHub's queue.
+    pull.fields.labels = ['queued'];
+    expect(pullKind(pull)).toBe('approved');
+  });
 });

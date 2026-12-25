@@ -51,7 +51,9 @@ import type { CompiledReviewPolicy } from './review-policy.ts';
 import { QUEUE_WINDOW_MS, rootFailures, type QueueRuns } from './queue-runs.ts';
 import {
   productQueueEngine,
+  queueEntryFromField,
   type MergeQueueEngine,
+  type QueueEntrySnapshot,
 } from './merge-queue/index.ts';
 import { queueReason } from './queue-blockers.ts';
 import { foldInReason, pendingFoldIns } from './fold-in-hold.ts';
@@ -279,6 +281,7 @@ export function pullKind(
     labels,
     hasDraft: Boolean(draft),
     train: typeof fields.train === 'string' ? fields.train : null,
+    queueEntry: queueEntryFromField(fields.queueEntry),
   });
   if (queueStatus.kind === 'queued' || queueStatus.kind === 'checking')
     return 'queued';
@@ -292,6 +295,10 @@ export function pullKind(
   if (gatesApproved(subject, policy)) return 'approved';
   return 'review';
 }
+
+/** Where GitHub's queue holds a pull request, which it holds in no draft. */
+const entryWait = (entry: QueueEntrySnapshot) =>
+  entry.state === 'checking' ? 'tested or merging' : 'waiting its turn';
 
 function queueDraftStatus(draft: SubjectState): string {
   switch (draft.state) {
@@ -333,6 +340,7 @@ export function pullTrouble(
     labels,
     hasDraft: Boolean(draft),
     train: typeof fields.train === 'string' ? fields.train : null,
+    queueEntry: queueEntryFromField(fields.queueEntry),
   });
   if (queueStatus.kind === 'left') why.push('dequeued');
   if (draft?.state === 'red')
@@ -667,6 +675,8 @@ export function statusLines(input: StatusInput): string[] {
   const list = (kind: PullKind) =>
     (byKind.get(kind) ?? []).flatMap((pull) => {
       const draft = draftsByPull.get(pull.id);
+      // GitHub's queue holds it in no draft: its entry says where it is.
+      const entry = queueEntryFromField(pull.fields.queueEntry);
       // Name the reviewer the gate is waiting for, and keep the other blockers.
       const waitingFor = [
         ...(kind === 'queued' &&
@@ -715,11 +725,13 @@ export function statusLines(input: StatusInput): string[] {
           : kind === 'queued'
             ? draft
               ? queueDraftStatus(draft)
-              : (gateless('waiting for a queue draft') ??
-                queueReason(
-                  pull.fields.queueBlockers,
-                  'waiting for a queue draft',
-                ))
+              : entry
+                ? (gateless(entryWait(entry)) ?? entryWait(entry))
+                : (gateless('waiting for a queue draft') ??
+                  queueReason(
+                    pull.fields.queueBlockers,
+                    'waiting for a queue draft',
+                  ))
             : kind === 'review' || kind === 'draft'
               ? (checks ?? gateless(''))
               : null;

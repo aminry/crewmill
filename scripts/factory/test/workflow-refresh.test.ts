@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { G6_APPROVAL, PRODUCT } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
@@ -19,6 +19,17 @@ import {
   readRefreshState,
   writeRefreshState,
 } from '../workflow-refresh-state.ts';
+import {
+  isQueueRead,
+  onGitHubQueue,
+  queueAnswer,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const workflow = '.github/workflows/draft-checks.yml';
 const elapsed = '2026-12-15T08:00:00Z';
@@ -121,6 +132,10 @@ function fixture() {
   const pullReads = new Map<number, number>();
   let apiCalls = 0;
   let onClose: (pull: (typeof pulls)[number]) => void = () => undefined;
+  /** GitHub's merge queue, by pull request number, or unreadable. */
+  const queue = new Map<number, string>();
+  let queueFails = false;
+  let queueReads = 0;
   const answer = (body: unknown) => ({
     code: 0,
     stdout: JSON.stringify(body),
@@ -135,6 +150,12 @@ function fixture() {
     apiCalls++;
     const path = args[1]!;
     if (path === 'user') return answer({ id: 42 });
+    if (isQueueRead(args)) {
+      queueReads++;
+      return queueFails
+        ? { code: 1, stdout: '', stderr: 'HTTP 502' }
+        : queueAnswer(Object.fromEntries(queue));
+    }
     if (path === 'graphql') {
       return answer({
         data: {
@@ -297,6 +318,11 @@ function fixture() {
       loseClose = true;
     },
     apiCalls: () => apiCalls,
+    queue,
+    queueReads: () => queueReads,
+    failQueue: (fail: boolean) => {
+      queueFails = fail;
+    },
     failReopen: (fail: boolean) => {
       refuseReopen = fail;
     },
@@ -1345,4 +1371,61 @@ test('a pull request held by a queue request takes no batch slot and costs no pu
   expect(tick()).toBe(true);
   expect(writes).toEqual([]);
   expect(pullReads.get(1) ?? 0).toBe(0);
+});
+
+describe("on GitHub's merge queue, which shows in no label (issue 166)", () => {
+  onGitHubQueue();
+
+  test('a pull request in the queue is not closed, and is refreshed once it leaves', () => {
+    const { tick, land, queue, writes, notices } = fixture();
+    expect(tick()).toBe(true);
+    land();
+    queue.set(1, 'QUEUED');
+    queue.set(2, 'AWAITING_CHECKS');
+    expect(tick()).toBe(true);
+    expect(writes).toEqual([]);
+    expect(notices).toEqual([]);
+
+    queue.clear();
+    expect(tick()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(writes).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+    expect(notices).toEqual([
+      expect.stringMatching(/reopened.*#1.*Draft checks/),
+      expect.stringMatching(/#2.*conflicts/),
+    ]);
+  });
+
+  test("a pull request the queue takes after the pass's read is not closed: the queue is read again before the close", () => {
+    const { tick, land, queue, queueReads, writes, afterMerge } = fixture();
+    expect(tick()).toBe(true);
+    land();
+    afterMerge(() => queue.set(1, 'QUEUED'));
+    const before = queueReads();
+    expect(tick()).toBe(true);
+    expect(writes).toEqual([]);
+    expect(queueReads() - before).toBe(2);
+  });
+
+  test('an unreadable queue closes nothing and is tried again', () => {
+    const { tick, land, failQueue, writes, notices, lines } = fixture();
+    expect(tick()).toBe(true);
+    land();
+    failQueue(true);
+    expect(tick()).toBe(false);
+    expect(writes).toEqual([]);
+    expect(notices).toEqual([]);
+    expect(lines).toContain(
+      'workflow-refresh: could not read the product base, pull requests, merge queue or refresh state',
+    );
+    failQueue(false);
+    expect(tick()).toBe(true);
+    expect(writes).toEqual([
+      [1, 'closed'],
+      [1, 'open'],
+    ]);
+  });
 });
