@@ -1451,6 +1451,14 @@ test('a routed fix no seat could take goes to the lead once per head, cause and 
   expect(t.send([`ACTION pr-unrouted pr:1585 g6:${head} other`], 31)).toEqual(
     [],
   );
+  // A free seat the task runner cannot start yet: the lead learns the
+  // factory still hands the fix over once one can start.
+  t.send([`ACTION pr-unrouted pr:1585 g6:${head} no-room`], 32);
+  t.send([`ACTION pr-unrouted pr:1585 g6:${head} no-room`], 60);
+  expect(t.sends).toHaveLength(2);
+  expect(t.sends[1]![2]).toContain(
+    'G6 asked for changes on #1585 at aaaaaaaaa and no fix is pushed; its owner let the deadline pass and a builder seat is free, but the task runner cannot start it now (a session cap or a hold on fresh starts): the factory hands the fix over once a seat can start, unless you fix it or hold it first.',
+  );
 });
 
 test('an approved pull request conflicting past its limit tells its live builder owner once per head to merge the base, with the paths, and nobody else', () => {
