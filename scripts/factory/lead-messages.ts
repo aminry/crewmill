@@ -37,6 +37,7 @@ const WORDS = [
   'ACTION',
   'READY',
   'RECYCLE-OK',
+  'GOAL',
 ] as const;
 
 const ledgerFile = (root: string, at: Date) =>
