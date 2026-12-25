@@ -1156,6 +1156,60 @@ describe('github-settings setup step', () => {
     expect(
       desiredVariables(withFactoryQueue, { mergeQueue: 'github' }),
     ).toEqual([{ name: 'FACTORY_MERGE_QUEUE', value: 'mergify' }]);
+
+    // Explicit landing.queue: none or github offers no Mergify variable, even
+    // when answers.mergeQueue is mergify; mergify sets its declared variable.
+    const withLandingNone = soloProject({
+      landing: { queue: { engine: 'none' } },
+    });
+    expect(desiredVariables(withLandingNone)).toEqual([]);
+    expect(
+      desiredVariables(withLandingNone, { mergeQueue: 'mergify' }),
+    ).toEqual([]);
+
+    const withLandingGithub = soloProject({
+      landing: { queue: { engine: 'github' } },
+    });
+    expect(desiredVariables(withLandingGithub)).toEqual([]);
+    expect(
+      desiredVariables(withLandingGithub, { mergeQueue: 'mergify' }),
+    ).toEqual([]);
+
+    const withLandingMergify = soloProject({
+      landing: {
+        queue: {
+          engine: 'mergify',
+          variable: 'FACTORY_MERGE_QUEUE',
+          value: 'mergify',
+        },
+      },
+    });
+    expect(desiredVariables(withLandingMergify)).toEqual([
+      { name: 'FACTORY_MERGE_QUEUE', value: 'mergify' },
+    ]);
+    expect(
+      desiredVariables(withLandingMergify, { mergeQueue: 'none' }),
+    ).toEqual([{ name: 'FACTORY_MERGE_QUEUE', value: 'mergify' }]);
+
+    // Legacy dual-block shared-repository file sets factory.mergeQueue's variable.
+    const legacyDualBlock: ProjectFile = {
+      ...withFactoryQueue,
+      product: {
+        ...withFactoryQueue.product,
+        mergeQueue: {
+          bot: 'mergify[bot]',
+          branchPrefix: 'mergify/merge-queue/',
+          variable: 'MERGE_QUEUE',
+          value: 'mergify',
+        },
+      },
+    };
+    expect(desiredVariables(legacyDualBlock)).toEqual([
+      { name: 'FACTORY_MERGE_QUEUE', value: 'mergify' },
+    ]);
+    expect(
+      desiredVariables(legacyDualBlock, { mergeQueue: 'mergify' }),
+    ).toEqual([{ name: 'FACTORY_MERGE_QUEUE', value: 'mergify' }]);
   });
 
   test('wildcard ref patterns: FNM_PATHNAME (*, ?), globstar (**/) and slash bases', async () => {

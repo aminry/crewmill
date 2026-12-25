@@ -20,7 +20,13 @@
 // pull requests are read page by page back to the moment MERGE_QUEUE became
 // `mergify`, so a pass that was held (the off switch, a sleeping host, the rate
 // limit) loses no landing.
-import { namesThisProject, ownerOf, PRODUCT } from './project.ts';
+import {
+  namesThisProject,
+  ownerOf,
+  PRODUCT,
+  PRODUCT_LANDING_QUEUE,
+  sharedRepository,
+} from './project.ts';
 import { foreignHead, ownerReadable, type HeadOf } from './pr-owner-markers.ts';
 import type { LandingInput, LandingPolicy } from './mergify-hook.ts';
 import {
@@ -387,16 +393,18 @@ export function queueEntryOf(body: string): QueueEntry | null | undefined {
   }
 }
 
-/** When MERGE_QUEUE became `mergify`, or null while it is anything else. */
+/** When the product Mergify variable became active, or null while inactive or managed by factory-merge. */
 export function queueSince(run: Runner): number | null {
+  const queue = PRODUCT_LANDING_QUEUE;
+  if (queue.engine !== 'mergify' || sharedRepository()) return null;
   const { variables } = json<{ variables?: unknown[] }>(run, 'gh', [
     'api',
     `repos/${REPO}/actions/variables?per_page=100`,
   ]);
   const item = (variables ?? []).find(
-    (one) => (one as { name?: string }).name === PRODUCT.mergeQueue.variable,
+    (one) => (one as { name?: string }).name === queue.variable,
   ) as { value?: string; updated_at?: string } | undefined;
-  if (item?.value !== PRODUCT.mergeQueue.value) return null;
+  if (item?.value !== queue.value) return null;
   const since = Date.parse(String(item.updated_at));
   return Number.isFinite(since) ? since : null;
 }

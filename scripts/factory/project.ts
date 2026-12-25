@@ -29,13 +29,18 @@ import {
   pathsWithName,
 } from './installation.ts';
 import { loadProjectSnapshot } from './project-file.ts';
-import { NO_RUNNER_FLEET } from './project-defaults.ts';
+import {
+  factoryLandingQueue,
+  NO_RUNNER_FLEET,
+  productLandingQueue,
+} from './project-defaults.ts';
 export { GITHUB_ACTIONS_APP_ID } from './project-file.ts';
 import { deriveProjectRoles, withSecondSeats } from './project-roles.ts';
 import { compiledReviewPolicy } from './review-policy.ts';
 import { claudeMemoryDir } from './local-settings.ts';
 import type {
   BuilderSeat,
+  LandingQueue,
   Project,
   ProjectConfig,
   RegexSpec,
@@ -45,6 +50,7 @@ export type {
   BuilderKey,
   BuilderRole,
   BuilderSeat,
+  LandingQueue,
   Project,
   ProjectConfig,
   RequiredCheck,
@@ -54,10 +60,12 @@ export type {
 export { FACTORY_CI };
 
 // The factory's own project is read at the running app's commit (project-bootstrap.ts).
-const { config: defaults, commit } = loadProjectSnapshot(
-  PRODUCT_DIR,
-  ownProjectRevision(PRODUCT_DIR),
-);
+const {
+  config: defaults,
+  commit,
+  deprecations,
+  warnings,
+} = loadProjectSnapshot(PRODUCT_DIR, ownProjectRevision(PRODUCT_DIR));
 // Legacy entrypoints stay on the one existing installation if the product
 // configuration moves ahead of the Mac cutover. Custom projects keep their paths.
 const legacy = legacyInstallation();
@@ -113,6 +121,10 @@ export const PROJECT_CONFIG = effectiveProjectConfig(
 );
 const config = PROJECT_CONFIG;
 export const PRODUCT_CONFIG_COMMIT = commit;
+/** Deprecation notices for legacy settings read from `.factory/project.yml`. */
+export const PROJECT_DEPRECATIONS: readonly string[] = deprecations;
+/** Operational warnings for settings read from `.factory/project.yml`. */
+export const PROJECT_WARNINGS: readonly string[] = warnings;
 
 const regexp = ({ source, flags }: RegexSpec, field: string) => {
   try {
@@ -180,6 +192,26 @@ export const PRODUCT_CI = {
 export const escapeRegExp = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+export const PRODUCT_LANDING_QUEUE: LandingQueue = productLandingQueue(config);
+export const FACTORY_LANDING_QUEUE: LandingQueue = factoryLandingQueue(config);
+
+const productMergeQueue =
+  PRODUCT_LANDING_QUEUE.engine === 'mergify'
+    ? {
+        bot: PRODUCT_LANDING_QUEUE.bot,
+        branchPrefix: PRODUCT_LANDING_QUEUE.branchPrefix,
+        variable: PRODUCT_LANDING_QUEUE.variable,
+        value: PRODUCT_LANDING_QUEUE.value,
+      }
+    : PRODUCT_LANDING_QUEUE.engine === 'github'
+      ? {
+          bot: '',
+          branchPrefix: PRODUCT_LANDING_QUEUE.branchPrefix,
+          variable: '',
+          value: '',
+        }
+      : { bot: '', branchPrefix: '', variable: '', value: '' };
+
 // An installation-local field the project file and the installation's
 // operating settings both leave out is derived (local-settings.ts): the memory
 // folder from the checkout, and an empty Paseo project ID or worktree folder,
@@ -189,6 +221,7 @@ export const escapeRegExp = (text: string) =>
 // states it: no input command, no reset worker package, no train log issue.
 export const PRODUCT = {
   ...config.product,
+  mergeQueue: productMergeQueue,
   inputScript: config.product.inputScript ?? '',
   workerPackage: config.product.workerPackage ?? '',
   trainLogIssue: config.product.trainLogIssue ?? 0,
@@ -456,9 +489,26 @@ export const gatesForPaths = REVIEW_POLICY.gatesForPaths;
 export const needsG6Review = (path: string) =>
   REVIEW_POLICY.gatesForPath(path).includes('g6');
 
-const { landing } = config.factory;
+const { landing, ...factoryRest } = config.factory;
+delete factoryRest.mergeQueue;
+const factoryMergeQueue =
+  FACTORY_LANDING_QUEUE.engine === 'mergify'
+    ? {
+        bot: FACTORY_LANDING_QUEUE.bot,
+        branchPrefix: FACTORY_LANDING_QUEUE.branchPrefix,
+        variable: FACTORY_LANDING_QUEUE.variable,
+        value: FACTORY_LANDING_QUEUE.value,
+        ...(FACTORY_LANDING_QUEUE.freezeVariable !== undefined
+          ? { freezeVariable: FACTORY_LANDING_QUEUE.freezeVariable }
+          : {}),
+      }
+    : undefined;
 export const FACTORY: Project = {
-  ...config.factory,
+  ...factoryRest,
+  ...(factoryMergeQueue ? { mergeQueue: factoryMergeQueue } : {}),
+  ...(FACTORY_LANDING_QUEUE.engine !== 'none'
+    ? { landingQueue: FACTORY_LANDING_QUEUE }
+    : {}),
   reviewers: [
     {
       name: g5.name,

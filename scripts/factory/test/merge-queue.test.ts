@@ -5,18 +5,28 @@ import { factoryMerge, type Pull } from '../factory-merge.ts';
 import { factoryPaths } from '../log.ts';
 import { safetyGitHub } from '../main-safety-github.ts';
 import {
+  configuredQueueEngineForProject,
   createMergifyEngine,
   createNoneEngine,
+  factoryQueueEngine,
+  productQueueEngine,
+  queueEngineFromConfig,
   queueNotices,
   type MergeQueueEngine,
   type PullRef,
   type QueueStatus,
 } from '../merge-queue/index.ts';
+import {
+  factoryLandingQueue,
+  productLandingQueue,
+} from '../project-defaults.ts';
+import { loadProjectSnapshot } from '../project-file.ts';
 import { FACTORY, PRODUCT, type Project } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { pullKind, pullTrouble } from '../status.ts';
 import type { SubjectState } from '../fold.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { projectFixture } from './project-fixture.ts';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -1445,5 +1455,126 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
       readFileSync(join(root, 'queue-requeue.ts'), 'utf8'),
       'queue-requeue.ts should not reference .mergeQueue.branchPrefix directly',
     ).not.toContain('.mergeQueue.branchPrefix');
+  });
+
+  test('landing.queue selects the engine cleanly and fails closed for github until implemented', () => {
+    expect(productQueueEngine().kind).toBe('mergify');
+    expect(configuredQueueEngineForProject(FACTORY)).toBeUndefined();
+    expect(factoryQueueEngine(FACTORY).kind).toBe('none');
+
+    const noneEngine = queueEngineFromConfig({
+      repo: PRODUCT.repo,
+      base: PRODUCT.base,
+      requiredChecks: PRODUCT.queueChecks,
+      queue: { engine: 'none' },
+    });
+    expect(noneEngine.kind).toBe('none');
+
+    const githubEngine = queueEngineFromConfig({
+      repo: PRODUCT.repo,
+      base: PRODUCT.base,
+      requiredChecks: PRODUCT.queueChecks,
+      queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+    });
+    expect(githubEngine.kind).toBe('github');
+    expect(githubEngine.branchPrefix).toBe('gh-readonly-queue/');
+    expect(
+      githubEngine.isDraft({ branch: 'gh-readonly-queue/main/pr-1-abc' }),
+    ).toBe(true);
+    expect(
+      githubEngine.isDraft({
+        branch: 'gh-readonly-queue/main/pr-1-abc',
+        author: 'someone',
+      }),
+    ).toBe(false);
+    expect(githubEngine.mode()).toEqual({
+      kind: 'unreadable',
+      reason: 'the github merge-queue engine is not implemented yet',
+    });
+    expect(githubEngine.freezeState()).toEqual({
+      kind: 'unreadable',
+      reason: 'the github merge-queue engine is not implemented yet',
+    });
+    expect(
+      githubEngine.admit({ repo: PRODUCT.repo, number: 1 }, HEAD),
+    ).toMatchObject({
+      kind: 'failed',
+      error: 'the github merge-queue engine is not implemented yet',
+    });
+
+    const ghProject: Project = {
+      ...FACTORY,
+      landingQueue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+    };
+    const paths = factoryPaths({
+      FACTORY_HOME: testTempDir('merge-queue-github-failclosed-'),
+    });
+    writeFileSync(join(paths.root, 'factory-merge.on'), '');
+    const res = factoryMerge({
+      paths,
+      run: (_cmd, args) => {
+        if (args[0] === 'api' && args[1] === 'rate_limit') {
+          return ok(
+            JSON.stringify({
+              resources: { core: { limit: 5000, remaining: 5000 } },
+            }),
+          );
+        }
+        return fail('should not call gh');
+      },
+      write: true,
+      project: ghProject,
+      notify: () => true,
+      notifyDesk: () => true,
+      now: new Date(NOW),
+    });
+    expect(res.failed).toBe(true);
+    expect(res.merged).toBeNull();
+    expect(res.lines[0]).toContain(
+      'the github merge-queue engine is not implemented yet: nothing is merged or queued this pass',
+    );
+  });
+
+  test('resolves legacy Crewmill project file to the same engines and settings as before', () => {
+    const repoRoot = join(import.meta.dirname, '../../..');
+    const crewmillYaml = readFileSync(
+      join(repoRoot, '.factory/project.yml'),
+      'utf8',
+    );
+    const checkout = projectFixture(
+      testTempDir('merge-queue-legacy-crewmill-'),
+      crewmillYaml,
+    );
+    const { config: crewmillConfig, deprecations } =
+      loadProjectSnapshot(checkout);
+    expect(deprecations).toEqual([
+      'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
+    ]);
+    expect(factoryLandingQueue(crewmillConfig)).toEqual({
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    });
+    expect(productLandingQueue(crewmillConfig)).toEqual({
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    });
+    // Legacy shared-repo file with factory.mergeQueue only keeps the default
+    // MERGE_QUEUE product setting instead of inheriting factory.mergeQueue.
+    const factoryOnly = structuredClone(crewmillConfig);
+    delete factoryOnly.product.mergeQueue;
+    expect(productLandingQueue(factoryOnly)).toEqual({
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    });
   });
 });
