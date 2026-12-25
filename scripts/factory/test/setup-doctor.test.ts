@@ -308,6 +308,8 @@ test('crewmill setup previews through the command line and changes nothing', () 
     bin,
     'gh',
     `case "$*" in
+  "--version") echo 'gh version 2.88.1 (2026-03-12)' ;;
+  "auth status") printf "github.com\\n  ✓ Logged in to github.com account tester (keyring)\\n  - Active account: true\\n  - Token scopes: 'read:org', 'repo', 'workflow'\\n" ;;
   *"repos/acme/shop/labels"*) echo '[]' ;;
   *"repos/acme/shop/rulesets"*) echo '[]' ;;
   *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
@@ -316,6 +318,21 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );
+  stub(
+    bin,
+    'paseo',
+    `case "$*" in
+  "--version") echo '0.19.2' ;;
+  "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
+  "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
+  *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
+esac`,
+  );
+  stub(bin, 'claude', 'exit 1');
+  stub(bin, 'codex', 'exit 1');
+  stub(bin, 'gemini', 'exit 1');
+  stub(bin, 'brew', 'echo "Homebrew 4.5.0"');
+  stub(bin, 'pnpm', 'echo "10.22.0"');
   const run = (...args: string[]) =>
     spawnSync(
       process.execPath,
@@ -338,13 +355,38 @@ esac`,
       },
     );
   const before = snapshot(home);
+  const dryState = run(
+    'acme/shop',
+    '--dry-run',
+    '--answers',
+    answers,
+    '--only',
+    'state',
+  );
+  expect(dryState.stderr).toBe('');
+  expect(dryState.status).toBe(0);
+  expect(dryState.stdout.split('\n')).toEqual([
+    'setup --dry-run: previews only, nothing is changed',
+    `[1/1] state: ${createStateStep().title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: missing`,
+    expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    '',
+  ]);
   const dry = run('acme/shop', '--dry-run', '--answers', answers);
   expect(dry.stderr).toBe('');
   expect(dry.status).toBe(0);
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContainEqual(
+    expect.stringMatching(/^\[1\/6\] prerequisites:/),
+  );
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/6\] runtime:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/6\] accounts:/));
   expect(lines).toContain(
-    `[1/3] github-settings: ${createGithubSettingsStep().title}`,
+    `[4/6] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -355,7 +397,7 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[2/3] jobs: ${createJobsStep().title}`);
+  expect(lines).toContain(`[5/6] jobs: ${createJobsStep().title}`);
   expect(lines).toContainEqual(
     expect.stringContaining('recycle/install.sh dry'),
   );
@@ -363,7 +405,7 @@ esac`,
     expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
   );
   expect(lines.slice(-7)).toEqual([
-    `[3/3] state: ${createStateStep().title}`,
+    `[6/6] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -373,14 +415,32 @@ esac`,
   ]);
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
-  expect(JSON.parse(plan.stdout)).toMatchObject({
-    steps: [
-      { id: 'github-settings', questions: [] },
-      { id: 'jobs', questions: [expect.objectContaining({ id: 'jobs' })] },
-      { id: 'state', questions: [], changes: [] },
-    ],
-    answers: {},
+  const parsedPlan = JSON.parse(plan.stdout) as {
+    steps: { id: string; questions: unknown[]; changes: unknown }[];
+    answers: Record<string, unknown>;
+  };
+  expect(parsedPlan.steps.map((step) => step.id)).toEqual([
+    'prerequisites',
+    'runtime',
+    'accounts',
+    'github-settings',
+    'jobs',
+    'state',
+  ]);
+  expect(parsedPlan.steps[3]).toMatchObject({
+    id: 'github-settings',
+    questions: [],
   });
+  expect(parsedPlan.steps[4]).toMatchObject({
+    id: 'jobs',
+    questions: [expect.objectContaining({ id: 'jobs' })],
+  });
+  expect(parsedPlan.steps[5]).toMatchObject({
+    id: 'state',
+    questions: [],
+    changes: [],
+  });
+  expect(parsedPlan.answers).toEqual({});
   expect(run('--plan').status).toBe(2);
   const missing = run('--answers', join(home, 'nope.yml'));
   expect(missing.status).toBe(2);

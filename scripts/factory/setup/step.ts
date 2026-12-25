@@ -105,6 +105,8 @@ export type Change =
       summary: string;
       command: string;
       args: string[];
+      /** Only run when `--yes` is passed; otherwise printed for the person to run. */
+      requireYes?: boolean;
       /** Extra preview lines shown under the command heading (for example, launchd labels and plists). */
       detail?: string[];
     }
