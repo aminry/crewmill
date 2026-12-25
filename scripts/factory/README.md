@@ -72,7 +72,7 @@ crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests a
 crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 crewmill offboard --new --name <name> [--dry-run] [--yes]
-crewmill onboard <owner/repo> (--join <installation> | --new --name <name>) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
+crewmill onboard <owner/repo> (--join <installation> | --new --name <name> [--checkout <path>]) [--id <id>] [--lead <session>] [--dry-run] [--yes] [--check] [--skip <part>...]
 crewmill ops-notify <lead|platform> "<message>"
 crewmill pr-check-notices
 crewmill --project <id> <command>...

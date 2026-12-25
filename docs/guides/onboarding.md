@@ -35,6 +35,10 @@ Setup runs as [Getting started](../getting-started.md) describes, for that insta
 Its `installation` step asks where the project's own checkout goes, which cannot be inside the factory scratch root (`~/.cache/crewmill`) or the installation's home.
 Once it has run, `crewmill-shop setup` runs setup again and `crewmill-shop doctor` checks it.
 
+`crewmill onboard acme/shop --new --name shop --checkout <path>` makes the same installation with its dashboard, from the `crewmill` command of the default installation.
+`--checkout` names where the project's own checkout goes, by the same rules: never in or above the scratch root or an installation's home, and not your home folder itself.
+Left out, a run at the terminal asks for it, and a run with `--yes` stops before it changes anything; once the installation is made, later runs find the checkout it keeps.
+
 When the default installation already serves another repository, `scripts/setup.sh` without a name stops at the `installation` step and names both ways on: this one, or joining that installation.
 
 ## Join an installation
