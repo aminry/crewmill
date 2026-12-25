@@ -14,7 +14,9 @@ export interface NamedCheck {
   /**
    * A check the project's check request starts (`checks.request`): a skipped
    * run of it is a push's cheap run, which did not run it, so only a run that
-   * was not skipped counts, as `crewmill-task request-checks` reads it.
+   * was not skipped counts. A cancelled one still counts, and is told red when
+   * nothing else runs, where `crewmill-task request-checks` passes over it:
+   * the builder hears rather than waits for a run that may not come.
    */
   requested?: boolean;
 }

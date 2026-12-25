@@ -518,6 +518,36 @@ describe('a starter project file, whose pull requests land in its own repository
     ]);
   });
 
+  test('under a check request, its green waits for the requested checks to run and pass', () => {
+    const request: CheckRequestSettings = {
+      kind: 'label',
+      label: 'run-heavy',
+      checks: ['Heavy suite', 'CI result'],
+    };
+    const { github, green, tick, told } = fixture(notices, project, request);
+    // A push's cheap run: both skipped, CI result being a requested check too.
+    github.checkRuns = [
+      checkRun(900, 'CI result', 'skipped'),
+      checkRun(901, 'Heavy suite', 'skipped'),
+    ];
+    expect(tick()).toBe(true);
+    expect(told).toEqual([]);
+    expect(green()).toBe(false);
+
+    // The required check passed, the requested one has not run.
+    github.checkRuns.push(checkRun(910, 'CI result'));
+    expect(tick()).toBe(true);
+    expect(told).toEqual([]);
+    expect(green()).toBe(false);
+
+    github.checkRuns.push(checkRun(911, 'Heavy suite'));
+    expect(green()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(told).toEqual([
+      `Required checks green for ${subject} at ${head}. https://github.com/${repo}/pull/${number}/checks`,
+    ]);
+  });
+
   test('a skipped CI result is red, since the merge job lands only on a success', () => {
     const { github, tick, told } = fixture(notices, project);
     github.checkRuns = [checkRun(800, 'CI result', 'skipped')];

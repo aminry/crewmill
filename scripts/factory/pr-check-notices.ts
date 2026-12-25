@@ -751,36 +751,62 @@ function checkResult(
  * repository runs Factory CI only where its required checks name Factory CI's
  * gate: a project whose file leaves out the `factory` block lands its pull
  * requests in its own repository on its own CI (`product.queueChecks`), so
- * those checks, from the app the merge job reads them from, are read.
+ * those checks, from the app the merge job reads them from, are read, with
+ * the checks its check request starts.
  */
-function checksInPlace(config: Repository): NamedCheck[] | null {
+function checksInPlace(
+  config: Repository,
+  settings: CheckRequestSettings | null,
+): NamedCheck[] | null {
   if (config.repo !== FACTORY.repo || config.workflow !== FACTORY_CI)
     return null;
   if (FACTORY.requiredChecks.some(({ name }) => name === factoryCiGate))
     return null;
-  return FACTORY.requiredChecks.map(({ name, app }) => ({
-    name,
-    app: { id: app.id, slug: app.slug },
-  }));
+  return withRequested(
+    FACTORY.requiredChecks.map(({ name, app }) => ({
+      name,
+      app: { id: app.id, slug: app.slug },
+    })),
+    settings?.checks,
+  );
+}
+
+/**
+ * The checks read in place of a workflow's runs, with those a check request
+ * starts marked as requested (a required one keeps its app) and the rest
+ * added: under a request, a green is the head's only once the requested
+ * checks ran and passed on it, as on the Draft workflow.
+ */
+function withRequested(
+  checks: readonly NamedCheck[],
+  asked: readonly string[] = [],
+): NamedCheck[] {
+  const names = new Set(asked);
+  const known = new Set(checks.map(({ name }) => name));
+  return [
+    ...checks.map((check) =>
+      names.has(check.name) ? { ...check, requested: true } : check,
+    ),
+    ...[...names]
+      .filter((name) => !known.has(name))
+      .map((name) => ({ name, requested: true })),
+  ];
 }
 
 /**
  * The checks the project requires to land (`product.queueChecks`), read in
- * place of a Draft workflow the project's repository does not have, and the
- * checks its check request starts: under a request, a green is the head's
- * only once the requested checks ran and passed on it, as on the Draft
- * workflow.
+ * place of a Draft workflow the project's repository does not have, with the
+ * checks its check request starts.
  */
 function queueChecks(requested?: Requested): NamedCheck[] {
   if (!PRODUCT.queueChecks.length)
     throw new Error(
       `${PRODUCT.repo} has no ${draftWorkflow} workflow and product.queueChecks names no check to read in its place`,
     );
-  const asked = new Set(requested?.checks);
-  return [...new Set([...PRODUCT.queueChecks, ...asked])].map((name) => ({
-    name,
-    ...(asked.has(name) ? { requested: true } : {}),
-  }));
+  return withRequested(
+    PRODUCT.queueChecks.map((name) => ({ name })),
+    requested?.checks,
+  );
 }
 
 const notFound = (error: unknown) =>
@@ -1101,7 +1127,7 @@ export function prCheckNotices(deps: Deps): boolean {
     const requested = requestedOn(config, settings);
     // The checks read in place of the workflow's runs: known at once, or
     // learnt from the first head's read and kept for the rest of the pass.
-    let inPlace = checksInPlace(config);
+    let inPlace = checksInPlace(config, settings);
     try {
       let pulls: ReturnType<typeof openPullsRest>;
       let listed: string | undefined;
@@ -1686,7 +1712,7 @@ export function draftChecksGreen(
       config,
       pull,
       true,
-      checksInPlace(config),
+      checksInPlace(config, settings),
       requested,
     );
     const notice = read.checks
