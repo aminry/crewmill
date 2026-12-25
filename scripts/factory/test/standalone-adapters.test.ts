@@ -10,6 +10,7 @@ import {
   mkdirSync,
   writeFileSync,
   existsSync,
+  readdirSync,
   rmSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -472,6 +473,18 @@ describe('the Antigravity adapter', () => {
     expect(antigravityServersRefusal(home)).toMatch(
       /mcpServers is not an object/,
     );
+
+    // With no HOME it reads the account's own home, as agy does.
+    writeFileSync(plugin, '{}');
+    writeFileSync(global, JSON.stringify({ mcpServers: { operator: {} } }));
+    const fallback = testTempDir('standalone-agy-account-');
+    expect(antigravityServersRefusal(undefined, () => home)).toContain(
+      `${global}: operator`,
+    );
+    expect(antigravityServersRefusal('', () => home)).toContain(
+      `${global}: operator`,
+    );
+    expect(antigravityServersRefusal(undefined, () => fallback)).toBeNull();
   });
 
   test('knows its CLI versions by major.minor line', () => {
@@ -955,6 +968,83 @@ describe('the supervisor with a role these CLIs cannot serve', () => {
     await until(supervisor, () => t.store.read(id).status === 'idle');
     expect(t.readCalls().map((call) => call.prompt)).toEqual([
       'task\n\n---\n\ncarry on',
+    ]);
+  });
+
+  test('a session’s own HOME decides which Antigravity configuration is checked, at start and at its turns', async () => {
+    const t = setup();
+    const served = (home: string) => {
+      mkdirSync(join(home, '.gemini', 'config'), { recursive: true });
+      writeFileSync(
+        join(home, '.gemini', 'config', 'mcp_config.json'),
+        JSON.stringify({ mcpServers: { operator: { command: 'op' } } }),
+      );
+    };
+    const own = join(t.root, 'own-home');
+    mkdirSync(own);
+    const start = (env?: Record<string, string>) =>
+      t.runtime().start({
+        role: 'builder',
+        entry: CLIS[1].entry,
+        workspace: t.work,
+        prompt: 'task',
+        ...(env ? { env } : {}),
+      }).id!;
+    // The session's HOME names servers; the runtime's does not.
+    served(own);
+    expect(() => start({ HOME: own })).toThrow(
+      /would load the operator's own MCP servers/,
+    );
+    // The runtime's HOME names servers; the session's own does not.
+    rmSync(join(own, '.gemini'), { recursive: true });
+    served(t.root);
+    const id = start({ HOME: own });
+    expect(start).toThrow(/would load the operator's own MCP servers/);
+    // At a turn, the session's HOME is checked too.
+    served(own);
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).held);
+    expect(t.store.read(id).held).toContain(
+      join(own, '.gemini', 'config', 'mcp_config.json'),
+    );
+    expect(t.readCalls()).toEqual([]);
+  });
+
+  test('a lost first turn whose resume the CLI has no record of keeps its once-redelivered messages for the new session', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: CLIS[0].entry,
+      workspace: t.work,
+      prompt: 'SLEEP on it',
+    }).id!;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'tool')));
+    // The Mac stops in the turn's first moments: its CLI and tool are gone,
+    // and so is the thread it named, which Codex never wrote.
+    const turn = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'tool'), 'utf8'));
+    for (const pid of [-turn.pid, tool])
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Gone already.
+      }
+    await until(supervisor, () => !alive(turn.pid));
+    for (const name of readdirSync(t.state))
+      if (name !== 'tool') rmSync(join(t.state, name));
+    // The lost turn handed its message back once; the resume of the thread
+    // its output named is lost too, and the session is held with it kept.
+    await until(supervisor, () => !!t.store.read(id).held);
+    const calls = t.readCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.args.slice(0, 2)).toEqual(['exec', 'resume']);
+    expect(t.store.read(id)).toMatchObject({
+      provider: { sessionId: '', started: false },
+      held: expect.stringMatching(/has no record of its session/),
+    });
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'SLEEP on it',
     ]);
   });
 

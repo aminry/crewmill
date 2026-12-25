@@ -215,9 +215,10 @@ function configuredServers(path: string): string[] | { unreadable: string } {
  */
 export function antigravityServersRefusal(
   home: string | undefined,
+  accountHome: () => string = () => userInfo().homedir,
 ): string | null {
   // With no HOME, agy finds its configuration in the account's own home.
-  const config = join(home || userInfo().homedir, '.gemini', 'config');
+  const config = join(home || accountHome(), '.gemini', 'config');
   const files = [join(config, 'mcp_config.json')];
   let plugins: string[] = [];
   try {

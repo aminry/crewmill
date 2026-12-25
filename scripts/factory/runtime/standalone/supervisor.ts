@@ -513,9 +513,10 @@ export class Supervisor {
     }
 
     // A resumed session the CLI says it never recorded would fail every later
-    // turn the same way: forget its ID and hold its turns, with the turn's
-    // messages back in the inbox, so `resume` starts a new provider session
-    // knowingly (it has none of the old one's history).
+    // turn the same way: forget its ID and hold its turns, with all of the
+    // turn's messages back in the inbox (a lost turn's once-redelivered ones
+    // too: the CLI kept none of them, so nothing can repeat), so `resume`
+    // starts a new provider session knowingly, without the old one's history.
     const forgotten =
       outcome !== 'completed' &&
       record.provider.started &&
@@ -526,9 +527,11 @@ export class Supervisor {
       );
     if (forgotten) {
       error = `${adapter!.command} has no record of its session ${record.provider.sessionId}, so the session starts a new one at its next turn${error ? `: ${error}` : ''}`;
-      if (!handedBack)
+      // The lost branch above already handed back those not yet redelivered.
+      const lost = outcome === 'lost';
+      if (record.status !== 'archived')
         for (const message of this.store.turnMessages(record.id, turn.n))
-          if ((message.redelivered ?? 0) < 1) {
+          if (!lost || (message.redelivered ?? 0) >= 1) {
             this.store.enqueue(record.id, message.text, message.behavior, {
               redelivered: (message.redelivered ?? 0) + 1,
             });
@@ -602,7 +605,10 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
-    const hostRefusal = adapter.hostRefusal(this.env);
+    // The CLI's own environment, the session's variables (`HOME` included)
+    // over the supervisor's, is what decides what it loads.
+    const env = turnEnvironment(adapter, this.env, record);
+    const hostRefusal = adapter.hostRefusal(env);
     if (hostRefusal) return this.hold(record, hostRefusal);
     const roleRefusal = adapter.roleRefusal(role);
     if (roleRefusal)
@@ -649,7 +655,7 @@ export class Supervisor {
     try {
       const child = spawn(this.command(adapter), args, {
         cwd: record.cwd,
-        env: turnEnvironment(adapter, this.env, record),
+        env,
         detached: true,
         stdio: [input, output, errors],
       });
