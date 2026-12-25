@@ -515,12 +515,19 @@ export function safetyGitHub(
     pull: (commit: Commit) => {
       if (!validId(commit.pull)) return null;
       const pull = api<Pull>(`pulls/${commit.pull}`);
-      const landed = queueEngine.status({
-        repo: PRODUCT.repo,
-        number: pull.number,
-        merged: Boolean(pull.merged_at),
-        mergedBy: pull.merged_by?.login ?? null,
-      });
+      // With `inspect`: an engine may tell its own landing only from GitHub's
+      // record of the queue (`github`), not from who merged it.
+      const landed = queueEngine.status(
+        {
+          repo: PRODUCT.repo,
+          number: pull.number,
+          merged: Boolean(pull.merged_at),
+          mergedBy: pull.merged_by?.login ?? null,
+          mergeCommitSha: pull.merge_commit_sha ?? null,
+          mergedAt: pull.merged_at ?? null,
+        },
+        { inspect: true },
+      );
       return pull.number === commit.pull &&
         pull.base?.ref === PRODUCT.base &&
         pull.base?.repo?.full_name === PRODUCT.repo &&

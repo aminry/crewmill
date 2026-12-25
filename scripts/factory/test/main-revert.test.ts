@@ -4,6 +4,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { pushRevert } from '../main-revert-git.ts';
 import {
+  mainRevert,
   mainSafetyRevert,
   revertPathsGuarded,
   type AttributedLanding,
@@ -24,7 +25,19 @@ import {
 } from '../project.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
-import { realRunner, type Runner } from '../runner.ts';
+import { realRunner, type RunResult, type Runner } from '../runner.ts';
+import {
+  isPullRead,
+  landedPullAnswer,
+  onGitHubQueue,
+  pullReadNumber,
+} from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const REMOTE = `https://github.com/${PRODUCT.repo}.git`;
 const GIT_ENV: NodeJS.ProcessEnv = {
@@ -120,6 +133,10 @@ function ghHarness(options: {
   culpritRepo?: { full_name: string } | null;
   openPulls?: FakePull[];
   closedPulls?: FakePull[];
+  /** Who GitHub records as the culprit's merger; the queue bot by default. */
+  culpritMergedBy?: string;
+  /** GitHub's answer to the queue engine's GraphQL read of a pull request. */
+  pullRead?: (number: number) => RunResult;
 }) {
   const culpritNumber = options.culpritPull ?? 1002;
   const openPulls: FakePull[] = [...(options.openPulls ?? [])];
@@ -146,7 +163,7 @@ function ghHarness(options: {
     })),
     user: { login: 'builder' },
     merged_at: '2026-12-19T00:00:00Z',
-    merged_by: { login: PRODUCT.mergeQueue.bot },
+    merged_by: { login: options.culpritMergedBy ?? PRODUCT.mergeQueue.bot },
     merge_commit_sha: options.culpritSha,
   };
   const comments = new Map<
@@ -175,6 +192,10 @@ function ghHarness(options: {
     if (command !== 'gh')
       throw new Error(`unexpected command in ghHarness: ${command}`);
 
+    if (args[0] === 'api' && args[1] === 'graphql' && isPullRead(args)) {
+      const answer = options.pullRead?.(pullReadNumber(args));
+      return answer ?? { code: 1, stdout: '', stderr: 'unexpected graphql' };
+    }
     if (args[0] === 'api') {
       const post = args.includes('--method') && args.includes('POST');
       if (post) {
@@ -227,6 +248,16 @@ function ghHarness(options: {
           ? { code: 0, stdout: JSON.stringify(found), stderr: '' }
           : { code: 1, stdout: '', stderr: 'not found' };
       }
+
+      const linkedMatch = rel.match(/^commits\/([0-9a-f]{40})\/pulls$/);
+      if (linkedMatch)
+        return {
+          code: 0,
+          stdout: JSON.stringify(
+            allPulls().filter((p) => p.merge_commit_sha === linkedMatch[1]),
+          ),
+          stderr: '',
+        };
 
       if (rel.startsWith('pulls?state=open&')) {
         return {
@@ -1547,5 +1578,116 @@ describe('mainSafetyRevert', () => {
         () => false,
       ),
     ).toBe(true);
+  });
+});
+
+describe("a landing of GitHub's merge queue, whose merger is whoever queued it (issue 166)", () => {
+  onGitHubQueue();
+  const start = Date.parse('2026-12-19T00:00:00Z');
+  const paths = () => {
+    const root = testTempDir('main-revert-github-queue-');
+    return {
+      root,
+      log: join(root, 'events.jsonl'),
+      lock: join(root, 'events.lock'),
+      state: join(root, 'state.json'),
+    };
+  };
+  const culprit = () => {
+    const repo = makeGitRepo();
+    repo.commit({ 'src/base.ts': 'base\n' }, 'Base');
+    const culpritSha = repo.commit(
+      { 'src/culprit.ts': 'broken\n' },
+      'Add broken feature (#1002)',
+    );
+    repo.commit({ 'src/later.ts': 'later\n' }, 'Later (#1003)');
+    return { repo, culpritSha };
+  };
+
+  test('is reverted after a red main safety run, and a merge by hand is not', () => {
+    for (const byQueue of [true, false]) {
+      const { repo, culpritSha } = culprit();
+      const reads: number[] = [];
+      const gh = ghHarness({
+        gitRunner: repo.gitRunner,
+        culpritSha,
+        culpritMergedBy: 'dev-one',
+        pullRead: (number) => {
+          reads.push(number);
+          return landedPullAnswer(number, culpritSha, byQueue);
+        },
+      });
+      const opened = mainSafetyRevert({
+        paths: paths(),
+        scratch: repo.scratch,
+        now: new Date(start + 60 * 60_000),
+        landing: {
+          runId: 202,
+          sha: culpritSha,
+          pull: 1002,
+          since: start,
+          redAt: start,
+          tests: ['boards.spec.ts [webkit] "breaks"'],
+        },
+        run: gh.run,
+        passedLater: false,
+        owner: () => 'frontend-a',
+        notify: () => true,
+        isGuarded: () => true,
+      });
+      expect(reads).toEqual([1002]);
+      if (byQueue) {
+        expect(opened.lines).toEqual([
+          'ACTION main-revert run:202 opened-pr:2001 0',
+        ]);
+        expect(gh.openPulls.map(({ title }) => title)).toEqual([
+          'Revert "Add broken feature"',
+        ]);
+      } else {
+        expect(opened).toEqual({ done: true, lines: [] });
+        expect(gh.createdArgs).toEqual([]);
+      }
+    }
+  });
+
+  test("tells the landing's owner when main push CI fails on it, and not for a merge by hand", () => {
+    for (const byQueue of [true, false]) {
+      const { repo, culpritSha } = culprit();
+      const gh = ghHarness({
+        gitRunner: repo.gitRunner,
+        culpritSha,
+        culpritMergedBy: 'dev-one',
+        pullRead: (number) => landedPullAnswer(number, culpritSha, byQueue),
+      });
+      const told: [string, string][] = [];
+      mainRevert({
+        paths: paths(),
+        scratch: repo.scratch,
+        now: new Date(start),
+        failure: {
+          conclusion: 'failure',
+          databaseId: 303,
+          headSha: culpritSha,
+          updatedAt: '2026-12-19T00:00:00Z',
+          latest: false,
+        },
+        run: gh.run,
+        owner: () => 'frontend-a',
+        notify: (role, message) => {
+          told.push([role, message]);
+          return true;
+        },
+      });
+      expect(told).toEqual(
+        byQueue
+          ? [
+              [
+                'frontend-a',
+                `INCIDENT: ${PRODUCT.name} main push CI run 303 failed on merge queue landing #1002 at ${culpritSha}. Investigate and open a fix or revert that names this commit within 15 minutes.`,
+              ],
+            ]
+          : [],
+      );
+    }
   });
 });

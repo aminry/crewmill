@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { escalationLines } from '../escalate.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { ORPHANED_QUIET_MS, orphanedPulls } from '../orphaned-pulls.ts';
@@ -6,6 +6,13 @@ import { PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { current } from '../state.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { onGitHubQueue } from './github-queue-fixture.ts';
+
+vi.mock('../project.ts', async (original) =>
+  (await import('./github-queue-fixture.ts')).withLandingQueue(
+    await original(),
+  ),
+);
 
 const HEAD = 'a'.repeat(40);
 const PUSHED = 'b'.repeat(40);
@@ -27,6 +34,8 @@ interface Options {
   live?: readonly string[];
   ci?: string;
   labels?: readonly string[];
+  /** The collector's read of GitHub's merge queue (`queueEntry`). */
+  queueEntry?: string;
   /** What the GraphQL read of #9685 answers; null fails it. */
   read?: {
     state: string;
@@ -62,6 +71,7 @@ function setup(options: Options = {}) {
         failed: { jobs: ['Pre-queue_checks'], run: 1 },
         labels: options.labels ?? [],
         ...(options.owner ? { owner: options.owner } : {}),
+        ...(options.queueEntry ? { queueEntry: options.queueEntry } : {}),
       },
     });
   appendLines(paths, [
@@ -343,4 +353,30 @@ test('dry mode writes nothing, reopens nothing and raises nothing', () => {
   expect(escalated.lines).toContainEqual(
     expect.stringMatching(/^DRY: would escalate orphaned-closed:9798:9685: /),
   );
+});
+
+describe("on GitHub's merge queue, which shows in no label (issue 166)", () => {
+  onGitHubQueue();
+
+  test('a pull request in the queue is left alone; one the queue does not hold is reopened for or raised', () => {
+    for (const queueEntry of ['queued', 'checking']) {
+      const closed = setup({ queueEntry });
+      expect(closed.pass()).toBe(true);
+      expect(closed.writes()).toEqual([]);
+      const open = setup({ issueState: 'open', queueEntry });
+      open.pass(0);
+      open.pass(ORPHANED_QUIET_MS / 60_000 + 1);
+      expect([...open.raised().keys()]).toEqual([]);
+    }
+    // A label says nothing of GitHub's queue.
+    for (const options of [{ queueEntry: 'none' }, { labels: ['queued'] }]) {
+      const closed = setup(options);
+      expect(closed.pass()).toBe(true);
+      expect(closed.writes()).toHaveLength(2);
+      const open = setup({ issueState: 'open', ...options });
+      open.pass(0);
+      open.pass(ORPHANED_QUIET_MS / 60_000 + 1);
+      expect([...open.raised().keys()]).toEqual(['esc:orphaned-red:9798']);
+    }
+  });
 });
