@@ -422,6 +422,69 @@ describe('the task runner on the standalone runtime', () => {
     ).toEqual([expect.objectContaining({ id: reviewer })]);
   });
 
+  test('replaces a live builder in its own worktree: no archive is left pending, and the worktree goes with the replacement', () => {
+    const t = setup({
+      issues: [{ id: 4099 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const { old, worktree } = recyclable(t);
+    expect(recycle(t.deps, current(t.paths))).toBe('done');
+    const [next] = slotSessions(t.runtime, 'backend-a');
+    expect(next!.id).not.toBe(old);
+    expect(realpathSync(next!.cwd!)).toBe(realpathSync(worktree));
+    expect(t.runtime.inspect(old)).toMatchObject({ archived: true });
+    expect(t.sessions.read(old).workspaceKept).toBeUndefined();
+    expect(text(t.out)).not.toMatch(/pending|could NOT|FAILED/);
+    // The next pass owes nothing for it.
+    t.out.length = 0;
+    expect(recycle(t.deps, current(t.paths))).not.toBe('failed');
+    expect(text(t.out)).not.toMatch(/pending|could NOT|FAILED/);
+    expect(existsSync(worktree)).toBe(true);
+    t.runtime.archive(next!.id);
+    expect(existsSync(worktree)).toBe(false);
+    expect(
+      t.runtime.workspace.list().filter((one) => one.cwd === worktree),
+    ).toEqual([]);
+  });
+
+  test('a replacement whose start does not happen leaves the live builder and its worktree, and owes no archive', () => {
+    const t = setup({
+      issues: [{ id: 4099 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const { old, worktree } = recyclable(t);
+    const runtime = t.runtime;
+    const moved = t.deps.runtime!;
+    let refusals = 1;
+    t.deps.runtime = {
+      ...moved,
+      start(spec) {
+        if (refusals-- > 0)
+          throw new RuntimeError('no session was started', {
+            reason: 'invalid-shape',
+          });
+        return moved.start(spec);
+      },
+    };
+    recycle(t.deps, current(t.paths));
+    expect(text(t.out)).toContain('the runtime refused the start');
+    expect(slotSessions(runtime, 'backend-a').map((one) => one.id)).toEqual([
+      old,
+    ]);
+    expect(text(t.out)).not.toMatch(/pending|could NOT/);
+    expect(existsSync(worktree)).toBe(true);
+    // Only the live builder's own workspace is left on the folder.
+    expect(
+      runtime.workspace.list().filter((one) => one.cwd === worktree),
+    ).toHaveLength(1);
+    t.out.length = 0;
+    recycle(t.deps, current(t.paths));
+    expect(text(t.out)).not.toMatch(/pending|could NOT/);
+    const [next] = slotSessions(runtime, 'backend-a');
+    expect(next!.id).not.toBe(old);
+    expect(realpathSync(next!.cwd!)).toBe(realpathSync(worktree));
+  });
+
   test('a hard stop keeps the worktree, and the pass resumes the task in it with its open pull request', () => {
     const t = setup({
       issues: [{ id: 4099 }],
@@ -570,6 +633,55 @@ const line = (
     fields,
   });
 
+/** A second provider's entry, for a builder that moves off a limited account. */
+const CODEX: Entry = {
+  provider: 'codex',
+  model: 'gpt-5.5-codex',
+  thinking: 'high',
+  mode: 'auto',
+};
+
+/**
+ * A builder on issue 4099 whose turn failed at its account's usage limit, three
+ * hours from reset: the pass replaces it in its own worktree on the slot's
+ * other route. This runtime has no second provider yet, so the runtime here
+ * says Codex is available and starts its sessions on Claude: plumbing only.
+ */
+function recyclable(t: Setup) {
+  const old = builder(t, 'backend-a', '4099', '2026-12-10T08:00:00.000Z');
+  t.writeRoster({ 'backend-a': old });
+  expect(claimAs(t, 'backend-a', old, '4099').code).toBe(0);
+  t.sessions.update(old, (record) => ({
+    ...record,
+    status: 'failed',
+    reason: 'usage limit reached',
+  }));
+  writeFileSync(
+    join(t.program, 'handover', 'backend-a.md'),
+    '# Current\nHalf way.\n## History\n',
+  );
+  t.deps.routes = { ...ONE_ENTRY, 'backend-a': [SONNET, CODEX] };
+  t.deps.limit = (id) =>
+    id === old ? new Date('2026-12-10T13:00:00.000Z') : null;
+  const runtime = t.runtime;
+  t.deps.runtime = {
+    ...runtime,
+    providers: () =>
+      runtime
+        .providers()
+        .map((one) =>
+          one.provider === 'codex'
+            ? { provider: 'codex', available: true }
+            : one,
+        ),
+    start: (spec) =>
+      runtime.start(
+        spec.entry?.provider === 'codex' ? { ...spec, entry: SONNET } : spec,
+      ),
+  };
+  return { old, worktree: t.runtime.inspect(old).cwd! };
+}
+
 /**
  * A builder on issue 4099 with its draft pull request #4010 open, past its
  * eight hours of active turns: the pass asks for its final handover at NOW and
@@ -698,6 +810,33 @@ describe('standalone workspaces as the task runner uses them', () => {
     t.runtime.archive(stopped);
     expect(existsSync(worktree)).toBe(true);
     t.runtime.archive(next);
+    expect(existsSync(worktree)).toBe(false);
+    expect(
+      t.runtime.workspace.list().filter((one) => one.cwd === worktree),
+    ).toEqual([]);
+  });
+
+  test('a local workspace a kept session left on a worktree goes with the worktree', () => {
+    const t = setup();
+    const first = builder(t, 'backend-a', '4099');
+    const worktree = t.runtime.inspect(first).cwd!;
+    t.runtime.archive(first, { keepWorkspace: true });
+    const startIn = () =>
+      t.runtime.start({
+        role: 'backend-a',
+        entry: SONNET,
+        workspace: t.runtime.workspace.create({
+          isolation: 'local',
+          path: worktree,
+        }).id!,
+        labels: { team: PROJECT.team, role: 'backend-a', task: '4099' },
+        prompt: 'continue',
+      }).id!;
+    // A second hard stop keeps the worktree, and its local workspace, again.
+    const second = startIn();
+    t.runtime.archive(second, { keepWorkspace: true });
+    const third = startIn();
+    t.runtime.archive(third);
     expect(existsSync(worktree)).toBe(false);
     expect(
       t.runtime.workspace.list().filter((one) => one.cwd === worktree),

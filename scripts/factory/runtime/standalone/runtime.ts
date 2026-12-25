@@ -24,7 +24,7 @@ import {
   type SessionSpec,
   type StartedSession,
 } from '../runtime.ts';
-import { sessionsIn, settleArchivedWorkspace } from './archive.ts';
+import { settleArchivedWorkspace, workspaceUsers } from './archive.ts';
 import {
   claudeAdapter,
   readClaudeOutput,
@@ -497,11 +497,18 @@ export function createStandaloneRuntime(
         return workspaces.list().map(workspaces.view);
       },
       archive(id: string) {
-        const user = sessionsIn(sessions, workspaces.read(id))[0]?.id;
+        const record = workspaces.read(id);
+        const { holders, heirs } = workspaceUsers(sessions, workspaces, record);
+        const user = holders[0]?.id;
         if (user)
           refuse(
             `workspace ${id} is used by session ${user}; archive the session instead`,
           );
+        // A worktree a live session works in from a local workspace of its
+        // own (a replacement's) is left to it: the last such session to be
+        // archived settles it (archive.ts), as Paseo keeps a worktree while
+        // a workspace on it remains.
+        if (heirs.length) return;
         const outcome = workspaces.archive(id);
         if (outcome.reason)
           throw new RuntimeError(`workspace ${id} kept: ${outcome.reason}`, {
