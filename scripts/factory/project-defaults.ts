@@ -399,12 +399,10 @@ export function productLandingQueue(config: ProjectFile): LandingQueue {
   if (config.landing) return config.landing.queue;
   if (config.product.mergeQueue)
     return { engine: 'mergify', ...config.product.mergeQueue };
-  if (
-    config.factory.mergeQueue &&
-    config.product.repo.toLowerCase() === config.factory.repo.toLowerCase()
-  )
-    return { engine: 'mergify', ...config.factory.mergeQueue };
-  return { engine: 'none' };
+  // Files with neither `landing.queue` nor `product.mergeQueue` keep the
+  // variable-gated Mergify default for one release (off until MERGE_QUEUE is
+  // `mergify`) so existing files load to the same engine as before.
+  return { engine: 'mergify', ...DEFAULT_MERGIFY_QUEUE };
 }
 
 /**
@@ -466,13 +464,9 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
   };
 
   const { landing: givenLanding, ...restFile } = file;
-  const hasLegacyQueue =
-    given.mergeQueue !== undefined || file.factory?.mergeQueue !== undefined;
   const landing: ProjectFile['landing'] = givenLanding
     ? { queue: normalizeLandingQueue(givenLanding.queue) }
-    : hasLegacyQueue
-      ? undefined
-      : { queue: { engine: 'none' } };
+    : undefined;
 
   const builderSeats = file.builderSeats.flatMap(expandSeat);
   const team = file.project?.team ?? repositorySlug(repoName);

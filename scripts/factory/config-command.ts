@@ -10,6 +10,7 @@ import {
   OPERATIONS_PATH,
   PROJECT_DEFAULTS,
   PROJECT_DEPRECATIONS,
+  PROJECT_WARNINGS,
 } from './project.ts';
 import {
   commitOperations,
@@ -52,6 +53,7 @@ export function configCommand(
       const warnings = [
         ...(deprecated ? [LEGACY_CAP_MESSAGE] : []),
         ...PROJECT_DEPRECATIONS,
+        ...PROJECT_WARNINGS,
       ];
       out(
         JSON.stringify(

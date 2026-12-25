@@ -13,7 +13,7 @@
       "enum": ["solo", "team", "custom"]
     },
     "landing": {
-      "description": "How admitted pull requests land: the merge-queue engine (`none`, `github` or `mergify`) and its settings. Replaces the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks and cannot be combined with them.",
+      "description": "How admitted pull requests land: the merge-queue engine (`none`, `github` or `mergify`) and its settings. Applies to `product.repo`, and to `factory.repo` when both name the same repository (a separate factory repository keeps its own project file's settings and defaults to `none` here). Replaces the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks and cannot be combined with them.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -1542,6 +1542,7 @@
           "required": ["engine"]
         },
         {
+          "description": "GitHub's native merge queue. Not implemented yet: selecting it fails closed so the merge job stops every pass without merging or queueing until the GitHub engine lands.",
           "type": "object",
           "additionalProperties": false,
           "properties": {

@@ -242,29 +242,57 @@ function checkProjectConfig(
   data: unknown,
   branch: string,
   unknownFields: UnknownFields,
-): { config: ProjectFile; ignored: string[]; deprecations: string[] } {
+): {
+  config: ProjectFile;
+  ignored: string[];
+  deprecations: string[];
+  warnings: string[];
+} {
   const checked = schemaChecked(data, unknownFields);
   const { ignored } = checked;
+  const hasProductQueue = checked.config.product.mergeQueue !== undefined;
+  const hasFactoryQueue = checked.config.factory?.mergeQueue !== undefined;
   const legacyQueueBlocks = [
-    ...(checked.config.product.mergeQueue !== undefined
-      ? ['product.mergeQueue']
-      : []),
-    ...(checked.config.factory?.mergeQueue !== undefined
-      ? ['factory.mergeQueue']
-      : []),
+    ...(hasProductQueue ? ['product.mergeQueue'] : []),
+    ...(hasFactoryQueue ? ['factory.mergeQueue'] : []),
   ];
   if (checked.config.landing !== undefined && legacyQueueBlocks.length)
     throw new Error(
       `project.landing.queue cannot be combined with deprecated ${legacyQueueBlocks.join(' and ')}; remove the old ${legacyQueueBlocks.length > 1 ? 'blocks' : 'block'}`,
     );
-  const deprecations = legacyQueueBlocks.length
-    ? [
+  const separateFactoryRepo =
+    checked.config.factory !== undefined &&
+    checked.config.factory.repo.toLowerCase() !==
+      checked.config.product.repo.toLowerCase();
+  const deprecations: string[] = [];
+  if (checked.config.landing === undefined) {
+    if (!legacyQueueBlocks.length) {
+      deprecations.push(
+        'omitting landing.queue keeps the legacy variable-gated Mergify default for the product repository for one release; declare landing.queue explicitly',
+      );
+    } else if (hasFactoryQueue && separateFactoryRepo) {
+      if (hasProductQueue)
+        deprecations.push(
+          'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+        );
+      deprecations.push(
+        'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
+      );
+    } else {
+      deprecations.push(
         `${legacyQueueBlocks.join(' and ')} ${legacyQueueBlocks.length > 1 ? 'are' : 'is'} deprecated and will be removed in a future release; use landing.queue instead`,
-      ]
-    : [];
+      );
+    }
+  }
   // What the file leaves out takes its default (project-defaults.ts); the
   // checks below see the settings the factory runs with.
   const config = withProjectDefaults(checked.config);
+  const warnings =
+    config.landing?.queue.engine === 'github'
+      ? [
+          'landing.queue engine github is not implemented yet; selecting it fails closed so the merge job merges and queues nothing until the GitHub engine lands',
+        ]
+      : [];
   // A value derived from another (the checkout from the repository's name)
   // holds to its own field's pattern, as it would if the file stated it.
   if (!validator()(config))
@@ -477,7 +505,7 @@ function checkProjectConfig(
         'project.watch.routes contains an unknown factory watch kind',
       );
   modelRouteOrder(config);
-  return { config, ignored, deprecations };
+  return { config, ignored, deprecations, warnings };
 }
 
 /**
@@ -514,14 +542,20 @@ function warnIgnored(location: string, commit: string, ignored: string[]) {
   );
 }
 
-function warnDeprecated(commit: string, deprecations: string[]) {
+function warnNotices(
+  commit: string,
+  deprecations: string[],
+  warnings: string[],
+) {
   const warned = fieldsWarned(process.env[DEPRECATED_WARNED_ENV]);
-  if (!deprecations.length || warned.includes(commit)) return;
+  if ((!deprecations.length && !warnings.length) || warned.includes(commit))
+    return;
   process.env[DEPRECATED_WARNED_ENV] = [...warned, commit]
     .slice(-FIELDS_WARNED_LIMIT)
     .join(',');
   for (const line of deprecations)
     process.stderr.write(`deprecation: ${line}\n`);
+  for (const line of warnings) process.stderr.write(`warning: ${line}\n`);
 }
 
 export function loadProjectSnapshot(
@@ -531,7 +565,12 @@ export function loadProjectSnapshot(
     unknownFields = 'ignore',
     warnDeprecations = false,
   }: { unknownFields?: UnknownFields; warnDeprecations?: boolean } = {},
-): { config: ProjectFile; commit: string; deprecations: string[] } {
+): {
+  config: ProjectFile;
+  commit: string;
+  deprecations: string[];
+  warnings: string[];
+} {
   let location = PROJECT_FILE + ' (' + checkout + ')';
   let recovery = '';
   try {
@@ -584,14 +623,14 @@ export function loadProjectSnapshot(
     } catch {
       throw new Error('Invalid YAML: aliases are unsupported');
     }
-    const { config, ignored, deprecations } = checkProjectConfig(
+    const { config, ignored, deprecations, warnings } = checkProjectConfig(
       data,
       branch,
       unknownFields,
     );
     warnIgnored(location, commit, ignored);
-    if (warnDeprecations) warnDeprecated(commit, deprecations);
-    return { config, commit, deprecations };
+    if (warnDeprecations) warnNotices(commit, deprecations, warnings);
+    return { config, commit, deprecations, warnings };
   } catch (error) {
     throw new Error(
       location +

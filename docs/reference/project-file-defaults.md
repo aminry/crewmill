@@ -53,7 +53,7 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | --- | --- |
 | `version` | Required: `1`. |
 | `preset` | `custom`. |
-| `landing` | See below (`landing.queue` defaults to `engine: none`). |
+| `landing` | See below (omitting `landing.queue` keeps the legacy variable-gated Mergify default for `product.repo` for one release, with a deprecation line; declare `landing.queue` explicitly). |
 | `product` | Required: see below. |
 | `builderSeats` | Required: at least one seat. |
 | `project` | See below. |
@@ -119,16 +119,19 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 ### `landing`
 
 `landing.queue` picks the merge-queue engine (`none`, `github` or `mergify`) and its settings, replacing the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks.
+It applies to `product.repo`, and also to `factory.repo` when both name the same repository; when `factory.repo` is a separate repository, `landing.queue` applies only to `product.repo` and the separate factory repository stays on `none` (configure it in its own project file).
 A project file that declares both `landing.queue` and either deprecated `mergeQueue` block is rejected.
+Migrate a project file from `product.mergeQueue` or `factory.mergeQueue` to `landing.queue` only after every installation reading it runs a factory version that knows `landing.queue` ([landing a new project field](../notes/maintenance.md#land-a-new-project-field-in-two-steps)).
 
 | Field | Default |
 | --- | --- |
-| `landing.queue` | `{ engine: none }`: the merge job squash-merges an admitted head itself. |
+| `landing.queue` | Omitted: keeps the legacy variable-gated Mergify default (`MERGE_QUEUE=mergify`) for `product.repo` and `none` for `factory.repo` for one release, with a deprecation line asking to declare `landing.queue` explicitly; set `{ engine: none }` for direct squash-merges. |
 
 Engine-specific defaults under `landing.queue`:
 
-- `engine: none`: no additional fields.
+- `engine: none`: no additional fields; the merge job squash-merges an admitted head itself.
 - `engine: github`: `branchPrefix` defaults to `gh-readonly-queue/`; optional `freezeVariable` (none by default).
+  `engine: github` is not implemented yet: selecting it fails closed so the merge job stops every pass without merging or queueing until the GitHub engine lands.
 - `engine: mergify`: `bot` defaults to `mergify[bot]`, `branchPrefix` defaults to `mergify/merge-queue/`, `variable` defaults to `MERGE_QUEUE`, `value` defaults to `mergify`; optional `freezeVariable` (none by default).
 
 ### `builderSeats`

@@ -128,7 +128,7 @@ test('a solo starter file of a few lines loads and validates, with no placeholde
   });
   expect(config.factory).not.toHaveProperty('mergeQueue');
   expect(config.product).not.toHaveProperty('mergeQueue');
-  expect(config.landing).toEqual({ queue: { engine: 'none' } });
+  expect(config).not.toHaveProperty('landing');
   // The preset's documentation class fills the policy the file left short.
   expect(config.review.policy).toEqual({
     maxRounds: 2,
@@ -172,8 +172,21 @@ test('a solo starter file of a few lines loads and validates, with no placeholde
 test('the commands load a solo starter file as they load any project', () => {
   const checkout = projectFixture(testTempDir('project-defaults-cli-'), SOLO);
   const validate = cli('validate')(checkout);
-  expect(validate.stderr).toBe('');
+  expect(validate.status).toBe(0);
+  expect(validate.stderr).toContain(
+    'deprecation: omitting landing.queue keeps the legacy variable-gated Mergify default',
+  );
   expect(validate.stdout).toBe(
+    'acme/shop (main): valid factory configuration\n',
+  );
+  const explicitNone = projectFixture(
+    testTempDir('project-defaults-cli-none-'),
+    SOLO + 'landing:\n  queue:\n    engine: none\n',
+  );
+  const validateExplicit = cli('validate')(explicitNone);
+  expect(validateExplicit.status).toBe(0);
+  expect(validateExplicit.stderr).toBe('');
+  expect(validateExplicit.stdout).toBe(
     'acme/shop (main): valid factory configuration\n',
   );
   // What every job's tick reads first (project-env.sh): it loads every
@@ -462,36 +475,79 @@ process.stdout.write(JSON.stringify([readPlans('docs/plans'), guardedPaths(['src
 });
 
 // What a contract suite imports keeps the types of a file that states these
-// parts: none is an empty value, which every reader takes as none.
-test('a short file exports no runner fleet, input command, worker package or train log as empty values', () => {
+// parts: none is an empty value, which every reader takes as none. A file that
+// omits `landing.queue` keeps the legacy variable-gated Mergify product default
+// for one release; declaring `landing.queue: { engine: none }` switches both
+// product and factory engines to `none` with empty product mergeQueue fields.
+test('a short file exports empty optional values, keeps legacy product queue default when landing is omitted, and uses none when declared', () => {
   const checkout = projectFixture(
     testTempDir('project-defaults-export-'),
     SOLO,
   );
+  const explicitNone = projectFixture(
+    testTempDir('project-defaults-export-none-'),
+    SOLO + 'landing:\n  queue:\n    engine: none\n',
+  );
   const project = new URL('../project.ts', import.meta.url).href;
   const landed = new URL('../mergify-landed.ts', import.meta.url).href;
   const queueIndex = new URL('../merge-queue/index.ts', import.meta.url).href;
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--disable-warning=ExperimentalWarning',
-      '--experimental-strip-types',
-      '--input-type=module',
-      '-e',
-      `const { LANDING_QUEUE, PRODUCT, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
+  const probe = (dir: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        `const { FACTORY, LANDING_QUEUE, PRODUCT, PROJECT_DEPRECATIONS, RUNNER_CONFIG } = await import(${JSON.stringify(project)});
 const { TRAIN_LOG_ISSUE } = await import(${JSON.stringify(landed)});
-const { productQueueEngine, factoryQueueEngine } = await import(${JSON.stringify(queueIndex)});
-process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE, landingQueue: LANDING_QUEUE, productMergeQueue: PRODUCT.mergeQueue, productEngine: productQueueEngine().kind, factoryEngine: factoryQueueEngine().kind }));`,
-    ],
-    {
-      cwd: checkout,
-      env: { ...process.env, FACTORY_PRODUCT_DIR: checkout },
-      encoding: 'utf8',
-      timeout: 20_000,
+const { configuredQueueEngineForProject, productQueueEngine, factoryQueueEngine } = await import(${JSON.stringify(queueIndex)});
+process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUCT.inputScript, workerPackage: PRODUCT.workerPackage, trainLogIssue: PRODUCT.trainLogIssue, TRAIN_LOG_ISSUE, landingQueue: LANDING_QUEUE, productMergeQueue: PRODUCT.mergeQueue, factoryMergeQueue: FACTORY.mergeQueue ?? null, factoryLandingQueue: FACTORY.landingQueue ?? null, productEngine: productQueueEngine().kind, configuredFactoryEngine: configuredQueueEngineForProject(FACTORY)?.kind ?? null, factoryEngine: factoryQueueEngine().kind, deprecations: PROJECT_DEPRECATIONS }));`,
+      ],
+      {
+        cwd: dir,
+        env: { ...process.env, FACTORY_PRODUCT_DIR: dir },
+        encoding: 'utf8',
+        timeout: 20_000,
+      },
+    );
+
+  const omittedResult = probe(checkout);
+  expect(omittedResult.stderr).toBe('');
+  expect(JSON.parse(omittedResult.stdout)).toEqual({
+    runner: {
+      project: '',
+      bakeProject: '',
+      userdataContext: '',
+      hosts: [],
+      rootCollectorHosts: [],
+      nightlyPool: '',
+      fleetLabels: { train: '', light: '' },
     },
-  );
-  expect(result.stderr).toBe('');
-  expect(JSON.parse(result.stdout)).toEqual({
+    inputScript: '',
+    workerPackage: '',
+    trainLogIssue: 0,
+    TRAIN_LOG_ISSUE: 0,
+    landingQueue: { engine: 'none' },
+    productMergeQueue: {
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    },
+    factoryMergeQueue: null,
+    factoryLandingQueue: null,
+    productEngine: 'mergify',
+    configuredFactoryEngine: null,
+    factoryEngine: 'none',
+    deprecations: [
+      'omitting landing.queue keeps the legacy variable-gated Mergify default for the product repository for one release; declare landing.queue explicitly',
+    ],
+  });
+
+  const noneResult = probe(explicitNone);
+  expect(noneResult.stderr).toBe('');
+  expect(JSON.parse(noneResult.stdout)).toEqual({
     runner: {
       project: '',
       bakeProject: '',
@@ -507,8 +563,135 @@ process.stdout.write(JSON.stringify({ runner: RUNNER_CONFIG, inputScript: PRODUC
     TRAIN_LOG_ISSUE: 0,
     landingQueue: { engine: 'none' },
     productMergeQueue: { bot: '', branchPrefix: '', variable: '', value: '' },
+    factoryMergeQueue: null,
+    factoryLandingQueue: null,
     productEngine: 'none',
+    configuredFactoryEngine: null,
     factoryEngine: 'none',
+    deprecations: [],
+  });
+});
+
+test('runtime wiring preserves legacy dual-block shared-repo and legacy separate-repo project files', () => {
+  const project = new URL('../project.ts', import.meta.url).href;
+  const queueIndex = new URL('../merge-queue/index.ts', import.meta.url).href;
+  const landed = new URL('../mergify-landed.ts', import.meta.url).href;
+  const runProbe = (dir: string) =>
+    spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        `const { FACTORY, PRODUCT, PROJECT_DEPRECATIONS } = await import(${JSON.stringify(project)});
+const { configuredQueueEngineForProject, factoryQueueEngine, productQueueEngine } = await import(${JSON.stringify(queueIndex)});
+const { queueSince } = await import(${JSON.stringify(landed)});
+let calls = 0;
+const since = queueSince(() => {
+  calls += 1;
+  return {
+    code: 0,
+    stdout: JSON.stringify({
+      variables: [
+        { name: 'MERGE_QUEUE', value: 'mergify', updated_at: '2026-12-24T00:00:00Z' },
+      ],
+    }),
+    stderr: '',
+  };
+});
+process.stdout.write(JSON.stringify({
+  productMergeQueue: PRODUCT.mergeQueue,
+  factoryMergeQueue: FACTORY.mergeQueue ?? null,
+  factoryLandingQueue: FACTORY.landingQueue ?? null,
+  productEngine: productQueueEngine().kind,
+  configuredFactoryEngine: configuredQueueEngineForProject(FACTORY)?.kind ?? null,
+  factoryEngine: factoryQueueEngine().kind,
+  since,
+  calls,
+  deprecations: PROJECT_DEPRECATIONS,
+}));`,
+      ],
+      {
+        cwd: dir,
+        env: { ...process.env, FACTORY_PRODUCT_DIR: dir },
+        encoding: 'utf8',
+        timeout: 20_000,
+      },
+    );
+
+  // 1. Legacy dual-block shared repository (like Crewmill's own .factory/project.yml).
+  const crewmillYaml = readFileSync(join(root, '.factory/project.yml'), 'utf8');
+  const sharedCheckout = projectFixture(
+    testTempDir('project-legacy-runtime-shared-'),
+    crewmillYaml,
+  );
+  const shared = runProbe(sharedCheckout);
+  expect(shared.stderr).toBe('');
+  expect(JSON.parse(shared.stdout)).toEqual({
+    productMergeQueue: {
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    },
+    factoryMergeQueue: {
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+    factoryLandingQueue: {
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'FACTORY_MERGE_QUEUE',
+      value: 'mergify',
+      freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+    },
+    productEngine: 'mergify',
+    configuredFactoryEngine: 'mergify',
+    factoryEngine: 'mergify',
+    since: null,
+    calls: 0,
+    deprecations: [
+      'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
+    ],
+  });
+
+  // 2. Legacy separate-repository file with product.mergeQueue only (pre-B2 example shape).
+  const separateLegacy = parse(defaultProjectYaml()) as Record<string, unknown>;
+  delete separateLegacy.landing;
+  (separateLegacy.product as Record<string, unknown>).mergeQueue = {
+    bot: 'mergify[bot]',
+    branchPrefix: 'mergify/merge-queue/',
+    variable: 'MERGE_QUEUE',
+    value: 'mergify',
+  };
+  const separateCheckout = projectFixture(
+    testTempDir('project-legacy-runtime-separate-'),
+    stringify(separateLegacy),
+  );
+  const separate = runProbe(separateCheckout);
+  expect(separate.stderr).toBe('');
+  expect(JSON.parse(separate.stdout)).toEqual({
+    productMergeQueue: {
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    },
+    factoryMergeQueue: null,
+    factoryLandingQueue: null,
+    productEngine: 'mergify',
+    configuredFactoryEngine: null,
+    factoryEngine: 'none',
+    since: Date.parse('2026-12-24T00:00:00Z'),
+    calls: 1,
+    deprecations: [
+      'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+    ],
   });
 });
 

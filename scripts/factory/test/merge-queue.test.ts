@@ -27,6 +27,7 @@ import type { Runner } from '../runner.ts';
 import { pullKind, pullTrouble } from '../status.ts';
 import type { SubjectState } from '../fold.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { projectFixture } from './project-fixture.ts';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -1535,10 +1536,18 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     );
   });
 
-  test('resolves legacy Crewmill and example-project files to the same engines and settings as before', () => {
+  test('resolves legacy Crewmill project file to the same engines and settings as before', () => {
     const repoRoot = join(import.meta.dirname, '../../..');
+    const crewmillYaml = readFileSync(
+      join(repoRoot, '.factory/project.yml'),
+      'utf8',
+    );
+    const checkout = projectFixture(
+      testTempDir('merge-queue-legacy-crewmill-'),
+      crewmillYaml,
+    );
     const { config: crewmillConfig, deprecations } =
-      loadProjectSnapshot(repoRoot);
+      loadProjectSnapshot(checkout);
     expect(deprecations).toEqual([
       'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
     ]);
@@ -1559,6 +1568,17 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
       freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
     });
     expect(productLandingQueue(crewmillConfig)).toEqual({
+      engine: 'mergify',
+      bot: 'mergify[bot]',
+      branchPrefix: 'mergify/merge-queue/',
+      variable: 'MERGE_QUEUE',
+      value: 'mergify',
+    });
+    // Legacy shared-repo file with factory.mergeQueue only keeps the default
+    // MERGE_QUEUE product setting instead of inheriting factory.mergeQueue.
+    const factoryOnly = structuredClone(crewmillConfig);
+    delete factoryOnly.product.mergeQueue;
+    expect(productLandingQueue(factoryOnly)).toEqual({
       engine: 'mergify',
       bot: 'mergify[bot]',
       branchPrefix: 'mergify/merge-queue/',

@@ -1094,10 +1094,10 @@ test('accepts deprecated factory.mergeQueue with optional freezeVariable and ref
     );
     expect(loaded.config.factory.mergeQueue).toEqual(queue);
     expect(loaded.deprecations).toEqual([
-      'factory.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+      'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
     ]);
     expect(stderr.mock.calls.map(([line]) => String(line)).join('')).toContain(
-      'deprecation: factory.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+      'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo',
     );
 
     const withoutFreeze = { ...queue };
@@ -1154,18 +1154,35 @@ test('loads landing.queue for none, github and mergify with defaults and rejects
     ...base,
     landing: { queue: { engine: 'github' as const } },
   };
-  expect(
-    loadProjectFile(
-      projectFixture(
-        testTempDir('project-landing-github-min-'),
-        stringify(githubMin),
-      ),
-      undefined,
-      { unknownFields: 'reject' },
-    ).landing,
-  ).toEqual({
+  const githubCheckout = projectFixture(
+    testTempDir('project-landing-github-min-'),
+    stringify(githubMin),
+  );
+  const githubLoaded = loadProjectSnapshot(githubCheckout, undefined, {
+    unknownFields: 'reject',
+  });
+  expect(githubLoaded.config.landing).toEqual({
     queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
   });
+  expect(githubLoaded.warnings).toEqual([
+    'landing.queue engine github is not implemented yet; selecting it fails closed so the merge job merges and queues nothing until the GitHub engine lands',
+  ]);
+  const validateGithub = spawnSync(
+    process.execPath,
+    [
+      '--disable-warning=ExperimentalWarning',
+      '--experimental-strip-types',
+      cliPath,
+      'validate',
+      githubCheckout,
+    ],
+    { encoding: 'utf8', timeout: 10_000 },
+  );
+  expect(validateGithub.status).toBe(0);
+  expect(validateGithub.stdout).toContain('valid factory configuration');
+  expect(validateGithub.stderr).toContain(
+    'warning: landing.queue engine github is not implemented yet',
+  );
 
   const githubFull = {
     ...base,
@@ -1345,7 +1362,8 @@ test('emits one deprecation warning per commit when loading deprecated mergeQueu
     const silent = loadProjectSnapshot(checkout);
     expect(silent.config).toStrictEqual(legacy);
     expect(silent.deprecations).toEqual([
-      'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
+      'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+      'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
     ]);
     // Silent module loads keep stderr clean while returning deprecation lines.
     expect(stderr.mock.calls).toHaveLength(0);
@@ -1358,9 +1376,10 @@ test('emits one deprecation warning per commit when loading deprecated mergeQueu
     });
     expect(first).toStrictEqual(legacy);
     expect(second).toStrictEqual(legacy);
-    expect(stderr.mock.calls).toHaveLength(1);
-    expect(String(stderr.mock.calls[0]![0])).toBe(
-      'deprecation: product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead\n',
+    expect(stderr.mock.calls).toHaveLength(2);
+    expect(stderr.mock.calls.map(([line]) => String(line)).join('')).toBe(
+      'deprecation: product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead\n' +
+        'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file\n',
     );
   } finally {
     stderr.mockRestore();
@@ -1382,7 +1401,10 @@ test('emits one deprecation warning per commit when loading deprecated mergeQueu
   expect(validateLegacy.status).toBe(0);
   expect(validateLegacy.stdout).toContain('valid factory configuration');
   expect(validateLegacy.stderr).toContain(
-    'deprecation: product.mergeQueue and factory.mergeQueue are deprecated',
+    'deprecation: product.mergeQueue is deprecated',
+  );
+  expect(validateLegacy.stderr).toContain(
+    'deprecation: factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo',
   );
 
   // `crewmill config show` surfaces legacy mergeQueue deprecations in warnings.
@@ -1408,7 +1430,8 @@ test('emits one deprecation warning per commit when loading deprecated mergeQueu
   expect(configShow.status, configShow.stderr).toBe(0);
   expect(configShow.stderr).toBe('');
   expect(JSON.parse(configShow.stdout).warnings).toEqual([
-    'product.mergeQueue and factory.mergeQueue are deprecated and will be removed in a future release; use landing.queue instead',
+    'product.mergeQueue is deprecated and will be removed in a future release; use landing.queue instead',
+    'factory.mergeQueue is deprecated; landing.queue in this file applies only to product.repo, so configure the separate factory repository in its own project file',
   ]);
 
   // Unknown future fields inside landing.queue are ignored by job readers

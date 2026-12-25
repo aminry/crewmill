@@ -65,6 +65,7 @@ const {
   config: defaults,
   commit,
   deprecations,
+  warnings,
 } = loadProjectSnapshot(PRODUCT_DIR, ownProjectRevision(PRODUCT_DIR));
 // Legacy entrypoints stay on the one existing installation if the product
 // configuration moves ahead of the Mac cutover. Custom projects keep their paths.
@@ -123,6 +124,8 @@ const config = PROJECT_CONFIG;
 export const PRODUCT_CONFIG_COMMIT = commit;
 /** Deprecation notices for legacy settings read from `.factory/project.yml`. */
 export const PROJECT_DEPRECATIONS: readonly string[] = deprecations;
+/** Operational warnings for settings read from `.factory/project.yml`. */
+export const PROJECT_WARNINGS: readonly string[] = warnings;
 
 const regexp = ({ source, flags }: RegexSpec, field: string) => {
   try {
