@@ -11,7 +11,7 @@ import { watchLines } from '../resets/watch.ts';
 import { statusLines } from '../status.ts';
 import { neverStarts } from '../task-runner.ts';
 
-// `task.startWaves` as a getter, so a test can set it.
+// `task.startWaves` and `task.capabilities` as getters, so a test can set them.
 vi.mock('../project.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../project.ts')>();
   return {
@@ -20,6 +20,9 @@ vi.mock('../project.ts', async (importOriginal) => {
       ...actual.TASK_PROJECT,
       get startWaves() {
         return actual.TASK_PROJECT.startWaves;
+      },
+      get capabilities() {
+        return actual.TASK_PROJECT.capabilities;
       },
     },
   };
@@ -149,6 +152,94 @@ describe('open issues dispatch never starts', () => {
         ({ issue: one }) => one.id,
       ),
     ).toEqual(['4101', '4102']);
+  });
+
+  test('a landing that left an issue open is listed as done whatever its role label says', () => {
+    const state = world(
+      issue(4104, { task_role: 'ci-tests' }),
+      landed(902, { fixedIssues: [4104] }, 120),
+    );
+    expect(listed(state)).toEqual([
+      ['4104', 'done', 'landed PR #902 completes it, but it is still open'],
+    ]);
+  });
+
+  test('a bundle problem and a bundle member left open after its landing are listed on the bundle', () => {
+    const bundle = (id: number, total: number) =>
+      issue(id, { bundle: true, bundle_total: total, bundle_closed: 0 });
+    const member = (id: number, parent: number) =>
+      issue(id, { issue_parent: String(parent) });
+    const state = world(
+      // GitHub counts three members, the state holds two.
+      bundle(4160, 3),
+      member(4161, 4160),
+      member(4162, 4160),
+      // A member a landing completed two hours ago, still open.
+      bundle(4170, 2),
+      member(4171, 4170),
+      member(4172, 4170),
+      landed(903, { fixedIssues: [4171] }, 120),
+      // The same, landed a minute ago: the merge job is still closing it.
+      bundle(4175, 2),
+      member(4176, 4175),
+      member(4177, 4175),
+      landed(904, { fixedIssues: [4176] }, 1),
+    );
+    expect(listed(state)).toEqual([
+      ['4160', 'bundle', 'GitHub membership is incomplete'],
+      [
+        '4170',
+        'bundle',
+        'member #4171 counts as done by landed PR #903 but is still open',
+      ],
+    ]);
+    for (const id of ['4160', '4161', '4170', '4171', '4175'])
+      expect(offered(state, id)).toBe(false);
+  });
+
+  test('an open member of a bundle closed as completed is listed', () => {
+    const state = world(
+      make('issue:4180', 'closed', {
+        backlog: true,
+        bundle: true,
+        bundle_total: 2,
+        bundle_closed: 1,
+        wave: 'factory',
+        task_role: 'backend',
+        issue_closed_as: 'completed',
+        issue_closed_at: ISO(120),
+      }),
+      issue(4181, { issue_parent: '4180' }),
+    );
+    expect(listed(state)).toEqual([
+      [
+        '4181',
+        'bundle',
+        'its bundle #4180 closed as completed while it is still open',
+      ],
+    ]);
+    expect(offered(state, '4181')).toBe(false);
+  });
+
+  test('an issue no single builder slot can take is listed as slot', () => {
+    // Each capability is held by a slot, but no slot holds both.
+    vi.spyOn(TASK_PROJECT, 'capabilities', 'get').mockReturnValue([
+      { name: 'cap-one', label: 'needs:one', slots: ['platform'] },
+      { name: 'cap-two', label: 'needs:two', slots: ['design'] },
+    ]);
+    const state = world(
+      issue(4190, { required_capabilities: ['cap-one', 'cap-two'] }),
+      issue(4191, { required_capabilities: ['cap-one'] }),
+    );
+    expect(listed(state)).toEqual([
+      [
+        '4190',
+        'slot',
+        'no builder slot can take it now (its role, area or a capability it needs)',
+      ],
+    ]);
+    expect(offered(state, '4190')).toBe(false);
+    expect(offered(state, '4191')).toBe(true);
   });
 
   test('a missing builder role label is listed; a report-only role and a goal are not', () => {

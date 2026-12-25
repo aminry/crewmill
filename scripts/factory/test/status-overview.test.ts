@@ -121,7 +121,7 @@ describe('crewmill status', () => {
       }),
     );
     expect(lines.length).toBeLessThanOrEqual(MAX_LINES);
-    expect(lines.join('\n')).toContain('... and 192 more');
+    expect(lines.join('\n')).toContain('... and 193 more');
   });
 
   test('shortens its longest lists in their own place instead of cutting the end (issue 4842)', () => {

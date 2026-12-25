@@ -866,18 +866,45 @@ function claimStage(
     return 'known';
   const parent = holdingBundle(state, issue);
   if (parent)
-    // Dispatch starts the bundle as one; its own problems are the bundle's.
-    return {
-      cause: 'bundle',
-      why: `it is a member of bundle #${parent.id}, which starts as one`,
-      lasting: false,
-    };
+    return parent.state === 'closed'
+      ? // A bundle closed as completed still holds its open member, which
+        // no builder is offered again and no bundle reports.
+        {
+          cause: 'bundle',
+          why: `its bundle #${parent.id} closed as completed while it is still open`,
+          lasting: settled(
+            Date.parse(String(parent.fields.issue_closed_at ?? '')),
+            now,
+          ),
+        }
+      : // Dispatch starts the bundle as one; its own problems are the bundle's.
+        {
+          cause: 'bundle',
+          why: `it is a member of bundle #${parent.id}, which starts as one`,
+          lasting: false,
+        };
   if (fields.backlog === false)
     // Left the backlog (now an epic, say) though a label remains: not a task.
     return {
       cause: 'backlog',
       why: 'it is off the backlog (an epic, or no task label left)',
       lasting: false,
+    };
+  // A landing that left it open comes first: closing it is the decision,
+  // whatever its labels say.
+  const landing = completingLanding(issue, state);
+  if (landing)
+    return {
+      cause: 'done',
+      why: `landed PR #${landing.pr} completes it, but it is still open`,
+      lasting: settled(landing.at, now),
+    };
+  const task = typeof plan === 'string' ? state.subjects[`task:${plan}`] : null;
+  if (task?.state === 'done')
+    return {
+      cause: 'done',
+      why: `its plan task ${plan} counts as done, but it is still open`,
+      lasting: settled(Date.parse(task.since ?? ''), now),
     };
   const role = fields.task_role;
   if (!isBuilderLabel(role) && fields.flaky !== true && fields.bug !== true) {
@@ -896,20 +923,6 @@ function claimStage(
           lasting: true,
         };
   }
-  const landing = completingLanding(issue, state);
-  if (landing)
-    return {
-      cause: 'done',
-      why: `landed PR #${landing.pr} completes it, but it is still open`,
-      lasting: settled(landing.at, now),
-    };
-  const task = typeof plan === 'string' ? state.subjects[`task:${plan}`] : null;
-  if (task?.state === 'done')
-    return {
-      cause: 'done',
-      why: `its plan task ${plan} counts as done, but it is still open`,
-      lasting: settled(Date.parse(task.since ?? ''), now),
-    };
   const problems = bundleProblems(state, issue, reads.decisions);
   if (problems.length)
     return { cause: 'bundle', why: problems.join('; '), lasting: true };
