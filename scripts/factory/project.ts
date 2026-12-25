@@ -537,6 +537,10 @@ export const TASK_PROJECT = {
   factoryNotes: fileURLToPath(
     new URL('../../docs/notes/README.md', import.meta.url),
   ),
+  /** How the lead runs setup for the owner, which the lead's prompts name. */
+  setupNote: fileURLToPath(
+    new URL('../../docs/notes/setup.md', import.meta.url),
+  ),
   costFactor: PROJECT.costNoteMultiple,
   taskBackstopMs: 3 * 60 * 60_000,
   taskHardStopMs: 8 * 60 * 60_000,

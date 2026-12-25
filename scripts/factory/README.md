@@ -937,7 +937,7 @@ Each answer a person gives is written at once to `setup-state.json` in the insta
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
 
-A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`github-settings` and `jobs` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
+A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`github-settings`, `jobs` and `lead` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
 Its preview prints the plan's digest (the first 16 hex digits of the SHA-256 of its change records as JSON), and the plan JSON gives it as `approval.digest` with `required` true from a session.
 The caller is the owner's shell when the environment has no `PASEO_AGENT_ID` and no `FACTORY_AGENT_ROLE`, the lead when it is the roster's lead with `FACTORY_AGENT_ROLE=lead`, and otherwise another session.
 From the owner's shell an approval step applies as any other step.

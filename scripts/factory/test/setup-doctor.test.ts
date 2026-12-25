@@ -469,6 +469,10 @@ esac`,
     `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
     '       starts a paid session through the runtime, in a local workspace on the product checkout',
     `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
+    // From the owner's shell the digest is shown, with no --approve needed.
+    expect.stringMatching(
+      /^ {2}approval: this step starts a paid lead session and seats it; plan digest [0-9a-f]{16}$/,
+    ),
   ]);
   // The first-work template names the example project's own labels: its
   // builder seats' role labels, its waves and its task label.
@@ -623,6 +627,8 @@ esac`,
       required: true,
     },
     jobs: { reason: 'installs or switches launchd jobs', required: true },
+    lead: { reason: 'starts a paid lead session and seats it' },
+    'first-work': null,
     state: null,
   });
   const digest = approvals['github-settings']!.digest!;

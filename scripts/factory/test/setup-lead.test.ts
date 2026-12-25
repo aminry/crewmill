@@ -28,6 +28,7 @@ import {
   issueTemplate,
   type FirstWorkLabels,
 } from '../setup/steps/first-work.ts';
+import { loadSetupState } from '../setup/state-file.ts';
 import { createLeadStep } from '../setup/steps/lead.ts';
 import { scripts, stub } from './product-pin-fixture.ts';
 
@@ -193,6 +194,51 @@ describe('the lead step', () => {
     );
     expect(existsSync(join(t.home, 'seat-state.json'))).toBe(false);
     expect(existsSync(join(t.home, 'setup-state.json'))).toBe(false);
+  });
+
+  test('from a session, starts no paid lead session without the owner’s yes to the plan', async () => {
+    const answers = { 'lead.model': 'opus' };
+    const t = harness([createLeadStep({ factoryCli: CLI })], paseoReads([]));
+    t.deps.caller = { kind: 'lead', session: LEAD };
+    expect(await runSetup(t.deps, t.options({ planJson: true, answers }))).toBe(
+      0,
+    );
+    const { approval } = JSON.parse(t.out.join('\n')).steps[0];
+    expect(approval).toEqual({
+      reason: 'starts a paid lead session and seats it',
+      digest: expect.stringMatching(/^[0-9a-f]{16}$/),
+      required: true,
+    });
+    expect(await runSetup(t.deps, t.options({ yes: true, answers }))).toBe(2);
+    expect(t.err.at(-1)).toContain(
+      `--approve lead=${approval.digest} --owner-words`,
+    );
+    expect(t.made).toEqual([]);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({
+          yes: true,
+          answers,
+          approvals: [{ step: 'lead', digest: approval.digest }],
+          ownerWords: 'Yes, start the lead on Opus.',
+        }),
+      ),
+    ).toBe(1);
+    // The planned seat init and launch were made (the stand-in makes neither
+    // happen, so the step's re-detect stops the run), and the yes is kept.
+    expect(t.made.map((change) => change.summary)).toEqual([
+      'initialize the private seat state',
+      'start the lead session on claude/claude-opus-5-5 and seat it',
+    ]);
+    expect(loadSetupState(t.home).approvals).toEqual([
+      expect.objectContaining({
+        step: 'lead',
+        digest: approval.digest,
+        words: 'Yes, start the lead on Opus.',
+        by: LEAD,
+      }),
+    ]);
   });
 
   test('suggests the accounts step’s lead account and refuses a route the runtime has no account for', async () => {
@@ -479,6 +525,11 @@ describe('crewmill seat launch', () => {
       },
     ]);
     expect(firstLeadPrompt(t.home)).toContain(`${t.home}/handover/lead.md`);
+    // The first lead learns where lead-led setup is described.
+    expect(firstLeadPrompt(t.home)).toContain(
+      `To set a repository up under the factory for the owner, follow ${TASK_PROJECT.setupNote}.`,
+    );
+    expect(TASK_PROJECT.setupNote).toMatch(/\/docs\/notes\/setup\.md$/);
   });
 
   test('keeps a listed lead, refuses beside a running one, and takes only reviewed routes from the owner shell', () => {

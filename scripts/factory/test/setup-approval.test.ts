@@ -354,11 +354,11 @@ describe('the --plan --json schema', () => {
 });
 
 describe('approval steps', () => {
-  test('the registered steps that change GitHub settings or launchd jobs are approval steps', () => {
+  test('the registered steps that change GitHub settings, launchd jobs or paid sessions are approval steps', () => {
     const approvals = Object.fromEntries(
       SETUP_STEPS.map((step) => [step.id, approvalReason(step, null) ?? null]),
     );
-    expect(approvals).toMatchObject({
+    expect(approvals).toEqual({
       prerequisites: null,
       runtime: null,
       accounts: null,
@@ -366,6 +366,8 @@ describe('approval steps', () => {
       'project-file': null,
       'github-settings': 'changes GitHub repository settings',
       jobs: 'installs or switches launchd jobs',
+      lead: 'starts a paid lead session and seats it',
+      'first-work': null,
       state: null,
     });
   });

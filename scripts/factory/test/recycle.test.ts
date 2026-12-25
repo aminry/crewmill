@@ -5,6 +5,7 @@ import {
   USAGE_POLICY,
   PROJECT as PROJECT_CONFIG,
   projectMarkerValue,
+  TASK_PROJECT,
 } from '../project.ts';
 import { notifyRoutes, readJob } from '../watch-notify.ts';
 import { ok } from 'node:assert/strict';
@@ -38,7 +39,6 @@ import {
   errorTail,
   failureSummary,
   promptFor,
-  setupNote,
   ROUTES,
   readLateStarts,
   recycle,
@@ -663,7 +663,7 @@ describe('who is due', () => {
     const prompt = promptFor('lead', '/p');
     const note = new URL('../../../docs/notes/setup.md', import.meta.url)
       .pathname;
-    expect(setupNote()).toBe(note);
+    expect(TASK_PROJECT.setupNote).toBe(note);
     expect(prompt).toContain(
       `To set a repository up under the factory for the owner, follow ${note}.`,
     );
