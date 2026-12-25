@@ -29,7 +29,10 @@ These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contra
   In print mode a shell command ran in `request-review` with no one to ask.
 - Antigravity runs a tool in a process group of its own, as Claude Code does; on SIGTERM it stops the tool and still writes a `result` (status `ERROR`, error `interrupted`) with the turn's usage, and the next `--conversation` turn may carry on with the interrupted task before it answers.
 - Antigravity's usage is the turn's own, and its `input_tokens` holds the `cache_read_tokens`.
-- Antigravity has no flag or setting that replaces the operator's global `~/.gemini/config/mcp_config.json` for one turn (`--settings` refuses `mcpServers`), so the adapter refuses a role with its own servers; whether `--settings '{"allowedMcpServers":[]}'` keeps the global ones out was not checked, since that needs the operator's login in a scratch home or a change to the operator's config.
+- Antigravity has no flag or setting that replaces the operator's global `~/.gemini/config/mcp_config.json` for one turn (`--settings` refuses `mcpServers`), so the adapter refuses a role with its own servers.
+  Its turns would also load every server the operator's global and plugin `mcp_config.json` files name, with the operator's credentials, so the adapter runs no turn while any of them names a server, and fails closed on a file it cannot read.
+  Whether `--settings '{"allowedMcpServers":[]}'` keeps those servers out was not checked, since that needs the operator's login in a scratch home or a change to the operator's config; if it does, the adapter could pass it and drop the refusal.
+- With `--ignore-user-config`, a marker server named in the workspace's own `.codex/config.toml` did not start (Codex warns `Untrusted project-local configuration is disabled`); the contract test checks it again on a new version.
 - Any `agy` command but `--version` writes `~/.gemini/antigravity-cli` and `~/.gemini/config` into an empty home, so the probes run `agy usage` only when the sign-in token file (`~/.gemini/antigravity-cli/antigravity-oauth-token`) is there.
 - The Gemini CLI (`gemini`) is a different CLI from Antigravity's `agy` and has no adapter yet; the factory's Gemini entries run on Antigravity.
 

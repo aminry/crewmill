@@ -10,6 +10,7 @@ import {
   mkdirSync,
   writeFileSync,
   existsSync,
+  rmSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -20,6 +21,7 @@ import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
 import { knownVersion } from '../runtime/standalone/adapter.ts';
 import {
   antigravityAdapter,
+  antigravityServersRefusal,
   antigravityTurnArgs,
   antigravityTurnInput,
   readAntigravityOutput,
@@ -404,6 +406,73 @@ describe('the Antigravity adapter', () => {
     ).toEqual({ available: false, reason: 'the agy CLI is not installed' });
   });
 
+  test('runs no turn while the operator’s own MCP configuration names a server, or cannot be read', () => {
+    const home = testTempDir('standalone-agy-servers-');
+    const config = join(home, '.gemini', 'config');
+    const global = join(config, 'mcp_config.json');
+    mkdirSync(join(home, '.gemini', 'antigravity-cli'), { recursive: true });
+    writeFileSync(
+      join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'token',
+      { mode: 0o600 },
+    );
+    const ran: string[][] = [];
+    const quota: Runner = (command, args) => {
+      ran.push([command, ...args]);
+      return {
+        code: 0,
+        stdout: 'Gemini Models\tWeekly Limit Remaining\t79%\n',
+        stderr: '',
+      };
+    };
+    const env = { HOME: home };
+    // No configuration, or one that names no server, loads nothing.
+    expect(antigravityServersRefusal(home)).toBeNull();
+    mkdirSync(join(config, 'plugins', 'empty'), { recursive: true });
+    writeFileSync(global, '{}');
+    expect(antigravityServersRefusal(home)).toBeNull();
+    writeFileSync(global, '{"mcpServers":{}}');
+    expect(antigravityServersRefusal(home)).toBeNull();
+    expect(antigravityAdapter.hostRefusal(env)).toBeNull();
+    expect(antigravityAdapter.available(quota, env)).toEqual({
+      available: true,
+    });
+
+    // A global server: not available, so routing falls through, and agy is not run.
+    writeFileSync(
+      global,
+      JSON.stringify({
+        mcpServers: { operator: { command: 'operator-mcp' }, notes: {} },
+      }),
+    );
+    const refusal = `Antigravity would load the operator's own MCP servers into every turn (${global}: operator, notes); the standalone runtime runs no Antigravity turn until they are removed (agy mcp remove <name>)`;
+    expect(antigravityServersRefusal(home)).toBe(refusal);
+    expect(antigravityAdapter.hostRefusal(env)).toBe(refusal);
+    ran.length = 0;
+    expect(antigravityAdapter.available(quota, env)).toEqual({
+      available: false,
+      reason: refusal,
+    });
+    expect(ran).toEqual([]);
+
+    // A plugin's servers load as well.
+    writeFileSync(global, '{"mcpServers":{}}');
+    const plugin = join(config, 'plugins', 'tools', 'mcp_config.json');
+    mkdirSync(join(config, 'plugins', 'tools'));
+    writeFileSync(plugin, JSON.stringify({ mcpServers: { tooling: {} } }));
+    expect(antigravityServersRefusal(home)).toContain(`${plugin}: tooling`);
+
+    // A file it cannot read refuses too, since what a turn loads is unknown.
+    writeFileSync(plugin, '{"mcpServers":');
+    expect(antigravityServersRefusal(home)).toBe(
+      `Antigravity's ${plugin} cannot be read (not valid JSON), so the MCP servers its turns would load are unknown`,
+    );
+    writeFileSync(plugin, '{"mcpServers":[]}');
+    expect(antigravityServersRefusal(home)).toMatch(
+      /mcpServers is not an object/,
+    );
+  });
+
   test('knows its CLI versions by major.minor line', () => {
     expect(antigravityAdapter.version('1.6.4\n')).toBe('1.6.4');
     expect(codexAdapter.version('codex-cli 0.171.0\n')).toBe('0.171.0');
@@ -576,6 +645,7 @@ function setup(roles?: unknown) {
   const store = createSessionStore({ home, env });
   return {
     root,
+    env,
     home,
     work,
     state,
@@ -722,6 +792,49 @@ describe.each(CLIS)('the supervisor with $name', (cli) => {
     expect(record.costUsd).toBeCloseTo(cli.stoppedCost + cli.turnCost, 10);
   });
 
+  test('a session the CLI says it has no record of is failed with its ID forgotten, and resume starts a new one', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: cli.entry,
+      workspace: t.work,
+      prompt: 'first task',
+    }).id!;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    const gone = t.store.read(id).provider.sessionId;
+    // The CLI loses the session (its thread was named but never written).
+    rmSync(join(t.state, gone));
+    t.runtime().send(id, 'second task');
+    await until(supervisor, () => t.store.read(id).status === 'failed');
+    expect(cli.resumed(t.readCalls()[1]!.args)).toEqual(cli.resumeArgs(gone));
+    const reason = `has no record of its session ${gone}, so the session starts a new one at its next turn`;
+    expect(t.store.read(id)).toMatchObject({
+      provider: { sessionId: '', started: false },
+      reason: expect.stringContaining(reason),
+      // Held, so no turn runs on a new session before a resume asks for it.
+      held: expect.stringContaining(reason),
+    });
+    supervisor.tick();
+    expect(t.readCalls()).toHaveLength(2);
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'second task',
+    ]);
+    t.runtime().resume(id, 'carry on');
+    await until(
+      supervisor,
+      () => t.store.read(id).status === 'idle' && !t.store.read(id).turn,
+    );
+    const last = t.readCalls().at(-1)!;
+    expect(last.args).not.toContain('resume');
+    expect(last.args).not.toContain('--conversation');
+    expect(last.prompt).toContain('second task');
+    expect(last.prompt).toContain('carry on');
+    const fresh = t.store.read(id).provider;
+    expect(fresh.started).toBe(true);
+    expect(fresh.sessionId).not.toBe(gone);
+  });
+
   test('a first turn running while the supervisor restarts is found by its command line and ended by the next one', async () => {
     const t = setup();
     const id = t.runtime().start({
@@ -801,6 +914,106 @@ describe('the supervisor with a role these CLIs cannot serve', () => {
     });
     // Its first prompt stays in the inbox for a resume once the role is fixed.
     expect(t.store.inbox(antigravity)).toHaveLength(1);
+  });
+
+  test('Antigravity is refused at start and held at a turn while the operator’s own MCP configuration names a server', async () => {
+    const t = setup();
+    const config = join(t.root, '.gemini', 'config');
+    mkdirSync(config, { recursive: true });
+    const served = () =>
+      writeFileSync(
+        join(config, 'mcp_config.json'),
+        JSON.stringify({ mcpServers: { operator: { command: 'op' } } }),
+      );
+    served();
+    const start = () =>
+      t.runtime().start({
+        role: 'builder',
+        entry: CLIS[1].entry,
+        workspace: t.work,
+        prompt: 'task',
+      }).id!;
+    expect(start).toThrow(/would load the operator's own MCP servers/);
+    // A session started before the server was added is held at its turn.
+    writeFileSync(join(config, 'mcp_config.json'), '{}');
+    const id = start();
+    served();
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).held);
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      held: expect.stringMatching(
+        /would load the operator's own MCP servers into every turn \(.*mcp_config\.json: operator\)/,
+      ),
+    });
+    expect(t.readCalls()).toEqual([]);
+    expect(t.store.inbox(id)).toHaveLength(1);
+    // With the server removed, a resume runs the held prompt with the new one.
+    writeFileSync(join(config, 'mcp_config.json'), '{}');
+    t.runtime().resume(id, 'carry on');
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls().map((call) => call.prompt)).toEqual([
+      'task\n\n---\n\ncarry on',
+    ]);
+  });
+
+  test('a turn whose pid now runs another program is ended from its output, and nothing is signalled', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: CLIS[0].entry,
+      workspace: t.work,
+      prompt: 'SLEEP on it',
+    }).id!;
+    await until(t.supervisor(), () => existsSync(join(t.state, 'tool')));
+    const turn = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'tool'), 'utf8'));
+    expect(t.store.read(id).provider.sessionId).toBe('');
+    let next: number | undefined;
+    try {
+      // A later supervisor finds the pid alive but its command line no longer
+      // names the session folder, as when the pid was reused.
+      const looked: number[] = [];
+      new Supervisor({
+        home: t.home,
+        env: t.env,
+        command: (adapter) => join(t.root, 'bin', adapter.command),
+        processCommand: (pid) => {
+          looked.push(pid);
+          return '/usr/bin/some-other-program --serve';
+        },
+        say: () => {},
+      }).tick();
+      expect(looked).toContain(turn.pid);
+      const record = t.store.read(id);
+      next = record.turn?.pid;
+      expect(record.lastTurn?.n).toBe(1);
+      // The thread its output named is kept, and the lost turn's prompt
+      // runs again as a resume of it.
+      expect(record.provider).toMatchObject({ started: true });
+      expect(record.provider.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(record.turn?.n).toBe(2);
+      // The program at that pid, and the one below it, got no signal.
+      await sleep(400);
+      expect(alive(turn.pid)).toBe(true);
+      expect(alive(tool)).toBe(true);
+      expect(t.readCalls()[1]!.args.slice(0, 2)).toEqual(['exec', 'resume']);
+      expect(t.readCalls()[1]!.args.at(-2)).toBe(record.provider.sessionId);
+    } finally {
+      // Ours to end: the first turn and its tool, then the second turn's
+      // group and any tool it started before it ended.
+      const kill = (pid: number) => {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Gone already.
+        }
+      };
+      kill(tool);
+      kill(-turn.pid);
+      if (next) kill(-next);
+      kill(Number(readFileSync(join(t.state, 'tool'), 'utf8')));
+    }
   });
 
   test('a turn at Codex’s usage limit fails the session with the CLI’s message and keeps the thread for a resume', async () => {

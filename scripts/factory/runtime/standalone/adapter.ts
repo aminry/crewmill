@@ -86,6 +86,18 @@ export interface ProviderAdapter {
   entryRefusal(entry: SessionEntrySpec): string | null;
   /** Why this CLI cannot give a role what the roles file says, or null when it can. */
   roleRefusal(role: RoleConfig): string | null;
+  /**
+   * Why this CLI cannot run any turn on this Mac, from what it would load
+   * beyond the role's own configuration, or null when it can. It runs before
+   * `available`'s login check and before every turn.
+   */
+  hostRefusal(env: NodeJS.ProcessEnv): string | null;
+  /**
+   * Whether a resumed turn's errors say the CLI has no record of this provider
+   * session (a thread named before it was ever written), so resuming it again
+   * cannot work; absent for a CLI whose session ID the runtime fixes.
+   */
+  sessionUnknown?(errors: string, sessionId: string): boolean;
   turnArgs(input: TurnInput): string[];
   /** The turn's standard input, from its prompt. */
   turnInput(prompt: string): string;

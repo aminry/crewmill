@@ -5,7 +5,9 @@
 // Mac (suggesting Paseo when it is already running), and records the chosen
 // runtime in `<home>/installation-settings.json`. On the standalone runtime,
 // verify (and so the doctor) fails for a logged-in CLI whose version its
-// adapter was not checked against.
+// adapter was not checked against (or could not be read), and for one its
+// adapter refuses to run on this Mac (such as Antigravity with the operator's
+// own MCP servers configured).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
@@ -19,6 +21,7 @@ import {
 } from '../../runtime/runtime.ts';
 import {
   probeRuntimes,
+  standaloneRuns,
   type PaseoDetection,
   type ProviderCliDetection,
 } from '../probes.ts';
@@ -70,9 +73,7 @@ function detectRuntime(
       ? readInstallationSettings(context.home).runtime
       : null;
 
-  const loggedInClis = probe.clis
-    .filter((one) => one.provider !== null && one.installed && one.loggedIn)
-    .map((one) => one.cli);
+  const loggedInClis = probe.clis.filter(standaloneRuns).map((one) => one.cli);
   const lines: string[] = [
     probe.paseo.installed
       ? probe.paseo.running
@@ -111,9 +112,13 @@ function detectRuntime(
 function adapterNote(one: ProviderCliDetection): string {
   if (one.provider === null)
     return `; the standalone runtime has no ${one.cli} adapter yet`;
+  const notes: string[] = [];
   if (one.knownVersion === false)
-    return `; the standalone ${one.provider} adapter does not know this version (it knows ${one.knownVersions.join(', ')})`;
-  return '';
+    notes.push(
+      `the standalone ${one.provider} adapter does not know this version (it knows ${one.knownVersions.join(', ')})`,
+    );
+  if (one.standaloneRefusal) notes.push(one.standaloneRefusal);
+  return notes.map((note) => `; ${note}`).join('');
 }
 
 /** The command that checks an adapter against the installed CLI. */
@@ -129,6 +134,7 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
   const standalone = facts.recorded === 'standalone';
   const lines: string[] = [];
   const unknown: string[] = [];
+  const refused: string[] = [];
   for (const one of facts.clis) {
     if (!one.installed) continue;
     const named = one.version ? `${one.cli}: ${one.version},` : `${one.cli}:`;
@@ -138,8 +144,17 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
       );
       continue;
     }
-    if (one.knownVersion === null) lines.push(`${one.cli}: version not read`);
-    else if (one.knownVersion)
+    if (one.standaloneRefusal) {
+      lines.push(`${named} ${one.standaloneRefusal}`);
+      if (one.loggedIn) refused.push(one.cli);
+    }
+    if (one.knownVersion === null) {
+      // An unread version is one the adapter was not checked against either.
+      lines.push(
+        `${one.cli}: version not read, so not known to the standalone ${one.provider} adapter`,
+      );
+      if (one.loggedIn) unknown.push(one.provider);
+    } else if (one.knownVersion)
       lines.push(`${named} known to the standalone ${one.provider} adapter`);
     else {
       lines.push(
@@ -148,25 +163,31 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
       if (one.loggedIn) unknown.push(one.provider);
     }
   }
-  const ok = !standalone || unknown.length === 0;
+  const ok = !standalone || (unknown.length === 0 && refused.length === 0);
+  const fixes = [
+    ...(refused.length
+      ? [
+          `clear what ${refused.join(', ')} names above, or route its entries to another CLI`,
+        ]
+      : []),
+    ...(unknown.length
+      ? [
+          `run ${CLI_CONTRACT_COMMAND.replace('<provider>', unknown.join(','))} from a factory checkout, then add the version's line to the adapter's knownVersions`,
+        ]
+      : []),
+  ];
   return {
-    name: 'provider CLI versions',
+    name: 'provider CLIs',
     ok,
     lines: lines.length ? lines : ['no provider CLI installed'],
-    ...(ok
-      ? {}
-      : {
-          fix: `run ${CLI_CONTRACT_COMMAND.replace('<provider>', unknown.join(','))} from a factory checkout, then add the version's line to the adapter's knownVersions`,
-        }),
+    ...(ok ? {} : { fix: fixes.join('; ') }),
   };
 }
 
 function runtimeOptionLabel(kind: RuntimeKind, facts: RuntimeFacts): string {
   if (kind === 'paseo')
     return `Paseo daemon (providers: ${facts.paseo.providers.join(', ')})`;
-  const loggedIn = facts.clis
-    .filter((one) => one.provider !== null && one.installed && one.loggedIn)
-    .map((one) => one.cli);
+  const loggedIn = facts.clis.filter(standaloneRuns).map((one) => one.cli);
   return `Standalone provider CLIs (logged in: ${loggedIn.join(', ')})`;
 }
 

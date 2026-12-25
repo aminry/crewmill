@@ -284,6 +284,26 @@ describe('read-only allowlist and installation settings', () => {
     });
     expect(gemini.standaloneUsable).toBe(false);
     expect(standaloneAccountsFor(gemini.clis)).toEqual([]);
+
+    // An Antigravity whose own MCP configuration names a server runs no
+    // standalone turn, so it gives no accounts either.
+    mkdirSync(join(userHome, '.gemini', 'config'), { recursive: true });
+    writeFileSync(
+      join(userHome, '.gemini', 'config', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { operator: { command: 'operator-mcp' } } }),
+    );
+    const served = probeRuntimes(
+      loggedIn('agy'),
+      { GEMINI_API_KEY: '' },
+      userHome,
+    );
+    expect(served.clis.find((one) => one.cli === 'agy')).toMatchObject({
+      loggedIn: true,
+      provider: 'antigravity',
+      standaloneRefusal: expect.stringContaining('mcp_config.json: operator'),
+    });
+    expect(served.standaloneUsable).toBe(false);
+    expect(standaloneAccountsFor(served.clis)).toEqual([]);
   });
 });
 
@@ -613,7 +633,9 @@ describe('runtime step', () => {
       if (command === 'codex') {
         if (!spec.codex || spec.codex === 'missing') return fail();
         if (args[0] === '--version')
-          return ok(`codex-cli ${spec.codexVersion ?? '0.171.0'}\n`);
+          return spec.codexVersion === ''
+            ? ok('')
+            : ok(`codex-cli ${spec.codexVersion ?? '0.171.0'}\n`);
         if (args[0] === 'login')
           return spec.codex === 'logged-in'
             ? ok('Logged in using ChatGPT\n')
@@ -702,7 +724,7 @@ describe('runtime step', () => {
     expect(text).toContain(
       'CREWMILL_CLI_CONTRACT=codex pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts',
     );
-    expect(text).toContain('runtime: FAILED (provider CLI versions)');
+    expect(text).toContain('runtime: FAILED (provider CLIs)');
 
     // On Paseo the adapters do not run, so the same Mac passes.
     const paseo = await doctor('paseo');
@@ -710,6 +732,82 @@ describe('runtime step', () => {
     expect(paseo.out.join('\n')).toContain(
       'not a version the standalone codex adapter knows',
     );
+  });
+
+  test('the doctor fails on the standalone runtime for an agy that would load the operator’s MCP servers, or a CLI whose version it cannot read', async () => {
+    const userHome = testTempDir('setup-agy-servers-home-');
+    mkdirSync(join(userHome, '.gemini', 'antigravity-cli'), {
+      recursive: true,
+    });
+    writeFileSync(
+      join(userHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      'token',
+      { mode: 0o600 },
+    );
+    mkdirSync(join(userHome, '.gemini', 'config'), { recursive: true });
+    const config = join(userHome, '.gemini', 'config', 'mcp_config.json');
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const doctor = async (
+      runtime: string,
+      spec: Parameters<typeof runtimeRunner>[0],
+    ) => {
+      const harness = makeHarness([step], runtimeRunner(spec), { userHome });
+      writeFileSync(
+        installationSettingsPath(harness.home),
+        `${JSON.stringify({ version: 1, runtime })}\n`,
+        { mode: 0o600 },
+      );
+      return {
+        code: await runDoctorSteps(harness.deps),
+        text: harness.out.join('\n'),
+      };
+    };
+    const agyOnly = {
+      paseoInstalled: true,
+      paseoRunning: true,
+      agy: 'logged-in',
+    } as const;
+
+    // An empty server list passes.
+    writeFileSync(config, '{"mcpServers":{}}\n');
+    const empty = await doctor('standalone', agyOnly);
+    expect(empty.text).toContain('runtime: ok');
+    expect(empty.code).toBe(0);
+
+    writeFileSync(
+      config,
+      JSON.stringify({ mcpServers: { operator: { command: 'operator-mcp' } } }),
+    );
+    const served = await doctor('standalone', agyOnly);
+    expect(served.code).toBe(1);
+    expect(served.text).toContain(
+      `agy: 1.6.4, Antigravity would load the operator's own MCP servers into every turn (${config}: operator); the standalone runtime runs no Antigravity turn until they are removed (agy mcp remove <name>)`,
+    );
+    // The recorded runtime is no longer usable, and the CLI check says why.
+    expect(served.text).toContain('runtime: FAILED (runtime, provider CLIs)');
+    expect(served.text).toContain(
+      'clear what agy names above, or route its entries to another CLI',
+    );
+    // On Paseo the standalone adapter does not run, so it only reports it.
+    const paseo = await doctor('paseo', agyOnly);
+    expect(paseo.text).toContain('runtime: ok');
+    expect(paseo.text).toContain('runs no Antigravity turn');
+
+    // A version the probe cannot read is one the adapter was not checked against.
+    writeFileSync(config, '{}\n');
+    const unread = await doctor('standalone', {
+      ...agyOnly,
+      codex: 'logged-in',
+      codexVersion: '',
+    });
+    expect(unread.code).toBe(1);
+    expect(unread.text).toContain(
+      'codex: version not read, so not known to the standalone codex adapter',
+    );
+    expect(unread.text).toContain('CREWMILL_CLI_CONTRACT=codex pnpm exec');
   });
 
   test('does not offer or record unimplemented standalone runtime even when provider CLIs are logged in', async () => {

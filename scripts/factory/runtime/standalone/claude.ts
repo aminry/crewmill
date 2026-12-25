@@ -141,6 +141,7 @@ export const claudeAdapter: ProviderAdapter = {
   fixesSessionId: true,
   entryRefusal: claudeEntryRefusal,
   roleRefusal: () => null,
+  hostRefusal: () => null,
   turnArgs: claudeTurnArgs,
   turnInput: (prompt) => prompt,
   readOutput: readClaudeOutput,

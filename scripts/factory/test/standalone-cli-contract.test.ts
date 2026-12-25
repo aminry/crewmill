@@ -10,9 +10,17 @@
 //
 // It prints each CLI's version; once it passes on a version the adapter does
 // not know (`crewmill doctor` says so), add that version's `major.minor` line
-// to the adapter's `knownVersions`.
+// to the adapter's `knownVersions`. With codex asked, it also checks that a
+// Codex turn starts the role's MCP servers and not a server the workspace's
+// own `.codex/config.toml` names.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
@@ -21,6 +29,7 @@ import { realRunner, type Runner } from '../runner.ts';
 import type { SessionEntrySpec } from '../runtime/runtime.ts';
 import { knownVersion } from '../runtime/standalone/adapter.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
+import { ROLES_FILE } from '../runtime/standalone/roles.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import {
@@ -209,5 +218,64 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       runtime.archive(id, { force: true });
     },
     900_000,
+  );
+
+  test.skipIf(!asked.includes('codex'))(
+    'a Codex turn starts the role’s MCP servers and none of the workspace’s own',
+    async () => {
+      const root = realpathSync(testTempDir('standalone-cli-contract-mcp-'));
+      const home = join(root, 'home');
+      const work = join(root, 'work');
+      mkdirSync(home);
+      mkdirSync(join(work, '.codex'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: work });
+      // A stdio server that only records that it was started.
+      const marker = join(root, 'marker.sh');
+      writeFileSync(marker, '#!/bin/sh\necho started > "$1"\nexec cat\n', {
+        mode: 0o755,
+      });
+      const roleMarker = join(root, 'role-server-started');
+      const projectMarker = join(root, 'project-server-started');
+      writeFileSync(
+        join(home, ROLES_FILE),
+        JSON.stringify({
+          version: 1,
+          roles: {
+            contract: {
+              mcpServers: {
+                rolemarker: { command: marker, args: [roleMarker] },
+              },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(work, '.codex', 'config.toml'),
+        `[mcp_servers.projectmarker]\ncommand = ${JSON.stringify(marker)}\nargs = [${JSON.stringify(projectMarker)}]\n`,
+      );
+      const supervisor = new Supervisor({ home, env, say: () => {} });
+      const runtime = createStandaloneRuntime({ home, run, env });
+      const store = createSessionStore({ home, env });
+      const id = runtime.start({
+        role: 'contract',
+        entry: ENTRIES.codex!,
+        workspace: work,
+        prompt: 'Reply with the single word OK and nothing else.',
+      }).id!;
+      await until(
+        supervisor,
+        () => store.read(id).turns === 1 && !store.read(id).turn,
+        'the turn',
+      );
+      const record = store.read(id);
+      expect(record.lastTurn, record.lastTurn?.error).toMatchObject({
+        outcome: 'completed',
+      });
+      // The positive control: this CLI starts a role's server.
+      expect(existsSync(roleMarker)).toBe(true);
+      expect(existsSync(projectMarker)).toBe(false);
+      runtime.archive(id, { force: true });
+    },
+    300_000,
   );
 });

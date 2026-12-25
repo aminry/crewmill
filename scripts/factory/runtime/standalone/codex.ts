@@ -252,6 +252,9 @@ export const codexAdapter: ProviderAdapter = {
   fixesSessionId: false,
   entryRefusal: codexEntryRefusal,
   roleRefusal: codexRoleRefusal,
+  hostRefusal: () => null,
+  sessionUnknown: (errors, sessionId) =>
+    errors.includes(`no rollout found for thread id ${sessionId}`),
   turnArgs: codexTurnArgs,
   turnInput: (prompt) => prompt,
   readOutput: readCodexOutput,

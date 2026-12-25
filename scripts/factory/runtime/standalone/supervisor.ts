@@ -512,6 +512,30 @@ export class Supervisor {
         error = `turn ${turn.n} ended without a result${stderr ? `: ${stderr}` : ''}`;
     }
 
+    // A resumed session the CLI says it never recorded would fail every later
+    // turn the same way: forget its ID and hold its turns, with the turn's
+    // messages back in the inbox, so `resume` starts a new provider session
+    // knowingly (it has none of the old one's history).
+    const forgotten =
+      outcome !== 'completed' &&
+      record.provider.started &&
+      !!record.provider.sessionId &&
+      !!adapter?.sessionUnknown?.(
+        [stderr, ...(result?.errors ?? [])].join('\n'),
+        record.provider.sessionId,
+      );
+    if (forgotten) {
+      error = `${adapter!.command} has no record of its session ${record.provider.sessionId}, so the session starts a new one at its next turn${error ? `: ${error}` : ''}`;
+      if (!handedBack)
+        for (const message of this.store.turnMessages(record.id, turn.n))
+          if ((message.redelivered ?? 0) < 1) {
+            this.store.enqueue(record.id, message.text, message.behavior, {
+              redelivered: (message.redelivered ?? 0) + 1,
+            });
+            handedBack++;
+          }
+    }
+
     for (const text of reading.texts)
       this.store.log(record.id, `assistant: ${text}`);
     this.store.log(
@@ -526,7 +550,9 @@ export class Supervisor {
       const failed = outcome === 'failed' || outcome === 'timed-out' || !!error;
       return {
         ...rest,
-        provider: providerAfter(current.provider, reading),
+        provider: forgotten
+          ? { sessionId: '', started: false }
+          : providerAfter(current.provider, reading),
         costUsd: current.costUsd + costUsd,
         ...(total === undefined ? {} : { providerCostUsd: total }),
         lastTurn: {
@@ -540,7 +566,11 @@ export class Supervisor {
         ...(current.status === 'archived'
           ? {}
           : failed
-            ? { status: 'failed' as const, reason: error }
+            ? {
+                status: 'failed' as const,
+                reason: error,
+                ...(forgotten ? { held: error } : {}),
+              }
             : { status: 'idle' as const, reason: undefined }),
       };
     });
@@ -572,6 +602,8 @@ export class Supervisor {
       );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
+    const hostRefusal = adapter.hostRefusal(this.env);
+    if (hostRefusal) return this.hold(record, hostRefusal);
     const roleRefusal = adapter.roleRefusal(role);
     if (roleRefusal)
       return this.hold(record, `role ${record.role}: ${roleRefusal}`);

@@ -10,16 +10,21 @@
 //   server), never in a shared CLI server outside the turn's process group.
 // - An entry's mode is Paseo's Antigravity mode: `accept-edits`, `auto` and
 //   `plan` are `--mode`, and `full-access` is `--dangerously-skip-permissions`.
+//   Only the agent's mode changes: in print mode the permission mode stays
+//   `request-review` with no one to ask, and a shell command still ran in
+//   every mode, so none of them restricts what a turn runs.
 // - `--log-file <turn folder>/cli.log` keeps the CLI's own log with the turn,
 //   and its path on the command line marks the process as the session's turn.
-// - Antigravity reads MCP servers only from the operator's global
-//   `~/.gemini/config/mcp_config.json`, with no flag to replace them for one
-//   turn, so it refuses a role that names its own servers (or Claude Code tool
-//   lists) instead of running it without them.
+// - Antigravity reads MCP servers only from the operator's own configuration
+//   (the global `~/.gemini/config/mcp_config.json` and each plugin's), with no
+//   flag to replace them for one turn. So it runs no turn while that
+//   configuration names any server, which a turn would load with the
+//   operator's credentials, and it refuses a role that names its own servers
+//   (or Claude Code tool lists) instead of running it without them.
 // - Antigravity reports tokens, not dollars: a turn's cost is its usage (that
 //   turn's own; `input_tokens` holds the cache reads) at list price. A turn
 //   stopped by a signal still ends with a `result` that carries its usage.
-import { statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionEntrySpec } from '../runtime.ts';
 import { standardListPrice } from '../../prices.ts';
@@ -177,6 +182,60 @@ export function readAntigravityOutput(
   return reading;
 }
 
+/** The MCP server names in one Antigravity `mcp_config.json`, or why it cannot be read. */
+function configuredServers(path: string): string[] | { unreadable: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    return { unreadable: (error as NodeJS.ErrnoException).code ?? 'error' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { unreadable: 'not valid JSON' };
+  }
+  if (!isObject(parsed)) return { unreadable: 'not a JSON object' };
+  const servers = parsed.mcpServers;
+  if (servers === undefined) return [];
+  if (!isObject(servers)) return { unreadable: 'mcpServers is not an object' };
+  return Object.keys(servers);
+}
+
+/**
+ * Why no Antigravity turn may run in this home: the operator's own MCP
+ * configuration names servers (or cannot be read), and every turn would load
+ * them. It fails closed: a file it cannot read refuses as one with servers.
+ */
+export function antigravityServersRefusal(
+  home: string | undefined,
+): string | null {
+  if (!home) return null;
+  const config = join(home, '.gemini', 'config');
+  const files = [join(config, 'mcp_config.json')];
+  let plugins: string[] = [];
+  try {
+    plugins = readdirSync(join(config, 'plugins'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      return `Antigravity's plugin folder ${join(config, 'plugins')} cannot be read, so the MCP servers its turns would load are unknown`;
+  }
+  for (const plugin of plugins.sort())
+    files.push(join(config, 'plugins', plugin, 'mcp_config.json'));
+  const found: string[] = [];
+  for (const file of files) {
+    const servers = configuredServers(file);
+    if (!Array.isArray(servers))
+      return `Antigravity's ${file} cannot be read (${servers.unreadable}), so the MCP servers its turns would load are unknown`;
+    if (servers.length) found.push(`${file}: ${servers.join(', ')}`);
+  }
+  return found.length
+    ? `Antigravity would load the operator's own MCP servers into every turn (${found.join('; ')}); the standalone runtime runs no Antigravity turn until they are removed (agy mcp remove <name>)`
+    : null;
+}
+
 /**
  * Whether Antigravity has a sign-in in this home: its token file. Any `agy`
  * command but `--version` writes its state folders into an empty home, so
@@ -202,11 +261,16 @@ export const antigravityAdapter: ProviderAdapter = {
   fixesSessionId: false,
   entryRefusal: antigravityEntryRefusal,
   roleRefusal: antigravityRoleRefusal,
+  hostRefusal: (env) => antigravityServersRefusal(env.HOME),
+  sessionUnknown: (errors, sessionId) =>
+    errors.includes(`conversation "${sessionId}" not found`),
   turnArgs: antigravityTurnArgs,
   turnInput: antigravityTurnInput,
   readOutput: readAntigravityOutput,
   turnEnv: withoutNesting,
   available(run, env) {
+    const refusal = antigravityServersRefusal(env.HOME);
+    if (refusal) return { available: false, reason: refusal };
     if (!hasAntigravityLogin(env.HOME))
       return { available: false, reason: 'the agy CLI is not signed in' };
     // `agy usage` reads the account's quota, and asks to sign in without one.

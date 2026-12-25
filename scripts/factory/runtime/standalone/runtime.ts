@@ -181,6 +181,8 @@ export function createStandaloneRuntime(
     const refusal = adapter.entryRefusal(spec.entry);
     if (refusal) refuse(refusal);
     if (!spec.role) refuse('a session needs a role');
+    const hostRefusal = adapter.hostRefusal(env);
+    if (hostRefusal) refuse(hostRefusal);
     // A role this CLI cannot give its servers or tools would hold at its first
     // turn; a roles file that does not parse holds every turn, so it is the
     // supervisor's to report.

@@ -45,6 +45,11 @@ export interface ProviderCliDetection {
   knownVersion: boolean | null;
   /** The `major.minor` lines the adapter knows, empty without one. */
   knownVersions: string[];
+  /**
+   * Why the standalone adapter runs no turn of this CLI on this Mac (the
+   * adapter's host refusal), or null when it can or no adapter runs it.
+   */
+  standaloneRefusal: string | null;
 }
 
 export interface RuntimeProbe {
@@ -119,6 +124,10 @@ export function probeProviderCli(
     provider: adapter ? provider : null,
     knownVersion: adapter && version ? knownVersion(adapter, version) : null,
     knownVersions: adapter ? [...adapter.knownVersions] : [],
+    standaloneRefusal:
+      adapter && detection.installed
+        ? adapter.hostRefusal({ ...env, HOME: userHome })
+        : null,
   };
 }
 
@@ -127,7 +136,10 @@ function detectProviderCli(
   run: Runner,
   env: NodeJS.ProcessEnv,
   userHome: string,
-): Omit<ProviderCliDetection, 'provider' | 'knownVersion' | 'knownVersions'> {
+): Omit<
+  ProviderCliDetection,
+  'provider' | 'knownVersion' | 'knownVersions' | 'standaloneRefusal'
+> {
   const versionResult = run(cli, ['--version'], { timeoutMs: 10_000 });
   if (versionResult.code !== 0)
     return {
@@ -247,11 +259,21 @@ export function probeRuntimes(
   return {
     paseo,
     clis,
-    // Only a CLI the standalone runtime has an adapter for can run its sessions.
-    standaloneUsable: clis.some(
-      (one) => one.provider !== null && one.installed && one.loggedIn,
-    ),
+    standaloneUsable: clis.some(standaloneRuns),
   };
+}
+
+/**
+ * Whether the standalone runtime can run this CLI's sessions: it has an
+ * adapter, is installed and logged in, and its adapter refuses nothing here.
+ */
+export function standaloneRuns(one: ProviderCliDetection): boolean {
+  return (
+    one.provider !== null &&
+    one.installed &&
+    one.loggedIn &&
+    one.standaloneRefusal === null
+  );
 }
 
 /** Crewmill quota accounts available through Paseo's enabled providers. */
@@ -274,16 +296,15 @@ export function paseoAccountsFor(providers: readonly string[]): string[] {
 
 /**
  * Crewmill quota accounts available through logged-in standalone CLIs: a CLI
- * with no adapter (`gemini`) gives none, and `agy` gives both Antigravity pools.
+ * with no adapter (`gemini`) or one its adapter refuses gives none, and `agy`
+ * gives both Antigravity pools.
  */
 export function standaloneAccountsFor(
   clis: readonly ProviderCliDetection[],
 ): string[] {
   return paseoAccountsFor(
     clis.flatMap((one) =>
-      one.provider !== null && one.installed && one.loggedIn
-        ? [one.provider]
-        : [],
+      standaloneRuns(one) && one.provider ? [one.provider] : [],
     ),
   );
 }
