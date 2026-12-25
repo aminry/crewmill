@@ -32,8 +32,13 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
   realpathSync,
   renameSync,
   writeFileSync,
@@ -88,17 +93,35 @@ export const RECENT_MS = 48 * 60 * 60_000;
 
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 /**
- * The uncommitted changes as a patch `git apply` takes: git's own diff, never
- * a configured external diff or text conversion, which would run a command
- * of the repository's choosing and write something else.
+ * Git in a worktree, read-only where it can be: `--no-optional-locks` keeps
+ * a read from refreshing the index, and no configured `core.fsmonitor`
+ * command of the repository's choosing runs.
  */
-const PATCH = [
-  'diff',
-  '--no-ext-diff',
-  '--no-textconv',
-  '--binary',
-  'HEAD',
-] as const;
+const gitIn = (path: string, ...args: string[]) => [
+  '--no-optional-locks',
+  '-c',
+  'core.fsmonitor=false',
+  '-C',
+  path,
+  ...args,
+];
+
+/**
+ * The uncommitted changes as a patch `git apply` takes, written by git itself
+ * to `file`, so its bytes are never decoded: git's own diff, never a
+ * configured external diff or text conversion, which would run a command of
+ * the repository's choosing and write something else.
+ */
+const patchTo = (path: string, file: string) =>
+  gitIn(
+    path,
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--binary',
+    `--output=${file}`,
+    'HEAD',
+  );
 const WINDOW = '48 h';
 
 interface Release {
@@ -148,6 +171,10 @@ interface Group {
 interface Dirty {
   count: number;
   fingerprint: string;
+  /** The hash of the patch's bytes. */
+  patch: string;
+  /** Each untracked file's relative path to the hash of its bytes (a link's target). */
+  untracked: Record<string, string>;
 }
 
 interface Kept {
@@ -164,7 +191,13 @@ interface Candidate {
   kind: 'remove' | 'release' | 'archive';
   reason: string;
   fingerprint: string;
-  worktree?: { path: string; repository: string; dirty?: Dirty };
+  worktree?: {
+    path: string;
+    repository: string;
+    /** The `HEAD` the guards read. */
+    head: string;
+    dirty?: Dirty;
+  };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -176,8 +209,20 @@ const inside = (path: string, folder: string) =>
 const label = (record: WorkspaceRecord) =>
   JSON.stringify(record.title ?? record.cwd);
 
-const hash = (...parts: string[]) =>
-  createHash('sha256').update(parts.join('\0')).digest('hex');
+const hash = (...parts: (string | Buffer)[]) => {
+  const digest = createHash('sha256');
+  for (const part of parts) digest.update(part).update('\0');
+  return digest.digest('hex');
+};
+
+/** The hash of a file's own bytes, or of a link's target; it throws on anything else. */
+function contentHash(path: string): string {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink())
+    return hash('link', readlinkSync(path, { encoding: 'buffer' }));
+  if (stat.isFile()) return hash('file', readFileSync(path));
+  throw new Error(`${path} is not a file`);
+}
 
 /** The installation home: the runtime's records and worktrees live there. */
 const homeOf = (deps: WorkspaceSweepDeps) => sharedRoot(deps.paths);
@@ -311,41 +356,56 @@ function groupRecords(evidence: Evidence): Group[] {
   return groups;
 }
 
-/** The uncommitted changes of a worktree: none, what they are, or why they could not be read. */
+/**
+ * The uncommitted changes of a worktree: none, what they are, or why they
+ * could not be read. They are read as bytes (git's patch in a private folder
+ * of the installation home, each untracked file's content), so any edit to
+ * them, in any encoding, changes the fingerprint.
+ */
 function dirtyState(
   deps: WorkspaceSweepDeps,
   path: string,
   head: string,
 ): Dirty | null | string {
-  // `--no-optional-locks` keeps the read-only check from refreshing the index.
-  const status = deps.run('git', [
-    '--no-optional-locks',
-    '-C',
-    path,
-    'status',
-    '--porcelain=v1',
-    '--untracked-files=all',
-  ]);
+  const status = deps.run(
+    'git',
+    gitIn(path, 'status', '--porcelain=v1', '--untracked-files=all'),
+  );
   if (status.code !== 0 || status.signal) return 'git status could not be read';
   const lines = status.stdout.split('\n').filter((line) => line.trim());
   if (!lines.length) return null;
-  const diff = deps.run('git', ['--no-optional-locks', '-C', path, ...PATCH]);
-  if (diff.code !== 0 || diff.signal) return 'git diff could not be read';
-  const untracked = untrackedFiles(deps, path);
-  if (typeof untracked === 'string') return untracked;
-  // An untracked file's content shows in its size and change time.
-  const files = untracked.map((rel) => {
-    try {
-      const stat = deps.lstat(join(path, rel));
-      return `${rel}:${stat.size}:${Math.max(stat.mtimeMs, stat.ctimeMs)}`;
-    } catch {
-      return `${rel}:unreadable`;
-    }
-  });
-  return {
-    count: lines.length,
-    fingerprint: hash(head, status.stdout, hash(diff.stdout), ...files),
-  };
+  let folder: string | undefined;
+  try {
+    folder = mkdtempSync(join(homeOf(deps), '.workspace-sweep-read-'));
+    chmodSync(folder, 0o700);
+    const file = join(folder, 'changes.patch');
+    const diff = deps.run('git', patchTo(path, file));
+    if (diff.code !== 0 || diff.signal || !existsSync(file))
+      return 'git diff could not be read';
+    const patch = hash(readFileSync(file));
+    const names = untrackedFiles(deps, path);
+    if (typeof names === 'string') return names;
+    const untracked: Record<string, string> = {};
+    for (const rel of names)
+      untracked[rel] = contentHash(join(path, ...rel.split('/')));
+    return {
+      count: lines.length,
+      patch,
+      untracked,
+      fingerprint: hash(
+        head,
+        status.stdout,
+        patch,
+        ...Object.entries(untracked)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([rel, sum]) => `${rel}:${sum}`),
+      ),
+    };
+  } catch {
+    return 'the uncommitted changes could not be read';
+  } finally {
+    if (folder) rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 /** The worktree's untracked files (not ignored ones), as relative paths inside it. */
@@ -353,14 +413,10 @@ function untrackedFiles(
   deps: WorkspaceSweepDeps,
   path: string,
 ): string[] | string {
-  const listed = deps.run('git', [
-    '-C',
-    path,
-    'ls-files',
-    '--others',
-    '--exclude-standard',
-    '-z',
-  ]);
+  const listed = deps.run(
+    'git',
+    gitIn(path, 'ls-files', '--others', '--exclude-standard', '-z'),
+  );
   if (listed.code !== 0 || listed.signal)
     return 'the untracked files could not be read';
   const files = listed.stdout.split('\0').filter(Boolean);
@@ -368,6 +424,8 @@ function untrackedFiles(
     files.some(
       (rel) =>
         isAbsolute(rel) ||
+        // A name that is not UTF-8 cannot be copied by its decoded name.
+        rel.includes('\uFFFD') ||
         rel.split('/').some((part) => part === '..' || part === ''),
     )
   )
@@ -587,6 +645,7 @@ function judgeGroup(
     worktree: {
       path: entry.path,
       repository: anchor.repository!,
+      head,
       ...(dirty ? { dirty } : {}),
     },
   };
@@ -632,13 +691,16 @@ function judgeAll(
 function reportDirty(
   deps: WorkspaceSweepDeps,
   state: State,
+  groups: Group[],
   judged: Judged,
 ): Record<string, string> {
+  // What was told stays told while its workspace is there, whatever else
+  // keeps it on a pass (an index refresh, a shell open in it), so the same
+  // changes are told once.
   const told: Record<string, string> = {};
-  const before = isRecord(state.reportedDirty) ? state.reportedDirty : {};
-  for (const { group } of judged.dirty)
-    if (typeof before[group.key] === 'string')
-      told[group.key] = before[group.key] as string;
+  const before = strings(state.reportedDirty);
+  for (const group of groups)
+    if (before[group.key] !== undefined) told[group.key] = before[group.key]!;
   const fresh = judged.dirty.filter(
     ({ group, dirty }) => told[group.key] !== dirty.fingerprint,
   );
@@ -661,40 +723,42 @@ function reportDirty(
   return told;
 }
 
-/** Copy a released worktree's uncommitted changes into the installation home: the folder, or why not. */
+/**
+ * Copy a released worktree's uncommitted changes into the installation home,
+ * then prove the copy: the changes read again are still the ones the owner
+ * released, the saved patch and every saved file hold their exact bytes, and
+ * the patch reverses cleanly in the worktree. The folder, or why not; on any
+ * doubt the worktree stays.
+ */
 function saveChanges(
   deps: WorkspaceSweepDeps,
   candidate: Candidate,
 ): { folder: string } | { failed: string } {
   const { anchor } = candidate.group;
-  const path = candidate.worktree!.path;
+  const { path, head, dirty } = candidate.worktree!;
   const parent = join(homeOf(deps), KEPT_CHANGES);
   const stamp = deps.now().toISOString().replace(/[:.]/g, '');
   const folder = join(parent, `${anchor.id}-${stamp}`);
+  const patch = join(folder, 'changes.patch');
+  const copy = (rel: string) => join(folder, 'untracked', ...rel.split('/'));
   try {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     chmodSync(parent, 0o700);
     mkdirSync(folder, { mode: 0o700 });
-    const diff = deps.run('git', ['-C', path, ...PATCH]);
-    if (diff.code !== 0 || diff.signal)
-      return { failed: 'git diff could not be read' };
-    writeFileSync(join(folder, 'changes.patch'), diff.stdout, {
-      flag: 'wx',
-      mode: 0o600,
-    });
+    const diff = deps.run('git', patchTo(path, patch));
+    if (diff.code !== 0 || diff.signal || !existsSync(patch))
+      return { failed: 'git diff could not be written' };
+    chmodSync(patch, 0o600);
     const untracked = untrackedFiles(deps, path);
     if (typeof untracked === 'string') return { failed: untracked };
     for (const rel of untracked) {
-      const target = join(folder, 'untracked', ...rel.split('/'));
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-      cpSync(join(path, ...rel.split('/')), target, {
-        recursive: true,
+      mkdirSync(dirname(copy(rel)), { recursive: true, mode: 0o700 });
+      cpSync(join(path, ...rel.split('/')), copy(rel), {
         verbatimSymlinks: true,
         errorOnExist: true,
         force: false,
       });
     }
-    const head = deps.run('git', ['-C', path, 'rev-parse', 'HEAD']);
     writeFileSync(
       join(folder, 'kept.json'),
       `${JSON.stringify(
@@ -703,7 +767,7 @@ function saveChanges(
           worktree: path,
           repository: anchor.repository,
           branch: anchor.branch ?? null,
-          head: head.stdout.trim(),
+          head,
           savedAt: deps.now().toISOString(),
           patch: 'changes.patch',
           untracked,
@@ -713,6 +777,29 @@ function saveChanges(
       )}\n`,
       { flag: 'wx', mode: 0o600 },
     );
+    // The copy is what the owner released, byte for byte.
+    const again = dirtyState(deps, path, head);
+    if (typeof again === 'string') return { failed: again };
+    if (!again || again.fingerprint !== dirty?.fingerprint)
+      return { failed: 'the changes changed while they were saved' };
+    if (hash(readFileSync(patch)) !== again.patch)
+      return { failed: 'the saved patch is not the changes' };
+    const saved = Object.keys(again.untracked);
+    if (
+      saved.length !== untracked.length ||
+      saved.some((rel) => contentHash(copy(rel)) !== again.untracked[rel])
+    )
+      return {
+        failed: 'a saved untracked file is not the one in the worktree',
+      };
+    if (statSync(patch).size > 0) {
+      const check = deps.run(
+        'git',
+        gitIn(path, 'apply', '--check', '--reverse', '--binary', patch),
+      );
+      if (check.code !== 0 || check.signal)
+        return { failed: 'the saved patch does not apply to the worktree' };
+    }
   } catch (error) {
     return { failed: (error as Error).message };
   }
@@ -925,7 +1012,7 @@ export function standaloneWorkspaceSweep(
   const released = liveReleases(state, evidence);
   const groups = groupRecords(evidence);
   const judged = judgeAll(deps, evidence, groups, released);
-  const reportedDirty = reportDirty(deps, state, judged);
+  const reportedDirty = reportDirty(deps, state, groups, judged);
   // Kept at once, so a pass refused further on does not tell them again.
   saveState(deps, { ...state, reportedDirty, released });
 

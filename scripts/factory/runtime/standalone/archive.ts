@@ -117,7 +117,6 @@ export function settleLeftWorkspace(
   id: string,
 ): { archived: boolean; reason?: string } {
   const workspace = workspaces.read(id);
-  if (workspace.archivedAt) return { archived: true };
   const own = sessions
     .ids()
     .map((one) => sessions.read(one))
@@ -128,24 +127,33 @@ export function settleLeftWorkspace(
       archived: false,
       reason: `session ${busy.id} still works in it`,
     };
+  // Every session drops `keepWorkspace`: the sweep settles what it kept.
+  for (const one of own)
+    if (one.keepWorkspace) {
+      sessions.update(one.id, (current) => {
+        const next = { ...current };
+        delete next.keepWorkspace;
+        return next;
+      });
+      sessions.log(
+        one.id,
+        'the workspace sweep settles the workspace this archive kept',
+      );
+    }
+  const done = () => {
+    // Once it is archived, no session says it was kept.
+    for (const one of own) clearKept(sessions, one.id);
+    return { archived: true };
+  };
+  // Archived already: a local record's last session settled the worktree
+  // around it.
+  if (workspace.archivedAt) return done();
   const last = own.sort((a, b) =>
     (a.archivedAt ?? '').localeCompare(b.archivedAt ?? ''),
   )[own.length - 1];
   if (last) {
-    for (const one of own)
-      if (one.keepWorkspace) {
-        sessions.update(one.id, (current) => {
-          const next = { ...current };
-          delete next.keepWorkspace;
-          return next;
-        });
-        sessions.log(
-          one.id,
-          'the workspace sweep settles the workspace this archive kept',
-        );
-      }
     settleArchivedWorkspace(sessions, workspaces, last.id);
-    if (workspaces.read(id).archivedAt) return { archived: true };
+    if (workspaces.read(id).archivedAt) return done();
     return {
       archived: false,
       reason:
@@ -171,7 +179,7 @@ export function settleLeftWorkspace(
   }
   if (outcome.reason) return { archived: false, reason: outcome.reason };
   if (outcome.removed) archiveUnused(sessions, workspaces, workspace);
-  return { archived: true };
+  return done();
 }
 
 /**

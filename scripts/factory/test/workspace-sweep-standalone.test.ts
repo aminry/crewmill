@@ -105,20 +105,27 @@ function fixture() {
   const removes: string[][] = [];
   let open: string[] = [];
 
+  let after: ((command: string, args: string[]) => void) | null = null;
+  let broken: 'lsof' | 'worktree list' | null = null;
   const run: Runner = (command, args, options) => {
     if (command === 'lsof')
-      return {
-        code: 0,
-        stdout: [cwd, ...open].map((path) => `p1\nfcwd\nn${path}`).join('\n'),
-        stderr: '',
-      };
-    if (
-      command === 'git' &&
-      args.includes('worktree') &&
-      args.includes('remove')
-    )
-      removes.push(args);
-    return realRunner(command, args, options);
+      return broken === 'lsof'
+        ? { code: 1, stdout: '', stderr: 'Error: lsof stopped' }
+        : {
+            code: 0,
+            stdout: [cwd, ...open]
+              .map((path) => `p1\nfcwd\nn${path}`)
+              .join('\n'),
+            stderr: '',
+          };
+    if (command === 'git' && args.includes('worktree')) {
+      if (args.includes('remove')) removes.push(args);
+      if (broken === 'worktree list' && args.includes('list'))
+        return { code: 128, stdout: '', stderr: 'fatal: not a repository' };
+    }
+    const result = realRunner(command, args, options);
+    after?.(command, args);
+    return result;
   };
 
   /** A session record as the runtime writes it. */
@@ -248,6 +255,13 @@ function fixture() {
     setOpen: (paths: string[]) => {
       open = paths;
     },
+    /** Run `fn` after each command the sweep runs. */
+    after: (fn: ((command: string, args: string[]) => void) | null) => {
+      after = fn;
+    },
+    breakEvidence: (what: 'lsof' | 'worktree list' | null) => {
+      broken = what;
+    },
     at: (ms: number) => {
       nowMs = ms;
     },
@@ -286,6 +300,16 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(f.told).toHaveLength(1);
     expect(f.removes).toEqual([]);
 
+    // Another guard keeps it for a pass (a file touched, as an index refresh
+    // does), then only its changes again: the same changes are not told again.
+    const recent = (BASE_TIME + 3 * DAY - 3_600_000) / 1000;
+    utimesSync(join(ws.cwd, 'README.md'), recent, recent);
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    f.backdate(ws.cwd);
+    expect(f.pass()).toBe('swept');
+    expect(f.told).toHaveLength(1);
+
     // Committed: listed on one pass, removed on the next, by the runtime's
     // own archive, never with --force; the branch keeps the commit.
     git(ws.cwd, 'add', '-A');
@@ -318,12 +342,31 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(readWorkspaceSweepWaiting(f.install)?.count).toBe(0);
   });
 
-  test('a released dirty worktree has its changes saved, then goes; a change after the release makes it lapse', () => {
+  test('a released dirty worktree has its changes saved byte for byte, then goes; a change after the release makes it lapse', () => {
     const f = fixture();
     const ws = f.worktree('released');
+    // Text that is not UTF-8 (Latin-1), tracked and untracked.
+    writeFileSync(join(ws.cwd, 'menu.txt'), Buffer.from('caf\xe9\n', 'latin1'));
+    git(ws.cwd, 'add', 'menu.txt');
+    git(
+      ws.cwd,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-qm',
+      'menu',
+    );
+    const head = git(ws.cwd, 'rev-parse', 'HEAD');
+    const edited = Buffer.from('caf\xe9 au lait \xe0\n', 'latin1');
+    writeFileSync(join(ws.cwd, 'menu.txt'), edited);
     writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
     mkdirSync(join(ws.cwd, 'notes'));
-    writeFileSync(join(ws.cwd, 'notes', 'draft.txt'), 'draft\n');
+    writeFileSync(
+      join(ws.cwd, 'notes', 'draft.txt'),
+      Buffer.from('br\xfbl\xe9\n', 'latin1'),
+    );
     const id = f.archived(ws);
     f.backdate(ws.cwd);
     // A diff command the repository configures is never run: the saved
@@ -334,22 +377,33 @@ describe('the workspace sweep on the standalone runtime', () => {
     git(f.repo, 'config', 'diff.external', external);
 
     expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
-    expect(f.logs.at(-1)).toMatch(/released ws-.*2 uncommitted changes/);
-    // An edit after the release: it lapses, and nothing is removed.
-    writeFileSync(join(ws.cwd, 'notes', 'draft.txt'), 'draft, longer\n');
+    expect(f.logs.at(-1)).toMatch(/released ws-.*3 uncommitted changes/);
+    // An edit after the release, to one byte that is not UTF-8 for another:
+    // it lapses, and nothing is removed.
+    writeFileSync(
+      join(ws.cwd, 'menu.txt'),
+      Buffer.from('caf\xe8 au lait \xe0\n', 'latin1'),
+    );
     f.backdate(ws.cwd);
     expect(f.pass()).toBe('dry');
     expect(f.logs.join('\n')).toContain(
-      'has 2 uncommitted changes, changed since the owner released it',
+      'has 3 uncommitted changes, changed since the owner released it',
     );
     expect(f.pass()).toBe('swept');
     expect(existsSync(ws.cwd)).toBe(true);
+    writeFileSync(join(ws.cwd, 'menu.txt'), edited);
+    f.backdate(ws.cwd);
+    const expected = spawnSync(
+      'git',
+      ['-C', ws.cwd, 'diff', '--no-ext-diff', '--binary', 'HEAD'],
+      { env: { ...process.env, GIT_EXTERNAL_DIFF: '' } },
+    ).stdout;
 
     expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
     f.logs.length = 0;
     expect(f.pass()).toBe('swept');
     expect(f.logs.join('\n')).toContain(
-      `would remove worktree "${ws.cwd}" (${ws.id}): released by the owner with 2 uncommitted changes`,
+      `would remove worktree "${ws.cwd}" (${ws.id}): released by the owner with 3 uncommitted changes`,
     );
     expect(existsSync(ws.cwd)).toBe(true);
     expect(f.pass()).toBe('swept');
@@ -361,26 +415,103 @@ describe('the workspace sweep on the standalone runtime', () => {
     const folder = join(f.install, KEPT_CHANGES, saved!);
     expect(saved).toMatch(new RegExp(`^${ws.id}-`));
     expect(existsSync(marker)).toBe(false);
-    expect(readFileSync(join(folder, 'changes.patch'), 'utf8')).toContain(
-      '+edited',
-    );
+    const patch = join(folder, 'changes.patch');
+    expect(readFileSync(patch).equals(expected)).toBe(true);
     expect(
-      readFileSync(join(folder, 'untracked', 'notes', 'draft.txt'), 'utf8'),
-    ).toBe('draft, longer\n');
+      readFileSync(join(folder, 'untracked', 'notes', 'draft.txt')).equals(
+        Buffer.from('br\xfbl\xe9\n', 'latin1'),
+      ),
+    ).toBe(true);
     expect(
       JSON.parse(readFileSync(join(folder, 'kept.json'), 'utf8')),
     ).toMatchObject({
       workspace: ws.id,
       branch: 'task/released',
+      head,
       untracked: ['notes/draft.txt'],
     });
     expect(lstatSync(folder).mode & 0o777).toBe(0o700);
+    expect(lstatSync(patch).mode & 0o777).toBe(0o600);
+    // The patch puts the changes back on the branch, byte for byte.
+    const back = join(f.base, 'back');
+    git(f.repo, 'worktree', 'add', '-q', back, 'task/released');
+    git(back, 'apply', '--binary', patch);
+    expect(readFileSync(join(back, 'menu.txt')).equals(edited)).toBe(true);
+    expect(readFileSync(join(back, 'README.md'), 'utf8')).toBe('edited\n');
     expect(f.record(ws.id).archivedAt).toBeDefined();
     expect(f.sessions.read(id).workspaceKept).toBeUndefined();
     const state = JSON.parse(
       readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
     ) as { released: Record<string, unknown> };
     expect(state.released).toEqual({});
+  });
+
+  test('a released worktree edited while its changes are saved stays', () => {
+    const f = fixture();
+    const ws = f.worktree('racing');
+    writeFileSync(join(ws.cwd, 'draft.txt'), 'first\n');
+    f.archived(ws);
+    f.backdate(ws.cwd);
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.pass()).toBe('dry');
+    // Right after git writes the saved patch, the untracked file changes.
+    f.after((command, args) => {
+      if (
+        command === 'git' &&
+        args.some((arg) =>
+          arg.startsWith(`--output=${join(f.install, KEPT_CHANGES)}`),
+        )
+      )
+        writeFileSync(join(ws.cwd, 'draft.txt'), 'second\n');
+    });
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(
+      `kept worktree "${ws.cwd}" (${ws.id}): its changes could not be saved (the changes changed while they were saved)`,
+    );
+    expect(f.removes).toEqual([]);
+    expect(readFileSync(join(ws.cwd, 'draft.txt'), 'utf8')).toBe('second\n');
+    expect(f.record(ws.id).archivedAt).toBeUndefined();
+  });
+
+  test('a worktree with a finished local record inside goes with it, and no session says it is kept', () => {
+    const f = fixture();
+    const ws = f.worktree('resumed');
+    writeFileSync(join(ws.cwd, 'work.txt'), 'x\n');
+    const first = f.archived(ws);
+    expect(f.sessions.read(first).workspaceKept).toBeDefined();
+    git(ws.cwd, 'add', '-A');
+    git(
+      ws.cwd,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-qm',
+      'work',
+    );
+    // A resumed task in a local record of its own, hard-stopped in turn.
+    const own = createWorkspaceStore({
+      home: f.install,
+      run: realRunner,
+      now: () => new Date(OLD_TIME),
+    }).create({ isolation: 'local', path: ws.cwd });
+    const second = f.archived(
+      { id: own.id, cwd: own.cwd },
+      { keepWorkspace: true },
+    );
+    f.backdate(ws.cwd);
+    expect(f.pass()).toBe('dry');
+    expect(f.logs.join('\n')).toContain(`would remove worktree "${ws.cwd}"`);
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(false);
+    expect(f.record(ws.id).archivedAt).toBeDefined();
+    expect(f.record(own.id).archivedAt).toBeDefined();
+    for (const one of [first, second]) {
+      expect(f.sessions.read(one).keepWorkspace).toBeUndefined();
+      expect(f.sessions.read(one).workspaceKept).toBeUndefined();
+    }
   });
 
   test('release refuses a worktree a live session works in, and a clean one', () => {
@@ -558,10 +689,22 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(f.logs.at(-1)).toBe(
       'REFUSED: the roster could not be read; nothing was removed',
     );
-    writeFileSync(join(f.install, 'sessions', `${randomUUID()}.json`), '{');
+    const corrupt = join(f.install, 'sessions', `${randomUUID()}.json`);
+    writeFileSync(corrupt, '{');
     expect(workspaceSweep(f.deps())).toBe('refused');
     expect(f.logs.at(-1)).toBe(
       'REFUSED: a session record could not be read; nothing was removed',
+    );
+    rmSync(corrupt);
+    f.breakEvidence('worktree list');
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      `REFUSED: the git worktrees of ${f.repo} could not be read; nothing was removed`,
+    );
+    f.breakEvidence('lsof');
+    expect(workspaceSweep(f.deps())).toBe('refused');
+    expect(f.logs.at(-1)).toBe(
+      'REFUSED: the open files could not be read; nothing was removed',
     );
     expect(existsSync(join(f.install, STANDALONE_SWEEP_STATE))).toBe(false);
     expect(existsSync(ws.cwd)).toBe(true);
