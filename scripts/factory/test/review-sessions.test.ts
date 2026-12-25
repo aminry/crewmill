@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -11,9 +12,18 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest';
 import { useNamePolicy } from '../../ci/project-names.ts';
 import { NAME, TEST_POLICY } from '../../ci/test/name-policy-fixture.ts';
+import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Accounts } from '../capacity.ts';
 import { costSnapshots } from '../cost.ts';
@@ -35,6 +45,10 @@ import {
 import { ROUTES } from '../recycle.ts';
 import { runtimeFor } from '../runtime/index.ts';
 import { RuntimeError } from '../runtime/runtime.ts';
+import { writeInstallationSettings } from '../runtime/settings.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { Supervisor } from '../runtime/standalone/supervisor.ts';
 import { observedReviewWait, reviewCostSummary } from '../review-cost.ts';
 import {
   leadOrOwner,
@@ -234,6 +248,10 @@ function fixture() {
     /** Whether `crewmill review` runs as the lead or the owner. */
     lead: false,
     commentsDown: false,
+    /** The variables a review session's `crewmill verdict` runs with; a Paseo agent's when unset. */
+    verdictEnv: (actor: string): NodeJS.ProcessEnv => ({
+      PASEO_AGENT_ID: actor,
+    }),
   };
   const seenPaths: string[] = [];
   let time = Date.parse('2026-12-19T00:05:00Z');
@@ -465,6 +483,9 @@ function fixture() {
           : okay({ agentId: id });
       }
     }
+    // The standalone runtime asks whether its CLI can start a session.
+    if (cmd === 'claude' && args[0] === 'auth' && args[1] === 'status')
+      return okay({ loggedIn: true });
     throw new Error(
       'Unexpected command ' + cmd + ' ' + args.slice(0, 2).join(' '),
     );
@@ -592,7 +613,7 @@ function fixture() {
         ...(plan ? ['--proof-plan'] : []),
       ],
       {
-        env: { PASEO_AGENT_ID: actor },
+        env: controls.verdictEnv(actor),
         roster: {
           lead: 'fixture-lead',
           [controls.owner.key]: controls.owner.id,
@@ -5917,4 +5938,264 @@ test('the lead may still ask a review of a head whose requested checks have not 
   f.controls.lead = true;
   expect(f.ask(PRODUCT_REPO, 4130, 'g5', false, HEAD)).toBe(0);
   expect(f.warnings.join('\n')).toContain('asking as the lead, although');
+});
+
+// Reviews on the standalone runtime (docs/plans/easy-setup-and-runtimes.md,
+// step D4): an installation set to it starts its review sessions there, the
+// supervisor runs their turns, and the review job counts and retires them.
+// The turn runs a stand-in `claude` that writes down what it was given.
+const STANDALONE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const prompt = fs.readFileSync(0, 'utf8');
+const pick = (names) => Object.fromEntries(names.map((name) => [name, process.env[name]]));
+fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, prompt, cwd: process.cwd(),
+  env: pick(['FACTORY_AGENT_ROLE', 'FACTORY_SCRATCH', 'FACTORY_HOME', 'CREWMILL_RUNTIME', 'CREWMILL_SESSION_ID', 'PASEO_AGENT_ID', 'PASEO_WORKSPACE_ID']) }) + '\\n');
+const id = args[args.indexOf('--session-id') + 1];
+const out = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
+out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: [] });
+out({ type: 'assistant', message: { content: [{ type: 'text', text: 'Reviewed.' }] } });
+out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: 0.42, result: 'Reviewed.' });
+`;
+
+describe('reviews on the standalone runtime', () => {
+  const standalone = (f: ReturnType<typeof fixture>) => {
+    const root = f.paths.root;
+    writeInstallationSettings(root, { runtime: 'standalone' });
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const claude = join(bin, 'claude');
+    standIn(claude, STANDALONE_CLAUDE);
+    const calls = join(root, 'calls.jsonl');
+    writeFileSync(calls, '');
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: root,
+      TMPDIR: process.env.TMPDIR,
+      VITEST: '1',
+      FAKE_CALLS: calls,
+      // A supervisor started from a Paseo agent's shell has its identity.
+      PASEO_AGENT_ID: 'e0000000-0000-4000-8000-000000000001',
+      PASEO_WORKSPACE_ID: 'wks_1',
+    };
+    const supervisor = new Supervisor({
+      home: root,
+      env,
+      command: () => claude,
+      now: f.now,
+      say: () => undefined,
+    });
+    // What the review job's own runtime reads: the same records.
+    const runtime = createStandaloneRuntime({ home: root, run: f.run, env });
+    const sessions = createSessionStore({ home: root, env });
+    const turn = async (id: string) => {
+      const deadline = Date.now() + 20_000;
+      while (!sessions.read(id).lastTurn) {
+        if (Date.now() > deadline) throw new Error('the turn did not end');
+        supervisor.tick();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    const readCalls = () =>
+      readFileSync(calls, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[];
+              prompt: string;
+              cwd: string;
+              env: Record<string, string | undefined>;
+            },
+        );
+    return { root, runtime, sessions, turn, readCalls };
+  };
+
+  test('a G5 review starts, runs its turn, posts its verdict and is archived, all on the standalone runtime', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4700, 'g5')).toBe(0);
+    f.tick();
+
+    // Started in a standalone workspace and session: Paseo was never asked.
+    expect(f.launches).toEqual([]);
+    expect(f.workspaces).toEqual([]);
+    const [row] = readReviews(f.paths);
+    expect(row).toMatchObject({
+      status: 'active',
+      agent: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      workspace: expect.stringMatching(/^ws-[0-9a-f]{12}$/),
+    });
+    const agent = row!.agent!;
+    const folder = realpathSync(join(f.scratch, `review-${row!.id}`));
+    expect(s.runtime.workspace.list()).toEqual([
+      expect.objectContaining({ id: row!.workspace, cwd: folder }),
+    ]);
+    expect(s.runtime.list()).toEqual([
+      expect.objectContaining({
+        id: agent,
+        status: 'running',
+        workspaceId: row!.workspace,
+        provider: 'claude/claude-opus-5-5',
+        labels: {
+          team: TASK_PROJECT.team,
+          role: REVIEW_ROLES.g5.label,
+          [REVIEW_LABEL]: row!.id,
+        },
+      }),
+    ]);
+
+    // The supervisor runs the turn: the review prompt, in the review's
+    // folder, as this session and no other runtime's.
+    await s.turn(agent);
+    const [call] = s.readCalls();
+    expect(call!.cwd).toBe(folder);
+    expect(call!.prompt).toContain(
+      `crewmill verdict '${PRODUCT_REPO}#4700' --as g5`,
+    );
+    expect(call!.args).toEqual(
+      expect.arrayContaining([
+        '--model',
+        'claude-opus-5-5',
+        '--permission-mode',
+        'auto',
+        '--strict-mcp-config',
+      ]),
+    );
+    expect(call!.env).toEqual({
+      FACTORY_AGENT_ROLE: 'g5',
+      FACTORY_SCRATCH: f.scratch,
+      FACTORY_HOME: f.paths.root,
+      CREWMILL_RUNTIME: 'standalone',
+      CREWMILL_SESSION_ID: agent,
+    });
+    expect(s.runtime.list()).toMatchObject([{ id: agent, status: 'idle' }]);
+
+    // The session's `crewmill verdict` names it by CREWMILL_SESSION_ID. On
+    // an installation set to standalone, the builder's notice does not go
+    // yet (builders run there from step D5), and the verdict still counts.
+    f.controls.verdictEnv = (actor) => ({
+      CREWMILL_SESSION_ID: actor,
+      FACTORY_INSTALLATION_HOME: f.paths.root,
+    });
+    expect(f.verdict(agent, PRODUCT_REPO, 4700, 'g5')).toBe(1);
+    expect(f.comments).toHaveLength(1);
+    expect(f.comments[0]!.body).toContain('Verified the exact head.');
+    expect(f.warnings).toContain(
+      'crewmill verdict: comment posted, but the notice failed',
+    );
+    expect(f.sends).toEqual([]);
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'finished' }]);
+
+    // The next pass retires it: the session and its workspace are archived
+    // (the folder stays), and the turn's own cost is recorded.
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      {
+        archivedAt: expect.any(String),
+        cost: { amount: 0.42, model: 'claude-opus-5-5' },
+      },
+    ]);
+    expect(s.sessions.read(agent).status).toBe('archived');
+    expect(s.runtime.list()).toEqual([]);
+    expect(s.runtime.workspace.list()).toEqual([]);
+    expect(existsSync(folder)).toBe(true);
+    expect(f.launches).toEqual([]);
+  });
+
+  test('a finished standalone review whose folder is gone is still archived', async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    f.tick();
+    const [row] = readReviews(f.paths);
+    await s.turn(row!.agent!);
+    f.controls.verdictEnv = (actor) => ({ CREWMILL_SESSION_ID: actor });
+    expect(f.verdict(row!.agent!, PRODUCT_REPO, 4705, 'g5')).toBe(0);
+    // The scratch sweep took the folder; the scratch root is reached
+    // through a link (`/var` on macOS), as the runtime's record is not.
+    rmSync(join(f.scratch, `review-${row!.id}`), { recursive: true });
+    f.tick();
+    expect(readReviews(f.paths)).toMatchObject([
+      { archivedAt: expect.any(String) },
+    ]);
+    expect(s.runtime.workspace.list()).toEqual([]);
+  });
+
+  test("another session's ID cannot post for a standalone review", async () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4701, 'g5')).toBe(0);
+    f.tick();
+    const agent = readReviews(f.paths)[0]!.agent!;
+    await s.turn(agent);
+    // Another session's identity does not post for this one.
+    f.controls.verdictEnv = () => ({
+      CREWMILL_SESSION_ID: 'e0000000-0000-4000-8000-000000000001',
+    });
+    expect(f.verdict(agent, PRODUCT_REPO, 4701, 'g5')).toBe(1);
+    expect(f.comments).toEqual([]);
+    expect(readReviews(f.paths)).toMatchObject([{ status: 'active' }]);
+  });
+
+  test('review slots and the installation cap count standalone sessions', () => {
+    const f = fixture();
+    const s = standalone(f);
+    expect(f.ask(PRODUCT_REPO, 4702, 'g5')).toBe(0);
+    expect(f.ask(PRODUCT_REPO, 4703, 'g5')).toBe(0);
+    expect(f.ask(PRODUCT_REPO, 4704, 'g5')).toBe(0);
+    // One G5 slot: the first review takes it and the others wait.
+    f.tick({}, 'on', { reviewLimits: { g5: 1, g6: 1 } });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'queued',
+      'queued',
+    ]);
+    expect(readDispatch(f.paths).full).toEqual(['g5']);
+    expect(s.runtime.list()).toHaveLength(1);
+
+    // A sibling project's review session in the same records counts toward
+    // the installation's cap: with it and this project's one, a cap of two
+    // holds the next review back, though a G5 slot is free.
+    s.runtime.start({
+      role: 'reviewer',
+      entry: { provider: 'claude', model: 'claude-opus-5-5' },
+      workspace: s.root,
+      labels: {
+        team: 'sibling',
+        role: 'reviewer',
+        [REVIEW_LABEL]: 'e0000000-0000-4000-8000-0000000000aa',
+      },
+      prompt: 'review',
+    });
+    const caps = {
+      installation: 2,
+      siblings: [{ team: 'sibling', roles: ['builder'] }],
+    };
+    f.tick({}, 'on', { reviewLimits: { g5: 3, g6: 1 }, projectCaps: caps });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'queued',
+      'queued',
+    ]);
+    expect(readDispatch(f.paths)).toMatchObject({
+      atInstallationCap: ['g5'],
+      installationCap: { limit: 2, running: 2 },
+    });
+
+    // Archived, the sibling's session frees its place, and one more starts.
+    const sibling = s.runtime
+      .list()
+      .find((one) => one.labels?.team === 'sibling')!;
+    s.runtime.archive(sibling.id);
+    f.tick({}, 'on', { reviewLimits: { g5: 3, g6: 1 }, projectCaps: caps });
+    expect(readReviews(f.paths).map((row) => row.status)).toEqual([
+      'active',
+      'active',
+      'queued',
+    ]);
+    expect(s.runtime.list()).toHaveLength(2);
+    expect(f.launches).toEqual([]);
+  });
 });

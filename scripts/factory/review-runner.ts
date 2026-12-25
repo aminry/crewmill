@@ -1,6 +1,6 @@
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { paseoProjectIdAt } from './local-settings.ts';
 import type { FactoryState } from './fold.ts';
 import {
@@ -175,9 +175,37 @@ const occupant = (agent: Agent, review: ReviewRequest) =>
   agent.workspaceId === review.workspace &&
   UUID.test(agent.id);
 
-const workspaces = (run: Runner, runtime?: AgentRuntime): Workspace[] =>
-  runtimeFor(run, { runtime })
-    .workspace.list()
+/**
+ * The installation's runtime as the review job: Paseo, or the standalone
+ * runtime, which runs reviews before any other job (runtime/index.ts).
+ */
+const reviewRuntime = (
+  deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
+): AgentRuntime =>
+  runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    ...(deps.paths ? { root: sharedRoot(deps.paths) } : {}),
+    job: 'reviews',
+  });
+
+/**
+ * Whether a runtime's workspace folder is this one. The standalone runtime
+ * keeps a folder's real path, so a scratch root reached through a link
+ * still matches; the root is resolved, not the folder, which may be gone by
+ * the time its review is retired.
+ */
+function sameFolder(listed: string, folder: string): boolean {
+  if (listed === folder) return true;
+  try {
+    return listed === join(realpathSync(dirname(folder)), basename(folder));
+  } catch {
+    return false;
+  }
+}
+
+const workspaces = (runtime: AgentRuntime): Workspace[] =>
+  runtime.workspace
+    .list()
     .flatMap((one) =>
       typeof one.id === 'string' && typeof one.cwd === 'string'
         ? [{ workspaceId: one.id, cwd: one.cwd }]
@@ -196,7 +224,10 @@ export function reviewProjectId(
   runtime?: AgentRuntime,
 ) {
   if (configured) return configured;
-  return paseoProjectIdAt(runtimeFor(run, { runtime }).projects(), checkout);
+  return paseoProjectIdAt(
+    runtimeFor(run, { runtime, job: 'reviews' }).projects(),
+    checkout,
+  );
 }
 
 /** What a review session starts with: the gate's entry, the review's labels and environment, and its prompt. */
@@ -256,37 +287,40 @@ export function openWorkspace(
   const dir = lstatSync(cwd);
   if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
     return;
-  const runtime = runtimeFor(deps.run, {
-    runtime: deps.runtime,
-    root: deps.paths ? sharedRoot(deps.paths) : undefined,
-  });
-  const known = workspaces(deps.run, runtime).filter((one) => one.cwd === cwd);
+  const runtime = reviewRuntime(deps);
+  const known = workspaces(runtime).filter((one) => sameFolder(one.cwd, cwd));
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
-  const project = known[0]
-    ? configured
-    : reviewProjectId(
-        deps.run,
-        configured,
-        join(homedir(), PRODUCT.checkout),
-        runtime,
-      );
-  if (!known[0] && !project) return;
+  // A new Paseo workspace opens in a Paseo project; the standalone runtime's
+  // is the folder alone.
+  const project =
+    !known[0] && runtime.kind === 'paseo'
+      ? reviewProjectId(
+          deps.run,
+          configured,
+          join(homedir(), PRODUCT.checkout),
+          runtime,
+        )
+      : undefined;
+  if (project === '') return;
   const workspace = known[0]
     ? { id: known[0].workspaceId, cwd: known[0].cwd }
     : runtime.workspace.create({
         isolation: 'local',
         path: cwd,
-        project,
+        ...(project ? { project } : {}),
         title,
       });
-  return workspace.id && WORKSPACE.test(workspace.id) && workspace.cwd === cwd
+  return workspace.id &&
+    WORKSPACE.test(workspace.id) &&
+    workspace.cwd &&
+    sameFolder(workspace.cwd, cwd)
     ? workspace.id
     : undefined;
 }
 
-const listAgents = (run: Runner, runtime?: AgentRuntime): Agent[] => {
-  const listed = runtimeFor(run, { runtime }).list();
+const listAgents = (runtime: AgentRuntime): Agent[] => {
+  const listed = runtime.list();
   if (!Array.isArray(listed))
     throw new Error('Unreadable review session listing');
   return listed as Agent[];
@@ -538,10 +572,7 @@ function startReview(
   const launchAgent = (): StartOutcome => {
     let agent: string | undefined;
     try {
-      agent = runtimeFor(deps.run, {
-        runtime: deps.runtime,
-        root: sharedRoot(deps.paths),
-      }).start(
+      agent = reviewRuntime(deps).start(
         reviewSessionSpec({
           review,
           role,
@@ -656,10 +687,7 @@ function retireReview(
   )
     return;
   const workspace = review.workspace;
-  const runtime = runtimeFor(deps.run, {
-    runtime: deps.runtime,
-    root: sharedRoot(deps.paths),
-  });
+  const runtime = reviewRuntime(deps);
   let known: Workspace | undefined;
   if (workspace) {
     if (
@@ -668,10 +696,11 @@ function retireReview(
       )
     )
       return;
-    known = workspaces(deps.run, runtime).find(
-      (one) => one.workspaceId === workspace,
-    );
-    if (known && known.cwd !== join(deps.scratch, `review-${review.id}`))
+    known = workspaces(runtime).find((one) => one.workspaceId === workspace);
+    if (
+      known &&
+      !sameFolder(known.cwd, join(deps.scratch, `review-${review.id}`))
+    )
       return;
   }
   if (review.agent) {
@@ -754,10 +783,7 @@ export function tickReviews(deps: Deps) {
           state: fold(),
           providers: () =>
             currentProviders(
-              runtimeFor(deps.run, {
-                runtime: deps.runtime,
-                root: sharedRoot(deps.paths),
-              }),
+              reviewRuntime(deps),
               sharedRoot(deps.paths),
               deps.now(),
             ),
@@ -859,11 +885,8 @@ export function tickReviews(deps: Deps) {
         writeDispatch(deps.paths, { ...baseDispatch(), noRoom: [] });
         return;
       }
-      const runtime = runtimeFor(deps.run, {
-        runtime: deps.runtime,
-        root: sharedRoot(deps.paths),
-      });
-      const listed = listAgents(deps.run, runtime);
+      const runtime = reviewRuntime(deps);
+      const listed = listAgents(runtime);
       /** Whoever waits for a request that will get no verdict is told, once: as the pass makes it `failed`. */
       const tellLost = (review: ReviewRequest) => {
         try {
@@ -914,9 +937,11 @@ export function tickReviews(deps: Deps) {
                     TURN_GRACE
                   )
                     return;
-                  const known = workspaces(deps.run, runtime).find(
-                    (one) =>
-                      one.cwd === join(deps.scratch, `review-${review.id}`),
+                  const known = workspaces(runtime).find((one) =>
+                    sameFolder(
+                      one.cwd,
+                      join(deps.scratch, `review-${review.id}`),
+                    ),
                   );
                   const putBack = editReview(review, (current, save) => {
                     if (current.status !== 'starting') return undefined;
@@ -994,13 +1019,7 @@ export function tickReviews(deps: Deps) {
                   save();
                   return true;
                 }) &&
-                askToReword(
-                  runtimeFor(deps.run, {
-                    runtime: deps.runtime,
-                    root: sharedRoot(deps.paths),
-                  }),
-                  agent.id,
-                )
+                askToReword(runtime, agent.id)
               ) {
                 deps.out(
                   `REVIEW: asked ${review.reviewer} ${reviewTarget(review)} to reword a verdict that named a project`,
@@ -1060,7 +1079,7 @@ export function tickReviews(deps: Deps) {
               check: (startingId) => {
                 let fresh: Agent[];
                 try {
-                  fresh = listAgents(deps.run, runtime);
+                  fresh = listAgents(runtime);
                 } catch {
                   deps.out(
                     `REVIEW ACTION: could not check installation session cap before starting review ${startingId}`,
