@@ -298,33 +298,42 @@ export function systemdScheduler(deps: SchedulerDeps): Scheduler {
       );
   };
 
-  const read = (label: string): JobRead => {
+  // What systemd says of a job; `answered` is false when systemctl itself
+  // failed (no user bus, a wrong XDG_RUNTIME_DIR), since `show` of a unit that
+  // does not exist still exits 0.
+  const probe = (
+    label: string,
+  ): { answered: false; error: string } | { answered: true; read: JobRead } => {
     const shown = systemctl([
       'show',
       unitName(label),
       ...SHOWN.map((name) => `--property=${name}`),
     ]);
-    if (shown.code !== 0) return { ok: false, error: reason(shown) };
+    if (shown.code !== 0) return { answered: false, error: reason(shown) };
+    return { answered: true, read: readShown(label, shown.stdout) };
+  };
+
+  const readShown = (label: string, shown: string): JobRead => {
     const text = unitText(label);
     const output =
       text === null
         ? undefined
         : unitValues(text, 'Service', 'StandardOutput')[0];
-    const state = parseSystemctlShow(
-      shown.stdout,
-      readDefinition(exitRecord(label)),
-      {
-        keepAlive:
-          text !== null &&
-          unitValues(text, 'X-Crewmill', 'KeepAlive').length > 0,
-        log: output?.startsWith('append:')
-          ? output.slice('append:'.length).replace(/%%/g, '%')
-          : undefined,
-      },
-    );
+    const state = parseSystemctlShow(shown, readDefinition(exitRecord(label)), {
+      keepAlive:
+        text !== null && unitValues(text, 'X-Crewmill', 'KeepAlive').length > 0,
+      log: output?.startsWith('append:')
+        ? output.slice('append:'.length).replace(/%%/g, '%')
+        : undefined,
+    });
     return state
       ? { ok: true, state }
       : { ok: false, error: `${unitName(label)} is not loaded` };
+  };
+
+  const read = (label: string): JobRead => {
+    const probed = probe(label);
+    return probed.answered ? probed.read : { ok: false, error: probed.error };
   };
 
   return {
@@ -352,7 +361,14 @@ export function systemdScheduler(deps: SchedulerDeps): Scheduler {
       const existed = isRegularFile(unitPath(label));
       systemctl(['stop', unitName(label)]);
       systemctl(['disable', unitName(label)]);
-      for (let check = 1; read(label).ok; check += 1) {
+      for (let check = 1; ; check += 1) {
+        const probed = probe(label);
+        // A job systemd cannot be asked about may still be running: keep its unit.
+        if (!probed.answered)
+          throw new Error(
+            `could not unload ${label}: systemctl --user show failed: ${probed.error}`,
+          );
+        if (!probed.read.ok) break;
         if (check >= UNLOAD_CHECKS)
           throw new Error(`could not unload ${label}`);
         sleep(500);

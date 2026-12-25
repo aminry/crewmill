@@ -553,6 +553,52 @@ WantedBy=default.target
     });
   });
 
+  test.each([
+    [
+      'stays loaded',
+      {
+        ...ok,
+        stdout: 'LoadState=loaded\nActiveState=active\nSubState=running\n',
+      },
+      /^could not unload io.github.crewmill.watch$/,
+    ],
+    [
+      'cannot be asked about',
+      {
+        code: 1,
+        stdout: '',
+        stderr: 'Failed to connect to bus: No medium found',
+      },
+      /could not unload io.github.crewmill.watch: systemctl --user show failed: Failed to connect to bus/,
+    ],
+  ])(
+    'removing a job that %s fails and keeps its unit and its record',
+    (_, shown, error) => {
+      const userHome = testTempDir('systemd-');
+      const { run, calls } = recorder((command, args) =>
+        args[1] === 'show' ? shown : ok,
+      );
+      const slept: number[] = [];
+      const scheduler = systemdScheduler({
+        run,
+        userHome,
+        uid: 1000,
+        env: {},
+        sleep: (ms) => slept.push(ms),
+      });
+      scheduler.install(watchJob);
+      const record = exitRecordPath(userHome, watchJob.label);
+      writeFileSync(record, 'exited 0\n');
+      calls.length = 0;
+      expect(() => scheduler.remove(watchJob.label)).toThrow(error);
+      expect(scheduler.defined(watchJob.label)).toBe(true);
+      expect(existsSync(record)).toBe(true);
+      expect(calls).not.toContain('systemctl --user daemon-reload');
+      // Only a job that answers "loaded" is asked again.
+      expect(slept).toHaveLength(shown.code === 0 ? 9 : 0);
+    },
+  );
+
   test('a removal deletes only its own exit record, never a file the unit names', () => {
     const userHome = testTempDir('systemd-');
     const units = join(userHome, '.config/systemd/user');
