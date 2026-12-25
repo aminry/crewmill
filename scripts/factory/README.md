@@ -1368,6 +1368,10 @@ The range is `unknown` when the last 100 runs hold no green one or the commits c
 Staging deploys on demand only since 2026-12-03, so `staging-push-red` gets no new runs to read: whoever dispatches a staging run watches it.
 A probe that cannot run says nothing: an unreachable GitHub is not a red staging.
 `crewmill watch` without `--all` or `--push` prints only the state lines.
+With `--only`, a pass runs only the probes that can give one of its kinds (`watch-operations.ts`).
+A pass that keeps none of the push-and-nightly hook's kinds (`health-not-ok`, `ci-host-unreachable`, `staging-push-red`, `main-push-red`, `main-revert`, `actions-budget`, `review-gates-red` and the four `nightly-*` kinds) does not run that hook.
+The quota is read only for `quota-low`, and the merge bypass, queue draft, scratch root, backup and launchd job probes only for their own kinds.
+Without the hook's answer, a `--push` pass tells the hardware probe that something else answered when GitHub answered the quota read, which costs no quota; `--all` still asks the hook for its reachability check before it runs the hardware probe.
 The fleet controller reports sustained GitHub failure separately: Platform hears at three consecutive failed passes or 15 minutes, and the desk hears after an hour.
 A successful pass clears the outage.
 
