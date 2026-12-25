@@ -28,7 +28,12 @@ import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
 import { SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
-import { UUID, type ProviderAdapter, type TurnReading } from './adapter.ts';
+import {
+  UUID,
+  type ProviderAdapter,
+  type TurnInput,
+  type TurnReading,
+} from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
 import {
   DEFAULT_TURN_MINUTES,
@@ -773,17 +778,20 @@ export class Supervisor {
     const mcpConfigPath = this.store.mcpConfigPath(record.id);
     const folder = this.store.turnPath(record.id, n);
     // Everything that can refuse comes before the messages leave the inbox.
+    const turnInput: TurnInput = {
+      providerSessionId: record.provider.sessionId,
+      resume: record.provider.started,
+      entry: record.entry,
+      ...(record.title ? { title: record.title } : {}),
+      mcpConfigPath,
+      turnFolder: folder,
+      role,
+    };
     let args: string[];
+    let cliEnv: NodeJS.ProcessEnv;
     try {
-      args = adapter.turnArgs({
-        providerSessionId: record.provider.sessionId,
-        resume: record.provider.started,
-        entry: record.entry,
-        ...(record.title ? { title: record.title } : {}),
-        mcpConfigPath,
-        turnFolder: folder,
-        role,
-      });
+      args = adapter.turnArgs(turnInput);
+      cliEnv = { ...env, ...adapter.turnVariables?.(turnInput) };
     } catch (error) {
       return this.hold(record, (error as Error).message);
     }
@@ -812,7 +820,7 @@ export class Supervisor {
     try {
       const child = spawn(this.command(adapter), args, {
         cwd: record.cwd,
-        env,
+        env: cliEnv,
         detached: true,
         stdio: [input, output, errors],
       });

@@ -148,6 +148,8 @@ function setup(options: { roles?: unknown; now?: () => Date } = {}) {
     FAKE_STATE: state,
     // A supervisor started from inside a Claude Code shell does not pass this on.
     CLAUDECODE: '1',
+    // No Gemini CLI system settings of the operator's, whatever this Mac has.
+    GEMINI_CLI_SYSTEM_SETTINGS_PATH: join(root, 'no-system-settings.json'),
   };
   const lines: string[] = [];
   const supervisor = (now = options.now, stopGraceMs = 300) =>
@@ -432,7 +434,8 @@ describe('the standalone runtime', () => {
     );
     // A dry run refuses what the start itself would.
     for (const spec of [
-      { entry: { provider: 'gemini' } },
+      { entry: { provider: 'opencode' } },
+      { entry: { provider: 'gemini', mode: 'full-access' } },
       { entry: { provider: 'codex', mode: 'plan' } },
       { entry: { provider: 'antigravity', thinking: 'huge' } },
       { workspace: 'relative' },
@@ -1654,7 +1657,7 @@ describe('the Claude Code adapter and the store', () => {
     });
   });
 
-  test('providers says whether each CLI is logged in, and that gemini has no adapter yet', () => {
+  test('providers says whether each CLI is logged in, and start refuses a provider with no adapter', () => {
     const t = setup();
     // Antigravity's sign-in token, without which agy is not asked.
     mkdirSync(join(t.root, '.gemini', 'antigravity-cli'), { recursive: true });
@@ -1682,7 +1685,8 @@ describe('the Claude Code adapter and the store', () => {
       {
         provider: 'gemini',
         available: false,
-        reason: 'the standalone runtime has no gemini adapter yet',
+        reason:
+          'the gemini CLI is not signed in (run gemini to sign in, or set GEMINI_API_KEY)',
       },
     ]);
     expect(
@@ -1707,11 +1711,11 @@ describe('the Claude Code adapter and the store', () => {
     expect(() =>
       t.runtime().start({
         role: 'r',
-        entry: { provider: 'gemini' },
+        entry: { provider: 'opencode' },
         workspace: t.work,
         prompt: 'x',
       }),
-    ).toThrow(/no gemini adapter/);
+    ).toThrow('the standalone runtime has no opencode adapter');
     // No turn has read the account's quota yet.
     expect(t.runtime().usage()).toEqual([]);
   });

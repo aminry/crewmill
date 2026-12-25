@@ -27,7 +27,7 @@ import {
 } from '../runtime.ts';
 import { settleArchivedWorkspace, workspaceUsers } from './archive.ts';
 import type { ProviderAdapter } from './adapter.ts';
-import { NO_ADAPTER_YET, STANDALONE_ADAPTERS } from './adapters.ts';
+import { STANDALONE_ADAPTERS } from './adapters.ts';
 import { readClaudeOutput } from './claude.ts';
 import { readRolesFile, roleConfig } from './roles.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
@@ -177,7 +177,7 @@ export function createStandaloneRuntime(
     const adapter = adapters[spec.entry.provider];
     if (!adapter)
       throw new RuntimeError(
-        `the standalone runtime has no ${spec.entry.provider} adapter yet`,
+        `the standalone runtime has no ${spec.entry.provider} adapter`,
         { reason: 'not-implemented' },
       );
     const refusal = adapter.entryRefusal(spec.entry);
@@ -270,23 +270,14 @@ export function createStandaloneRuntime(
     kind: 'standalone',
 
     providers(): ProviderInfo[] {
-      return [
-        ...Object.values(adapters).map((adapter): ProviderInfo => {
-          const availability = adapter.available(options.run, env);
-          return {
-            provider: adapter.provider,
-            available: availability.available,
-            ...(availability.reason ? { reason: availability.reason } : {}),
-          };
-        }),
-        ...NO_ADAPTER_YET.filter((provider) => !adapters[provider]).map(
-          (provider): ProviderInfo => ({
-            provider,
-            available: false,
-            reason: `the standalone runtime has no ${provider} adapter yet`,
-          }),
-        ),
-      ];
+      return Object.values(adapters).map((adapter): ProviderInfo => {
+        const availability = adapter.available(options.run, env);
+        return {
+          provider: adapter.provider,
+          available: availability.available,
+          ...(availability.reason ? { reason: availability.reason } : {}),
+        };
+      });
     },
 
     start(spec: SessionSpec): StartedSession {

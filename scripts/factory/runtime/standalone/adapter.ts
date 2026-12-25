@@ -143,6 +143,12 @@ export interface ProviderAdapter {
    */
   sessionUnknown?(errors: string, sessionId: string): boolean;
   turnArgs(input: TurnInput): string[];
+  /**
+   * Variables the turn's CLI gets beyond `turnEnv`'s, from the turn itself (a
+   * file of the session's that the CLI reads through a variable, not a flag).
+   * Absent for a CLI that needs none.
+   */
+  turnVariables?(input: TurnInput): Record<string, string>;
   /** The turn's standard input, from its prompt. */
   turnInput(prompt: string): string;
   readOutput(text: string, entry: SessionEntrySpec): TurnReading;
@@ -162,7 +168,7 @@ export const UUID =
 
 /**
  * Variables that tell a provider CLI it runs inside another agent's session (a
- * supervisor started from a Claude Code or Codex shell has them); no turn
+ * supervisor started from a Claude Code, Codex or Gemini CLI shell has them); no turn
  * passes them on, whatever CLI it runs.
  */
 export const NESTING = [
@@ -172,6 +178,8 @@ export const NESTING = [
   'CODEX_SANDBOX',
   'CODEX_SANDBOX_NETWORK_DISABLED',
   'CODEX_THREAD_ID',
+  'GEMINI_CLI_IN_SHELL',
+  'GEMINI_CLI_NESTED_SESSION',
 ];
 
 /** A turn's environment: the supervisor's and the session's, without nesting. */

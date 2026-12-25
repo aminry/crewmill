@@ -228,7 +228,7 @@ describe('read-only allowlist and installation settings', () => {
     ]);
   });
 
-  test('paseoAccountsFor maps only KNOWN_ACCOUNTS and omits unknown providers like gemini and opencode', () => {
+  test('paseoAccountsFor maps only KNOWN_ACCOUNTS and omits unknown providers like opencode', () => {
     expect(
       paseoAccountsFor([
         'claude',
@@ -237,10 +237,16 @@ describe('read-only allowlist and installation settings', () => {
         'opencode',
         'devin',
       ]),
-    ).toEqual(['claude', 'antigravity-claude', 'antigravity-gemini', 'devin']);
+    ).toEqual([
+      'claude',
+      'gemini',
+      'antigravity-claude',
+      'antigravity-gemini',
+      'devin',
+    ]);
   });
 
-  test('a logged-in standalone CLI gives its accounts: agy both Antigravity pools, gemini none', () => {
+  test('a logged-in standalone CLI gives its accounts: agy both Antigravity pools, gemini its own', () => {
     const userHome = testTempDir('setup-standalone-accounts-');
     mkdirSync(join(userHome, '.gemini', 'antigravity-cli'), {
       recursive: true,
@@ -271,19 +277,36 @@ describe('read-only allowlist and installation settings', () => {
       'antigravity-claude',
       'antigravity-gemini',
     ]);
-    // The Gemini CLI has no standalone adapter: logged in, it runs nothing.
+    // Google's Gemini CLI, logged in, gives its own account, not Antigravity's.
+    const noSystem = join(userHome, 'no-system-settings.json');
     const gemini = probeRuntimes(
       loggedIn('gemini'),
-      { GEMINI_API_KEY: 'set' },
+      { GEMINI_API_KEY: 'set', GEMINI_CLI_SYSTEM_SETTINGS_PATH: noSystem },
       userHome,
     );
     expect(gemini.clis.find((one) => one.cli === 'gemini')).toMatchObject({
       installed: true,
       loggedIn: true,
-      provider: null,
+      detail: 'logged in (API key)',
+      provider: 'gemini',
+      knownVersion: false,
+      knownVersions: [],
+      standaloneRefusal: null,
     });
-    expect(gemini.standaloneUsable).toBe(false);
-    expect(standaloneAccountsFor(gemini.clis)).toEqual([]);
+    expect(gemini.standaloneUsable).toBe(true);
+    expect(standaloneAccountsFor(gemini.clis)).toEqual(['gemini']);
+    // With system settings of the operator's, a turn would leave them out,
+    // so it gives no account.
+    writeFileSync(noSystem, '{}');
+    const system = probeRuntimes(
+      loggedIn('gemini'),
+      { GEMINI_API_KEY: 'set', GEMINI_CLI_SYSTEM_SETTINGS_PATH: noSystem },
+      userHome,
+    );
+    expect(
+      system.clis.find((one) => one.cli === 'gemini')?.standaloneRefusal,
+    ).toContain(noSystem);
+    expect(standaloneAccountsFor(system.clis)).toEqual([]);
 
     // An Antigravity whose own MCP configuration names a server runs no
     // standalone turn, so it gives no accounts either.
@@ -706,7 +729,7 @@ describe('runtime step', () => {
     );
     expect(text).toContain('agy: 1.6.4, logged in');
     expect(text).toContain(
-      'gemini: 0.8.0, not logged in (run `gemini` to sign in or set GEMINI_API_KEY); the standalone runtime has no gemini adapter yet',
+      'gemini: 0.8.0, not logged in (run `gemini` to sign in or set GEMINI_API_KEY); the standalone gemini adapter does not know this version (it knows none yet: no version has passed its CLI contract test)',
     );
     // What verify makes of it.
     expect(text).toContain(
@@ -719,7 +742,7 @@ describe('runtime step', () => {
       'agy: 1.6.4, known to the standalone antigravity adapter',
     );
     expect(text).toContain(
-      'gemini: 0.8.0, the standalone runtime has no gemini adapter yet (the factory’s Gemini entries run on Antigravity’s agy)',
+      'gemini: 0.8.0, not a version the standalone gemini adapter knows (it knows none yet: no version has passed its CLI contract test)',
     );
     expect(text).toContain(
       'CREWMILL_CLI_CONTRACT=codex pnpm exec vitest run scripts/factory/test/standalone-cli-contract.test.ts',

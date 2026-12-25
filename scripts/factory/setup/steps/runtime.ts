@@ -108,6 +108,12 @@ function detectRuntime(
   };
 }
 
+/** The versions an adapter knows, for a line about one it does not. */
+const knows = (one: ProviderCliDetection) =>
+  one.knownVersions.length
+    ? `it knows ${one.knownVersions.join(', ')}`
+    : 'it knows none yet: no version has passed its CLI contract test';
+
 /** What the standalone runtime makes of an installed CLI, as the end of its line. */
 function adapterNote(one: ProviderCliDetection): string {
   if (one.provider === null)
@@ -115,7 +121,7 @@ function adapterNote(one: ProviderCliDetection): string {
   const notes: string[] = [];
   if (one.knownVersion === false)
     notes.push(
-      `the standalone ${one.provider} adapter does not know this version (it knows ${one.knownVersions.join(', ')})`,
+      `the standalone ${one.provider} adapter does not know this version (${knows(one)})`,
     );
   if (one.standaloneRefusal) notes.push(one.standaloneRefusal);
   return notes.map((note) => `; ${note}`).join('');
@@ -140,7 +146,7 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
     const named = one.version ? `${one.cli}: ${one.version},` : `${one.cli}:`;
     if (one.provider === null) {
       lines.push(
-        `${named} the standalone runtime has no ${one.cli} adapter yet${one.cli === 'gemini' ? ' (the factory’s Gemini entries run on Antigravity’s agy)' : ''}`,
+        `${named} the standalone runtime has no ${one.cli} adapter yet`,
       );
       continue;
     }
@@ -158,7 +164,7 @@ export function cliVersionsCheck(facts: RuntimeFacts): Check {
       lines.push(`${named} known to the standalone ${one.provider} adapter`);
     else {
       lines.push(
-        `${named} not a version the standalone ${one.provider} adapter knows (it knows ${one.knownVersions.join(', ')})`,
+        `${named} not a version the standalone ${one.provider} adapter knows (${knows(one)})`,
       );
       if (one.loggedIn) unknown.push(one.provider);
     }
