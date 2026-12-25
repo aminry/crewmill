@@ -75,6 +75,20 @@ const contract = {
 
 const runContract = process.env.FACTORY_CONTRACT === '1';
 const dedicatedCi = process.env.GITHUB_ACTIONS === 'true';
+const cores = availableParallelism();
+const load = loadavg()[0]!;
+// On the root, for both projects; `--maxWorkers` overrides it.
+// Dedicated CI runners keep a floor of 4 (cores - 1 on a 4-core runner);
+// shared hosts (including `crewmill contract-runs`, which sets `CI=1` without
+// `GITHUB_ACTIONS`) keep back cores for the host's other work as it loads, down
+// to 1 worker (scripts/testing/workers.ts).
+const maxWorkers = testWorkers(cores, load, { dedicatedCi });
+// A contract run's log names the workers its run took (unless a `--maxWorkers`
+// overrides them), beside its `host pace:` line.
+if (runContract)
+  process.stderr.write(
+    `contract tests: ${maxWorkers} worker${maxWorkers === 1 ? '' : 's'} at a load of ${load.toFixed(1)} on ${cores} cores\n`,
+  );
 
 export default defineConfig({
   test: {
@@ -88,12 +102,6 @@ export default defineConfig({
         : './scripts/testing/example-project.ts',
     ],
     projects: runContract ? [contract] : factory,
-    // On the root, for both projects; `--maxWorkers` overrides it.
-    // Dedicated CI runners keep a floor of 4 (cores - 1 on a 4-core runner);
-    // shared hosts (including `crewmill contract-runs`, which sets `CI=1`
-    // without `GITHUB_ACTIONS`) drop to 1 worker when host load saturates CPUs.
-    maxWorkers: testWorkers(availableParallelism(), loadavg()[0]!, {
-      dedicatedCi,
-    }),
+    maxWorkers,
   },
 });
