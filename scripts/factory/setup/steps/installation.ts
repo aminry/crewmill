@@ -5,32 +5,45 @@
 // file from the product's default branch: until the onboarding pull request is
 // merged it plans nothing and says so.
 //
-// On a Mac with no installation it clones the repository where `crewmill
-// onboard --new` clones one (`<scratch>/onboard/<installation>/<owner>/<name>`),
-// the checkout `install.sh` takes its origin and program folder from, then runs
-// `install.sh` with it. An installation that serves the repository is left
-// alone, and one that serves another repository stops the step with the two
-// ways on: join it (`crewmill onboard`) or make one of its own
-// (`FACTORY_INSTALLATION`).
+// On a Mac with no installation it asks where the project's own checkout goes
+// (`checkout`), clones it there when it is missing, and runs `install.sh` with
+// it (`FACTORY_PRODUCT_REPO`). That checkout stays: `install.sh` makes the
+// installation's product checkout from its origin, and it holds the program
+// folder (handovers) and the builders' worktrees. It cannot be in the factory
+// scratch root, which must never hold the program's checkout (scratch.ts), nor
+// in the installation home, whose product checkout each update cleans.
+//
+// An installation that serves the repository is left alone, one that stopped
+// half way is finished with `install.sh`, and one that serves another
+// repository stops the step with the two ways on: join it (`crewmill
+// onboard`) or make one of its own (`FACTORY_INSTALLATION`).
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
 import { resolveProductCheckout } from '../product-checkout.ts';
 import {
   performAll,
+  type AnswerValue,
+  type Answers,
   type Change,
   type Check,
   type Detected,
+  type Question,
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
+import { createJobsStep, jobsStep, type JobsStepOptions } from './jobs.ts';
 import { inspectProjectFile } from './project-file.ts';
 
+/** This checkout of the factory: the suggested checkout goes beside it. */
+const APP_ROOT = resolve(import.meta.dirname, '../../../..');
 /** This checkout's `scripts/factory`, which holds `install.sh`. */
-const SCRIPTS_DIR = resolve(import.meta.dirname, '../..');
+const SCRIPTS_DIR = join(APP_ROOT, 'scripts', 'factory');
+
+export const CHECKOUT_QUESTION = 'checkout';
 
 const GITHUB_ORIGIN =
   /^(?:https:\/\/(?:[^@/]+@)?|ssh:\/\/git@|git@)github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?\/?$/;
@@ -38,6 +51,8 @@ const GITHUB_ORIGIN =
 export interface CheckoutFacts {
   path: string;
   present: boolean;
+  /** Whether something other than a Git checkout is at the path. */
+  occupied: boolean;
   /** `owner/name` of its GitHub origin; null when absent or not GitHub. */
   origin: string | null;
 }
@@ -46,6 +61,9 @@ export interface InstallationFacts {
   /** The `FACTORY_INSTALLATION` name; null for the default installation. */
   installation: string | null;
   home: string;
+  userHome: string;
+  /** The factory scratch root, where the checkout may not go. */
+  scratch: string;
   /** The repository setup works on; null when it cannot be named. */
   repo: string | null;
   defaultBranch: string | null;
@@ -57,8 +75,12 @@ export interface InstallationFacts {
   product: CheckoutFacts;
   /** The installation's `crewmill` command. */
   command: { path: string; present: boolean };
-  /** The checkout `install.sh` is given (`FACTORY_PRODUCT_REPO`). */
-  clone: CheckoutFacts;
+  /** The collect job `install.sh` loads. */
+  collect: { label: string; loaded: boolean };
+  /** The suggested place for the project's checkout. */
+  suggested: CheckoutFacts | null;
+  /** The project's checkout the `checkout` answer names, once it is given. */
+  checkout: CheckoutFacts | null;
   installer: string;
 }
 
@@ -67,14 +89,24 @@ export interface InstallationStepOptions {
   scriptsDir?: string;
   /** The product checkout (tests); defaults to FACTORY_PRODUCT_DIR or `<home>/product`. */
   checkout?: string;
+  /** Where the suggested checkout goes beside; defaults to this factory checkout's folder. */
+  beside?: string;
+  jobs?: JobsStepOptions;
 }
 
 /** `https://github.com/<repo>.git`, as `crewmill onboard` clones one. */
 const cloneUrl = (repo: string) => `https://github.com/${repo}.git`;
 
+const none = (path: string): CheckoutFacts => ({
+  path,
+  present: false,
+  occupied: false,
+  origin: null,
+});
+
 function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
-  const present = existsSync(join(path, '.git'));
-  if (!present) return { path, present, origin: null };
+  if (!existsSync(join(path, '.git')))
+    return { ...none(path), occupied: existsSync(path) };
   const read = context.run('git', ['-C', path, 'remote', 'get-url', 'origin'], {
     env: context.env,
     timeoutMs: 10_000,
@@ -83,16 +115,49 @@ function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
     read.code === 0
       ? (GITHUB_ORIGIN.exec(read.stdout.trim())?.[1] ?? null)
       : null;
-  return { path, present, origin };
+  return { path, present: true, occupied: false, origin };
 }
 
 const same = (a: string | null, b: string | null) =>
   a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
 
-export function inspectInstallation(
+const inside = (path: string, folder: string) =>
+  path === folder ||
+  path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
+
+/** A `checkout` answer as an absolute path (`~/` is the user's home), or null. */
+export function checkoutPath(
+  value: AnswerValue | undefined,
+  userHome: string,
+): string | null {
+  if (typeof value !== 'string' || value.trim() === '') return null;
+  const text = value.trim();
+  const path =
+    text === '~' || text.startsWith('~/')
+      ? join(userHome, text.slice(1))
+      : text;
+  return isAbsolute(path) ? resolve(path) : null;
+}
+
+/** Why a path cannot hold the project's checkout, or undefined. */
+function refuseCheckout(
+  value: AnswerValue,
+  facts: Pick<InstallationFacts, 'userHome' | 'scratch' | 'home'>,
+): string | undefined {
+  const path = checkoutPath(value, facts.userHome);
+  if (path === null) return 'the answer is an absolute path (or one under ~/)';
+  if (inside(path, facts.scratch) || inside(facts.scratch, path))
+    return `the checkout cannot be in or above the factory scratch root ${facts.scratch}, whose sweep would refuse it`;
+  if (facts.home && (inside(path, facts.home) || inside(facts.home, path)))
+    return `the checkout cannot be in or above the installation home ${facts.home}, whose product checkout each update cleans`;
+  if (path === facts.userHome) return 'the checkout cannot be your home folder';
+  return undefined;
+}
+
+export async function inspectInstallation(
   context: SetupContext,
   options: InstallationStepOptions = {},
-): InstallationFacts {
+): Promise<InstallationFacts> {
   const userHome = context.userHome ?? context.env.HOME ?? homedir();
   const installation = installationName(context.env) ?? null;
   const home = context.home;
@@ -102,9 +167,7 @@ export function inspectInstallation(
   const productPath =
     resolveProductCheckout(context, options.checkout) ??
     (home ? join(home, 'product') : '');
-  const product = productPath
-    ? checkoutFacts(context, productPath)
-    : { path: '', present: false, origin: null };
+  const product = productPath ? checkoutFacts(context, productPath) : none('');
   const command = join(
     userHome,
     '.local',
@@ -132,15 +195,26 @@ export function inspectInstallation(
   const scratch = resolve(
     context.env.FACTORY_SCRATCH || join(userHome, FACTORY_SCRATCH),
   );
-  const clone = repo
-    ? checkoutFacts(
-        context,
-        join(scratch, 'onboard', installation ?? 'default', ...repo.split('/')),
-      )
-    : { path: '', present: false, origin: null };
+  // The collect job's label carries the project's job prefix, which the jobs
+  // step reads from the product checkout once there is one.
+  const collect = { label: '', loaded: false };
+  if (product.present) {
+    const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
+    const agent = (await jobs.detect(context)).facts.jobs.collect.agents[0]!;
+    collect.label = agent.label;
+    collect.loaded = agent.plistPresent && agent.loaded;
+  }
+  const base = { userHome, scratch, home };
+  const answered = checkoutPath(context.answers?.[CHECKOUT_QUESTION], userHome);
+  const needsCheckout = repo !== null && !product.present;
+  const suggestedPath = repo
+    ? join(options.beside ?? dirname(APP_ROOT), basename(repo))
+    : null;
   return {
     installation,
     home,
+    userHome,
+    scratch,
     repo,
     defaultBranch: repository?.defaultBranch ?? null,
     projectFile,
@@ -148,7 +222,17 @@ export function inspectInstallation(
     appPresent: home !== '' && existsSync(join(home, 'app', '.git')),
     product,
     command: { path: command, present: existsSync(command) },
-    clone,
+    collect,
+    suggested:
+      needsCheckout && suggestedPath
+        ? checkoutFacts(context, suggestedPath)
+        : null,
+    checkout:
+      needsCheckout &&
+      answered !== null &&
+      refuseCheckout(answered, base) === undefined
+        ? checkoutFacts(context, answered)
+        : null,
     installer: join(scripts, 'install.sh'),
   };
 }
@@ -156,6 +240,7 @@ export function inspectInstallation(
 const presence = (yes: boolean) => (yes ? 'present' : 'missing');
 
 function checkoutLine(name: string, facts: CheckoutFacts) {
+  if (facts.occupied) return `${name} ${facts.path}: taken by something else`;
   if (!facts.present) return `${name} ${facts.path}: missing`;
   return `${name} ${facts.path}: a checkout of ${facts.origin ?? 'a repository whose GitHub origin cannot be read'}`;
 }
@@ -167,6 +252,10 @@ function detectionLines(facts: InstallationFacts): string[] {
     checkoutLine('product checkout', facts.product),
     `command ${facts.command.path}: ${presence(facts.command.present)}`,
   ];
+  if (facts.product.present)
+    lines.push(
+      `collect job ${facts.collect.label}: ${facts.collect.loaded ? 'loaded' : 'not loaded'}`,
+    );
   if (facts.repo === null)
     lines.push(`repository: unknown (${facts.projectFileNote})`);
   else if (!facts.product.present) {
@@ -175,7 +264,10 @@ function detectionLines(facts: InstallationFacts): string[] {
         ? `project file: ${PROJECT_FILE_PATH} is on ${facts.defaultBranch} of ${facts.repo}`
         : `project file: ${facts.projectFileNote}`,
     );
-    lines.push(checkoutLine('checkout to install from', facts.clone));
+    if (facts.checkout)
+      lines.push(checkoutLine('project checkout', facts.checkout));
+    else if (facts.suggested)
+      lines.push(checkoutLine('suggested project checkout', facts.suggested));
   }
   return lines;
 }
@@ -205,35 +297,71 @@ function blocker(
   if (facts.projectFile !== 'valid')
     return {
       line: `installation: not made, since ${facts.projectFileNote}`,
-      fix: `merge the onboarding pull request of ${facts.repo} (crewmill setup --only project-file opens it), then run crewmill setup again`,
+      fix: `merge the onboarding pull request of ${facts.repo} (crewmill setup --only project-file opens it), then run setup again`,
     };
-  if (facts.clone.present && !same(facts.clone.origin, facts.repo))
+  const checkout = facts.checkout;
+  if (checkout?.occupied)
     return {
-      line: `${facts.clone.path} is already ${facts.clone.origin ? `a checkout of ${facts.clone.origin}` : 'a checkout whose GitHub origin cannot be read'}, not ${facts.repo}`,
-      fix: `move ${facts.clone.path} away, then run crewmill setup again`,
+      line: `${checkout.path} is taken by something that is not a Git checkout`,
+      fix: `answer ${CHECKOUT_QUESTION} with another folder, or move ${checkout.path} away, then run setup again`,
+    };
+  if (checkout?.present && !same(checkout.origin, facts.repo))
+    return {
+      line: `${checkout.path} is already ${checkout.origin ? `a checkout of ${checkout.origin}` : 'a checkout whose GitHub origin cannot be read'}, not ${facts.repo}`,
+      fix: `answer ${CHECKOUT_QUESTION} with another folder, or move ${checkout.path} away, then run setup again`,
     };
   return null;
 }
 
+function questionsFor(facts: InstallationFacts): Question[] {
+  if (facts.product.present || facts.repo === null) return [];
+  if (facts.projectFile !== 'valid' || !facts.home) return [];
+  const suggested = facts.suggested;
+  const suggestion =
+    suggested &&
+    refuseCheckout(suggested.path, facts) === undefined &&
+    !suggested.occupied &&
+    (!suggested.present || same(suggested.origin, facts.repo))
+      ? suggested
+      : null;
+  return [
+    {
+      id: CHECKOUT_QUESTION,
+      prompt: `Where should the project's own checkout of ${facts.repo} go? The factory keeps it: its program folder (handovers) and the builders' worktrees live there`,
+      kind: 'text',
+      ...(suggestion
+        ? {
+            suggestion: suggestion.path,
+            reason: suggestion.present
+              ? `already a checkout of ${facts.repo}`
+              : 'beside this checkout of the factory; it is cloned there',
+          }
+        : {}),
+      validate: (value) => refuseCheckout(value, facts),
+    },
+  ];
+}
+
 /** What `install.sh` makes, for the preview. */
 function installerDetail(facts: InstallationFacts): string[] {
-  const bin = join(facts.command.path, '..');
+  const bin = dirname(facts.command.path);
   const suffix = facts.installation ? `-${facts.installation}` : '';
   return [
     `home: ${facts.home} (mode 700)`,
-    `product: ${join(facts.home, 'product')}, a clone of ${facts.repo} at origin/${facts.defaultBranch}`,
+    `product: ${facts.product.path}, a clone of ${facts.repo} at origin/${facts.defaultBranch} that each update moves to it`,
     `app: ${join(facts.home, 'app')}, the factory's release of its origin/main, with its pinned dependencies`,
     `commands: ${join(bin, `crewmill${suffix}`)} and ${join(bin, `crewmill-task${suffix}`)}`,
     'job: collect, every 2 minutes (launchd)',
   ];
 }
 
-function planFor(facts: InstallationFacts): Change[] {
+function planFor(facts: InstallationFacts, answers: Answers): Change[] {
   if (blocker(facts) || facts.repo === null) return [];
   if (facts.product.present) {
     // Made, or half made by a run that stopped: install.sh finishes it from
     // the product checkout it already has.
-    if (facts.appPresent && facts.command.present) return [];
+    if (facts.appPresent && facts.command.present && facts.collect.loaded)
+      return [];
     return [
       {
         kind: 'command',
@@ -244,19 +372,25 @@ function planFor(facts: InstallationFacts): Change[] {
       },
     ];
   }
+  const checkout = facts.checkout;
+  if (
+    !checkout ||
+    checkout.path !== checkoutPath(answers[CHECKOUT_QUESTION], facts.userHome)
+  )
+    return [];
   const changes: Change[] = [];
-  if (!facts.clone.present)
+  if (!checkout.present)
     changes.push({
       kind: 'command',
-      summary: `clone ${facts.repo} for install.sh to install from`,
+      summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
       command: 'gh',
-      args: ['repo', 'clone', cloneUrl(facts.repo), facts.clone.path],
+      args: ['repo', 'clone', cloneUrl(facts.repo), checkout.path],
     });
   changes.push({
     kind: 'command',
-    summary: `install the factory for ${facts.repo}`,
+    summary: `install the factory for ${facts.repo} from ${checkout.path}`,
     command: '/usr/bin/env',
-    args: [`FACTORY_PRODUCT_REPO=${facts.clone.path}`, 'bash', facts.installer],
+    args: [`FACTORY_PRODUCT_REPO=${checkout.path}`, 'bash', facts.installer],
     detail: installerDetail(facts),
   });
   return changes;
@@ -265,11 +399,18 @@ function planFor(facts: InstallationFacts): Change[] {
 function verifyFor(facts: InstallationFacts): Check[] {
   const stop = blocker(facts);
   if (stop)
-    return [{ name: 'installation', ok: false, lines: [stop.line], fix: stop.fix }];
+    return [
+      { name: 'installation', ok: false, lines: [stop.line], fix: stop.fix },
+    ];
   const missing = [
-    ...(facts.product.present ? [] : [`product checkout ${facts.product.path}`]),
+    ...(facts.product.present
+      ? []
+      : [`product checkout ${facts.product.path}`]),
     ...(facts.appPresent ? [] : [`app ${join(facts.home, 'app')}`]),
     ...(facts.command.present ? [] : [`command ${facts.command.path}`]),
+    ...(facts.product.present && !facts.collect.loaded
+      ? [`collect job ${facts.collect.label}`]
+      : []),
   ];
   if (missing.length)
     return [
@@ -277,7 +418,7 @@ function verifyFor(facts: InstallationFacts): Check[] {
         name: 'installation',
         ok: false,
         lines: [`installation: missing ${missing.join(', ')}`],
-        fix: `run crewmill setup --only installation (or ${facts.installer})`,
+        fix: `run setup again, which runs ${facts.installer}`,
       },
     ];
   return [
@@ -285,7 +426,7 @@ function verifyFor(facts: InstallationFacts): Check[] {
       name: 'installation',
       ok: true,
       lines: [
-        `installation ${facts.installation ?? 'default'}: ${facts.home} serves ${facts.repo}, with its app and ${facts.command.path}`,
+        `installation ${facts.installation ?? 'default'}: ${facts.home} serves ${facts.repo}, with its app, ${facts.command.path} and ${facts.collect.label}`,
       ],
     },
   ];
@@ -300,18 +441,18 @@ export function createInstallationStep(
       'the installation: its home, the factory app, the product checkout, the commands and the collect job',
 
     async detect(context): Promise<Detected<InstallationFacts>> {
-      const facts = inspectInstallation(context, options);
+      const facts = await inspectInstallation(context, options);
       return { lines: detectionLines(facts), facts };
     },
 
-    questions: () => [],
+    questions: ({ facts }) => questionsFor(facts),
 
-    plan: ({ facts }) => planFor(facts),
+    plan: ({ facts }, answers) => planFor(facts, answers),
 
     apply: performAll,
 
     async verify(context) {
-      return verifyFor(inspectInstallation(context, options));
+      return verifyFor(await inspectInstallation(context, options));
     },
   };
 }

@@ -164,6 +164,8 @@ const shown = (value: AnswerValue | undefined) =>
 interface Settled {
   questions: Question[];
   open: Question[];
+  /** How many questions a person answered while settling. */
+  asked: number;
 }
 
 /**
@@ -258,7 +260,8 @@ class Answering {
         }
         open.push(question);
       }
-      if (open.length === 0 || !ask) return { questions, open };
+      if (open.length === 0 || !ask)
+        return { questions, open, asked: asked.size };
       const question = open[0]!;
       if (!this.deps.io.interactive) {
         const where = this.options.answersFile
@@ -621,10 +624,20 @@ async function setupRun(
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
-    const detected = await step.detect(
-      readContext(deps, `${step.id} detect`, publicAnswers(answering)),
-    );
-    const settled = await answering.settle(step, detected, !changesNothing);
+    const detect = () =>
+      step.detect(
+        readContext(deps, `${step.id} detect`, publicAnswers(answering)),
+      );
+    let detected = await detect();
+    let settled = await answering.settle(step, detected, !changesNothing);
+    // A step detects with the answers it has (a path, a repository), so once
+    // a person answers one of its questions it detects again before it plans.
+    for (let round = 0; settled.asked > 0; round++) {
+      if (round === 8)
+        throw new Error(`setup: step ${step.id}'s questions do not settle`);
+      detected = await detect();
+      settled = await answering.settle(step, detected, !changesNothing);
+    }
     const changes = settled.open.length
       ? null
       : step.plan(detected, answering.all());

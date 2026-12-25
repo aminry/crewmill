@@ -61,5 +61,13 @@ echo "setup.sh: installing the factory's pinned dependencies in $root"
 pnpm --dir "$root" install --frozen-lockfile
 
 echo 'setup.sh: running crewmill setup from this checkout'
-exec node --disable-warning=ExperimentalWarning --experimental-strip-types \
-  "$root/scripts/factory/factory.ts" setup "$@"
+status=0
+node --disable-warning=ExperimentalWarning --experimental-strip-types \
+  "$root/scripts/factory/factory.ts" setup "$@" || status=$?
+# Setup's own messages say `crewmill setup`, which exists once the installation
+# step has made it; until then this script is the way back in.
+command=crewmill${FACTORY_INSTALLATION:+-$FACTORY_INSTALLATION}
+if ((status)) && ! command -v "$command" >/dev/null 2>&1 && [[ ! -x $HOME/.local/bin/$command ]]; then
+  echo "setup.sh: $command does not exist yet: run scripts/setup.sh again with the same arguments to resume" >&2
+fi
+exit "$status"

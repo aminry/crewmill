@@ -21,11 +21,7 @@ import {
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
-import {
-  createJobsStep,
-  jobsStep,
-  type JobsStepOptions,
-} from './jobs.ts';
+import { createJobsStep, jobsStep, type JobsStepOptions } from './jobs.ts';
 
 export const TASK_RUNNER_QUESTION = 'taskRunner';
 /** How long detect waits for the first dry pass to finish. */
