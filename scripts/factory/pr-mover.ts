@@ -21,7 +21,9 @@
 // live owner gets a deadline once its time is up; when the deadline passes
 // an idle builder seat, one the task runner could start now (start-room.ts),
 // takes the fix from it (rule 3: the owner hears to stop before the hand-off
-// is recorded), or the lead hears when none is idle. A
+// is recorded), or the lead hears when none is idle. A free seat the runner
+// cannot start yet (a cap, a hold on fresh starts) tells the lead once and
+// keeps the takeover open for later passes. A
 // gone owner's fix goes to a seat at once (`routeFix` below). A live owner
 // the check-in found silent (`RouteDeps.silent`, check-in-diagnosis.ts)
 // counts as past its deadline.
@@ -1214,7 +1216,9 @@ function pass(deps: MoverDeps): string[] {
      * head, or rule 1's stale head) goes to a seat with a deadline. A live
      * owner gets a deadline once its time is up; when the deadline passes,
      * an idle builder seat that can take its issue takes the fix from it
-     * (rule 3), or the lead hears when none is idle. A gone owner's fix goes to a seat at
+     * (rule 3), or the lead hears when none is idle (when a free one is,
+     * but the task runner cannot start it yet, once, and later passes try
+     * the takeover again). A gone owner's fix goes to a seat at
      * once, and the lead hears when no seat takes it in time; a seat that
      * took one gets its own deadline at once, then the lead.
      */
@@ -1252,11 +1256,19 @@ function pass(deps: MoverDeps): string[] {
           (one) => one.kind === kind && one.cause === cause,
         );
       const toldLead = mine('lead').at(-1);
+      // The lead's answer is final for the head and cause, but for a free
+      // seat the task runner could not start yet (`no-room`): a cap a
+      // review fills for minutes, a hold on fresh starts. That keeps the
+      // takeover open, so a later pass hands the fix over once a seat can
+      // start, and the lead is not told again that none can.
+      const waitingRoom = toldLead?.reason === 'no-room';
       if (toldLead) {
         lines.push(...(toldLead.lines ?? []));
-        return;
+        if (!waitingRoom) return;
       }
       const toLead = (reason: LeadReason) => {
+        if (waitingRoom && (reason === 'no-room' || reason === 'no-seat'))
+          return;
         const line = `ACTION pr-unrouted pr:${number} ${cause}:${head} ${reason}`;
         remember({
           kind: 'lead',
@@ -1467,11 +1479,11 @@ function pass(deps: MoverDeps): string[] {
         }),
       );
       if (!seats.idle.length) {
-        if (seats.refused.length)
-          deps.out(
-            `pr-mover: no idle builder seat can be started for the ${cause} fix of ${PRODUCT_REPO}#${number} at ${head}: ${seats.refused.join('; ')}`,
-          );
-        return toLead('no-seat');
+        if (!seats.refused.length) return toLead('no-seat');
+        deps.out(
+          `pr-mover: no idle builder seat can be started for the ${cause} fix of ${PRODUCT_REPO}#${number} at ${head}: ${seats.refused.join('; ')}`,
+        );
+        return toLead('no-room');
       }
       hand(
         owner,

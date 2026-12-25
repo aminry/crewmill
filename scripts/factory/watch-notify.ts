@@ -332,6 +332,8 @@ const fixText = (cause: string, number: string, head: string) =>
 const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
   'no-seat':
     'its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it',
+  'no-room':
+    'its owner let the deadline pass and a builder seat is free, but the task runner cannot start it now (a session cap or a hold on fresh starts): the factory hands the fix over once a seat can start, unless you fix it or hold it first',
   'not-taken':
     'it was handed to a builder seat and no seat took it in time: free a seat, fix it, or hold it',
   missed:
