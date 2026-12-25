@@ -938,8 +938,16 @@ function pass(deps: MoverDeps): string[] {
           };
     file.prs[number] = record;
     let pending = pendingFinalReviews(rows, PRODUCT_REPO, pr, head);
-    const checks = (): ChecksFact =>
-      record.checks?.result ?? deps.delivered(pr, head);
+    /**
+     * The head's checks: a green read or told is the head's for good; a red
+     * told stands over this pass's own not-green read (a newer run may still
+     * be running), until a read finds the head green.
+     */
+    const checks = (): ChecksFact => {
+      const read = record.checks?.result;
+      const told = deps.delivered(pr, head);
+      return read === 'green' || told === 'green' ? 'green' : (told ?? read);
+    };
     const tellAction = () => lastOf(record.actions, 'tell');
     const lastAsk = () => lastOf(record.actions, 'ask');
     const derive = () => {
@@ -1712,6 +1720,16 @@ function pass(deps: MoverDeps): string[] {
     };
 
     derive();
+    // A told red stands only until a later run of the head goes green, which
+    // the check notice tells, and records, only to a live owner (issue 110):
+    // a red draft whose owner is away, or whose red has stood past its limit,
+    // has its checks read again, now and then.
+    if (
+      record.state === 'draft-red' &&
+      (ownerAway() !== false || due('draft-red')) &&
+      green()
+    )
+      derive();
     // Build step 1 acts only on a draft: a ready pull request's review is the
     // review-ready pass's (review-request.ts).
     if (

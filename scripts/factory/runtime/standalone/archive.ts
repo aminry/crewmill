@@ -4,7 +4,9 @@
 // session record says why (`workspaceKept`), git's own refusal included.
 // Archiving the session again tries again, so a kept worktree goes once its
 // changes are committed. A session archived with `keepWorkspace` leaves its
-// workspace to the caller, as Paseo does with every archive.
+// workspace to the caller, as Paseo does with every archive. A session that
+// worked in a local workspace on such a worktree's folder settles the worktree
+// too, once no other live session runs in it.
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
 
@@ -56,7 +58,30 @@ export function settleArchivedWorkspace(
   )
     return;
   const workspace = workspaces.read(record.workspaceId);
-  if (workspace.archivedAt) return;
+  if (!workspace.archivedAt && !settle(sessions, workspaces, id, workspace))
+    return;
+  // A local workspace on a worktree this runtime made (a replacement's, or a
+  // resumed task's): the worktree goes with the last session working in it,
+  // as Paseo removes a worktree with its last workspace. Archiving the local
+  // workspace by itself (a start that did not happen) never removes it.
+  if (workspace.isolation !== 'local') return;
+  const worktree = workspaces
+    .list()
+    .find((one) => one.isolation === 'worktree' && one.cwd === workspace.cwd);
+  if (worktree) settle(sessions, workspaces, id, worktree);
+}
+
+/**
+ * Archive a workspace the archived session `id` worked in, unless another live
+ * session runs in it or git keeps the worktree: whether it went. The session
+ * record says why a workspace stayed (`workspaceKept`).
+ */
+function settle(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  id: string,
+  workspace: WorkspaceRecord,
+): boolean {
   const users = sessionsIn(sessions, workspace, id);
   let outcome: { removed: boolean; reason?: string };
   if (users.length)
@@ -66,7 +91,7 @@ export function settleArchivedWorkspace(
     };
   else
     try {
-      outcome = workspaces.archive(record.workspaceId);
+      outcome = workspaces.archive(workspace.id);
     } catch (error) {
       // A locked worktree, one with submodules, a moved repository: git
       // refused, and the worktree stays with git's reason.
@@ -81,7 +106,7 @@ export function settleArchivedWorkspace(
       ...current,
       workspaceKept: { path: workspace.cwd, reason: outcome.reason! },
     }));
-    return;
+    return false;
   }
   sessions.log(
     id,
@@ -89,10 +114,11 @@ export function settleArchivedWorkspace(
       ? `worktree ${workspace.cwd} removed`
       : `workspace ${workspace.cwd} archived; the folder stays`,
   );
-  if (record.workspaceKept)
+  if (sessions.read(id).workspaceKept)
     sessions.update(id, (current) => {
       const next = { ...current };
       delete next.workspaceKept;
       return next;
     });
+  return true;
 }

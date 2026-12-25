@@ -24,7 +24,7 @@ import { realRunner, type RunResult, type Runner } from '../runner.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { worktreeRoot } from '../runtime/standalone/workspaces.ts';
-import type { AgentRuntime } from '../runtime/runtime.ts';
+import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { current } from '../state.ts';
 import { slotPrompt } from '../task-runner.ts';
@@ -487,49 +487,105 @@ describe('the task runner on the standalone runtime', () => {
     expect(t.calls.filter(([command]) => command === 'paseo')).toEqual([]);
   });
 
-  test('a hard stop archives the session and keeps its worktree for the task that takes it over', () => {
+  test('a hard stop keeps the worktree, and the pass resumes the task in it with its open pull request', () => {
     const t = setup({
       issues: [{ id: 4099 }],
       cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
     });
-    const id = builder(t, 'backend-a', '4099', '2026-12-10T02:00:00.000Z');
-    t.writeRoster({ 'backend-a': id });
-    expect(claimAs(t, 'backend-a', id, '4099').code).toBe(0);
-    // Eight hours of active turns: the task hard stop's figure.
-    writeFileSync(
-      join(t.home, 'task-costs.json'),
-      JSON.stringify({
-        finished: {},
-        told: {},
-        active: { [id]: { ms: 8 * 60 * 60_000, seenAt: NOW } },
-      }),
-    );
-    const worktree = t.runtime.inspect(id).cwd!;
-    const at = (iso: string) => {
-      t.deps.now = () => new Date(iso);
-      recycle(t.deps, current(t.paths));
-    };
-    at(NOW);
-    // The session is asked for its final handover first.
-    expect(t.sessions.inbox(id).map(({ message }) => message.text)).toEqual([
-      expect.stringMatching(/^TASK HARD STOP:/),
-    ]);
-    at('2026-12-10T10:10:00.000Z');
-    expect(text(t.out)).toContain(
-      `archived backend-a (${id.slice(0, 8)}) at its task hard stop on issue 4099`,
-    );
+    const { id, worktree, at } = hardStop(t);
     expect(t.runtime.inspect(id)).toMatchObject({ archived: true });
     expect(existsSync(worktree)).toBe(true);
-    // The next session on that folder works in the same worktree workspace,
-    // which goes once that session is archived with nothing left uncommitted.
-    const resumed = t.runtime.workspace.create({
-      isolation: 'local',
-      path: worktree,
+    at('2026-12-10T10:20:00.000Z');
+    const [resumed] = slotSessions(t.runtime, 'backend-a');
+    expect(resumed).toMatchObject({
+      labels: { role: 'backend-a', task: '4099' },
     });
-    expect(resumed.id).toBe(
-      t.runtime.list({ includeArchived: true }).find((one) => one.id === id)!
-        .workspaceId,
+    expect(resumed!.id).not.toBe(id);
+    expect(realpathSync(resumed!.cwd!)).toBe(realpathSync(worktree));
+    expect(t.sessions.inbox(resumed!.id)[0]!.message.text).toContain(
+      'crewmill-task adopt pr:4010',
     );
+    // The worktree goes with the last session that worked in it.
+    t.runtime.archive(resumed!.id);
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test('a resume whose start does not happen keeps the worktree for the next tick', () => {
+    const t = setup({
+      issues: [{ id: 4099 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const { worktree, at } = hardStop(t);
+    // The runtime refuses the next start before running anything.
+    const runtime = t.runtime;
+    let refusals = 1;
+    t.deps.runtime = {
+      ...runtime,
+      start(spec) {
+        if (refusals-- > 0)
+          throw new RuntimeError('no session was started', {
+            reason: 'invalid-shape',
+          });
+        return runtime.start(spec);
+      },
+    };
+    at('2026-12-10T10:20:00.000Z');
+    expect(text(t.out)).toContain('the runtime refused the start');
+    expect(slotSessions(runtime, 'backend-a')).toEqual([]);
+    expect(existsSync(worktree)).toBe(true);
+    at('2026-12-10T10:30:00.000Z');
+    const [resumed] = slotSessions(runtime, 'backend-a');
+    expect(resumed).toMatchObject({ labels: { task: '4099' } });
+    expect(realpathSync(resumed!.cwd!)).toBe(realpathSync(worktree));
+  });
+
+  test('a session that left its pull request open is archived with its worktree kept', () => {
+    const t = setup({
+      issues: [{ id: 4099 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const id = builder(t, 'backend-a', '4099', '2026-12-10T08:00:00.000Z');
+    // Its last turn ended at 09:30.
+    createSessionStore({
+      home: t.home,
+      now: () => new Date('2026-12-10T09:30:00.000Z'),
+    }).update(id, (record) => ({
+      ...record,
+      lastActivityAt: '2026-12-10T09:30:00.000Z',
+    }));
+    t.writeRoster({ 'backend-a': id });
+    const worktree = t.runtime.inspect(id).cwd!;
+    // It handed its issue back and closed, leaving its pull request open, as
+    // the collector saw 30 minutes ago. On this runtime a session reaches
+    // this through a recovery of its pull request; the listing fakes the
+    // closed status only.
+    appendLines(t.paths, [
+      line('issue:4099', 'open', { task_role: 'backend', claimed_by: null }),
+      line('pr:4200', 'review', {
+        owner_role: 'backend-a',
+        owner: id,
+        refs: ['issue:4099'],
+      }),
+      line(
+        'agent:backend-a',
+        'gone',
+        { status: 'closed', agent: id, closed_since: '2026-12-10T09:30:00Z' },
+        'collector:paseo',
+      ),
+    ]);
+    const runtime = t.runtime;
+    const closed = <T extends { id?: string; status?: string }>(one: T): T =>
+      one.id === id ? { ...one, status: 'closed' } : one;
+    t.deps.runtime = {
+      ...runtime,
+      list: (scope) => runtime.list(scope).map(closed),
+    };
+    recycle(t.deps, current(t.paths));
+    expect(text(t.out)).toContain(
+      `archived backend-a (${id.slice(0, 8)}): its task is finished: it closed holding no claim on issue 4099 and left its pull request #4200 (review) open`,
+    );
+    expect(runtime.inspect(id)).toMatchObject({ archived: true });
+    expect(existsSync(worktree)).toBe(true);
   });
 
   test('recycles a finished task: archives the session, releases its claim, removes its clean worktree and starts the next issue', () => {
@@ -561,6 +617,70 @@ describe('the task runner on the standalone runtime', () => {
     expect(next[0]!.id).not.toBe(first);
   });
 });
+
+/** One collector line for a subject. */
+const line = (
+  subject: string,
+  state: string,
+  fields: Record<string, unknown>,
+  by = 'collector:test',
+) =>
+  JSON.stringify({
+    v: 1,
+    ts: '2026-12-10T09:30:00Z',
+    op: 'set',
+    by,
+    subject,
+    state,
+    fields,
+  });
+
+/**
+ * A builder on issue 4099 with its draft pull request #4010 open, past its
+ * eight hours of active turns: the pass asks for its final handover at NOW and
+ * archives it at 10:10. `at` runs a pass at a time.
+ */
+function hardStop(t: Setup) {
+  const id = builder(t, 'backend-a', '4099', '2026-12-10T02:00:00.000Z');
+  t.writeRoster({ 'backend-a': id });
+  expect(claimAs(t, 'backend-a', id, '4099').code).toBe(0);
+  const worktree = t.runtime.inspect(id).cwd!;
+  appendLines(t.paths, [
+    line(
+      'pr:4010',
+      'draft',
+      {
+        refs: ['issue:4099'],
+        branch: git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'),
+        owner: id,
+      },
+      'collector:slots',
+    ),
+  ]);
+  // Eight hours of active turns: the task hard stop's figure.
+  writeFileSync(
+    join(t.home, 'task-costs.json'),
+    JSON.stringify({
+      finished: {},
+      told: {},
+      active: { [id]: { ms: 8 * 60 * 60_000, seenAt: NOW } },
+    }),
+  );
+  const at = (iso: string) => {
+    t.deps.now = () => new Date(iso);
+    recycle(t.deps, current(t.paths));
+  };
+  at(NOW);
+  // The session is asked for its final handover first.
+  expect(t.sessions.inbox(id).map(({ message }) => message.text)).toEqual([
+    expect.stringMatching(/^TASK HARD STOP:/),
+  ]);
+  at('2026-12-10T10:10:00.000Z');
+  expect(text(t.out)).toContain(
+    `archived backend-a (${id.slice(0, 8)}) at its task hard stop on issue 4099`,
+  );
+  return { id, worktree, at };
+}
 
 /** One collector line for an issue, at a time. */
 const issueLine = (ts: string) => (issue: Issue) =>
@@ -613,19 +733,24 @@ describe('standalone workspaces as the task runner uses them', () => {
     expect(existsSync(worktree)).toBe(false);
   });
 
-  test('a session started on a kept worktree shares its workspace, which goes with that session', () => {
+  test('a workspace opened on a kept worktree is its own: archiving it leaves the worktree, which goes with its last session', () => {
     const t = setup();
     const stopped = builder(t, 'backend-a', '4099');
     const worktree = t.runtime.inspect(stopped).cwd!;
-    const workspace = t.runtime
+    const kept = t.runtime
       .list()
       .find((one) => one.id === stopped)!.workspaceId;
     t.runtime.archive(stopped, { keepWorkspace: true });
-    const opened = t.runtime.workspace.create({
-      isolation: 'local',
-      path: worktree,
-    });
-    expect(opened).toMatchObject({ id: workspace, isolation: 'worktree' });
+    const open = () =>
+      t.runtime.workspace.create({ isolation: 'local', path: worktree });
+    // A start that did not happen archives the workspace it opened: the
+    // worktree stays for the next one.
+    const unused = open();
+    expect(unused).toMatchObject({ isolation: 'local' });
+    expect(unused.id).not.toBe(kept);
+    t.runtime.workspace.archive(unused.id!);
+    expect(existsSync(worktree)).toBe(true);
+    const opened = open();
     const next = t.runtime.start({
       role: 'backend-a',
       entry: SONNET,
@@ -639,6 +764,27 @@ describe('standalone workspaces as the task runner uses them', () => {
     expect(existsSync(worktree)).toBe(true);
     t.runtime.archive(next);
     expect(existsSync(worktree)).toBe(false);
+    expect(
+      t.runtime.workspace.list().filter((one) => one.cwd === worktree),
+    ).toEqual([]);
+  });
+
+  test('a folder where an archived worktree was opens a workspace of its own', () => {
+    const t = setup();
+    const id = builder(t, 'backend-a', '4099');
+    const worktree = t.runtime.inspect(id).cwd!;
+    const workspace = t.runtime
+      .list()
+      .find((one) => one.id === id)!.workspaceId;
+    t.runtime.archive(id);
+    expect(existsSync(worktree)).toBe(false);
+    mkdirSync(worktree);
+    const opened = t.runtime.workspace.create({
+      isolation: 'local',
+      path: worktree,
+    });
+    expect(opened.id).not.toBe(workspace);
+    expect(opened).toMatchObject({ isolation: 'local', cwd: worktree });
   });
 
   test('a local folder that is no worktree of the runtime still opens a workspace of its own', () => {
