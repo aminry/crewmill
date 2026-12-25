@@ -10,7 +10,7 @@ import { parse, stringify } from 'yaml';
 import { standIn } from '../../testing/stand-in.ts';
 import { collect, type Collector } from '../collect.ts';
 import { factoryPaths, type Paths } from '../log.ts';
-import { PRODUCT, PRODUCT_REPO } from '../project.ts';
+import { PRODUCT, PRODUCT_REPO, PROJECT, SEATS } from '../project.ts';
 import {
   approvedOnHead,
   ASK_ATTEMPTS,
@@ -22,12 +22,16 @@ import {
   prMoverPass,
   readMoverFile,
   SETTLE_MS,
+  STALE_WAIT_MS,
   STATE_LIMIT_MIN,
   type AskResult,
   type ConflictRead,
+  type ListedSession,
   type MoverDeps,
   type MoverPulls,
+  type RouteDeps,
 } from '../pr-mover.ts';
+import type { RecoveryTarget } from '../pr-recovery.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
 import {
   readReviews,
@@ -126,8 +130,7 @@ function world() {
     /** Whether marking a draft ready succeeds. */
     marks: true,
     /** Paseo's listing: the owner live by default; null is unreadable. */
-    sessions: [{ id: OWNER, status: 'running' }] as
-      { id: string; status: string }[] | null,
+    sessions: [{ id: OWNER, status: 'running' }] as ListedSession[] | null,
     lead: undefined as string | undefined,
     conflict: {
       state: 'conflicts',
@@ -135,6 +138,7 @@ function world() {
     } as ConflictRead,
     gates: ['g5'] as Reviewer[],
     delivered: undefined as 'green' | 'red' | undefined,
+    route: undefined as RouteDeps | undefined,
     gh: 0,
     answer: (number: number, head: string): AskResult => {
       for (const reviewer of w.gates)
@@ -208,6 +212,7 @@ function world() {
       reads.push(`conflicts ${number} ${head.slice(0, 1)}`);
       return w.conflict;
     },
+    ...(w.route ? { route: w.route } : {}),
   });
   const t = Object.assign(w, { pulls, pass: () => prMoverPass(deps()) });
   return t;
@@ -631,6 +636,643 @@ describe('review-blocked: a settled draft whose Self-check is not complete', () 
     expect(t.pass()).toEqual([
       `ACTION review-self-check pr:5 g5:${HEAD} section`,
     ]);
+  });
+});
+
+describe('build step 3: a fix goes to a seat with a deadline', () => {
+  const LEAD = 'aaaabbbb-0000-4000-8000-000000000001';
+  const SEAT = 'c0ffee00-0000-4000-8000-0000000000a1';
+  /** A CHANGES verdict's wait: 30 minutes, the seat hand-off's (seat-handoff.ts). */
+  const LIMIT = 30 * MINUTE;
+  const listed = (
+    id: string,
+    role: string,
+    status = 'idle',
+  ): ListedSession => ({
+    id,
+    status,
+    labels: { team: PROJECT.team, role },
+  });
+  const changes = (reviewer = 'G5', id = 9001) => ({
+    headReviews: [
+      { head: HEAD, reviewer, word: 'CHANGES', at: '2026-12-24T09:00:00Z', id },
+    ],
+  });
+  /** The open issue the pull request names, of a builder area. */
+  const issue = () =>
+    recordEvent(
+      paths,
+      () => ({
+        by: 'collector:backlog',
+        op: 'set',
+        subject: 'issue:40',
+        state: 'open',
+        fields: { task_role: 'platform' },
+      }),
+      { now: () => new Date(clock) },
+    );
+  /** A ready pull request of the Platform seat with this verdict on its head. */
+  const pull = (fields: Record<string, unknown> = {}) =>
+    seed({
+      number: 5,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'], ...fields },
+    });
+  const due = (ms: number) => new Date(ms).toISOString().slice(0, 16) + 'Z';
+  const deadline = (at: string, cause = 'g5') =>
+    `ACTION pr-deadline pr:5 ${cause}:${HEAD} ${at}`;
+  const unrouted = (reason: string, cause = 'g5') =>
+    `ACTION pr-unrouted pr:5 ${cause}:${HEAD} ${reason}`;
+
+  /** The routing's fakes: Paseo's listing, the recovery and the owner's tell, in the order taken. */
+  function routed(
+    t: ReturnType<typeof world>,
+    live: ListedSession[] = [listed(OWNER, 'platform')],
+  ) {
+    // The pull request's body, as the fresh read before a hand-off sees it.
+    for (const number of [5, 6, 7, 8])
+      if (!t.bodies.has(number)) t.bodies.set(number, 'Refs: issue 40');
+    // Paseo's listing is the world's, which the pass reads for every step.
+    t.sessions = live;
+    t.lead = LEAD;
+    const r = {
+      get listing() {
+        return t.sessions;
+      },
+      set listing(listing: ListedSession[] | null) {
+        t.sessions = listing;
+      },
+      told: true,
+      result: true as boolean | null,
+      targets: [] as RecoveryTarget[],
+      messages: [] as string[],
+      log: [] as string[],
+    };
+    t.route = {
+      recover: (target) => {
+        r.log.push(`recover${target.takeover ? ' takeover' : ''}`);
+        r.targets.push(target);
+        return r.result;
+      },
+      tellOwner: (session, message) => {
+        r.log.push(`tell ${session.slice(0, 8)} ${message.split(':')[0]}`);
+        r.messages.push(message);
+        return r.told;
+      },
+    };
+    return r;
+  }
+
+  test('a live owner gets a deadline once its time is up, then an idle seat takes the fix from it', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    const start = clock;
+    expect(t.pass()).toEqual([]);
+    clock += LIMIT - MINUTE;
+    expect(t.pass()).toEqual([]);
+    clock += MINUTE;
+    const line = deadline(due(start + 2 * LIMIT));
+    expect(t.pass()).toEqual([line]);
+    // The line stays while the deadline runs, so its route keeps its receipt.
+    clock += LIMIT - MINUTE;
+    expect(t.pass()).toEqual([line]);
+    expect(r.log).toEqual([]);
+    clock += MINUTE;
+    expect(t.pass()).toEqual([line]);
+    // Rule 3: the owner hears to stop before the hand-off is recorded.
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(r.messages[0]).toBe(
+      `STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES, since its deadline passed with no push. Do not push to platform/issue-5 from now on: the factory releases your claim on its issue for that seat. End your turn.`,
+    );
+    expect(r.targets).toEqual([
+      {
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+        handoff: true,
+        takeover: { owner: OWNER },
+      },
+    ]);
+    expect(record(5)!.actions.map((one) => [one.kind, one.result])).toEqual([
+      ['deadline', 'done'],
+      ['handoff', 'done'],
+    ]);
+    // Handed off, and nothing is taken twice while a seat starts.
+    clock += MINUTE;
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toHaveLength(2);
+    // No seat took it within the wait: the lead hears once.
+    clock += LIMIT;
+    expect(t.pass()).toEqual([unrouted('not-taken')]);
+    clock += MINUTE;
+    expect(t.pass()).toEqual([unrouted('not-taken')]);
+    expect(
+      record(5)!.actions.filter((one) => one.kind === 'lead'),
+    ).toHaveLength(1);
+    // A push is the owner's answer: the new head starts again.
+    seed({
+      number: 5,
+      draft: false,
+      state: 'review',
+      head: sha('c'),
+      fields: { refs: ['issue:40'] },
+    });
+    expect(t.pass()).toEqual([]);
+    expect(record(5)!.actions).toEqual([]);
+  });
+
+  test("a gone owner's fix goes to a seat at once, and the seat that takes it gets its own deadline, then the lead", () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t, []);
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual(['recover']);
+    expect(r.targets).toEqual([
+      {
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+      },
+    ]);
+    // A seat adopts it: the owner markers move to its session.
+    clock += 5 * MINUTE;
+    r.listing = [listed(SEAT, 'platform-b')];
+    pull({ owner: SEAT, owner_role: 'platform-b' });
+    const line = deadline(due(clock + LIMIT));
+    expect(t.pass()).toEqual([line]);
+    clock += LIMIT;
+    expect(t.pass()).toEqual([line, unrouted('missed')]);
+    // One take-over a head: the seat is not handed on again.
+    expect(r.log).toEqual(['recover']);
+  });
+
+  test('a live owner the check-in found silent is past its deadline already, unless it is in a turn now: its fix goes to a seat at once', () => {
+    const t = world();
+    issue();
+    pull();
+    // In a turn (the verdict woke it): at work, whatever the check-in's
+    // mark says until its next tick, so the normal wait and deadline.
+    const r = routed(t, [listed(OWNER, 'platform', 'running')]);
+    // Marked after the fix started (the pass that first sees it).
+    const marked = new Date(clock + MINUTE / 2).toISOString();
+    t.route = { ...t.route!, silent: () => new Map([[OWNER, marked]]) };
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions).toEqual([]);
+    // Idle again with the mark: taken over at once, for that reason.
+    r.listing = [listed(OWNER, 'platform')];
+    clock += MINUTE;
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(r.messages[0]).toContain(
+      'goes to another builder seat to fix the G5 CHANGES, since it stayed silent after its check-in. Do not push',
+    );
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual(['handoff']);
+  });
+
+  test("a check-in's silent mark made before the fix started does not count: the owner idle again gets the normal wait and deadline", () => {
+    const t = world();
+    issue();
+    pull();
+    // The verdict woke it after the mark; its turn ended with no push.
+    const r = routed(t);
+    const start = clock;
+    const marked = new Date(start - MINUTE).toISOString();
+    t.route = { ...t.route!, silent: () => new Map([[OWNER, marked]]) };
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+    clock += LIMIT;
+    expect(t.pass()).toEqual([deadline(due(start + 2 * LIMIT))]);
+    expect(r.log).toEqual([]);
+  });
+
+  test('a fresh read before the hand-off leaves a moved head to a later pass, tells the lead of another base once, and lets a fixed Self-check be asked', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    // The owner pushed just now; the collector has not seen it yet.
+    t.heads.set(5, sha('c'));
+    t.pass();
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions.map((one) => one.kind)).toEqual(['deadline']);
+    expect(t.out).toContain(
+      `pr-mover: ${PRODUCT_REPO}#5 at ${HEAD} changed since it was read; its g5 fix is not handed off this pass`,
+    );
+    // Back as the collector saw it: the next pass hands it off.
+    t.heads.delete(5);
+    clock += MINUTE;
+    t.pass();
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+
+    // A base the recovery would refuse does not change on a later pass:
+    // the lead hears once, and nobody is told to stop.
+    const based = world();
+    seed({
+      number: 7,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const b = routed(based);
+    based.bases.set(7, 'release/1');
+    based.pass();
+    clock += LIMIT;
+    based.pass();
+    clock += LIMIT;
+    const lead = `ACTION pr-unrouted pr:7 g5:${HEAD} refused`;
+    expect(based.pass().filter((one) => one.includes('pr:7'))).toContain(lead);
+    const reads = based.reads.length;
+    clock += MINUTE;
+    expect(based.pass().filter((one) => one.includes('pr:7'))).toEqual([lead]);
+    expect(based.reads).toHaveLength(reads);
+    expect(b.log).toEqual([]);
+
+    // A stale Self-check its owner fixed since the last body read: no
+    // hand-off, and step 1's own recheck still comes due and asks.
+    const fixed = world();
+    fixed.bodies.set(
+      6,
+      complete(['g5']).replace(`Head: ${HEAD}`, `Head: ${sha('b')}`),
+    );
+    seed({ number: 6, fields: { refs: ['issue:40'] } });
+    const f = routed(fixed);
+    settle(fixed);
+    fixed.pass();
+    clock += STALE_WAIT_MS;
+    fixed.pass();
+    clock += LIMIT - 5 * MINUTE;
+    fixed.pass();
+    fixed.bodies.set(6, complete(['g5']));
+    for (let i = 0; i < 10; i += 1) {
+      clock += 2 * MINUTE;
+      fixed.pass();
+    }
+    expect(f.log).toEqual([]);
+    expect(fixed.out).toContain(
+      `pr-mover: ${PRODUCT_REPO}#6 at ${HEAD} changed since it was read; its self-check fix is not handed off this pass`,
+    );
+    expect(fixed.asks).toEqual(['6 a']);
+    expect(record(6)!.state).toBe('in-review');
+  });
+
+  test('a routing action or line the file cannot vouch for is dropped, and no decision uses it', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    const file = readMoverFile(paths).file;
+    const past = new Date(clock - 10 * MINUTE).toISOString();
+    file.prs['5']!.actions = [
+      // A deadline with no owner, or with no end, would let a hand-off start.
+      { kind: 'deadline', at: past, cause: 'g5', due: past },
+      { kind: 'deadline', at: past, cause: 'g5', owner: OWNER },
+      // A lead line with no reason would silence the routing.
+      { kind: 'lead', at: past, cause: 'g5' },
+      { kind: 'handoff', at: past, result: 'done' },
+      {
+        kind: 'deadline',
+        at: past,
+        cause: 'g5',
+        owner: OWNER,
+        due: '2026-12-24T09:00Z',
+        result: 'done',
+        lines: [
+          `ACTION pr-deadline pr:6 g5:${HEAD} 2026-12-24T09:00Z`,
+          `ACTION pr-deadline pr:5 g5:${sha('c')} 2026-12-24T09:00Z`,
+        ],
+      },
+    ] as never;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    const read = readMoverFile(paths);
+    expect(read.file.prs['5']!.actions).toEqual([
+      {
+        kind: 'deadline',
+        at: past,
+        cause: 'g5',
+        owner: OWNER,
+        due: '2026-12-24T09:00Z',
+        result: 'done',
+        lines: [],
+      },
+    ]);
+    // Only the vouched deadline counts: it has passed, so the next pass
+    // hands the fix on, sending none of the dropped lines.
+    expect(t.pass().filter((one) => one.includes('pr:6'))).toEqual([]);
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+  });
+
+  test("a gone owner's fix the verdict already recorded is not recorded again", () => {
+    const t = world();
+    issue();
+    pull({
+      pr_recovery: {
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        owner: OWNER,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+      },
+    });
+    const r = routed(t, []);
+    t.pass();
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions.map((one) => [one.kind, one.result])).toEqual([
+      ['handoff', 'done'],
+    ]);
+  });
+
+  test('with no idle seat, the lead hears once the deadline passes', () => {
+    const t = world();
+    issue();
+    pull();
+    const busy = SEATS.map((seat, i) =>
+      listed(`0000000${i.toString(16)}-0000-4000-8000-000000000000`, seat.role),
+    );
+    const r = routed(t, [listed(OWNER, 'platform'), ...busy]);
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    expect(t.pass()).toEqual([deadline(due(clock)), unrouted('no-seat')]);
+    expect(r.log).toEqual([]);
+  });
+
+  test("a stale head's owner is told once, has 10 minutes, then a deadline, then a seat takes the fix", () => {
+    const t = world();
+    issue();
+    const stated = sha('b');
+    t.bodies.set(
+      5,
+      complete(['g5']).replace(`Head: ${HEAD}`, `Head: ${stated}`),
+    );
+    seed({ number: 5, fields: { refs: ['issue:40'] } });
+    const r = routed(t);
+    settle(t);
+    const told = `ACTION review-self-check pr:5 g5:${HEAD} head-line`;
+    expect(t.pass()).toEqual([told]);
+    expect(record(5)!.actions.at(-1)).toMatchObject({ kind: 'tell', stated });
+    clock += STALE_WAIT_MS - MINUTE;
+    expect(t.pass()).toEqual([told]);
+    clock += MINUTE;
+    const line = deadline(due(clock + LIMIT), 'self-check');
+    expect(t.pass()).toEqual([told, line]);
+    clock += LIMIT;
+    t.pass();
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(r.messages[0]).toContain('to complete its Self-check');
+    expect(r.targets[0]).toMatchObject({
+      notice: { kind: 'self-check', stated },
+      handoff: true,
+      takeover: { owner: OWNER },
+    });
+    // A Self-check that lacks more than its head line is its owner's alone.
+    const other = world();
+    other.bodies.set(
+      6,
+      complete(['g5'])
+        .replace(`Head: ${HEAD}`, `Head: ${stated}`)
+        .replace('- g5-caps: checked', '- g5-caps: <what you checked>'),
+    );
+    seed({ number: 6, fields: { refs: ['issue:40'] } });
+    routed(other);
+    settle(other);
+    other.pass();
+    clock += STALE_WAIT_MS + LIMIT;
+    other.pass();
+    clock += LIMIT;
+    // Build step 3 routes it nowhere; once the owner lets it outlive twice
+    // its limit, the pass has no action left and the lead is told once.
+    expect(
+      other
+        .pass()
+        .filter(
+          (one) => one.includes('pr:6') && !one.includes('self-check pr'),
+        ),
+    ).toEqual([
+      `ACTION pr-stalled pr:6 review-blocked:${HEAD} ${(STALE_WAIT_MS + 2 * LIMIT) / MINUTE} tell:done`,
+    ]);
+    expect(record(6)!.actions.map((one) => one.kind)).toEqual([
+      'tell',
+      'stalled',
+    ]);
+  });
+
+  test('a round past the limit goes to the lead, never to a seat, and a review in progress waits', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    for (const head of [sha('d'), HEAD])
+      t.rows.push({
+        repo: PRODUCT_REPO,
+        number: 5,
+        reviewer: 'g5',
+        head,
+        proofPlan: false,
+        status: 'finished',
+        verdict: { word: 'CHANGES', id: 1 },
+      } as (typeof t.rows)[number]);
+    t.pass();
+    clock += LIMIT;
+    expect(t.pass()).toEqual([unrouted('round-limit')]);
+    expect(r.log).toEqual([]);
+
+    const waiting = world();
+    seed({
+      number: 6,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const w = routed(waiting);
+    waiting.rows.push({
+      repo: PRODUCT_REPO,
+      number: 6,
+      reviewer: 'g6',
+      head: HEAD,
+      proofPlan: false,
+      status: 'active',
+    });
+    waiting.pass();
+    clock += 3 * LIMIT;
+    waiting.pass();
+    clock += 3 * LIMIT;
+    expect(waiting.pass().filter((one) => one.includes('pr:6'))).toEqual([]);
+    expect(w.log).toEqual([]);
+    expect(record(6)!.actions).toEqual([]);
+  });
+
+  test('a refused hand-off gives the fix back to its owner and tells the lead; a failed tell records nothing and is tried again', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    r.result = null;
+    t.pass();
+    clock += LIMIT;
+    const line = deadline(due(clock + LIMIT));
+    expect(t.pass()).toEqual([line]);
+    clock += LIMIT;
+    expect(t.pass()).toEqual([line, unrouted('refused')]);
+    expect(r.log).toEqual([
+      'tell a1b2c3d4 STOP',
+      'recover takeover',
+      'tell a1b2c3d4 CONTINUE',
+    ]);
+
+    const quiet = world();
+    seed({
+      number: 6,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const q = routed(quiet);
+    q.told = false;
+    quiet.pass();
+    clock += LIMIT;
+    quiet.pass();
+    clock += LIMIT;
+    quiet.pass();
+    quiet.pass();
+    expect(q.log).toEqual(['tell a1b2c3d4 STOP']);
+    clock += ASK_RETRY_MS;
+    q.told = true;
+    quiet.pass();
+    expect(q.log).toEqual([
+      'tell a1b2c3d4 STOP',
+      'tell a1b2c3d4 STOP',
+      'recover takeover',
+    ]);
+
+    // Tries that keep failing end with the lead, a few tries on a head.
+    const stuck = world();
+    seed({
+      number: 8,
+      draft: false,
+      state: 'review',
+      fields: { ...changes(), refs: ['issue:40'] },
+    });
+    const k = routed(stuck);
+    k.told = false;
+    stuck.pass();
+    clock += LIMIT;
+    stuck.pass();
+    clock += LIMIT;
+    for (let i = 0; i < ASK_ATTEMPTS; i += 1) {
+      stuck.pass();
+      clock += ASK_RETRY_MS;
+    }
+    expect(k.log).toHaveLength(ASK_ATTEMPTS);
+    expect(
+      stuck.pass().filter((one) => one.startsWith('ACTION pr-unrouted pr:8 ')),
+    ).toEqual([`ACTION pr-unrouted pr:8 g5:${HEAD} refused`]);
+    expect(k.log).toHaveLength(ASK_ATTEMPTS);
+  });
+
+  test('a take-over a stopped pass recorded is confirmed from the recovery, and the owner is not told again', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    // The pass stopped after the recovery was recorded, before its result.
+    t.route = {
+      ...t.route!,
+      recover: () => {
+        throw new Error('the pass stopped');
+      },
+    };
+    t.pass();
+    const file = readMoverFile(paths).file;
+    delete file.prs['5']!.actions.at(-1)!.result;
+    writeFileSync(join(paths.root, 'pr-mover.json'), JSON.stringify(file));
+    pull({
+      pr_recovery: {
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        owner: OWNER,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+        handoff: true,
+        takeover: true,
+      },
+    });
+    clock += ASK_RETRY_MS;
+    const told = r.log.length;
+    t.pass();
+    expect(r.log).toHaveLength(told);
+    expect(record(5)!.actions.at(-1)).toMatchObject({
+      kind: 'handoff',
+      result: 'done',
+    });
+  });
+
+  test('a branch name that is not plain is never put in a message, so its fix is not routed', () => {
+    const t = world();
+    issue();
+    pull({ branch: "platform/it's-done" });
+    const r = routed(t);
+    t.pass();
+    clock += 3 * LIMIT;
+    t.pass();
+    clock += LIMIT;
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+  });
+
+  test("the lead's own pull request and one off a builder branch are the seat hand-off's, and an unread listing waits", () => {
+    const t = world();
+    issue();
+    seed(
+      {
+        number: 5,
+        draft: false,
+        state: 'review',
+        fields: {
+          ...changes(),
+          refs: ['issue:40'],
+          owner: LEAD,
+          owner_role: 'lead',
+        },
+      },
+      {
+        number: 6,
+        draft: false,
+        state: 'review',
+        fields: { ...changes(), refs: ['issue:40'], branch: 'fix/thing' },
+      },
+      {
+        number: 7,
+        draft: false,
+        state: 'review',
+        fields: { ...changes(), refs: ['issue:40'] },
+      },
+    );
+    const r = routed(t, []);
+    r.listing = null;
+    t.pass();
+    clock += 3 * LIMIT;
+    expect(t.pass()).toEqual([]);
+    expect(r.log).toEqual([]);
+    r.listing = [];
+    t.pass();
+    expect(r.targets.map(({ number }) => number)).toEqual([7]);
   });
 });
 
@@ -1667,11 +2309,17 @@ describe('through the real watch tick on the example project', () => {
     {
       shared = false,
       readChecks = false,
+      issues = [],
+      status = 'running',
       replies: more = {},
       product: prepare,
     }: {
       shared?: boolean;
       readChecks?: boolean;
+      /** Open issues of the Platform area, as the backlog collector has them. */
+      issues?: number[];
+      /** The Platform owner's status in Paseo's listing. */
+      status?: string;
       /** More of GitHub's answers, by path. */
       replies?: Record<string, unknown>;
       /** Prepare the product checkout, returning more of GitHub's answers. */
@@ -1717,6 +2365,26 @@ describe('through the real watch tick on the example project', () => {
     const delivered: Record<string, unknown> = {};
     const branchOf = ({ number, role = 'platform' }: Draft) =>
       `${role ?? 'other'}/issue-${number}`;
+    for (const issue of issues) {
+      // An open issue of the Platform area, as the backlog collector has it.
+      recordEvent(
+        home,
+        () => ({
+          by: 'collector:backlog',
+          op: 'set',
+          subject: `issue:${issue}`,
+          state: 'open',
+          fields: { task_role: 'platform' },
+        }),
+        { now: () => new Date(at - 30 * MINUTE) },
+      );
+      replies[`repos/${repo}/issues/${issue}`] = {
+        number: issue,
+        state: 'open',
+        title: 'Task',
+        labels: [{ name: 'role:platform' }],
+      };
+    }
     for (const draft of drafts) {
       const { number, body, role = 'platform', owner = PLATFORM } = draft;
       const head = draft.head ?? HEAD;
@@ -1852,7 +2520,7 @@ const args = process.argv.slice(2);
 if (args[0] === 'ls') {
   process.stdout.write(JSON.stringify([
     { id: ${JSON.stringify(LEAD)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)} } },
-    { id: ${JSON.stringify(PLATFORM)}, status: 'running', labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
+    { id: ${JSON.stringify(PLATFORM)}, status: ${JSON.stringify(status)}, labels: { team: ${JSON.stringify(config.project.team)}, role: 'platform' } },
   ]));
 } else if (args[0] === 'send') {
   fs.appendFileSync(${JSON.stringify(sends)}, args[1] + ' ' + args[2] + '\\n');
@@ -1892,7 +2560,7 @@ if (args[0] === 'ls') {
         return '';
       }
     };
-    return { root, home, tick, read, repo };
+    return { root, home, tick, read, repo, at };
   }
 
   test('a settled green draft with a complete Self-check gets its review asked by the factory, once', () => {
@@ -1941,6 +2609,120 @@ if (args[0] === 'ls') {
       actions: [{ kind: 'tell', gates: ['g5'] }],
     });
   }, 180_000);
+  test.each([
+    ['past its deadline', false],
+    ['the check-in found silent, at once', true],
+  ])(
+    'a CHANGES fix of a live owner %s is taken from it for an idle seat: the owner is told to stop first, then the hand-off is recorded',
+    (_, silent) => {
+      const verdict = {
+        head: HEAD,
+        reviewer: 'G5',
+        word: 'CHANGES',
+        at: '2026-12-24T09:00:00Z',
+        id: 9001,
+      };
+      const body = [
+        `<!-- factory-owner: ${PLATFORM} -->`,
+        '<!-- factory-owner-role: platform -->',
+        'Refs: issue 5',
+      ].join('\n');
+      const long = new Date(Date.now() - 90 * MINUTE).toISOString();
+      const t = installation(
+        [
+          {
+            number: 5,
+            body,
+            fields: {
+              draft: false,
+              headReviews: [verdict],
+              refs: ['issue:5'],
+            },
+            // Its owner had 30 minutes, then a deadline that has passed.
+            record: {
+              head: HEAD,
+              headSince: long,
+              state: 'changes',
+              since: long,
+              owner: PLATFORM,
+              ownerSince: long,
+              actions: silent
+                ? []
+                : [
+                    {
+                      kind: 'deadline',
+                      at: new Date(Date.now() - 60 * MINUTE).toISOString(),
+                      cause: 'g5',
+                      owner: PLATFORM,
+                      due: new Date(Date.now() - 30 * MINUTE)
+                        .toISOString()
+                        .slice(0, 16)
+                        .concat('Z'),
+                      result: 'done',
+                      lines: [],
+                    },
+                  ],
+            },
+          },
+        ],
+        // A silent owner is idle: one in a turn is at work.
+        { issues: [5], status: silent ? 'idle' : 'running' },
+      );
+      if (silent)
+        // The check-in's record of its owner: woken, and silent since.
+        writeFileSync(
+          join(t.home.root, 'task-costs.json'),
+          JSON.stringify({
+            finished: {},
+            told: {},
+            backstops: {
+              [PLATFORM]: {
+                slot: 'platform',
+                issue: '5',
+                startedAt: long,
+                checkedAt: long,
+                wokeAt: long,
+                silentAt: new Date(Date.now() - 5 * MINUTE).toISOString(),
+              },
+            },
+          }),
+        );
+      const first = t.tick();
+      expect(first.stdout).toContain(
+        `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
+      );
+      const sends = t.read('paseo-sends.log').trim().split('\n');
+      expect(sends).toHaveLength(1);
+      expect(sends[0]).toContain(
+        `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES, since ${silent ? 'it stayed silent after its check-in' : 'its deadline passed with no push'}.`,
+      );
+      const issue = current(t.home).subjects['issue:5']!;
+      expect(issue.fields.pr_recovery).toEqual({
+        repo: PRODUCT_REPO,
+        number: 5,
+        head: HEAD,
+        notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+        owner: PLATFORM,
+        handoff: true,
+        takeover: true,
+      });
+      expect(
+        readMoverFile(t.home).file.prs['5']!.actions.map((one) => [
+          one.kind,
+          one.result,
+        ]),
+      ).toEqual([
+        ...(silent ? [] : [['deadline', 'done']]),
+        ['handoff', 'done'],
+      ]);
+      // The next tick takes nothing again.
+      const second = t.tick();
+      expect(second.stdout).not.toContain('pr-mover: handed');
+      expect(t.read('paseo-sends.log').trim().split('\n')).toHaveLength(1);
+    },
+    180_000,
+  );
+
   /**
    * Two commits on the product checkout's tip that write the same file
    * differently, made with plumbing alone (no ref moves): the base's tip, and

@@ -1,0 +1,628 @@
+// Runs the setup steps: `crewmill setup` (detect, questions, plan, preview,
+// apply, verify for each step in order) and `crewmill doctor` (detect and
+// verify only). The engine owns every effect: detect, plan and verify get a
+// read-only runner, and apply makes a change only through `perform`, which
+// takes nothing the step's plan did not return.
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Runner } from '../runner.ts';
+import {
+  changeKey,
+  makeChange,
+  previewChange,
+  readOnlyRunner,
+  type MakeDeps,
+} from './changes.ts';
+// state-file.ts loads the project's settings (through log.ts), so it is
+// imported only by setup: the doctor must run when they do not load.
+import type { SetupState } from './state-file.ts';
+import type {
+  AnswerValue,
+  Answers,
+  Change,
+  Check,
+  Detected,
+  Question,
+  SetupContext,
+  SetupStep,
+} from './step.ts';
+
+export interface SetupIo {
+  out: (line: string) => void;
+  err: (line: string) => void;
+  /** Whether a person is there to answer questions and confirm changes. */
+  interactive: boolean;
+  /** Reads one answer as typed (hidden for a secret); '' takes the suggestion. */
+  ask: (question: Question) => Promise<string>;
+  confirm: (question: string) => Promise<boolean>;
+  /** Shows a manual change and resolves once the person says it is done. */
+  waitForPerson: MakeDeps['waitForPerson'];
+  now: () => Date;
+}
+
+export interface EngineDeps {
+  steps: readonly SetupStep[];
+  /** The installation home: where setup-state.json is kept. */
+  home: string;
+  /** The user's home folder, for launchd agents. */
+  userHome: string;
+  uid: number;
+  env: NodeJS.ProcessEnv;
+  /** The real runner; steps only ever see it read-only. */
+  run: Runner;
+  io: SetupIo;
+  /** Makes one change; tests record instead. */
+  make?: (change: Change, deps: MakeDeps) => Promise<void>;
+}
+
+export interface SetupOptions {
+  dryRun: boolean;
+  yes: boolean;
+  /** Run this one step. */
+  only?: string;
+  /** Print every step's detection, questions and changes as JSON; change nothing. */
+  planJson: boolean;
+  /** From the answers file and the command line. */
+  answers: Answers;
+  /** Where `answers` came from, to name it when one is missing. */
+  answersFile?: string;
+}
+
+/** A run that stops: its message is printed and it exits with `code`. */
+export class SetupStop extends Error {
+  readonly code: number;
+  constructor(message: string, code: number) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const indent = (lines: readonly string[], by = '  ') =>
+  lines.map((line) => by + line);
+
+function readContext(deps: EngineDeps, phase: string): SetupContext {
+  return {
+    home: deps.home,
+    env: deps.env,
+    run: readOnlyRunner(deps.run, phase),
+    perform: async (change) => {
+      throw new Error(
+        `setup: ${phase} changes nothing: refused the ${change.kind} change "${change.summary}"`,
+      );
+    },
+  };
+}
+
+/** Why an answer is refused for a question, or undefined. */
+export function refusal(
+  question: Question,
+  value: AnswerValue,
+): string | undefined {
+  switch (question.kind) {
+    case 'choice': {
+      const values = (question.options ?? []).map((option) => option.value);
+      if (typeof value !== 'string' || !values.includes(value))
+        return `the answer is one of ${values.join(', ')}`;
+      break;
+    }
+    case 'text':
+      if (typeof value !== 'string' || value.trim() === '')
+        return 'the answer is a line of text';
+      break;
+    case 'boolean':
+      if (typeof value !== 'boolean') return 'the answer is true or false';
+      break;
+    case 'list':
+      if (
+        !Array.isArray(value) ||
+        !value.every((item) => typeof item === 'string' && item.trim() !== '')
+      )
+        return 'the answer is a list of names';
+      break;
+  }
+  return question.validate?.(value);
+}
+
+/** An answer as a person typed it, in the question's kind; undefined when it reads as nothing. */
+export function parseTyped(
+  question: Question,
+  typed: string,
+): AnswerValue | undefined {
+  const text = typed.trim();
+  if (text === '') return question.suggestion;
+  switch (question.kind) {
+    case 'choice': {
+      const options = question.options ?? [];
+      const index = /^\d+$/.test(text) ? Number(text) - 1 : -1;
+      return options[index]?.value ?? text;
+    }
+    case 'boolean':
+      if (/^y(es)?$/i.test(text)) return true;
+      if (/^no?$/i.test(text)) return false;
+      return text;
+    case 'list':
+      return text
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    case 'text':
+      return question.secret ? typed : text;
+  }
+}
+
+const shown = (value: AnswerValue | undefined) =>
+  value === undefined ? '' : JSON.stringify(value);
+
+interface Settled {
+  questions: Question[];
+  open: Question[];
+}
+
+/**
+ * Answer what a step asks: from the answers file and the command line first,
+ * then the setup state, then a person. Each answer is saved to the state as it
+ * is given (a secret's never), so a run stopped half way asks it no more.
+ */
+class Answering {
+  readonly answers: Record<string, AnswerValue>;
+  /** Kept in memory only, for this run. */
+  readonly secrets: Record<string, AnswerValue> = {};
+  readonly secretIds = new Set<string>();
+
+  private readonly deps: EngineDeps;
+  private readonly options: SetupOptions;
+  private readonly state: SetupState;
+  /** Writes the setup state, except in a run that changes nothing. */
+  readonly save: () => void;
+
+  constructor(
+    deps: EngineDeps,
+    options: SetupOptions,
+    state: SetupState,
+    save: () => void,
+  ) {
+    this.deps = deps;
+    this.options = options;
+    this.state = state;
+    this.save = save;
+    this.answers = { ...state.answers, ...options.answers };
+  }
+
+  all(): Answers {
+    return { ...this.answers, ...this.secrets };
+  }
+
+  private fromCommandLine(id: string) {
+    return Object.hasOwn(this.options.answers, id);
+  }
+
+  async settle(
+    step: SetupStep,
+    detected: Detected,
+    ask: boolean,
+  ): Promise<Settled> {
+    const asked = new Set<string>();
+    for (let round = 0; round < 64; round++) {
+      const questions = step.questions(detected, this.all());
+      const open: Question[] = [];
+      for (const question of questions) {
+        if (question.secret) {
+          this.secretIds.add(question.id);
+          if (this.fromCommandLine(question.id))
+            throw new SetupStop(
+              `setup: question ${question.id} (${step.id}) is a secret, which is never read from an answers file; leave it out and answer it at the prompt`,
+              2,
+            );
+          if (Object.hasOwn(this.answers, question.id)) {
+            // A state written before the question was marked secret.
+            delete this.answers[question.id];
+            delete this.state.answers[question.id];
+            this.save();
+          }
+        }
+        const store = question.secret ? this.secrets : this.answers;
+        if (Object.hasOwn(store, question.id)) {
+          const problem = refusal(question, store[question.id]!);
+          if (!problem) continue;
+          if (this.fromCommandLine(question.id))
+            throw new SetupStop(
+              `setup: question ${question.id} (${step.id}): ${problem}, not ${shown(store[question.id])}`,
+              2,
+            );
+          // A kept answer the step no longer takes is asked again.
+          delete store[question.id];
+          delete this.state.answers[question.id];
+        }
+        open.push(question);
+      }
+      if (open.length === 0 || !ask) return { questions, open };
+      const question = open[0]!;
+      if (!this.deps.io.interactive) {
+        const where = this.options.answersFile
+          ? ` in ${this.options.answersFile}`
+          : '';
+        throw new SetupStop(
+          question.secret
+            ? `setup: question ${question.id} (${step.id}) is a secret and needs a person at the prompt: ${question.prompt}`
+            : `setup: question ${question.id} (${step.id}) has no answer${where}: ${question.prompt}`,
+          2,
+        );
+      }
+      if (asked.has(question.id))
+        throw new Error(
+          `setup: step ${step.id} asks ${question.id} again after it was answered`,
+        );
+      asked.add(question.id);
+      const value = await this.askUntilValid(step, question);
+      if (question.secret) this.secrets[question.id] = value;
+      else {
+        this.answers[question.id] = value;
+        this.state.answers[question.id] = value;
+        this.save();
+      }
+    }
+    throw new Error(`setup: step ${step.id}'s questions do not settle`);
+  }
+
+  private async askUntilValid(step: SetupStep, question: Question) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const value = parseTyped(question, await this.deps.io.ask(question));
+      const problem =
+        value === undefined ? 'an answer is needed' : refusal(question, value);
+      if (!problem) return value!;
+      this.deps.io.err(`  ${problem}`);
+    }
+    throw new SetupStop(
+      `setup: question ${question.id} (${step.id}) got no answer it takes`,
+      2,
+    );
+  }
+}
+
+function detectionLines(detected: Detected) {
+  return detected.lines.length ? detected.lines : ['(nothing to report)'];
+}
+
+function previewLines(changes: readonly Change[], userHome: string) {
+  if (changes.length === 0) return ['changes: none'];
+  return [
+    `changes: ${changes.length}`,
+    ...changes.flatMap((change, index) => {
+      const { heading, detail } = previewChange(change, userHome);
+      return [`  ${index + 1}. ${heading}`, ...indent(detail, '     ')];
+    }),
+  ];
+}
+
+function questionLines(open: readonly Question[]) {
+  return open.map(
+    (question) =>
+      `question ${question.id}: ${question.prompt}` +
+      (question.options
+        ? ` [${question.options.map((option) => option.value).join(', ')}]`
+        : '') +
+      (question.suggestion !== undefined && !question.secret
+        ? ` (suggested: ${shown(question.suggestion)}${question.reason ? `, ${question.reason}` : ''})`
+        : ''),
+  );
+}
+
+/** Each check's lines and a failure's fix on stdout; an error running one on stderr. */
+function reportChecks(io: SetupIo, checks: readonly Check[], by: string) {
+  for (const check of checks) {
+    for (const line of check.lines) io.out(by + line);
+    if (check.error) io.err(check.error);
+    if (!check.ok)
+      io.out(`${by}FAILED ${check.name}${check.fix ? `: ${check.fix}` : ''}`);
+  }
+}
+
+/** A phase that threw, as the failed check it stands for. */
+const thrown = (name: string, error: unknown): Check => ({
+  name,
+  ok: false,
+  lines: [],
+  error: `${name}: ${(error as Error).message}`,
+});
+
+function selectSteps(steps: readonly SetupStep[], only: string | undefined) {
+  if (only === undefined) return steps;
+  const step = steps.find((one) => one.id === only);
+  if (!step)
+    throw new SetupStop(
+      `setup: no step ${only.slice(0, 40)}; the steps are ${steps.map((one) => one.id).join(', ')}`,
+      2,
+    );
+  return [step];
+}
+
+/**
+ * Make a step's planned changes. `perform` takes each planned change once, in
+ * any order, and refuses anything else; the step must make every one.
+ */
+async function applyPlanned(
+  deps: EngineDeps,
+  step: SetupStep,
+  planned: readonly Change[],
+) {
+  const left = new Map<string, number>();
+  for (const change of planned) {
+    const key = changeKey(change);
+    left.set(key, (left.get(key) ?? 0) + 1);
+  }
+  const made: Change[] = [];
+  const make = deps.make ?? makeChange;
+  const context: SetupContext = {
+    ...readContext(deps, `${step.id} apply`),
+    perform: async (change) => {
+      const key = changeKey(change);
+      const count = left.get(key) ?? 0;
+      if (count === 0)
+        throw new Error(
+          `setup: step ${step.id} tried a change it did not plan: ${previewChange(change, deps.userHome).heading}`,
+        );
+      left.set(key, count - 1);
+      // Made from the planned record, not the one passed back.
+      await make(JSON.parse(key) as Change, {
+        run: deps.run,
+        userHome: deps.userHome,
+        uid: deps.uid,
+        waitForPerson: deps.io.waitForPerson,
+      });
+      made.push(change);
+    },
+  };
+  await step.apply(structuredClone([...planned]), context);
+  if (made.length !== planned.length)
+    throw new Error(
+      `setup: step ${step.id} made ${made.length} of its ${planned.length} planned changes`,
+    );
+}
+
+function planJson(
+  step: SetupStep,
+  detected: Detected,
+  settled: Settled,
+  changes: Change[] | null,
+  userHome: string,
+) {
+  return {
+    id: step.id,
+    title: step.title,
+    detected,
+    questions: settled.questions.map((question) => ({
+      id: question.id,
+      prompt: question.prompt,
+      kind: question.kind,
+      ...(question.options ? { options: question.options } : {}),
+      ...(question.suggestion !== undefined && !question.secret
+        ? { suggestion: question.suggestion }
+        : {}),
+      ...(question.reason ? { reason: question.reason } : {}),
+      ...(question.secret ? { secret: true } : {}),
+      open: settled.open.includes(question),
+    })),
+    changes,
+    previews: changes?.map((change) => previewChange(change, userHome)) ?? null,
+  };
+}
+
+/**
+ * Previews print every field of a change, so a change may never carry a
+ * secret's value: a step stores one through the keychain, not a record.
+ */
+function refuseSecrets(
+  step: SetupStep,
+  changes: readonly Change[],
+  answering: Answering,
+) {
+  // Every string of every change, keys too, and the escaped JSON a preview
+  // of a body prints: a secret with a quote or a backslash is found in both.
+  const texts: string[] = [JSON.stringify(changes)];
+  const walk = (value: unknown) => {
+    if (typeof value === 'string') texts.push(value);
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (value && typeof value === 'object')
+      for (const [key, item] of Object.entries(value)) {
+        texts.push(key);
+        walk(item);
+      }
+  };
+  walk(changes);
+  const leaked = Object.entries(answering.secrets).filter(([, value]) => {
+    if (typeof value !== 'string' || value.length < 4) return false;
+    const escaped = JSON.stringify(value).slice(1, -1);
+    return texts.some((text) => text.includes(value) || text.includes(escaped));
+  });
+  if (leaked.length)
+    throw new SetupStop(
+      `setup: step ${step.id} planned a change that holds the secret answer to ${leaked.map(([id]) => id).join(', ')}; nothing was changed`,
+      1,
+    );
+}
+
+/** `crewmill setup`: the exit status. */
+export async function runSetup(
+  deps: EngineDeps,
+  options: SetupOptions,
+): Promise<number> {
+  const { io } = deps;
+  try {
+    if (options.dryRun || options.planJson)
+      return await setupRun(deps, options);
+    // One run at a time per installation, or two would each overwrite the
+    // other's answers in the setup state.
+    const { LockBusyError, withAsyncLock } = await import('../lock.ts');
+    const { refuseRealFactoryHome } = await import('../log.ts');
+    refuseRealFactoryHome(deps.home);
+    mkdirSync(deps.home, { recursive: true, mode: 0o700 });
+    try {
+      return await withAsyncLock(
+        join(deps.home, SETUP_LOCK),
+        () => setupRun(deps, options),
+        { timeoutMs: 1_000 },
+      );
+    } catch (error) {
+      if (error instanceof LockBusyError)
+        throw new SetupStop(
+          `setup: another crewmill setup is running on this installation (${join(deps.home, SETUP_LOCK)})`,
+          1,
+        );
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof SetupStop) {
+      io.err(error.message);
+      return error.code;
+    }
+    io.err((error as Error).message);
+    return 1;
+  }
+}
+
+/** Held by a setup run that may change something. */
+export const SETUP_LOCK = 'setup.lock';
+
+async function setupRun(
+  deps: EngineDeps,
+  options: SetupOptions,
+): Promise<number> {
+  const { io } = deps;
+  const { loadSetupState, saveSetupState, setupStatePath } =
+    await import('./state-file.ts');
+  const steps = selectSteps(deps.steps, options.only);
+  const state = loadSetupState(deps.home);
+  const changesNothing = options.dryRun || options.planJson;
+  const answering: Answering = new Answering(deps, options, state, () => {
+    if (!changesNothing)
+      saveSetupState(deps.home, state, answering.secretIds, io.now());
+  });
+  const resumed = state.completed.length || Object.keys(state.answers).length;
+  if (!options.planJson) {
+    if (options.dryRun)
+      io.out('setup --dry-run: previews only, nothing is changed');
+    if (resumed)
+      io.out(
+        `setup: resuming from ${setupStatePath(deps.home)} (${Object.keys(state.answers).length} answers kept${state.completed.length ? `, completed: ${state.completed.join(', ')}` : ''})`,
+      );
+  }
+  const plans: ReturnType<typeof planJson>[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (!options.planJson)
+      io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
+    const detected = await step.detect(readContext(deps, `${step.id} detect`));
+    const settled = await answering.settle(step, detected, !changesNothing);
+    const changes = settled.open.length
+      ? null
+      : step.plan(detected, answering.all());
+    if (changes) refuseSecrets(step, changes, answering);
+    if (options.planJson) {
+      plans.push(planJson(step, detected, settled, changes, deps.userHome));
+      continue;
+    }
+    io.out('  detected:');
+    for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    if (!changes) {
+      for (const line of indent(questionLines(settled.open))) io.out(line);
+      io.out('  changes: waiting on the answers above');
+      continue;
+    }
+    for (const line of indent(previewLines(changes, deps.userHome)))
+      io.out(line);
+    if (options.dryRun) continue;
+    if (changes.length > 0) {
+      if (!options.yes) {
+        if (!io.interactive)
+          throw new SetupStop(
+            options.answersFile
+              ? `setup: step ${step.id} has changes to make: a run from an answers file makes them only with --yes`
+              : `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
+            2,
+          );
+        if (!(await io.confirm(`Make these ${changes.length} changes?`)))
+          throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
+      }
+      await applyPlanned(deps, step, changes);
+      // The outcome holds once the step, detecting afresh, plans nothing more.
+      const after = await step.detect(readContext(deps, `${step.id} detect`));
+      const more = step.plan(after, answering.all());
+      if (more.length)
+        throw new SetupStop(
+          `setup: step ${step.id} still plans ${more.length} changes after making them: ${more.map((change) => change.summary).join('; ')}`,
+          1,
+        );
+    }
+    const checks = await step.verify(readContext(deps, `${step.id} verify`));
+    reportChecks(io, checks, '  ');
+    const failed = checks.filter((check) => !check.ok);
+    if (failed.length)
+      throw new SetupStop(
+        `setup: stopped at ${step.id}: ${failed.map((check) => check.name).join(', ')} failed; fix it and run crewmill setup again`,
+        1,
+      );
+    io.out(`  ${step.id}: done`);
+    if (!state.completed.includes(step.id)) state.completed.push(step.id);
+    answering.save();
+  }
+  if (options.planJson) {
+    io.out(
+      JSON.stringify(
+        { steps: plans, answers: publicAnswers(answering) },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  if (options.dryRun) return 0;
+  io.out('setup: every step is done');
+  return 0;
+}
+
+/** The answers given so far, without any secret's. */
+function publicAnswers(answering: Answering) {
+  return Object.fromEntries(
+    Object.entries(answering.answers).filter(
+      ([id]) => !answering.secretIds.has(id),
+    ),
+  );
+}
+
+/** `crewmill doctor`: every step's detect and verify, and nothing else. */
+export async function runDoctorSteps(deps: EngineDeps): Promise<number> {
+  const { io } = deps;
+  const failed: string[] = [];
+  for (const step of deps.steps) {
+    io.out(`${step.id}: ${step.title}`);
+    // Detect and verify each run even when the other throws, so one broken
+    // read hides no other finding.
+    const checks: Check[] = [];
+    try {
+      const detected = await step.detect(
+        readContext(deps, `${step.id} detect`),
+      );
+      io.out('  detected:');
+      for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    } catch (error) {
+      checks.push(thrown(`${step.id} detect`, error));
+    }
+    try {
+      checks.push(
+        ...(await step.verify(readContext(deps, `${step.id} verify`))),
+      );
+    } catch (error) {
+      checks.push(thrown(`${step.id} verify`, error));
+    }
+    io.out('  verify:');
+    reportChecks(io, checks, '    ');
+    const bad = checks.filter((check) => !check.ok).map((check) => check.name);
+    io.out(`  ${step.id}: ${bad.length ? `FAILED (${bad.join(', ')})` : 'ok'}`);
+    if (bad.length) failed.push(step.id);
+  }
+  io.out(
+    failed.length
+      ? `doctor: FAILED in ${failed.join(', ')}`
+      : `doctor: ok (${deps.steps.length} ${deps.steps.length === 1 ? 'step' : 'steps'})`,
+  );
+  return failed.length ? 1 : 0;
+}

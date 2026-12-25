@@ -103,6 +103,54 @@ test('what was tried, once no action is left', () => {
   expect(marked('error', 'lost', 'error')).toBe('ready:error(2),ready:lost');
 });
 
+test("build step 3's routing is an action left, and its lead line is the lead told", () => {
+  const at = '2026-12-24T10:00:00.000Z';
+  const owner = '00000000-0000-4000-8000-000000000001';
+  const blocked = (actions: MoverAction[]) =>
+    stalledTried({ state: 'review-blocked', actions }, true, ASK_ATTEMPTS);
+  // A stale `Head:` line (a tell that stated another head, or none) is
+  // build step 3's to route, before and after its deadline.
+  for (const stated of ['b'.repeat(40), null])
+    expect(
+      blocked([{ kind: 'tell', at, result: 'done', stated }]),
+    ).toBeUndefined();
+  const tell: MoverAction = { kind: 'tell', at, result: 'done' };
+  const routing: MoverAction[] = [
+    { kind: 'deadline', at, cause: 'self-check', owner, due: at },
+    { kind: 'handoff', at, cause: 'self-check', result: 'done' },
+    {
+      kind: 'lead',
+      at,
+      cause: 'self-check',
+      reason: 'no-seat',
+      result: 'done',
+    },
+  ];
+  for (const one of routing) {
+    expect(blocked([tell, one])).toBeUndefined();
+    expect(
+      stalledTried(
+        {
+          state: 'approved-dirty',
+          actions: [one],
+          mergedClean: ASK_ATTEMPTS,
+        },
+        false,
+        ASK_ATTEMPTS,
+      ),
+    ).toBeUndefined();
+  }
+  // Without them the same tell, and the same clean merges, are reported.
+  expect(blocked([tell])).toBe('tell:done');
+  expect(
+    stalledTried(
+      { state: 'approved-dirty', actions: [], mergedClean: ASK_ATTEMPTS },
+      false,
+      ASK_ATTEMPTS,
+    ),
+  ).toBe('merge-check:clean(3)');
+});
+
 test('the line waits for twice the limit, and a limit after the last action and the last scratch merge', () => {
   const since = Date.parse('2026-12-24T10:00:00Z');
   const record = {

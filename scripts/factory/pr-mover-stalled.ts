@@ -39,12 +39,16 @@ export const retryable = (
  * - `approved-waiting`: the pass marked the draft ready, or its marks failed
  *   or were lost `attempts` times.
  *
- * The other states' actions are another pass's or a later build step's: the
+ * The other states' actions are another pass's or another build step's: the
  * review-ready pass asks a ready pull request's review, the review-queued
- * notice tells the lead of a stuck review (`in-review`), and the pass has no
- * action yet on `draft-red` or `changes`. An approved pull request whose
- * owner is live, or gone (the hand-off passes give it to a seat), was not
- * the pass's to act on, so it tried nothing and reports nothing.
+ * notice tells the lead of a stuck review (`in-review`), build step 3 routes
+ * a `CHANGES` fix (`changes`) and a stale `Head:` line (a `tell` that
+ * `stated` another head) to a seat with a deadline and tells the lead itself
+ * (`pr-unrouted`) when none takes it, and the pass has no action yet on
+ * `draft-red`. So a head with a routing action (`deadline`, `handoff`,
+ * `lead`) reports nothing either. An approved pull request whose owner is
+ * live, or gone (the hand-off passes give it to a seat), was not the pass's
+ * to act on, so it tried nothing and reports nothing.
  */
 export function stalledTried(
   record: Pick<MoverRecord, 'state' | 'actions' | 'skip' | 'mergedClean'>,
@@ -55,6 +59,20 @@ export function stalledTried(
   const { actions } = record;
   const ask = lastOf(actions, 'ask');
   const extra: string[] = [];
+  if (
+    actions.some(
+      (one) =>
+        one.kind === 'deadline' ||
+        one.kind === 'handoff' ||
+        one.kind === 'lead',
+    )
+  )
+    return undefined;
+  if (
+    record.state === 'review-blocked' &&
+    lastOf(actions, 'tell')?.stated !== undefined
+  )
+    return undefined;
   if (record.state === 'review-owed' || record.state === 'review-blocked') {
     // An ask under way, or one to be made again, is an action left.
     if (!draft || (ask && (!ask.result || retryable(ask, actions, attempts))))

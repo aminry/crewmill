@@ -44,7 +44,7 @@ crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, wri
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill dependency-notices
-crewmill doctor                   list registered owner passkey fingerprints from origin/main, report unverified owner resolves in events.jsonl, and alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+crewmill doctor                   run every setup step's detect and verify, changing nothing: the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 crewmill fleet-install [off|dry|on]
 crewmill fleet-tick
@@ -91,6 +91,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -665,7 +666,7 @@ The case is an approved head that conflicts with the base, or a current-head `CH
 Recycle hands it off once the head has gone without a push for 10 minutes on the lead's own pull request, whatever its priority, since the lead does not fix pull requests.
 An ownerless one waits 15 minutes for a conflict and 30 for a CHANGES verdict, or 10 and 15 for a train-priority or release-critical pull request.
 A push starts the clock again.
-The hand-off is a recovery marked `handoff`: a live owner does not make it stale only when that owner is the lead; any other live owner, a new head or a changed owner marker does.
+The hand-off is a recovery marked `handoff`: a live owner does not make it stale only when that owner is the lead, or a builder whose fix the pull request mover took over past its deadline (`takeover`, [below](#the-pull-request-mover-pr-moverts)); any other live owner, a new head or a changed owner marker does.
 The task runner starts a seat of the issue's area as for any recovery, with the adoption command first and the exact work in the prompt: merge the base, resolve the conflicts and push, or fix every finding in the named comment and push, then ask the re-review with `crewmill review`.
 `crewmill-task adopt` takes such a pull request, on its own branch, only through that recorded hand-off of its exact head and owner (the roster's lead for a lead marker), and only for the seat whose roster task is the linked issue; it moves the owner markers, so later notices go to the seat, and auto-queue lands it once approved.
 When the hand-off of the lead's own pull request is recorded, before a seat starts, the lead gets one line, retried until delivered: `<pull request> at <head> goes to a builder seat of its area to <merge the base | fix CHANGES>; do not push to <branch>, a push takes it back.`
@@ -891,6 +892,33 @@ Approval-class decisions are answered in the desk session.
 The factory sends the resolution and optional note to the live session that opened the ask and tells the desk.
 The dashboard labels answers recorded by the desk as relayed and unverified.
 
+## Setup steps (`crewmill setup`) and the doctor (`crewmill doctor`)
+
+Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
+Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
+`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl` and `security` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd or the keychain.
+Any other program runs there only to print its version, unless `readsOnly` names it as one that only reports, and git runs without its optional locks.
+The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has.
+A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments, or a `manual` change a person makes.
+The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
+After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.
+
+`crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
+A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
+It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
+`--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+`--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
+`--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
+Each answer a person gives is written at once to `setup-state.json` in the installation home (mode 0600), with the steps that completed, so a run stopped half way resumes and asks nothing it already asked.
+A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
+A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
+
+`crewmill doctor` runs every step's `detect` and `verify` and nothing else, so any role may run it.
+The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
+It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
+
+To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
+
 ## Installing
 
 Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the launchd agent and the wrappers and keeps the log.
@@ -1079,7 +1107,9 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   The collector checks the watch job so that job can fail and still be reported.
 - `pr-waiting` goes to the pull request's owning builder, or to the log when no owner can take it.
 - `approved-waiting` goes to the live owning builder, or to the lead when no live builder owns it, once per head and set of conditions, when a pull request the factory asked Mergify to queue (or labelled `queued`) has waited 20 minutes, counted from the later of the request and the check's end (`queueDeadSince`), with a required queue check that ended without success, or that never ran while no check run on the head still runs (the collector's `queueDeadChecks`; a commit status is no running check); the line names each condition, such as `check-success=Pre-queue checks (cancelled)`, and a pull request labelled `dequeued` and not `queued` is not waiting.
+- `runner-pool-wait` goes to the live owning builder only, never to the lead, once per head and pool, when one of the pull request's CI jobs has waited past its pool's limit for a self-hosted runner while every online runner of that pool is busy ([runner pool waits](#runner-pool-waits)); with no live owner it is logged.
 - `checks-not-requested` and `checks-missing` go to the live owning builder only, never to the lead, once per head, in a project with `checks.request`, and wait for an owner that is not live: the first when a ready head whose cheap checks passed has had no request for the hand-off wait of a CHANGES verdict (30 minutes, 15 for a priority pull request), the second when a requested head's grace passed with an `alsoRequired` or requested check that never ran on it.
+- `pr-deadline` goes to the live owning builder only, once per deadline, when the pull request mover gives it until a time to push the fix of a `CHANGES` verdict or to complete a Self-check that names another head ([below](#the-pull-request-mover-pr-moverts)); `pr-unrouted` goes to the lead once per head, cause and reason when such a fix could not go to a seat (no seat free, none took it, the take-over seat missed its own deadline, the hand-off was refused, the round limit is spent, or no open issue of a builder area is linked).
 - `pr-conflict` goes to the owning builder once per head when a ready, approved or queued PR conflicts with the base and its other queue checks pass or cannot start until the conflict is resolved; with no builder role owning it (the lead's own pull request, or one with no owner markers) it goes to the lead, marked `priority:` when the PR has the train-priority label.
   Once the base is merged, a clean merge keeps the approvals, the factory asks any re-review the new patch owes (`review-ready`), and auto-queue queues it on approval.
 - `merge-base` goes to the live owning builder only, once per head, when an approved pull request still conflicts with the base past the [pull request mover's](#the-pull-request-mover-pr-moverts) limit, a conflict dequeue included, and names up to ten conflicting files from a merge of the head with the base's tip; with no live builder owner it is not sent, and the hand-off passes give a gone owner's pull request, or the lead's own, to a builder seat.
@@ -1220,6 +1250,17 @@ A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no
 `queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
 It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
 
+### Runner pool waits
+
+A pool is the set of online self-hosted runners, the repository's and its organisation's, that carry every `runs-on` label of a job; a GitHub-hosted label is no pool, and a job no online runner can take is `queued-no-runner`'s.
+The routed watch tells a pull request's owner when its job waits on a full pool (issue 3, rule 7), so a wait that is the pool's is not taken for a broken change, and nobody re-runs or pushes to restart it.
+The line is `ACTION runner-pool-wait pr:<n> <head>:<pool> <minutes> free:<free>/<total> job:<id>`, with the pool's labels, followed by a sentence that says the same in words.
+When the organisation's runners cannot be read (HTTP 403), the pool counts only the repository's runners and the line ends `org-runners:unreadable`, so its sentence says the pool may be larger.
+A job's limit is `notices.runnerPoolWaitMin` minutes (default 30; 0 turns the line off), or a pool's own limit in `notices.runnerPoolWaitMinByLabel` by one of its labels, the smallest that applies.
+It reads only the heads of open pull requests whose checks are pending and that the [pull request mover](#the-pull-request-mover-pr-moverts) first saw at least the smallest limit ago, at most three heads a pass: a head's unfinished runs and their jobs, and the runners once a job is past its limit, each reused for five minutes (`runner-pool-watch.json`).
+A failed read, or a damaged `pr-mover.json`, keeps the open lines rather than sending them again later.
+The three-hour task check-in names the same wait in its diagnosis ([the task runner](#the-task-runner-crewmill-recycle)).
+
 ### The pull request mover (`pr-mover.ts`)
 
 The routed watch job (`--only routed --notify`, with the review queue on) runs one pass over every open pull request of the project on each tick, so the factory owns each one's progress from draft to merged (issue 3).
@@ -1238,7 +1279,20 @@ With a Self-check complete for every gate the head needs, it asks the owed gates
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
 When only the `Head:` line is missing, on a Self-check that names no head, a head whose own change is this head's (the approval-carry rule), or a head since which only merges came (rule 1), it writes the line, once per head, and asks.
 Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
-An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head it reached the queue and is done; with none it is lost, and asked again as a failed request is, within the same three tries.
+An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head from every gate it asked, it reached the queue and is done; otherwise it is lost, and asked again as a failed request is, within the same three tries, while a gate already queued keeps its row.
+Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
+The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
+A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
+When that time passes with no push and a builder seat with no session (first or second) can take the linked issue, the factory hands the fix over: it tells the owner session at once to stop pushing to the branch, then records a recovery marked `handoff` and `takeover` from that exact owner, which releases the owner's claim on the issue.
+The task runner then starts that seat for the issue as for any recovery, with the verdict or the Self-check work in its prompt, and `crewmill-task adopt` moves the owner markers to it; a still-listed owner does not hold the issue, and a takeover from any other owner, or of another head, is refused.
+A refused hand-off tells the owner the pull request stays its own, and tells the lead.
+A gone owner's fix goes to a seat at once (the verdict's own recovery usually recorded it already).
+A live owner the task check-in found silent (woken and still silent after another reply wait, or closed or gone at the check-in; `silentSince` in `check-in-diagnosis.ts`, read once a pass) after its fix started is past its deadline already unless Paseo lists it in a turn now, so its fix is taken over at once in the same way, and its stop line says it stayed silent; a session drops off that list once it answers in its handover, is seen in a turn, or pushes.
+Before telling an owner to stop, the pass reads the pull request once: a head that moved, or a stale Self-check that lacks more or less than its head line, is left to a later pass (the Self-check's own body recheck still asks a fixed one), and a base other than the base goes to the lead as `refused`.
+The seat that takes a fix over gets its own `pr-deadline` at once, and when it lets that pass too, or when no seat takes a hand-off within the same wait, or when no seat is free at the owner's deadline, the lead gets `pr-unrouted` instead; a head is taken over at most once.
+A `CHANGES` verdict waits while another gate still reviews the same head, a round past the review policy's limit goes to the lead and never to a seat, and a pull request held by a decision is left alone.
+The lead's own pull request, and one on a branch no builder slot names, stay the [seat hand-off](#the-factory-hands-a-stalled-pull-request-to-a-seat)'s.
+The pass reads Paseo's listing at most once, and only when a fix is due or a build step 4 state needs its owner.
 
 Build step 4 acts on an approved head once its state has lasted its limit, counted from when a pass first saw the state on that head, so a push starts it again: 15 minutes for `approved-dirty` and for `approved-waiting`, or 10 and 5 for a pull request with the train-priority, queue priority or release-critical label.
 `approved-dirty` is an approved pull request whose only queue blocker is a conflict with the base; a `dequeued` label with no `queued` one counts it out of the queue whatever train the facts still name, so a conflict dequeue is one.
@@ -1249,7 +1303,7 @@ Once the base is merged, a clean merge carries the approvals; otherwise the revi
 `approved-waiting` acts on an approved draft with green checks, where each gate the head needs (at least one) gave its latest verdict as an approval of this very head, whose owner session is gone (closed, stopped, or no longer listed by Paseo) or is the roster's lead: the factory takes the owner's landing step and marks it ready, through the same GraphQL mutation auto-queue uses, after a fresh read finds it open, still a draft on this head of the project's own repository and not held.
 It leaves a draft whose owner is a live builder or that has no owner marker, one that needs no gate or holds only an approval carried from an earlier head (auto-queue holds the same for promoting a draft), one whose approval lists fold-in items still to push, one held by a recorded decision, a lead handoff or an open ask on its issues, and one not on a landing branch.
 For an approved draft whose checks the pass has not seen green, it reads them only when it would mark that draft ready and its head has settled.
-A failed mark is tried again after ten minutes, at most three times on a head.
+A failed mark is tried again after ten minutes, at most three times on a head, and so is a mark a stopped pass left unfinished on a pull request still a draft (one GitHub shows ready is done).
 The later build steps act on the other states.
 
 #### Stalled: the lead hears when the mover has nothing left to try
@@ -1260,13 +1314,14 @@ When a state the pass acted on has lasted twice its limit on the head, at least 
 No action is left:
 
 - on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
-- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks, other than a stale `Head:` line, and no ask is left to make again;
 - on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
-- on `approved-waiting` once the pass marked the draft ready, or its marks failed three times.
+- on `approved-waiting` once the pass marked the draft ready, or its marks failed or were lost three times.
 
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
-A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', and the pass has no action yet on `draft-red` or `changes`.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action yet on `draft-red`.
+A head with a step 3 deadline, hand-off or `pr-unrouted` line is not reported either.
 
 #### Measuring the mover
 
@@ -1587,12 +1642,19 @@ The runner sends one follow-up when all the declared issues and pull requests cl
 After three hours the recycle job sends a live task session one elapsed-time check-in and asks for a short status in the current section of its handover.
 The idle reminder takes priority when both are due, and the check-in waits during its reply window.
 The desk receives one `BLOCKED` notice with the slot, issue, elapsed time and status, or a missing-reply note after one recycle interval.
-The notice also says whether the session is in a turn, idle, closed or gone, and lists its open pull requests with their heads and when they last moved.
+A missing reply is diagnosed first (issue 3, rule 6): a session at rest (idle and loaded) is woken once with each of its open pull requests' state from `pr-mover.json`, how long it has been in that state, the step that state asks of its owner (red checks to fix, a CHANGES verdict to answer, a Self-check to complete, the base to merge, a landing step to take), and any runner pool wait of its jobs, and asked again for its reply.
+The desk hears of it only when it stays silent for another reply interval after the wake (`wokeAt` in the check-in's record in `task-costs.json`), whether the wake started a turn or not.
+A wake that could not be delivered is tried again on each pass, and after two reply intervals of failures the desk is told instead, with a note that the wake could not be delivered.
+A session in a turn, closed or gone is not woken.
+The heads' runs are read at most once before the wake and once after it, and not at all while the notice already waits in the task digest, so a retried delivery reads no more of GitHub; the wait each read found is kept on the record (`pools`) and counted to the time of a retried wake or line.
+A session that stays silent after its wake, or is closed or gone when the notice goes, is recorded silent (`silentAt`; `silentSessions` and `silentSince` in `check-in-diagnosis.ts`), so the seat routing can treat it as no live owner and hand its pull request on; a session in a turn is at work and is not.
+Silence ends on a sign of life, read from local facts on every pass: the session's own answer in its handover, a turn, or a push to a head the notice recorded.
+The notice also says whether the session is in a turn, idle (and when it was woken), closed or gone, and lists its open pull requests with their heads, each one's mover state and its age, a job of its head that has waited past its pool's limit while every runner of the pool is busy (`waiting 43 min on runner pool self-hosted,ci-light: 0 of 2 runners free`, [runner pool waits](#runner-pool-waits)), and when they last moved.
 A missing reply does not reach the desk while the session's work moves: a head pushed since the check-in, or a review, check, queue or landing change on its pull request, holds the notice until an hour passes with neither, since a stale handover is not a blocked builder.
 A final review of a current head that the review runner gave up on after the check-in counts as such a change, since the factory then tells the builder to ask again.
 Nor does it reach the desk while the factory or CI holds the work: one of the session's pull requests is in the merge queue, has its checks queued or running on its current head, or has a final review of that head queued or running.
 A factory pull request that conflicts with its base waits on nothing, since GitHub runs no checks on it.
-Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting` or `queued-no-runner`), not as a blocked builder.
+Such a wait holds the notice however long it lasts: a wait past its own limit is reported by that wait's own notice (for example `approved-waiting`, `queued-no-runner` or the owner's `runner-pool-wait`), not as a blocked builder.
 A review that stays queued holds the notice too, and its own [queued-review notice](#a-review-that-stays-queued) tells the lead once it has waited `notices.reviewQueuedMin` minutes, with why it waits.
 The builder's own `blocked` answer reaches the desk at once.
 The desk reads the handover for the builder's reason.

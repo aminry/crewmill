@@ -17,8 +17,13 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { INCIDENT_KIND, OWNER_STEP } from './actions-budget.ts';
 import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
+import {
+  DEADLINE_LINE,
+  STALLED_LINE,
+  UNROUTED_LINE,
+  type LeadReason,
+} from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
-import { STALLED_LINE } from './pr-mover-lines.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -313,8 +318,29 @@ const UNTIL_TOLD = new Set([
 ]);
 const CHECKS =
   /^ACTION checks-(?:not-requested|missing) pr:([1-9]\d{0,9}) ([0-9a-f]{40}) (\d+)$/;
+const POOL_WAIT =
+  /^ACTION runner-pool-wait pr:([1-9]\d{0,9}) ([0-9a-f]{40}):(\S+) (\d+) free:(\d+)\/(\d+) job:(\d+)( org-runners:unreadable)?$/;
 const SELF_CHECK =
   /^ACTION review-self-check pr:([1-9]\d{0,9}) (g5|g6):([0-9a-f]{40}) ([a-z0-9,-]+)$/;
+/** What a routed fix is for, in a `pr-deadline` or `pr-unrouted` hint. */
+const fixText = (cause: string, number: string, head: string) =>
+  cause === 'self-check'
+    ? `the Self-check of #${number} names another head than ${head.slice(0, 9)}`
+    : `${cause.toUpperCase()} asked for changes on #${number} at ${head.slice(0, 9)} and no fix is pushed`;
+const UNROUTED_HINT: Readonly<Record<LeadReason, string>> = {
+  'no-seat':
+    'its owner let the deadline pass and no builder seat is free to take it: fix it, free a seat, or hold it',
+  'not-taken':
+    'it was handed to a builder seat and no seat took it in time: free a seat, fix it, or hold it',
+  missed:
+    'the seat that took it over let its own deadline pass too: decide who fixes it, or hold it',
+  refused:
+    'the factory could not hand it to a seat (its owner markers, a decision, its owner or the session list changed): fix its markers, fix it, or hold it',
+  'round-limit':
+    'its review round limit is spent, so no seat gets it: decide whether a further round is allowed (crewmill review --extra-round) or hold it',
+  'no-issue':
+    'it links no open issue of a builder area, so no seat can take it: link one, fix it, or close it',
+};
 const MERGE_BASE =
   /^ACTION merge-base pr:([1-9]\d{0,9}) ([0-9a-f]{40}):([\w./,-]*) (\d+)$/;
 const LINE = /^(?:ACTION|INCIDENT|DECISION) ([a-z][a-z-]*) (\S+) (\S+) (\S+)/;
@@ -379,6 +405,17 @@ function addressees(
       {
         role: 'lead',
         hint: `https://github.com/${PRODUCT.repo}/pull/${number} has been ${state} for ${minutes} min at ${head!.slice(0, 9)}, and the factory has no action left on it (tried ${tried!.split(',').join(', ')}): hand it to a seat, rule on it, or hold it.`,
+      },
+    ];
+  }
+  if (to === 'lead' && kind === 'pr-unrouted') {
+    const parsed = UNROUTED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, reason] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `${fixText(cause!, number!, head!)}; ${UNROUTED_HINT[reason as LeadReason]}.`,
       },
     ];
   }
@@ -481,6 +518,14 @@ function addressees(
         : `required checks missing on head ${head!.slice(0, 9)} of #${number}, ${minutes} min after its checks were requested: a stall, not a wait. Rerun a cancelled cheap-stage job; for a requested check that was skipped or never created, run crewmill-task request-checks pr:${number} again.`;
     return owners.filter(live).map((role) => ({ role, hint }));
   }
+  if (kind === 'runner-pool-wait') {
+    const parsed = POOL_WAIT.exec(line);
+    if (!parsed) return [];
+    const [, number, head, pool, minutes, free, total, job, orgUnreadable] =
+      parsed;
+    const hint = `#${number}'s CI job ${job} at ${head!.slice(0, 9)} has waited ${minutes} min for a runner of the shared pool ${pool}: ${free} of ${total} runner${total === '1' ? '' : 's'} free${orgUnreadable ? " (the organisation's runners could not be read)" : ''}. The wait is the pool's, not your change's: do not re-run or push to restart it; keep working, and the checks start when a runner frees.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
+  }
   if (kind === 'review-self-check') {
     const parsed = SELF_CHECK.exec(line);
     if (!parsed) return [];
@@ -491,6 +536,17 @@ function addressees(
     return live_.length
       ? live_.map((role) => ({ role, hint }))
       : [{ ...noOwner, hint }];
+  }
+  if (kind === 'pr-deadline') {
+    const parsed = DEADLINE_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, cause, head, due] = parsed;
+    const step =
+      cause === 'self-check'
+        ? `run crewmill review '${PRODUCT.repo}#${number}' --checklist, update the Self-check for its head, then ask with --head ${head}`
+        : 'push the fix';
+    const hint = `${fixText(cause!, number!, head!)}: ${step} by ${due!.slice(11, 16)} UTC, or the factory hands it to another builder seat.`;
+    return owners.filter(live).map((role) => ({ role, hint }));
   }
   if (kind === 'merge-base') {
     const parsed = MERGE_BASE.exec(line);

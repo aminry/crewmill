@@ -77,6 +77,7 @@ import {
   STARTS_PER_TICK,
   type CostBook,
 } from '../task-runner.ts';
+import { silentSessions } from '../check-in-diagnosis.ts';
 import { checkoutGit } from '../project-bootstrap.ts';
 import { fixtureGit } from './project-fixture.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -2536,6 +2537,83 @@ describe('the task runner starts a session', () => {
         'Fix every finding in that comment, push, then ask the re-review',
       );
     });
+
+    test.each([true, false])(
+      "a takeover of a live builder's product pull request starts another seat for its issue while the owner stays listed: %s",
+      (takeover) => {
+        const recovery = {
+          repo: PRODUCT.repo,
+          number: 4011,
+          head: HEAD,
+          owner: OLD,
+          notice: { kind: 'changes', reviewer: 'G5', comment: 1234 },
+          handoff: true,
+          ...(takeover ? { takeover: true } : {}),
+        };
+        const t = setup({
+          events: [
+            ready(4099, { pr_recovery: recovery }),
+            {
+              subject: 'pr:4011',
+              state: 'review',
+              by: 'collector:github',
+              ts: NOW,
+              sha: HEAD,
+              fields: {
+                refs: ['issue:4099'],
+                branch: 'backend-b/issue-4099-x',
+                owner: OLD,
+                owner_role: 'backend-b',
+                labels: [],
+                pr_recovery: recovery,
+              },
+            },
+          ],
+          pulls: [
+            {
+              number: 4011,
+              branch: 'backend-b/issue-4099-x',
+              owner: OLD,
+              ownerRole: 'backend-b',
+              body: [
+                `<!-- factory-owner: ${OLD} -->`,
+                '<!-- factory-owner-role: backend-b -->',
+                `<!-- factory-owner-project: ${projectMarkerValue(PROJECT.team)} -->`,
+                'Refs: issue 4099',
+              ].join('\n'),
+            },
+          ],
+          // The owner, told to stop, is still listed with its task label.
+          sessions: [
+            {
+              id: OLD,
+              role: 'backend-b',
+              status: 'idle',
+              task: '4099',
+              created: '2026-12-10T09:52:00Z',
+              updated: NOW,
+            },
+          ],
+          rows: { 'backend-b': OLD },
+          unseen: true,
+          startsPerTick: 1,
+        });
+        appendLines(t.deps.paths, t.lines);
+        recycle(t.deps, t.state);
+        if (!takeover) {
+          expect(runs(t.calls), text(t.out)).toEqual([]);
+          return;
+        }
+        expect(runs(t.calls), text(t.out)).toHaveLength(1);
+        expect(runs(t.calls)[0]).toContain(
+          `${PRODUCT.labels.taskSession}=4099`,
+        );
+        expect(runs(t.calls)[0]).not.toContain('role=backend-b');
+        expect(startPrompt(t)).toContain(
+          'First run `crewmill-task adopt pr:4011`',
+        );
+      },
+    );
 
     test('a stopped predecessor with a superseded factory PR head drops the stale recovery without archiving or starting', () => {
       const recovery = {
@@ -9951,18 +10029,380 @@ describe('the soft cost limit', () => {
     );
 
     test.each([
-      ['idle', 'Session idle. Pull requests: #4007'],
+      // An idle session is woken first (rule 6), and relayed only when it
+      // stays silent for another reply wait.
+      [
+        'idle',
+        'Session idle, woken 10m ago with no answer. Pull requests: #4007',
+      ],
       ['running', 'Session in a turn. Pull requests: #4007'],
     ] as const)(
       'the relay names a %s session and its pull requests',
       (status, says) => {
-        const { at, desk, live } = moving();
+        const { t, at, desk, live } = moving();
         at(NOW);
         live.status = status;
         at('2026-12-10T10:10:00Z');
+        at('2026-12-10T10:20:00Z');
+        expect(desk()).toHaveLength(1);
         expect(desk()[0]).toContain(says);
+        // A session in a turn is at work, so it is no silent owner.
+        expect(silentSessions(t.home).has(OLD)).toBe(status === 'idle');
       },
     );
+
+    // Rule 6 (issue 3): the mover's record of the head (pr-mover.json, the
+    // watch tick's), and the head's CI as GitHub lists it.
+    const moverAt = (home: string, state: string, since: string) =>
+      writeFileSync(
+        join(home, 'pr-mover.json'),
+        JSON.stringify({
+          v: 1,
+          prs: {
+            4007: {
+              head,
+              headSince: '2026-12-10T08:00:00.000Z',
+              state,
+              since,
+              owner: OLD,
+              actions: [],
+            },
+          },
+          passes: [],
+          hours: {},
+        }),
+      );
+    /** One run of the head whose job has waited since `queuedAt`, on a pool whose runners are `busy`. */
+    const runnersBusy = (
+      t: ReturnType<typeof moving>['t'],
+      queuedAt: string,
+      busy: boolean[],
+    ) => {
+      const run = t.deps.run;
+      const ok = (value: unknown): RunResult => ({
+        code: 0,
+        stdout: JSON.stringify(value),
+        stderr: '',
+      });
+      const labels = ['self-hosted', 'shop-fleet-light'];
+      const reads: string[] = [];
+      t.deps.run = (command, args, options) => {
+        const path = command === 'gh' && args[0] === 'api' ? args[1] : '';
+        if (path?.includes('/actions/')) reads.push(path);
+        if (
+          path ===
+          `repos/${PRODUCT_REPO}/actions/runs?head_sha=${head}&per_page=100`
+        )
+          return ok({
+            total_count: 1,
+            workflow_runs: [
+              { id: 7001, head_sha: head, status: 'in_progress' },
+            ],
+          });
+        if (
+          path ===
+          `repos/${PRODUCT_REPO}/actions/runs/7001/jobs?filter=latest&per_page=100`
+        )
+          return ok({
+            total_count: 1,
+            jobs: [
+              {
+                id: 9002,
+                name: 'checks-web',
+                status: 'queued',
+                created_at: queuedAt,
+                runner_id: null,
+                runner_name: null,
+                labels,
+              },
+            ],
+          });
+        if (path === `repos/${PRODUCT_REPO}/actions/runners?per_page=100`)
+          return ok({
+            total_count: busy.length,
+            runners: busy.map((one, i) => ({
+              id: i + 1,
+              status: 'online',
+              busy: one,
+              labels: labels.map((name) => ({ name })),
+            })),
+          });
+        if (path?.startsWith('orgs/'))
+          return { code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' };
+        return run(command, args, options);
+      };
+      /** How many times the head's runs were listed. */
+      return () =>
+        reads.filter((one) => one.includes('/actions/runs?head_sha=')).length;
+    };
+    const toSession = (t: ReturnType<typeof moving>['t']) =>
+      sends(t.calls)
+        .filter((call) => call[2] === OLD)
+        .map((call) => call[3]!);
+
+    test("an idle session that has not answered is woken once with its pull request's state, and the desk hears only if it stays silent (rule 6)", () => {
+      const { t, at, desk, live } = moving();
+      moverAt(t.home, 'draft-red', '2026-12-10T09:17:00.000Z');
+      live.status = 'idle';
+      at(NOW);
+      expect(toSession(t)).toHaveLength(1);
+      at('2026-12-10T10:10:00Z');
+      expect(desk()).toEqual([]);
+      expect(toSession(t)).toHaveLength(2);
+      expect(toSession(t)[1]).toBe(
+        `CHECK-IN: your elapsed-time check-in on issue 4099 has no answer in your handover yet. #4007 (draft, head d69d133, draft-red for 53m): its checks are red on this head: fix them and push. In the current section of your handover, add one line starting TASK BACKSTOP ${OLD} followed by "done soon", "blocked: <what>", or "needs more time: <why>", then keep working.`,
+      );
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBe(
+        '2026-12-10T10:10:00.000Z',
+      );
+      // Once per check-in, and the desk waits a reply wait after the wake.
+      at('2026-12-10T10:15:00Z');
+      expect(toSession(t)).toHaveLength(2);
+      expect(desk()).toEqual([]);
+      expect(silentSessions(t.home)).toEqual(new Set());
+      at('2026-12-10T10:20:00Z');
+      // Silent after its wake: no live owner for the seat routing.
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      expect(kept(t.home).backstops?.[OLD]?.silentAt).toBe(
+        '2026-12-10T10:20:00.000Z',
+      );
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 20m. Status: no handover reply yet. Session idle, woken 10m ago with no answer. Pull requests: #4007 (draft, head d69d133, draft-red for 1h 3m); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+      at('2026-12-10T10:30:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(toSession(t)).toHaveLength(2);
+    });
+
+    test('a session that answers after the wake is not relayed as silent (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(toSession(t)[1]).toContain(
+        '#4007 (draft, head d69d133). In the current section',
+      );
+      writeFileSync(
+        join(t.program, 'handover', 'backend-a.md'),
+        `# Current\nTASK BACKSTOP ${OLD} done soon\n## History\n`,
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]?.deskAt).toBe(
+        '2026-12-10T10:20:00.000Z',
+      );
+      expect(silentSessions(t.home)).toEqual(new Set());
+    });
+
+    test('a wake that is not delivered is tried again on the next pass (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      const run = t.deps.run;
+      let refused = 0;
+      t.deps.run = (command, args, options) =>
+        command === 'paseo' &&
+        args[0] === 'send' &&
+        args[1] === OLD &&
+        args.some((arg) => arg.startsWith('CHECK-IN:')) &&
+        refused++ === 0
+          ? { code: 1, stdout: '', stderr: 'temporarily unavailable' }
+          : run(command, args, options);
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeUndefined();
+      at('2026-12-10T10:12:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBe(
+        '2026-12-10T10:12:00.000Z',
+      );
+      expect(desk()).toEqual([]);
+    });
+
+    test("the relay names a head's job waiting on a full runner pool, with the pool's free runners (rule 6)", () => {
+      const { t, at, desk, live } = moving();
+      moverAt(t.home, 'working', '2026-12-10T09:00:00.000Z');
+      runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
+      at(NOW);
+      // A closed session cannot answer: it is relayed without a wake, and
+      // is no live owner for the seat routing.
+      live.status = 'closed';
+      at('2026-12-10T10:10:00Z');
+      expect(toSession(t)).toHaveLength(1);
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 10m. Status: no handover reply yet. Session closed. Pull requests: #4007 (draft, head d69d133, working for 1h 10m, waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+    });
+
+    test('a pool with a free runner, or a job under its limit, is no wait in the relay (rule 6)', () => {
+      for (const [queuedAt, busy] of [
+        ['2026-12-10T09:27:00Z', [true, false]],
+        ['2026-12-10T09:50:00Z', [true, true]],
+      ] as const) {
+        const { t, at, desk, live } = moving();
+        runnersBusy(t, queuedAt, [...busy]);
+        at(NOW);
+        live.status = 'closed';
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toHaveLength(1);
+        expect(desk()[0]).toContain(
+          'Pull requests: #4007 (draft, head d69d133);',
+        );
+      }
+    });
+
+    test('a wake that is never delivered gives way to the desk after two reply waits, and every try keeps the pool wait (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      const listed = runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
+      live.status = 'idle';
+      at(NOW);
+      const run = t.deps.run;
+      const tried: string[] = [];
+      t.deps.run = (command, args, options) => {
+        const wake = args.find((arg) => arg.startsWith('CHECK-IN:'));
+        if (command === 'paseo' && args[0] === 'send' && wake) {
+          tried.push(wake);
+          return { code: 1, stdout: '', stderr: 'temporarily unavailable' };
+        }
+        return run(command, args, options);
+      };
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wakeTriedAt).toBe(
+        '2026-12-10T10:10:00.000Z',
+      );
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toEqual([]);
+      // The retried wake still names the wait, read only once.
+      expect(tried).toHaveLength(2);
+      expect(tried[0]).toContain(
+        "waiting 43 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free, which is the pool's wait, not yours.",
+      );
+      expect(tried[1]).toContain(
+        "waiting 53 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free, which is the pool's wait, not yours.",
+      );
+      expect(listed()).toBe(1);
+      at('2026-12-10T10:30:00Z');
+      expect(desk()).toEqual([
+        'BLOCKED: backend-a on issue 4099 has run for 3h 30m. Status: no handover reply yet. Session idle, and a wake could not be delivered. Pull requests: #4007 (draft, head d69d133, waiting 63 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free); no push, review, check or queue change seen since the check-in. See handover/backend-a.md.',
+      ]);
+      expect(listed()).toBe(1);
+      expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+      at('2026-12-10T10:40:00Z');
+      expect(desk()).toHaveLength(1);
+    });
+
+    test('a woken session in a turn still has its reply wait before the desk hears (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      at('2026-12-10T10:10:00Z');
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeDefined();
+      // The wake started a turn, and a pass comes early.
+      live.status = 'running';
+      at('2026-12-10T10:15:00Z');
+      expect(desk()).toEqual([]);
+      at('2026-12-10T10:20:00Z');
+      expect(desk()).toHaveLength(1);
+      expect(desk()[0]).toContain(
+        'Session in a turn, woken 10m ago with no answer.',
+      );
+      // At work, so not silent.
+      expect(silentSessions(t.home)).toEqual(new Set());
+    });
+
+    test("the heads' runs are read once before the wake and once after it, and not again for a queued or retried line (rule 6)", () => {
+      for (const digest of [0, 60]) {
+        const { t, at, live } = moving();
+        t.deps.notices = { taskDigestMinutes: digest };
+        const listed = runnersBusy(t, '2026-12-10T09:27:00Z', [true, true]);
+        live.status = 'idle';
+        at(NOW);
+        const run = t.deps.run;
+        // The desk cannot be reached, so each pass tries the line again.
+        const tries: string[] = [];
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'send' && args[1] === LEAD) {
+            tries.push(args.join(' '));
+            return { code: 1, stdout: '', stderr: 'temporarily unavailable' };
+          }
+          return run(command, args, options);
+        };
+        at('2026-12-10T10:10:00Z');
+        expect(listed()).toBe(1);
+        for (const time of ['10:20', '10:30', '10:40', '10:50'])
+          at(`2026-12-10T${time}:00Z`);
+        expect(listed()).toBe(2);
+        // A retried line keeps the wait its read found, counted to its time.
+        if (digest === 0) {
+          expect(tries.length).toBeGreaterThan(1);
+          expect(tries.at(-1)).toContain(
+            'waiting 83 min on runner pool self-hosted,shop-fleet-light: 0 of 2 runners free',
+          );
+        }
+        expect(kept(t.home).backstops?.[OLD]?.pools).toEqual({
+          [`${PRODUCT_REPO}#4007`]: {
+            head,
+            since: '2026-12-10T09:27:00.000Z',
+            labels: ['self-hosted', 'shop-fleet-light'],
+            total: 2,
+            free: 0,
+          },
+        });
+      }
+    });
+
+    test('a session marked silent is no longer silent once it answers, works or pushes (rule 6)', () => {
+      const signs: [
+        string,
+        (
+          t: ReturnType<typeof moving>['t'],
+          live: ReturnType<typeof moving>['live'],
+        ) => void,
+      ][] = [
+        [
+          'answers',
+          (t) =>
+            writeFileSync(
+              join(t.program, 'handover', 'backend-a.md'),
+              `# Current\nTASK BACKSTOP ${OLD} needs more time: a long run\n## History\n`,
+            ),
+        ],
+        ['works', (_, live) => (live.status = 'running')],
+        [
+          'pushes',
+          (t) => {
+            t.state.subjects['pr:4007']!.sha = newer;
+          },
+        ],
+      ];
+      for (const [, sign] of signs) {
+        const { t, at, desk, live } = moving(onHead({}));
+        at(NOW);
+        live.status = 'closed';
+        at('2026-12-10T10:10:00Z');
+        expect(desk()).toHaveLength(1);
+        expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+        at('2026-12-10T10:20:00Z');
+        expect(silentSessions(t.home)).toEqual(new Set([OLD]));
+        sign(t, live);
+        at('2026-12-10T10:30:00Z');
+        expect(silentSessions(t.home)).toEqual(new Set());
+        expect(desk()).toHaveLength(1);
+      }
+    });
+
+    test('a dry run says the wake it would send and sends and records nothing (rule 6)', () => {
+      const { t, at, desk, live } = moving();
+      live.status = 'idle';
+      at(NOW);
+      t.deps.mode = 'dry';
+      at('2026-12-10T10:10:00Z');
+      expect(text(t.out)).toContain(
+        'DRY: would wake backend-a on issue 4099: CHECK-IN: your elapsed-time check-in on issue 4099 has no answer in your handover yet. #4007 (draft, head d69d133).',
+      );
+      expect(toSession(t)).toHaveLength(1);
+      expect(desk()).toEqual([]);
+      expect(kept(t.home).backstops?.[OLD]?.wokeAt).toBeUndefined();
+    });
 
     test('the relay says when the pull requests could not be read', () => {
       const { at, desk, live } = moving();
@@ -11110,6 +11550,8 @@ describe('the soft cost limit', () => {
           id: OLD,
           role: 'backend-a',
           task: '4099',
+          // In a turn: an idle one is woken before the desk hears (rule 6).
+          status: 'running',
           created: '2026-12-10T06:00:00Z',
         },
       ],
@@ -11134,6 +11576,8 @@ describe('the soft cost limit', () => {
           id: OLD,
           role: 'backend-a',
           task: '4099',
+          // In a turn: an idle one is woken before the desk hears (rule 6).
+          status: 'running',
           created: '2026-12-10T06:00:00Z',
         },
       ],

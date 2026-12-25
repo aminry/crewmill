@@ -95,6 +95,24 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 1440
+        },
+        "runnerPoolWaitMin": {
+          "description": "Minutes a pull request's CI job may wait for a runner of a full self-hosted pool before its owner is told (0: never).",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1440
+        },
+        "runnerPoolWaitMinByLabel": {
+          "description": "A pool's own wait limit in minutes, by one of its runner labels; the smallest that applies to a job wins (0: never).",
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1440
+          }
         }
       }
     },

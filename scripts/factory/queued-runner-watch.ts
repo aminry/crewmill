@@ -68,7 +68,7 @@ interface QueuedJob {
   labels?: unknown;
 }
 
-interface CachedQueuedJob {
+export interface CachedQueuedJob {
   id: number;
   name: string | null;
   createdAt: string | null;
@@ -156,7 +156,7 @@ function ghJson<T>(run: Runner, path: string): GhResult<T> {
   }
 }
 
-function readPaged<Item>(
+export function readPaged<Item>(
   run: Runner,
   endpoint: string,
   options: {
@@ -269,7 +269,7 @@ function normalizeQueuedJobs(jobs: readonly QueuedJob[]): CachedQueuedJob[] {
   return queued;
 }
 
-function readLatestJobs(
+export function readLatestJobs(
   run: Runner,
   repo: string,
   runId: number,

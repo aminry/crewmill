@@ -37,6 +37,8 @@ export default {
       await import('../fleet-readiness-watch.ts');
     const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
       await import('../queued-runner-watch.ts');
+    const { RUNNER_POOL_WAIT_KIND, runnerPoolWatch } =
+      await import('../runner-pools.ts');
     const { REVIEW_QUEUED_KIND } = await import('../review-queued.ts');
     const { reviewQueuedWatch } = await import('../review-dispatch.ts');
     const { sessionOwner, tellLiveBuilder, tellLiveSession } =
@@ -96,9 +98,12 @@ export default {
       requestReview,
       reviewsEnabled,
     } = await import('../review-request.ts');
-    const { prMoverPass } = await import('../pr-mover.ts');
     const { recordLeadMessage } = await import('../lead-messages.ts');
+    const { prMoverPass, readMoverFile } = await import('../pr-mover.ts');
+    const { recoverPull } = await import('../pr-recovery.ts');
+    const { silentSince } = await import('../check-in-diagnosis.ts');
     const { listedSessions } = await import('../task-adopt.ts');
+    const { sendToRole } = await import('../send.ts');
     const { deliveredResult } = await import('../pr-check-notices.ts');
     const { readyPulls } = await import('../ready-pulls.ts');
     const { current } = await import('../state.ts');
@@ -383,6 +388,43 @@ export default {
       lines.push(...queued.lines);
       if (queued.incomplete) preserveKinds.add(QUEUED_NO_RUNNER_KIND);
     }
+    // A pull request's job waiting on a full shared runner pool past the
+    // pool's limit: a capacity line for its owner (runner-pools.ts). Only
+    // heads the mover has seen long enough are read.
+    if (
+      !watchJobOnly &&
+      (all || rest.includes('--push')) &&
+      (!onlySet || onlySet.has(RUNNER_POOL_WAIT_KIND))
+    ) {
+      try {
+        const { file: mover, damaged } = readMoverFile(paths);
+        // A damaged file has no heads to read: keep the open lines.
+        if (damaged) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+        const pools = runnerPoolWatch({
+          run: realRunner,
+          repo: PRODUCT.repo,
+          state,
+          now,
+          limits: {
+            defaultMin: NOTICE_SETTINGS.runnerPoolWaitMin,
+            byLabel: NOTICE_SETTINGS.runnerPoolWaitMinByLabel,
+          },
+          headSince: (number, head) =>
+            mover.prs[number]?.head === head
+              ? mover.prs[number]!.headSince
+              : undefined,
+          root: notify ? paths.root : undefined,
+        });
+        lines.push(...pools.lines);
+        if (pools.incomplete) preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+      } catch (error) {
+        // The other probes go on; open capacity lines are kept.
+        preserveKinds.add(RUNNER_POOL_WAIT_KIND);
+        process.stderr.write(
+          `The runner pool probe failed: ${String(error).split('\n')[0]}\n`,
+        );
+      }
+    }
     // Final reviews queued past the project's notice threshold, from the
     // review queue and its last dispatch pass: no GitHub call. Only the
     // routed job's pass keeps the readings it settles across passes.
@@ -530,6 +572,33 @@ export default {
           (text) => process.stderr.write(text),
           readyPulls(realRunner, paths.root),
         );
+      // Build step 3 of the mover routes a fix to a seat: it reads Paseo
+      // only when a fix is due, and records a hand-off as the recovery
+      // passes do.
+      const moverRoute = () => {
+        const roster = readRoster();
+        const out = (line: string) =>
+          process.stdout.write(`${new Date().toISOString()} ${line}\n`);
+        return {
+          recover: recoverPull(
+            paths,
+            realRunner,
+            () => new Date(),
+            (message: string) =>
+              sendToRole(
+                { run: realRunner, roster, env: process.env, out },
+                'lead',
+                message,
+              ).code === 0,
+          ),
+          // Into the owner's running turn: it must stop before it pushes.
+          tellOwner: (session: string, message: string) =>
+            tellLiveBuilder(realRunner, roster, session, message, 'steer') ===
+            true,
+          // The sessions the check-in found silent, and when.
+          silent: () => silentSince(paths.root),
+        };
+      };
       // The pull request mover (pr-mover.ts): the routed job's, once a tick.
       if (queuesReviews && !watchJobOnly && only === 'routed')
         try {
@@ -568,6 +637,7 @@ export default {
                 ),
               out: (line) =>
                 process.stdout.write(`${new Date().toISOString()} ${line}\n`),
+              route: moverRoute(),
             }),
           );
         } catch (error) {

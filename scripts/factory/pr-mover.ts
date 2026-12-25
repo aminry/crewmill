@@ -16,6 +16,15 @@
 // A ready (non-draft) pull request's review is still the review-ready pass's
 // (review-request.ts); this pass records its state and does not act on it.
 //
+// Build step 3 routes a fix that waits on its owner, on a draft or a ready
+// pull request: a CHANGES verdict on the head, or rule 1's stale head. A
+// live owner gets a deadline once its time is up; when the deadline passes
+// an idle builder seat takes the fix from it (rule 3: the owner hears to stop
+// before the hand-off is recorded), or the lead hears when none is idle. A
+// gone owner's fix goes to a seat at once (`routeFix` below). A live owner
+// the check-in found silent (`RouteDeps.silent`, check-in-diagnosis.ts)
+// counts as past its deadline.
+//
 // Build step 4 acts on an approved pull request once its state outlives its
 // limit (STATE_LIMIT_MIN), with the head unmoved:
 //   approved-dirty    approved and conflicting with the base, a conflict
@@ -46,24 +55,43 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { checksWait } from './check-request.ts';
+import { builderBranch, slotCanTake } from './claims.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { LockBusyError, withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { inspectDraftMerge } from './pr-conflict-paths.ts';
-import { STALLED_LINE } from './pr-mover-lines.ts';
 import { retryable, stalledLine } from './pr-mover-stalled.ts';
-import { sessionGone } from './pr-recovery-state.ts';
+import type { RecoverPull } from './pr-recovery.ts';
+import {
+  handoffBranch,
+  pullRecovery,
+  sessionGone,
+  type RecoveryNotice,
+} from './pr-recovery-state.ts';
+import {
+  DEADLINE_LINE,
+  FIX_CAUSES,
+  LEAD_REASONS,
+  STALLED_LINE,
+  UNROUTED_LINE,
+  type FixCause,
+  type LeadReason,
+} from './pr-mover-lines.ts';
 import { priorityPull } from './priority-labels.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import {
   CHECK_REQUEST,
   isLandingBase,
+  pairedRole,
   PRODUCT,
   PRODUCT_REPO,
+  PROJECT,
   REVIEW_POLICY,
+  SEATS,
   sharedRepository,
 } from './project.ts';
+import { sessionVerdicts, spentRereview } from './review-cap.ts';
 import {
   isHeadLineItem,
   selfCheckMissing,
@@ -88,8 +116,10 @@ import {
   type ReadyPulls,
   type ReviewActivity,
   type Reviewer,
+  type ReviewRequest,
 } from './review-request.ts';
 import { json, type Runner } from './runner.ts';
+import { HANDOFF_WAIT_MS } from './seat-handoff.ts';
 import { writePrivate } from './seat-state.ts';
 import { pullHeldByDecision } from './task-idle.ts';
 import { issuesNamedBy } from './task-runner.ts';
@@ -119,6 +149,8 @@ export const BODY_RECHECK_MS = 10 * 60_000;
 export const ASK_RETRY_MS = 10 * 60_000;
 /** ... at most this many times on one head. */
 export const ASK_ATTEMPTS = 3;
+/** A stale head's owner, told once, has this long before its fix is routed (rule 1). */
+export const STALE_WAIT_MS = 10 * 60_000;
 /** At most this many pull requests are read from GitHub in one pass. */
 export const MOVER_READS = 10;
 /**
@@ -156,16 +188,27 @@ const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
 const DONE = new Set(['landed', 'closed']);
 
 export type ActionKind =
-  'ask' | 'head-line' | 'tell' | 'merge-base' | 'ready' | 'stalled';
+  | 'ask'
+  | 'head-line'
+  | 'tell'
+  | 'merge-base'
+  | 'ready'
+  | 'deadline'
+  | 'handoff'
+  | 'lead'
+  | 'stalled';
 export const ACTION_KINDS: readonly ActionKind[] = [
   'ask',
   'head-line',
   'tell',
   'merge-base',
   'ready',
+  'deadline',
+  'handoff',
+  'lead',
   'stalled',
 ];
-/** `lost`: an ask a stopped pass left with no result and no review row. */
+/** `lost`: an ask or ready mark a stopped pass left with no result and no effect. */
 export type ActionResult = 'done' | 'refused' | 'error' | 'none-owed' | 'lost';
 const ACTION_RESULTS: readonly ActionResult[] = [
   'done',
@@ -190,12 +233,28 @@ export interface MoverAction {
   lines?: string[];
   /** The state a `stalled` report was for. */
   state?: MoverState;
+  /** A routing action's cause (`deadline`, `handoff`, `lead`). */
+  cause?: FixCause;
+  /** The owner session a `deadline` was given to, or a `handoff` taken from. */
+  owner?: string;
+  /** When a `deadline` ends. */
+  due?: string;
+  /** Why a `lead` action went to the lead. */
+  reason?: LeadReason;
+  /**
+   * A `tell` whose only gap is the head line, on a Self-check that names
+   * another head (a sha, or null for none) the factory may not replace:
+   * rule 1's stale head, which build step 3 routes.
+   */
+  stated?: string | null;
 }
 
 export interface MoverRecord {
   head: string;
   /** When a pass first saw this head: the clock a new head resets. */
   headSince: string;
+  /** When the owner of the next step last changed on this head. */
+  ownerSince?: string;
   state: MoverState;
   /** When the pull request entered its state on this head. */
   since: string;
@@ -251,13 +310,32 @@ const gateList = (value: unknown): Reviewer[] | undefined =>
 
 function readAction(raw: unknown): MoverAction | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
-  const { kind, at, result, gates, lines, state } = raw as Record<
-    string,
-    unknown
-  >;
+  const entry = raw as Record<string, unknown>;
+  const { kind, at, result, gates, lines, state } = entry;
   if (!ACTION_KINDS.includes(kind as ActionKind) || !isoTime(at))
     return undefined;
   const action: MoverAction = { kind: kind as ActionKind, at };
+  if (FIX_CAUSES.includes(entry.cause as FixCause))
+    action.cause = entry.cause as FixCause;
+  if (typeof entry.owner === 'string' && SESSION.test(entry.owner))
+    action.owner = entry.owner;
+  if (isoTime(entry.due)) action.due = entry.due;
+  if (LEAD_REASONS.includes(entry.reason as LeadReason))
+    action.reason = entry.reason as LeadReason;
+  if (
+    entry.stated === null ||
+    (typeof entry.stated === 'string' && SHA.test(entry.stated))
+  )
+    action.stated = entry.stated;
+  // A routing action names what it is for, and a deadline or hand-off whom.
+  if (
+    (kind === 'deadline' || kind === 'handoff' || kind === 'lead') &&
+    (!action.cause ||
+      (kind === 'deadline' && !action.owner) ||
+      (kind === 'deadline' && !action.due) ||
+      (kind === 'lead' && !action.reason))
+  )
+    return undefined;
   if (ACTION_RESULTS.includes(result as ActionResult))
     action.result = result as ActionResult;
   const listed = gateList(gates);
@@ -267,15 +345,18 @@ function readAction(raw: unknown): MoverAction | undefined {
     if (!MOVER_STATES.includes(state as MoverState)) return undefined;
     action.state = state as MoverState;
   }
-  const pattern =
-    kind === 'stalled'
-      ? STALLED_LINE
-      : kind === 'merge-base'
-        ? MERGE_BASE_LINE
-        : SELF_CHECK_LINE;
   if (
     Array.isArray(lines) &&
-    lines.every((line) => typeof line === 'string' && pattern.test(line))
+    lines.every(
+      (line) =>
+        typeof line === 'string' &&
+        (kind === 'stalled'
+          ? [STALLED_LINE]
+          : kind === 'merge-base'
+            ? [MERGE_BASE_LINE]
+            : MOVER_LINES
+        ).some((pattern) => pattern.test(line)),
+    )
   )
     action.lines = lines as string[];
   return action;
@@ -314,6 +395,7 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
   )
     record.checks = { result: checks.result, at: checks.at };
   if (isoTime(entry.bodyAt)) record.bodyAt = entry.bodyAt;
+  if (isoTime(entry.ownerSince)) record.ownerSince = entry.ownerSince;
   if (isoTime(entry.mergedAt)) record.mergedAt = entry.mergedAt;
   if (
     Number.isSafeInteger(entry.mergedClean) &&
@@ -333,7 +415,7 @@ function readRecord(number: string, raw: unknown): MoverRecord | undefined {
             ? line.startsWith(
                 `ACTION pr-stalled pr:${number} ${action.state}:${head} `,
               )
-            : line.startsWith(`ACTION review-self-check pr:${number} `) &&
+            : line.split(' ')[2] === `pr:${number}` &&
               line.includes(`:${head} `),
       );
   return record;
@@ -418,6 +500,7 @@ export function readMoverFile(paths: Pick<Paths, 'root'>): {
 
 const SELF_CHECK_LINE =
   /^ACTION review-self-check pr:[1-9]\d{0,9} (?:g5|g6):[0-9a-f]{40} [a-z0-9,-]+$/;
+const MOVER_LINES = [SELF_CHECK_LINE, DEADLINE_LINE, UNROUTED_LINE];
 /** `ACTION merge-base pr:<n> <head>:<path>,<path>,... <minutes>`; no paths when none could be listed. */
 export const MERGE_BASE_LINE =
   /^ACTION merge-base pr:[1-9]\d{0,9} [0-9a-f]{40}:(?:[\w./-]{1,200}(?:,[\w./-]{1,200}){0,9})? \d{1,6}$/;
@@ -447,6 +530,59 @@ export function changesOnHead(
     subject.fields.g5Verdict === 'CHANGES' &&
     subject.fields.g5Head === subject.sha
   );
+}
+
+/** The latest CHANGES verdict on this very head, of a gate whose latest verdict it is. */
+export function changesVerdict(
+  subject: Pick<SubjectState, 'sha' | 'fields'>,
+): { gate: Reviewer; reviewer: 'G5' | 'G6'; id: number } | undefined {
+  const reviews = currentHeadReviews(subject);
+  const latest = (['G5', 'G6'] as const)
+    .flatMap((gate) => {
+      const last = reviews
+        .filter(({ reviewer }) => reviewer === gate)
+        .sort((a, b) => a.id - b.id)
+        .at(-1);
+      return last?.word === 'CHANGES' ? [last] : [];
+    })
+    .sort((a, b) => a.id - b.id)
+    .at(-1);
+  return latest
+    ? {
+        gate: latest.reviewer === 'G5' ? 'g5' : 'g6',
+        reviewer: latest.reviewer,
+        id: latest.id,
+      }
+    : undefined;
+}
+
+/** A session as Paseo lists it, with its labels. */
+export interface ListedSession {
+  id: string;
+  status: string;
+  labels?: Record<string, unknown> | null;
+}
+
+/**
+ * The configured builder seats with no listed session of this project, first
+ * or second, that can take every one of these issues: a seat the task runner
+ * may start for a hand-off now.
+ */
+export function idleSeats(
+  state: FactoryState,
+  sessions: readonly ListedSession[],
+  issues: readonly SubjectState[],
+): string[] {
+  return SEATS.filter((seat) => {
+    const roles = [seat.role, pairedRole(seat.role)];
+    return (
+      !sessions.some(
+        ({ labels }) =>
+          labels?.team === PROJECT.team &&
+          roles.includes(labels.role as string),
+      ) && issues.every((issue) => slotCanTake(state, issue, seat.role))
+    );
+  }).map(({ role }) => role);
 }
 
 /**
@@ -626,8 +762,9 @@ export interface MoverDeps {
   pulls: (run: Runner) => MoverPulls;
   /** Ask every owed gate of this head, as `crewmill review <pr> --head <head>` does. */
   ask: (run: Runner, number: number, head: string) => AskResult;
-  /** The review queue's rows, archived ones included. */
-  reviews: () => readonly ReviewActivity[];
+  /** The review queue's rows, archived ones included, with their verdicts. */
+  reviews: () => readonly (ReviewActivity &
+    Partial<Pick<ReviewRequest, 'verdict'>>)[];
   /** What the check notice last told of this head, with no read. */
   delivered: (number: number, head: string) => 'green' | 'red' | undefined;
   out: (line: string) => void;
@@ -639,12 +776,14 @@ export interface MoverDeps {
     pull: { number: number; labels: string[]; base: string },
     head: string,
   ) => Reviewer[];
+  /** Build step 3's routing of a fix to a seat; absent, no fix is routed. */
+  route?: RouteDeps;
   /**
    * Paseo's listing of sessions, read at most once a pass and only when a
-   * state needs its owner's; null when unreadable. Absent, no owner is known
-   * gone.
+   * state needs its owner's (build steps 3 and 4); null when unreadable.
+   * Absent, no owner is known gone and no fix is routed.
    */
-  sessions?: () => readonly { id: string; status: string }[] | null;
+  sessions?: () => readonly ListedSession[] | null;
   /** The roster's lead session. */
   lead?: string;
   /** Merge the head with the base's tip; the base's ref read and a scratch merge when absent. */
@@ -665,6 +804,28 @@ function readConflicts(
     ? inspectDraftMerge(run, number, tip, head)
     : { state: 'unavailable', paths: [] };
 }
+
+/** What build step 3 routes a fix through (a CHANGES verdict, a stale head). */
+export interface RouteDeps {
+  /** Record the hand-off of a pull request to a seat (pr-recovery.ts recoverPull). */
+  recover: RecoverPull;
+  /**
+   * Tell this live session of a builder role one line, at once: the owner a
+   * fix is taken from hears it before the hand-off is recorded (rule 3).
+   */
+  tellOwner: (session: string, message: string) => boolean;
+  /**
+   * The sessions the check-in found silent (woken with no reply, or gone at
+   * it; check-in-diagnosis.ts), each with when it found them so: a live owner
+   * marked after its fix started is past its deadline already. Absent, none
+   * is.
+   */
+  silent?: () => ReadonlyMap<string, string>;
+}
+
+/** A deadline's end, to the minute, rounded up. */
+const dueAt = (ms: number) =>
+  new Date(Math.ceil(ms / 60_000) * 60_000).toISOString().slice(0, 16) + 'Z';
 
 /**
  * One pass over every open pull request of the project. Returns the watch
@@ -725,8 +886,12 @@ function pass(deps: MoverDeps): string[] {
   let reads = 0;
   let actions = 0;
   const kinds: Partial<Record<ActionKind, number>> = {};
+  let silent: ReadonlyMap<string, string> | undefined;
+  const silentOwners = (route: RouteDeps) =>
+    (silent ??= route.silent?.() ?? new Map<string, string>());
   const open = new Set<string>();
-  let listing: readonly { id: string; status: string }[] | null | undefined;
+  // Paseo's listing, read once a pass and only when a state needs its owner's.
+  let listing: readonly ListedSession[] | null | undefined;
   const sessions = () => {
     if (listing === undefined)
       try {
@@ -797,7 +962,11 @@ function pass(deps: MoverDeps): string[] {
         record.state = state;
         record.since = at;
       }
-      record.owner = ownerOf(state, subject, pending);
+      const owner = ownerOf(state, subject, pending);
+      if (owner !== record.owner || record.ownerSince === undefined) {
+        record.owner = owner;
+        record.ownerSince = at;
+      }
     };
     const remember = (action: MoverAction) => {
       record.actions.push(action);
@@ -950,18 +1119,23 @@ function pass(deps: MoverDeps): string[] {
       const missing = selfCheckMissing(pull.body, needed, head);
       if (!missing.length) return askGates(asking);
       const stated = statedHead(pull.body);
+      const onlyHeadLine = missing.every(isHeadLineItem);
       // Rule 1: the head line only, on a Self-check whose items are filled
       // in, naming no head, one whose own change is this head's (the
       // approval-carry rule), or one since which only merges of the base came
       // (a conflict resolution included, which the re-review then sees). One
       // try per head: a write that failed is the owner's to make.
+      let carried: boolean | undefined;
+      const carries = () =>
+        (carried ??=
+          onlyHeadLine &&
+          typeof stated === 'string' &&
+          (pulls.samePatch(stated, head) ||
+            pulls.baseMergesOnly(stated, head)));
       if (
-        missing.every(isHeadLineItem) &&
+        onlyHeadLine &&
         !lastOf(record.actions, 'head-line') &&
-        (stated === undefined ||
-          (stated !== null &&
-            (pulls.samePatch(stated, head) ||
-              pulls.baseMergesOnly(stated, head))))
+        (stated === undefined || carries())
       ) {
         const repair = remember({ kind: 'head-line', at, gates: asking });
         const body = withHeadLine(pull.body, head);
@@ -990,6 +1164,11 @@ function pass(deps: MoverDeps): string[] {
         at,
         gates: gaps.map(({ gate }) => gate),
         result: 'done',
+        // Rule 1's stale head: a Self-check complete but for a head line
+        // the factory may not replace. Build step 3 routes its fix.
+        ...(onlyHeadLine && stated !== undefined && !carries()
+          ? { stated }
+          : {}),
         lines: gaps.map(
           ({ gate, lacks }) =>
             `ACTION review-self-check pr:${number} ${gate}:${head} ${lacks.map(missingId).join(',')}`,
@@ -998,6 +1177,335 @@ function pass(deps: MoverDeps): string[] {
       deps.out(
         `pr-mover: told the owner of ${PRODUCT_REPO}#${number} what its Self-check lacks at ${head}`,
       );
+    };
+
+    /**
+     * Build step 3: a fix that waits on its owner (a CHANGES verdict on the
+     * head, or rule 1's stale head) goes to a seat with a deadline. A live
+     * owner gets a deadline once its time is up; when the deadline passes,
+     * an idle builder seat that can take its issue takes the fix from it
+     * (rule 3), or the lead hears when none is idle. A gone owner's fix goes to a seat at
+     * once, and the lead hears when no seat takes it in time; a seat that
+     * took one gets its own deadline at once, then the lead.
+     */
+    const routeFix = (route: RouteDeps) => {
+      const fix = fixOf();
+      if (!fix || record.skip !== undefined) return;
+      const { cause } = fix;
+      const branch = subject.fields.branch;
+      const owner =
+        typeof subject.fields.owner === 'string' &&
+        SESSION.test(subject.fields.owner)
+          ? subject.fields.owner
+          : undefined;
+      // The lead's own pull request, and one on a branch no builder slot
+      // names, are the seat hand-off's (seat-handoff.ts). The branch goes
+      // into the owner's message, so only a plain one is routed.
+      if (
+        !builderBranch(branch) ||
+        !handoffBranch(branch) ||
+        subject.fields.owner_role === 'lead' ||
+        (owner !== undefined && owner === deps.lead)
+      )
+        return;
+      const mine = (kind: ActionKind) =>
+        record.actions.filter(
+          (one) => one.kind === kind && one.cause === cause,
+        );
+      const toldLead = mine('lead').at(-1);
+      if (toldLead) {
+        lines.push(...(toldLead.lines ?? []));
+        return;
+      }
+      const toLead = (reason: LeadReason) => {
+        const line = `ACTION pr-unrouted pr:${number} ${cause}:${head} ${reason}`;
+        remember({
+          kind: 'lead',
+          at,
+          cause,
+          reason,
+          result: 'done',
+          lines: [line],
+        });
+        lines.push(line);
+        deps.out(
+          `pr-mover: the ${cause} fix of ${PRODUCT_REPO}#${number} at ${head} goes to the lead: ${reason}`,
+        );
+      };
+      const issues = issuesNamedBy(subject).flatMap((id) => {
+        const issue = deps.state.subjects[`issue:${id}`];
+        return issue?.state === 'open' &&
+          typeof issue.fields.task_role === 'string'
+          ? [issue]
+          : [];
+      });
+      if (
+        pullHeldByDecision(
+          PRODUCT_REPO,
+          pr,
+          new Set(issues.map(({ id }) => id)),
+          deps.state,
+        )
+      )
+        return;
+      const limit = fixLimit();
+      const start = Date.parse(fix.start);
+      if (cause !== 'self-check') {
+        // A push would void the other gate's review in progress on this
+        // head (seat-handoff.ts's rule), and a round past the limit is the
+        // lead's decision, never a seat's (rule 3).
+        if (pending.size) return;
+        if (
+          spentRereview(
+            sessionVerdicts(rows, PRODUCT_REPO, pr, cause),
+            policy.maxRoundsFor(cause),
+          )
+        ) {
+          if (now - start >= limit) toLead('round-limit');
+          return;
+        }
+      }
+      const listed = sessions();
+      if (!listed) return;
+      const ownerLive =
+        owner !== undefined &&
+        listed.some(({ id, status }) => id === owner && !sessionGone(status));
+      const handed = mine('handoff')
+        .filter(({ result }) => result === 'done')
+        .at(-1);
+      if (handed && (!ownerLive || owner === handed.owner)) {
+        // Handed to a seat that has not taken it yet.
+        if (now - Date.parse(handed.at) >= limit) toLead('not-taken');
+        return;
+      }
+      const what = fixWhat(cause);
+      const url = `https://github.com/${PRODUCT_REPO}/pull/${number}`;
+      /** Hand the fix to a seat: from `from`, a live owner past its deadline (`why`) or silent. */
+      const hand = (
+        from?: string,
+        why = 'its deadline passed with no push',
+      ) => {
+        const tries = mine('handoff');
+        const last = tries.at(-1);
+        // A try that failed, or never finished (the pass stopped), is made
+        // again later, a few times.
+        if (last && now - Date.parse(last.at) < ASK_RETRY_MS) return;
+        if (tries.length >= ASK_ATTEMPTS) return toLead('refused');
+        // The verdict's own recovery of a gone owner (verdict.ts), the
+        // recycle pass's repair of a missed one, or a takeover a stopped pass
+        // recorded, is there already.
+        const recorded = pullRecovery(subject);
+        if (
+          recorded?.notice.kind === fix.notice.kind &&
+          (from ? recorded.takeover === true : true)
+        ) {
+          remember({
+            kind: 'handoff',
+            at,
+            cause,
+            ...(owner ? { owner } : {}),
+            result: 'done',
+          });
+          return;
+        }
+        // One fresh read first, so nothing is handed off (and no owner told
+        // to stop) on facts the recovery would refuse: a head pushed since
+        // the collector's read, another base, or a stale Self-check fixed
+        // since the last body read. Any of them leaves it to a later pass.
+        if (reads >= MOVER_READS) return;
+        reads += 1;
+        const fresh = pulls.read(pr);
+        // The fresh read leaves the body-read clock alone: step 1's own
+        // recheck (act) must still come due to ask a Self-check fixed since.
+        // Another base will not change on a later pass, so the lead hears.
+        if (fresh && fresh.head === head && fresh.base !== PRODUCT.base)
+          return toLead('refused');
+        const lacks =
+          fresh && cause === 'self-check'
+            ? selfCheckMissing(fresh.body, record.gates ?? [], head)
+            : [];
+        if (
+          !fresh ||
+          fresh.head !== head ||
+          (cause === 'self-check' &&
+            (!record.gates || !lacks.length || !lacks.every(isHeadLineItem)))
+        ) {
+          deps.out(
+            `pr-mover: ${PRODUCT_REPO}#${number} at ${head} changed since it was read; its ${cause} fix is not handed off this pass`,
+          );
+          return;
+        }
+        const action = remember({
+          kind: 'handoff',
+          at,
+          cause,
+          ...(owner ? { owner } : {}),
+        });
+        // Rule 3: the owner hears to stop pushing before the hand-off is
+        // recorded, and the seat starts only once it is.
+        if (
+          from &&
+          !route.tellOwner(
+            from,
+            `STOP: ${url} at ${head} goes to another builder seat to ${what}, since ${why}. Do not push to ${branch} from now on: the factory releases your claim on its issue for that seat. End your turn.`,
+          )
+        ) {
+          action.result = 'error';
+          save();
+          deps.out(
+            `pr-mover: could not tell the owner of ${PRODUCT_REPO}#${number} at ${head} to stop; its fix is not handed off yet`,
+          );
+          return;
+        }
+        let result: boolean | null;
+        try {
+          result = route.recover({
+            repo: PRODUCT_REPO,
+            number: pr,
+            head,
+            notice: fix.notice,
+            ...(from
+              ? { handoff: true as const, takeover: { owner: from } }
+              : {}),
+          });
+        } catch {
+          result = false;
+        }
+        action.result =
+          result === true ? 'done' : result === null ? 'refused' : 'error';
+        save();
+        deps.out(
+          `pr-mover: handed the ${cause} fix of ${PRODUCT_REPO}#${number} at ${head} to a builder seat${from ? ' from its live owner' : ''}: ${action.result}`,
+        );
+        if (result === true) return;
+        // The owner told to stop keeps its pull request after all.
+        if (from)
+          route.tellOwner(
+            from,
+            `CONTINUE: the factory could not hand ${url} at ${head} to another seat, so it stays yours: ${what} and push.`,
+          );
+        if (result === null) toLead('refused');
+      };
+      if (!ownerLive) {
+        // A gone owner's fix is a seat's from the start: the verdict's
+        // recovery has usually recorded it already, and this confirms it.
+        if (now - start < fix.goneWait) return;
+        if (!issues.length) return toLead('no-issue');
+        return hand();
+      }
+      // A live owner: its time, a deadline, then a seat. A seat that took a
+      // fix over on this head gets its deadline at once. An owner the
+      // check-in found silent (woken and no reply) has had its chance: its
+      // fix goes on as at a passed deadline. Only a mark made after the fix
+      // started counts: the verdict's own wake is a prompt the check-in has
+      // not judged yet. One in a turn now is at work, as the check-in itself
+      // holds (it clears the mark on its next tick), so it gets the normal
+      // wait.
+      const silentAt = silentOwners(route).get(owner!);
+      const silentNow =
+        silentAt !== undefined &&
+        Date.parse(silentAt) > start &&
+        listed.find(({ id }) => id === owner)?.status !== 'running';
+      if (!silentNow) {
+        const passed = deadlineDue(owner!, handed !== undefined);
+        if (!passed) return;
+      }
+      if (handed) return toLead('missed');
+      if (!issues.length) return toLead('no-issue');
+      if (!idleSeats(deps.state, listed, issues).length)
+        return toLead('no-seat');
+      hand(
+        owner,
+        silentNow ? 'it stayed silent after its check-in' : undefined,
+      );
+    };
+
+    /**
+     * The live owner's deadline: given once its time is up, its line kept
+     * while it runs. Whether it has passed.
+     */
+    const deadlineDue = (owner: string, handed: boolean): boolean => {
+      const fix = fixOf()!;
+      const { cause } = fix;
+      const limit = fixLimit();
+      const what = fixWhat(cause);
+      const deadline = record.actions
+        .filter(
+          (one) =>
+            one.kind === 'deadline' &&
+            one.cause === cause &&
+            one.owner === owner,
+        )
+        .at(-1);
+      if (!deadline) {
+        if (!handed && now - Date.parse(fix.start) < fix.wait(limit))
+          return false;
+        const due = dueAt(now + limit);
+        const line = `ACTION pr-deadline pr:${number} ${cause}:${head} ${due}`;
+        remember({
+          kind: 'deadline',
+          at,
+          cause,
+          owner,
+          due,
+          result: 'done',
+          lines: [line],
+        });
+        lines.push(line);
+        deps.out(
+          `pr-mover: gave the owner of ${PRODUCT_REPO}#${number} at ${head} until ${due} to ${what}`,
+        );
+        return false;
+      }
+      lines.push(...(deadline.lines ?? []));
+      return now >= Date.parse(deadline.due!);
+    };
+
+    const fixLimit = () =>
+      priorityPull(labelsOf(subject))
+        ? HANDOFF_WAIT_MS.changes.priority
+        : HANDOFF_WAIT_MS.changes.normal;
+    const fixWhat = (cause: FixCause) =>
+      cause === 'self-check'
+        ? 'complete its Self-check'
+        : `fix the ${cause.toUpperCase()} CHANGES`;
+
+    /** The fix this pull request waits for, if any, and its clock. */
+    const fixOf = ():
+      | {
+          cause: FixCause;
+          start: string;
+          wait: (limit: number) => number;
+          goneWait: number;
+          notice: RecoveryNotice;
+        }
+      | undefined => {
+      if (record.state === 'changes') {
+        const verdict = changesVerdict(subject);
+        if (!verdict) return;
+        const since = record.ownerSince ?? record.since;
+        return {
+          cause: verdict.gate,
+          start:
+            Date.parse(since) > Date.parse(record.since) ? since : record.since,
+          wait: (limit) => limit,
+          goneWait: 0,
+          notice: {
+            kind: 'changes',
+            reviewer: verdict.reviewer,
+            comment: verdict.id,
+          },
+        };
+      }
+      const told = tellAction();
+      if (record.state === 'review-blocked' && told?.stated !== undefined)
+        return {
+          cause: 'self-check',
+          start: told.at,
+          wait: () => STALE_WAIT_MS,
+          goneWait: STALE_WAIT_MS,
+          notice: { kind: 'self-check', stated: told.stated },
+        };
     };
 
     /**
@@ -1214,6 +1722,7 @@ function pass(deps: MoverDeps): string[] {
     }
     if (record.state === 'approved-dirty')
       lines.push(...(lastOf(record.actions, 'merge-base')?.lines ?? []));
+    if (deps.route) routeFix(deps.route);
     stall();
   }
 

@@ -123,17 +123,87 @@ export function ghTarget(args: readonly string[]): string | undefined {
   return undefined;
 }
 
+/** `gh api`'s short options that take a value, by the long name they stand for. */
+const API_SHORT_VALUE: Readonly<Record<string, string>> = {
+  F: 'field',
+  f: 'raw-field',
+  H: 'header',
+  X: 'method',
+  p: 'preview',
+  q: 'jq',
+  t: 'template',
+};
+const API_LONG_VALUE = new Set([
+  'cache',
+  'field',
+  'header',
+  'hostname',
+  'input',
+  'jq',
+  'method',
+  'preview',
+  'raw-field',
+  'template',
+]);
+
+export interface GhApiArgs {
+  /** Each option by its long name, with its value; a flag's value is ''. */
+  options: { name: string; value: string }[];
+  positional: string[];
+}
+
+/**
+ * A `gh api` call's options, read as gh's flag parser reads them: `-XPOST`,
+ * `-X=POST`, `--method=POST` and `-X POST` are one method, `-fkey=v`,
+ * `--raw-field=key=v` and `-f key=v` one field, and `-if` is `-i` then `-f`.
+ */
+export function ghApiArgs(args: readonly string[]): GhApiArgs {
+  const options: GhApiArgs['options'] = [];
+  const positional: string[] = [];
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const equals = arg.indexOf('=');
+      const name = arg.slice(2, equals < 0 ? undefined : equals);
+      if (!API_LONG_VALUE.has(name)) options.push({ name, value: '' });
+      else
+        options.push({
+          name,
+          value: equals < 0 ? (args[++i] ?? '') : arg.slice(equals + 1),
+        });
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const name = API_SHORT_VALUE[arg[j]!];
+        if (!name) {
+          options.push({ name: arg[j]!, value: '' });
+          continue;
+        }
+        const rest = arg.slice(j + 1);
+        options.push({
+          name,
+          value: rest === '' ? (args[++i] ?? '') : rest.replace(/^=/, ''),
+        });
+        break;
+      }
+    } else positional.push(arg);
+  }
+  return { options, positional };
+}
+
 /** Whether a `gh` call writes: an API call with fields, input or a write method, or a writing subcommand. */
 export function ghWrites(args: readonly string[]): boolean {
   const [group, verb] = args;
   if (group === 'api') {
-    const method = args.findIndex((arg) => arg === '--method' || arg === '-X');
-    const named =
-      (method >= 0 ? args[method + 1] : undefined) ??
-      args.find((arg) => /^--method=/.test(arg))?.slice(9);
-    if (named) return named.toUpperCase() !== 'GET';
-    return args.some((arg) =>
-      ['-f', '-F', '--field', '--raw-field', '--input'].includes(arg),
+    const { options } = ghApiArgs(args);
+    // The last method given is the one gh uses.
+    const method = options.filter((option) => option.name === 'method').at(-1);
+    if (method) return method.value.toUpperCase() !== 'GET';
+    return options.some((option) =>
+      ['field', 'raw-field', 'input'].includes(option.name),
     );
   }
   return (group === 'pr' || group === 'issue') && WRITES.has(verb ?? '');
@@ -162,20 +232,30 @@ function inputText(input: string | undefined) {
 
 /** The text a `gh` call would post: its arguments, its input and any body file. */
 function postedText(args: readonly string[], input: string | undefined) {
-  const files = args.flatMap((arg, index) => {
-    const next = args[index + 1];
-    if (!next) return [];
-    if (args[0] !== 'api')
-      return arg === '--body-file' || arg === '-F' ? [next] : [];
-    if (arg === '--input') return [next];
-    // Only a typed field (`-F`, `--field`) reads `key=@file`; a raw field
-    // (`-f`, `--raw-field`) posts `@...` as it is, such as `@mergifyio queue`.
-    const field = /^[^=]+=@(.+)$/.exec(next)?.[1];
-    return (arg === '-F' || arg === '--field') && field ? [field] : [];
-  });
+  const api = args[0] === 'api' ? ghApiArgs(args).options : [];
+  const files =
+    args[0] === 'api'
+      ? api.flatMap(({ name, value }) => {
+          if (name === 'input') return value ? [value] : [];
+          // Only a typed field (`-F`, `--field`) reads `key=@file`; a raw field
+          // (`-f`, `--raw-field`) posts `@...` as it is, such as `@mergifyio queue`.
+          const field = /^[^=]+=@(.+)$/.exec(value)?.[1];
+          return name === 'field' && field ? [field] : [];
+        })
+      : args.flatMap((arg, index) => {
+          const next = args[index + 1];
+          return next && (arg === '--body-file' || arg === '-F') ? [next] : [];
+        });
   // A field's value starts after its `key=`, as GitHub stores it.
-  const values = args.flatMap((arg) => {
-    const value = /^[A-Za-z_][\w.[\]]*=([\s\S]*)$/.exec(arg)?.[1];
+  const fieldValue = (text: string) =>
+    /^[A-Za-z_][\w.[\]]*=([\s\S]*)$/.exec(text)?.[1];
+  const values = [
+    ...args,
+    ...api
+      .filter(({ name }) => name === 'field' || name === 'raw-field')
+      .map(({ value }) => value),
+  ].flatMap((text) => {
+    const value = fieldValue(text);
     return value === undefined ? [] : [value];
   });
   return [
