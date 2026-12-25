@@ -1,6 +1,7 @@
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   readFileSync,
   statSync,
   symlinkSync,
@@ -27,7 +28,11 @@ import {
   type SetupIo,
   type SetupOptions,
 } from '../setup/engine.ts';
-import { loadAnswersFile, parseSetupArgs } from '../setup/cli.ts';
+import {
+  firstInstallEnv,
+  loadAnswersFile,
+  parseSetupArgs,
+} from '../setup/cli.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
 import {
   performAll,
@@ -764,6 +769,40 @@ describe('answers and the setup state', () => {
   });
 });
 
+describe('a first install from a clone', () => {
+  test('names the installation home and its product checkout, as the installed commands do, until there is a product', () => {
+    const root = testTempDir('setup-first-install-');
+    const user = join(root, 'user');
+    const missing = join(root, 'product');
+    expect(firstInstallEnv({ PATH: '/bin' }, user, missing)).toEqual({
+      PATH: '/bin',
+      FACTORY_HOME: join(user, '.local', 'share', 'crewmill'),
+      FACTORY_PRODUCT_DIR: join(user, '.local', 'share', 'crewmill', 'product'),
+    });
+    expect(
+      firstInstallEnv({ FACTORY_INSTALLATION: 'second' }, user, missing),
+    ).toMatchObject({
+      FACTORY_HOME: join(user, '.local', 'share', 'crewmill-second'),
+      FACTORY_PRODUCT_DIR: join(
+        user,
+        '.local',
+        'share',
+        'crewmill-second',
+        'product',
+      ),
+    });
+    expect(
+      firstInstallEnv({ FACTORY_HOME: join(root, 'home') }, user, missing),
+    ).toMatchObject({ FACTORY_PRODUCT_DIR: join(root, 'home', 'product') });
+    // A named product checkout, or one beside the factory checkout, is used as it is.
+    expect(
+      firstInstallEnv({ FACTORY_PRODUCT_DIR: missing }, user, missing),
+    ).toBeNull();
+    mkdirSync(missing);
+    expect(firstInstallEnv({}, user, missing)).toBeNull();
+  });
+});
+
 describe('the setup arguments', () => {
   test.each([
     [['acme/shop', '--dry-run'], { repo: 'acme/shop', dryRun: true }],
@@ -928,6 +967,30 @@ describe('questions, previews and changes', () => {
         failing,
       ),
     ).rejects.toThrow('setup: GitHub PUT repos/a/b failed: HTTP 422');
+    // A command says why it failed last, after its progress lines
+    // (docs/notes/maintenance.md, "Keep the reason a child command failed").
+    const chatty = {
+      ...deps,
+      run: (() => ({
+        code: 1,
+        stdout: '',
+        stderr:
+          'Lockfile is up to date, resolution step is skipped\nERR_PNPM_NO_PKG_MANIFEST No package.json found\n\n',
+      })) as Runner,
+    };
+    await expect(
+      makeChange(
+        {
+          kind: 'command',
+          summary: 's',
+          command: 'bash',
+          args: ['install.sh'],
+        },
+        chatty,
+      ),
+    ).rejects.toThrow(
+      'setup: bash install.sh failed: ERR_PNPM_NO_PKG_MANIFEST No package.json found',
+    );
   });
 });
 
