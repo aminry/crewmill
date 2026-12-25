@@ -148,8 +148,9 @@ export function recentMessages(
   runtime?: AgentRuntime,
 ): Message[] | null {
   try {
-    return runtimeFor(run, { runtime }).logs(session, 20, { filter: 'text' })
-      .messages;
+    return runtimeFor(run, { runtime, job: 'tasks' }).logs(session, 20, {
+      filter: 'text',
+    }).messages;
   } catch {
     return null;
   }

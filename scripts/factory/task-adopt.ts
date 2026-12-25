@@ -242,7 +242,7 @@ export function listedSessions(
   // global listing shows (a late start; session-listing.ts).
   let listed: unknown;
   try {
-    listed = runtimeFor(run, { runtime }).list({
+    listed = runtimeFor(run, { runtime, job: 'tasks' }).list({
       lateStarts: scope,
       timeoutMs: 5_000,
     });

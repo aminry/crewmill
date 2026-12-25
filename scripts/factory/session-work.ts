@@ -1,10 +1,18 @@
 // What of its own a session still has running on this machine: archiving a
 // session ends its processes, so the recycle job waits for a running test.
 //
-// A process belongs to the session whose PASEO_AGENT_ID it or its nearest
-// parent carries. `ps -E` shows environments, which hold credentials: only that
-// one ID is read from them, and nothing of a command line leaves this module.
+// A process belongs to the session whose ID it or its nearest parent carries
+// in a runtime's session variable (Paseo's PASEO_AGENT_ID, the standalone
+// runtime's CREWMILL_SESSION_ID). `ps -E` shows environments, which hold
+// credentials: only that one ID is read from them, and nothing of a command
+// line leaves this module.
 import type { Runner } from './runner.ts';
+import { SESSION_ID_VARIABLES } from './runtime/runtime.ts';
+
+const SESSION_ID_IN_ENV = new RegExp(
+  ` (?:${SESSION_ID_VARIABLES.join('|')})=([0-9a-f-]{36})(?= |$)`,
+  'g',
+);
 
 /** The commands that make a session busy, matched against arguments only. */
 const WORK: readonly [RegExp, string][] = [
@@ -72,9 +80,7 @@ export function sessionWork(
     for (let at = pid; at > 1 && !seen.has(at);) {
       seen.add(at);
       const ids = [
-        ...(environments.get(at) ?? '').matchAll(
-          / PASEO_AGENT_ID=([0-9a-f-]{36})(?= |$)/g,
-        ),
+        ...(environments.get(at) ?? '').matchAll(SESSION_ID_IN_ENV),
       ].map((match) => match[1]);
       if (ids.length) return ids;
       at = processes.get(at)?.parent ?? 0;
