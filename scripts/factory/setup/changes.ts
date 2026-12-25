@@ -154,7 +154,7 @@ export function previewChange(
     case 'command':
       return {
         heading: `run ${shellLine(change.command, change.args)}: ${change.summary}`,
-        detail: [],
+        detail: change.detail ? [...change.detail] : [],
       };
     case 'manual':
       return {
@@ -174,6 +174,8 @@ export interface MakeDeps {
   userHome: string;
   /** The launchd domain's user ID. */
   uid: number;
+  /** Environment for command changes; defaults to the process environment when omitted. */
+  env?: NodeJS.ProcessEnv;
   /** Shows a manual change to the person and resolves once they are done. */
   waitForPerson: (change: Extract<Change, { kind: 'manual' }>) => Promise<void>;
 }
@@ -247,6 +249,7 @@ export async function makeChange(change: Change, deps: MakeDeps) {
         deps.run(change.command, change.args, {
           timeoutMs: 15 * 60_000,
           group: true,
+          ...(deps.env ? { env: deps.env } : {}),
         }),
         shellLine(change.command, change.args),
       );
