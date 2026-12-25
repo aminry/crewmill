@@ -37,6 +37,13 @@ vi.mock('../project.ts', async (importOriginal) => {
   };
 });
 
+/** The pull requests whose owner marker repair the pass defers. */
+const recovery = vi.hoisted(() => ({ deferred: new Set<number>() }));
+vi.mock('../pr-owner-recovery.ts', () => ({
+  ownerRecovery: () => (_repo: string, pull: { number: number }) =>
+    recovery.deferred.has(pull.number) ? { kind: 'defer' } : { kind: 'none' },
+}));
+
 /** Whether the pass's private state writes fail, as on a read-only folder. */
 const writes = vi.hoisted(() => ({ fail: false }));
 vi.mock('../seat-state.ts', async (importOriginal) => {
@@ -100,6 +107,7 @@ function fixture() {
     otherBody: `<!-- factory-owner: ${owner} -->`,
   };
   writes.fail = false;
+  recovery.deferred.clear();
   const headOf = (n: number) =>
     n === number ? head : n.toString(16).padStart(40, 'e');
   const branchOf = (n: number) =>
@@ -183,6 +191,12 @@ function fixture() {
   const tick = () =>
     prCheckNotices({
       run,
+      paths: {
+        root: dirname(stateFile),
+        log: join(dirname(stateFile), 'log'),
+        lock: join(dirname(stateFile), 'lock'),
+        state: join(dirname(stateFile), 'state'),
+      },
       stateFile,
       owners: new Set([owner]),
       notify: (_, message) => {
@@ -509,4 +523,39 @@ test('a red contract run on a head tells its owner once beside the check notice,
   expect(tick()).toBe(true);
   expect(notices).toHaveLength(2);
   expect(told).toHaveLength(1);
+});
+
+test('a pull request whose owner marker repair waits is told of its red contract run only once repaired, not to the lead meanwhile (issue 190)', () => {
+  const { github, notices, tick, told } = fixture();
+  const state = emptyContractState();
+  state.heads[head] = {
+    subject: `pr:${number}`,
+    pairs: '{}',
+    contexts: ['Contract: project 1'],
+    results: {
+      'Contract: project 1': {
+        state: 'failed',
+        at: '2026-12-25T10:00:00Z',
+        reason: 'the contract tests failed',
+      },
+    },
+    at: '2026-12-25T10:00:00Z',
+  };
+  github.contracts = { home: '/factory-home', state };
+  // The stale marker names a session that is gone: the repair waits.
+  github.otherBody = '';
+  recovery.deferred.add(number);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([]);
+  expect(told).toEqual([]);
+  // Repaired, the owner hears.
+  recovery.deferred.clear();
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    green,
+    expect.stringMatching(
+      new RegExp(`^Contract runs red for ${subject} at ${head}: `),
+    ),
+  ]);
+  expect(told).toEqual([]);
 });

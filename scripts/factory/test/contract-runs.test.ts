@@ -640,6 +640,8 @@ describe('a pass', () => {
     world.baseUnlisted = true;
     world.pulls = [pull()];
     world.testCode = 1;
+    world.testOutput =
+      ' FAIL  |contract| scripts/factory/contract/hooks.test.ts > hooks > times out';
     // The host ran work at a fifth of its speed throughout.
     world.pace = paced(5);
     expect(paceOf(5)).toMatch(
@@ -684,6 +686,8 @@ describe('a pass', () => {
     expect(result).toMatchObject({
       state: 'failed',
       reason: `the contract tests failed while the host starved them, in ${STARVED_RERUNS + 1} runs`,
+      // The judged run keeps its first failing test too.
+      test: 'scripts/factory/contract/hooks.test.ts > hooks > times out',
     });
     expect(result!.log).toMatch(/^aaaaaaaaaaaa-p1-[0-9a-f]{6}\.log$/);
     world.calls = [];

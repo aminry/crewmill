@@ -15,6 +15,7 @@ import {
   CONTRACT_RUNS_LOGS,
   CONTRACT_RUNS_SWITCH,
   readContractState,
+  type ContractResult,
   type ContractState,
 } from './contract-runs.ts';
 import { sharedRoot, type Paths } from './log.ts';
@@ -47,8 +48,9 @@ const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const CONTEXT = /^Contract: project [1-9]\d{0,2}$/;
 // runOne's name: the head's first 12 characters, the project's number, a hash.
 const LOG = /^[0-9a-f]{12}-p[1-9]\d{0,2}-[0-9a-f]{6}\.log$/;
+// firstFailingTest's shape: a contract test file with no `..` segment.
 const TEST =
-  /^scripts\/factory\/contract\/[A-Za-z0-9_./-]+\.test\.ts(?: > [\x20-\x7e]{1,160})?$/;
+  /^scripts\/factory\/contract\/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.ts(?: > [\x20-\x7e]{1,160})?$/;
 /** At most this many failing suites are named in one notice. */
 const MAX_NAMED = 5;
 
@@ -94,21 +96,32 @@ export function readContracts(home: string | null): Contracts | null {
   return { home, state: readContractState(home, 'pulls') };
 }
 
-/** The suites that failed on this pull request's head, as the merge job reads them. */
+/**
+ * The suites that failed on this pull request's head, from the same results
+ * the merge job reads. Unlike its contractProblem, this does not compare the
+ * record with the current projects and pair lines: a failure recorded before
+ * they changed can still be named until the next contract pass runs the head
+ * again, which only means one early notice for that head.
+ */
 export function contractFailures(
   state: ContractState,
   number: number,
   head: string,
 ): ContractFailure[] {
   if (!SHA.test(head) || !Object.hasOwn(state.heads, head)) return [];
-  const record = state.heads[head]!;
+  // The file is the installation's own, but a malformed record names nothing.
+  const record = state.heads[head] as ContractState['heads'][string] | null;
+  if (!record || typeof record !== 'object') return [];
   if (record.subject !== `pr:${number}` || record.held) return [];
-  if (!Array.isArray(record.contexts) || !record.results) return [];
-  return record.contexts.flatMap((context) => {
-    const result = Object.hasOwn(record.results, context)
-      ? record.results[context]
+  const { contexts, results } = record;
+  if (!Array.isArray(contexts) || !results || typeof results !== 'object')
+    return [];
+  return contexts.flatMap((context) => {
+    if (typeof context !== 'string' || !CONTEXT.test(context)) return [];
+    const result = Object.hasOwn(results, context)
+      ? (results[context] as ContractResult | null)
       : undefined;
-    if (result?.state !== 'failed' || !CONTEXT.test(context)) return [];
+    if (!result || result.state !== 'failed') return [];
     return [
       {
         context,

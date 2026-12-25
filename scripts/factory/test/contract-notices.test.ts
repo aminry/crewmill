@@ -75,6 +75,7 @@ function fixture() {
     ours: true,
     answer: true as boolean | 'absent',
     leadAnswers: true,
+    asleep: false,
   };
   const notices: { owner: string; message: string; reload?: boolean }[] = [];
   const told: string[] = [];
@@ -87,7 +88,7 @@ function fixture() {
       stateFile,
       ownerOf: () => world.owner,
       ours: () => world.ours,
-      asleep: () => false,
+      asleep: () => world.asleep,
       notify: (to, message, reload) => {
         notices.push({ owner: to, message, ...(reload ? { reload } : {}) });
         return world.answer;
@@ -118,6 +119,24 @@ describe('a failed contract run', () => {
     expect(notices).toHaveLength(1);
     expect(told).toEqual([]);
     expect(output).toEqual([]);
+  });
+
+  test("reloads a closed owner's session to hear it, and only a closed one", () => {
+    const { world, notices, pass, home } = fixture();
+    world.contracts.state = stateWith({ 'Contract: project 2': failed() });
+    world.asleep = true;
+    pass();
+    expect(notices).toEqual([
+      { owner, message: ownerNotice(home), reload: true },
+    ]);
+    world.asleep = false;
+    world.pulls = [{ number, headRefOid: next }];
+    world.contracts.state = stateWith(
+      { 'Contract: project 2': failed() },
+      next,
+    );
+    pass();
+    expect(notices[1]).not.toHaveProperty('reload');
   });
 
   test('a new head that fails again tells the owner again', () => {
@@ -248,6 +267,35 @@ test('only checked fields reach a notice: a test, log or context of another shap
     context: 'Contract: project 2',
     reason: `pair: ${'x'.repeat(191)}...`,
   });
+});
+
+test('a malformed record names nothing rather than failing the pass', () => {
+  const state = emptyContractState();
+  (state.heads as Record<string, unknown>)[head] = null;
+  expect(contractFailures(state, number, head)).toEqual([]);
+  state.heads[head] = {
+    subject: `pr:${number}`,
+    pairs: '{}',
+    contexts: [7, 'Contract: project 2'] as unknown as string[],
+    results: { 'Contract: project 2': null } as unknown as Record<
+      string,
+      ContractResult
+    >,
+    at: '2026-12-25T10:00:00Z',
+  };
+  expect(contractFailures(state, number, head)).toEqual([]);
+  // A test path with a `..` segment is not one firstFailingTest gives.
+  expect(
+    contractFailures(
+      stateWith({
+        'Contract: project 2': failed({
+          test: 'scripts/factory/contract/../../x.test.ts > x',
+        }),
+      }),
+      number,
+      head,
+    )[0],
+  ).not.toHaveProperty('test');
 });
 
 describe('the contract results', () => {

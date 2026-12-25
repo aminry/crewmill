@@ -1020,6 +1020,9 @@ export function prCheckNotices(deps: Deps): boolean {
             (branchCounts.get(pull.headRefName) ?? 0) + 1,
           );
       }
+      // The pull requests whose owner marker repair waits for a later pass:
+      // their stale marker names no owner to tell.
+      const deferred = new Set<number>();
       for (const pull of pulls) {
         if (!pull.foreignHead && recover) {
           const recovered = recover(config.repo, {
@@ -1028,7 +1031,10 @@ export function prCheckNotices(deps: Deps): boolean {
             branch: pull.headRefName,
             head: pull.headRefOid,
           });
-          if (recovered.kind === 'defer') continue;
+          if (recovered.kind === 'defer') {
+            deferred.add(pull.number);
+            continue;
+          }
           if (recovered.kind === 'repaired') {
             pull.body = recovered.pull.body;
             pull.updatedAt = recovered.pull.updated_at ?? pull.updatedAt;
@@ -1422,7 +1428,9 @@ export function prCheckNotices(deps: Deps): boolean {
         try {
           const told = contractNotices({
             contracts: deps.contracts,
-            pulls,
+            // A deferred repair is tried again on the next pass, and its
+            // notice with it, so the repaired owner hears rather than the lead.
+            pulls: pulls.filter(({ number }) => !deferred.has(number)),
             stateFile: join(dirname(deps.stateFile), CONTRACT_NOTICES),
             ownerOf: (pull) => {
               const owner = checkOwner(
