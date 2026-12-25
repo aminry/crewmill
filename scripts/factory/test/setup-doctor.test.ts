@@ -28,6 +28,7 @@ import { createProjectStep } from '../setup/steps/project.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
+import { expectPlanSchema } from './setup-plan-schema.ts';
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -109,6 +110,7 @@ function doctorDeps(
   return {
     out,
     deps: {
+      caller: { kind: 'owner' },
       steps,
       home,
       userHome: home,
@@ -322,10 +324,12 @@ test('crewmill setup previews through the command line and changes nothing', () 
   mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const answers = join(home, 'setup.yml');
   writeFileSync(answers, 'mergeQueue: none\njobs: []\nlead.model: opus\n');
+  const ghLog = join(bin, 'gh.log');
   stub(
     bin,
     'gh',
-    `case "$*" in
+    `echo "$*" >> '${ghLog}'
+case "$*" in
   "--version") echo 'gh version 2.88.1 (2026-03-12)' ;;
   "auth status") printf "github.com\\n  ✓ Logged in to github.com account tester (keyring)\\n  - Active account: true\\n  - Token scopes: 'read:org', 'repo', 'workflow'\\n" ;;
   *"repos/acme/shop/labels"*) echo '[]' ;;
@@ -356,7 +360,7 @@ esac`,
   stub(bin, 'gemini', 'exit 1');
   stub(bin, 'brew', 'echo "Homebrew 4.5.0"');
   stub(bin, 'pnpm', 'echo "10.22.0"');
-  const run = (...args: string[]) =>
+  const runAs = (session: NodeJS.ProcessEnv, ...args: string[]) =>
     spawnSync(
       process.execPath,
       [
@@ -372,11 +376,16 @@ esac`,
           PATH: `${bin}:${process.env.PATH}`,
           HOME: home,
           FACTORY_HOME: home,
+          // The owner's shell, unless the run names a session.
+          PASEO_AGENT_ID: '',
+          FACTORY_AGENT_ROLE: '',
+          ...session,
         },
         encoding: 'utf8',
         timeout: 20_000,
       },
     );
+  const run = (...args: string[]) => runAs({}, ...args);
   const before = snapshot(home);
   const dryState = run(
     'acme/shop',
@@ -460,6 +469,10 @@ esac`,
     `    2. run ${seat} launch lead --model opus: start the lead session on claude/claude-opus-5-5 and seat it`,
     '       starts a paid session through the runtime, in a local workspace on the product checkout',
     `       labels: team and role=lead; writes the Lead row of ${home}/roster.md`,
+    // From the owner's shell the digest is shown, with no --approve needed.
+    expect.stringMatching(
+      /^ {2}approval: this step starts a paid lead session and seats it; plan digest [0-9a-f]{16}$/,
+    ),
   ]);
   // The first-work template names the example project's own labels: its
   // builder seats' role labels, its waves and its task label.
@@ -496,9 +509,12 @@ esac`,
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
   const parsedPlan = JSON.parse(plan.stdout) as {
+    caller: string;
     steps: { id: string; questions: unknown[]; changes: unknown }[];
     answers: Record<string, unknown>;
   };
+  expectPlanSchema(parsedPlan);
+  expect(parsedPlan.caller).toBe('owner');
   expect(parsedPlan.steps.map((step) => step.id)).toEqual([
     'prerequisites',
     'runtime',
@@ -559,4 +575,108 @@ esac`,
   expect(missing.status).toBe(2);
   expect(missing.stderr).toContain('cannot read the answers file');
   expect(snapshot(home)).toEqual(before);
+
+  // The seated lead's session: the plan names the approval steps, and an
+  // apply of one without the owner's yes stops before any GitHub write.
+  const leadId = '33333333-3333-4333-8333-333333333333';
+  writeFileSync(
+    join(home, 'roster.md'),
+    [
+      '## Roster',
+      '<!-- roster:begin -->',
+      '| Role | Agent ID | Model |',
+      '| --- | --- | --- |',
+      `| Lead | ${leadId} | Claude |`,
+      '<!-- roster:end -->',
+      '',
+    ].join('\n'),
+  );
+  const leadSession = { PASEO_AGENT_ID: leadId, FACTORY_AGENT_ROLE: 'lead' };
+  const leadPlan = runAs(
+    leadSession,
+    'acme/shop',
+    '--plan',
+    '--json',
+    '--answers',
+    answers,
+  );
+  expect(leadPlan.stderr).toBe('');
+  expect(leadPlan.status).toBe(0);
+  const parsedLeadPlan = JSON.parse(leadPlan.stdout) as {
+    caller: string;
+    steps: {
+      id: string;
+      approval: {
+        reason: string;
+        digest: string | null;
+        required: boolean;
+      } | null;
+    }[];
+  };
+  expectPlanSchema(parsedLeadPlan);
+  expect(parsedLeadPlan.caller).toBe('lead');
+  const approvals = Object.fromEntries(
+    parsedLeadPlan.steps.map((step) => [step.id, step.approval]),
+  );
+  expect(approvals).toMatchObject({
+    prerequisites: null,
+    project: null,
+    'project-file': null,
+    'github-settings': {
+      reason: 'changes GitHub repository settings',
+      required: true,
+    },
+    jobs: { reason: 'installs or switches launchd jobs', required: true },
+    lead: { reason: 'starts a paid lead session and seats it' },
+    'first-work': null,
+    state: null,
+  });
+  const digest = approvals['github-settings']!.digest!;
+  expect(digest).toMatch(/^[0-9a-f]{16}$/);
+  const writes = () =>
+    readFileSync(ghLog, 'utf8')
+      .split('\n')
+      .filter((line) => line.includes('--method'));
+  const refused = runAs(
+    leadSession,
+    'acme/shop',
+    '--only',
+    'github-settings',
+    '--yes',
+    '--answers',
+    answers,
+  );
+  expect(refused.status).toBe(2);
+  expect(refused.stdout).toContain(
+    `  approval: this step changes GitHub repository settings; plan digest ${digest}`,
+  );
+  expect(refused.stderr).toContain(
+    `--approve github-settings=${digest} --owner-words`,
+  );
+  expect(writes()).toEqual([]);
+  // Another session's plan says so, and it may not record a yes.
+  const builder = {
+    PASEO_AGENT_ID: 'builder-1',
+    FACTORY_AGENT_ROLE: 'platform-a',
+  };
+  const builderPlan = runAs(builder, '--plan', '--json', '--only', 'state');
+  expect(JSON.parse(builderPlan.stdout).caller).toBe('session');
+  const builderYes = runAs(
+    builder,
+    'acme/shop',
+    '--only',
+    'github-settings',
+    '--yes',
+    '--answers',
+    answers,
+    '--approve',
+    `github-settings=${digest}`,
+    '--owner-words',
+    'yes',
+  );
+  expect(builderYes.status).toBe(2);
+  expect(builderYes.stderr).toContain(
+    "only the project's lead session records the owner's approval",
+  );
+  expect(writes()).toEqual([]);
 });

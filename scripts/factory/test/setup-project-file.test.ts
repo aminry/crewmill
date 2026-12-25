@@ -389,6 +389,7 @@ function harness(
     now: () => new Date('2026-12-25T08:00:00Z'),
   };
   const deps: EngineDeps = {
+    caller: { kind: 'owner' },
     steps,
     home,
     userHome: home,

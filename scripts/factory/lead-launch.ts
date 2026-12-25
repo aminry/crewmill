@@ -137,7 +137,7 @@ export function unseatedLeads(
 export function firstLeadPrompt(program: string) {
   return [
     `You are the ${TASK_PROJECT.name} owner’s desk (the lead), the first lead session of this installation.`,
-    `Read ${TASK_PROJECT.rules} and ${TASK_PROJECT.areas} from your checkout, and for factory operations see ${TASK_PROJECT.factoryNotes}.`,
+    `Read ${TASK_PROJECT.rules} and ${TASK_PROJECT.areas} from your checkout, and for factory operations see ${TASK_PROJECT.factoryNotes}. To set a repository up under the factory for the owner, follow ${TASK_PROJECT.setupNote}.`,
     `Keep your handover at ${program}/handover/lead.md: its current section holds the current state and ends with a ## History line, so a fresh session continues from it. Create it now.`,
     'Run crewmill roster for the current seats and crewmill status for the factory, then tell the owner you are ready and how to give you the first work (crewmill setup --only first-work prints the issue template).',
   ].join('\n');
