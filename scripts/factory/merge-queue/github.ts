@@ -175,7 +175,7 @@ const QUEUE_QUERY = `query($owner: String!, $name: String!, $branch: String!, $f
     mergeQueue(branch: $branch) {
       entries(first: $first, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { state headCommit { oid } pullRequest { number headRefOid } }
+        nodes { state pullRequest { number } }
       }
     }
   }
@@ -431,11 +431,7 @@ export function createGitHubEngine(
                 pageInfo?: { hasNextPage?: unknown; endCursor?: unknown };
                 nodes?: ({
                   state?: unknown;
-                  headCommit?: { oid?: unknown } | null;
-                  pullRequest?: {
-                    number?: unknown;
-                    headRefOid?: unknown;
-                  } | null;
+                  pullRequest?: { number?: unknown } | null;
                 } | null)[];
               } | null;
             } | null;
@@ -468,11 +464,7 @@ export function createGitHubEngine(
               ok: false,
               error: 'a merge queue entry could not be read',
             };
-          const head = node?.pullRequest?.headRefOid;
-          entries.set(number as number, {
-            state,
-            ...(typeof head === 'string' ? { head } : {}),
-          });
+          entries.set(number as number, { state });
         }
         if (listed.pageInfo?.hasNextPage !== true) return { ok: true, entries };
         if (typeof listed.pageInfo.endCursor !== 'string')

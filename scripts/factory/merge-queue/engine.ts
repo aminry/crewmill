@@ -58,8 +58,6 @@ export interface DraftRef {
 export interface QueueEntrySnapshot {
   /** `queued` while waiting its turn, `checking` once its group is tested or merging. */
   state: 'queued' | 'checking';
-  /** The pull request's head commit as the queue read it. */
-  head?: string;
 }
 
 /** Every entry of the engine's queue for the base, by pull request number. */

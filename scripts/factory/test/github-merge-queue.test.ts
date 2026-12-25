@@ -143,8 +143,7 @@ function model(
           .filter((one) => one.entry)
           .map((one) => ({
             state: one.entry!.state,
-            headCommit: { oid: one.head ?? HEAD },
-            pullRequest: { number: one.number, headRefOid: one.head ?? HEAD },
+            pullRequest: { number: one.number },
           }));
         return ok(
           JSON.stringify({
@@ -379,9 +378,9 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
     expect(read).toEqual({
       ok: true,
       entries: new Map([
-        [11, { state: 'queued', head: HEAD }],
-        [12, { state: 'checking', head: OTHER }],
-        [13, { state: 'checking', head: HEAD }],
+        [11, { state: 'queued' }],
+        [12, { state: 'checking' }],
+        [13, { state: 'checking' }],
       ]),
     });
     expect(graphqlCalls('mergeQueue(branch')).toHaveLength(1);
@@ -406,13 +405,7 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
                     hasNextPage: next,
                     endCursor: next ? `cursor-${number}` : null,
                   },
-                  nodes: [
-                    {
-                      state: 'QUEUED',
-                      headCommit: { oid: HEAD },
-                      pullRequest: { number, headRefOid: HEAD },
-                    },
-                  ],
+                  nodes: [{ state: 'QUEUED', pullRequest: { number } }],
                 },
               },
             },
@@ -430,8 +423,8 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
     expect(paged.engine.readQueue!()).toEqual({
       ok: true,
       entries: new Map([
-        [1, { state: 'queued', head: HEAD }],
-        [2, { state: 'queued', head: HEAD }],
+        [1, { state: 'queued' }],
+        [2, { state: 'queued' }],
       ]),
     });
     const second = paged.graphqlCalls('mergeQueue(branch')[1]!;
