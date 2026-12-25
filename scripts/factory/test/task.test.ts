@@ -560,6 +560,10 @@ test('desk records and relays an owner answer to the original asking session onc
     ],
     [desk, 'OWNER ANSWER (relayed, unverified): ask:rollout recorded'],
   ]);
+  expect(sends.map((args) => args[args.indexOf('--behavior') + 1])).toEqual([
+    'steer',
+    'queue',
+  ]);
 });
 
 test('only the current lead session on the roster may open, update or resolve queue-gate outage incidents', () => {

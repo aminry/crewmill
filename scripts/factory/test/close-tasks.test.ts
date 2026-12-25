@@ -92,6 +92,22 @@ const run: Runner = (command, args) => {
       jobs: world.nightlies.find((n) => n.id === id)!.jobs ?? greenJobs,
     });
   }
+  if (
+    args[0] === 'api' &&
+    args[1]!.startsWith(`repos/${PRODUCT_REPO}/issues/`)
+  ) {
+    const id = Number(/\/issues\/(\d+)$/.exec(args[1]!)?.[1]);
+    const issue = world.issues[id];
+    if (!issue) return { code: 1, stdout: '', stderr: 'dial tcp' };
+    return ok({
+      number: id,
+      state: (issue.state ?? 'OPEN').toLowerCase(),
+      state_reason: issue.stateReason ? issue.stateReason.toLowerCase() : null,
+      title: issue.title,
+      labels: (issue.labels ?? ['type:task']).map((name) => ({ name })),
+      repository_url: `https://api.github.com/repos/${PRODUCT_REPO}`,
+    });
+  }
   if (args[0] === 'api') {
     expect(args[1]).toBe(
       `repos/${PRODUCT_REPO}/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=success&per_page=10`,
@@ -106,16 +122,6 @@ const run: Runner = (command, args) => {
         status: 'completed',
         conclusion: 'success',
       })),
-    });
-  }
-  if (args[0] === 'issue' && args[1] === 'view') {
-    const issue = world.issues[Number(args[2])];
-    if (!issue) return { code: 1, stdout: '', stderr: 'dial tcp' };
-    return ok({
-      state: issue.state ?? 'OPEN',
-      stateReason: issue.stateReason ?? '',
-      title: issue.title,
-      labels: (issue.labels ?? ['type:task']).map((name) => ({ name })),
     });
   }
   if (args[0] === 'issue' && args[1] === 'close')
@@ -193,6 +199,8 @@ describe('close-tasks', () => {
         'issue',
         'close',
         '280',
+        '--repo',
+        PRODUCT_REPO,
         '--reason',
         'completed',
         '--comment',

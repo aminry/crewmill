@@ -441,6 +441,14 @@ function paseoReads(args: readonly string[]) {
     args[2] === '--json'
   )
     return true;
+  if (
+    args.length === 4 &&
+    args[0] === 'usage' &&
+    args[1] === 'ls' &&
+    args[2] === '--refresh' &&
+    args[3] === '--json'
+  )
+    return true;
   return false;
 }
 

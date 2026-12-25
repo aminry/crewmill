@@ -26,6 +26,7 @@ import {
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import type { Roster } from './product.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import {
   BUILDER_ROLES,
@@ -225,11 +226,9 @@ type Sent = Record<string, string>;
  * brief that lags a recycle must wake nobody. The identity check is send.ts's;
  * unlike `crewmill send`, this timed job never reloads an unloaded session.
  */
-function listedSessions(run: Runner): unknown {
-  const listed = run('paseo', ['ls', '--json', '--background']);
-  if (listed.code !== 0) return null;
+function listedSessions(run: Runner, runtime?: AgentRuntime): unknown {
   try {
-    return JSON.parse(listed.stdout);
+    return runtimeFor(run, { runtime }).list();
   } catch {
     return null;
   }
@@ -267,6 +266,7 @@ export function ownerRolesOf(
 
 export interface NotifyDeps {
   run: Runner;
+  runtime?: AgentRuntime;
   /** The texts of the raised escalations by subject (escalate.ts). */
   escalations?: ReadonlyMap<string, string>;
   /** A subject's labels in the ledger, for priority wording. */
@@ -631,14 +631,18 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     if (problems.has(role)) return problems.get(role) ?? null;
     const id = deps.roster?.[role];
     if (!id) return `the roster has no ${role}`;
-    if (sessions === undefined) sessions = listedSessions(deps.run);
+    const runtime = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    });
+    if (sessions === undefined) sessions = listedSessions(deps.run, runtime);
     const why = recipientProblem(
       sessions,
       id,
       role,
       DEFER_ROLES.has(role)
         ? (closed) => {
-            const refusal = reloadProblem(deps.run, closed);
+            const refusal = reloadProblem(deps.run, closed, runtime);
             if (!refusal) sleeping.set(role, closed);
             return refusal;
           }

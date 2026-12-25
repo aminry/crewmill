@@ -2,15 +2,15 @@
 // steps"): detects Paseo and its daemon plus each provider CLI (`claude`,
 // `codex`, `gemini`) with its login, offers only the runtimes usable on this
 // Mac (suggesting Paseo when it is already running), and records the chosen
-// runtime in `<home>/settings.json`.
+// runtime in `<home>/installation-settings.json`.
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import {
-  formatInstallationSettings,
   installationSettingsPath,
   isRuntimeKind,
   readInstallationSettings,
-  type RuntimeKind,
-} from '../../installation-settings.ts';
+} from '../../runtime/settings.ts';
+import type { RuntimeKind } from '../../runtime/runtime.ts';
 import {
   probeRuntimes,
   type PaseoDetection,
@@ -50,9 +50,10 @@ function detectRuntime(
   const settingsPath = context.home
     ? installationSettingsPath(context.home)
     : null;
-  const recorded = context.home
-    ? (readInstallationSettings(context.home).runtime ?? null)
-    : null;
+  const recorded =
+    context.home && settingsPath && existsSync(settingsPath)
+      ? readInstallationSettings(context.home).runtime
+      : null;
 
   const lines: string[] = [
     probe.paseo.installed
@@ -147,7 +148,7 @@ export function createRuntimeStep(
           kind: 'file',
           summary: `record ${chosen} runtime in installation settings`,
           path: facts.settingsPath,
-          content: formatInstallationSettings({ version: 1, runtime: chosen }),
+          content: `${JSON.stringify({ version: 1, runtime: chosen }, null, 2)}\n`,
           mode: 0o600,
         },
       ];

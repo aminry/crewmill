@@ -1,6 +1,5 @@
 import { syncAskBodies } from './ask-bodies.ts';
 import type { Collector, Context, Observation } from './collect.ts';
-import { readIssue } from './collectors/backlog.ts';
 import {
   deskHoldReasons,
   ISSUE_NUMBER,
@@ -11,52 +10,27 @@ import { PRODUCT, TASK_PROJECT } from './project.ts';
 import { type Runner } from './runner.ts';
 import { record } from './state.ts';
 import { textProblem } from './schema.ts';
+import { taskStore, type TaskStore } from './task-store/index.ts';
 
-interface IssueComment {
-  id: number;
-  body: string;
-  author_association: string;
-  created_at?: string;
-}
-
-const endpoint = (issue: string) => `repos/${PRODUCT.repo}/issues/${issue}`;
-
-function comments(run: Runner, path: string): IssueComment[] {
-  const response = run('gh', ['api', path], { timeoutMs: 10_000 });
-  if (response.code !== 0) throw new Error('issue comments unavailable');
-  const parsed: unknown = JSON.parse(response.stdout);
-  if (
-    !Array.isArray(parsed) ||
-    !parsed.every(
-      (comment: IssueComment) =>
-        Number.isSafeInteger(comment?.id) &&
-        typeof comment.body === 'string' &&
-        typeof comment.author_association === 'string',
-    )
-  )
-    throw new Error('invalid issue comments');
-  return parsed;
-}
-
-/** Read one GitHub comment just before starting a candidate.
- * The REST count identifies the last page when there is one result per page.
+/** Read one comment just before starting a candidate.
+ * The count identifies the last page when there is one result per page.
  */
 export function latestLeadHandoff(
   run: Runner,
   issue: string,
   count: number | undefined,
+  store: TaskStore = taskStore(run),
 ) {
   if (!count) return null;
-  const listed = comments(
-    run,
-    `${endpoint(issue)}/comments?per_page=1&page=${count}`,
-  );
+  const listed = store.comments(issue, { perPage: 1, page: count });
   const last = listed[0];
   if (listed.length !== 1 || !last)
     throw new Error('the last issue comment changed');
-  if (last.author_association !== 'OWNER') return null;
+  if (!Number.isSafeInteger(last.id) || last.id <= 0)
+    throw new Error('invalid issue comments');
+  if (!last.isOwner) return null;
   const body = last.body.replace(/\r\n/g, '\n').trimStart();
-  if (!Number.isFinite(Date.parse(last.created_at ?? '')))
+  if (!Number.isFinite(Date.parse(last.createdAt ?? '')))
     throw new Error('invalid issue comment time');
   const heading =
     /^#{1,6}[ \t]+Handoff to (?:the )?(?:release )?lead[ \t]*(?:\n|$)/i.test(
@@ -71,7 +45,7 @@ export function latestLeadHandoff(
     'remaining work handed to the lead';
   return {
     id: last.id,
-    at: last.created_at!,
+    at: last.createdAt!,
     reason: textProblem('reason', reason)
       ? 'remaining work handed to the lead'
       : reason,
@@ -119,33 +93,29 @@ function answerComment(ask: SubjectState, prefix = 'factory') {
   ].join('\n');
 }
 
-function postAnswer(run: Runner, issue: string, ask: SubjectState) {
-  const path = `${endpoint(issue)}/comments`;
+function postAnswer(store: TaskStore, issue: string, ask: SubjectState) {
   const body = answerComment(ask);
   const previous = answerComment(ask, TASK_PROJECT.prefix);
-  const since = encodeURIComponent(
-    new Date(Date.parse(ask.since!) - 1_000).toISOString(),
-  );
-  // A restarted pass may be retrying after GitHub accepted the comment.
+  const since = new Date(Date.parse(ask.since!) - 1_000).toISOString();
+  // A restarted pass may be retrying after the store accepted the comment.
   for (let page = 1; page <= 3; page++) {
-    const listed = comments(
-      run,
-      `${path}?since=${since}&per_page=100&page=${page}`,
-    );
+    const listed = store.comments(issue, { since, perPage: 100, page });
     if (
       listed.some(
         (comment) =>
-          comment.author_association === 'OWNER' &&
+          comment.isOwner &&
           (comment.body === body || comment.body === previous),
       )
     )
       return true;
-    if (listed.length < 100)
-      return (
-        run('gh', ['api', '--method', 'POST', path, '-f', `body=${body}`], {
-          timeoutMs: 10_000,
-        }).code === 0
-      );
+    if (listed.length < 100) {
+      try {
+        store.comment(issue, body);
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
   return false;
 }
@@ -156,6 +126,7 @@ function postAnswer(run: Runner, issue: string, ask: SubjectState) {
 export const deskIssues: Collector = {
   name: 'desk-issues',
   collect({ state, run, paths, now }) {
+    const store = taskStore(run);
     const decisions = issueDecisions(state);
     const issues = new Set(decisions.keys());
     for (const subject of Object.values(state.subjects))
@@ -176,7 +147,7 @@ export const deskIssues: Collector = {
         !subject.fields.desk_label_owned
       )
         continue;
-      // The backlog checks GitHub's label every tick. A stable open hold
+      // The backlog checks the store's label every tick. A stable open hold
       // needs no issue request until an answer or a label change needs action,
       // once this pass has seen the label on the issue itself.
       if (
@@ -186,15 +157,13 @@ export const deskIssues: Collector = {
         (subject.fields.desk_handoff || entry?.open.length)
       )
         continue;
-      const fresh = readIssue(run, issue);
+      const fresh = store.get(issue);
       if (!fresh) {
         errors.push(`#${issue} read`);
         continue;
       }
       let owned = subject?.fields.desk_label_owned === true;
-      const hasLabel = fresh.labels.some(
-        (label) => label.name === PRODUCT.labels.blocked,
-      );
+      const hasLabel = fresh.labels.includes(PRODUCT.labels.blocked);
       const fields: Record<string, unknown> = {};
       let allPosted = true;
       const receipts = Array.isArray(subject?.fields.desk_answers)
@@ -202,7 +171,7 @@ export const deskIssues: Collector = {
         : [];
       for (const ask of entry?.pending ?? []) {
         try {
-          if (!postAnswer(run, issue, ask))
+          if (!postAnswer(store, issue, ask))
             throw new Error('answer not posted');
           receipts.push(ask.issueAnswer!.line);
         } catch {
@@ -268,7 +237,7 @@ export const deskIssues: Collector = {
       )
         fields.desk_label_seen = true;
       if (held && !hasLabel) {
-        // Persist ownership before the GitHub write. A process can crash between
+        // Persist ownership before the store write. A process can crash between
         // the two, so the next pass can still release the label it added.
         if (!owned) {
           const ownership = record(
@@ -297,52 +266,36 @@ export const deskIssues: Collector = {
           );
           owned = ownership.written;
         }
-        if (
-          owned &&
-          run(
-            'gh',
-            [
-              'api',
-              '--method',
-              'POST',
-              `${endpoint(issue)}/labels`,
-              '-f',
-              `labels[]=${PRODUCT.labels.blocked}`,
-            ],
-            { timeoutMs: 10_000 },
-          ).code === 0
-        ) {
-          fields.blocked_label = true;
-          if (typeof subject?.fields.desk_handoff === 'string')
-            fields.desk_label_seen = true;
-        } else if (owned) {
-          errors.push(`#${issue} add blocked label`);
+        if (owned) {
+          try {
+            store.update(issue, { addLabels: [PRODUCT.labels.blocked] });
+            fields.blocked_label = true;
+            if (typeof subject?.fields.desk_handoff === 'string')
+              fields.desk_label_seen = true;
+          } catch {
+            errors.push(`#${issue} add blocked label`);
+          }
         }
       } else if (!held && owned) {
-        if (
-          !hasLabel ||
-          run(
-            'gh',
-            [
-              'api',
-              '--method',
-              'DELETE',
-              `${endpoint(issue)}/labels/${encodeURIComponent(PRODUCT.labels.blocked)}`,
-            ],
-            { timeoutMs: 10_000 },
-          ).code === 0
-        ) {
+        if (!hasLabel) {
           fields.desk_label_owned = null;
           fields.desk_label_seen = null;
           fields.blocked_label = null;
         } else {
-          errors.push(`#${issue} remove blocked label`);
+          try {
+            store.update(issue, { removeLabels: [PRODUCT.labels.blocked] });
+            fields.desk_label_owned = null;
+            fields.desk_label_seen = null;
+            fields.blocked_label = null;
+          } catch {
+            errors.push(`#${issue} remove blocked label`);
+          }
         }
       }
       if (Object.keys(fields).length)
         observations.push({ subject: `issue:${issue}`, fields });
     }
-    errors.push(...syncAskBodies({ state, run, paths, now }));
+    errors.push(...syncAskBodies({ state, run, paths, now, store }));
     return {
       observations,
       ...(errors.length

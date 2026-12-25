@@ -93,7 +93,7 @@ function setup(options: Options = {}) {
       if (commentFailures-- > 0) return { code: 1, stdout: '', stderr: 'no' };
       return ok({ id: 1 });
     }
-    const asked = args.find((arg) => arg.startsWith('n='))?.slice(2);
+    const asked = args.find((arg) => arg.startsWith('number='))?.slice(7);
     if (args[1] === 'graphql' && (asked === '9685' || asked === '9686')) {
       if (!read) return { code: 1, stdout: '', stderr: 'no' };
       return ok({

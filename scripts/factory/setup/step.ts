@@ -138,6 +138,8 @@ export interface SetupContext {
   /** The installation's home, where the setup state is kept. */
   home: string;
   env: NodeJS.ProcessEnv;
+  /** Non-secret answers known so far (CLI arguments, answers file, setup state). */
+  answers?: Answers;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;
   /**

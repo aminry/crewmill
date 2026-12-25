@@ -9,11 +9,10 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
-  formatInstallationSettings,
   installationSettingsPath,
   parseInstallationSettings,
   readInstallationSettings,
-} from '../installation-settings.ts';
+} from '../runtime/settings.ts';
 import { loadProjectSnapshot } from '../project-file.ts';
 import {
   effectiveProjectConfig,
@@ -121,7 +120,8 @@ describe('read-only allowlist and installation settings', () => {
     ['paseo', ['status', '--json'], true],
     ['paseo', ['provider', 'ls', '--json'], true],
     ['paseo', ['usage', 'ls', '--json'], true],
-    ['paseo', ['usage', 'ls', '--refresh', '--json'], false],
+    ['paseo', ['usage', 'ls', '--refresh', '--json'], true],
+    ['paseo', ['usage', 'ls', '--host', 'evil.example', '--json'], false],
     ['paseo', ['status', '--host', 'evil.example', '--json'], false],
     ['paseo', ['run', 'hello'], false],
     ['paseo', ['send', 'abc', 'hi'], false],
@@ -147,10 +147,13 @@ describe('read-only allowlist and installation settings', () => {
 
   test('installation settings parse valid values and refuse damaged or unknown keys', () => {
     const home = testTempDir('setup-settings-');
-    expect(readInstallationSettings(home)).toEqual({ version: 1 });
+    expect(readInstallationSettings(home)).toEqual({
+      version: 1,
+      runtime: 'paseo',
+    });
     writeFileSync(
       installationSettingsPath(home),
-      formatInstallationSettings({ version: 1, runtime: 'standalone' }),
+      `${JSON.stringify({ version: 1, runtime: 'standalone' }, null, 2)}\n`,
       { mode: 0o600 },
     );
     expect(readInstallationSettings(home)).toEqual({
@@ -177,11 +180,12 @@ describe('read-only allowlist and installation settings', () => {
     ).toThrow(/unknown key: extra/);
   });
 
-  test('SETUP_STEPS registers prerequisites, runtime, accounts and state in order', () => {
+  test('SETUP_STEPS registers prerequisites, runtime, accounts, github-settings and state in order', () => {
     expect(SETUP_STEPS.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
       'accounts',
+      'github-settings',
       'state',
     ]);
   });
@@ -665,7 +669,7 @@ describe('accounts step', () => {
     const home = testTempDir('setup-accounts-home-');
     writeFileSync(
       installationSettingsPath(home),
-      formatInstallationSettings({ version: 1, runtime: 'paseo' }),
+      `${JSON.stringify({ version: 1, runtime: 'paseo' }, null, 2)}\n`,
       { mode: 0o600 },
     );
     const step = createAccountsStep({
@@ -755,7 +759,7 @@ describe('accounts step', () => {
     writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
     writeFileSync(
       installationSettingsPath(home),
-      formatInstallationSettings({ version: 1, runtime: 'standalone' }),
+      `${JSON.stringify({ version: 1, runtime: 'standalone' }, null, 2)}\n`,
       { mode: 0o600 },
     );
     const step = createAccountsStep({
@@ -810,7 +814,7 @@ describe('accounts step', () => {
     writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
     writeFileSync(
       installationSettingsPath(home),
-      formatInstallationSettings({ version: 1, runtime: 'standalone' }),
+      `${JSON.stringify({ version: 1, runtime: 'standalone' }, null, 2)}\n`,
       { mode: 0o600 },
     );
     const step = createAccountsStep({

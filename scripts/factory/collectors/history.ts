@@ -14,13 +14,13 @@ import { join } from 'node:path';
 import type { Collector, Context, Observation } from '../collect.ts';
 import { landingsOf } from '../landings.ts';
 import { REPO } from '../mergify-landed.ts';
-import { json, type Runner } from '../runner.ts';
+import type { Runner } from '../runner.ts';
 import { stamp } from '../schema.ts';
+import { taskStore, type TaskStore } from '../task-store/index.ts';
 
 /** How far back the train history goes on each pass. */
 export const HISTORY_DAYS = 30;
 const ISSUES_EVERY_MS = 30 * 60_000;
-const MAX_PAGES = 20;
 
 interface ClosedIssue {
   number: number;
@@ -29,38 +29,29 @@ interface ClosedIssue {
   stateReason: string;
 }
 
-interface RestClosedIssue {
-  number: number;
-  title: string;
-  closed_at?: string | null;
-  state_reason?: string | null;
-  pull_request?: unknown;
-}
-
 /**
- * Read closed `type:task` non-PR issues via GitHub REST (zero GraphQL cost).
+ * Read closed `type:task` non-PR issues via TaskStore (zero GraphQL cost).
  * Fails closed if the list exceeds MAX_PAGES so a truncated page
  * never reopens completed tasks.
  */
-export function closedTaskIssues(run: Runner): ClosedIssue[] {
-  const byNumber = new Map<number, ClosedIssue>();
-  for (let page = 1; page <= MAX_PAGES; page += 1) {
-    const listed = json<RestClosedIssue[]>(run, 'gh', [
-      'api',
-      `repos/${REPO}/issues?state=closed&labels=type%3Atask&sort=created&direction=asc&per_page=100&page=${page}`,
-    ]);
-    for (const item of listed) {
-      if (item.pull_request !== undefined || !item.closed_at) continue;
-      byNumber.set(item.number, {
-        number: item.number,
-        title: item.title,
-        closedAt: item.closed_at,
-        stateReason: (item.state_reason ?? '').toUpperCase(),
-      });
-    }
-    if (listed.length < 100) return [...byNumber.values()];
-  }
-  throw new Error(`closed task issues did not fit in ${MAX_PAGES} REST pages`);
+export function closedTaskIssues(
+  run: Runner,
+  store: TaskStore = taskStore(run, { repo: REPO }),
+): ClosedIssue[] {
+  return store
+    .list({ state: 'closed', label: PRODUCT.labels.task })
+    .flatMap((task) =>
+      task.closedAt
+        ? [
+            {
+              number: Number(task.id),
+              title: task.title,
+              closedAt: task.closedAt,
+              stateReason: (task.stateReason ?? '').toUpperCase(),
+            },
+          ]
+        : [],
+    );
 }
 
 /** Plan tasks whose issue was closed as completed, with when. */

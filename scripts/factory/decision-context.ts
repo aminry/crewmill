@@ -1,5 +1,6 @@
 import type { FactoryState } from './fold.ts';
 import { isOverdueAsk } from './issue-decisions.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 
 /** Only open owner decisions are shared with the desk. Keep question text and
@@ -58,13 +59,12 @@ export function decisionsSinceTurn(
   run: Runner,
   id: string,
   state: () => FactoryState,
+  runtime?: AgentRuntime,
 ) {
-  const result = run('paseo', ['inspect', id, '--json']);
-  if (result.code !== 0) return '';
   try {
-    const desk = JSON.parse(result.stdout);
-    const updated = Date.parse(desk?.UpdatedAt);
-    if (desk?.Id !== id || desk.Archived !== false || !Number.isFinite(updated))
+    const desk = runtimeFor(run, { runtime }).inspect(id);
+    const updated = Date.parse(desk.updatedAt ?? '');
+    if (desk.id !== id || desk.archived !== false || !Number.isFinite(updated))
       return '';
     const decisions = ownerDecisions(state(), updated);
     return decisions.length

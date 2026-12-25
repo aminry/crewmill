@@ -3,15 +3,11 @@
 // quota readings, asks for a routing preset (or custom provider assignment for
 // lead, builders and reviewers), previews the exact routing patch and applies
 // it through `crewmill config apply`.
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  isRuntimeKind,
-  readInstallationSettings,
-  type RuntimeKind,
-} from '../../installation-settings.ts';
 import {
   ownProjectRevision,
   productDirectory,
@@ -23,7 +19,14 @@ import {
   readOperations,
   routingSettings,
 } from '../../project-operations.ts';
-import { parseUsageReports, readUsage, type Reading } from '../../usage.ts';
+import { createPaseoRuntime } from '../../runtime/paseo.ts';
+import type { RuntimeKind } from '../../runtime/runtime.ts';
+import {
+  installationSettingsPath,
+  isRuntimeKind,
+  readInstallationSettings,
+} from '../../runtime/settings.ts';
+import { readUsage, type Reading } from '../../usage.ts';
 import {
   paseoAccountsFor,
   probeRuntimes,
@@ -184,9 +187,10 @@ function detectAccounts(
 ): { facts: AccountsFacts; lines: string[] } {
   const now = (options.now ?? (() => new Date()))();
   const userHome = options.userHome ?? context.env.HOME ?? homedir();
-  const recordedRuntime = context.home
-    ? (readInstallationSettings(context.home).runtime ?? null)
-    : null;
+  const recordedRuntime =
+    context.home && existsSync(installationSettingsPath(context.home))
+      ? readInstallationSettings(context.home).runtime
+      : null;
   const probe = probeRuntimes(context.run, context.env, userHome);
   const paseoAccounts = paseoAccountsFor(probe.paseo.providers);
   const standaloneAccounts = standaloneAccountsFor(probe.clis);
@@ -200,15 +204,10 @@ function detectAccounts(
 
   let freshReadings: Reading[] = [];
   if (probe.paseo.usable) {
-    const usageResult = context.run('paseo', ['usage', 'ls', '--json'], {
-      timeoutMs: 15_000,
-    });
-    if (usageResult.code === 0) {
-      try {
-        freshReadings = parseUsageReports(JSON.parse(usageResult.stdout));
-      } catch {
-        // Paseo output may not be JSON; keep cached readings only.
-      }
+    try {
+      freshReadings = createPaseoRuntime(context.run).usage();
+    } catch {
+      // Paseo usage may be unavailable; keep cached readings only.
     }
   }
   const cachedReadings = context.home ? readUsage(context.home, now) : [];

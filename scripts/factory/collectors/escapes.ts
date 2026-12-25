@@ -14,8 +14,7 @@ import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { causedByOf, ESCAPE_FIRST_DAY } from '../escapes.ts';
-import { PRODUCT_REPO } from '../project.ts';
-import { json } from '../runner.ts';
+import { taskStore, type Task } from '../task-store/index.ts';
 import { rateProblem } from './github.ts';
 
 /** One page is 100 issues; a pass reads at most this many, and the next carries on. */
@@ -69,12 +68,10 @@ function writeCache(root: string, cache: Cache) {
 }
 
 /** The pull requests an issue counts as caused by: none once it is closed as not planned or a duplicate. */
-export function issueCauses(issue: RestIssue): number[] {
-  if (
-    issue.state_reason === 'not_planned' ||
-    issue.state_reason === 'duplicate'
-  )
-    return [];
+export function issueCauses(issue: RestIssue | Task): number[] {
+  const reason =
+    'stateReason' in issue ? issue.stateReason : issue.state_reason;
+  if (reason === 'not_planned' || reason === 'duplicate') return [];
   return causedByOf(issue.body);
 }
 
@@ -83,39 +80,20 @@ export const escapes: Collector = {
   collect(context) {
     const skipped = rateProblem(context.run);
     if (skipped) return { observations: [], skipped };
+    const store = taskStore(context.run);
     const cache = readCache(context.paths.root);
-    let since = cache.since;
-    // Resume by time, not by page number: an issue changed while this pass
-    // reads would shift a page and skip one at the next page's start.
-    let page = 1;
-    for (let request = 0; request < ESCAPE_PAGES_PER_PASS; request += 1) {
-      const listed = json<RestIssue[]>(context.run, 'gh', [
-        'api',
-        `repos/${PRODUCT_REPO}/issues?state=all&sort=updated&direction=asc&since=${encodeURIComponent(since)}&per_page=100&page=${page}`,
-      ]);
-      for (const item of listed) {
-        if (
-          item.pull_request !== undefined ||
-          !Number.isSafeInteger(item.number) ||
-          item.number < 1
-        )
-          continue;
-        const causes = issueCauses(item);
-        if (causes.length) cache.issues[String(item.number)] = causes;
-        else delete cache.issues[String(item.number)];
-      }
-      if (listed.length < 100) {
-        // Everything up to now is read: carry on from just before this pass.
-        since = new Date(context.now.getTime() - OVERLAP_MS).toISOString();
-        break;
-      }
-      const last = listed.at(-1)?.updated_at;
-      if (typeof last === 'string' && Date.parse(last) > Date.parse(since)) {
-        since = last;
-        page = 1;
-      } else page += 1; // A hundred changes in one second: page on.
+    const { tasks, nextSince, complete } = store.listChanges(
+      cache.since,
+      ESCAPE_PAGES_PER_PASS,
+    );
+    for (const task of tasks) {
+      const causes = issueCauses(task);
+      if (causes.length) cache.issues[task.id] = causes;
+      else delete cache.issues[task.id];
     }
-    cache.since = since;
+    cache.since = complete
+      ? new Date(context.now.getTime() - OVERLAP_MS).toISOString()
+      : nextSince;
     writeCache(context.paths.root, cache);
 
     // The pull requests each issue names, flipped, for those the state knows:

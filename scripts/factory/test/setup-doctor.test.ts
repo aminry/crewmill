@@ -13,6 +13,7 @@ import { checkRunnerExposure } from '../runner-exposure.ts';
 import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
+import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -292,8 +293,23 @@ function git(checkout: string) {
 
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
+  const bin = testTempDir('setup-cli-bin-');
   const answers = join(home, 'setup.yml');
   writeFileSync(answers, 'mergeQueue: none\n');
+  stub(
+    bin,
+    'gh',
+    `case "$*" in
+  "--version") echo 'gh version 2.88.1 (2026-03-12)' ;;
+  "auth status") printf "github.com\\n  ✓ Logged in to github.com account tester (keyring)\\n  - Active account: true\\n  - Token scopes: 'read:org', 'repo', 'workflow'\\n" ;;
+  *"repos/acme/shop/labels"*) echo '[]' ;;
+  *"repos/acme/shop/rulesets"*) echo '[]' ;;
+  *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
+  *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
+  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","permissions":{"admin":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  *) echo "unexpected gh call: $*" >&2; exit 1 ;;
+esac`,
+  );
   const run = (...args: string[]) =>
     spawnSync(
       process.execPath,
@@ -305,7 +321,12 @@ test('crewmill setup previews through the command line and changes nothing', () 
         ...args,
       ],
       {
-        env: { ...process.env, HOME: home, FACTORY_HOME: home },
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          HOME: home,
+          FACTORY_HOME: home,
+        },
         encoding: 'utf8',
         timeout: 20_000,
       },
@@ -331,13 +352,37 @@ test('crewmill setup previews through the command line and changes nothing', () 
     '  changes: none',
     '',
   ]);
-  const dryAll = run('acme/shop', '--dry-run', '--answers', answers);
-  expect(dryAll.stderr).toBe('');
-  expect(dryAll.status).toBe(0);
-  expect(dryAll.stdout).toContain('[1/4] prerequisites:');
-  expect(dryAll.stdout).toContain('[2/4] runtime:');
-  expect(dryAll.stdout).toContain('[3/4] accounts:');
-  expect(dryAll.stdout).toContain(`[4/4] state: ${createStateStep().title}`);
+  const dry = run('acme/shop', '--dry-run', '--answers', answers);
+  expect(dry.stderr).toBe('');
+  expect(dry.status).toBe(0);
+  const lines = dry.stdout.split('\n');
+  expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContainEqual(
+    expect.stringMatching(/^\[1\/5\] prerequisites:/),
+  );
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/5\] runtime:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/5\] accounts:/));
+  expect(lines).toContain(
+    `[4/5] github-settings: ${createGithubSettingsStep().title}`,
+  );
+  expect(lines).toContain(
+    '    repository: acme/shop (default branch: main, admin: yes)',
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/labels:'),
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
+  );
+  expect(lines.slice(-7)).toEqual([
+    `[5/5] state: ${createStateStep().title}`,
+    '  detected:',
+    `    project home ${home}: present`,
+    `    event log ${join(home, 'events.jsonl')}: missing`,
+    expect.stringMatching(/^ {4}product checkout \S+: present$/),
+    '  changes: none',
+    '',
+  ]);
   const plan = run('--plan', '--json');
   expect(plan.status).toBe(0);
   const parsedPlan = JSON.parse(plan.stdout) as {
@@ -348,9 +393,14 @@ test('crewmill setup previews through the command line and changes nothing', () 
     'prerequisites',
     'runtime',
     'accounts',
+    'github-settings',
     'state',
   ]);
-  expect(parsedPlan.steps.at(-1)).toMatchObject({
+  expect(parsedPlan.steps[3]).toMatchObject({
+    id: 'github-settings',
+    questions: [],
+  });
+  expect(parsedPlan.steps[4]).toMatchObject({
     id: 'state',
     questions: [],
     changes: [],

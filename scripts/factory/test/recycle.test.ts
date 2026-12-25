@@ -5619,6 +5619,8 @@ describe('the capacity router (issue 3403)', () => {
       (status) => {
         const t = claimlessDraft(status, [
           {
+            id: 1,
+            author_association: 'NONE',
             created_at: '2026-12-01T20:09:00Z',
             body: 'Untrusted comment body must not reach the prompt.',
           },

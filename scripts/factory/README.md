@@ -683,8 +683,8 @@ Its clocks and receipts are in `seat-handoff.json` in the factory home; an inval
 Run `crewmill send <role> "<message>"` from any directory.
 The installed command uses the factory's product checkout and private roster.
 It says what happened to the message: `sent to` with "delivered now" when the session was not in a turn, `queued for` with how long the running turn has run (since its last prompt) when the message waits for the turn's end, and `sent to` with the same age when a message steers into a running turn.
-A message from an agent is queued and one from outside an agent steers, with one exception: a review verdict steers into its builder's turn, because that turn may be waiting for it.
-A builder's turn can run for hours, so a queued message can arrive after the work it meant to stop.
+A message from an agent is queued and one from outside an agent steers, with two exceptions: a review verdict and a message from the current lead session to a builder (including a second seat) steer into the builder's turn, because that turn may be waiting for it.
+A builder's turn can run for hours, and a steered message that the builder has not read is lost if its turn is interrupted, so a stop order still uses `--interrupt`.
 `crewmill send --interrupt <role> "<message>"` (the flag may also follow the role) replaces the running turn with the message, for a stop order.
 Only the owner shell or the current lead session may use it, and it is refused for the lead as a target.
 BLOCKED or DECISION messages to the lead keep the queued delivery.
@@ -915,8 +915,9 @@ After its changes the step detects afresh and must plan nothing more, then `veri
 
 The registered steps run in plan order:
 `prerequisites` checks macOS, Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
-`runtime` detects Paseo and its daemon alongside the `claude`, `codex` and `gemini` CLIs and their login status, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `settings.json` in the installation home;
+`runtime` detects Paseo and its daemon alongside the `claude`, `codex` and `gemini` CLIs and their login status, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
 `accounts` detects the active runtime's provider accounts and quota readings, asks for a routing preset or custom provider assignment, previews the routing patch and applies it through `crewmill config apply`;
+`github-settings` reconciles labels, merge methods, the default branch ruleset and repository variables;
 `state` holds the checks the doctor made before setup had steps.
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
@@ -929,11 +930,18 @@ Each answer a person gives is written at once to `setup-state.json` in the insta
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
 
-`crewmill doctor` runs every step's `detect` and `verify` and nothing else, so any role may run it.
+`crewmill doctor` runs every step's `detect` and `verify` and nothing else.
+The `github-settings` step creates the project file's labels, updates the repository's merge method settings, creates or merges the default branch ruleset (required checks, single merge method, no direct push, no force push and no deletion) without removing existing rules, and sets the repository variables; it makes read-only GitHub API calls during `detect` and `verify`, requires admin permission on the product repository (reporting a failed `admin permission` check when run by an account without it), and stops on any ruleset conflict naming the rule to resolve.
 The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
 It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
 
 To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
+
+## Agent runtimes (`runtime/`)
+
+Session reads go through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
+The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`) with the same argument lists and error handling as before; write operations (`start`, `send`, `archive`, `resume`, workspace create and archive) follow in the next step.
+A boundary test in `test/runtime.test.ts` checks that no factory module outside `runtime/paseo.ts` invokes read-only `paseo` commands directly.
 
 ## Installing
 
@@ -1263,8 +1271,8 @@ A project that declares no `nightly-dispatch` hook (trigger `watch-tick`) has no
 `nightly-overdue` is an incident after 30 hours without a passing nightly or a recorded release substitute.
 `main-green-overdue` goes to the lead from 12 hours without a green full run on main, and again every 24 hours while it lasts ([Main health](#main-health-stop-the-line)).
 `release-runner-wait` reports release jobs queued without a runner for over ten minutes and lists the run and job IDs occupying the configured release pool.
-`queued-no-runner` goes to the lead once per workflow run whose status is `queued` for over an hour and whose unassigned queued job `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the run starts or ends.
-It filters queued runs server-side with `created<=now-1h`, reads runners at most once per repository and owner per pass, and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (up to five uncached job reads per pass).
+`queued-no-runner` goes to the lead once per `queued` or `in_progress` workflow run that has an unassigned `queued` job waiting over an hour whose `runs-on` labels no online repository or owner runner carries, naming the repository, run link, workflow, job labels and concurrency group (plus `owner-runners:unreadable` when the token gets HTTP 403 on org runners, or `repo:<repo> runners-unreadable` when repository runners return HTTP 403), and clears once the job starts, a matching runner comes online or the run ends.
+It makes two server-side filtered run-list calls per pass (`status=queued` and `status=in_progress`, each with `created<=now-1h`), skips runs whose latest attempt started within the hour, reads runners at most once per repository and owner per pass (only when a candidate job has waited over an hour), and caches per-run job reads for 30 minutes in `queued-runner-watch.json` (re-reading on a `queued` to `in_progress` transition or before alerting from an unconfirmed cached `in_progress` entry), capped at five uncached job reads per pass across both statuses.
 
 ### Runner pool waits
 

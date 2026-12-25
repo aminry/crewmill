@@ -26,6 +26,7 @@ export default {
       await import('../usage.ts');
     const { ensureRoot, sharedRoot } = await import('../log.ts');
     const { realRunner } = await import('../runner.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { readStoppedRoles, rosterPath } = await import('../seat-state.ts');
     const { ROUTES } = await import('../recycle.ts');
     const { sendToRole } = await import('../send.ts');
@@ -59,12 +60,15 @@ export default {
             team: PROJECT.team,
             standing: [...REPORT_ONLY_ROLES],
           });
-          const listed = realRunner('paseo', ['ls', '--json', '--background'], {
-            timeoutMs: 15_000,
-          });
-          return listed.code === 0
-            ? factorySessions(JSON.parse(listed.stdout), teams)
-            : null;
+          try {
+            const listed = runtimeFor(realRunner, {
+              root: sharedRoot(paths),
+              env: process.env,
+            }).list({ timeoutMs: 15_000 });
+            return factorySessions(listed, teams);
+          } catch {
+            return null;
+          }
         },
       );
       return 0;

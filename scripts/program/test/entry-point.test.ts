@@ -70,6 +70,11 @@ const cases: Case[] = [
     status: 2,
     says: /Usage: fixture\.ts/,
   },
+  {
+    script: 'scripts/factory/run-group.ts',
+    status: 2,
+    says: /usage: run-group\.ts/,
+  },
 ];
 
 function run(
