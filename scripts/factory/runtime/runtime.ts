@@ -24,7 +24,8 @@ export interface RuntimeErrorDetails {
     | 'invalid-json'
     | 'invalid-shape'
     | 'unreadable-entry'
-    | 'not-implemented';
+    | 'not-implemented'
+    | 'workspace-dirty';
 }
 
 /** Raised when a runtime read or write fails or returns an unreadable answer. */

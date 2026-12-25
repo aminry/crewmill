@@ -1,0 +1,1240 @@
+// The standalone runtime core (docs/plans/easy-setup-and-runtimes.md, "The
+// standalone runtime"): session records, the inbox, the supervisor's turns in
+// their own process groups, resume by provider session ID, each role's own MCP
+// servers, and worktrees that archiving removes only when clean. Turns run a
+// stand-in `claude` that answers in Claude Code's stream-json shape and writes
+// down every call it gets.
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { standIn } from '../../testing/stand-in.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { realRunner, type Runner } from '../runner.ts';
+import { RuntimeError, type AgentRuntime } from '../runtime/runtime.ts';
+import {
+  claudeAdapter,
+  claudeTurnArgs,
+  readClaudeOutput,
+} from '../runtime/standalone/claude.ts';
+import {
+  parseRolesFile,
+  roleConfig,
+  ROLES_FILE,
+} from '../runtime/standalone/roles.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import {
+  createSessionStore,
+  deliveryOrder,
+} from '../runtime/standalone/store.ts';
+import {
+  REDELIVERY_NOTE,
+  Supervisor,
+  turnPrompt,
+} from '../runtime/standalone/supervisor.ts';
+
+// The stand-in CLI. It records each call (arguments, prompt, folder, MCP
+// config) as one JSON line in $FAKE_CALLS, keeps the sessions it has started
+// in $FAKE_STATE, and acts on words in the prompt:
+//   SLEEP  starts a grandchild `sleep` in its group (pid in $FAKE_STATE/grandchild) and waits
+//   SLOW   answers after 1.5 s
+//   FAIL   answers with an error result
+//   STUBBORN  ignores SIGTERM and starts a `sleep` in a group of its own, as
+//          Claude Code runs its Bash tool (pid in $FAKE_STATE/grandchild)
+//   TOOL   exits on SIGTERM, as Claude Code does, and starts a tool in a group
+//          of its own that ignores SIGTERM (pid in $FAKE_STATE/grandchild)
+//   CRASH  exits 3 without a result
+const FAKE_CLAUDE = `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const args = process.argv.slice(2);
+const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
+const prompt = fs.readFileSync(0, 'utf8');
+const mcpFile = flag('--mcp-config');
+const mcp = mcpFile ? JSON.parse(fs.readFileSync(mcpFile, 'utf8')) : null;
+fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, prompt, cwd: process.cwd(), mcp,
+  env: { CREWMILL_SESSION_ID: process.env.CREWMILL_SESSION_ID, ROLE_VAR: process.env.ROLE_VAR, CLAUDECODE: process.env.CLAUDECODE } }) + '\\n');
+const out = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
+const resume = flag('--resume');
+const id = resume || flag('--session-id');
+const known = fs.existsSync(process.env.FAKE_STATE + '/' + id);
+if (resume && !known) {
+  out({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: id, total_cost_usd: 0, errors: ['No conversation found with session ID: ' + id] });
+  process.exit(1);
+}
+fs.writeFileSync(process.env.FAKE_STATE + '/' + id, '');
+const servers = Object.keys((mcp && mcp.mcpServers) || {});
+if (!args.includes('--strict-mcp-config')) servers.push('operator-user-server');
+out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: servers.map((name) => ({ name, status: 'connected' })) });
+out({ type: 'assistant', message: { content: [{ type: 'text', text: 'echo: ' + prompt }] } });
+const finish = () => { out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: 0.01, result: 'done' }); process.exit(0); };
+if (prompt.includes('CRASH')) process.exit(3);
+if (prompt.includes('FAIL')) {
+  out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: 0.002, result: 'API Error: overloaded' });
+  process.exit(1);
+}
+if (prompt.includes('TOOL')) {
+  const child = spawn('sh', ['-c', 'trap "" TERM; while :; do sleep 1; done'], { stdio: 'ignore', detached: true });
+  fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('STUBBORN')) {
+  process.on('SIGTERM', () => {});
+  const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
+  fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('SLEEP')) {
+  const child = spawn('sleep', ['300'], { stdio: 'ignore' });
+  fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('SLOW')) setTimeout(finish, 1500);
+else finish();
+`;
+
+interface Call {
+  args: string[];
+  prompt: string;
+  cwd: string;
+  mcp: { mcpServers: Record<string, unknown> } | null;
+  env: Record<string, string | undefined>;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function setup(options: { roles?: unknown; now?: () => Date } = {}) {
+  const root = realpathSync(testTempDir('standalone-runtime-'));
+  const home = join(root, 'home');
+  const bin = join(root, 'bin');
+  const state = join(root, 'state');
+  const work = join(root, 'work');
+  for (const folder of [home, bin, state, work]) mkdirSync(folder);
+  const calls = join(root, 'calls.jsonl');
+  writeFileSync(calls, '');
+  const claude = join(bin, 'claude');
+  standIn(claude, FAKE_CLAUDE);
+  if (options.roles !== undefined)
+    writeFileSync(join(home, ROLES_FILE), JSON.stringify(options.roles));
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    HOME: root,
+    TMPDIR: process.env.TMPDIR,
+    VITEST: '1',
+    FAKE_CALLS: calls,
+    FAKE_STATE: state,
+    // A supervisor started from inside a Claude Code shell does not pass this on.
+    CLAUDECODE: '1',
+  };
+  const lines: string[] = [];
+  const supervisor = (now = options.now, stopGraceMs = 300) =>
+    new Supervisor({
+      home,
+      env,
+      command: () => claude,
+      stopGraceMs,
+      say: (line) => lines.push(line),
+      ...(now ? { now } : {}),
+    });
+  const runtime = (run: Runner = realRunner): AgentRuntime =>
+    createStandaloneRuntime({
+      home,
+      run,
+      env,
+      ...(options.now ? { now: options.now } : {}),
+    });
+  const readCalls = (): Call[] =>
+    readFileSync(calls, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as Call);
+  const store = createSessionStore({ home, env });
+  return {
+    root,
+    home,
+    work,
+    state,
+    env,
+    supervisor,
+    runtime,
+    readCalls,
+    store,
+    lines,
+  };
+}
+
+/** Tick until `done` holds, or fail after `ms`. */
+async function until(
+  supervisor: Supervisor,
+  done: () => boolean,
+  ms = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    supervisor.tick();
+    if (done()) return;
+    if (Date.now() > deadline)
+      throw new Error('timed out waiting for the supervisor');
+    await sleep(50);
+  }
+}
+
+const entry = {
+  provider: 'claude',
+  model: 'claude-opus-5-5',
+  thinking: 'high',
+  mode: 'auto',
+};
+
+describe('the standalone runtime', () => {
+  test('a session survives a supervisor restart and resumes its provider session on the next message', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      labels: { team: 'crew', role: 'builder' },
+      env: { ROLE_VAR: 'yes' },
+      prompt: 'first task',
+      title: 'Builder one',
+    }).id;
+    expect(t.runtime().list()).toMatchObject([
+      { id, status: 'starting', labels: { team: 'crew', role: 'builder' } },
+    ]);
+
+    const first = t.supervisor();
+    await until(first, () => t.store.read(id).status === 'idle');
+    const [call] = t.readCalls();
+    const record = t.store.read(id);
+    expect(call!.args).toEqual([
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--session-id',
+      record.provider.sessionId,
+      '--model',
+      'claude-opus-5-5',
+      '--effort',
+      'high',
+      '--permission-mode',
+      'auto',
+      '--name',
+      'Builder one',
+      '--strict-mcp-config',
+      '--mcp-config',
+      t.store.mcpConfigPath(id),
+    ]);
+    expect(call!.prompt).toBe('first task');
+    expect(call!.cwd).toBe(t.work);
+    expect(call!.env).toEqual({ CREWMILL_SESSION_ID: id, ROLE_VAR: 'yes' });
+    expect(record).toMatchObject({
+      provider: { started: true },
+      turns: 1,
+      costUsd: 0.01,
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+
+    // A new supervisor and a new runtime: only the records carry the session.
+    const second = t.supervisor();
+    expect(t.runtime().send(id, 'second task', 'queue')).toEqual({
+      delivered: true,
+    });
+    await until(
+      second,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    const resumed = t.readCalls()[1]!;
+    expect(resumed.args.slice(4, 6)).toEqual([
+      '--resume',
+      record.provider.sessionId,
+    ]);
+    expect(resumed.args).not.toContain('--name');
+    expect(resumed.prompt).toBe('second task');
+    expect(t.runtime().inspect(id)).toMatchObject({
+      status: 'idle',
+      cost: 0.02,
+    });
+    expect(t.runtime().logs(id, 10).messages).toEqual([
+      expect.objectContaining({ type: 'user_message', text: 'first task' }),
+      expect.objectContaining({
+        type: 'assistant_message',
+        text: 'echo: first task',
+      }),
+      expect.objectContaining({ type: 'user_message', text: 'second task' }),
+      expect.objectContaining({
+        type: 'assistant_message',
+        text: 'echo: second task',
+      }),
+    ]);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 2 completed, \$0\.0100/,
+    );
+    expect(t.lines).toEqual([]);
+  });
+
+  test('a supervisor runs on a home with no session yet, and picks up the first one', async () => {
+    const t = setup();
+    const controller = new AbortController();
+    const running = t
+      .supervisor()
+      .run({ intervalMs: 50, signal: controller.signal });
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id;
+    const deadline = Date.now() + 20_000;
+    while (t.store.read(id).status !== 'idle' && Date.now() < deadline)
+      await sleep(50);
+    controller.abort();
+    await running;
+    expect(t.store.read(id).status).toBe('idle');
+    expect(t.lines).toEqual([]);
+  });
+
+  test('a turn running while the supervisor restarts is picked up and ended by the next one', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW work',
+    }).id;
+    const first = t.supervisor();
+    await until(first, () => !!t.store.read(id).turn);
+    const pid = t.store.read(id).turn!.pid;
+    // The first supervisor is gone; its turn is not.
+    const second = t.supervisor();
+    expect(alive(pid)).toBe(true);
+    await until(second, () => t.store.read(id).status === 'idle');
+    expect(t.store.read(id)).toMatchObject({
+      lastTurn: { outcome: 'completed' },
+      costUsd: 0.01,
+    });
+  });
+
+  test('interrupt stops the running turn’s whole process group and delivers the message in a new turn', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLEEP on it',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    const turn = t.store.read(id).turn!;
+    const grandchild = Number(
+      readFileSync(join(t.state, 'grandchild'), 'utf8'),
+    );
+    expect(alive(turn.pid) && alive(grandchild)).toBe(true);
+
+    runtime.send(id, 'queued note', 'queue');
+    runtime.send(id, 'stop and look at this', 'interrupt');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    expect(alive(turn.pid)).toBe(false);
+    expect(alive(grandchild)).toBe(false);
+    const calls = t.readCalls();
+    expect(calls).toHaveLength(2);
+    // The interrupt goes first, then what was queued, in one new turn.
+    expect(calls[1]!.prompt).toBe(
+      'stop and look at this\n\n---\n\nqueued note',
+    );
+    expect(calls[1]!.args).toContain('--resume');
+    expect(t.store.read(id)).toMatchObject({
+      status: 'idle',
+      lastTurn: { n: 2, outcome: 'completed' },
+    });
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1 interrupted/,
+    );
+    expect(t.lines).toEqual([]);
+  });
+
+  test('a CLI that ignores SIGTERM gets SIGKILL after the grace period, and so do its tools in their own groups', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'STUBBORN',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    const { pid } = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'grandchild'), 'utf8'));
+    const group = (of: number) =>
+      spawnSync('ps', ['-o', 'pgid=', '-p', String(of)], {
+        encoding: 'utf8',
+      }).stdout.trim();
+    expect(group(tool)).not.toBe(group(pid));
+    runtime.send(id, 'stop', 'interrupt');
+    supervisor.tick();
+    await sleep(100);
+    // SIGTERM is ignored: the turn still runs inside its grace period.
+    expect(alive(pid)).toBe(true);
+    await until(supervisor, () => t.store.read(id).turns === 2);
+    expect(alive(pid)).toBe(false);
+    expect(alive(tool)).toBe(false);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1: SIGKILL to its process group and the processes below it/,
+    );
+  });
+
+  test('a tool that ignores SIGTERM in a group of its own gets SIGKILL after the grace period, though its CLI exited', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'TOOL',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    const { pid } = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'grandchild'), 'utf8'));
+    runtime.send(id, 'stop', 'interrupt');
+    // The CLI exits on SIGTERM; its tool, reparented and ignoring SIGTERM, does not.
+    await until(supervisor, () => !alive(pid) && t.store.read(id).turns === 2);
+    await until(supervisor, () => !alive(tool));
+    expect(t.store.read(id).lastTurn?.n).toBe(2);
+  });
+
+  test('a recorded pid that is no longer the turn’s CLI is never signalled', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id;
+    // Another process now holds the recorded pid, as after a restart.
+    const other = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
+    try {
+      t.store.claim(id, 1);
+      t.store.update(id, (record) => ({
+        ...record,
+        status: 'running',
+        turns: 1,
+        turn: {
+          n: 1,
+          pid: other.pid!,
+          startedAt: '2026-12-25T12:00:00.000Z',
+          deadline: '2026-12-25T12:00:01.000Z',
+        },
+      }));
+      runtime.archive(id, { force: true });
+      t.supervisor().tick();
+      expect(alive(other.pid!)).toBe(true);
+      expect(t.store.read(id)).toMatchObject({
+        status: 'archived',
+        lastTurn: { n: 1, outcome: 'lost' },
+      });
+      expect(t.store.read(id).turn).toBeUndefined();
+      // An archived session gets nothing handed back.
+      expect(t.store.inbox(id)).toEqual([]);
+    } finally {
+      other.kill('SIGKILL');
+    }
+  });
+
+  test('queue and steer wait for the turn to end; steer is delivered first', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW start',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).turn);
+    runtime.send(id, 'later one', 'queue');
+    runtime.send(id, 'steer this way', 'steer');
+    supervisor.tick();
+    // Neither stops the turn.
+    expect(t.store.read(id).turn?.n).toBe(1);
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    expect(t.store.read(id).lastTurn).toMatchObject({
+      n: 2,
+      outcome: 'completed',
+    });
+    expect(t.readCalls()[1]!.prompt).toBe('steer this way\n\n---\n\nlater one');
+    expect(t.store.read(id).turns).toBe(2);
+  });
+
+  test('a turn past its role’s time limit is stopped and the session marked failed', async () => {
+    let clock = Date.parse('2026-12-25T12:00:00Z');
+    const t = setup({
+      roles: { version: 1, roles: { builder: { turnMinutes: 1 } } },
+      now: () => new Date(clock),
+    });
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLEEP long',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    expect(t.store.read(id).turn!.deadline).toBe('2026-12-25T12:01:00.000Z');
+    clock += 61_000;
+    await until(supervisor, () => !t.store.read(id).turn);
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      lastTurn: { outcome: 'timed-out' },
+      reason: expect.stringMatching(/passed its time limit/),
+    });
+  });
+
+  test('a session gets only its role’s MCP servers, tools and limit, never the operator’s own', async () => {
+    const roles = {
+      version: 1,
+      maxTurns: 2,
+      roles: {
+        default: {
+          mcpServers: { shared: { command: 'shared-mcp' } },
+          turnMinutes: 30,
+        },
+        reviewer: {
+          mcpServers: {
+            docs: { type: 'http', url: 'https://docs.example/mcp' },
+          },
+          allowedTools: ['Read', 'Bash(git diff *)'],
+          disallowedTools: ['WebFetch'],
+        },
+        quiet: { mcpServers: {} },
+      },
+    };
+    const t = setup({ roles });
+    const runtime = t.runtime();
+    const reviewer = runtime.start({
+      role: 'reviewer',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'review',
+    }).id;
+    const builder = runtime.start({
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'build',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () =>
+      [reviewer, builder].every((id) => t.store.read(id).status === 'idle'),
+    );
+    const third = runtime.start({
+      role: 'quiet',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'quiet',
+    }).id;
+    await until(supervisor, () => t.store.read(third).status === 'idle');
+    const byPrompt = Object.fromEntries(
+      t.readCalls().map((call) => [call.prompt, call]),
+    );
+    const servers = (call: Call) => Object.keys(call.mcp!.mcpServers);
+    expect(servers(byPrompt.review!)).toEqual(['docs']);
+    expect(servers(byPrompt.build!)).toEqual(['shared']);
+    expect(servers(byPrompt.quiet!)).toEqual([]);
+    for (const call of Object.values(byPrompt))
+      expect(call.args).toContain('--strict-mcp-config');
+    expect(byPrompt.review!.args.slice(-5)).toEqual([
+      '--allowed-tools',
+      'Read',
+      'Bash(git diff *)',
+      '--disallowed-tools',
+      'WebFetch',
+    ]);
+    // The CLI's own init event names what it loaded: the role's servers and nothing else.
+    const output = readFileSync(
+      join(t.store.turnPath(reviewer, 1), 'output.jsonl'),
+      'utf8',
+    );
+    expect(readClaudeOutput(output).mcpServers).toEqual(['docs']);
+    expect(t.store.read(builder).turn).toBeUndefined();
+    expect(
+      roleConfig(parseRolesFile(JSON.stringify(roles)), 'builder').turnMinutes,
+    ).toBe(30);
+    expect(() =>
+      parseRolesFile(
+        JSON.stringify({
+          version: 1,
+          roles: { r: { allowedTools: ['--model'] } },
+        }),
+      ),
+    ).toThrow(/list of tool names/);
+  });
+
+  test('no role file means no MCP server at all, and a broken one starts no turn', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'lead',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'hello',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls()[0]!.mcp).toEqual({ mcpServers: {} });
+
+    writeFileSync(
+      join(t.home, ROLES_FILE),
+      '{"version": 1, "roles": {"lead": {"mcpServers": {"x": {}}}}}',
+    );
+    t.runtime().send(id, 'again', 'queue');
+    supervisor.tick();
+    expect(t.store.read(id).turn).toBeUndefined();
+    supervisor.tick();
+    expect(t.lines.join('\n')).toMatch(/MCP server x needs a command or a url/);
+    expect(t.lines).toHaveLength(1);
+    expect(t.readCalls()).toHaveLength(1);
+  });
+
+  test('a turn the adapter refuses leaves its messages in the inbox', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'keep me',
+    }).id;
+    t.store.update(id, (record) => ({
+      ...record,
+      entry: { ...record.entry, thinking: 'huge' },
+    }));
+    t.supervisor().tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      held: expect.stringMatching(/no effort "huge"/),
+    });
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'keep me',
+    ]);
+    expect(t.store.turnNumbers(id)).toEqual([]);
+    expect(t.readCalls()).toEqual([]);
+  });
+
+  test('a turn whose CLI cannot start hands its messages back and holds turns until resume', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'first',
+    }).id;
+    const broken = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'no-such-cli'),
+      say: (line) => t.lines.push(line),
+    });
+    broken.tick();
+    broken.tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      turns: 1,
+      held: expect.stringMatching(/turn 1 could not start .*no-such-cli/),
+    });
+    // One attempt, not one a tick, and the message is still waiting.
+    expect(t.store.turnNumbers(id)).toEqual([1]);
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'first',
+    ]);
+    runtime.send(id, 'second', 'queue');
+    broken.tick();
+    expect(t.store.turnNumbers(id)).toEqual([1]);
+
+    runtime.resume(id);
+    expect(t.store.read(id).held).toBeUndefined();
+    const fixed = t.supervisor();
+    await until(fixed, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls().map((call) => call.prompt)).toEqual([
+      'first\n\n---\n\nsecond',
+    ]);
+    expect(t.store.read(id).turns).toBe(2);
+    expect(t.lines).toEqual([]);
+  });
+
+  test('a failing turn marks the session failed with the CLI’s error, and resume clears it', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'FAIL now',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'failed');
+    expect(t.store.read(id)).toMatchObject({
+      reason: 'API Error: overloaded',
+      costUsd: 0.002,
+      lastTurn: { outcome: 'failed' },
+    });
+    runtime.resume(id, 'try again');
+    expect(t.store.read(id).status).toBe('idle');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    expect(t.store.read(id).status).toBe('idle');
+    expect(t.readCalls()[1]!.prompt).toBe('try again');
+  });
+
+  test('a turn that ends without a result hands its messages back once, then the session fails', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'CRASH here',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'failed');
+    const calls = t.readCalls();
+    expect(calls.map((call) => call.prompt)).toEqual([
+      'CRASH here',
+      `${REDELIVERY_NOTE}\n\nCRASH here`,
+    ]);
+    // The CLI crashed after its init both times, so the second turn resumes.
+    expect(calls[1]!.args).toContain('--resume');
+    expect(t.store.read(id)).toMatchObject({
+      lastTurn: { n: 2, outcome: 'lost' },
+      reason: expect.stringMatching(/ended without a result/),
+    });
+    expect(t.store.inbox(id)).toEqual([]);
+  });
+
+  test('a session the CLI never recorded starts again with --session-id', async () => {
+    const t = setup();
+    const id = t
+      .runtime()
+      .start({ role: 'builder', entry, workspace: t.work, prompt: 'hello' }).id;
+    // No turn has run: the provider session is not started, so even a restart uses --session-id.
+    const supervisor = t.supervisor();
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls()[0]!.args).toContain('--session-id');
+  });
+
+  test('a free slot goes to the session whose message has waited longest', () => {
+    const t = setup({ roles: { version: 1, maxTurns: 1 } });
+    const runtime = t.runtime();
+    const ids = ['x', 'y']
+      .map(
+        (role) =>
+          runtime.start({ role, entry, workspace: t.work, prompt: 'SLOW' }).id,
+      )
+      .sort();
+    // The session that sorts last by ID holds the older message.
+    let clock = Date.parse('2026-12-25T09:00:00Z');
+    const timed = createSessionStore({
+      home: t.home,
+      env: t.env,
+      now: () => new Date((clock += 1000)),
+    });
+    for (const id of ids)
+      for (const { file } of t.store.inbox(id))
+        rmSync(join(t.store.folder(id), 'inbox', file));
+    timed.enqueue(ids[1]!, 'SLOW older', 'queue');
+    timed.enqueue(ids[0]!, 'SLOW newer', 'queue');
+    t.supervisor().tick();
+    expect(ids.map((id) => !!t.store.read(id).turn)).toEqual([false, true]);
+  });
+
+  test('turns at once stay under maxTurns', async () => {
+    const t = setup({ roles: { version: 1, maxTurns: 1 } });
+    const runtime = t.runtime();
+    const a = runtime.start({
+      role: 'a',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW a',
+    }).id;
+    const b = runtime.start({
+      role: 'b',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW b',
+    }).id;
+    const supervisor = t.supervisor();
+    supervisor.tick();
+    const running = [a, b].filter((id) => t.store.read(id).turn);
+    expect(running).toHaveLength(1);
+    await until(supervisor, () =>
+      [a, b].every((id) => t.store.read(id).status === 'idle'),
+    );
+  });
+
+  test('archive needs force while a turn runs, stops it, and the supervisor settles it', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLEEP',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    expect(() => runtime.archive(id)).toThrow(/archive it with force/);
+    runtime.archive(id, { force: true });
+    await until(supervisor, () => !t.store.read(id).turn);
+    expect(t.store.read(id)).toMatchObject({
+      status: 'archived',
+      lastTurn: { outcome: 'interrupted' },
+    });
+    expect(runtime.list()).toEqual([]);
+    expect(runtime.list({ includeArchived: true })).toHaveLength(1);
+    expect(runtime.send(id, 'hello?', 'queue')).toMatchObject({
+      delivered: false,
+    });
+    runtime.archive(id);
+  });
+});
+
+describe('standalone workspaces', () => {
+  function repository(root: string) {
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const result = spawnSync('git', ['-C', repo, ...args], {
+        encoding: 'utf8',
+      });
+      if (result.status !== 0) throw new Error(result.stderr);
+      return result.stdout;
+    };
+    git('init', '-q', '-b', 'main');
+    git(
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'first',
+    );
+    return { repo, git };
+  }
+
+  test('archive removes a clean worktree with git worktree remove and keeps a dirty one with a reason', async () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const runtime = t.runtime();
+    const clean = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/clean',
+      title: 'Clean',
+    });
+    const dirty = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/dirty',
+    });
+    expect(clean.cwd!.startsWith(join(t.home, 'worktrees'))).toBe(true);
+    expect(git('worktree', 'list')).toContain(clean.cwd);
+    expect(git('branch', '--list', 'task/*')).toMatch(
+      /task\/clean[\s\S]*task\/dirty/,
+    );
+
+    const a = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: clean.id!,
+      prompt: 'hi',
+    });
+    const b = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: dirty.id!,
+      prompt: 'hi',
+    });
+    expect(a.workspaceId).toBe(clean.id);
+    const supervisor = t.supervisor();
+    await until(supervisor, () =>
+      [a.id, b.id].every((id) => t.store.read(id).status === 'idle'),
+    );
+    expect(
+      t
+        .readCalls()
+        .map((call) => call.cwd)
+        .sort(),
+    ).toEqual([clean.cwd, dirty.cwd].sort());
+
+    writeFileSync(join(dirty.cwd!, 'work.txt'), 'not committed\n');
+    runtime.archive(a.id);
+    runtime.archive(b.id);
+    expect(existsSync(clean.cwd!)).toBe(false);
+    expect(git('worktree', 'list')).not.toContain(clean.cwd);
+    // The branch and its commits stay; only the folder goes.
+    expect(git('branch', '--list', 'task/clean')).toContain('task/clean');
+    expect(existsSync(join(dirty.cwd!, 'work.txt'))).toBe(true);
+    expect(t.store.read(b.id)).toMatchObject({
+      status: 'archived',
+      workspaceKept: {
+        path: dirty.cwd,
+        reason: expect.stringMatching(
+          /1 uncommitted change; commit or discard/,
+        ),
+      },
+    });
+    expect(runtime.workspace.list().map((workspace) => workspace.id)).toEqual([
+      dirty.id,
+    ]);
+    expect(() => runtime.workspace.archive(dirty.id!)).toThrow(RuntimeError);
+
+    // Once committed, archiving again removes it.
+    spawnSync('git', ['-C', dirty.cwd!, 'add', '-A']);
+    spawnSync('git', [
+      '-C',
+      dirty.cwd!,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@example.com',
+      'commit',
+      '-q',
+      '-m',
+      'work',
+    ]);
+    runtime.archive(b.id);
+    expect(existsSync(dirty.cwd!)).toBe(false);
+    expect(t.store.read(b.id).workspaceKept).toBeUndefined();
+    expect(runtime.workspace.list()).toEqual([]);
+  });
+
+  test('a worktree another live session uses stays until that one is archived too', async () => {
+    const t = setup();
+    const { repo } = repository(t.root);
+    const runtime = t.runtime();
+    const shared = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/shared',
+    });
+    const a = runtime.start({
+      role: 'x',
+      entry,
+      workspace: shared.id!,
+      prompt: 'a',
+    }).id;
+    const b = runtime.start({
+      role: 'y',
+      entry,
+      workspace: shared.id!,
+      prompt: 'b',
+    }).id;
+    // A session started on the worktree's folder itself, not its workspace ID.
+    mkdirSync(join(shared.cwd!, 'sub'));
+    const c = runtime.start({
+      role: 'z',
+      entry,
+      workspace: join(shared.cwd!, 'sub'),
+      prompt: 'c',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () =>
+      [a, b, c].every((id) => t.store.read(id).status === 'idle'),
+    );
+    expect(() => runtime.workspace.archive(shared.id!)).toThrow(
+      /used by session/,
+    );
+    runtime.archive(a);
+    expect(existsSync(shared.cwd!)).toBe(true);
+    expect(t.store.read(a).workspaceKept?.reason).toMatch(
+      /still used by session/,
+    );
+    runtime.archive(b);
+    expect(existsSync(shared.cwd!)).toBe(true);
+    expect(t.store.read(b).workspaceKept?.reason).toContain(c);
+    runtime.archive(c);
+    rmSync(join(shared.cwd!, 'sub'), { recursive: true });
+    runtime.archive(b);
+    expect(existsSync(shared.cwd!)).toBe(false);
+  });
+
+  test('a worktree git refuses to remove stays, with git’s reason, until archived again', async () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const runtime = t.runtime();
+    const locked = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/locked',
+    });
+    const id = runtime.start({
+      role: 'x',
+      entry,
+      workspace: locked.id!,
+      prompt: 'SLOW',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).turn);
+    git('worktree', 'lock', locked.cwd!);
+    // Archived mid-turn: the supervisor settles the workspace when the turn ends.
+    runtime.archive(id, { force: true });
+    await until(supervisor, () => !t.store.read(id).turn);
+    expect(existsSync(locked.cwd!)).toBe(true);
+    expect(t.store.read(id).workspaceKept).toEqual({
+      path: locked.cwd,
+      reason: expect.stringMatching(/stays: git worktree failed: .*locked/),
+    });
+    expect(t.lines).toEqual([]);
+    git('worktree', 'unlock', locked.cwd!);
+    runtime.archive(id);
+    expect(existsSync(locked.cwd!)).toBe(false);
+    expect(t.store.read(id).workspaceKept).toBeUndefined();
+  });
+
+  test('a local workspace is never removed', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const local = runtime.workspace.create({
+      isolation: 'local',
+      path: t.work,
+    });
+    runtime.workspace.archive(local.id!);
+    expect(existsSync(t.work)).toBe(true);
+    expect(runtime.workspace.list()).toEqual([]);
+  });
+});
+
+describe('the Claude Code adapter and the store', () => {
+  test('the runtime and the supervisor load with no project checkout', () => {
+    // The supervisor serves the whole installation: it runs with only FACTORY_HOME.
+    const t = setup();
+    const modules = ['runtime.ts', 'supervisor.ts', 'workspaces.ts'].map(
+      (name) =>
+        new URL(`../runtime/standalone/${name}`, import.meta.url).pathname,
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--disable-warning=ExperimentalWarning',
+        '--experimental-strip-types',
+        '--input-type=module',
+        '-e',
+        modules
+          .map((path) => `await import(${JSON.stringify(path)});`)
+          .join(''),
+      ],
+      {
+        cwd: t.work,
+        env: { PATH: process.env.PATH, HOME: t.root, FACTORY_HOME: t.home },
+        encoding: 'utf8',
+        timeout: 30_000,
+      },
+    );
+    expect([result.status, result.stderr]).toEqual([0, '']);
+  });
+
+  test('maps entries to flags and refuses what Claude Code cannot run', () => {
+    const base = {
+      providerSessionId: '11111111-2222-4333-8444-555555555555',
+      resume: true,
+      mcpConfigPath: '/h/mcp.json',
+      role: {
+        mcpServers: {},
+        allowedTools: [],
+        disallowedTools: [],
+        turnMinutes: 1,
+      },
+    };
+    expect(
+      claudeTurnArgs({
+        ...base,
+        entry: { provider: 'claude', mode: 'default' },
+      }),
+    ).toEqual([
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--resume',
+      base.providerSessionId,
+      '--permission-mode',
+      'manual',
+      '--strict-mcp-config',
+      '--mcp-config',
+      '/h/mcp.json',
+    ]);
+    expect(() =>
+      claudeTurnArgs({ ...base, entry: { provider: 'codex' } }),
+    ).toThrow(RuntimeError);
+    expect(() =>
+      claudeTurnArgs({
+        ...base,
+        entry: { provider: 'claude', thinking: 'huge' },
+      }),
+    ).toThrow(/no effort/);
+    expect(() =>
+      claudeTurnArgs({
+        ...base,
+        entry: { provider: 'claude', model: '--bad' },
+      }),
+    ).toThrow(/invalid model/);
+    expect(() =>
+      claudeTurnArgs({
+        ...base,
+        providerSessionId: '--x',
+        entry: { provider: 'claude' },
+      }),
+    ).toThrow(/UUID/);
+  });
+
+  test('reads the session, the loaded servers, the cost and an error from stream-json', () => {
+    const reading = readClaudeOutput(
+      [
+        '{"type":"system","subtype":"hook_started"}',
+        'not json',
+        '{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"docs","status":"connected"}]}',
+        '{"type":"assistant","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_use"}]}}',
+        '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1","total_cost_usd":0.5,"errors":["boom"]}',
+      ].join('\n'),
+    );
+    expect(reading).toEqual({
+      sawInit: true,
+      providerSessionId: 's1',
+      mcpServers: ['docs'],
+      texts: ['hi'],
+      result: {
+        isError: true,
+        costUsd: 0.5,
+        subtype: 'error_during_execution',
+        errors: ['boom'],
+      },
+    });
+  });
+
+  test('providers says whether claude is logged in and which providers have no adapter yet', () => {
+    const t = setup();
+    const answer =
+      (stdout: string, code = 0): Runner =>
+      () => ({ code, stdout, stderr: '' });
+    expect(t.runtime(answer('{"loggedIn": true}')).providers()).toEqual([
+      { provider: 'claude', available: true },
+      {
+        provider: 'codex',
+        available: false,
+        reason: 'the standalone runtime has no codex adapter yet',
+      },
+      {
+        provider: 'antigravity',
+        available: false,
+        reason: 'the standalone runtime has no antigravity adapter yet',
+      },
+      {
+        provider: 'gemini',
+        available: false,
+        reason: 'the standalone runtime has no gemini adapter yet',
+      },
+    ]);
+    expect(
+      t.runtime(answer('{"loggedIn": false}')).providers()[0],
+    ).toMatchObject({
+      available: false,
+      reason: 'the claude CLI is not logged in',
+    });
+    expect(
+      claudeAdapter.available(() => ({
+        code: 127,
+        stdout: '',
+        stderr: 'not found',
+      })),
+    ).toEqual({
+      available: false,
+      reason: 'the claude CLI is not installed',
+    });
+    expect(() =>
+      t.runtime().start({
+        role: 'r',
+        entry: { provider: 'codex' },
+        workspace: t.work,
+        prompt: 'x',
+      }),
+    ).toThrow(/no codex adapter/);
+    expect(() => t.runtime().usage()).toThrow(RuntimeError);
+  });
+
+  test('start refuses a relative folder, bad labels and an empty prompt', () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const start = (over: object) =>
+      runtime.start({
+        role: 'r',
+        entry: { provider: 'claude' },
+        workspace: t.work,
+        prompt: 'x',
+        ...over,
+      });
+    expect(() => start({ workspace: 'relative' })).toThrow(/absolute folder/);
+    expect(() => start({ labels: { 'bad key': 'v' } })).toThrow(
+      /invalid label/,
+    );
+    expect(() => start({ labels: { k: 'two\nlines' } })).toThrow(/one line/);
+    expect(() => start({ prompt: '  ' })).toThrow(/first prompt/);
+    expect(() => runtime.inspect('../etc')).toThrow(/no standalone session/);
+    expect(runtime.list()).toEqual([]);
+  });
+
+  test('records and messages are private files, and delivery puts steer and interrupt first', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'r',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'one',
+    }).id;
+    const mode = (path: string) => (statSync(path).mode & 0o777).toString(8);
+    expect(mode(join(t.home, 'sessions', `${id}.json`))).toBe('600');
+    expect(mode(join(t.home, 'sessions'))).toBe('700');
+    const inbox = readdirSync(join(t.home, 'sessions', id, 'inbox'));
+    expect(inbox).toHaveLength(1);
+    expect(mode(join(t.home, 'sessions', id, 'inbox', inbox[0]!))).toBe('600');
+    const message = (
+      behavior: 'queue' | 'steer' | 'interrupt',
+      text: string,
+    ) => ({ id: text, behavior, text, at: '' });
+    expect(
+      deliveryOrder([
+        message('queue', 'q1'),
+        message('steer', 's1'),
+        message('queue', 'q2'),
+        message('interrupt', 'i1'),
+      ]).map((m) => m.text),
+    ).toEqual(['s1', 'i1', 'q1', 'q2']);
+    expect(turnPrompt([message('queue', 'only')])).toBe('only');
+  });
+});
