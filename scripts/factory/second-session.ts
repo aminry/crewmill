@@ -10,6 +10,10 @@ import { latestCheck, type CheckRun } from './factory-merge.ts';
 import {
   configuredQueueEngineForProject,
   productQueueEngine,
+  queueEntryFromField,
+  type MergeQueueEngine,
+  type QueueEntrySnapshot,
+  type QueueSnapshot,
 } from './merge-queue/index.ts';
 import type { SubjectState } from './fold.ts';
 import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
@@ -39,16 +43,25 @@ export interface PullFacts {
   g6Owed: boolean;
   /** A final review of this head is queued or running. */
   reviewPending: boolean;
+  /**
+   * Its entry in the engine's queue, null when the queue holds none, and
+   * absent when the engine's pull request fields show the queue (`labels`).
+   */
+  queueEntry?: QueueEntrySnapshot | null;
 }
 
 /** What the pull request waits for, or null when it may be the builder's move. */
-export function pullWait(facts: PullFacts): string | null {
+export function pullWait(
+  facts: PullFacts,
+  queueEngine: MergeQueueEngine = productQueueEngine(),
+): string | null {
   const { draft, labels, checks } = facts;
   if (facts.changes || facts.conflict || checks === 'failure') return null;
-  const queueStatus = productQueueEngine().status({
-    repo: PRODUCT.repo,
+  const queueStatus = queueEngine.status({
+    repo: '',
     number: 0,
     labels,
+    queueEntry: facts.queueEntry,
   });
   if (queueStatus.kind === 'queued' || queueStatus.kind === 'checking')
     return 'in the merge queue';
@@ -106,6 +119,31 @@ function productFacts(
         (!pull.draft && g5Needed(subject, policy) === false)) &&
       g6Missing(subject, policy),
     reviewPending,
+    queueEntry: queueEntryFromField(subject.fields.queueEntry),
+  };
+}
+
+/**
+ * The factory repository's queue engine and, read at most once and only for a
+ * configured engine whose pull request fields do not show the queue
+ * (`github`), a pull request's entry in its queue. `entry` throws when that
+ * queue cannot be read.
+ */
+function factoryQueue(run: Runner) {
+  const configured = configuredQueueEngineForProject(FACTORY, run);
+  let read: QueueSnapshot | undefined;
+  let tried = false;
+  return {
+    engine: configured ?? productQueueEngine(run),
+    entry(number: number): QueueEntrySnapshot | null | undefined {
+      if (!tried) {
+        tried = true;
+        read = configured?.readQueue?.();
+      }
+      if (!read) return undefined;
+      if (!read.ok) throw new Error(read.error);
+      return read.entries.get(number) ?? null;
+    },
   };
 }
 
@@ -165,6 +203,7 @@ function factoryFacts(
   run: Runner,
   pull: LivePull & { head: string },
   reviewPending: boolean,
+  queue: ReturnType<typeof factoryQueue>,
   contractRed = false,
 ): PullFacts | null {
   const { repo, number, head } = pull;
@@ -187,6 +226,7 @@ function factoryFacts(
     gateFailed: false,
     g6Owed: false,
     reviewPending,
+    queueEntry: queue.entry(number),
   };
 }
 
@@ -219,6 +259,7 @@ export function sessionWait(
       : pull.owner === session,
   );
   const waits: string[] = [];
+  const queue = factoryQueue(input.run);
   for (const pull of own) {
     const { repo, number, head } = pull;
     if (!head) return null;
@@ -239,12 +280,18 @@ export function sessionWait(
               input.run,
               { ...pull, head },
               reviewPending,
+              queue,
               input.contractRed?.(number, head) === true,
             );
     } catch {
       return null;
     }
-    const why = facts && pullWait(facts);
+    const why =
+      facts &&
+      pullWait(
+        facts,
+        repo === PRODUCT.repo ? productQueueEngine() : queue.engine,
+      );
     if (!why) return null;
     waits.push(
       `${repo === PRODUCT.repo ? '' : 'factory '}#${number} is ${why}`,
@@ -288,6 +335,7 @@ export function factoryWait(
       repo,
       number,
       labels: names(subject.fields.labels),
+      queueEntry: queueEntryFromField(subject.fields.queueEntry),
     });
     if (
       subject.state === 'queued' ||
@@ -297,8 +345,7 @@ export function factoryWait(
       return named(pull, 'in the merge queue');
     if (subject.fields.ci === 'pending') return named(pull, 'running checks');
   }
-  const factoryEngine =
-    configuredQueueEngineForProject(FACTORY) ?? productQueueEngine();
+  const queue = factoryQueue(input.run);
   for (const pull of live) {
     let facts: ReturnType<typeof factoryLive>;
     try {
@@ -309,10 +356,17 @@ export function factoryWait(
     // A conflicting head gets no CI run at all (GitHub runs no
     // `pull_request` workflow on it), so a check not reported is no wait.
     if (!facts || facts.mergeable === false) continue;
-    const factoryStatus = factoryEngine.status({
+    let queueEntry: QueueEntrySnapshot | null | undefined;
+    try {
+      queueEntry = queue.entry(pull.number);
+    } catch {
+      continue;
+    }
+    const factoryStatus = queue.engine.status({
       repo: pull.repo,
       number: pull.number,
       labels: facts.labels,
+      queueEntry,
     });
     if (factoryStatus.kind === 'queued' || factoryStatus.kind === 'checking')
       return named(pull, 'in the merge queue');

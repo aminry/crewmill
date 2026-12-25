@@ -10,7 +10,10 @@ import { closesPartial } from './closing-keywords.ts';
 import { escalate, type Escalation } from './escalate.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
-import { productQueueEngine } from './merge-queue/index.ts';
+import {
+  productQueueEngine,
+  queueEntryFromField,
+} from './merge-queue/index.ts';
 import { sessionGone } from './pr-recovery-state.ts';
 import { limitFor } from './priority-labels.ts';
 import { PRODUCT } from './project.ts';
@@ -194,6 +197,7 @@ export function orphanedPulls(deps: OrphanDeps): boolean {
       repo: PRODUCT.repo,
       number: Number(pr.id),
       labels: labels.map(String),
+      queueEntry: queueEntryFromField(pr.fields.queueEntry),
     });
     if (
       labels.includes('hold') ||
