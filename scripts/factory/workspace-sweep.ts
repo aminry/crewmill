@@ -878,16 +878,24 @@ function insidePrHead(
     return found.code === 0 && !found.signal;
   };
   if (!have()) {
-    const fetch = deps.run('git', [
-      '-C',
-      deps.repo,
-      'fetch',
-      '--quiet',
-      '--no-tags',
-      '--no-write-fetch-head',
-      'origin',
-      `refs/pull/${String(number)}/head`,
-    ]);
+    // Objects only: no ref, no FETCH_HEAD, no submodule, no maintenance run in
+    // the checkout, and no credential prompt for a job with no one to answer.
+    const fetch = deps.run(
+      'git',
+      [
+        '-C',
+        deps.repo,
+        'fetch',
+        '--quiet',
+        '--no-tags',
+        '--no-write-fetch-head',
+        '--no-recurse-submodules',
+        '--no-auto-maintenance',
+        'origin',
+        `refs/pull/${String(number)}/head`,
+      ],
+      { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+    );
     if (fetch.code !== 0 || fetch.signal || !have()) return 'error';
   }
   const ancestor = deps.run('git', [
