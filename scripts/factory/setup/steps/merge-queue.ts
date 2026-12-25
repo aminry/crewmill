@@ -22,6 +22,7 @@
 // one apply; the merge job then lands directly until the new engine is set up.
 // Every change goes through a pull request or the API as a previewed record,
 // and a run plans nothing once the step's outcome is in place.
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_GITHUB_QUEUE_PREFIX } from '../../project-defaults.ts';
 import type { LandingQueue } from '../../project-types.ts';
 import { createGitHubEngine } from '../../merge-queue/github.ts';
@@ -37,6 +38,7 @@ import type {
 } from '../step.ts';
 import {
   ACTIVITY_DAYS,
+  count,
   mergeQueueRule,
   starterMergifyConfig,
   TEST_MARKER_PATH,
@@ -69,6 +71,11 @@ const ENGINE_LABELS: Record<EngineKind, string> = {
   github: "GitHub's merge queue: no outside app or account",
   mergify: 'Mergify: an outside app, with batching, priorities and partitions',
 };
+
+/** The script that admits the test pull request (merge-queue-admit.ts). */
+export const ADMIT_SCRIPT = fileURLToPath(
+  new URL('./merge-queue-admit.ts', import.meta.url),
+);
 
 /** An engine's queue, as a sentence names it. */
 const queueName = (engine: EngineKind) =>
@@ -121,7 +128,7 @@ function detectionLines(facts: MergeQueueFacts): string[] {
   );
   lines.push(
     facts.activity
-      ? `last ${ACTIVITY_DAYS} days: ${facts.activity.landings} landings, ${facts.activity.medianMinutes === null ? 'no CI read on their heads' : `median ${Math.round(facts.activity.medianMinutes * 10) / 10} minutes of CI over ${facts.activity.sampled} heads`}`
+      ? `last ${ACTIVITY_DAYS} days: ${count(facts.activity.landings, 'landing')}, ${facts.activity.medianMinutes === null ? 'no CI read on their heads' : `median ${Math.round(facts.activity.medianMinutes * 10) / 10} minutes of CI over ${count(facts.activity.sampled, 'head')}`}`
       : `last ${ACTIVITY_DAYS} days: unreadable (${facts.activityError})`,
   );
   lines.push(
@@ -145,7 +152,7 @@ function detectionLines(facts: MergeQueueFacts): string[] {
     );
   if (facts.testPull)
     lines.push(
-      `test pull request: #${facts.testPull.number} ${facts.testPull.status}, checks ${facts.testPull.checks} (${facts.testPull.url})`,
+      `test pull request: #${facts.testPull.number} ${facts.testPull.status === 'absent' ? 'not in the queue' : facts.testPull.status}, checks ${facts.testPull.checks} (${facts.testPull.url})`,
     );
   if (facts.proof) lines.push(`GitHub's queue landed #${facts.proof.number}`);
   return lines;
@@ -595,9 +602,17 @@ export function createMergeQueueStep(
         });
         changes.push({
           kind: 'command',
-          summary: "add the test pull request to GitHub's merge queue",
-          command: 'gh',
-          args: ['pr', 'merge', branch, '--repo', repo],
+          summary:
+            "add the test pull request to GitHub's merge queue, as the merge job admits a head",
+          command: process.execPath,
+          args: [
+            '--disable-warning=ExperimentalWarning',
+            '--experimental-strip-types',
+            ADMIT_SCRIPT,
+            repo,
+            base,
+            branch,
+          ],
         });
       }
       script.waits.set(changes.length, {

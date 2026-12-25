@@ -15,7 +15,11 @@ import {
 } from '../setup/engine.ts';
 import { checkProjectText } from '../setup/github-read.ts';
 import type { Change, Question, SetupStep } from '../setup/step.ts';
-import { createMergeQueueStep } from '../setup/steps/merge-queue.ts';
+import {
+  ADMIT_SCRIPT,
+  createMergeQueueStep,
+} from '../setup/steps/merge-queue.ts';
+import { admitTestPull } from '../setup/steps/merge-queue-admit.ts';
 import {
   ENGINE_BRANCH_PREFIX,
   TEST_BRANCH_PREFIX,
@@ -427,23 +431,45 @@ function mockGitHub(options: MockOptions = {}) {
         },
       });
     }
+    if (query?.startsWith('mutation') && query.includes('enqueuePullRequest')) {
+      writes.push({
+        command: 'gh api graphql',
+        method: 'MUTATION',
+        path: 'enqueuePullRequest',
+        body: { id: fields.get('id'), head: fields.get('head') },
+      });
+      const pull = pulls.find((one) => `PR_${one.number}` === fields.get('id'));
+      if (!pull || pull.head !== fields.get('head'))
+        return ok({ errors: [{ message: 'head moved' }] });
+      pull.queued = true;
+      return ok({
+        data: {
+          enqueuePullRequest: {
+            mergeQueueEntry: {
+              state: 'QUEUED',
+              enqueuedAt: iso(NOW),
+              headCommit: { oid: pull.head },
+            },
+          },
+        },
+      });
+    }
     throw new Error(`unexpected GraphQL ${String(query).slice(0, 40)}`);
   };
 
   const run: Runner = (command, args, runOptions) => {
-    if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge') {
+    if (command === process.execPath && args.includes(ADMIT_SCRIPT)) {
+      const [repo, base, branch] = args.slice(args.indexOf(ADMIT_SCRIPT) + 1);
       writes.push({
-        command: 'gh pr merge',
+        command: 'admit',
         method: 'COMMAND',
-        path: args[2]!,
+        path: branch!,
         body: {},
       });
-      const pull = pulls.find(
-        (one) => one.branch === args[2] && one.state === 'open',
-      );
-      if (!pull) return fail(422, 'no pull request');
-      pull.queued = true;
-      return { code: 0, stdout: '', stderr: '' };
+      const error = admitTestPull(run, repo!, base!, branch!);
+      return error
+        ? { code: 1, stdout: '', stderr: `merge queue test: ${error}\n` }
+        : { code: 0, stdout: '', stderr: '' };
     }
     if (command !== 'gh' || args[0] !== 'api')
       throw new Error(`unexpected ${command} ${args.join(' ')}`);
@@ -541,8 +567,12 @@ function mockGitHub(options: MockOptions = {}) {
     }
     if (rest === '/pulls' && method === 'GET') {
       const state = query.get('state');
+      const head = query.get('head');
       const rows = pulls
         .filter((pull) => pull.state === state)
+        .filter(
+          (pull) => !head || `${REPO.split('/')[0]}:${pull.branch}` === head,
+        )
         .sort(
           (a, b) => (b.mergedAt ?? b.createdAt) - (a.mergedAt ?? a.createdAt),
         );
@@ -576,6 +606,17 @@ function mockGitHub(options: MockOptions = {}) {
           : []),
       ]);
       return ok({ number });
+    }
+    const pullFiles = /^\/pulls\/(\d+)\/files$/.exec(rest);
+    if (pullFiles) {
+      const pull = pulls.find((one) => one.number === Number(pullFiles[1]));
+      if (!pull) return fail(404);
+      const theirs = commits.get(pull.head)!;
+      const ours = commits.get(branches.get('main')!)!;
+      const changed = [...new Set([...theirs.keys(), ...ours.keys()])]
+        .filter((path) => theirs.get(path) !== ours.get(path))
+        .map((filename) => ({ filename }));
+      return ok(args.includes('--slurp') ? [changed] : changed);
     }
     const runs = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(rest);
     if (runs) {
@@ -781,8 +822,8 @@ const planned = (h: { out: string[] }) =>
 
 const writesOf = (gh: ReturnType<typeof mockGitHub>) =>
   gh.writes.map((write) =>
-    write.command === 'gh pr merge'
-      ? `gh pr merge ${write.path}`
+    write.command === 'admit'
+      ? `admit ${write.path}`
       : `${write.method} ${write.path}`,
   );
 
@@ -801,6 +842,14 @@ describe('suggestEngine', () => {
       reason:
         '14 landings in 14 days at a median 30 minutes of CI is about 30 minutes of CI a day, under two hours, so a head behind the base costs at most one more CI run',
     });
+    expect(
+      suggestEngine(
+        { landings: 1, medianMinutes: 0.4, maxMinutes: 0.4, sampled: 1 },
+        yes,
+      ).reason,
+    ).toBe(
+      '1 landing in 14 days at a median 0.4 minutes of CI is under a minute of CI a day, under two hours, so a head behind the base costs at most one more CI run',
+    );
   });
 
   test("suggests GitHub's merge queue over two hours a day where it is available", () => {
@@ -1180,6 +1229,60 @@ describe('the read-only runner', () => {
   });
 });
 
+describe('admitTestPull', () => {
+  const BRANCH = `${TEST_BRANCH_PREFIX}0123456789ab`;
+  const HEAD = 'a'.repeat(40);
+  /** A GitHub that answers the admission's reads with these pulls and files. */
+  const replying = (pulls: unknown[], files: string[]) => {
+    const calls: string[][] = [];
+    const run: Runner = (_command, args) => {
+      calls.push([...args]);
+      const target = args.find((arg) => arg.startsWith('repos/')) ?? '';
+      const reply = target.includes('/files')
+        ? [files.map((filename) => ({ filename }))]
+        : args[1] === 'graphql'
+          ? { errors: [{ message: 'not reached in these tests' }] }
+          : pulls;
+      return { code: 0, stdout: JSON.stringify(reply), stderr: '' };
+    };
+    return { run, calls };
+  };
+  const pull = (ref = BRANCH, repo = REPO) => ({
+    number: 9,
+    head: { ref, sha: HEAD, repo: { full_name: repo } },
+  });
+
+  test('admits nothing but a test branch of the step', () => {
+    const gh = replying([pull()], [TEST_MARKER_PATH]);
+    expect(admitTestPull(gh.run, REPO, 'main', 'feature/x')).toBe(
+      'feature/x is not a test branch of the merge queue step',
+    );
+    expect(admitTestPull(gh.run, 'not a repo', 'main', BRANCH)).toBe(
+      'not a repo is not owner/name',
+    );
+    expect(gh.calls).toEqual([]);
+  });
+
+  test('refuses a branch with no pull request, one from a fork, or one that changes more than the marker', () => {
+    expect(admitTestPull(replying([], []).run, REPO, 'main', BRANCH)).toBe(
+      `0 open pull requests come from ${BRANCH}, not one`,
+    );
+    expect(
+      admitTestPull(
+        replying([pull(BRANCH, 'someone/shop')], [TEST_MARKER_PATH]).run,
+        REPO,
+        'main',
+        BRANCH,
+      ),
+    ).toBe(`0 open pull requests come from ${BRANCH}, not one`);
+    const wider = replying([pull()], [TEST_MARKER_PATH, 'src/app.ts']);
+    expect(admitTestPull(wider.run, REPO, 'main', BRANCH)).toBe(
+      `#9 changes more than ${TEST_MARKER_PATH}, so it is not the step's test`,
+    );
+    expect(wider.calls.some((args) => args[1] === 'graphql')).toBe(false);
+  });
+});
+
 describe('the merge-queue step', () => {
   test("asks for the engine with the suggestion and its reason, and never offers a personal account GitHub's queue", async () => {
     const gh = mockGitHub({
@@ -1306,10 +1409,18 @@ describe('the merge-queue step', () => {
       `PUT repos/acme/shop/contents/${TEST_MARKER_PATH}`,
       'POST repos/acme/shop/pulls',
       expect.stringMatching(
-        new RegExp(`^gh pr merge ${TEST_BRANCH_PREFIX}[0-9a-f]{12}$`),
+        new RegExp(`^admit ${TEST_BRANCH_PREFIX}[0-9a-f]{12}$`),
       ),
+      'MUTATION enqueuePullRequest',
       'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
     ]);
+    // Admitted as the merge job admits a head: at the head it read.
+    const testPull = gh.pulls.find((one) =>
+      one.branch.startsWith(TEST_BRANCH_PREFIX),
+    )!;
+    expect(
+      gh.writes.find((write) => write.method === 'MUTATION')!.body,
+    ).toEqual({ id: `PR_${testPull.number}`, head: testPull.head });
     const rule = gh.rulesets[0]!.rules.find(
       (one) => one.type === 'merge_queue',
     );
@@ -1386,9 +1497,7 @@ describe('the merge-queue step', () => {
     const h = harness(gh);
     expect(await runSetup(h.deps, answering('github'))).toBe(1);
     expect(h.err.join('\n')).toContain('checks failed: CI result (failure)');
-    expect(writesOf(gh).some((write) => write.startsWith('gh pr merge'))).toBe(
-      false,
-    );
+    expect(writesOf(gh).some((write) => write.startsWith('admit'))).toBe(false);
   });
 
   test('mergify: the app as a manual change, a pull request with .mergify.yml, then the variable once Mergify answered', async () => {

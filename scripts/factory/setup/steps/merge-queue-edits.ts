@@ -49,6 +49,14 @@ export interface Suggestion {
 const minutes = (value: number) =>
   value < 10 ? value.toFixed(1).replace(/\.0$/, '') : String(Math.round(value));
 
+/** A count with its noun: `1 landing`, `3 landings`. */
+export const count = (n: number, noun: string) =>
+  `${n} ${noun}${n === 1 ? '' : 's'}`;
+
+/** Minutes for a reason line, `under a minute` below a tenth of one. */
+const aboutMinutes = (value: number) =>
+  value < 0.05 ? 'under a minute' : `about ${minutes(value)} minutes`;
+
 /**
  * The engine to suggest and why (docs/plans/easy-setup-and-runtimes.md,
  * "Choosing an engine"): `none` under about two hours of CI a day across
@@ -73,10 +81,10 @@ export function suggestEngine(
   if (activity.medianMinutes === null)
     return {
       engine: 'none',
-      reason: `${activity.landings} landings in ${ACTIVITY_DAYS} days, but no CI was read on their heads, so start with no queue`,
+      reason: `${count(activity.landings, 'landing')} in ${ACTIVITY_DAYS} days, but no CI was read on their heads, so start with no queue`,
     };
   const perDay = (activity.landings / ACTIVITY_DAYS) * activity.medianMinutes;
-  const usage = `${activity.landings} landings in ${ACTIVITY_DAYS} days at a median ${minutes(activity.medianMinutes)} minutes of CI is about ${minutes(perDay)} minutes of CI a day`;
+  const usage = `${count(activity.landings, 'landing')} in ${ACTIVITY_DAYS} days at a median ${minutes(activity.medianMinutes)} minutes of CI is ${aboutMinutes(perDay)} of CI a day`;
   if (perDay < QUEUE_WORTH_MINUTES_PER_DAY)
     return {
       engine: 'none',
