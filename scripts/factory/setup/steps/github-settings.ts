@@ -459,9 +459,8 @@ function diffVariables(
 
 // Iterative (O(n*m), ReDoS-free) fnmatch matcher for GitHub ref_name patterns,
 // following Ruby `File.fnmatch` with `FNM_PATHNAME` semantics:
-// - `*`, `?` and `[...]` do not match `/`.
+// - `*`, `?`, `[...]` and `**` (when not followed by `/`) do not match `/`.
 // - `**/` at the start or after `/` matches zero or more path segments (`seg/`).
-// - `**` at the end (at start or after `/`) matches any remaining characters.
 // - `~DEFAULT_BRANCH` matches `refs/heads/<defaultBranch>`, and `~ALL` matches any ref.
 export function matchesRefPattern(
   pattern: string,
@@ -474,7 +473,6 @@ export function matchesRefPattern(
 
   type Token =
     | { kind: 'globstarDir' }
-    | { kind: 'globstarAny' }
     | { kind: 'star' }
     | { kind: 'any' }
     | { kind: 'char'; value: string }
@@ -496,9 +494,6 @@ export function matchesRefPattern(
       if (isDouble && atSegmentStart && pattern[end + 1] === '/') {
         tokens.push({ kind: 'globstarDir' });
         i = end + 1;
-      } else if (isDouble && atSegmentStart && end + 1 === pattern.length) {
-        tokens.push({ kind: 'globstarAny' });
-        i = end;
       } else {
         tokens.push({ kind: 'star' });
         i = end;
@@ -577,13 +572,7 @@ export function matchesRefPattern(
   for (let i = 0; i < m; i++) {
     const token = tokens[i]!;
     curr.fill(0);
-    if (token.kind === 'globstarAny') {
-      let seen = false;
-      for (let j = 0; j <= n; j++) {
-        if (prev[j]) seen = true;
-        if (seen) curr[j] = 1;
-      }
-    } else if (token.kind === 'globstarDir') {
+    if (token.kind === 'globstarDir') {
       let seen = false;
       for (let j = 0; j <= n; j++) {
         if (prev[j]) {
@@ -1096,7 +1085,8 @@ function resolveCheckout(
   context: SetupContext,
   options: GithubSettingsStepOptions,
 ): string | null {
-  if (options.checkout) return options.checkout;
+  if (options.checkout !== undefined)
+    return existsSync(options.checkout) ? options.checkout : null;
   if (context.env.FACTORY_PRODUCT_DIR)
     return resolve(context.env.FACTORY_PRODUCT_DIR);
   const insideHome = context.home ? join(context.home, 'product') : '';

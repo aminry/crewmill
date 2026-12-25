@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import {
@@ -400,7 +401,12 @@ function stepHarness(
 ) {
   const out: string[] = [];
   const err: string[] = [];
-  const step = createGithubSettingsStep(stepOptions);
+  // Isolate remote-config tests from any checkout sitting beside the repo root.
+  const isolated: GithubSettingsStepOptions =
+    stepOptions.projectFile || stepOptions.checkout !== undefined
+      ? stepOptions
+      : { ...stepOptions, checkout: join(home, 'no-checkout') };
+  const step = createGithubSettingsStep(isolated);
   const io: SetupIo = {
     out: (line) => out.push(line),
     err: (line) => err.push(line),
@@ -1175,7 +1181,7 @@ describe('github-settings setup step', () => {
     expect(
       matchesRefPattern('refs/heads/a[!x]b', 'refs/heads/a/b', 'a/b'),
     ).toBe(false);
-    // Globstar `**/` matches zero or more path segments; trailing `**` matches anything.
+    // Globstar `**/` matches zero or more path segments; trailing `**` acts like `*` (no `/`).
     expect(
       matchesRefPattern('refs/heads/**/*', 'refs/heads/main', 'main'),
     ).toBe(true);
@@ -1192,9 +1198,12 @@ describe('github-settings setup step', () => {
     expect(
       matchesRefPattern('refs/heads/qa/**/*', 'refs/heads/main', 'main'),
     ).toBe(false);
+    expect(matchesRefPattern('refs/heads/**', 'refs/heads/main', 'main')).toBe(
+      true,
+    );
     expect(
       matchesRefPattern('refs/heads/**', 'refs/heads/release/v1', 'release/v1'),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       matchesRefPattern('refs/heads/release/*', 'refs/heads/main', 'main'),
     ).toBe(false);
