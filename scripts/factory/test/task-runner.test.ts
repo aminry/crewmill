@@ -13006,6 +13006,21 @@ describe('the soft cost limit', () => {
       expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
     });
 
+    test('drops a pending check-in when its factory landing is recorded and the issue close is still a fold away', () => {
+      const t = overdue();
+      recycle(t.deps, t.state);
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      landing(t.deps.paths.root, '2026-12-10T10:05:00Z');
+      // Past the reply wait, inside the revert window, the issue still open.
+      t.deps.now = () => new Date('2026-12-10T10:15:00Z');
+      recycle(t.deps, t.state);
+      expect(text(t.out)).toContain(
+        'dropped the check-in on backend-a for issue 4099: its task landed',
+      );
+      expect(sends(t.calls).map((call) => call[2])).toEqual([OLD]);
+      expect(kept(t.home).backstops?.[OLD]).toBeUndefined();
+    });
+
     test.each([
       ['closed', 'closed'],
       ['still open, its close a fold away', 'open'],
