@@ -332,13 +332,14 @@ export function createStandaloneRuntime(
       if (prompt !== undefined) sessions.enqueue(record.id, prompt, 'queue');
       else if (!record.turn && !sessions.inbox(record.id).length)
         sessions.enqueue(record.id, 'Continue where you left off.', 'queue');
-      if (record.status === 'failed')
+      if (record.status === 'failed' || record.held)
         sessions.update(id, (current) => {
           const next: SessionRecord = {
             ...current,
             status: current.turn ? 'running' : 'idle',
           };
           delete next.reason;
+          delete next.held;
           return next;
         });
       sessions.log(id, 'resumed');

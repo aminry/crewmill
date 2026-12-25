@@ -243,7 +243,7 @@ export class Supervisor {
     this.rolesError = undefined;
     let running = [...records.values()].filter((record) => record.turn).length;
     for (const record of records.values()) {
-      if (record.turn || record.status === 'archived') continue;
+      if (record.turn || record.held || record.status === 'archived') continue;
       if (running >= roles.maxTurns) break;
       try {
         if (!this.store.inbox(record.id).length) continue;
@@ -445,30 +445,44 @@ export class Supervisor {
     return ended;
   }
 
+  /** Mark a session failed with turns held until `resume`; its messages stay in the inbox. */
+  private hold(record: SessionRecord, reason: string, n?: number): false {
+    this.store.log(record.id, `turns held until resume: ${reason}`);
+    this.store.update(record.id, (current) => ({
+      ...current,
+      ...(n === undefined ? {} : { turns: n }),
+      status: current.status === 'archived' ? 'archived' : 'failed',
+      reason,
+      held: reason,
+    }));
+    return false;
+  }
+
   /** Start the session's next turn with every waiting message; false when none started. */
   private startTurn(record: SessionRecord, roles: RolesFile): boolean {
     const adapter = this.adapters[record.entry.provider];
-    if (!adapter) {
-      if (record.status !== 'failed')
-        this.store.update(record.id, (current) => ({
-          ...current,
-          status: 'failed',
-          reason: `no standalone adapter runs provider ${record.entry.provider}`,
-        }));
-      return false;
-    }
+    if (!adapter)
+      return this.hold(
+        record,
+        `no standalone adapter runs provider ${record.entry.provider}`,
+      );
     const n = record.turns + 1;
     const role = roleConfig(roles, record.role);
     const mcpConfigPath = this.store.mcpConfigPath(record.id);
     // Everything that can refuse comes before the messages leave the inbox.
-    const args = adapter.turnArgs({
-      providerSessionId: record.provider.sessionId,
-      resume: record.provider.started,
-      entry: record.entry,
-      ...(record.title ? { title: record.title } : {}),
-      mcpConfigPath,
-      role,
-    });
+    let args: string[];
+    try {
+      args = adapter.turnArgs({
+        providerSessionId: record.provider.sessionId,
+        resume: record.provider.started,
+        entry: record.entry,
+        ...(record.title ? { title: record.title } : {}),
+        mcpConfigPath,
+        role,
+      });
+    } catch (error) {
+      return this.hold(record, (error as Error).message);
+    }
     writeWhole(mcpConfigPath, mcpConfigText(role));
     const messages = this.store.claim(record.id, n);
     if (!messages.length) return false;
@@ -502,22 +516,14 @@ export class Supervisor {
     }
     const startedAt = this.now();
     if (!pid) {
-      const reason = `turn ${n} could not start ${this.command(adapter)} in ${record.cwd}${spawnError ? `: ${spawnError}` : ''}`;
-      this.store.log(record.id, reason);
-      this.store.update(record.id, (current) => ({
-        ...current,
-        turns: n,
-        status: current.status === 'archived' ? 'archived' : 'failed',
-        reason,
-        lastTurn: {
-          n,
-          outcome: 'failed',
-          endedAt: startedAt.toISOString(),
-          costUsd: 0,
-          error: reason,
-        },
-      }));
-      return false;
+      // The messages reached no CLI: they go back, and turns wait for resume
+      // instead of failing again every tick.
+      this.store.unclaim(record.id, n);
+      return this.hold(
+        record,
+        `turn ${n} could not start ${this.command(adapter)} in ${record.cwd}${spawnError ? `: ${spawnError}` : ''}`,
+        n,
+      );
     }
     this.seen.add(pid);
     for (const message of messages)

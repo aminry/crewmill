@@ -558,12 +558,57 @@ describe('the standalone runtime', () => {
       entry: { ...record.entry, thinking: 'huge' },
     }));
     t.supervisor().tick();
-    expect(t.lines.join('\n')).toMatch(/no effort "huge"/);
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      held: expect.stringMatching(/no effort "huge"/),
+    });
     expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
       'keep me',
     ]);
     expect(t.store.turnNumbers(id)).toEqual([]);
     expect(t.readCalls()).toEqual([]);
+  });
+
+  test('a turn whose CLI cannot start hands its messages back and holds turns until resume', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'first',
+    }).id;
+    const broken = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'no-such-cli'),
+      say: (line) => t.lines.push(line),
+    });
+    broken.tick();
+    broken.tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'failed',
+      turns: 1,
+      held: expect.stringMatching(/turn 1 could not start .*no-such-cli/),
+    });
+    // One attempt, not one a tick, and the message is still waiting.
+    expect(t.store.turnNumbers(id)).toEqual([1]);
+    expect(t.store.inbox(id).map(({ message }) => message.text)).toEqual([
+      'first',
+    ]);
+    runtime.send(id, 'second', 'queue');
+    broken.tick();
+    expect(t.store.turnNumbers(id)).toEqual([1]);
+
+    runtime.resume(id);
+    expect(t.store.read(id).held).toBeUndefined();
+    const fixed = t.supervisor();
+    await until(fixed, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls().map((call) => call.prompt)).toEqual([
+      'first\n\n---\n\nsecond',
+    ]);
+    expect(t.store.read(id).turns).toBe(2);
+    expect(t.lines).toEqual([]);
   });
 
   test('a failing turn marks the session failed with the CLI’s error, and resume clears it', async () => {

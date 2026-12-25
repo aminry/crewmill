@@ -994,6 +994,7 @@ Everything it knows is in the installation home:
 - A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
 - A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds; the interrupt goes in the next turn.
 - A turn that ends without a result (the Mac stopped) hands its messages back to the inbox once, with a note that they may repeat; a turn that fails marks the session `failed` with the CLI's error.
+- A turn that cannot start (no CLI, no folder, an entry the adapter refuses) puts its messages back in the inbox and holds the session's turns (`held`, status `failed`) until `resume`.
 - A role gets exactly its own MCP servers: a role with no entry, in an installation with no roles file, gets none, and never the operator's user-scope or plugin servers.
 - `archive` needs `force` while a turn runs; once no turn runs, a worktree the session ran in goes with `git worktree remove` when `git status` is clean and no other live session uses it, and otherwise stays, with the reason in the record's `workspaceKept`; archiving again tries again.
 - `agents/install.sh on` installs the supervisor as the `agents` launchd agent (kept alive, run from the app release, log `agents.log`), and `off` removes it; it exits when `app` moves to a new release, so launchd starts the new code.

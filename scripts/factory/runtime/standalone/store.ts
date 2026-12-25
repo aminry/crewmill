@@ -94,6 +94,11 @@ export interface SessionRecord {
   lastTurn?: EndedTurn;
   /** A worktree that archiving kept, and why. */
   workspaceKept?: WorkspaceKept;
+  /**
+   * Why no turn starts until `resume`: a turn could not start (no CLI, no
+   * folder, an entry the adapter refuses), and its messages are back in the inbox.
+   */
+  held?: string;
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
@@ -366,6 +371,24 @@ export function createSessionStore(options: SessionStoreOptions) {
         taken.push(message);
       }
       return deliveryOrder(taken);
+    },
+
+    /** Put back in the inbox every message turn `n` took, for a turn that never started. */
+    unclaim(id: string, n: number): number {
+      const source = join(turnPath(id, n), 'messages');
+      let names: string[];
+      try {
+        names = readdirSync(source);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+        throw error;
+      }
+      let moved = 0;
+      for (const name of names.filter((one) => MESSAGE_FILE.test(one))) {
+        renameSync(join(source, name), join(inboxPath(id), name));
+        moved++;
+      }
+      return moved;
     },
 
     /** The messages turn `n` took, in delivery order. */
