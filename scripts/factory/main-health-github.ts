@@ -337,7 +337,7 @@ export function healthGitHub(
 ): HealthGitHub {
   const { repo, base } = project;
   const store = taskStore(
-    (command, args, opts) => run(command, args, { timeoutMs: 20_000, ...opts }),
+    (command, args, opts) => run(command, args, { ...opts, timeoutMs: 20_000 }),
     { repo },
   );
   const read = (args: string[]) => run('gh', args, { timeoutMs: 20_000 });
@@ -1166,7 +1166,12 @@ export function healthGitHub(
       for (const label of [...project.flakyLabels, project.bugLabel]) {
         let listed;
         try {
-          listed = store.list({ state: 'open', label, limit: 300 });
+          listed = store.list({
+            state: 'open',
+            label,
+            direction: 'desc',
+            limit: 300,
+          });
         } catch {
           return null;
         }
@@ -1206,6 +1211,7 @@ export function healthGitHub(
         listed = store.list({
           state: 'all',
           label: project.mainRedLabel,
+          direction: 'desc',
           limit: 100,
         });
       } catch {

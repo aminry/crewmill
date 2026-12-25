@@ -46,7 +46,7 @@ function stripComments(source: string): string {
     ts.ScriptTarget.Latest,
     false,
   );
-  const chars = Array.from(source);
+  const chars = source.split('');
   const blank = (ranges: readonly ts.CommentRange[] | undefined) => {
     for (const range of ranges ?? []) {
       for (let i = range.pos; i < range.end; i += 1) {
@@ -277,6 +277,16 @@ describe('TaskStore boundary enforcement', () => {
       expect.stringContaining(
         'closingIssuesReferences outside collectors/github.ts',
       ),
+    ]);
+
+    // Non-BMP characters (UTF-16 surrogate pairs) before a comment must not shift comment blanking onto code.
+    expect(
+      scanFile(
+        'close-tasks.ts',
+        `const badge = '🚀🎉'; /* comment */ run('gh', ['api', 'repos/acme/shop/issues']);\n`,
+      ).violations,
+    ).toEqual([
+      expect.stringContaining('close-tasks.ts:1: direct issue endpoint'),
     ]);
   });
 });

@@ -4482,6 +4482,14 @@ describe('GitHub evidence', () => {
       one.some((arg) => arg.includes('labels=type%3A%20flaky')),
     );
     expect(call).toBeDefined();
+    expect(call?.some((arg) => arg.includes('direction=desc'))).toBe(true);
+    expect(source.findStanding()).toBeNull();
+    const standingCall = calls.find((one) =>
+      one.some((arg) => arg.includes('state=all&labels=main-red')),
+    );
+    expect(standingCall?.some((arg) => arg.includes('direction=desc'))).toBe(
+      true,
+    );
   });
 
   test('a run that failed only on the Actions budget or artifact quota says nothing of main (issue 4952)', () => {

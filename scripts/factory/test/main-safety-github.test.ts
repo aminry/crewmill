@@ -397,11 +397,24 @@ test('reads open issues and comments for the red issues, and fails closed', () =
   expect(
     has(
       0,
-      JSON.stringify([[{ id: 1, body: 'earlier\n' + marker + '\nThe run' }]]),
+      JSON.stringify([
+        [
+          {
+            id: 1,
+            author_association: 'OWNER',
+            body: 'earlier\n' + marker + '\nThe run',
+          },
+        ],
+      ]),
     ),
   ).toBe(true);
   expect(
-    has(0, JSON.stringify([[{ id: 1, body: 'earlier comments only' }]])),
+    has(
+      0,
+      JSON.stringify([
+        [{ id: 1, author_association: 'OWNER', body: 'earlier comments only' }],
+      ]),
+    ),
   ).toBe(false);
   // A listing that failed says nothing: it is not "no comment".
   expect(has(1, marker)).toBeNull();

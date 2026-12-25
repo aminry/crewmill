@@ -325,9 +325,12 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       const tasks: Task[] = [];
       for (const item of parsed.items) {
         if (
+          !item ||
+          typeof item !== 'object' ||
           item.pull_request !== undefined ||
           !Number.isSafeInteger(item.number) ||
-          item.number < 1
+          item.number < 1 ||
+          (item.repository_url !== undefined && item.repository_url !== repoUrl)
         )
           continue;
         rememberDbId(item);
@@ -818,6 +821,35 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
 
     comments(id: string, filter: CommentFilter = {}): TaskComment[] {
       assertIssueId(id);
+      const parseComments = (items: unknown[]): TaskComment[] =>
+        (items as (RestComment | null)[]).map((comment) => {
+          if (
+            !comment ||
+            typeof comment !== 'object' ||
+            !Number.isSafeInteger(comment.id) ||
+            (comment.id as number) < 1 ||
+            typeof comment.body !== 'string' ||
+            typeof comment.author_association !== 'string'
+          )
+            throw new Error('invalid issue comments');
+          return {
+            id: comment.id as number,
+            body: comment.body,
+            isOwner: comment.author_association === 'OWNER',
+            ...(typeof comment.user?.login === 'string'
+              ? { authorLogin: comment.user.login }
+              : {}),
+            ...(typeof comment.created_at === 'string'
+              ? { createdAt: comment.created_at }
+              : {}),
+            ...(typeof comment.updated_at === 'string'
+              ? { updatedAt: comment.updated_at }
+              : {}),
+            ...(typeof comment.html_url === 'string'
+              ? { url: comment.html_url }
+              : {}),
+          };
+        });
       if (filter.all) {
         const result = run(
           'gh',
@@ -833,28 +865,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
         const pages: unknown = JSON.parse(result.stdout);
         if (!Array.isArray(pages) || !pages.every(Array.isArray))
           throw new Error('invalid issue comments');
-        return (pages as (RestComment | null)[][]).flat().flatMap((comment) => {
-          if (!comment || typeof comment.body !== 'string') return [];
-          return [
-            {
-              id: Number.isSafeInteger(comment.id) ? (comment.id as number) : 0,
-              body: comment.body,
-              isOwner: comment.author_association === 'OWNER',
-              ...(typeof comment.user?.login === 'string'
-                ? { authorLogin: comment.user.login }
-                : {}),
-              ...(typeof comment.created_at === 'string'
-                ? { createdAt: comment.created_at }
-                : {}),
-              ...(typeof comment.updated_at === 'string'
-                ? { updatedAt: comment.updated_at }
-                : {}),
-              ...(typeof comment.html_url === 'string'
-                ? { url: comment.html_url }
-                : {}),
-            },
-          ];
-        });
+        return parseComments((pages as unknown[][]).flat());
       }
       if (
         filter.perPage !== undefined &&
@@ -878,34 +889,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       if (response.code !== 0) throw new Error('issue comments unavailable');
       const parsed: unknown = JSON.parse(response.stdout);
       if (!Array.isArray(parsed)) throw new Error('invalid issue comments');
-      return (parsed as RestComment[]).map((comment) => {
-        if (
-          !comment ||
-          typeof comment !== 'object' ||
-          !Number.isSafeInteger(comment.id) ||
-          (comment.id as number) < 1 ||
-          typeof comment.body !== 'string' ||
-          typeof comment.author_association !== 'string'
-        )
-          throw new Error('invalid issue comments');
-        return {
-          id: comment.id as number,
-          body: comment.body,
-          isOwner: comment.author_association === 'OWNER',
-          ...(typeof comment.user?.login === 'string'
-            ? { authorLogin: comment.user.login }
-            : {}),
-          ...(typeof comment.created_at === 'string'
-            ? { createdAt: comment.created_at }
-            : {}),
-          ...(typeof comment.updated_at === 'string'
-            ? { updatedAt: comment.updated_at }
-            : {}),
-          ...(typeof comment.html_url === 'string'
-            ? { url: comment.html_url }
-            : {}),
-        };
-      });
+      return parseComments(parsed);
     },
 
     getComment(commentId: string): TaskComment | undefined {

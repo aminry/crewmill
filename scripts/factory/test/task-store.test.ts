@@ -544,7 +544,7 @@ describe('GitHubTaskStore implementation', () => {
     ]);
   });
 
-  test('comments fail closed when id or author_association is missing', () => {
+  test('comments fail closed on both paged and all-pages reads when malformed or missing id/author_association', () => {
     const missingAssoc = createGitHubTaskStore(
       () => ok([{ id: 1, body: 'hi', created_at: '2026-12-24T00:00:00Z' }]),
       repo,
@@ -567,6 +567,33 @@ describe('GitHubTaskStore implementation', () => {
     expect(() => missingId.comments('42', { perPage: 1, page: 1 })).toThrow(
       'invalid issue comments',
     );
+
+    for (const badPage of [
+      [[null]],
+      [[{ id: 1, body: 'hi' }]],
+      [[{ body: 'hi', author_association: 'OWNER' }]],
+      [[{ id: 1, author_association: 'OWNER' }]],
+    ]) {
+      const store = createGitHubTaskStore(() => ok(badPage), repo);
+      expect(() => store.comments('42', { all: true })).toThrow(
+        'invalid issue comments',
+      );
+    }
+  });
+
+  test('removeLabels marks HTTP 404 as TaskStoreWriteError.notFound', () => {
+    const store = createGitHubTaskStore(
+      () => ({ code: 1, stdout: '', stderr: 'gh: Not Found (HTTP 404)' }),
+      repo,
+    );
+    let caught: unknown;
+    try {
+      store.update('42', { removeLabels: ['main-red'] });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TaskStoreWriteError);
+    expect((caught as TaskStoreWriteError).notFound).toBe(true);
   });
 
   test('inspect distinguishes open, closed, not_found, pull_request and error', () => {
@@ -648,23 +675,36 @@ describe('GitHubTaskStore implementation', () => {
     );
   });
 
-  test('search reads matching tasks and fails closed on errors or malformed JSON', () => {
-    const store = createGitHubTaskStore(
-      () =>
-        ok({
+  test('search reads matching local tasks, skips foreign repositories without polluting dbIds, and fails closed on errors', () => {
+    const calls: string[][] = [];
+    const store = createGitHubTaskStore((_, args) => {
+      calls.push(args);
+      if (args[2] === 'GET' && args[3] === 'search/issues')
+        return ok({
           items: [
+            null,
             {
+              id: 7700,
               number: 77,
               title: 'Spec flake',
               body: null,
               labels: [{ name: 'flaky' }],
+              repository_url: repoUrl,
+            },
+            {
+              id: 9999,
+              number: 88,
+              title: 'Foreign issue',
+              body: null,
+              labels: [{ name: 'flaky' }],
+              repository_url: 'https://api.github.com/repos/other/repo',
             },
             { number: 78, title: 'PR', pull_request: {}, labels: [] },
             { number: -1, title: 'Bad', labels: [] },
           ],
-        }),
-      repo,
-    );
+        });
+      return { code: 1, stdout: '', stderr: 'HTTP 404' };
+    }, repo);
     expect(store.search('in:title,body "spec.ts"')).toEqual([
       {
         id: '77',
@@ -676,6 +716,10 @@ describe('GitHubTaskStore implementation', () => {
         parentId: null,
       },
     ]);
+    // Foreign issue #88 must not have populated dbIds (detachSubTask falls back to GET and fails).
+    expect(() => store.detachSubTask('40', '88')).toThrow(
+      /did not supply the ID/,
+    );
     expect(() =>
       createGitHubTaskStore(
         () => ({ code: 1, stdout: '', stderr: 'HTTP 403' }),
