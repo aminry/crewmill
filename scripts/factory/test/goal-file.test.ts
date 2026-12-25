@@ -160,8 +160,8 @@ function github() {
     creates: 0,
     /** The next create GitHub makes but whose answer is lost. */
     loseCreate: false,
-    /** The next sub-issue link fails (GitHub makes the issue, not the link). */
-    failAttach: false,
+    /** How many of the next sub-issue links fail (GitHub makes the issue, not the link). */
+    failAttach: 0,
     /** Issues the REST list leaves out for now: it lags GitHub's writes. */
     unlisted: new Set<number>(),
     calls: [] as string[][],
@@ -246,9 +246,9 @@ function github() {
       endpoint,
     );
     if (match && post) {
-      if (world.failAttach) {
-        world.failAttach = false;
-        return failed('HTTP 502');
+      if (world.failAttach > 0) {
+        world.failAttach -= 1;
+        return failed('HTTP 502: Bad Gateway');
       }
       const child = [...world.issues.values()].find(
         (one) => 9000 + one.number === Number(field(args, 'sub_issue_id')),
@@ -988,31 +988,27 @@ describe('crewmill goal file', () => {
     );
   });
 
-  test('a create whose answer was lost, or whose link failed, is found again and the rest filed', () => {
+  test('a create whose answer was lost is found again and the rest filed', () => {
     const gh = github();
     approve(gh);
     const f = filing(gh);
-    gh.world.failAttach = true;
+    gh.world.loseCreate = true;
     expect(f.file()).toBe(1);
     expect(f.out.at(-1)).toBe(
-      `crewmill goal file: read-model could not be filed: could not attach #42 to parent #41; run the same command again, which files only what is missing`,
+      'crewmill goal file: read-model could not be filed: could not create issue in ' +
+        `${REPO}: timed out after 10000 ms; run the same command again, which files only what is missing`,
     );
     expect(gh.world.creates).toBe(1);
     expect(gh.world.issues.get(42)!.parent).toBeNull();
 
     f.out.length = 0;
-    gh.world.loseCreate = true;
-    expect(f.file()).toBe(1);
+    expect(f.file()).toBe(0);
     expect(f.out).toContain(
       '  #42    read-model     filed, not under the goal yet',
     );
     expect(f.out).toContain('#42 read-model: put under goal #41');
-    expect(gh.world.creates).toBe(2);
-    expect(gh.world.issues.get(42)!.parent).toBe(41);
-
-    f.out.length = 0;
-    expect(f.file()).toBe(0);
     expect(gh.world.creates).toBe(3);
+    expect(gh.world.issues.get(42)!.parent).toBe(41);
     expect(
       filedTasks(gh)
         .map((issue) => `${issue.number}:${readTaskMarker(issue.body)!.key}`)
@@ -1022,6 +1018,93 @@ describe('crewmill goal file', () => {
       '43',
       '42',
     ]);
+    expect(readFiled(goalComments(gh).at(-1)!.body)?.issues).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
+  });
+
+  test('a link that fails once is tried again, and every task is filed in one run', () => {
+    const gh = github();
+    approve(gh);
+    const f = filing(gh);
+    gh.world.failAttach = 1;
+    expect(f.file()).toBe(0);
+    expect(gh.world.creates).toBe(3);
+    expect(
+      [42, 43, 44].map((number) => gh.world.issues.get(number)!.parent),
+    ).toEqual([41, 41, 41]);
+    expect(readFiled(goalComments(gh).at(-1)!.body)?.issues).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
+    expect(f.out.at(-1)).toBe(
+      'goal #41: its 3 tasks are filed; it closes when its last task closes',
+    );
+  });
+
+  test('a filed issue whose link keeps failing is put under the goal by its number, not filed again', () => {
+    const gh = github();
+    approve(gh);
+    const f = filing(gh);
+    // Both tries of the create's own link fail; the try at the end of the run takes.
+    gh.world.failAttach = 2;
+    expect(f.file()).toBe(0);
+    expect(gh.world.creates).toBe(3);
+    expect(f.out.slice(-5)).toEqual([
+      'filed #42 read-model: Read the settings through one module (not under goal #41 yet: could not attach #42 to parent #41: HTTP 502: Bad Gateway)',
+      'filed #43 settings-page: Show the settings on one page',
+      'filed #44 docs: Document the settings page',
+      '#42 read-model: put under goal #41',
+      'goal #41: its 3 tasks are filed; it closes when its last task closes',
+    ]);
+    expect(gh.world.issues.get(42)!.parent).toBe(41);
+    // The tasks that wait for it name the issue that was filed.
+    expect(issueBodyDependencies(gh.world.issues.get(43)!.body)).toEqual([
+      '42',
+    ]);
+    expect(readFiled(goalComments(gh).at(-1)!.body)?.issues).toEqual([
+      '43',
+      '42',
+      '44',
+    ]);
+  });
+
+  test('while links keep failing, the issues are filed once, nothing is recorded, and a rerun puts them under the goal', () => {
+    const gh = github();
+    approve(gh);
+    const f = filing(gh);
+    const comments = goalComments(gh).length;
+    gh.world.failAttach = 1000;
+    expect(f.file()).toBe(1);
+    expect(gh.world.creates).toBe(3);
+    expect(
+      [42, 43, 44].map((number) => gh.world.issues.get(number)!.parent),
+    ).toEqual([null, null, null]);
+    expect(f.out.at(-1)).toBe(
+      'crewmill goal file: #42 (read-model), #43 (settings-page) and #44 (docs) are filed but could not be put under goal #41; run the same command again, which puts them under the goal',
+    );
+    // No record names tasks that are not under the goal.
+    expect(goalComments(gh)).toHaveLength(comments);
+    // No issue was closed to undo the create: the filed issue is the task.
+    expect(filedTasks(gh).every((issue) => issue.state === 'open')).toBe(true);
+
+    gh.world.failAttach = 0;
+    f.out.length = 0;
+    expect(f.file()).toBe(0);
+    expect(gh.world.creates).toBe(3);
+    expect(f.out).toEqual(
+      expect.arrayContaining([
+        '#42 read-model: put under goal #41',
+        '#43 settings-page: put under goal #41',
+        '#44 docs: put under goal #41',
+      ]),
+    );
+    expect(
+      [42, 43, 44].map((number) => gh.world.issues.get(number)!.parent),
+    ).toEqual([41, 41, 41]);
     expect(readFiled(goalComments(gh).at(-1)!.body)?.issues).toEqual([
       '43',
       '42',
