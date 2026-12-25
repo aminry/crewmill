@@ -15,7 +15,12 @@ import {
   type SetupOptions,
 } from '../setup/engine.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
-import type { Change, SetupContext, SetupStep } from '../setup/step.ts';
+import type {
+  Change,
+  Question,
+  SetupContext,
+  SetupStep,
+} from '../setup/step.ts';
 import {
   code,
   createProjectFileStep,
@@ -245,7 +250,32 @@ function mockGitHub(
       const changed = [...new Set([...a.keys(), ...b.keys()])].filter(
         (file) => a.get(file) !== b.get(file),
       );
-      return ok({ files: changed.map((filename) => ({ filename })) });
+      // As GitHub does: a file gone from one path and new at another with
+      // the same text is one rename entry, listed under its new path.
+      const entries: { filename: string; previous_filename?: string }[] = [];
+      const renamedFrom = new Set<string>();
+      for (const file of changed.filter((one) => b.has(one) && !a.has(one))) {
+        const from = changed.find(
+          (old) =>
+            a.has(old) &&
+            !b.has(old) &&
+            !renamedFrom.has(old) &&
+            a.get(old) === b.get(file),
+        );
+        if (from) renamedFrom.add(from);
+        entries.push({
+          filename: file,
+          ...(from ? { previous_filename: from } : {}),
+        });
+      }
+      for (const file of changed)
+        if (
+          a.has(file) &&
+          !renamedFrom.has(file) &&
+          !entries.some((entry) => entry.filename === file)
+        )
+          entries.push({ filename: file });
+      return ok({ files: entries });
     }
     if (rest === '/pulls' && method === 'GET') {
       const head = query.get('head');
@@ -331,6 +361,7 @@ function harness(
   const out: string[] = [];
   const err: string[] = [];
   const asked: string[] = [];
+  const shown: Question[] = [];
   const typed = [...(options.typed ?? [])];
   const people: Change[] = [];
   // No product checkout: the repository comes from the answers.
@@ -345,6 +376,7 @@ function harness(
     interactive: options.interactive ?? false,
     ask: async (question) => {
       asked.push(question.id);
+      shown.push(question);
       return typed.shift() ?? '';
     },
     confirm: async () => true,
@@ -365,7 +397,7 @@ function harness(
     run,
     io,
   };
-  return { deps, home, out, err, asked, people };
+  return { deps, home, out, err, asked, shown, people };
 }
 
 const options = (overrides: Partial<SetupOptions> = {}): SetupOptions => ({
@@ -830,6 +862,48 @@ describe('project and project-file setup steps', () => {
     expect(h.out.join('\n')).toContain(
       'changes AGENTS.md besides the starter files; left alone',
     );
+  });
+
+  test('leave a branch alone that renames a default branch file onto a planned path', async () => {
+    const gh = mockGitHub({
+      files: { 'SECURITY.md': '# Report here\n', 'AGENTS.md': '# Rules\n' },
+    });
+    const files = new Map(gh.commits.get(gh.branches.get('main')!)!);
+    files.delete('SECURITY.md');
+    files.set('docs/agents/README.md', '# Report here\n');
+    const sha = 'e'.repeat(40);
+    gh.commits.set(sha, files);
+    gh.branches.set(ONBOARD_BRANCH, sha);
+    const h = harness(gh.run);
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          yes: true,
+          answers: {
+            repo: REPO,
+            preset: 'solo',
+            builderRoles: ['platform'],
+            queueChecks: ['CI result'],
+          },
+        }),
+      ),
+    ).toBe(1);
+    expect(gh.writes).toEqual([]);
+    expect(h.out.join('\n')).toContain(
+      'changes SECURITY.md besides the starter files; left alone',
+    );
+  });
+
+  test('show a question with what the repository named in it printable, and take the value itself', async () => {
+    const name = 'CI \u202eresult';
+    const gh = mockGitHub({ checks: [{ name, appId: ACTIONS }] });
+    const h = harness(gh.run, { interactive: true, typed: ['', '', ''] });
+    await runSetup(h.deps, options({ answers: { repo: REPO } }));
+    const checks = h.shown.find((question) => question.id === 'queueChecks')!;
+    expect(checks.suggestion).toEqual(['CI \\u202eresult']);
+    expect(checks.reason).toBe('the GitHub Actions checks on pull request #7');
+    expect(loadSetupState(h.home).answers.queueChecks).toEqual([name]);
   });
 
   test('print what the repository names as text: no escape sequence reaches the terminal', async () => {

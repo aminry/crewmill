@@ -515,6 +515,42 @@ export function printable(line: string) {
  * so a collaborator could otherwise put escape sequences in a preview that
  * hide or rewrite the lines a person confirms.
  */
+/** A value with each of its strings printable, for display only. */
+function shownValue(value: AnswerValue): AnswerValue {
+  if (typeof value === 'string') return printable(value);
+  if (Array.isArray(value)) return value.map(shownValue);
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        printable(key),
+        shownValue(item),
+      ]),
+    );
+  return value;
+}
+
+/** A question as a person is shown it: every text it prints, printable. */
+function shownQuestion(question: Question): Question {
+  return {
+    ...question,
+    prompt: printable(question.prompt),
+    ...(question.reason !== undefined
+      ? { reason: printable(question.reason) }
+      : {}),
+    ...(question.options
+      ? {
+          options: question.options.map((option) => ({
+            value: printable(option.value),
+            label: printable(option.label),
+          })),
+        }
+      : {}),
+    ...(question.suggestion !== undefined
+      ? { suggestion: shownValue(question.suggestion) }
+      : {}),
+  };
+}
+
 function printing(deps: EngineDeps): EngineDeps {
   const { io } = deps;
   return {
@@ -523,6 +559,17 @@ function printing(deps: EngineDeps): EngineDeps {
       ...io,
       out: (line) => io.out(printable(line)),
       err: (line) => io.err(printable(line)),
+      // The person sees a printable copy; the engine parses what they type
+      // against its own question, so the value taken is unchanged.
+      ask: (question) => io.ask(shownQuestion(question)),
+      confirm: (text) => io.confirm(printable(text)),
+      waitForPerson: (change) =>
+        io.waitForPerson({
+          ...change,
+          summary: printable(change.summary),
+          ...(change.url !== undefined ? { url: printable(change.url) } : {}),
+          instructions: change.instructions.map(printable),
+        }),
     },
   };
 }

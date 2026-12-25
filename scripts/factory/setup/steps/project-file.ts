@@ -258,8 +258,8 @@ export function starterFiles(
 ): PlannedFile[] {
   const rules =
     !facts.rules.agents && facts.rules.claude ? 'CLAUDE.md' : undefined;
-  const files: PlannedFile[] = [
-    {
+  const files: Record<string, () => PlannedFile> = {
+    [PROJECT_FILE_PATH]: () => ({
       path: PROJECT_FILE_PATH,
       content: starterProjectFile({
         repo: repository.repo,
@@ -269,23 +269,23 @@ export function starterFiles(
       }),
       summary: `the starter project file (preset ${input.preset})`,
       message: "Add the factory's project file",
-    },
-  ];
-  if (!facts.rules.agents && !facts.rules.claude)
-    files.push({
+    }),
+    [AGENT_RULES]: () => ({
       path: AGENT_RULES,
       content: starterAgentRules(input.checks),
       summary: 'starter working rules for agent sessions',
       message: 'Add starter working rules for agent sessions',
-    });
-  if (!facts.areasIndex)
-    files.push({
+    }),
+    [AREAS_INDEX]: () => ({
       path: AREAS_INDEX,
       content: starterAreasIndex(),
       summary: 'the index of area notes',
       message: 'Add the index of area notes',
-    });
-  return files;
+    }),
+  };
+  // The paths come from `plannedPaths` alone, so the reused-branch guard
+  // judges a branch against exactly what is written.
+  return plannedPaths(facts).map((path) => files[path]!());
 }
 
 /**
@@ -429,9 +429,13 @@ function branchChanges(
       error: `branch ${ONBOARD_BRANCH} cannot be compared with ${repository.defaultBranch} (${read.ok ? 'unexpected response' : read.error})`,
     };
   return {
+    // A rename lists its new path as `filename` and its old one as
+    // `previous_filename`: the old path's removal is a change too.
     files: read.data.files.flatMap((file) =>
-      isPlainObject(file) && typeof file.filename === 'string'
-        ? [file.filename]
+      isPlainObject(file)
+        ? [file.filename, file.previous_filename].filter(
+            (name): name is string => typeof name === 'string',
+          )
         : [],
     ),
     error: null,
