@@ -200,8 +200,7 @@ preset: solo
 product:
   repo: acme/shop
   base: main
-  ci:
-    requiredChecks: [CI result]
+  queueChecks: [CI result]
 builderSeats:
   - role: platform
     slots: 2
@@ -209,6 +208,8 @@ review:
   policy:
     default: [g5]
 ```
+
+The required checks are `product.queueChecks`, the checks a train already needs to land, rather than a second list under `product.ci`; [Project file defaults](../reference/project-file-defaults.md) lists every default and preset.
 
 | Preset | For | Seats | Review | Queue | Jobs |
 | --- | --- | --- | --- | --- | --- |

@@ -15,6 +15,8 @@ import {
 import {
   realProjectDeps,
   runForProjects,
+  sharedTeam,
+  sharedTeamRefusal,
   siblingBuilders,
   type ProjectDeps,
 } from './project-command.ts';
@@ -141,7 +143,14 @@ export async function routeToProject(
     // The session cap counts every project's builders and review sessions:
     // `recycle` and `reviews` need them.
     const starts = verb === 'recycle' || verb === 'reviews';
+    // A run already in its project's environment was started by one that
+    // checked (runForProjects, or this route).
     if (isProjectEnv(registry, root, entry, env, starts)) return { argv };
+    const shared = sharedTeam(registry, entry, deps);
+    if (shared) {
+      deps.err(`factory: ${sharedTeamRefusal(entry, shared)}`);
+      return { code: 1 };
+    }
     const code = deps.rerun(
       deps.self(argv),
       projectEnv(
