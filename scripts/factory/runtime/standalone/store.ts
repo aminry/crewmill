@@ -97,6 +97,11 @@ export interface SessionRecord {
   /** A worktree that archiving kept, and why. */
   workspaceKept?: WorkspaceKept;
   /**
+   * Archived with its workspace left for the caller (`archive` with
+   * `keepWorkspace`): the workspace is not settled with the session.
+   */
+  keepWorkspace?: true;
+  /**
    * Why no turn starts until `resume`: a turn could not start (no CLI, no
    * folder, an entry the adapter refuses), and its messages are back in the inbox.
    */

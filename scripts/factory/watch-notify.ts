@@ -228,7 +228,7 @@ type Sent = Record<string, string>;
  */
 function listedSessions(run: Runner, runtime?: AgentRuntime): unknown {
   try {
-    return runtimeFor(run, { runtime }).list();
+    return runtimeFor(run, { runtime, job: 'tasks' }).list();
   } catch {
     return null;
   }
@@ -634,6 +634,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const runtime = runtimeFor(deps.run, {
       runtime: deps.runtime,
       env: deps.env,
+      job: 'tasks',
     });
     if (sessions === undefined) sessions = listedSessions(deps.run, runtime);
     const why = recipientProblem(
@@ -787,6 +788,7 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const result = runtimeFor(deps.run, {
       runtime: deps.runtime,
       env: deps.env,
+      job: 'tasks',
     }).send(id, message + context, deps.behavior ?? sendBehavior(process.env));
     if (!result.delivered) {
       deps.out(

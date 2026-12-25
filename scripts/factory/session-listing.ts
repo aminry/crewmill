@@ -54,7 +54,7 @@ export function projectWorktrees(
   if (configured) return join(home, configured);
   let listed: unknown;
   try {
-    listed = runtimeFor(run, { runtime }).workspace.list();
+    listed = runtimeFor(run, { runtime, job: 'tasks' }).workspace.list();
   } catch {
     listed = undefined;
   }
