@@ -39,6 +39,7 @@ import {
 } from '../pr-mover.ts';
 import type { RecoveryTarget } from '../pr-recovery.ts';
 import { selfCheckTemplate } from '../review-checklist.ts';
+import { startLimits } from '../start-room.ts';
 import {
   readReviews,
   REVIEW_QUEUE_BUSY,
@@ -1069,6 +1070,97 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     clock += LIMIT;
     expect(t.pass()).toEqual([deadline(due(clock)), unrouted('no-seat')]);
     expect(r.log).toEqual([]);
+    // That answer is final for the head: a seat that frees later does not
+    // take the fix, since the lead decides it now.
+    r.listing = [listed(OWNER, 'platform')];
+    clock += MINUTE;
+    expect(t.pass()).toEqual([unrouted('no-seat')]);
+    expect(r.log).toEqual([]);
+    expect(record(5)!.actions.map((one) => [one.kind, one.reason])).toEqual([
+      ['deadline', undefined],
+      ['lead', 'no-seat'],
+    ]);
+  });
+
+  test('a free seat the task runner cannot start yet tells the lead once, and takes the fix once the cap frees', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    // The builder cap is full with the owner's own session.
+    t.route!.startLimits = startLimits({}, { maxBuilderSessions: 1 });
+    t.pass();
+    clock += LIMIT;
+    const line = deadline(due(clock + LIMIT));
+    expect(t.pass()).toEqual([line]);
+    clock += LIMIT;
+    expect(t.pass()).toEqual([line, unrouted('no-room')]);
+    expect(t.out).toContainEqual(
+      expect.stringMatching(
+        /^pr-mover: no idle builder seat can be started for the g5 fix .*: 1 builder sessions run, the cap is 1$/,
+      ),
+    );
+    // Still full: tried again on every pass, with no second lead line.
+    for (let i = 0; i < 3; i += 1) {
+      clock += 10 * MINUTE;
+      expect(t.pass()).toEqual([unrouted('no-room'), line]);
+    }
+    expect(r.log).toEqual([]);
+    // A seat freed, then taken by another session: still the lead's one line.
+    clock += MINUTE;
+    t.route!.startLimits = startLimits({}, { maxBuilderSessions: 9 });
+    const busy = SEATS.map((seat, i) =>
+      listed(`0000000${i.toString(16)}-0000-4000-8000-000000000000`, seat.role),
+    );
+    r.listing = [listed(OWNER, 'platform'), ...busy];
+    expect(t.pass()).toEqual([unrouted('no-room'), line]);
+    expect(r.log).toEqual([]);
+    // Room for a seat: the owner hears to stop, then the hand-off.
+    r.listing = [listed(OWNER, 'platform')];
+    clock += MINUTE;
+    t.pass();
+    expect(r.log).toEqual(['tell a1b2c3d4 STOP', 'recover takeover']);
+    expect(record(5)!.actions.map((one) => [one.kind, one.reason])).toEqual([
+      ['deadline', undefined],
+      ['lead', 'no-room'],
+      ['handoff', undefined],
+    ]);
+    // A hand-off no seat takes in time still goes to the lead, once.
+    clock += LIMIT;
+    expect(t.pass()).toContain(unrouted('not-taken'));
+    clock += MINUTE;
+    t.pass();
+    expect(r.log).toHaveLength(2);
+    expect(
+      record(5)!
+        .actions.filter((one) => one.kind === 'lead')
+        .map((one) => one.reason),
+    ).toEqual(['no-room', 'not-taken']);
+  });
+
+  test('a hand-off refused after a no-room wait goes to the lead with its own reason, and ends the routing', () => {
+    const t = world();
+    issue();
+    pull();
+    const r = routed(t);
+    t.route!.startLimits = startLimits({}, { maxBuilderSessions: 1 });
+    t.pass();
+    clock += LIMIT;
+    t.pass();
+    clock += LIMIT;
+    expect(t.pass()).toContain(unrouted('no-room'));
+    t.route!.startLimits = startLimits({}, { maxBuilderSessions: 9 });
+    r.result = null;
+    clock += MINUTE;
+    expect(t.pass()).toContain(unrouted('refused'));
+    expect(r.log).toEqual([
+      'tell a1b2c3d4 STOP',
+      'recover takeover',
+      'tell a1b2c3d4 CONTINUE',
+    ]);
+    clock += 10 * MINUTE;
+    t.pass();
+    expect(r.log).toHaveLength(3);
   });
 
   test("a stale head's owner is told once, has 10 minutes, then a deadline, then a seat takes the fix", () => {
@@ -2645,7 +2737,8 @@ if (args[0] === 'ls') {
 }
 `,
     );
-    const tick = () =>
+    /** One watch tick, with more of its environment (a cap that changed since, say). */
+    const tick = (env: Record<string, string> = {}) =>
       spawnSync(
         process.execPath,
         [
@@ -2668,6 +2761,7 @@ if (args[0] === 'ls') {
             FACTORY_DATA: root,
             FACTORY_PRODUCT_DIR: product,
             ...extra,
+            ...env,
           },
           timeout: 90_000,
         },
@@ -2932,11 +3026,118 @@ if (args[0] === 'ls') {
         ]),
       ).toEqual([
         ['deadline', 'done'],
-        ['lead', 'no-seat'],
+        ['lead', 'no-room'],
       ]);
     },
     180_000,
   );
+
+  test("a cap full at a live owner's deadline tells the lead once, and the takeover happens on the tick after it frees", () => {
+    const verdict = {
+      head: HEAD,
+      reviewer: 'G5',
+      word: 'CHANGES',
+      at: '2026-12-24T09:00:00Z',
+      id: 9001,
+    };
+    const body = [
+      `<!-- factory-owner: ${PLATFORM} -->`,
+      '<!-- factory-owner-role: platform -->',
+      'Refs: issue 5',
+    ].join('\n');
+    const long = new Date(Date.now() - 90 * MINUTE).toISOString();
+    const t = installation(
+      [
+        {
+          number: 5,
+          body,
+          fields: { draft: false, headReviews: [verdict], refs: ['issue:5'] },
+          record: {
+            head: HEAD,
+            headSince: long,
+            state: 'changes',
+            since: long,
+            owner: PLATFORM,
+            ownerSince: long,
+            actions: [
+              {
+                kind: 'deadline',
+                at: new Date(Date.now() - 60 * MINUTE).toISOString(),
+                cause: 'g5',
+                owner: PLATFORM,
+                due: new Date(Date.now() - 30 * MINUTE)
+                  .toISOString()
+                  .slice(0, 16)
+                  .concat('Z'),
+                result: 'done',
+                lines: [],
+              },
+            ],
+          },
+        },
+      ],
+      { issues: [5] },
+    );
+    // The project's cap is full with the owner's own session.
+    const full = { FACTORY_PROJECT_MAX_SESSIONS: '1' };
+    const sends = () => t.read('paseo-sends.log').trim().split('\n');
+    const kinds = () =>
+      readMoverFile(t.home).file.prs['5']!.actions.map((one) => [
+        one.kind,
+        one.reason ?? one.result,
+      ]);
+    const first = t.tick(full);
+    expect(first.stdout).not.toContain('pr-mover: handed');
+    expect(sends()).toEqual([
+      expect.stringMatching(
+        new RegExp(
+          `^${LEAD} WATCH: ACTION pr-unrouted pr:5 g5:${HEAD} no-room \\| .*a builder seat is free, but the task runner cannot start it now .*: the factory hands the fix over once a seat can start`,
+        ),
+      ),
+    ]);
+    expect(kinds()).toEqual([
+      ['deadline', 'done'],
+      ['lead', 'no-room'],
+    ]);
+    // Still full: the takeover is tried again, and the lead hears nothing more.
+    const second = t.tick(full);
+    expect(second.stdout).toContain(
+      `pr-mover: no idle builder seat can be started for the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD}`,
+    );
+    expect(second.stdout).not.toContain('pr-mover: handed');
+    expect(sends()).toHaveLength(1);
+    expect(kinds()).toEqual([
+      ['deadline', 'done'],
+      ['lead', 'no-room'],
+    ]);
+    // The cap frees: the owner hears to stop, and the hand-off is recorded.
+    const third = t.tick();
+    expect(third.stdout).toContain(
+      `pr-mover: handed the g5 fix of ${PRODUCT_REPO}#5 at ${HEAD} to a builder seat from its live owner: done`,
+    );
+    expect(sends()).toHaveLength(2);
+    expect(sends()[1]).toContain(
+      `${PLATFORM} STOP: https://github.com/${PRODUCT_REPO}/pull/5 at ${HEAD} goes to another builder seat to fix the G5 CHANGES, since its deadline passed with no push.`,
+    );
+    expect(current(t.home).subjects['issue:5']!.fields.pr_recovery).toEqual({
+      repo: PRODUCT_REPO,
+      number: 5,
+      head: HEAD,
+      notice: { kind: 'changes', reviewer: 'G5', comment: 9001 },
+      owner: PLATFORM,
+      handoff: true,
+      takeover: true,
+    });
+    expect(kinds()).toEqual([
+      ['deadline', 'done'],
+      ['lead', 'no-room'],
+      ['handoff', 'done'],
+    ]);
+    // Nothing is handed or said again.
+    const fourth = t.tick();
+    expect(fourth.stdout).not.toContain('pr-mover: handed');
+    expect(sends()).toHaveLength(2);
+  }, 240_000);
 
   /**
    * Two commits on the product checkout's tip that write the same file
