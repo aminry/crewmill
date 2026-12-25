@@ -44,6 +44,7 @@ import {
   type Contracts,
 } from './contract-notices.ts';
 import type { Paths } from './log.ts';
+import { requiredChecksResult, type NamedCheck } from './pr-required-checks.ts';
 
 const SHA = /^[0-9a-f]{40}(?![\s\S])/;
 const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -114,7 +115,8 @@ const productJobs = [
 // from another of its workflows (the public-text check runs in its own), so a
 // Factory CI run must pass each one it lists, and one it does not list is
 // another workflow's to report (issue 75).
-const factoryRequiredJobs = ['Typecheck, lint and tests', 'Factory CI result'];
+const factoryCiGate = 'Factory CI result';
+const factoryRequiredJobs = ['Typecheck, lint and tests', factoryCiGate];
 const factoryListedChecks = FACTORY.requiredChecks
   .map((check) => check.name)
   .filter((name) => !factoryRequiredJobs.includes(name));
@@ -246,6 +248,10 @@ interface Notice {
   jobs: Job[];
   /** A newer run of the head that has not finished, named in a red notice. */
   pendingRun?: number;
+  /** The required checks still running on the head, named in a red notice. */
+  pendingChecks?: string[];
+  /** The run, check or checks page the notice links to. */
+  link: string;
 }
 
 interface Deps {
@@ -733,9 +739,150 @@ function checkResult(
       jobs,
       slotRefusal,
       pendingRun: pending?.id,
+      link: `https://github.com/${config.repo}/actions/runs/${run.id}`,
     };
   }
   return null;
+}
+
+/**
+ * The checks a watched repository's heads are read by in place of its
+ * workflow's runs (issue 204), or null for its workflow's. The factory's
+ * repository runs Factory CI only where its required checks name Factory CI's
+ * gate: a project whose file leaves out the `factory` block lands its pull
+ * requests in its own repository on its own CI (`product.queueChecks`), so
+ * those checks, from the app the merge job reads them from, are read, with
+ * the checks its check request starts.
+ */
+function checksInPlace(
+  config: Repository,
+  settings: CheckRequestSettings | null,
+): NamedCheck[] | null {
+  if (config.repo !== FACTORY.repo || config.workflow !== FACTORY_CI)
+    return null;
+  if (FACTORY.requiredChecks.some(({ name }) => name === factoryCiGate))
+    return null;
+  return withRequested(
+    FACTORY.requiredChecks.map(({ name, app }) => ({
+      name,
+      app: { id: app.id, slug: app.slug },
+    })),
+    settings?.checks,
+  );
+}
+
+/**
+ * The checks read in place of a workflow's runs, with those a check request
+ * starts marked as requested (a required one keeps its app) and the rest
+ * added: under a request, a green is the head's only once the requested
+ * checks ran and passed on it, as on the Draft workflow.
+ */
+function withRequested(
+  checks: readonly NamedCheck[],
+  asked: readonly string[] = [],
+): NamedCheck[] {
+  const names = new Set(asked);
+  const known = new Set(checks.map(({ name }) => name));
+  return [
+    ...checks.map((check) =>
+      names.has(check.name) ? { ...check, requested: true } : check,
+    ),
+    ...[...names]
+      .filter((name) => !known.has(name))
+      .map((name) => ({ name, requested: true })),
+  ];
+}
+
+/**
+ * The checks the project requires to land (`product.queueChecks`), read in
+ * place of a Draft workflow the project's repository does not have, with the
+ * checks its check request starts.
+ */
+function queueChecks(requested?: Requested): NamedCheck[] {
+  if (!PRODUCT.queueChecks.length)
+    throw new Error(
+      `${PRODUCT.repo} has no ${draftWorkflow} workflow and product.queueChecks names no check to read in its place`,
+    );
+  return withRequested(
+    PRODUCT.queueChecks.map((name) => ({ name })),
+    requested?.checks,
+  );
+}
+
+const notFound = (error: unknown) =>
+  error instanceof Error && /\(HTTP 404\)/.test(error.message);
+
+/**
+ * A head's runs of the watched workflow, or the checks read in their place:
+ * those `checksInPlace` names, or the project's required checks once GitHub
+ * answers that the project's repository has no Draft workflow.
+ */
+function headRuns(
+  api: Api,
+  config: Repository,
+  pull: { number: number; headRefOid: string; headRefName: string },
+  sharedBranch: boolean,
+  inPlace: NamedCheck[] | null,
+  requested?: Requested,
+):
+  | { runs: ReturnType<typeof pullWorkflowRuns>; checks?: undefined }
+  | { runs?: undefined; checks: NamedCheck[] } {
+  if (inPlace) return { checks: inPlace };
+  try {
+    return {
+      runs: pullWorkflowRuns(
+        api,
+        config,
+        pull,
+        sharedBranch,
+        10,
+        requested?.dispatched,
+      ),
+    };
+  } catch (error) {
+    if (
+      config.repo !== PRODUCT.repo ||
+      config.workflow !== draftWorkflow ||
+      !notFound(error)
+    )
+      throw error;
+    return { checks: queueChecks(requested) };
+  }
+}
+
+/** The label of a notice from the checks read in place of a workflow. */
+const requiredChecksLabel = 'Required checks';
+
+/**
+ * The notice of a head read by its required checks, or null when it has no
+ * result or the result is the one told: as a workflow's run, a red links the
+ * failed check's run and a green the pull request's checks.
+ */
+function checksNotice(
+  api: Api,
+  config: Repository,
+  pull: { number: number; headRefOid: string },
+  checks: readonly NamedCheck[],
+  previous?: Result,
+): { notice: Notice | null; noRuns: boolean } {
+  const { notice, noRuns } = requiredChecksResult(api, checks, pull.headRefOid);
+  if (!notice || notice.result === previous) return { notice: null, noRuns };
+  return {
+    noRuns,
+    notice: {
+      runId: notice.runId ?? 0,
+      attempt: 1,
+      slotRefusal: false,
+      result: notice.result,
+      failedJobs: notice.failed,
+      jobs: [],
+      pendingChecks: notice.pending.length ? notice.pending : undefined,
+      link:
+        notice.runId === undefined
+          ? `https://github.com/${config.repo}/pull/${pull.number}/checks`
+          : `https://github.com/${config.repo}/runs/${notice.runId}`,
+    },
+  };
 }
 
 /** Require every admission job from the same PR-specific workflow and head. */
@@ -978,6 +1125,9 @@ export function prCheckNotices(deps: Deps): boolean {
     const api: Api = (path) =>
       json(read, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const requested = requestedOn(config, settings);
+    // The checks read in place of the workflow's runs: known at once, or
+    // learnt from the first head's read and kept for the rest of the pass.
+    let inPlace = checksInPlace(config, settings);
     try {
       let pulls: ReturnType<typeof openPullsRest>;
       let listed: string | undefined;
@@ -1101,24 +1251,39 @@ export function prCheckNotices(deps: Deps): boolean {
         let failure: string | undefined;
         try {
           const sharedBranch = (branchCounts.get(pull.headRefName) ?? 0) > 1;
-          const workflowRuns = pullWorkflowRuns(
+          const heads = headRuns(
             api,
             config,
             pull,
             sharedBranch,
-            10,
-            requested?.dispatched,
+            inPlace,
+            requested,
           );
+          inPlace = heads.checks ?? null;
+          const told =
+            checkReviews && previous === 'green' ? undefined : previous;
           const unrequested = new Set(check.unrequested);
-          const notice = checkResult(
-            api,
-            config,
-            workflowRuns.runs,
-            checkReviews && previous === 'green' ? undefined : previous,
-            config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
-            requested && { ...requested, unrequested },
-            check.toldPending,
-          );
+          const byChecks =
+            heads.checks && checksNotice(api, config, pull, heads.checks, told);
+          // A head read by its checks has no workflow runs: nothing is
+          // retried, and only a head with no run of any check conflicts.
+          const workflowRuns = heads.runs ?? {
+            complete: true,
+            noRuns: byChecks!.noRuns,
+            runs: [],
+          };
+          const notice = byChecks
+            ? byChecks.notice
+            : checkResult(
+                api,
+                config,
+                workflowRuns.runs,
+                told,
+                config.repo === FACTORY.repo ? pendingFleetCancels : undefined,
+                requested && { ...requested, unrequested },
+                check.toldPending,
+              );
+          const label = byChecks ? requiredChecksLabel : config.label;
           // The run a red named as pending is looked at again only until it
           // finishes: a refused draft slot comes back as the notice.
           const toldRun = workflowRuns.runs.find(
@@ -1229,7 +1394,7 @@ export function prCheckNotices(deps: Deps): boolean {
               );
               const sent = deps.notify(
                 owner,
-                `${subject}: CI is green on ${head}; request ${reviewers} now if verification is complete and those approvals are still needed: run \`crewmill review '${subject}' --checklist\`, record the self-check in the body, then \`crewmill review '${subject}' --head ${head}\`, which asks every gate still owed.${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
+                `${subject}: CI is green on ${head}; request ${reviewers} now if verification is complete and those approvals are still needed: run \`crewmill review '${subject}' --checklist\`, record the self-check in the body, then \`crewmill review '${subject}' --head ${head}\`, which asks every gate still owed.${carry} ${notice.link}`,
                 true,
               );
               if (sent === true) {
@@ -1271,7 +1436,7 @@ export function prCheckNotices(deps: Deps): boolean {
               : ' Could not list the conflicting files.';
             const sent = deps.notify(
               owner,
-              `pr-conflict for ${subject} at ${head}. GitHub has no Draft checks run for this head because it conflicts with ${PRODUCT.base}.${paths} Merge ${PRODUCT.base}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
+              `pr-conflict for ${subject} at ${head}. GitHub has no ${byChecks ? 'run of the required checks' : `${label} run`} for this head because it conflicts with ${PRODUCT.base}.${paths} Merge ${PRODUCT.base}, resolve the conflicts, and push. If the conflicts touch bundle caps or shard weights, re-measure the affected values before pushing.`,
             );
             if (sent === true) {
               remember({ conflictHeads: [...(conflictHeads ?? []), head] });
@@ -1376,8 +1541,9 @@ export function prCheckNotices(deps: Deps): boolean {
             ? ` Failed in ${notice.failedJobs.join(' and ')}.`
             : '';
           // Under a check request a push run's cheap green is not the head's.
-          const pendingNote =
-            notice.pendingRun === undefined
+          const pendingNote = notice.pendingChecks
+            ? ` ${notice.pendingChecks.join(' and ')} ${notice.pendingChecks.length === 1 ? 'is' : 'are'} still running on this head, and a green from ${notice.pendingChecks.length === 1 ? 'it' : 'them'} is reported too.`
+            : notice.pendingRun === undefined
               ? ''
               : ` Run ${notice.pendingRun} on this head is still running, and a green from it${requested ? ' that runs the requested checks' : ''} is reported too.`;
           const carry = carryNote(
@@ -1389,7 +1555,7 @@ export function prCheckNotices(deps: Deps): boolean {
           );
           const sent = deps.notify(
             owner,
-            `${config.label} ${notice.result} for ${subject} at ${head}.${jobs}${pendingNote}${carry} https://github.com/${config.repo}/actions/runs/${notice.runId}`,
+            `${label} ${notice.result} for ${subject} at ${head}.${jobs}${pendingNote}${carry} ${notice.link}`,
             notice.result === 'red' && asleep ? true : undefined,
           );
           if (sent === true) {
@@ -1514,8 +1680,9 @@ export function deliveredResult(
 }
 
 /**
- * Whether the Draft checks (Factory CI in the factory's own repository)
- * passed on the pull request's head. A green the check notice told for this
+ * Whether the Draft checks (Factory CI in the factory's own repository, or
+ * the project's required checks where it runs neither) passed on the pull
+ * request's head. A green the check notice told for this
  * head answers with no GitHub read, since the notice pass never reads a head
  * again once it told it green. Any other head is read: its Draft runs, then
  * the jobs of the newest finished one (two requests). That covers a head
@@ -1540,24 +1707,25 @@ export function draftChecksGreen(
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
     const requested = requestedOn(config, settings);
-    const { runs } = pullWorkflowRuns(
+    const read = headRuns(
       api,
       config,
       pull,
       true,
-      10,
-      requested?.dispatched,
+      checksInPlace(config, settings),
+      requested,
     );
-    return (
-      checkResult(
-        api,
-        config,
-        runs,
-        undefined,
-        undefined,
-        requested && { ...requested, unrequested: new Set() },
-      )?.result === 'green'
-    );
+    const notice = read.checks
+      ? checksNotice(api, config, pull, read.checks).notice
+      : checkResult(
+          api,
+          config,
+          read.runs.runs,
+          undefined,
+          undefined,
+          requested && { ...requested, unrequested: new Set() },
+        );
+    return notice?.result === 'green';
   } catch {
     return false;
   }
