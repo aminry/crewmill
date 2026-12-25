@@ -102,6 +102,87 @@ export function settleArchivedWorkspace(
 }
 
 /**
+ * Settle a workspace that an archive left and no live session works in (a
+ * worktree kept dirty and since committed, a hard-stopped task's that no
+ * session took over, a record whose folder is gone): the workspace sweep's
+ * step on this runtime (workspace-sweep-standalone.ts). Its sessions drop
+ * `keepWorkspace` and the last one archived settles it as its own archive
+ * would have, so their records say how it went; a record no session ever
+ * used is archived by itself. Whether the workspace is archived now, and why
+ * not.
+ */
+export function settleLeftWorkspace(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  id: string,
+): { archived: boolean; reason?: string } {
+  const workspace = workspaces.read(id);
+  const own = sessions
+    .ids()
+    .map((one) => sessions.read(one))
+    .filter((one) => one.workspaceId === id);
+  const busy = own.find((one) => one.status !== 'archived' || one.turn);
+  if (busy)
+    return {
+      archived: false,
+      reason: `session ${busy.id} still works in it`,
+    };
+  // Every session drops `keepWorkspace`: the sweep settles what it kept.
+  for (const one of own)
+    if (one.keepWorkspace) {
+      sessions.update(one.id, (current) => {
+        const next = { ...current };
+        delete next.keepWorkspace;
+        return next;
+      });
+      sessions.log(
+        one.id,
+        'the workspace sweep settles the workspace this archive kept',
+      );
+    }
+  const done = () => {
+    // Once it is archived, no session says it was kept.
+    for (const one of own) clearKept(sessions, one.id);
+    return { archived: true };
+  };
+  // Archived already: a local record's last session settled the worktree
+  // around it.
+  if (workspace.archivedAt) return done();
+  const last = own.sort((a, b) =>
+    (a.archivedAt ?? '').localeCompare(b.archivedAt ?? ''),
+  )[own.length - 1];
+  if (last) {
+    settleArchivedWorkspace(sessions, workspaces, last.id);
+    if (workspaces.read(id).archivedAt) return done();
+    return {
+      archived: false,
+      reason:
+        sessions.read(last.id).workspaceKept?.reason ??
+        `the workspace ${workspace.cwd} stays`,
+    };
+  }
+  const { holders, heirs } = workspaceUsers(sessions, workspaces, workspace);
+  const user = holders[0] ?? heirs[0];
+  if (user)
+    return {
+      archived: false,
+      reason: `the workspace ${workspace.cwd} is still used by session ${user.id}`,
+    };
+  let outcome: { removed: boolean; reason?: string };
+  try {
+    outcome = workspaces.archive(id);
+  } catch (error) {
+    return {
+      archived: false,
+      reason: `the worktree ${workspace.cwd} stays: ${(error as Error).message}`,
+    };
+  }
+  if (outcome.reason) return { archived: false, reason: outcome.reason };
+  if (outcome.removed) archiveUnused(sessions, workspaces, workspace);
+  return done();
+}
+
+/**
  * Archive a workspace the archived session `id` worked in, unless another live
  * session runs in it or git keeps the worktree: whether it went. The session
  * record says why a workspace stayed (`workspaceKept`).
