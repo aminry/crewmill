@@ -457,8 +457,10 @@ export class Supervisor {
     // The tokens by billing class, counted the same way, per model.
     const models = result?.modelUsage;
     const tokens = models ? turnTokens(record.providerUsage, models) : {};
-    // A refusal at the usage limit: the provider's own word, or its wording.
-    const limit = reading.quota?.rejected;
+    // A turn the provider refused at the usage limit, by its own word; a turn
+    // that still completed (on overage) is no limit, as Paseo reads limits
+    // only from failed sessions.
+    const limit = outcome === 'failed' ? reading.quota?.rejected : undefined;
 
     let error: string | undefined;
     let handedBack = 0;
@@ -514,7 +516,11 @@ export class Supervisor {
         },
         costUsd: current.costUsd + costUsd,
         ...(total === undefined ? {} : { providerCostUsd: total }),
-        ...(models ? { providerUsage: models } : {}),
+        // A model a result leaves out keeps its totals, so its next turn
+        // counts from them and not from zero.
+        ...(models
+          ? { providerUsage: { ...current.providerUsage, ...models } }
+          : {}),
         ...(Object.keys(tokens).length
           ? {
               tokens: {

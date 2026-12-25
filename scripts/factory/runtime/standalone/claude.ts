@@ -232,12 +232,16 @@ export function readRateLimit(
   if (isObject(info.unifiedWindows))
     for (const [name, one] of Object.entries(info.unifiedWindows))
       if (isObject(one)) add(name, one.utilization, one.resetsAt);
-  const rejected = info.status === 'rejected';
-  // A refusal at a window's limit is that window used up.
+  // A refusal at an account-wide window's limit, or one that names no window,
+  // binds the account; a refusal on a per-model window (`seven_day_opus`)
+  // leaves its other models room, so it does not route, as on Paseo.
+  const typed = typeof info.rateLimitType === 'string';
   const refused =
-    rejected && typeof info.rateLimitType === 'string'
-      ? WINDOWS[info.rateLimitType]
+    info.status === 'rejected' && typed
+      ? WINDOWS[info.rateLimitType as string]
       : undefined;
+  const rejected = info.status === 'rejected' && (!typed || !!refused);
+  // A refusal at a window's limit is that window used up.
   if (refused) {
     const at = windows.findIndex((one) => one.window === refused);
     if (at >= 0) windows.splice(at, 1);

@@ -23,7 +23,12 @@ import {
 } from '../cost.ts';
 import type { ContextDirs } from '../context.ts';
 import { emptyState } from '../fold.ts';
-import { limitOf, recordedLimits } from '../limit-resume.ts';
+import {
+  limitOf,
+  recordedLimits,
+  RESUME_AFTER_MIN,
+  resumeLimited,
+} from '../limit-resume.ts';
 import { factoryPaths } from '../log.ts';
 import { PROJECT } from '../project.ts';
 import { Router } from '../router.ts';
@@ -321,6 +326,17 @@ describe("Claude Code's stream-json, read for cost and quota", () => {
         resetsAt: 1797922800,
       }),
     ).toBeNull();
+    // Nor does a refusal on one: the account's other models have room.
+    expect(
+      readRateLimit({ ...refused, rateLimitType: 'seven_day_opus' }),
+    ).toBeNull();
+    // A refusal that names no window binds the account, with no window to fill.
+    expect(readRateLimit({ status: 'rejected', resetsAt: 1797922800 })).toEqual(
+      {
+        windows: [],
+        rejected: { resetsAt: '2026-12-22T07:00:00.000Z' },
+      },
+    );
   });
 
   test("a turn counts what the session's totals grew by: a stopped turn's in the next, all of them after a restart", () => {
@@ -365,6 +381,59 @@ describe("Claude Code's stream-json, read for cost and quota", () => {
 });
 
 describe('the standalone runtime records each turn for the cost report and routing', () => {
+  test('the watch job resumes a standalone builder at its limit once the limit has reset, once, and never one a newer session replaced', async () => {
+    const t = setup();
+    const id = t.start();
+    await t.turns(id, 1);
+    t.runtime.send(id, 'LIMIT');
+    await t.turns(id, 2);
+    expect(t.runtime.list()[0]!.status).toBe('error');
+    const root = join(t.root, 'watch');
+    mkdirSync(root);
+    const lines: string[] = [];
+    const resume = (minutes: number) =>
+      resumeLimited({
+        run: realRunner,
+        runtime: t.runtime,
+        now: new Date(Date.parse(WEEK_RESET) + minutes * 60_000),
+        root,
+        env: t.env,
+        out: (line) => lines.push(line),
+      });
+    const waiting = () => t.store.inbox(id).map(({ message }) => message.text);
+
+    // Before the reset, and in the minutes after it: nothing is sent.
+    resume(-60);
+    resume(RESUME_AFTER_MIN - 1);
+    expect(waiting()).toEqual([]);
+
+    // A newer session of the same role has replaced it: it is left alone.
+    const newer = t.start();
+    t.store.update(newer, (record) => ({
+      ...record,
+      createdAt: new Date(NOW.getTime() + 60_000).toISOString(),
+    }));
+    resume(RESUME_AFTER_MIN + 1);
+    expect(waiting()).toEqual([]);
+    t.runtime.archive(newer, { force: true, keepWorkspace: true });
+
+    // Past the reset and its margin: one prompt, queued for the next turn.
+    resume(RESUME_AFTER_MIN + 1);
+    expect(waiting()).toEqual([expect.stringMatching(/^WATCH: limit reset/)]);
+    expect(lines).toEqual([
+      expect.stringMatching(
+        new RegExp(`^limit reset: resumed platform-a ${id.slice(0, 8)} `),
+      ),
+    ]);
+    expect(t.runtime.list().find((one) => one.id === id)?.status).toBe(
+      'running',
+    );
+    // Once per reset: a later pass sends nothing more.
+    t.store.update(id, (record) => ({ ...record, status: 'failed' }));
+    resume(RESUME_AFTER_MIN + 30);
+    expect(waiting()).toHaveLength(1);
+  });
+
   test("a session's turns keep their tokens by billing class per day, and the cost report shows them with Claude Code's classes", async () => {
     const t = setup();
     const id = t.start();
