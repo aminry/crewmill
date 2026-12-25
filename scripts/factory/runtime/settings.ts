@@ -94,7 +94,7 @@ export function readInstallationSettings(root: string): InstallationSettings {
     const stat = fstatSync(fd);
     if (!stat.isFile())
       throw new InstallationSettingsError(
-        `${path} is not a regular installation settings file`,
+        `${INSTALLATION_SETTINGS_FILE} is not a regular installation settings file`,
       );
     if (stat.size > 64 * 1024)
       throw new InstallationSettingsError(

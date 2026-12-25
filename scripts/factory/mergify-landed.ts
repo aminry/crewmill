@@ -271,7 +271,7 @@ export function tellLiveBuilder(
   owner: string,
   message: string,
   behavior: 'queue' | 'steer',
-  options: { reloadUnarchived?: boolean } = {},
+  options: { reloadUnarchived?: boolean; runtime?: AgentRuntime } = {},
 ): boolean | 'absent' {
   if (!roster) return false;
   for (const key of BUILDER_ROLES) {

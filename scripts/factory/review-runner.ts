@@ -203,7 +203,7 @@ export function reviewProjectId(
 
 /** Exported for its test; `configured` is the project file's or installation's ID. */
 export function openWorkspace(
-  deps: Pick<Deps, 'run' | 'runtime'>,
+  deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
   cwd: string,
   title: string,
   configured = PRODUCT.paseoProjectId,
@@ -216,9 +216,11 @@ export function openWorkspace(
   const dir = lstatSync(cwd);
   if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
     return;
-  const known = workspaces(deps.run, deps.runtime).filter(
-    (one) => one.cwd === cwd,
-  );
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: deps.paths ? sharedRoot(deps.paths) : undefined,
+  });
+  const known = workspaces(deps.run, runtime).filter((one) => one.cwd === cwd);
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
   const project = known[0]
@@ -227,7 +229,7 @@ export function openWorkspace(
         deps.run,
         configured,
         join(homedir(), PRODUCT.checkout),
-        deps.runtime,
+        runtime,
       );
   if (!known[0] && !project) return;
   const workspace =

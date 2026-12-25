@@ -39,16 +39,32 @@ function requirePositional(value: string, what: string): string {
 
 /** Exact `paseo` argument list for a session listing scope. */
 export function paseoListArgs(scope: ListScope = {}): string[] {
-  if (scope.label)
-    return [
-      'ls',
-      '--global',
-      '--background',
-      '--label',
-      requirePositional(scope.label, 'label'),
-      '--json',
-    ];
-  if (scope.includeArchived) return ['ls', '--global', '--all', '--json'];
+  if (scope.lateStarts) {
+    if (
+      scope.global !== undefined ||
+      scope.includeArchived ||
+      scope.label !== undefined
+    )
+      throw new RuntimeError(
+        'lateStarts cannot be combined with global, includeArchived, or label',
+        { reason: 'invalid-shape' },
+      );
+    return [...PASEO_LISTING];
+  }
+  if (scope.label !== undefined) {
+    if (scope.includeArchived)
+      throw new RuntimeError('label cannot be combined with includeArchived', {
+        reason: 'invalid-shape',
+      });
+    const label = requirePositional(scope.label, 'label');
+    return scope.global
+      ? ['ls', '--global', '--background', '--label', label, '--json']
+      : ['ls', '--background', '--label', label, '--json'];
+  }
+  if (scope.includeArchived)
+    return scope.global
+      ? ['ls', '--global', '--all', '--json']
+      : ['ls', '--all', '--json'];
   if (scope.global) return [...PASEO_GLOBAL_LISTING];
   return [...PASEO_LISTING];
 }
@@ -68,6 +84,10 @@ export function paseoLogsArgs(
 ): string[] {
   if (!Number.isInteger(tail) || tail < 0)
     throw new RuntimeError('invalid tail count for paseo logs', {
+      reason: 'invalid-shape',
+    });
+  if (options.filter !== undefined && options.filter !== 'text')
+    throw new RuntimeError('invalid filter for paseo logs', {
       reason: 'invalid-shape',
     });
   return [

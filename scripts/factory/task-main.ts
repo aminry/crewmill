@@ -283,6 +283,13 @@ function queueOutageWriteProblem(
   return undefined;
 }
 
+const runtimeForIo = (io: Io, paths: Paths | undefined = io.paths) =>
+  runtimeFor(io.runner ?? realRunner, {
+    runtime: io.runtime,
+    root: paths ? sharedRoot(paths, io.env) : undefined,
+    env: io.env,
+  });
+
 /** Only a current, top-level Paseo task session can take builder work. */
 function requireClaimSession(io: Io, role: string): void {
   // A session Paseo created late counts as listed too (session-listing.ts).
@@ -290,11 +297,9 @@ function requireClaimSession(io: Io, role: string): void {
     'paseo ls --json --background did not return a session list';
   let sessions: SlotSession[];
   try {
-    sessions = runtimeFor(io.runner ?? realRunner, {
-      runtime: io.runtime,
-      root: io.paths ? sharedRoot(io.paths, io.env) : undefined,
-      env: io.env,
-    }).list({ lateStarts: projectScope() }) as SlotSession[];
+    sessions = runtimeForIo(io).list({
+      lateStarts: projectScope(),
+    }) as SlotSession[];
   } catch (error) {
     if (error instanceof RuntimeError) {
       if (error.reason === 'command-failed') {
@@ -433,7 +438,8 @@ function pullClaim(
       linked.every(shaped) &&
       linked.some((pull) => ownerOf(pull.body) !== null)
     ) {
-      if (reads.sessions === undefined) reads.sessions = listedSessions(run);
+      if (reads.sessions === undefined)
+        reads.sessions = listedSessions(run, undefined, runtimeForIo(io));
       const sessions = reads.sessions;
       if (!sessions) return { ownership: 'unreadable', pulls: [] };
       listed = new Set(sessions.map(({ id }) => id));
@@ -1550,15 +1556,17 @@ export function run(argv: string[], io: Io): number {
     }
     if (resolved?.fields.for === 'owner') {
       const run = io.runner ?? realRunner;
+      const runtime = runtimeForIo(io, paths);
       try {
         notifyDecision(
           {
             roster: readRoster(rosterPath(paths.root)),
             run,
+            runtime,
             env: io.env,
             out: io.err,
             deskContext: (id) =>
-              decisionsSinceTurn(run, id, () => current(paths)),
+              decisionsSinceTurn(run, id, () => current(paths), runtime),
           },
           resolved,
           event,

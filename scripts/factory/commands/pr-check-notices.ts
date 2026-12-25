@@ -52,11 +52,12 @@ export default {
           ? issue
           : null;
       };
+      const runtime = runtimeFor(realRunner, {
+        root: sharedRoot(paths),
+        env: process.env,
+      });
       try {
-        const agents = runtimeFor(realRunner, {
-          root: sharedRoot(paths),
-          env: process.env,
-        }).list() as PaseoAgent[];
+        const agents = runtime.list() as PaseoAgent[];
         let state: FactoryState | undefined;
         const now = new Date();
         for (const agent of agents) {
@@ -106,13 +107,14 @@ export default {
             owner,
             message,
             sendBehavior(process.env),
-            { reloadUnarchived: canReload },
+            { reloadUnarchived: canReload, runtime },
           );
         },
         notifyLead: (message) =>
           sendToRole(
             {
               run: realRunner,
+              runtime,
               roster: readRoster(),
               env: process.env,
               out: (line) => process.stdout.write(`${line}\n`),

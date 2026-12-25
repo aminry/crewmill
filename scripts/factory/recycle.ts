@@ -1135,6 +1135,7 @@ function tellFaults(
     const sent = sendToRole(
       {
         run: deps.run,
+        runtime: runtimeOf(deps),
         roster: { ...roster, [ROLE_NAMES[role]!]: agent.id },
         env: process.env,
         out: deps.out,
@@ -1424,7 +1425,7 @@ function transferReplacedOwner(
     let recipient = currentSuccessor();
     if (!recipient) {
       if (!claim) {
-        const listed = listedSessions(deps.run, undefined, deps.runtime);
+        const listed = listedSessions(deps.run, undefined, runtimeOf(deps));
         if (listed && !listed.some(({ id }) => chain.has(id))) {
           deps.out(`${prefix} stopped: no replacement session is listed`);
           return true;
@@ -3239,7 +3240,13 @@ function flushTaskDigest(
     return;
   }
   const sent = sendToRole(
-    { run: deps.run, roster, env: process.env, out: deps.out },
+    {
+      run: deps.run,
+      runtime: runtimeOf(deps),
+      roster,
+      env: process.env,
+      out: deps.out,
+    },
     TASK_PROJECT.desk,
     text,
   );
@@ -3285,7 +3292,13 @@ function tellCost(
     return;
   }
   const sent = sendToRole(
-    { run: deps.run, roster, env: process.env, out: deps.out },
+    {
+      run: deps.run,
+      runtime: runtimeOf(deps),
+      roster,
+      env: process.env,
+      out: deps.out,
+    },
     desk,
     note,
   );
@@ -3393,6 +3406,7 @@ function checkInWithTask(
   const sent = sendToRole(
     {
       run: deps.run,
+      runtime: runtimeOf(deps),
       env: process.env,
       out: deps.out,
       skipUnloaded: true,
@@ -3501,7 +3515,7 @@ function idleAction(
   }
   if (dependencyWait(state.subjects[`issue:${issue}`])) return;
   const wake = `Your claim on issue #${issue} is idle. Finish it, hand it back with crewmill-task release ${issue} (post the question and add the blocked label first if waiting on a decision), or record what you are waiting for in your handover.`;
-  const messages = recentMessages(deps.run, agent.id, deps.runtime);
+  const messages = recentMessages(deps.run, agent.id, runtimeOf(deps));
   if (!messages) return;
   const dependencies = taskDependencies(handover, messages).filter(
     (key) => key !== `issue:${issue}`,
@@ -3838,6 +3852,7 @@ function tellDeskOfBackstops(
         const sent = sendToRole(
           {
             run: deps.run,
+            runtime: runtimeOf(deps),
             env: process.env,
             out: deps.out,
             skipUnloaded: true,
@@ -3901,7 +3916,13 @@ function tellDeskOfBackstops(
       continue;
     }
     const sent = sendToRole(
-      { run: deps.run, roster, env: process.env, out: deps.out },
+      {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        roster,
+        env: process.env,
+        out: deps.out,
+      },
       TASK_PROJECT.desk,
       message,
     );
@@ -4856,6 +4877,7 @@ function stopOverdueTasks(
         sendToRole(
           {
             run: deps.run,
+            runtime: runtimeOf(deps),
             env: process.env,
             out: deps.out,
             skipUnloaded: true,
@@ -5058,6 +5080,7 @@ function stopOverdueTasks(
     const sent = sendToRole(
       {
         run: deps.run,
+        runtime: runtimeOf(deps),
         roster,
         env: process.env,
         out: deps.out,
@@ -6440,15 +6463,17 @@ function askRow(
   if (!row.test(readFileSync(rosterPath(deps.paths.root), 'utf8')))
     return false;
   const role = STANDING[label].role;
+  const runtime = runtimeOf(deps);
   return (
     sendToRole(
       {
         run: deps.run,
+        runtime,
         roster,
         env: process.env,
         out: deps.out,
         deskContext: (id) =>
-          decisionsSinceTurn(deps.run, id, () => current(deps.paths)),
+          decisionsSinceTurn(deps.run, id, () => current(deps.paths), runtime),
       },
       'lead',
       `ROSTER: Review the ${role} successor (${modelText(provider)}), then run crewmill seat assign ${role} ${next}. The roster still names ${old}.`,
@@ -7147,7 +7172,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   const now = deps.now();
   const tellLead = (message: string) =>
     sendToRole(
-      { run: deps.run, roster, env: process.env, out: deps.out },
+      {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        roster,
+        env: process.env,
+        out: deps.out,
+      },
       'lead',
       message,
     ).code === 0;
@@ -7208,7 +7239,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       state,
       lost: (review) =>
         lostReviewNotice(
-          { run: deps.run, roster, env: process.env, out: deps.out },
+          {
+            run: deps.run,
+            runtime: runtimeOf(deps),
+            roster,
+            env: process.env,
+            out: deps.out,
+          },
           review,
         ),
     });
@@ -7634,7 +7671,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
 
             if (dependencyWait(claim)) continue;
             const handover = currentHandover(deps.program, role, 0);
-            const messages = recentMessages(deps.run, agent.id, deps.runtime);
+            const messages = recentMessages(
+              deps.run,
+              agent.id,
+              runtimeOf(deps),
+            );
             if (
               !messages ||
               taskDependencies(handover, messages).some(
@@ -7789,7 +7830,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         message.trim() !== '' &&
         !message.startsWith('-')
       ) {
-        const beforeMessages = recentMessages(deps.run, agent.id, deps.runtime);
+        const beforeMessages = recentMessages(
+          deps.run,
+          agent.id,
+          runtimeOf(deps),
+        );
         const lastAssistantId = beforeMessages
           ? (beforeMessages
               .filter((item) => item.type === 'assistant_message')

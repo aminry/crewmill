@@ -1,4 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -7,7 +9,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { factorySessions } from '../capacity.ts';
@@ -15,12 +17,15 @@ import { pendingHeartbeats } from '../collectors/local.ts';
 import { takeSnapshot } from '../cost.ts';
 import { decisionsSinceTurn } from '../decision-context.ts';
 import { emptyState, foldLines } from '../fold.ts';
+import { InstallationError } from '../installation.ts';
+import { defaultHome } from '../installation-registry.ts';
 import { factoryPaths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
 import { reviewProjectId } from '../review-runner.ts';
 import type { Runner, RunResult } from '../runner.ts';
+import { projectFixture } from './project-fixture.ts';
 import {
   configuredRuntimeKind,
   createPaseoRuntime,
@@ -563,15 +568,65 @@ describe('installation settings name the runtime and default to paseo', () => {
     ).toThrow(/standalone.*not implemented/i);
   });
 
-  test('refuses option-like IDs and labels at the Paseo argument boundary', () => {
+  test('refuses option-like IDs, invalid filters, and conflicting ListScope combinations at the Paseo boundary', () => {
     expect(() => paseoInspectArgs('--help')).toThrow(RuntimeError);
     expect(() => paseoInspectArgs('')).toThrow(RuntimeError);
     expect(() => paseoLogsArgs('--all', 20)).toThrow(RuntimeError);
     expect(() => paseoLogsArgs(SESSION_ID, -1)).toThrow(RuntimeError);
+    expect(() =>
+      paseoLogsArgs(SESSION_ID, 20, { filter: 'other' as 'text' }),
+    ).toThrow(RuntimeError);
+    expect(() =>
+      paseoLogsArgs(SESSION_ID, 20, { filter: '--json' as 'text' }),
+    ).toThrow(RuntimeError);
     expect(() => paseoListArgs({ label: '--global' })).toThrow(RuntimeError);
+
+    // Local includeArchived and label scopes must not silently widen to --global.
+    expect(paseoListArgs({ includeArchived: true })).toEqual([
+      'ls',
+      '--all',
+      '--json',
+    ]);
+    expect(paseoListArgs({ global: false, includeArchived: true })).toEqual([
+      'ls',
+      '--all',
+      '--json',
+    ]);
+    expect(paseoListArgs({ label: 'factory-init=acme/shop' })).toEqual([
+      'ls',
+      '--background',
+      '--label',
+      'factory-init=acme/shop',
+      '--json',
+    ]);
+    expect(
+      paseoListArgs({ global: false, label: 'factory-init=acme/shop' }),
+    ).toEqual([
+      'ls',
+      '--background',
+      '--label',
+      'factory-init=acme/shop',
+      '--json',
+    ]);
+
+    // Conflicting scope combinations are rejected instead of dropping flags.
+    expect(() =>
+      paseoListArgs({ label: 'k=v', includeArchived: true }),
+    ).toThrow(RuntimeError);
+    const lateStarts = { team: PROJECT.team, roots: [] };
+    for (const badScope of [
+      { lateStarts, global: true },
+      { lateStarts, global: false },
+      { lateStarts, includeArchived: true },
+      { lateStarts, label: 'k=v' },
+    ] satisfies ListScope[]) {
+      expect(() => paseoListArgs(badScope)).toThrow(RuntimeError);
+      const rt = createPaseoRuntime(() => ok([]));
+      expect(() => rt.list(badScope)).toThrow(RuntimeError);
+    }
   });
 
-  test('refuses corrupt JSON, unknown keys, invalid runtime names, and symlinks', () => {
+  test('refuses corrupt JSON, unknown keys, invalid runtime names, symlinks, directories, oversized files, and real home writes', () => {
     const root = testTempDir('runtime-settings-bad-');
     expect(() => parseInstallationSettings('{')).toThrow(
       InstallationSettingsError,
@@ -589,12 +644,78 @@ describe('installation settings name the runtime and default to paseo', () => {
       parseInstallationSettings('{"version":1,"runtime":"other"}'),
     ).toThrow(InstallationSettingsError);
 
+    // Refuses a symlinked installation-settings.json.
     const realFile = join(root, 'target.json');
     writeFileSync(realFile, '{"version":1,"runtime":"paseo"}\n');
     symlinkSync(realFile, installationSettingsPath(root));
     expect(() => readInstallationSettings(root)).toThrow(
       InstallationSettingsError,
     );
+
+    // Refuses a directory (non-regular file) without leaking the full path.
+    const dirRoot = testTempDir('runtime-settings-dir-');
+    mkdirSync(installationSettingsPath(dirRoot));
+    expect(() => readInstallationSettings(dirRoot)).toThrow(
+      new RegExp(`^${INSTALLATION_SETTINGS_FILE} is not a regular`),
+    );
+
+    // Refuses an oversized (> 64 KiB) installation-settings.json.
+    const bigRoot = testTempDir('runtime-settings-big-');
+    writeFileSync(
+      installationSettingsPath(bigRoot),
+      `{"version":1,"runtime":"paseo"}${' '.repeat(65 * 1024)}`,
+    );
+    expect(() => readInstallationSettings(bigRoot)).toThrow(/too large/i);
+
+    // Refuses writing an invalid runtime kind without creating the file.
+    const invalidWriteRoot = testTempDir('runtime-settings-invalid-write-');
+    expect(() =>
+      writeInstallationSettings(invalidWriteRoot, {
+        runtime: 'other' as 'paseo',
+      }),
+    ).toThrow(InstallationSettingsError);
+    expect(existsSync(installationSettingsPath(invalidWriteRoot))).toBe(false);
+
+    // Refuses writing to the real factory home (and a symlink to it) under VITEST.
+    const realFactoryHome = defaultHome();
+    expect(() =>
+      writeInstallationSettings(realFactoryHome, { runtime: 'paseo' }),
+    ).toThrow(InstallationError);
+    const linkParent = testTempDir('runtime-settings-real-link-');
+    const linkToReal = join(linkParent, 'home-link');
+    symlinkSync(realFactoryHome, linkToReal);
+    expect(() =>
+      writeInstallationSettings(linkToReal, { runtime: 'paseo' }),
+    ).toThrow(InstallationError);
+  });
+
+  test('pr-check-notices fails closed when installation-settings.json selects an unimplemented runtime', () => {
+    const root = testTempDir('runtime-pr-check-notices-');
+    const checkout = projectFixture(join(root, 'product'));
+    writeInstallationSettings(root, { runtime: 'standalone' });
+    const cli = resolve(import.meta.dirname, '../factory.ts');
+    const result = spawnSync(
+      process.execPath,
+      ['--experimental-strip-types', cli, 'pr-check-notices'],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          HOME: root,
+          TMPDIR: process.env.TMPDIR,
+          VITEST: '1',
+          FACTORY_HOME: root,
+          FACTORY_PRODUCT_DIR: checkout,
+        },
+        timeout: 15_000,
+      },
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr + result.stdout).toMatch(
+      /standalone.*not implemented/i,
+    );
+    expect(existsSync(join(root, 'pr-check-notices.json'))).toBe(false);
+    expect(existsSync(join(root, 'budget-rulings.json'))).toBe(false);
   });
 });
 
@@ -866,7 +987,7 @@ describe('factory reads go through the AgentRuntime seam without invoking Paseo 
     walk(factoryDir);
 
     const readCall =
-      /\b(?:run|runner|read|json(?:<[^>]+>)?)\s*\([^)]*['"]paseo['"],\s*\[\s*['"](?:ls|inspect|logs|usage|project|schedule)['"]|\b(?:run|runner|read|json(?:<[^>]+>)?)\s*\([^)]*['"]paseo['"],\s*\[\s*['"]workspace['"]\s*,\s*['"]ls['"]/g;
+      /['"]paseo['"]\s*,\s*\[\s*['"](?:ls|inspect|logs|usage|project|schedule)['"]|['"]paseo['"]\s*,\s*\[\s*['"]workspace['"]\s*,\s*['"]ls['"]/g;
     const offenders: string[] = [];
     for (const file of sourceFiles) {
       const rel = relative(factoryDir, file);

@@ -252,9 +252,10 @@ function runSession(deps: Deps, root: string, target: Target) {
   // The new session needs a fresh checkout and top-level ownership even
   // when an existing factory agent invokes the command.
   delete env.PASEO_AGENT_ID;
+  const runtime = runtimeFor(deps.run, { runtime: deps.runtime });
   let sessions: Array<{ id?: string; Id?: string }>;
   try {
-    sessions = runtimeFor(deps.run, { runtime: deps.runtime }).list({
+    sessions = runtime.list({
       global: true,
       label,
       env,
