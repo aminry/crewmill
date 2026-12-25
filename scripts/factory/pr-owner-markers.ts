@@ -185,10 +185,18 @@ interface Session {
   labels?: Record<string, string>;
 }
 
+/**
+ * How long the full session listing may take. It includes every archived
+ * session, so it grows with the installation's history: about 7,400 sessions
+ * (5 MB) took 5.5 s under load, past an earlier 5 s limit, and every owner check
+ * then read as "no live session".
+ */
+export const OWNER_SESSIONS_TIMEOUT_MS = 30_000;
+
 /** Include archived sessions so an unfamiliar UUID can be distinguished from an archived one. */
 export function ownerSessions(run: Runner): Session[] | null {
   const answer = run('paseo', ['ls', '--global', '--all', '--json'], {
-    timeoutMs: 5_000,
+    timeoutMs: OWNER_SESSIONS_TIMEOUT_MS,
   });
   if (answer.code !== 0) return null;
   let parsed: Session[];
