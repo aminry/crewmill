@@ -18,6 +18,8 @@ import { limitFor, priorityPull } from '../priority-labels.ts';
 import { CHECKS_NUDGE_MS, checksWait } from '../check-request.ts';
 import { trainOrder } from '../landings.ts';
 import { liveClaim, seatProblems } from '../claims.ts';
+import { START_CAUSE } from '../start-causes.ts';
+import { neverStarts } from '../task-runner.ts';
 import { BUILDERS } from '../builders.ts';
 import type { FactoryState, SubjectState } from '../fold.ts';
 import { RESUME_TAKES_MIN } from '../limit-resume.ts';
@@ -595,6 +597,14 @@ export function watchLines(
     if (/^[1-9]\d{0,9}$/.test(issue.id))
       lines.push(
         `ACTION issue-no-seat issue:${issue.id} ${kind} ${/^[a-z][a-z0-9-]{0,39}$/.test(value) ? value : 'unknown'}`,
+      );
+  // Any other open issue dispatch skips for a lasting cause (task-runner.ts
+  // `neverStarts`, issue 131): the lead hears once for each issue and cause.
+  // Only the issue number and the fixed cause code are printed.
+  for (const { issue, problem } of neverStarts(state, now))
+    if (/^[1-9]\d{0,9}$/.test(issue.id) && START_CAUSE.test(problem.cause))
+      lines.push(
+        `ACTION issue-never-starts issue:${issue.id} ${problem.cause} 0`,
       );
   // While the GitHub collector fails (the quota floor skips its runs), the
   // trains and pull requests in state are as old as its last good run: a draft

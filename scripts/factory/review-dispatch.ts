@@ -45,6 +45,13 @@ export interface Dispatch {
   installationCap?: InstallationCapWait;
   /** When a pass last logged that the review archive could not be compacted. */
   compactTroubleLoggedAt?: string;
+  /**
+   * Since when the passes have found the runtime's supervisor not running
+   * with reviews waiting on it (the standalone runtime's), so none started.
+   */
+  supervisorDown?: string;
+  /** When a pass last logged that the supervisor is not running. */
+  supervisorTroubleLoggedAt?: string;
 }
 
 const file = (paths: Pick<Paths, 'root'>) =>
@@ -80,6 +87,8 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
   const atInstallationCap = roles(body.atInstallationCap);
   const full = roles(body.full);
   const compactTroubleLoggedAt = time(body.compactTroubleLoggedAt);
+  const supervisorDown = time(body.supervisorDown);
+  const supervisorTroubleLoggedAt = time(body.supervisorTroubleLoggedAt);
   return {
     job: time(body.job),
     recycle: time(body.recycle),
@@ -89,6 +98,8 @@ export function readDispatch(paths: Pick<Paths, 'root'>): Dispatch {
       ? { atInstallationCap, installationCap }
       : {}),
     ...(compactTroubleLoggedAt ? { compactTroubleLoggedAt } : {}),
+    ...(supervisorDown ? { supervisorDown } : {}),
+    ...(supervisorTroubleLoggedAt ? { supervisorTroubleLoggedAt } : {}),
   };
 }
 
@@ -123,12 +134,14 @@ function nextPass(dispatch: Dispatch, now: number): string {
 
 /** Why a gate's queued reviews wait. */
 export type QueueWait =
+  | { reason: 'supervisor' }
   | { reason: 'slots'; limit: number }
   | { reason: 'cap'; running: number; limit: number }
   | { reason: 'accounts' };
 
 /**
- * Why the queued reviews of one gate wait: every slot is in use, else what the
+ * Why the queued reviews of one gate wait: the runtime's supervisor is not
+ * running, which holds every start, else every slot is in use, else what the
  * last pass recorded for the gate, the installation's session cap and then no
  * account with room, in the order the pass checks them (review-runner.ts).
  * `crewmill status` passes `full` from the rows as they stand; by default it
@@ -141,6 +154,7 @@ export function queueWait(
   limits: Pick<ReviewSessionSettings, 'g5' | 'g6'> = REVIEW_SESSION_LIMITS,
   full = dispatch.full?.includes(reviewer) ?? false,
 ): QueueWait | undefined {
+  if (dispatch.supervisorDown) return { reason: 'supervisor' };
   if (full) return { reason: 'slots', limit: limits[reviewer] };
   if (
     dispatch.atInstallationCap?.includes(reviewer) &&
@@ -284,7 +298,7 @@ export function reviewQueuedLines(
 const settledFile = (paths: Pick<Paths, 'root'>) =>
   join(paths.root, 'review-queued.json');
 
-const READING = /^(?:slots|cap|accounts|retry|dispatch|unknown)$/;
+const READING = /^(?:slots|cap|accounts|supervisor|retry|dispatch|unknown)$/;
 const DETAIL = /^\d{1,4}(?:\/\d{1,4})?$/;
 
 function readReading(value: unknown): QueuedReading | undefined {
@@ -414,7 +428,9 @@ export function reviewQueueLines(
           ? ` (waiting: installation session cap ${wait.running}/${wait.limit} reached)`
           : wait?.reason === 'accounts'
             ? ' (waiting: no provider account has room)'
-            : '';
+            : wait?.reason === 'supervisor'
+              ? ` (waiting: the standalone supervisor is not running, first found down at ${clock(Date.parse(dispatch.supervisorDown!))})`
+              : '';
     const places = queued.map((row, index) => {
       const age = Math.max(
         0,

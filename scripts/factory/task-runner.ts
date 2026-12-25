@@ -28,12 +28,14 @@ import {
 import {
   candidates,
   claimAlive,
+  claimProblem,
+  claimReads,
   fixesIssue,
   namedBy,
-  priorityClaimProblem,
   priorityIssue,
   seatProblems,
   unownedPullsOf,
+  type ClaimReads,
   type StartProblem,
 } from './claims.ts';
 import { HEALTH_SUBJECT, PAUSE_MS } from './main-health.ts';
@@ -570,13 +572,15 @@ export function slotIssues(state: FactoryState, slot: string, now: Date) {
   );
 }
 
-/** What `priorityStartProblem` reads once per pass, so its cost does not grow with seats. */
+/** What `startProblem` reads once per pass, so its cost does not grow with seats or issues. */
 export interface PriorityContext {
   /** The issue ids some builder slot can start now (a slot free or not). */
   startable: ReadonlySet<string>;
   /** The issue ids the `issue-no-seat` notice already reports (`seatProblems`). */
   noSeat: ReadonlySet<string>;
   paused: boolean;
+  /** What `claimProblem` reads once per state. */
+  reads: ClaimReads;
 }
 
 export function priorityContext(
@@ -591,40 +595,108 @@ export function priorityContext(
     ),
     noSeat: new Set(seatProblems(state, now).map(({ issue }) => issue.id)),
     paused: startsPaused(state, now),
+    reads: claimReads(state),
   };
 }
 
 /**
- * Why fresh dispatch skips an open priority issue nobody works on, or null
- * when a builder slot can start it now (a slot free or not), its state is a
- * known one (claimed, under way, held, blocked or deferred), or the
- * `issue-no-seat` notice already tells the lead (a retired or unserved role,
- * a capability no slot has).
+ * Why fresh dispatch skips an open issue nobody works on, or null when a
+ * builder slot can start it now (a slot free or not), its state is a known
+ * one (claimed, under way, held, blocked or deferred), or the `issue-no-seat`
+ * notice already tells the lead (a retired or unserved role, a capability no
+ * slot has). It reads the conditions dispatch filters on (`claimProblem` and
+ * `slotIssues`), never a copy of them.
  */
+export function startProblem(
+  state: FactoryState,
+  issue: SubjectState,
+  now: Date,
+  context: PriorityContext = priorityContext(state, now),
+): StartProblem | null {
+  const claim = claimProblem(state, issue, now, context.reads);
+  if (claim === 'known' || context.noSeat.has(issue.id)) return null;
+  if (claim) return claim;
+  if (!issueAllowsTaskStart(issue.fields)) {
+    const waves = TASK_PROJECT.startWaves;
+    if (!waves?.length)
+      return {
+        cause: 'waves',
+        why: 'task.startWaves is empty, so no fresh task session starts',
+        lasting: false,
+      };
+    // A wave left out of task.startWaves is held on purpose (the status
+    // report's task start wave hold); no wave at all never starts.
+    return typeof issue.fields.wave === 'string' && issue.fields.wave
+      ? {
+          cause: 'waves',
+          why: 'its wave is not in task.startWaves',
+          lasting: false,
+        }
+      : {
+          cause: 'no-wave',
+          why: 'it has no wave label, and task.startWaves starts only the waves it lists',
+          lasting: true,
+        };
+  }
+  if (context.startable.has(issue.id)) return null;
+  if (context.paused)
+    return {
+      cause: 'paused',
+      why: 'main health paused fresh starts and it is outside what still starts',
+      lasting: false,
+    };
+  return {
+    cause: 'slot',
+    why: 'no builder slot can take it now (its role, area or a capability it needs)',
+    lasting: true,
+  };
+}
+
+/** `startProblem` for a main-red or train-priority issue; null for any other. */
 export function priorityStartProblem(
   state: FactoryState,
   issue: SubjectState,
   now: Date,
   context: PriorityContext = priorityContext(state, now),
 ): StartProblem | null {
-  const claim = priorityClaimProblem(state, issue, now);
-  if (claim === 'known' || context.noSeat.has(issue.id)) return null;
-  if (claim) return claim;
-  if (!issueAllowsTaskStart(issue.fields))
-    return {
-      cause: 'waves',
-      why: 'task.startWaves is empty, so no fresh task session starts',
-    };
-  if (context.startable.has(issue.id)) return null;
-  if (context.paused)
-    return {
-      cause: 'paused',
-      why: 'main health paused fresh starts and it is outside what still starts',
-    };
-  return {
-    cause: 'slot',
-    why: 'no builder slot can take it now (its role, area or a capability it needs)',
-  };
+  return priorityIssue(issue.fields)
+    ? startProblem(state, issue, now, context)
+    : null;
+}
+
+/** An open issue dispatch never starts until someone acts, and why. */
+export interface NeverStart {
+  issue: SubjectState;
+  problem: StartProblem;
+}
+
+/**
+ * The open issues, other than main-red and train-priority ones, that fresh
+ * dispatch skips for a lasting cause (`StartProblem.lasting`): it starts none
+ * of them, however long the builders wait, until someone relabels, closes or
+ * unblocks it (issue 131). A held, claimed or worked-on issue, one waiting for
+ * an open dependency or a free start, and one in a wave held on purpose are
+ * not here. A priority issue is the urgent list's and its escalation's
+ * (priority-skips.ts), and one no seat serves is the `issue-no-seat` notice's.
+ */
+export function neverStarts(
+  state: FactoryState,
+  now: Date,
+  context: PriorityContext = priorityContext(state, now),
+): NeverStart[] {
+  return Object.values(state.subjects)
+    .filter(
+      (issue) =>
+        issue.kind === 'issue' &&
+        issue.state === 'open' &&
+        ISSUE.test(issue.id) &&
+        !priorityIssue(issue.fields),
+    )
+    .flatMap((issue) => {
+      const problem = startProblem(state, issue, now, context);
+      return problem?.lasting ? [{ issue, problem }] : [];
+    })
+    .sort((a, b) => Number(a.issue.id) - Number(b.issue.id));
 }
 
 export interface SlotPrompt {

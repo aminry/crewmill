@@ -1154,6 +1154,16 @@ describe('a priority issue dispatch skips (issue 505)', () => {
       'a priority issue whose role no seat serves (the issue-no-seat notice)',
       [ready(4200, { main_red: true, task_role: 'nobody' })],
     ],
+    [
+      'a priority issue a builder waits on with its dependency wait',
+      [
+        ready(4200, {
+          main_red: true,
+          waiting_role: 'backend-a',
+          waiting_on: 'issue:4300',
+        }),
+      ],
+    ],
     ['a priority issue a slot can take', [ready(4200, { main_red: true })]],
   ])('leaves %s alone', (_, events) => {
     const t = setup({ events, cooldowns: [...BUILDERS] });
@@ -1183,6 +1193,18 @@ describe('a priority issue dispatch skips (issue 505)', () => {
           claimed_by: 'backend-a:3c7d9fd3',
           claim_until: '2026-12-10T12:00:00Z',
         }),
+      ],
+    ],
+    [
+      'done',
+      [
+        ready(4200, { main_red: true }),
+        {
+          subject: 'pr:900',
+          state: 'landed',
+          by: 'collector:github',
+          fields: { fixedIssues: [4200], landed_at: NOW },
+        },
       ],
     ],
     ['depends', [ready(4200, { train_priority: true, depends_on: ['T9'] })]],
