@@ -20,8 +20,7 @@ import {
   readOnlyRunner,
   type MakeDeps,
 } from './changes.ts';
-// state-file.ts loads the project's settings (through log.ts), so it is
-// imported only by setup: the doctor must run when they do not load.
+import { realHomeGuard } from './home-guard.ts';
 import type { SetupState } from './state-file.ts';
 import {
   isAnswerValue,
@@ -99,6 +98,7 @@ function readContext(
   deps: EngineDeps,
   phase: string,
   answers?: Answers,
+  checking = false,
 ): SetupContext {
   return {
     home: deps.home,
@@ -106,6 +106,7 @@ function readContext(
     uid: deps.uid,
     env: deps.env,
     ...(answers ? { answers } : {}),
+    ...(checking ? { checking } : {}),
     run: readOnlyRunner(deps.run, phase),
     perform: async (change) => {
       throw new Error(
@@ -178,6 +179,8 @@ const shown = (value: AnswerValue | undefined) =>
 interface Settled {
   questions: Question[];
   open: Question[];
+  /** How many questions a person answered while settling. */
+  asked: number;
 }
 
 /**
@@ -190,6 +193,8 @@ class Answering {
   /** Kept in memory only, for this run. */
   readonly secrets: Record<string, AnswerValue> = {};
   readonly secretIds = new Set<string>();
+  /** Approvals (`remember: false`) a person answered in this run. */
+  private readonly givenNow = new Set<string>();
 
   private readonly deps: EngineDeps;
   private readonly options: SetupOptions;
@@ -242,6 +247,19 @@ class Answering {
             this.save();
           }
         }
+        if (
+          question.remember === false &&
+          !this.fromCommandLine(question.id) &&
+          !this.givenNow.has(question.id) &&
+          Object.hasOwn(this.answers, question.id)
+        ) {
+          // An approval is never carried from an earlier run's state.
+          delete this.answers[question.id];
+          if (Object.hasOwn(this.state.answers, question.id)) {
+            delete this.state.answers[question.id];
+            this.save();
+          }
+        }
         const store = question.secret ? this.secrets : this.answers;
         if (Object.hasOwn(store, question.id)) {
           const problem = refusal(question, store[question.id]!);
@@ -257,7 +275,8 @@ class Answering {
         }
         open.push(question);
       }
-      if (open.length === 0 || !ask) return { questions, open };
+      if (open.length === 0 || !ask)
+        return { questions, open, asked: asked.size };
       const question = open[0]!;
       if (!this.deps.io.interactive) {
         const where = this.options.answersFile
@@ -277,7 +296,10 @@ class Answering {
       asked.add(question.id);
       const value = await this.askUntilValid(step, question);
       if (question.secret) this.secrets[question.id] = value;
-      else {
+      else if (question.remember === false) {
+        this.answers[question.id] = value;
+        this.givenNow.add(question.id);
+      } else {
         this.answers[question.id] = value;
         this.state.answers[question.id] = value;
         this.save();
@@ -377,6 +399,7 @@ async function applyPlanned(
   const make = deps.make ?? makeChange;
   const context: SetupContext = {
     ...readContext(deps, `${step.id} apply`, answers),
+    progress: (line) => deps.io.out(`    ${line}`),
     perform: async (change) => {
       const key = changeKey(change);
       const count = left.get(key) ?? 0;
@@ -594,8 +617,7 @@ export async function runSetup(
     // One run at a time per installation, or two would each overwrite the
     // other's answers in the setup state.
     const { LockBusyError, withAsyncLock } = await import('../lock.ts');
-    const { refuseRealFactoryHome } = await import('../log.ts');
-    refuseRealFactoryHome(deps.home);
+    (await realHomeGuard(deps.env))(deps.home);
     mkdirSync(deps.home, { recursive: true, mode: 0o700 });
     try {
       return await withAsyncLock(
@@ -717,9 +739,10 @@ async function setupRun(
   checkGivenApprovals(deps, options, steps);
   const state = loadSetupState(deps.home);
   const changesNothing = options.dryRun || options.planJson;
+  const guard = await realHomeGuard(deps.env);
   const answering: Answering = new Answering(deps, options, state, () => {
     if (!changesNothing)
-      saveSetupState(deps.home, state, answering.secretIds, io.now());
+      saveSetupState(deps.home, state, answering.secretIds, io.now(), guard);
   });
   const resumed = state.completed.length || Object.keys(state.answers).length;
   if (!options.planJson) {
@@ -736,10 +759,25 @@ async function setupRun(
   for (const [index, step] of steps.entries()) {
     if (!options.planJson)
       io.out(`[${index + 1}/${steps.length}] ${step.id}: ${step.title}`);
-    const detected = await step.detect(
-      readContext(deps, `${step.id} detect`, publicAnswers(answering)),
-    );
-    const settled = await answering.settle(step, detected, !changesNothing);
+    const detect = () =>
+      step.detect(
+        readContext(
+          deps,
+          `${step.id} detect`,
+          publicAnswers(answering),
+          changesNothing,
+        ),
+      );
+    let detected = await detect();
+    let settled = await answering.settle(step, detected, !changesNothing);
+    // A step detects with the answers it has (a path, a repository), so once
+    // a person answers one of its questions it detects again before it plans.
+    for (let round = 0; settled.asked > 0; round++) {
+      if (round === 8)
+        throw new Error(`setup: step ${step.id}'s questions do not settle`);
+      detected = await detect();
+      settled = await answering.settle(step, detected, !changesNothing);
+    }
     const changes = settled.open.length
       ? null
       : step.plan(detected, answering.all());
@@ -907,7 +945,7 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
-        readContext(deps, `${step.id} detect`, storedAnswers),
+        readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
@@ -917,7 +955,7 @@ export async function runDoctorSteps(given: EngineDeps): Promise<number> {
     try {
       checks.push(
         ...(await step.verify(
-          readContext(deps, `${step.id} verify`, storedAnswers),
+          readContext(deps, `${step.id} verify`, storedAnswers, true),
         )),
       );
     } catch (error) {

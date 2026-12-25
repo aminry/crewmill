@@ -7,7 +7,8 @@ import { factoryPaths } from '../log.ts';
 import { firstLeadPrompt, launchLead, readLeadLaunch } from '../lead-launch.ts';
 import { readRoster } from '../product.ts';
 import { PRODUCT, PROJECT, TASK_PROJECT } from '../project.ts';
-import { workspaceArgs } from '../recycle.ts';
+import { workspaceSpec } from '../recycle.ts';
+import { paseoWorkspaceCreateArgs } from '../runtime/paseo.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import type {
   AgentRuntime,
@@ -85,6 +86,16 @@ function paseoReads(
         : ok(sessions);
     throw new Error(`unexpected paseo ${line}`);
   };
+}
+
+/** Paseo's reads with its project list, which `paseo project create` adds to. */
+function paseoWithProjects(projects: { projectId: string; path: string }[]) {
+  const reads = paseoReads([]);
+  const run: Runner = (command, args, options) =>
+    command === 'paseo' && args.join(' ') === 'project ls --json'
+      ? ok(projects)
+      : reads(command, args, options);
+  return { run, projects };
 }
 
 function harness(steps: SetupStep[], run: Runner, home = testTempDir('lead-')) {
@@ -239,6 +250,125 @@ describe('the lead step', () => {
         by: LEAD,
       }),
     ]);
+  });
+
+  test('registers a checkout that no Paseo project has as its folder before it starts the lead there', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_other1', path: testTempDir('lead-other-') },
+    ]);
+    const step = createLeadStep({
+      factoryCli: CLI,
+      checkout,
+      paseoProjectId: '',
+    });
+    const t = harness([step], paseo.run);
+    const answers = { 'lead.model': 'opus' };
+    expect(await runSetup(t.deps, t.options({ planJson: true, answers }))).toBe(
+      0,
+    );
+    const [planned] = JSON.parse(t.out.join('\n')).steps;
+    expect(planned.detected.lines).toContain(
+      `Paseo project: none has ${checkout} as its folder`,
+    );
+    expect(planned.changes.map((change: Change) => change.summary)).toEqual([
+      'initialize the private seat state',
+      `register ${checkout} as a Paseo project, which the lead and the task runner start their sessions in`,
+      'start the lead session on claude/claude-opus-5-5 and seat it',
+    ]);
+    expect(planned.changes[1]).toMatchObject({
+      command: 'paseo',
+      args: ['project', 'create', checkout],
+    });
+
+    // Registered: nothing more to create, and the check passes.
+    paseo.projects.push({ projectId: 'prj_made1', path: checkout });
+    const again = harness([step], paseo.run, t.home);
+    expect(
+      await runSetup(again.deps, again.options({ planJson: true, answers })),
+    ).toBe(0);
+    const [next] = JSON.parse(again.out.join('\n')).steps;
+    expect(next.detected.lines).toContain(
+      `Paseo project: prj_made1 has ${checkout} as its folder`,
+    );
+    expect(
+      next.changes.some((change: Change) =>
+        change.summary.startsWith('register'),
+      ),
+    ).toBe(false);
+  });
+
+  test('two Paseo projects on the checkout: it starts no lead and names the fix', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_one1', path: checkout },
+      { projectId: 'prj_two2', path: checkout },
+    ]);
+    const t = harness(
+      [createLeadStep({ factoryCli: CLI, checkout, paseoProjectId: '' })],
+      paseo.run,
+    );
+    saveSeatState(t.home, []);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(1);
+    expect(t.made).toEqual([]);
+    expect(t.out).toContain(
+      `  FAILED Paseo project: set product.paseoProjectId in .factory/project.yml to the one to use (paseo project delete <project-id> removes another, with all of its workspaces)`,
+    );
+  });
+
+  test('a placeholder product.paseoProjectId, which the launch refuses, starts no lead and fails the check', async () => {
+    const checkout = testTempDir('lead-checkout-');
+    const paseo = paseoWithProjects([
+      { projectId: 'prj_one1', path: checkout },
+    ]);
+    const t = harness(
+      [
+        createLeadStep({
+          factoryCli: CLI,
+          checkout,
+          paseoProjectId: 'prj_0000000000000000',
+        }),
+      ],
+      paseo.run,
+    );
+    saveSeatState(t.home, []);
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ yes: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(1);
+    expect(t.made).toEqual([]);
+    expect(t.out).toContain(
+      '    Paseo project: product.paseoProjectId is the placeholder prj_0000000000000000, which the lead launch and the task runner refuse',
+    );
+    expect(t.out).toContainEqual(
+      expect.stringMatching(
+        /^ {2}FAILED Paseo project: set product\.paseoProjectId/,
+      ),
+    );
+  });
+
+  test('a configured product.paseoProjectId needs no Paseo project lookup', async () => {
+    const t = harness(
+      [createLeadStep({ factoryCli: CLI, checkout: testTempDir('lead-') })],
+      paseoReads([]),
+    );
+    expect(
+      await runSetup(
+        t.deps,
+        t.options({ planJson: true, answers: { 'lead.model': 'opus' } }),
+      ),
+    ).toBe(0);
+    const [step] = JSON.parse(t.out.join('\n')).steps;
+    expect(step.detected.lines).toContain(
+      `Paseo project: ${PRODUCT.paseoProjectId} (product.paseoProjectId)`,
+    );
   });
 
   test('suggests the accounts step’s lead account and refuses a route the runtime has no account for', async () => {
@@ -403,11 +533,17 @@ describe('the lead step', () => {
 describe('crewmill seat launch', () => {
   function fakeRuntime(
     listings: (RuntimeSession[] | Error)[],
-    starts: (string | Error)[] = [STARTED],
+    starts: (string | Error | undefined)[] = [STARTED],
+    archive: (id: string) => void = () => {},
   ) {
-    const calls: { workspaces: WorkspaceSpec[]; starts: SessionSpec[] } = {
+    const calls: {
+      workspaces: WorkspaceSpec[];
+      starts: SessionSpec[];
+      archived: string[];
+    } = {
       workspaces: [],
       starts: [],
+      archived: [],
     };
     let listed = 0;
     const runtime = {
@@ -423,12 +559,19 @@ describe('crewmill seat launch', () => {
           calls.workspaces.push(spec);
           return { id: 'wks_0a1b' };
         },
+        archive: (id: string) => {
+          calls.archived.push(id);
+          archive(id);
+        },
       },
       start: (spec: SessionSpec) => {
         calls.starts.push(spec);
-        const next = starts[Math.min(calls.starts.length, starts.length) - 1]!;
+        const next = starts[Math.min(calls.starts.length, starts.length) - 1];
         if (next instanceof Error) throw next;
-        return { id: next, workspaceId: spec.workspace };
+        return {
+          ...(next ? { id: next } : {}),
+          workspaceId: spec.workspace,
+        };
       },
     } as unknown as AgentRuntime;
     return { runtime, calls };
@@ -653,16 +796,80 @@ describe('crewmill seat launch', () => {
       ]);
       writeFileSync(
         join(first.home, 'lead-launch.json'),
-        JSON.stringify({ ...pending }),
+        JSON.stringify({ ...pending, workspace: 'wks_0dead' }),
       );
       const third = direct(late.runtime, {
         home: first.home,
         now: minutes(11),
       });
       expect(third.code).toBe(0);
+      // The first launch's workspace, in which no session started, is archived.
+      expect(late.calls.archived).toEqual(['wks_0dead']);
+      expect(third.out[0]).toBe(
+        'archived the workspace wks_0dead of the lead launch at 2026-12-25T10:00:00.000Z: no session started in it',
+      );
       expect(late.calls.starts).toHaveLength(1);
       expect(readRoster(rosterPath(first.home))?.lead).toBe(STARTED);
       expect(existsSync(join(first.home, 'lead-launch.json'))).toBe(false);
+    });
+  });
+
+  test('past the grace, an earlier launch’s workspace a session runs in is kept, and one that will not archive is named', () => {
+    const at = new Date('2026-12-25T10:00:00.000Z');
+    const after = () => new Date(at.getTime() + 11 * 60_000);
+    const stale = (home: string) =>
+      writeFileSync(
+        join(home, 'lead-launch.json'),
+        JSON.stringify({ at: at.toISOString(), workspace: 'wks_0dead' }),
+      );
+    const other = {
+      ...session('44444444-4444-4444-8444-444444444444', {
+        team: PROJECT.team,
+        role: 'backend-a',
+      }),
+      workspaceId: 'wks_0dead',
+    };
+    const lead = session(STARTED, {
+      team: PROJECT.team,
+      role: 'lead',
+      phase: '2',
+    });
+    const used = fakeRuntime([[other], [other, lead]]);
+    const home = testTempDir('seat-launch-stale-');
+    saveSeatState(home, []);
+    stale(home);
+    const kept = direct(used.runtime, { home, now: after });
+    expect(kept.code).toBe(0);
+    expect(used.calls.archived).toEqual([]);
+    expect(kept.out[0]).toBe(
+      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+    );
+
+    const refused = fakeRuntime([[], [lead]], [STARTED], () => {
+      throw new Error('paseo workspace archive failed: busy');
+    });
+    const second = testTempDir('seat-launch-stale-');
+    saveSeatState(second, []);
+    stale(second);
+    const named = direct(refused.runtime, { home: second, now: after });
+    expect(named.code).toBe(0);
+    expect(named.out[0]).toBe(
+      'the workspace wks_0dead of the lead launch at 2026-12-25T10:00:00.000Z was not archived (paseo workspace archive failed: busy): archive it by hand',
+    );
+    expect(refused.calls.starts).toHaveLength(1);
+  });
+
+  test('a start the runtime took without naming its session is unconfirmed and holds off a second launch', () => {
+    const at = new Date('2026-12-25T10:00:00.000Z');
+    const { runtime } = fakeRuntime([[]], [undefined]);
+    const t = direct(runtime, { now: () => at });
+    expect(t.code).toBe(1);
+    expect(t.out).toEqual([
+      "FAILED: the lead's start in workspace wks_0a1b was not confirmed (the runtime named no session): it may still start late, so no new launch before 2026-12-25T10:10:00.000Z; once it is listed, crewmill setup --only lead seats it",
+    ]);
+    expect(readLeadLaunch(t.home)).toEqual({
+      at: '2026-12-25T10:00:00.000Z',
+      workspace: 'wks_0a1b',
     });
   });
 
@@ -783,7 +990,9 @@ describe('crewmill setup --only lead, end to end', () => {
     expect(readRoster(rosterPath(home))?.lead).toBe(STARTED);
     const [workspace, run] = writes();
     expect(workspace).toEqual(
-      workspaceArgs('lead', workspace![5]!, PRODUCT.paseoProjectId),
+      paseoWorkspaceCreateArgs(
+        workspaceSpec('lead', workspace![5]!, PRODUCT.paseoProjectId),
+      ),
     );
     expect(run).toEqual([
       'run',

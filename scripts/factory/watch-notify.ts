@@ -784,20 +784,16 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
     const id = deps.roster![role]!;
     const message = `${deskTag(role, deps.env ?? process.env)}WATCH: ${batch.map((item) => [item.line, item.hint].filter(Boolean).join(' | ')).join(' | ')}`;
     const context = role === 'lead' ? (deps.deskContext?.(id) ?? '') : '';
-    const result = deps.run('paseo', [
-      'send',
-      id,
-      message + context,
-      '--behavior',
-      deps.behavior ?? sendBehavior(process.env),
-      '--no-wait',
-    ]);
-    if (result.code !== 0) {
+    const result = runtimeFor(deps.run, {
+      runtime: deps.runtime,
+      env: deps.env,
+    }).send(id, message + context, deps.behavior ?? sendBehavior(process.env));
+    if (!result.delivered) {
       deps.out(
         `not sent to ${role}: paseo send failed: ${
           context
             ? 'desk notice was not delivered'
-            : result.stderr.trim().split('\n')[0]?.slice(0, 120) || 'no message'
+            : (result.error ?? '').split('\n')[0]?.slice(0, 120) || 'no message'
         }`,
       );
       refuse(batch);

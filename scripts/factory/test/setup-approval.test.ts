@@ -364,11 +364,15 @@ describe('approval steps', () => {
       accounts: null,
       project: null,
       'project-file': null,
+      installation: 'installs the factory and its collect job',
       'github-settings': 'changes GitHub repository settings',
+      'merge-queue':
+        'changes the default branch ruleset and repository variables for the merge queue',
       jobs: 'installs or switches launchd jobs',
       lead: 'starts a paid lead session and seats it',
       'first-work': null,
       state: null,
+      verify: 'switches the task runner on, which starts paid builder sessions',
     });
   });
 

@@ -361,18 +361,15 @@ export function sendToRole(
     : deps.joinTurn || leadToBuilder
       ? 'steer'
       : sendBehavior(deps.env);
-  const sent = deps.run('paseo', [
-    'send',
+  const sent = runtime.send(
     id,
     deskTag(role, deps.env) + message + context,
-    '--behavior',
     behavior,
-    '--no-wait',
-  ]);
-  if (sent.code !== 0)
+  );
+  if (!sent.delivered)
     return fail(
       1,
-      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : sent.stderr.trim().split('\n')[0]?.slice(0, 160) || 'no message'}`,
+      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
     );
   if (role === 'lead') countLeadMessage(deps, message);
   deps.out(

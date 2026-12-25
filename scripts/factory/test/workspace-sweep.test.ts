@@ -1382,6 +1382,30 @@ describe('two-pass held guard, expiry, re-check and lead summary silence', () =>
     expect(f.told).toEqual([]);
   });
 
+  test('an archive stopped by a signal names the signal, not an exit code', () => {
+    const f = makeFixture();
+    f.workspaces.push({
+      workspaceId: 'wks_stopped',
+      project: PRODUCT.paseoProject,
+      name: 'Stopped ws',
+      isolation: 'worktree',
+      cwd: join(f.paseoWorktrees, 'stopped-ws'),
+    });
+    expect(workspaceSweep(f.deps({ mode: 'on' }))).toBe('dry');
+    f.advance(PASS_EVERY_MS + 1000);
+    const base = f.deps({ mode: 'on' });
+    workspaceSweep({
+      ...base,
+      run: (command, args, options) =>
+        command === 'paseo' && args[0] === 'workspace' && args[1] === 'archive'
+          ? { code: 1, stdout: '', stderr: '', signal: 'SIGTERM' }
+          : base.run(command, args, options),
+    });
+    expect(f.logs).toContain(
+      'could not archive workspace wks_stopped: stopped by SIGTERM',
+    );
+  });
+
   test('re-checks evidence right before archiving and keeps a workspace that gained an agent mid-pass', () => {
     const f = makeFixture();
     f.workspaces.push({

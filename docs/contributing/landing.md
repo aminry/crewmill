@@ -148,6 +148,9 @@ GitHub's merge queue needs a repository owned by an organization, and every work
 - A landing the job cannot read from GitHub keeps its admission and is read again on the next pass, so one failed read never turns the job's own landing into somebody else's.
 - The engine takes no fork's pull request: GitHub's queue lands the repository's squash message, not a fork's title alone as Mergify's `fork` rule does.
 - An optional `freezeVariable` freezes admission as `FACTORY_MERGE_QUEUE_FREEZE` does for Mergify; GitHub's queue has no freeze of its own, so the job's `hold` takes each queued pull request out.
+- The `crewmill setup` merge queue step's test is the one pull request the job leaves to the queue, frozen or not, and whose landing it does not audit (`merge-queue/setup-test.ts`).
+  It comes from the repository's own `factory/merge-queue-test-<12 hex>` branch, and its only change is `.github/merge-queue-test.md`, added or edited in place, which nothing reads.
+  The job reads the files of such a pull request once a head; a look-alike that changes anything else is judged as any other pull request, and one whose files it cannot read is judged on a later pass.
 
 A pass adds three reads (the base's rules, the ruleset and the freeze variable) and one GraphQL read of the queue, and an admitted head costs one GraphQL read a pass only while the queue does not list it.
 The commit identity check (`scripts/ci/check-commit-identities.ts`) needs no exception for GitHub's queue: GitHub commits each pull request of a merge group with its author's address and GitHub's web-flow committer, so a merge group's range passes exactly when every author's address is a noreply one.
