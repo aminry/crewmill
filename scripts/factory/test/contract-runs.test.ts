@@ -34,6 +34,7 @@ import {
   pairRefs,
   QUEUE_NEXT_LOCK,
   readContractState,
+  STARVED_RERUNS,
   TURN_LOCK,
   takeTurn,
   unaffecting,
@@ -43,6 +44,13 @@ import {
   type OpenPull,
 } from '../contract-runs.ts';
 import { targetsOf } from '../contract-targets.ts';
+import {
+  PACE_INTERVAL_MS,
+  PACE_SLICE_MS,
+  paceSummary,
+  worstStretch,
+  type PaceSample,
+} from '../host-pace.ts';
 import { forkReleaseBody } from '../fork-release.ts';
 import { takeLock } from '../lock.ts';
 import { FACTORY } from '../project.ts';
@@ -145,6 +153,10 @@ interface World {
   memberAnswer?: string;
   /** When each `pnpm test:contract` started, by the clock. */
   testedAt?: number[];
+  /** What the host-pace sampler measured while the tests ran. */
+  pace?: PaceSample[];
+  /** How `pnpm typecheck:contract` exits; 0 by default. */
+  typeCode?: number;
 }
 let world: World;
 let factoryRef = '';
@@ -262,6 +274,8 @@ const run: Runner = (command, args, options) => {
       stderr: '',
     };
   }
+  if (command === 'pnpm' && args.includes('typecheck:contract'))
+    return { code: world.typeCode ?? 0, stdout: '', stderr: '' };
   if (command === 'pnpm') return ok();
   return { code: 1, stdout: '', stderr: `unexpected ${command}` };
 };
@@ -286,6 +300,7 @@ const pass = (
     now: () => new Date('2026-12-23T11:00:00Z'),
     out: (line) => lines.push(line),
     buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+    pace: () => () => world.pace ?? [],
     ...(notifyLead ? { notifyLead } : {}),
     lane,
     ...(turnWaitMs === undefined ? {} : { turnWaitMs }),
@@ -543,6 +558,144 @@ describe('a pass', () => {
     world.calls = [];
     pass();
     expect(testRuns()).toEqual([]);
+  });
+
+  /** 30 samples in a row, each slice taking `slowdown` times its CPU time. */
+  const paced = (slowdown: number): PaceSample[] =>
+    Array.from({ length: 30 }, (_, index) => ({
+      at:
+        Date.parse('2026-12-23T11:00:00Z') +
+        index * (PACE_INTERVAL_MS + slowdown * PACE_SLICE_MS),
+      wall: slowdown * PACE_SLICE_MS,
+      cpu: PACE_SLICE_MS,
+    }));
+  const paceOf = (slowdown: number) =>
+    paceSummary(worstStretch(paced(slowdown)));
+  const runLogs = () =>
+    readdirSync(join(root, CONTRACT_RUNS_LOGS))
+      .sort()
+      .map((name) =>
+        readFileSync(join(root, CONTRACT_RUNS_LOGS, name), 'utf8'),
+      );
+
+  test(`a suite that fails while the host starved it is not judged: it runs again, ${STARVED_RERUNS} times at most, and is then judged with the starving in its reason`, () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testCode = 1;
+    // The host ran work at a fifth of its speed throughout.
+    world.pace = paced(5);
+    expect(paceOf(5)).toMatch(
+      /^host pace: the slowest \d+ s ran work 5\.0x slower than an idle core, from 11:00:00Z \(starved\)$/,
+    );
+    for (let run = 1; run <= STARVED_RERUNS; run += 1) {
+      const { lines } = pass();
+      expect(testRuns()).toHaveLength(run);
+      const again = lines.filter((line) => line.includes(' runs again, '));
+      expect(again).toHaveLength(1);
+      expect(
+        again[0]!.startsWith(
+          `contract-runs: pr:7 at aaaaaaaa: Contract: project 1 runs again, its tests failed while the host starved them (${paceOf(5)}; aaaaaaaaaaaa-p1-`,
+        ),
+      ).toBe(true);
+      expect(again[0]).toMatch(/-p1-[0-9a-f]{6}\.log\)$/);
+      // Pending, as a head still running: never a failure.
+      expect(statuses().map((call) => call.args.join(' '))).not.toContainEqual(
+        expect.stringContaining('state=failure'),
+      );
+      expect(contractProblem(readContractState(root), HEAD)).toEqual({
+        problem: 'the contract runs are still running on aaaaaaaa',
+        awaiting: true,
+      });
+    }
+    const logs = runLogs();
+    expect(logs).toHaveLength(STARVED_RERUNS);
+    for (const log of logs) {
+      expect(log).toContain(`${paceOf(5)}\n`);
+      expect(log).toContain(
+        'result: failed, the contract tests failed while the host starved them\n',
+      );
+    }
+
+    pass();
+    expect(testRuns()).toHaveLength(STARVED_RERUNS + 1);
+    expect(statuses().map((call) => call.args.join(' '))).toContain(
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=failure -f context=Contract: project 1 -f description=failed`,
+    );
+    const result =
+      readContractState(root).heads[HEAD]!.results['Contract: project 1'];
+    expect(result).toMatchObject({
+      state: 'failed',
+      reason: `the contract tests failed while the host starved them, in ${STARVED_RERUNS + 1} runs`,
+    });
+    expect(result!.log).toMatch(/^aaaaaaaaaaaa-p1-[0-9a-f]{6}\.log$/);
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+  });
+
+  test('a suite that fails on a host that ran it at its own pace, or only twice as slow, is judged at once', () => {
+    for (const slowdown of [1, 2]) {
+      root = testTempDir('contract-runs-');
+      scratch = join(root, 'scratch');
+      mkdirSync(scratch);
+      world = { pulls: [pull()], files: {}, calls: [], testCode: 1 };
+      world.baseUnlisted = true;
+      world.pace = paced(slowdown);
+      switchOn();
+      pass();
+      expect(testRuns()).toHaveLength(1);
+      expect(
+        readContractState(root).heads[HEAD]!.results['Contract: project 1'],
+      ).toMatchObject({
+        state: 'failed',
+        reason: 'the contract tests failed',
+      });
+      expect(paceOf(slowdown)).toMatch(
+        new RegExp(
+          `^host pace: the slowest \\d+ s ran work ${slowdown}\\.0x slower than an idle core, from 11:00:00Z$`,
+        ),
+      );
+      expect(runLogs()[0]).toContain(`${paceOf(slowdown)}\n`);
+    }
+  });
+
+  test('a starved suite that also fails to typecheck is judged at once, since it fails wherever it runs', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testCode = 1;
+    world.typeCode = 2;
+    world.pace = paced(5);
+    pass();
+    expect(testRuns()).toHaveLength(1);
+    expect(
+      readContractState(root).heads[HEAD]!.results['Contract: project 1'],
+    ).toMatchObject({ state: 'failed', reason: 'the contract tests failed' });
+  });
+
+  test('a suite the host starved but which passed, passes; one it did not measure is judged as before', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.pace = paced(5);
+    pass();
+    expect(
+      readContractState(root).heads[HEAD]!.results['Contract: project 1'],
+    ).toMatchObject({ state: 'passed' });
+
+    world.pulls = [pull({ headRefOid: OLD_HEAD })];
+    world.mergedHead = OLD_HEAD;
+    world.testCode = 1;
+    world.pace = [];
+    pass();
+    expect(
+      readContractState(root).heads[OLD_HEAD]!.results['Contract: project 1'],
+    ).toMatchObject({
+      state: 'failed',
+      reason: 'the contract tests failed',
+    });
+    expect(runLogs().join('')).toContain('host pace: not measured\n');
   });
 
   test('a head that changes only documentation runs nothing and passes', () => {

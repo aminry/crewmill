@@ -50,6 +50,14 @@ Two contract runs at once on a Mac at a load average near 55 took one contract t
 Give the turn first to the run that blocks a landing, and let a run that can wait give up its pass rather than queue behind it.
 Let `testWorkers` drop all the way to one Vitest worker when host load saturates a shared machine, keeping the four-worker floor only on dedicated single-job CI runners (`GITHUB_ACTIONS=true`), so subprocess-spawning contract tests do not starve each other under concurrent host load (issue 148).
 
+## Judge a clock-bounded suite only on a host that ran it
+
+When a suite of clock-bounded subprocess tests fails on the installation, read the run log's `host pace:` line before looking for the cause in the change.
+On the factory Mac, bursts of other sessions' work ran a contract test's children five to twenty times slower for tens of seconds while the one-minute load average stayed near 30, and one Vitest worker in place of four did not help, since the slowdown came from outside the run (issue 148).
+`crewmill contract-runs` measures that pace with `host-pace.ts` and runs again a suite that failed while the host ran work at a third of its speed or slower for ten seconds, up to twice, so the host's load does not take a queue draft out of the queue.
+To judge another clock-bounded job, use the same sampler rather than the load average: it costs a tenth of one core, and a gap in its samples counts as a stall.
+Keep its slices as long as a test child's own bursts of work: macOS runs a thread that mostly sleeps ahead of busy ones, and 20 ms slices read 1.0x while a busy loop ran 2.9x slower and the tests' own children 1.7x, where 300 ms slices read 2.2x.
+
 ## Keep the reason a child command failed
 
 Put the child's own last line of error output in the error a command reports, and remove scratch folders so that a failed removal cannot replace the body's error.

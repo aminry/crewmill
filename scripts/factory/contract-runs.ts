@@ -14,7 +14,9 @@
 //     registry's order, numbered `Contract: project <n>`, at the project's
 //     default branch or the merge ref a `Contract pair:` line names;
 //   - a head that changes only documentation or GitHub settings is "not
-//     affected" and runs nothing.
+//     affected" and runs nothing;
+//   - a suite that fails while the host starved it (host-pace.ts) is not
+//     judged: it runs again, up to STARVED_RERUNS times.
 //
 // It posts a commit status per project with only the context and one word
 // (running, passed, failed, not affected), never log text, the project's name
@@ -37,6 +39,13 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import {
+  paceSummary,
+  startPace,
+  starved,
+  worstStretch,
+  type StartPace,
+} from './host-pace.ts';
 import type { Runner } from './runner.ts';
 import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
@@ -76,6 +85,12 @@ const HEADS_KEPT = 200;
 export const PASS_BUDGET_MS = 20 * 60_000;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
 const TEST_TIMEOUT_MS = 20 * 60_000;
+/**
+ * How many more times a head's suite runs after it failed while the host
+ * starved it. A failure a quiet host shows is judged at once; one the host
+ * keeps starving is judged on its last run, with the starving in its reason.
+ */
+export const STARVED_RERUNS = 2;
 const TYPECHECK_TIMEOUT_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 
@@ -118,6 +133,8 @@ export interface HeadRecord {
   incident?: string;
   /** Why this head is held and ran nothing (a fork's, fork-release.ts). */
   held?: string;
+  /** By context: the runs that failed while the host starved them. */
+  starved?: Record<string, number>;
   at: string;
 }
 
@@ -671,6 +688,8 @@ export interface ContractRunDeps {
   g6?: string;
   /** How long a queue run waits for its turn; QUEUE_TURN_WAIT_MS by default. */
   turnWaitMs?: number;
+  /** Measures the host's pace while the tests run; startPace by default. */
+  pace?: StartPace;
 }
 
 /** One pass; false when something could not be read, a queue draft's member included. */
@@ -1101,9 +1120,24 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         save();
         break;
       }
-      finish(target.context, { ...outcome, at: at() });
+      const { starved: starvedPace, ...result } = outcome;
+      if (starvedPace) {
+        const runs = (record.starved ??= {});
+        const count = (runs[target.context] ?? 0) + 1;
+        runs[target.context] = count;
+        if (count <= STARVED_RERUNS) {
+          // Not judged: a later pass runs it again, as a waiting head.
+          out(
+            `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} runs again, its tests failed while the host starved them (${starvedPace}; ${result.log})`,
+          );
+          save();
+          break;
+        }
+        result.reason = `the contract tests failed while the host starved them, in ${count} runs`;
+      }
+      finish(target.context, { ...result, at: at() });
       out(
-        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${outcome.state}${outcome.reason ? `, ${outcome.reason}` : ''}`,
+        `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${target.context} ${result.state}${result.reason ? `, ${result.reason}` : ''}`,
       );
     }
     return record;
@@ -1213,6 +1247,8 @@ type Outcome =
       factory?: string;
       project?: string;
       log?: string;
+      /** The tests failed while the host starved them: its pace line. */
+      starved?: string;
     }
   | { state: 'waiting'; reason: string };
 
@@ -1498,18 +1534,35 @@ function runOne(
         ).code
       )
         return failed('the dependencies cannot be installed');
+    // The tests bound chains of real processes by the clock: what the host
+    // gave them decides whether a failure is the change's.
+    const stopPace = (deps.pace ?? startPace)(
+      join(dir, 'host-pace'),
+      TEST_TIMEOUT_MS + 60_000,
+    );
     const tests = step(
       'pnpm test:contract',
       'pnpm',
       ['--dir', factory, 'test:contract'],
       { timeoutMs: TEST_TIMEOUT_MS, env },
     );
+    const stretch = worstStretch(stopPace());
+    const pace = paceSummary(stretch);
+    note(pace);
     const types = step(
       'pnpm typecheck:contract',
       'pnpm',
       ['--dir', factory, 'typecheck:contract'],
       { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
     );
+    // A suite that does not typecheck fails wherever it runs.
+    if (tests.code && starved(stretch) && !types.code)
+      return finishLog({
+        state: 'failed',
+        reason: 'the contract tests failed while the host starved them',
+        starved: pace,
+        ...ran,
+      });
     if (tests.code) return failed('the contract tests failed');
     if (types.code) return failed('the contract suite does not typecheck');
     return finishLog({ state: 'passed', ...ran });
