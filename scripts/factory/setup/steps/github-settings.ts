@@ -9,21 +9,25 @@
 // repository admin permission stops before any write, and a write-time 401/403
 // (for example, a fine-grained token missing administration scope) stops with
 // an admin-permission diagnostic.
-import { existsSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { parseDocument } from 'yaml';
-import {
-  ownProjectRevision,
-  productDirectory,
-} from '../../project-bootstrap.ts';
+import { ownProjectRevision } from '../../project-bootstrap.ts';
 import {
   factoryLandingQueue,
   GITHUB_ACTIONS_APP_ID,
   productLandingQueue,
 } from '../../project-defaults.ts';
-import { loadProjectFile, validateProjectConfig } from '../../project-file.ts';
+import { loadProjectFile } from '../../project-file.ts';
 import type { Project, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
+import {
+  checkProjectText,
+  isPlainObject,
+  isValidRepo,
+  PROJECT_FILE_PATH,
+  readJson,
+  readRepoFile,
+  validRepo,
+} from '../github-read.ts';
+import { resolveProductCheckout } from '../product-checkout.ts';
 import {
   isAnswerValue,
   type Answers,
@@ -34,10 +38,7 @@ import {
   type SetupStep,
 } from '../step.ts';
 
-const REPO_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const MAX_PROJECT_FILE_BYTES = 256 * 1024;
-const APP_ROOT = resolve(import.meta.dirname, '../../../..');
 
 export interface DesiredLabel {
   name: string;
@@ -152,61 +153,6 @@ export interface GithubSettingsStepOptions {
   projectFile?: ProjectFile;
   /** Additional repository variables to ensure alongside project-derived ones. */
   variables?: Readonly<Record<string, string>>;
-}
-
-function isValidRepo(value: string): boolean {
-  if (value.length > 140 || /[\r\n]/.test(value)) return false;
-  if (!REPO_PATTERN.test(value)) return false;
-  const [, name] = value.split('/');
-  return name !== '.' && name !== '..';
-}
-
-function validRepo(value: unknown): value is string {
-  return typeof value === 'string' && isValidRepo(value);
-}
-
-function firstErrorLine(stderr: string) {
-  return (
-    stderr
-      .split('\n')
-      .map((line) => line.trim())
-      .find(Boolean) ?? 'command failed'
-  );
-}
-
-function httpStatus(stderr: string): number | undefined {
-  const match = /\bHTTP (\d{3})\b/.exec(stderr);
-  return match ? Number(match[1]) : undefined;
-}
-
-type JsonRead =
-  { ok: true; data: unknown } | { ok: false; status?: number; error: string };
-
-function readJson(run: Runner, args: string[]): JsonRead {
-  const result = run('gh', args);
-  if (result.code !== 0) {
-    return {
-      ok: false,
-      status: httpStatus(result.stderr),
-      error: firstErrorLine(result.stderr),
-    };
-  }
-  const text = result.stdout.trim();
-  if (!text) return { ok: false, error: 'empty response' };
-  try {
-    return { ok: true, data: JSON.parse(text) as unknown };
-  } catch {
-    return { ok: false, error: 'invalid JSON response' };
-  }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    Object.getPrototypeOf(value) === Object.prototype
-  );
 }
 
 /** Flatten either a single JSON array or a `--paginate --slurp` array of pages. */
@@ -1090,95 +1036,29 @@ function parseRuleset(raw: unknown): GitHubRuleset | null {
   };
 }
 
-function resolveCheckout(
-  context: SetupContext,
-  options: GithubSettingsStepOptions,
-): string | null {
-  if (options.checkout !== undefined)
-    return existsSync(options.checkout) ? options.checkout : null;
-  if (context.env.FACTORY_PRODUCT_DIR)
-    return resolve(context.env.FACTORY_PRODUCT_DIR);
-  const insideHome = context.home ? join(context.home, 'product') : '';
-  if (insideHome && existsSync(insideHome)) return insideHome;
-  const fallback = productDirectory(APP_ROOT, context.env);
-  return existsSync(fallback) ? fallback : null;
-}
-
 function readProjectFileFromGitHub(
   run: Runner,
   repo: string,
   base: string,
 ): { config: ProjectFile; error: null } | { config: null; error: string } {
-  const path = `repos/${repo}/contents/.factory/project.yml?ref=${encodeURIComponent(base)}`;
-  const read = readJson(run, ['api', path]);
-  if (!read.ok) {
+  const read = readRepoFile(run, repo, base, PROJECT_FILE_PATH);
+  if (read.state === 'missing')
     return {
       config: null,
-      error:
-        read.status === 404
-          ? `.factory/project.yml is missing on ${repo}:${base}`
-          : `could not read .factory/project.yml from ${repo}: ${read.error}`,
+      error: `.factory/project.yml is missing on ${repo}:${base}`,
     };
-  }
-  if (
-    !isPlainObject(read.data) ||
-    typeof read.data.content !== 'string' ||
-    read.data.encoding !== 'base64'
-  ) {
+  if (read.state === 'unreadable')
     return {
       config: null,
-      error: `.factory/project.yml on ${repo}:${base} is not a readable file`,
+      error: `could not read .factory/project.yml from ${repo}:${base}: ${read.error}`,
     };
-  }
-  const encoded = read.data.content.replace(/\s+/g, '');
-  if (encoded.length > MAX_PROJECT_FILE_BYTES * 2) {
+  const checked = checkProjectText(read.text, repo, base);
+  if (checked.error !== null)
     return {
       config: null,
-      error: `.factory/project.yml on ${repo}:${base} exceeds 256 KiB`,
+      error: `.factory/project.yml on ${repo}:${base}: ${checked.error}`,
     };
-  }
-  const bytes = Buffer.from(encoded, 'base64');
-  if (bytes.byteLength > MAX_PROJECT_FILE_BYTES) {
-    return {
-      config: null,
-      error: `.factory/project.yml on ${repo}:${base} exceeds 256 KiB`,
-    };
-  }
-  const document = parseDocument(bytes.toString('utf8'), {
-    schema: 'core',
-    uniqueKeys: true,
-  });
-  const problem = document.errors[0] ?? document.warnings[0];
-  if (problem) {
-    return {
-      config: null,
-      error: `.factory/project.yml on ${repo}:${base} is invalid YAML: ${problem.code}`,
-    };
-  }
-  let parsed: unknown;
-  try {
-    parsed = document.toJS({ maxAliasCount: 0 });
-  } catch {
-    return {
-      config: null,
-      error: `.factory/project.yml on ${repo}:${base} uses unsupported YAML aliases`,
-    };
-  }
-  try {
-    const config = validateProjectConfig(parsed, base);
-    if (config.product.repo.toLowerCase() !== repo.toLowerCase()) {
-      return {
-        config: null,
-        error: `project.product.repo (${config.product.repo}) does not match ${repo}`,
-      };
-    }
-    return { config, error: null };
-  } catch (error) {
-    return {
-      config: null,
-      error: `.factory/project.yml on ${repo}:${base}: ${(error as Error).message}`,
-    };
-  }
+  return checked;
 }
 
 interface RepoMetadata {
@@ -1285,7 +1165,7 @@ function inspectGithubSettings(
     config = options.projectFile;
     projectSource = 'injected';
   } else {
-    const checkout = resolveCheckout(context, options);
+    const checkout = resolveProductCheckout(context, options.checkout);
     if (checkout) {
       try {
         const loaded = loadProjectFile(checkout, ownProjectRevision(checkout));

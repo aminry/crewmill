@@ -21,6 +21,8 @@ import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
 import { createJobsStep } from '../setup/steps/jobs.ts';
+import { createProjectFileStep } from '../setup/steps/project-file.ts';
+import { createProjectStep } from '../setup/steps/project.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -298,6 +300,20 @@ function git(checkout: string) {
   ];
 }
 
+const STARTER = `version: 1
+preset: solo
+product:
+  repo: acme/shop
+  base: main
+  queueChecks: [CI result]
+landing:
+  queue:
+    engine: none
+builderSeats:
+  - role: platform
+    slots: 2
+`;
+
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
   const bin = testTempDir('setup-cli-bin-');
@@ -312,7 +328,9 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *"repos/acme/shop/rulesets"*) echo '[]' ;;
   *"repos/acme/shop/actions/variables"*) echo '{"total_count":0,"variables":[]}' ;;
   *"repos/acme/shop/branches/main/protection"*) echo 'HTTP 404: Not Found' >&2; exit 1 ;;
-  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","permissions":{"admin":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
+  *"repos/acme/shop/branches/main"*) echo '{"name":"main","commit":{"sha":"${'a'.repeat(40)}"}}' ;;
+  *"repos/acme/shop/contents/.factory/project.yml"*) echo '{"type":"file","sha":"${'b'.repeat(40)}","encoding":"base64","content":"${Buffer.from(STARTER).toString('base64')}"}' ;;
+  *"repos/acme/shop"*) echo '{"full_name":"acme/shop","default_branch":"main","owner":{"type":"Organization"},"visibility":"private","permissions":{"admin":true,"push":true},"allow_squash_merge":true,"allow_merge_commit":false,"allow_rebase_merge":false}' ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );
@@ -343,8 +361,19 @@ esac`,
   expect(dry.status).toBe(0);
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
+  expect(lines).toContain(`[1/5] project: ${createProjectStep().title}`);
   expect(lines).toContain(
-    `[1/3] github-settings: ${createGithubSettingsStep().title}`,
+    '    repository acme/shop (as given): organization-owned, private',
+  );
+  expect(lines).toContain(
+    `[2/5] project-file: ${createProjectFileStep().title}`,
+  );
+  // A repository that has its project file is left alone.
+  expect(lines).toContain(
+    '    project file: .factory/project.yml on main is valid (preset solo); left alone',
+  );
+  expect(lines).toContain(
+    `[3/5] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -355,7 +384,7 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[2/3] jobs: ${createJobsStep().title}`);
+  expect(lines).toContain(`[4/5] jobs: ${createJobsStep().title}`);
   expect(lines).toContainEqual(
     expect.stringContaining('recycle/install.sh dry'),
   );
@@ -363,7 +392,7 @@ esac`,
     expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
   );
   expect(lines.slice(-7)).toEqual([
-    `[3/3] state: ${createStateStep().title}`,
+    `[5/5] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -375,6 +404,8 @@ esac`,
   expect(plan.status).toBe(0);
   expect(JSON.parse(plan.stdout)).toMatchObject({
     steps: [
+      { id: 'project', questions: [], changes: [] },
+      { id: 'project-file', questions: [], changes: [] },
       { id: 'github-settings', questions: [] },
       { id: 'jobs', questions: [expect.objectContaining({ id: 'jobs' })] },
       { id: 'state', questions: [], changes: [] },

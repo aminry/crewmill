@@ -5,9 +5,13 @@
 import type { SetupStep } from './step.ts';
 import { githubSettingsStep } from './steps/github-settings.ts';
 import { jobsStep } from './steps/jobs.ts';
+import { projectFileStep } from './steps/project-file.ts';
+import { projectStep } from './steps/project.ts';
 import { stateStep } from './steps/state.ts';
 
 export const SETUP_STEPS: readonly SetupStep[] = [
+  projectStep as SetupStep,
+  projectFileStep as SetupStep,
   githubSettingsStep as SetupStep,
   jobsStep as SetupStep,
   stateStep as SetupStep,

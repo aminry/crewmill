@@ -94,6 +94,24 @@ export type Change =
       mode?: number;
     }
   | {
+      /**
+       * A file committed to a branch of a GitHub repository (the contents
+       * API), previewed as a diff against what the branch has there now.
+       */
+      kind: 'repo-file';
+      summary: string;
+      /** `owner/name`. */
+      repo: string;
+      branch: string;
+      /** The file's path in the repository: `.factory/project.yml`. */
+      path: string;
+      content: string;
+      /** The commit's message. */
+      message: string;
+      /** The file the branch has at `path`, which this replaces; absent for a new one. */
+      previous?: { sha: string; content: string };
+    }
+  | {
       kind: 'launchd';
       summary: string;
       label: string;

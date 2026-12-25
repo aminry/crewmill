@@ -13,6 +13,7 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import { ghApiArgs, ghWrites } from '../public-text.ts';
 import type { Runner } from '../runner.ts';
+import { contentsPath, isValidRepo } from './github-read.ts';
 import type { Change } from './step.ts';
 
 /** A command line as a shell would read it back. */
@@ -33,6 +34,27 @@ const LAUNCHD_LABEL = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
 /** An API path `gh api` takes as one, never as an option or a full URL. */
 const GITHUB_PATH =
   /^(?![A-Za-z][A-Za-z0-9+.-]*:)[A-Za-z0-9][A-Za-z0-9/_.,:=&%?+-]*$/;
+/** A branch name `gh api` and git take as one: no `..`, `//`, `@{` or leading option. */
+const BRANCH_NAME = /^(?!.*(?:\.\.|\/\/|@\{))[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+/** A repository path: relative, and no part empty, `.` or `..`. */
+const REPO_PATH =
+  /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+/** Why a repository file change cannot be made, or undefined. */
+export function repoFileProblem(
+  change: Extract<Change, { kind: 'repo-file' }>,
+) {
+  if (!isValidRepo(change.repo))
+    return `${change.repo.slice(0, 80)} is not a GitHub owner/repository`;
+  if (!BRANCH_NAME.test(change.branch) || change.branch.length > 200)
+    return `${change.branch.slice(0, 80)} is not a branch name`;
+  if (!REPO_PATH.test(change.path) || change.path.length > 400)
+    return `${change.path.slice(0, 80)} is not a repository path`;
+  if (change.previous && !/^[0-9a-f]{40}$/.test(change.previous.sha))
+    return `the file it replaces has no blob SHA`;
+  return undefined;
+}
+
 /** A program by name or by absolute path, never an option. */
 const COMMAND_NAME = /^(\/[^\0]+|[A-Za-z0-9_][A-Za-z0-9_.+-]*)$/;
 
@@ -146,6 +168,14 @@ export function previewChange(
         heading: `write ${change.path} (mode ${octal(change.mode ?? 0o600)}): ${change.summary}`,
         detail: lineDiff(readIfPresent(change.path), change.content),
       };
+    case 'repo-file':
+      return {
+        heading: `commit ${change.path} to ${change.repo} branch ${change.branch}: ${change.summary}`,
+        detail: [
+          `message: ${change.message}`,
+          ...lineDiff(change.previous?.content ?? null, change.content),
+        ],
+      };
     case 'launchd':
       return {
         heading: `load launchd agent ${change.label} from ${launchdPlistPath(userHome, change.label)}: ${change.summary}`,
@@ -228,6 +258,25 @@ export async function makeChange(change: Change, deps: MakeDeps) {
     case 'file':
       writeAtomically(change.path, change.content, change.mode ?? 0o600);
       return;
+    case 'repo-file': {
+      const problem = repoFileProblem(change);
+      if (problem) throw new Error(`setup: ${problem}`);
+      const path = contentsPath(change.repo, change.path);
+      // The contents API refuses a write whose `sha` is not the branch's
+      // file now, so a file changed since the preview is never overwritten.
+      check(
+        deps.run('gh', ['api', '--method', 'PUT', path, '--input', '-'], {
+          input: JSON.stringify({
+            message: change.message,
+            content: Buffer.from(change.content, 'utf8').toString('base64'),
+            branch: change.branch,
+            ...(change.previous ? { sha: change.previous.sha } : {}),
+          }),
+        }),
+        `GitHub PUT ${path}`,
+      );
+      return;
+    }
     case 'launchd': {
       const path = launchdPlistPath(deps.userHome, change.label);
       writeAtomically(path, change.plist, 0o644);
