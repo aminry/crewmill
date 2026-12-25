@@ -1,0 +1,12 @@
+{
+  "data": {
+    "repository": {
+      "mergeQueue": {
+        "entries": {
+          "pageInfo": { "hasNextPage": false, "endCursor": null },
+          "nodes": []
+        }
+      }
+    }
+  }
+}

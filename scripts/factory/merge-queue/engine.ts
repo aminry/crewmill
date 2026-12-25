@@ -16,6 +16,9 @@ import type {
 
 export type MergeQueueKind = 'none' | 'github' | 'mergify';
 
+/** How long an admission may go unanswered before the head is admitted once more. */
+export const ACK_MS = 5 * 60_000;
+
 /** A pull request reference handed to a merge-queue engine. */
 export interface PullRef {
   repo: string;
@@ -28,6 +31,13 @@ export interface PullRef {
   hasDraft?: boolean;
   /** Collector train identifier, when known from local state. */
   train?: string | null;
+  /**
+   * This pull request's entry from the engine's `readQueue`, or null when that
+   * read found none. Absent when the caller did not read the queue, so an
+   * engine whose pull request fields do not show the queue (`github`) reports
+   * it absent.
+   */
+  queueEntry?: QueueEntrySnapshot | null;
   /** Closed or merged fields, when already read from GitHub. */
   state?: string;
   merged?: boolean;
@@ -46,6 +56,17 @@ export interface DraftRef {
   title?: string;
   author?: string;
 }
+
+/** A pull request's place in the engine's queue, from one read of the queue. */
+export interface QueueEntrySnapshot {
+  /** `queued` while waiting its turn, `checking` once its group is tested or merging. */
+  state: 'queued' | 'checking';
+}
+
+/** Every entry of the engine's queue for the base, by pull request number. */
+export type QueueSnapshot =
+  | { ok: true; entries: ReadonlyMap<number, QueueEntrySnapshot> }
+  | { ok: false; error: string };
 
 export type AdmitRecheckResult =
   { kind: 'landed' } | { kind: 'moved'; reason: string } | { kind: 'continue' };
@@ -165,6 +186,25 @@ export interface MergeQueueEngine {
   mode(): QueueMode;
   /** Whether the engine requires the head to contain the current base before admission. */
   readonly requiresCurrentBase: boolean;
+  /**
+   * Whether the engine's own queue conditions take out a queued pull request
+   * that gets the hold label, becomes a draft or changes its public text
+   * (Mergify's queue rules). When false, the merge job takes out every queued
+   * pull request that fails its pull request rules itself.
+   */
+  readonly enforcesPullRules: boolean;
+  /**
+   * Whether the engine lands a fork's pull request as its title alone, with
+   * no body or commit message (Mergify's `fork` rule), which the merge job
+   * needs before it takes forks at all.
+   */
+  readonly takesForks: boolean;
+  /**
+   * Reads the whole queue for the base in one request, for an engine whose
+   * pull request fields do not show the queue. The merge job reads it once a
+   * pass and hands each entry to `status` as `PullRef.queueEntry`.
+   */
+  readQueue?: () => QueueSnapshot;
   /** Engine-specific notice wording for queue lifecycle events. */
   readonly notices: QueueNotices;
   /** Behind-base branch update for engines that merge directly (`none`). */

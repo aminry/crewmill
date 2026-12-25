@@ -230,6 +230,19 @@ function schemaChecked(
   return { config: copy, ignored: [...dropped].sort() };
 }
 
+/**
+ * Checks a whole project file as `loadProjectSnapshot` does, unknown fields
+ * rejected or ignored, and returns the paths of the objects that lost a field.
+ */
+export function checkProjectData(
+  data: unknown,
+  branch: string,
+  unknownFields: UnknownFields,
+): { config: ProjectFile; ignored: string[] } {
+  const { config, ignored } = checkProjectConfig(data, branch, unknownFields);
+  return { config, ignored };
+}
+
 /** Checks a whole project file and rejects a field this app does not know. */
 export function validateProjectConfig(
   data: unknown,
@@ -287,12 +300,8 @@ function checkProjectConfig(
   // What the file leaves out takes its default (project-defaults.ts); the
   // checks below see the settings the factory runs with.
   const config = withProjectDefaults(checked.config);
-  const warnings =
-    config.landing?.queue.engine === 'github'
-      ? [
-          'landing.queue engine github is not implemented yet; selecting it fails closed so the merge job merges and queues nothing until the GitHub engine lands',
-        ]
-      : [];
+  // Settings the factory runs with but that a reader should know of.
+  const warnings: string[] = [];
   // A value derived from another (the checkout from the repository's name)
   // holds to its own field's pattern, as it would if the file stated it.
   if (!validator()(config))

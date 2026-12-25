@@ -34,7 +34,8 @@ The project id is the repository's name in lowercase; `--id` chooses another one
 The parts run in this order, and a part that is done is left alone, so a command that stopped half way is run again:
 
 1. `settings`: the repository has `.factory/project.yml` on its default branch.
-   When it does not, the command runs `crewmill init <owner/repo>`, which opens the onboarding pull request, and stops.
+   When it does not, the command runs `crewmill init <owner/repo>`, which opens the onboarding pull request with an agent session, and stops.
+   For a repository whose CI needs nothing new, `crewmill setup <owner/repo> --only project-file` opens the same pull request with no agent session: it writes a starter project file from the preset and what it detects, previewed as a diff.
    Review and merge that pull request, then run the command again.
 2. `checkout`: the repository is cloned into `projects/<id>/product` under the installation's folder.
 3. `register`: the project is added to the installation's `projects.json` as the last in priority order (`crewmill project order` changes that).

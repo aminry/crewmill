@@ -41,7 +41,12 @@ import { repositoryAfterRename } from './legacy-installation.ts';
 // admitted head (answered, dequeued, landed), takes out a queued pull request
 // whose admission does not hold, reports a landing it did not admit, closes
 // `Fixes:` issues for Mergify landings, and holds the queue while the freeze
-// variable is set. README.md, "Landing this repository".
+// variable is set. With GitHub's merge queue (`landing.queue` engine
+// `github`) the same holds, with the queue on while a ruleset's merge queue
+// rule applies to the base, one read of the whole queue a pass, and every
+// queued pull request that fails the rules above taken out by the job, since
+// GitHub's queue ignores the hold label (docs/contributing/landing.md,
+// "GitHub's merge queue"). README.md, "Landing this repository".
 //
 // Dry unless `--write` and `factory-merge.on` in the factory home; a writing
 // pass runs at most every PASS_EVERY_MS and prints a pull request's line only
@@ -1504,7 +1509,12 @@ export function factoryMerge(deps: MergeDeps): {
     mode.kind === 'on' && queueEngine ? queueEngine : noneEngine;
   const queueOn = activeEngine.kind !== 'none';
   const notices = (queueEngine ?? activeEngine).notices;
-  const forks = takesForks(project, queueOn, deps.factoryRepo);
+  // Only a queue that lands a fork as its title alone takes forks.
+  const forks = takesForks(
+    project,
+    queueOn && activeEngine.takesForks,
+    deps.factoryRepo,
+  );
   const freezeState =
     mode.kind === 'on' ? mode.freeze : ({ kind: 'off' } as const);
   const frozen = freezeState.kind !== 'off';
@@ -1524,6 +1534,15 @@ export function factoryMerge(deps: MergeDeps): {
     return { lines, failed: true, merged };
   }
   const open = new Map(pulls.map((pull) => [String(pull.number), pull]));
+  // An engine whose pull request fields do not show the queue (`github`) is
+  // read once, after the list, so the list is never newer than the queue.
+  const queueRead = queueEngine?.readQueue?.();
+  if (queueRead && !queueRead.ok) {
+    say(`${queueRead.error}: nothing is merged or queued this pass`);
+    save();
+    return { lines, failed: true, merged };
+  }
+  const queueEntries = queueRead?.entries;
   const pullUrl = (number: number | string) =>
     `https://github.com/${repo}/pull/${number}`;
   const labelled = (pull: Pull, name: string) =>
@@ -1541,6 +1560,9 @@ export function factoryMerge(deps: MergeDeps): {
     mergedBy: pull.merged_by?.login ?? null,
     mergeCommitSha: pull.merge_commit_sha ?? null,
     mergedAt: pull.merged_at ?? null,
+    ...(queueEntries
+      ? { queueEntry: queueEntries.get(Number(pull.number)) ?? null }
+      : {}),
   });
   const isQueuedByEngine = (pull: Pull): boolean => {
     if (!queueEngine) return false;
@@ -1851,7 +1873,18 @@ export function factoryMerge(deps: MergeDeps): {
         const pull = open.get(number);
         if (!pull) {
           const read = api<Pull>(`pulls/${number}`);
-          const closedStatus = queueEngine.status(pullRefOf(read));
+          const closedStatus = queueEngine.status(pullRefOf(read), {
+            inspect: read.merged === true,
+          });
+          // A landing the engine could not read stays the job's admission
+          // and is read again next pass, never taken for somebody else's.
+          if (closedStatus.kind === 'unreadable') {
+            failed = true;
+            say(
+              `#${number}: could not read its landing: ${closedStatus.error}`,
+            );
+            continue;
+          }
           if (closedStatus.kind === 'landed') {
             const byOther =
               (entry.dequeued && !closedStatus.byEngine) ||
@@ -1959,6 +1992,10 @@ export function factoryMerge(deps: MergeDeps): {
           held.includes(pull.number) ||
           (entry.acked && labelled(pull, project.holdLabel))
         ) {
+          // A queue that ignores the hold label still holds it: the pass
+          // below takes it out as the job's own admission.
+          if (!queueEngine.enforcesPullRules && isQueuedByEngine(pull))
+            continue;
           delete queue[number];
           save();
           continue;
@@ -2005,6 +2042,14 @@ export function factoryMerge(deps: MergeDeps): {
           save();
           say(`#${number}: left the merge queue (${entry.dequeued.reason})`);
           deliverDequeue(number, entry, pull);
+          continue;
+        } else if (live.kind === 'landed') {
+          // Landed since the list: the next pass reads it closed and settles it.
+          if (!entry.acked) {
+            entry.acked = true;
+            delete entry.retryDue;
+            save();
+          }
           continue;
         } else if (live.kind === 'absent') {
           if (live.acked && !entry.acked) {
@@ -2324,7 +2369,8 @@ export function factoryMerge(deps: MergeDeps): {
         queueEngine &&
         queueOn &&
         isQueuedByEngine(pull) &&
-        pull.head?.repo?.full_name !== project.repo
+        (!queueEngine.enforcesPullRules ||
+          pull.head?.repo?.full_name !== project.repo)
       ) {
         unadmit(pull, number, head, at, problem);
         continue;
@@ -3225,10 +3271,10 @@ export function factoryMerge(deps: MergeDeps): {
           continue;
         }
         try {
-          const listStatus = queueEngine.status({
-            ...pullRefOf(pull),
-            merged: true,
-          });
+          const listStatus = queueEngine.status(
+            { ...pullRefOf(pull), merged: true },
+            { inspect: true },
+          );
           // GitHub's closed-pulls list omits `merged_by`; read the single PR once.
           const read =
             pull.merged_by === undefined ||
@@ -3249,7 +3295,17 @@ export function factoryMerge(deps: MergeDeps): {
               ),
             );
           }
-          const readStatus = queueEngine.status(pullRefOf(read));
+          // Every pull request here has a merge time: it landed.
+          const readStatus = queueEngine.status(
+            { ...pullRefOf(read), merged: true },
+            { inspect: true },
+          );
+          // Left unaudited, so the next pass reads it again.
+          if (readStatus.kind === 'unreadable') {
+            failed = true;
+            say(`#${number}: could not read its landing: ${readStatus.error}`);
+            continue;
+          }
           if (
             !alreadySettled &&
             landingRules &&

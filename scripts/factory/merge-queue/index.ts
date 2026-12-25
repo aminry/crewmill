@@ -6,7 +6,6 @@ import {
   type LandingQueue,
   type Project,
 } from '../project.ts';
-import type { GitHubLandingQueue } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import {
   firstLine,
@@ -25,8 +24,10 @@ import {
   type MergeQueueKind,
   type MergeQueueSetup,
   type PullRef,
+  type QueueEntrySnapshot,
   type QueueMode,
   type QueueNotices,
+  type QueueSnapshot,
   type QueueStatus,
   type StatusOptions,
 } from './engine.ts';
@@ -53,6 +54,11 @@ import {
   type QueueEvent,
 } from './mergify.ts';
 import {
+  createGitHubEngine,
+  githubQueueNotices,
+  type GitHubEngineOptions,
+} from './github.ts';
+import {
   createNoneEngine,
   MERGE_RETRY_WAIT_MS,
   MERGE_TRIES,
@@ -71,10 +77,12 @@ export {
   QUEUED_LABEL,
   REQUEUE_COMMAND,
   botReply,
+  createGitHubEngine,
   createMergifyEngine,
   createNoneEngine,
   dequeueReason,
   firstLine,
+  githubQueueNotices,
   noOpRunner,
   plainReason,
   queueEntryOf,
@@ -92,6 +100,7 @@ export {
   type EngineBranchUpdateOptions,
   type FreezeResult,
   type FreezeState,
+  type GitHubEngineOptions,
   type MergeQueueEngine,
   type MergeQueueKind,
   type MergeQueueSetup,
@@ -99,94 +108,14 @@ export {
   type NoneEngineOptions,
   type PullRef,
   type QueueEntry,
+  type QueueEntrySnapshot,
   type QueueEvent,
   type QueueMode,
   type QueueNotices,
+  type QueueSnapshot,
   type QueueStatus,
   type StatusOptions,
 };
-
-const GITHUB_ENGINE_UNIMPLEMENTED =
-  'the github merge-queue engine is not implemented yet';
-
-/**
- * Fail-closed placeholder for `landing.queue.engine: github` until step B3
- * implements the GitHub merge-queue engine. Never silently falls back to
- * direct merges.
- */
-function unimplementedGitHubEngine(options: {
-  repo: string;
-  base: string;
-  config: GitHubLandingQueue;
-  requiredChecks: readonly string[];
-}): MergeQueueEngine {
-  const checks = [...options.requiredChecks];
-  const fallback = createNoneEngine({
-    repo: options.repo,
-    base: options.base,
-    mergeMethod: 'squash',
-    requiredChecks: checks,
-  });
-  return {
-    kind: 'github',
-    requiresCurrentBase: false,
-    branchPrefix: options.config.branchPrefix,
-    notices: fallback.notices,
-    admit: () => ({
-      kind: 'failed',
-      error: GITHUB_ENGINE_UNIMPLEMENTED,
-      serverError: false,
-      tries: 0,
-    }),
-    dequeue: () => ({ ok: false, error: GITHUB_ENGINE_UNIMPLEMENTED }),
-    status: () => ({ kind: 'unreadable', error: GITHUB_ENGINE_UNIMPLEMENTED }),
-    isDraft: (ref) => {
-      if ('author' in ref) return false;
-      return (
-        typeof ref.branch === 'string' &&
-        ref.branch.startsWith(options.config.branchPrefix)
-      );
-    },
-    requiredChecks: () => [...checks],
-    freeze: () => ({ ok: false, error: GITHUB_ENGINE_UNIMPLEMENTED }),
-    freezeState: () => ({
-      kind: 'unreadable',
-      reason: GITHUB_ENGINE_UNIMPLEMENTED,
-    }),
-    mode: () => ({
-      kind: 'unreadable',
-      reason: GITHUB_ENGINE_UNIMPLEMENTED,
-    }),
-    setup: {
-      async detect() {
-        return {
-          lines: [
-            `merge queue engine: github (${options.repo}, ${GITHUB_ENGINE_UNIMPLEMENTED})`,
-          ],
-          facts: {
-            engine: 'github',
-            repo: options.repo,
-            base: options.base,
-            branchPrefix: options.config.branchPrefix,
-            implemented: false,
-          },
-        };
-      },
-      plan() {
-        return [];
-      },
-      async test() {
-        return [
-          {
-            name: 'merge queue (github)',
-            ok: false,
-            lines: [GITHUB_ENGINE_UNIMPLEMENTED],
-          },
-        ];
-      },
-    },
-  };
-}
 
 /** Build a merge-queue engine from a resolved `landing.queue` setting. */
 export function queueEngineFromConfig(options: {
@@ -209,11 +138,12 @@ export function queueEngineFromConfig(options: {
     });
   }
   if (options.queue.engine === 'github') {
-    return unimplementedGitHubEngine({
+    return createGitHubEngine({
       repo: options.repo,
       base: options.base,
       config: options.queue,
       requiredChecks: options.requiredChecks,
+      run: options.run,
     });
   }
   return createMergifyEngine({
