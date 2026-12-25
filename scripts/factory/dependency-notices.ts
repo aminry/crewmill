@@ -156,6 +156,7 @@ function recipient(
     runtime: deps.runtime,
     root: sharedRoot(deps.paths, deps.env),
     env: deps.env,
+    job: 'tasks',
   });
   const listed = runtime.list() as ListedSession[];
   if (!Array.isArray(listed)) return;
@@ -300,6 +301,7 @@ export function dependencyNotices(deps: Deps): boolean {
                 runtime: deps.runtime,
                 root: sharedRoot(deps.paths, deps.env),
                 env: deps.env,
+                job: 'tasks',
               }).send(
                 id,
                 notice(latest, issue, ended),

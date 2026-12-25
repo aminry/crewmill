@@ -320,7 +320,16 @@ export interface AgentRuntime {
   ): Delivery;
   inspect(id: string): SessionDetail;
   logs(id: string, tail: number, options?: LogsOptions): SessionLogs;
-  archive(id: string, options?: { force?: boolean }): void;
+  /**
+   * Archive a session; `force` stops a running turn. `keepWorkspace` leaves
+   * its workspace for the caller to archive or reuse (a hard-stopped task's
+   * worktree), as Paseo always does; the standalone runtime otherwise settles
+   * a worktree it made with the session.
+   */
+  archive(
+    id: string,
+    options?: { force?: boolean; keepWorkspace?: boolean },
+  ): void;
   /** Resume a session that stopped (at a usage limit) with a prompt queued behind any running turn. */
   resume(id: string, prompt: string): Delivery;
   /** Wait up to `timeoutSeconds` for a session's turn to end. */
