@@ -163,6 +163,10 @@ function memoryStore(
     comments(id) {
       return commentsByTask.get(id) ?? [];
     },
+    commentBodies(id) {
+      reads.push(`commentBodies:${id}`);
+      return (commentsByTask.get(id) ?? []).map((comment) => comment.body);
+    },
     getComment(commentId) {
       reads.push(`getComment:${commentId}`);
       for (const list of commentsByTask.values()) {
@@ -312,6 +316,7 @@ describe('rules above the TaskStore interface (public text guard and label rules
     expect(() => store.update('-1', { state: 'open' })).toThrow(
       /invalid task id/,
     );
+    expect(() => store.commentBodies('../9')).toThrow(/invalid task id/);
     mem.reads.length = 0;
     expect(store.get('../9')).toBeUndefined();
     expect(store.get('..')).toBeUndefined();
@@ -579,6 +584,35 @@ describe('GitHubTaskStore implementation', () => {
         'invalid issue comments',
       );
     }
+
+    const bodyCalls: string[][] = [];
+    const bodyStore = createGitHubTaskStore((_, args) => {
+      bodyCalls.push(args);
+      return {
+        code: 0,
+        stdout: `${JSON.stringify('first\nline')}\n${JSON.stringify('second')}\n`,
+        stderr: '',
+      };
+    }, repo);
+    expect(bodyStore.commentBodies('42')).toEqual(['first\nline', 'second']);
+    expect(bodyCalls).toEqual([
+      [
+        'api',
+        `repos/${repo}/issues/42/comments?per_page=100`,
+        '--paginate',
+        '--jq',
+        '.[].body | @json',
+      ],
+    ]);
+    for (const bad of [
+      { code: 1, stdout: '', stderr: 'boom' },
+      { code: 0, stdout: 'not-json\n', stderr: '' },
+      { code: 0, stdout: '{"body":"not-a-string"}\n', stderr: '' },
+    ]) {
+      expect(() =>
+        createGitHubTaskStore(() => bad, repo).commentBodies('42'),
+      ).toThrow(/issue comments/);
+    }
   });
 
   test('removeLabels marks HTTP 404 as TaskStoreWriteError.notFound', () => {
@@ -663,7 +697,74 @@ describe('GitHubTaskStore implementation', () => {
       store.list({ state: 'open', label: 'flaky', limit: 101, maxPages: 1 }),
     ).toThrow(/did not fit in 1 REST pages/);
 
-    // Invalid query filter values are rejected before URL interpolation.
+    // Bounded newest-first listing uses `gh issue list` and normalizes uppercase GraphQL states.
+    const cliCalls: string[][] = [];
+    const cliStore = createGitHubTaskStore((_, args) => {
+      cliCalls.push(args);
+      return ok([
+        {
+          number: 99,
+          title: 'Newest flake',
+          body: 'trace',
+          state: 'OPEN',
+          labels: [{ name: 'flaky' }],
+        },
+        { number: 98, title: 'Closed flake', body: null, state: 'CLOSED' },
+      ]);
+    }, repo);
+    expect(
+      cliStore.list({
+        state: 'all',
+        label: 'flaky',
+        direction: 'desc',
+        limit: 101,
+      }),
+    ).toEqual([
+      {
+        id: '99',
+        title: 'Newest flake',
+        body: 'trace',
+        state: 'open',
+        stateReason: null,
+        labels: ['flaky'],
+        parentId: null,
+      },
+      {
+        id: '98',
+        title: 'Closed flake',
+        body: null,
+        state: 'closed',
+        stateReason: null,
+        labels: [],
+        parentId: null,
+      },
+    ]);
+    expect(cliCalls).toEqual([
+      [
+        'issue',
+        'list',
+        '--repo',
+        repo,
+        '--label',
+        'flaky',
+        '--state',
+        'all',
+        '--limit',
+        '101',
+        '--json',
+        'number,title,body,labels,state',
+      ],
+    ]);
+
+    // Invalid query filter values are rejected before CLI or URL interpolation.
+    expect(() =>
+      cliStore.list({
+        state: 'open',
+        label: '--jq',
+        direction: 'desc',
+        limit: 10,
+      }),
+    ).toThrow(/invalid label filter/);
     expect(() => store.list({ state: 'open&per_page=1' as 'open' })).toThrow(
       /invalid state filter/,
     );

@@ -284,7 +284,7 @@ describe('TaskStore boundary enforcement', () => {
     expect(
       scanFile(
         'close-tasks.ts',
-        `const badge = '🚀🎉'; /* comment */ run('gh', ['api', 'repos/acme/shop/issues']);\n`,
+        `const badge = '🚀🎉🔥🚀🎉🔥🚀🎉🔥🚀🎉🔥';/*c*/'repos/acme/shop/issues';\n`,
       ).violations,
     ).toEqual([
       expect.stringContaining('close-tasks.ts:1: direct issue endpoint'),

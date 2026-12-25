@@ -193,6 +193,9 @@ export interface TaskStore {
   /** Read comments on a task. */
   comments(id: string, filter?: CommentFilter): TaskComment[];
 
+  /** Read every comment body on a task in order. Throws if comments cannot be read. */
+  commentBodies(id: string): string[];
+
   /** Read a single comment by its comment ID. */
   getComment(commentId: string): TaskComment | undefined;
 

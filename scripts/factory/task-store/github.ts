@@ -53,6 +53,16 @@ const CLI_CLOSE_REASON: Record<CloseReason, string> = {
   not_planned: 'not planned',
 };
 
+function isSafeFilterLabel(label: string): boolean {
+  if (!label || label === '.' || label === '..' || label.startsWith('-'))
+    return false;
+  for (let i = 0; i < label.length; i += 1) {
+    const code = label.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
 interface RestIssue {
   id?: number;
   number: number;
@@ -252,6 +262,54 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       const limit = filter.limit;
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
         throw new Error(`invalid limit: ${String(limit)}`);
+      if (
+        filter.label !== undefined &&
+        (typeof filter.label !== 'string' || !isSafeFilterLabel(filter.label))
+      )
+        throw new Error(
+          `invalid label filter: ${JSON.stringify(filter.label)}`,
+        );
+      if (
+        limit !== undefined &&
+        filter.since === undefined &&
+        filter.sort === undefined &&
+        filter.direction === 'desc' &&
+        filter.maxPages === undefined
+      ) {
+        const listed = json<RestIssue[]>(run, 'gh', [
+          'issue',
+          'list',
+          '--repo',
+          repo,
+          ...(filter.label !== undefined ? ['--label', filter.label] : []),
+          '--state',
+          state,
+          '--limit',
+          String(limit),
+          '--json',
+          'number,title,body,labels,state',
+        ]);
+        if (!Array.isArray(listed))
+          throw new Error('issue list returned invalid payload');
+        const byNumber = new Map<number, Task>();
+        for (const item of listed) {
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            item.pull_request !== undefined ||
+            !Number.isSafeInteger(item.number) ||
+            item.number < 1
+          )
+            continue;
+          rememberDbId(item);
+          byNumber.set(
+            item.number,
+            toTask(item, repoUrl, state === 'closed' ? 'closed' : 'open'),
+          );
+          if (byNumber.size >= limit) return [...byNumber.values()];
+        }
+        return [...byNumber.values()];
+      }
       const byNumber = new Map<number, Task>();
       for (let page = 1; page <= maxPages; page += 1) {
         const params = [
@@ -890,6 +948,32 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       const parsed: unknown = JSON.parse(response.stdout);
       if (!Array.isArray(parsed)) throw new Error('invalid issue comments');
       return parseComments(parsed);
+    },
+
+    commentBodies(id: string): string[] {
+      assertIssueId(id);
+      const result = run('gh', [
+        'api',
+        `repos/${repo}/issues/${id}/comments?per_page=100`,
+        '--paginate',
+        '--jq',
+        '.[].body | @json',
+      ]);
+      if (result.code !== 0) throw new Error('issue comments unavailable');
+      const bodies: string[] = [];
+      for (const line of result.stdout.split('\n')) {
+        if (!line.trim()) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          throw new Error('invalid issue comments');
+        }
+        if (typeof parsed !== 'string')
+          throw new Error('invalid issue comments');
+        bodies.push(parsed);
+      }
+      return bodies;
     },
 
     getComment(commentId: string): TaskComment | undefined {

@@ -3391,7 +3391,6 @@ describe('GitHub evidence', () => {
               if (args.includes('POST') || args.includes('PATCH'))
                 return ok({ number: 91 });
               const path = args[1] ?? '';
-              if (path.includes('/issues?')) return ok([]);
               if (path.includes('event=workflow_dispatch'))
                 return ok({
                   workflow_runs: [...runs.values()]
@@ -4478,18 +4477,12 @@ describe('GitHub evidence', () => {
       new Date(start),
     );
     expect(source.openIssues()).toEqual([]);
-    const call = calls.find((one) =>
-      one.some((arg) => arg.includes('labels=type%3A%20flaky')),
-    );
-    expect(call).toBeDefined();
-    expect(call?.some((arg) => arg.includes('direction=desc'))).toBe(true);
+    const call = calls.find((one) => one.includes('type: flaky'))!;
+    expect(call[call.indexOf('--label') + 1]).toBe('type: flaky');
     expect(source.findStanding()).toBeNull();
-    const standingCall = calls.find((one) =>
-      one.some((arg) => arg.includes('state=all&labels=main-red')),
-    );
-    expect(standingCall?.some((arg) => arg.includes('direction=desc'))).toBe(
-      true,
-    );
+    const standingCall = calls.find((one) => one.includes('main-red'))!;
+    expect(standingCall[standingCall.indexOf('--state') + 1]).toBe('all');
+    expect(standingCall[standingCall.indexOf('--limit') + 1]).toBe('100');
   });
 
   test('a run that failed only on the Actions budget or artifact quota says nothing of main (issue 4952)', () => {
@@ -5010,7 +5003,7 @@ else if (path.includes('/jobs?')) out({ total_count: 1, jobs: [{ id: 70, name: '
 else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []');
 else if (path.includes('/artifacts?')) out({ artifacts: [{ name: 'full-run-test-report', expired: false, size_in_bytes: 300 }] });
 else if (args[0] === 'run') require('node:fs').writeFileSync(args[args.indexOf('-D') + 1] + '/full-run-tests.json', JSON.stringify({ tests: ${JSON.stringify(six.map((test) => ({ ...test, outcome: 'failed' })))} }));
-else if (args[0] === 'issue' || path.includes('/issues?')) out([]);
+else if (args[0] === 'issue') out([]);
 else if (args.includes('POST') || args.includes('PATCH') || args.includes('-X')) out({ number: 31 });
 else process.exit(1);
 `;
@@ -5114,7 +5107,7 @@ else if (path.includes('runs/9/jobs?')) out({ total_count: 1, jobs: [{ id: 90, n
 else if (path.endsWith('jobs/90/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS ' + JSON.stringify([${JSON.stringify(reportedOf(boards))}]));
 else if (path.endsWith('/logs')) out('2026-12-16T01:00:00Z MAIN_SAFETY_SPECS []');
 else if (path.includes('/artifacts?')) out({ artifacts: [] });
-else if (args[0] === 'issue' || path.includes('/issues?')) out([]);
+else if (args[0] === 'issue') out([]);
 else if (args.includes('POST') || args.includes('PATCH') || args.includes('-X')) out({ number: 31 });
 else process.exit(1);
 `;

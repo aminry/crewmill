@@ -244,6 +244,11 @@ export function guardedTaskStore(
       return inner.comments(id, filter);
     },
 
+    commentBodies(id) {
+      assertTaskId(id);
+      return inner.commentBodies(id);
+    },
+
     getComment(commentId) {
       if (!isSafeTaskId(commentId)) return undefined;
       return inner.getComment(commentId);

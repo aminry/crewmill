@@ -196,7 +196,12 @@ function classify(
   if (!actionable) return 'unclassified';
   if (tests.size) {
     const issues: FlakyIssue[] = taskStore(run, { repo: PRODUCT.repo })
-      .list({ state: 'open', label: PRODUCT.labels.flaky, limit: 101 })
+      .list({
+        state: 'open',
+        label: PRODUCT.labels.flaky,
+        direction: 'desc',
+        limit: 101,
+      })
       .map((task) => ({
         number: Number(task.id),
         title: task.title,

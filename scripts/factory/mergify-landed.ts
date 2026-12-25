@@ -758,8 +758,8 @@ function closeFixed(
   let said: boolean;
   try {
     said = store
-      .comments(id, { all: true })
-      .some(({ body }) => body.includes(fixedMarker(member)));
+      .commentBodies(id)
+      .some((body) => body.includes(fixedMarker(member)));
   } catch {
     return 'failed';
   }
