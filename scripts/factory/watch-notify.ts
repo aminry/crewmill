@@ -1,6 +1,7 @@
 // The launchd watch routes each alert by kind to its owner, the review seat,
 // the desk or the local log. Messages carry fixed words and validated IDs.
 import { priorityLabelled } from './priority-labels.ts';
+import { startDecision } from './start-causes.ts';
 import {
   OPS_HOOKS,
   PRODUCT,
@@ -429,14 +430,19 @@ function addressees(
           }
         : kind === INCIDENT_KIND
           ? { role: 'lead', hint: OWNER_STEP }
-          : kind === 'issue-no-seat'
+          : kind === 'issue-never-starts'
             ? {
                 role: 'lead',
-                hint: / capability /.test(line)
-                  ? 'no builder slot has a capability it needs: change its needs label or close it'
-                  : 'no builder can start it: relabel it with a builder role or close it',
+                hint: `dispatch never starts it: ${startDecision(line.split(' ')[3] ?? '')}`,
               }
-            : { role: 'lead' },
+            : kind === 'issue-no-seat'
+              ? {
+                  role: 'lead',
+                  hint: / capability /.test(line)
+                    ? 'no builder slot has a capability it needs: change its needs label or close it'
+                    : 'no builder can start it: relabel it with a builder role or close it',
+                }
+              : { role: 'lead' },
     ];
   if (to === 'reviewer') {
     const reviewer =
