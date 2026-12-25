@@ -9,9 +9,15 @@
 export type FixCause = 'g5' | 'g6' | 'self-check';
 export const FIX_CAUSES: readonly FixCause[] = ['g5', 'g6', 'self-check'];
 
-/** Why a fix went to the lead rather than a seat. */
+/**
+ * Why a fix went to the lead rather than a seat. `no-room` is the one that
+ * does not end the routing: a free seat the task runner could not start yet
+ * (a session cap, a hold on fresh starts), so later passes hand the fix over
+ * once one can start.
+ */
 export const LEAD_REASONS = [
   'no-seat',
+  'no-room',
   'not-taken',
   'missed',
   'refused',
