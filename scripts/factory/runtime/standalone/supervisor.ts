@@ -1,0 +1,488 @@
+// The standalone runtime's supervisor (docs/plans/easy-setup-and-runtimes.md,
+// "Supervisor" and "Turns"): one long-running process (the `agents` launchd
+// agent) that runs each session as a series of turns.
+//
+// - A turn is one provider CLI process that resumes the provider's session
+//   with the messages waiting in the inbox. It runs in its own process group
+//   (a new session, `detached`), with its prompt on standard input and its
+//   output going straight to files in the turn's folder, so it needs nothing
+//   from the supervisor while it runs.
+// - A session runs one turn at a time, and the installation runs at most the
+//   roles file's `maxTurns` at once.
+// - A turn that passes its role's time limit, or that an `interrupt` message
+//   is waiting behind, gets SIGTERM on its whole group, then SIGKILL after a
+//   grace period. The interrupt message goes in the next turn.
+// - Everything the supervisor knows is in the session records: a supervisor
+//   that restarts finds each running turn by its pid (checked against its
+//   command line, so a reused pid is never taken for it), waits for it, and
+//   reads its output when it ends. A turn that died with the Mac hands its
+//   messages back to the inbox once.
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, openSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { takeLock } from '../../lock.ts';
+import { realRunner, type Runner } from '../../runner.ts';
+import { settleArchivedWorkspace } from './archive.ts';
+import { claudeAdapter, type ProviderAdapter } from './claude.ts';
+import {
+  mcpConfigText,
+  readRolesFile,
+  roleConfig,
+  type RolesFile,
+} from './roles.ts';
+import {
+  createSessionStore,
+  writeWhole,
+  type ActiveTurn,
+  type InboxMessage,
+  type SessionRecord,
+  type SessionStore,
+  type TurnOutcome,
+} from './store.ts';
+import { createWorkspaceStore, type WorkspaceStore } from './workspaces.ts';
+
+/** How long a stopped turn's group gets between SIGTERM and SIGKILL. */
+export const STOP_GRACE_MS = 10_000;
+
+/** The note a turn's prompt starts with when it carries messages a lost turn handed back. */
+export const REDELIVERY_NOTE =
+  'The previous turn ended before it finished (the supervisor or the machine stopped), so the messages below may repeat ones you already saw.';
+
+export interface SupervisorOptions {
+  home: string;
+  /** The environment turns start from; the session's own variables go on top. */
+  env?: NodeJS.ProcessEnv;
+  adapters?: Record<string, ProviderAdapter>;
+  /** The executable each adapter runs (tests run a stand-in). */
+  command?: (adapter: ProviderAdapter) => string;
+  now?: () => Date;
+  stopGraceMs?: number;
+  /** A process's full command line, or '' when it has none. */
+  processCommand?: (pid: number) => string;
+  /** Where the supervisor's own lines go. */
+  say?: (line: string) => void;
+  /** Runs git for archived sessions' worktrees. */
+  run?: Runner;
+}
+
+/** A process's full command line as `ps` prints it, or '' when it is gone. */
+export function processCommand(pid: number): string {
+  try {
+    return execFileSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Signal a turn's process group; false when nothing in it can take one. macOS
+ * answers EPERM for a group whose only member is an exited CLI not yet reaped.
+ */
+export function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH' || code === 'EPERM') return false;
+    throw error;
+  }
+}
+
+function exists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** One turn's prompt from the messages it took, in delivery order. */
+export function turnPrompt(messages: readonly InboxMessage[]): string {
+  const texts = messages.map((message) => message.text);
+  const body = texts.join('\n\n---\n\n');
+  return messages.some((message) => (message.redelivered ?? 0) > 0)
+    ? `${REDELIVERY_NOTE}\n\n${body}`
+    : body;
+}
+
+const tail = (text: string, lines = 5) =>
+  text.trim().split('\n').slice(-lines).join('\n');
+
+function readText(path: string): string {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
+export class Supervisor {
+  readonly store: SessionStore;
+  private readonly workspaces: WorkspaceStore;
+  private readonly home: string;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly adapters: Record<string, ProviderAdapter>;
+  private readonly command: (adapter: ProviderAdapter) => string;
+  private readonly now: () => Date;
+  private readonly stopGraceMs: number;
+  private readonly processCommand: (pid: number) => string;
+  private readonly say: (line: string) => void;
+  /**
+   * The turn pids this supervisor has seen alive as their CLI. Only these
+   * groups get a signal when their CLI has ended: a pid seen only in a record
+   * may belong to another process by now.
+   */
+  private readonly seen = new Set<number>();
+  /** The roles file's last error, so it is said once. */
+  private rolesError: string | undefined;
+
+  constructor(options: SupervisorOptions) {
+    this.home = options.home;
+    this.env = options.env ?? process.env;
+    this.now = options.now ?? (() => new Date());
+    this.store = createSessionStore({
+      home: options.home,
+      env: this.env,
+      now: this.now,
+    });
+    this.workspaces = createWorkspaceStore({
+      home: options.home,
+      run: options.run ?? realRunner,
+      env: this.env,
+      now: this.now,
+    });
+    this.adapters = options.adapters ?? { claude: claudeAdapter };
+    this.command = options.command ?? ((adapter) => adapter.command);
+    this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
+    this.processCommand = options.processCommand ?? processCommand;
+    this.say = options.say ?? ((line) => console.log(line));
+  }
+
+  /** One pass over every session: end, stop and start turns as their state says. */
+  tick(): void {
+    let roles: RolesFile | Error;
+    try {
+      roles = readRolesFile(this.home);
+    } catch (error) {
+      roles = error as Error;
+    }
+    const ids = this.store.ids();
+    const records = new Map<string, SessionRecord>();
+    for (const id of ids) {
+      try {
+        let record = this.store.read(id);
+        if (record.turn) record = this.watchTurn(record);
+        records.set(id, record);
+      } catch (error) {
+        this.say(`session ${id}: ${(error as Error).message}`);
+      }
+    }
+    if (roles instanceof Error) {
+      // Said once, not every tick, until the file changes or is fixed.
+      if (roles.message !== this.rolesError)
+        this.say(
+          `no turn starts until the roles file is fixed: ${roles.message}`,
+        );
+      this.rolesError = roles.message;
+      return;
+    }
+    this.rolesError = undefined;
+    let running = [...records.values()].filter((record) => record.turn).length;
+    for (const record of records.values()) {
+      if (record.turn || record.status === 'archived') continue;
+      if (running >= roles.maxTurns) break;
+      try {
+        if (!this.store.inbox(record.id).length) continue;
+        if (this.startTurn(record, roles)) running++;
+      } catch (error) {
+        this.say(`session ${record.id}: ${(error as Error).message}`);
+      }
+    }
+  }
+
+  /**
+   * Run until `signal` aborts, a tick every `intervalMs`. Holds the
+   * supervisor lock, so one supervisor runs per home. Turns keep running when
+   * it stops; the next supervisor picks them up.
+   */
+  async run(
+    options: {
+      intervalMs?: number;
+      signal?: AbortSignal;
+      stopWhen?: () => boolean;
+    } = {},
+  ): Promise<void> {
+    const release = takeLock(join(this.store.root, '.supervisor.lock'), {
+      timeoutMs: 15_000,
+    });
+    try {
+      while (!options.signal?.aborted && !options.stopWhen?.()) {
+        try {
+          this.tick();
+        } catch (error) {
+          this.say(`tick failed: ${(error as Error).message}`);
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, options.intervalMs ?? 1000);
+          options.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** Whether the turn's CLI still runs: its pid is alive and is still that CLI. */
+  private leaderAlive(record: SessionRecord, turn: ActiveTurn): boolean {
+    if (!exists(turn.pid)) return false;
+    return this.processCommand(turn.pid).includes(record.provider.sessionId);
+  }
+
+  private stopTurn(
+    record: SessionRecord,
+    why: NonNullable<ActiveTurn['stopping']>['why'],
+  ): SessionRecord {
+    const turn = record.turn!;
+    signalGroup(turn.pid, 'SIGTERM');
+    this.store.log(
+      record.id,
+      `turn ${turn.n}: ${why}, SIGTERM to its process group`,
+    );
+    return this.store.update(record.id, (current) =>
+      current.turn?.n === turn.n
+        ? {
+            ...current,
+            turn: {
+              ...current.turn,
+              stopping: { at: this.now().toISOString(), why },
+            },
+          }
+        : current,
+    );
+  }
+
+  /** Check a running turn: end it when its CLI is gone, stop it when it must stop. */
+  private watchTurn(record: SessionRecord): SessionRecord {
+    const turn = record.turn!;
+    if (!this.leaderAlive(record, turn)) return this.endTurn(record);
+    this.seen.add(turn.pid);
+    const now = this.now().getTime();
+    if (turn.stopping) {
+      if (now - Date.parse(turn.stopping.at) >= this.stopGraceMs) {
+        signalGroup(turn.pid, 'SIGKILL');
+        this.store.log(
+          record.id,
+          `turn ${turn.n}: SIGKILL to its process group`,
+        );
+      }
+      return record;
+    }
+    if (record.status === 'archived') return this.stopTurn(record, 'archived');
+    if (now >= Date.parse(turn.deadline))
+      return this.stopTurn(record, 'timed-out');
+    if (
+      this.store
+        .inbox(record.id)
+        .some(({ message }) => message.behavior === 'interrupt')
+    )
+      return this.stopTurn(record, 'interrupted');
+    return record;
+  }
+
+  /** A turn's CLI has ended: read its output, settle the record, hand back what a lost turn took. */
+  private endTurn(record: SessionRecord): SessionRecord {
+    const turn = record.turn!;
+    // Whatever the CLI started and left behind goes with it, when this
+    // supervisor saw the CLI itself (so the group is still the turn's).
+    if (this.seen.delete(turn.pid)) signalGroup(turn.pid, 'SIGKILL');
+    const folder = this.store.turnPath(record.id, turn.n);
+    const adapter = this.adapters[record.entry.provider];
+    const reading = adapter?.readOutput(
+      readText(join(folder, 'output.jsonl')),
+    ) ?? {
+      sawInit: false,
+      texts: [],
+    };
+    const stderr = tail(readText(join(folder, 'stderr.log')));
+    const result = reading.result;
+    let outcome: TurnOutcome;
+    if (turn.stopping)
+      outcome = turn.stopping.why === 'timed-out' ? 'timed-out' : 'interrupted';
+    else if (result) outcome = result.isError ? 'failed' : 'completed';
+    else outcome = 'lost';
+    const costUsd = result?.costUsd ?? 0;
+
+    let error: string | undefined;
+    let handedBack = 0;
+    if (outcome === 'failed')
+      error =
+        [...(result?.errors ?? []), result?.text ?? '']
+          .filter(Boolean)
+          .join('; ') ||
+        stderr ||
+        `the CLI reported an error (${result?.subtype ?? 'no detail'})`;
+    else if (outcome === 'timed-out')
+      error = `turn ${turn.n} passed its time limit (deadline ${turn.deadline})`;
+    else if (outcome === 'lost') {
+      const messages = this.store.turnMessages(record.id, turn.n);
+      const again = messages.filter(
+        (message) => (message.redelivered ?? 0) < 1,
+      );
+      for (const message of again) {
+        this.store.enqueue(record.id, message.text, message.behavior, {
+          redelivered: (message.redelivered ?? 0) + 1,
+        });
+        handedBack++;
+      }
+      if (handedBack < messages.length || !messages.length)
+        error = `turn ${turn.n} ended without a result${stderr ? `: ${stderr}` : ''}`;
+    }
+
+    for (const text of reading.texts)
+      this.store.log(record.id, `assistant: ${text}`);
+    this.store.log(
+      record.id,
+      `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${error ? `: ${error}` : ''}`,
+    );
+    const endedAt = this.now().toISOString();
+    const ended = this.store.update(record.id, (current) => {
+      if (current.turn?.n !== turn.n) return current;
+      const rest = { ...current };
+      delete rest.turn;
+      const failed = outcome === 'failed' || outcome === 'timed-out' || !!error;
+      return {
+        ...rest,
+        provider: {
+          sessionId: current.provider.sessionId,
+          started: current.provider.started || reading.sawInit,
+        },
+        costUsd: current.costUsd + costUsd,
+        lastTurn: {
+          n: turn.n,
+          outcome,
+          endedAt,
+          costUsd,
+          ...(error ? { error } : {}),
+        },
+        lastActivityAt: endedAt,
+        ...(current.status === 'archived'
+          ? {}
+          : failed
+            ? { status: 'failed' as const, reason: error }
+            : { status: 'idle' as const, reason: undefined }),
+      };
+    });
+    if (ended.status === 'archived')
+      settleArchivedWorkspace(this.store, this.workspaces, record.id);
+    return ended;
+  }
+
+  /** Start the session's next turn with every waiting message; false when none started. */
+  private startTurn(record: SessionRecord, roles: RolesFile): boolean {
+    const adapter = this.adapters[record.entry.provider];
+    if (!adapter) {
+      if (record.status !== 'failed')
+        this.store.update(record.id, (current) => ({
+          ...current,
+          status: 'failed',
+          reason: `no standalone adapter runs provider ${record.entry.provider}`,
+        }));
+      return false;
+    }
+    const n = record.turns + 1;
+    const messages = this.store.claim(record.id, n);
+    if (!messages.length) return false;
+    const role = roleConfig(roles, record.role);
+    const folder = this.store.turnPath(record.id, n);
+    const mcpConfigPath = this.store.mcpConfigPath(record.id);
+    writeWhole(mcpConfigPath, mcpConfigText(role));
+    const prompt = turnPrompt(messages);
+    writeWhole(join(folder, 'prompt.txt'), prompt);
+    const args = adapter.turnArgs({
+      providerSessionId: record.provider.sessionId,
+      resume: record.provider.started,
+      entry: record.entry,
+      ...(record.title ? { title: record.title } : {}),
+      mcpConfigPath,
+      role,
+    });
+    const input = openSync(join(folder, 'prompt.txt'), 'r');
+    const output = openSync(join(folder, 'output.jsonl'), 'a', 0o600);
+    const errors = openSync(join(folder, 'stderr.log'), 'a', 0o600);
+    let pid: number | undefined;
+    let spawnError = '';
+    try {
+      const child = spawn(this.command(adapter), args, {
+        cwd: record.cwd,
+        env: adapter.turnEnv(this.env, {
+          ...record.env,
+          CREWMILL_RUNTIME: 'standalone',
+          CREWMILL_SESSION_ID: record.id,
+        }),
+        detached: true,
+        stdio: [input, output, errors],
+      });
+      child.on('error', () => {});
+      child.unref();
+      pid = child.pid;
+    } catch (error) {
+      spawnError = (error as Error).message;
+    } finally {
+      closeSync(input);
+      closeSync(output);
+      closeSync(errors);
+    }
+    const startedAt = this.now();
+    if (!pid) {
+      const reason = `turn ${n} could not start ${this.command(adapter)} in ${record.cwd}${spawnError ? `: ${spawnError}` : ''}`;
+      this.store.log(record.id, reason);
+      this.store.update(record.id, (current) => ({
+        ...current,
+        turns: n,
+        status: current.status === 'archived' ? 'archived' : 'failed',
+        reason,
+        lastTurn: {
+          n,
+          outcome: 'failed',
+          endedAt: startedAt.toISOString(),
+          costUsd: 0,
+          error: reason,
+        },
+      }));
+      return false;
+    }
+    this.seen.add(pid);
+    for (const message of messages)
+      this.store.log(record.id, `${message.behavior}: ${message.text}`);
+    this.store.log(record.id, `turn ${n} started (pid ${pid})`);
+    this.store.update(record.id, (current) => ({
+      ...current,
+      turns: n,
+      status: current.status === 'archived' ? 'archived' : 'running',
+      reason: undefined,
+      turn: {
+        n,
+        pid,
+        startedAt: startedAt.toISOString(),
+        deadline: new Date(
+          startedAt.getTime() + role.turnMinutes * 60_000,
+        ).toISOString(),
+      },
+      lastActivityAt: startedAt.toISOString(),
+    }));
+    return true;
+  }
+}

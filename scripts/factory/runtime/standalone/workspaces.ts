@@ -1,0 +1,236 @@
+// The standalone runtime's workspaces (docs/plans/easy-setup-and-runtimes.md,
+// "Workspaces"): a local folder, or a worktree the runtime adds with
+// `git worktree add` on a new branch in `<home>/worktrees/`. Archiving removes
+// a worktree with `git worktree remove` only when it is clean, never with
+// `--force`, and keeps a dirty one with the reason, so no uncommitted work is
+// lost. A workspace record is `<home>/workspaces/<id>.json`.
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { refuseRealFactoryHome } from '../../log.ts';
+import type { Runner } from '../../runner.ts';
+import {
+  RuntimeError,
+  type RuntimeWorkspace,
+  type WorkspaceSpec,
+} from '../runtime.ts';
+import { writeWhole } from './store.ts';
+
+export interface WorkspaceRecord {
+  version: 1;
+  id: string;
+  isolation: 'local' | 'worktree';
+  cwd: string;
+  /** The repository a worktree was added from. */
+  repository?: string;
+  branch?: string;
+  base?: string;
+  title?: string;
+  createdAt: string;
+  archivedAt?: string;
+  /** Why archiving kept the worktree. */
+  kept?: { at: string; reason: string };
+}
+
+export interface ArchiveOutcome {
+  removed: boolean;
+  /** Why the worktree was kept, when it was. */
+  reason?: string;
+}
+
+const WORKSPACE_ID = /^ws-[0-9a-f]{12}$/;
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const fail = (message: string): never => {
+  throw new RuntimeError(message, { reason: 'invalid-shape' });
+};
+
+/** A folder name for a worktree: the branch, made safe, and a short unique suffix. */
+export function worktreeFolderName(branch: string, id: string): string {
+  const safe = branch
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '')
+    .slice(0, 60);
+  return `${safe || 'worktree'}-${id.slice(3, 9)}`;
+}
+
+export interface WorkspaceStoreOptions {
+  home: string;
+  run: Runner;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+}
+
+export type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
+
+export function createWorkspaceStore(options: WorkspaceStoreOptions) {
+  const { home, run } = options;
+  const now = options.now ?? (() => new Date());
+  const records = join(home, 'workspaces');
+  const worktrees = join(home, 'worktrees');
+  refuseRealFactoryHome(records, options.env ?? process.env);
+  const recordPath = (id: string) => {
+    if (!WORKSPACE_ID.test(id))
+      fail(`not a standalone workspace ID: ${JSON.stringify(id)}`);
+    return join(records, `${id}.json`);
+  };
+
+  const git = (cwd: string, args: string[]) => {
+    const result = run('git', ['-C', cwd, ...args], { timeoutMs: 120_000 });
+    if (result.code !== 0)
+      throw new RuntimeError(
+        `git ${args[0]} failed: ${(result.stderr || result.stdout).trim()}`,
+        {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+        },
+      );
+    return result.stdout;
+  };
+
+  const save = (record: WorkspaceRecord) => {
+    mkdirSync(records, { recursive: true, mode: 0o700 });
+    chmodSync(records, 0o700);
+    writeWhole(recordPath(record.id), `${JSON.stringify(record, null, 2)}\n`);
+    return record;
+  };
+
+  const view = (record: WorkspaceRecord): RuntimeWorkspace => ({
+    id: record.id,
+    cwd: record.cwd,
+    isolation: record.isolation,
+    ...(record.title ? { name: record.title } : {}),
+  });
+
+  const store = {
+    read(id: string): WorkspaceRecord {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(readFileSync(recordPath(id), 'utf8'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+          return fail(`no standalone workspace ${id}`);
+        throw new RuntimeError(`workspace record ${id} is unreadable`, {
+          reason: 'invalid-json',
+        });
+      }
+      if (
+        !isObject(raw) ||
+        raw.version !== 1 ||
+        raw.id !== id ||
+        typeof raw.cwd !== 'string' ||
+        (raw.isolation !== 'local' && raw.isolation !== 'worktree')
+      )
+        fail(`workspace record ${id} is not a readable record`);
+      return raw as unknown as WorkspaceRecord;
+    },
+
+    create(spec: WorkspaceSpec): WorkspaceRecord {
+      if (!spec.path || !isAbsolute(spec.path))
+        fail('a workspace needs an absolute path');
+      const path = spec.path!;
+      if (!existsSync(path) || !statSync(path).isDirectory())
+        fail(`${path} is not a folder`);
+      const id = `ws-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+      const title =
+        spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
+      if (spec.isolation === 'local')
+        return save({
+          version: 1,
+          id,
+          isolation: 'local',
+          cwd: realpathSync(path),
+          ...(title ? { title } : {}),
+          createdAt: now().toISOString(),
+        });
+      if (spec.isolation !== 'worktree')
+        fail(`unknown workspace isolation ${JSON.stringify(spec.isolation)}`);
+      const branch = spec.branch ?? '';
+      if (!branch || branch.startsWith('-'))
+        fail('a worktree workspace needs a new branch name');
+      git(path, ['check-ref-format', '--branch', branch]);
+      const base = spec.base ?? 'HEAD';
+      if (base.startsWith('-')) fail(`invalid base ${JSON.stringify(base)}`);
+      const repository = git(path, ['rev-parse', '--show-toplevel']).trim();
+      mkdirSync(worktrees, { recursive: true, mode: 0o700 });
+      const cwd = join(worktrees, worktreeFolderName(branch, id));
+      // A new branch from the base; git refuses a branch name already taken.
+      git(repository, ['worktree', 'add', '-b', branch, '--', cwd, base]);
+      return save({
+        version: 1,
+        id,
+        isolation: 'worktree',
+        cwd: realpathSync(cwd),
+        repository,
+        branch,
+        base,
+        ...(title ? { title } : {}),
+        createdAt: now().toISOString(),
+      });
+    },
+
+    list(): WorkspaceRecord[] {
+      let names: string[];
+      try {
+        names = readdirSync(records);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      }
+      return names
+        .filter((name) => /^ws-[0-9a-f]{12}\.json$/.test(name))
+        .map((name) => store.read(name.slice(0, -'.json'.length)))
+        .filter((record) => !record.archivedAt)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    },
+
+    view,
+
+    /**
+     * Archive a workspace. A worktree goes with `git worktree remove` when
+     * `git status` shows nothing to commit; a dirty one stays, and the reason
+     * is recorded and returned. A local folder is never removed.
+     */
+    archive(id: string): ArchiveOutcome {
+      const record = store.read(id);
+      if (record.archivedAt)
+        return { removed: record.isolation === 'worktree' };
+      if (record.isolation === 'local') {
+        save({ ...record, archivedAt: now().toISOString() });
+        return { removed: false };
+      }
+      if (!existsSync(record.cwd)) {
+        // Already gone (removed by hand): let git forget it, then record the archive.
+        git(record.repository!, ['worktree', 'prune']);
+        save({ ...record, archivedAt: now().toISOString() });
+        return { removed: true };
+      }
+      const status = git(record.cwd, [
+        'status',
+        '--porcelain=v1',
+        '--untracked-files=all',
+      ]);
+      const changed = status.split('\n').filter((line) => line.trim()).length;
+      if (changed) {
+        const reason = `the worktree ${record.cwd} has ${changed} uncommitted ${changed === 1 ? 'change' : 'changes'}; commit or discard them, then archive again`;
+        save({ ...record, kept: { at: now().toISOString(), reason } });
+        return { removed: false, reason };
+      }
+      git(record.repository!, ['worktree', 'remove', '--', record.cwd]);
+      save({ ...record, archivedAt: now().toISOString() });
+      return { removed: true };
+    },
+  };
+  return store;
+}
