@@ -4,7 +4,7 @@
 // is available to the repository; the base's rules and the ruleset setup
 // edits; the workflows whose checks a landing needs; Mergify's configuration
 // and whether it has reported a check; and the step's own pull requests.
-import { productLandingQueue } from '../../project-defaults.ts';
+import { DEFAULT_GITHUB_QUEUE_PREFIX } from '../../project-defaults.ts';
 import type { LandingQueue, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
 import { createGitHubEngine } from '../../merge-queue/github.ts';
@@ -38,6 +38,7 @@ import {
   suggestEngine,
   TEST_MARKER_PATH,
   withLandingQueue,
+  engineInUse,
   workflowEvents,
   type Activity,
   type EngineKind,
@@ -705,7 +706,7 @@ export function queueSettings(
   if (engine === 'github')
     return {
       engine: 'github',
-      branchPrefix: 'gh-readonly-queue/',
+      branchPrefix: DEFAULT_GITHUB_QUEUE_PREFIX,
       freezeVariable: FREEZE_VARIABLE,
     };
   return {
@@ -766,7 +767,7 @@ export function inspectMergeQueue(
       mergify: withLandingQueue(file.text, 'mergify', config),
     },
   };
-  const engine = productLandingQueue(config);
+  const engine = engineInUse(config);
   if (engine.engine === 'mergify') {
     facts.mergify.variable = engine.variable;
     facts.mergify.value = engine.value;
@@ -1076,7 +1077,7 @@ export function inspectMergeQueue(
 
   // The question's suggestion: a queue already on stays, else the last 14 days say.
   facts.suggestion =
-    queue.mode === 'on' && queue.engine.engine !== 'none' && queue.explicit
+    queue.mode === 'on' && queue.engine.engine !== 'none'
       ? {
           engine: queue.engine.engine,
           reason: `${queue.engine.engine === 'github' ? "GitHub's merge queue" : 'Mergify'} already lands this repository's pull requests; switching freezes and drains its queue first`,

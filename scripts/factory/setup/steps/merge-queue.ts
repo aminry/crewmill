@@ -22,6 +22,7 @@
 // one apply; the merge job then lands directly until the new engine is set up.
 // Every change goes through a pull request or the API as a previewed record,
 // and a run plans nothing once the step's outcome is in place.
+import { DEFAULT_GITHUB_QUEUE_PREFIX } from '../../project-defaults.ts';
 import type { LandingQueue } from '../../project-types.ts';
 import { createGitHubEngine } from '../../merge-queue/github.ts';
 import { checkProjectText, PROJECT_FILE_PATH } from '../github-read.ts';
@@ -68,6 +69,10 @@ const ENGINE_LABELS: Record<EngineKind, string> = {
   github: "GitHub's merge queue: no outside app or account",
   mergify: 'Mergify: an outside app, with batching, priorities and partitions',
 };
+
+/** An engine's queue, as a sentence names it. */
+const queueName = (engine: EngineKind) =>
+  engine === 'github' ? "GitHub's merge queue" : "Mergify's queue";
 
 const engineName = (engine: EngineKind) =>
   engine === 'none'
@@ -312,9 +317,9 @@ export function switchBlocked(
   if (queue.mode === 'unreadable')
     return `whether ${engineName(current)} is on is unreadable (${queue.modeError})`;
   if (queue.queued === null)
-    return `${engineName(current)}'s queue is unreadable (${queue.queueError})`;
+    return `${queueName(current)} is unreadable (${queue.queueError})`;
   if (!queue.freeze && queue.queued > 0)
-    return `${queue.queued} pull requests are in ${engineName(current)}'s queue, and with no freezeVariable in landing.queue the factory cannot stop admitting while it empties: wait for it to empty`;
+    return `${queue.queued} pull requests are in ${queueName(current)}, and with no freezeVariable in landing.queue the factory cannot stop admitting while it empties: wait for it to empty`;
   if (current === 'github' && !facts.rules.withoutQueue)
     return `the merge queue rule is in a ruleset ${facts.repository!.repo} does not own (${facts.rules.mergeQueue?.rulesetId ?? 'unknown'}): take it out there`;
   return null;
@@ -414,7 +419,7 @@ export function createMergeQueueStep(
     const current = queue.engine.engine;
     if (chosen !== current && current !== 'none' && queue.mode === 'on') {
       const unfreeze = queue.freeze
-        ? freezing(queue.freeze, `while ${engineName(current)}'s queue empties`)
+        ? freezing(queue.freeze, `while ${queueName(current)} empties`)
         : null;
       script.waits.set(changes.length, {
         kind: 'drain',
@@ -671,7 +676,10 @@ export function createMergeQueueStep(
             const status = createGitHubEngine({
               repo: wait.repo,
               base: wait.base,
-              config: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
+              config: {
+                engine: 'github',
+                branchPrefix: DEFAULT_GITHUB_QUEUE_PREFIX,
+              },
               requiredChecks: [],
               run: context.run,
             }).status(

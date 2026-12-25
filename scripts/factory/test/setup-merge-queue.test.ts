@@ -50,6 +50,50 @@ const STARTER = starterProjectFile({
   checks: [CHECK],
 });
 
+/**
+ * A project file whose own merge job runs Mergify from a deprecated
+ * `factory.mergeQueue`, with the factory block the schema asks for beside it.
+ */
+const FACTORY_MERGIFY =
+  STARTER.replace(/landing:\n(?: .*\n)+/, '') +
+  String.raw`factory:
+  repo: acme/shop
+  label: Shop
+  base: main
+  reviewerLogin: acme-owner
+  reviewers:
+    g5:
+      name: G5
+      header:
+        source: '^### G5 review of #(?<number>\d+) at (?<sha>[0-9a-f]{40})'
+        flags: ''
+      verdict:
+        approves:
+          source: '^APPROVE$'
+          flags: ''
+        word:
+          source: '\*\*(APPROVE|CHANGES)'
+          flags: ''
+    g6:
+      name: G6
+      header:
+        source: '^g6-approved (?<sha>[0-9a-f]{40})\b'
+        flags: ''
+  requiredChecks:
+    - name: CI result
+      app:
+        id: 15368
+        slug: github-actions
+  mergeMethod: squash
+  holdLabel: hold
+  mergeQueue:
+    bot: mergify[bot]
+    branchPrefix: mergify/merge-queue/
+    variable: FACTORY_MERGE_QUEUE
+    value: mergify
+    freezeVariable: FACTORY_MERGE_QUEUE_FREEZE
+`;
+
 const WORKFLOW = [
   'name: CI',
   '# Runs on every pull request.',
@@ -116,6 +160,8 @@ interface MockOptions {
   variables?: Record<string, string>;
   /** Pull requests in Mergify's queue (open, labelled queued). */
   mergifyQueued?: number;
+  /** Pull requests in GitHub's merge queue. */
+  githubQueued?: number;
   /** Polls until the queued ones have landed. */
   drainAfterPolls?: number;
   /** Mergify reports a Summary check on new pull requests. */
@@ -215,6 +261,20 @@ function mockGitHub(options: MockOptions = {}) {
         : []),
     ]);
   }
+  for (let i = 0; i < (options.githubQueued ?? 0); i++)
+    pulls.push({
+      number: 300 + i,
+      branch: `in-queue-${i}`,
+      head: commit(new Map(commits.get(main)!)),
+      state: 'open',
+      merged: false,
+      mergedAt: null,
+      createdAt: NOW - DAY,
+      mergeCommit: null,
+      queued: true,
+      byQueue: false,
+      labels: [],
+    });
   for (let i = 0; i < (options.mergifyQueued ?? 0); i++)
     pulls.push({
       number: 200 + i,
@@ -268,8 +328,9 @@ function mockGitHub(options: MockOptions = {}) {
     polls++;
     if (polls >= (options.drainAfterPolls ?? 1))
       for (const pull of pulls)
-        if (pull.labels.includes('queued')) {
+        if (pull.labels.includes('queued') || pull.queued) {
           pull.labels = [];
+          pull.queued = false;
           pull.state = 'closed';
         }
   };
@@ -921,6 +982,40 @@ describe('withLandingQueue', () => {
     expect(parse(edit.text).product.mergeQueue).toBeUndefined();
     expect(checkProjectText(edit.text, REPO, 'main').error).toBeNull();
   });
+  test('keeps the flow style of the lists it does not change', () => {
+    for (const list of ['[CI result]', '[ CI result ]']) {
+      const text = STARTER.replace(
+        'queueChecks:\n    - CI result',
+        `queueChecks: ${list}`,
+      );
+      const edit = withLandingQueue(text, 'github', config);
+      if (!('text' in edit)) throw new Error(edit.error);
+      expect(edit.text).toContain(`  queueChecks: ${list}\n`);
+    }
+  });
+
+  test('keeps the settings of the engine in use, from a deprecated factory.mergeQueue of the same repository', () => {
+    const legacyConfig = checkProjectText(
+      FACTORY_MERGIFY,
+      REPO,
+      'main',
+    ).config!;
+    const kept = withLandingQueue(FACTORY_MERGIFY, 'mergify', legacyConfig);
+    if (!('text' in kept)) throw new Error(kept.error);
+    expect(parse(kept.text).factory?.mergeQueue).toBeUndefined();
+    expect(parse(kept.text).landing).toEqual({
+      queue: {
+        engine: 'mergify',
+        variable: 'FACTORY_MERGE_QUEUE',
+        freezeVariable: 'FACTORY_MERGE_QUEUE_FREEZE',
+      },
+    });
+    expect(checkProjectText(kept.text, REPO, 'main').error).toBeNull();
+    const github = withLandingQueue(FACTORY_MERGIFY, 'github', legacyConfig);
+    expect('text' in github && parse(github.text).landing).toEqual({
+      queue: { engine: 'github', freezeVariable: 'MERGE_QUEUE_FREEZE' },
+    });
+  });
 });
 
 describe('starter files', () => {
@@ -1129,6 +1224,26 @@ describe('the merge-queue step', () => {
       suggestion: 'none',
       reason:
         '4 landings in 14 days at a median 12 minutes of CI is about 3.4 minutes of CI a day, under two hours, so a head behind the base costs at most one more CI run',
+    });
+  });
+
+  test('reads the engine in use from the merge job of the same repository, and suggests keeping a queue that is on', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: FACTORY_MERGIFY,
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { FACTORY_MERGE_QUEUE: 'mergify' },
+      landings: { count: 4, minutes: 12, mergify: true },
+    });
+    const h = harness(gh);
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    expect(planned(h).detected.lines).toContain(
+      'engine in use: mergify (from a deprecated mergeQueue block), queue on, 0 queued',
+    );
+    expect(planned(h).questions[0]).toMatchObject({
+      suggestion: 'mergify',
+      reason:
+        "Mergify already lands this repository's pull requests; switching freezes and drains its queue first",
     });
   });
 
@@ -1371,6 +1486,48 @@ describe('the merge-queue step', () => {
     expect(
       parse(gh.fileOn(pull.branch, '.factory/project.yml')!).landing.queue,
     ).toEqual({ engine: 'none' });
+  });
+
+  test("switching from GitHub's queue takes its rule out once the queue has emptied", async () => {
+    const gh = mockGitHub({
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: github\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: {
+        '.github/workflows/ci.yml': WORKFLOW.replace(
+          'on:\n',
+          'on:\n  merge_group:\n',
+        ),
+      },
+      rulesets: [
+        protectMain([
+          mergeQueueRule({ mergeMethod: 'squash', timeoutMinutes: 60 }),
+        ]),
+      ],
+      githubQueued: 1,
+      drainAfterPolls: 3,
+    });
+    const h = harness(gh, { interactive: true });
+    expect(await runSetup(h.deps, answering('mergify'))).toBe(1);
+    expect(writesOf(gh)).toEqual([
+      'POST repos/acme/shop/actions/variables',
+      'PUT repos/acme/shop/rulesets/7',
+      'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
+      'POST repos/acme/shop/git/refs',
+      'PUT repos/acme/shop/contents/.factory/project.yml',
+      'PUT repos/acme/shop/contents/.mergify.yml',
+      'POST repos/acme/shop/pulls',
+    ]);
+    expect(gh.rulesets[0]!.rules.map((rule) => rule.type)).toEqual([
+      'deletion',
+      'non_fast_forward',
+      'required_status_checks',
+      'pull_request',
+    ]);
+    expect(h.out).toContainEqual(
+      expect.stringMatching(/1 pull requests still in the queue$/),
+    );
   });
 
   test('a switch whose queue does not empty gives up and lifts the freeze it set', async () => {

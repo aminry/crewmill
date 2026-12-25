@@ -4,7 +4,13 @@
 // file with `landing.queue` switched, the ruleset's merge queue rule and the
 // test pull request's marker file. Each one is the same text for the same
 // input, so a plan read twice is the same plan.
-import { isMap, parseDocument, stringify } from 'yaml';
+import { isMap, parseDocument, stringify, type Document } from 'yaml';
+import {
+  DEFAULT_GITHUB_QUEUE_PREFIX,
+  DEFAULT_MERGIFY_QUEUE,
+  factoryLandingQueue,
+  productLandingQueue,
+} from '../../project-defaults.ts';
 import type { LandingQueue, ProjectFile } from '../../project-types.ts';
 import type { AnswerValue } from '../step.ts';
 
@@ -144,10 +150,48 @@ export function githubQueueAvailability(input: {
   };
 }
 
-/** The `landing.queue` the step writes for an engine. */
-export function landingQueueFor(engine: EngineKind): Record<string, string> {
+/**
+ * The engine that lands the base's pull requests. `landing.queue` when the file
+ * names one; else, when the merge job runs on this repository and the file has
+ * a deprecated `factory.mergeQueue` block, that block, since the merge job's
+ * admission reads it; else the product's deprecated block or its default.
+ */
+export function engineInUse(config: ProjectFile): LandingQueue {
+  if (
+    !config.landing &&
+    config.factory.mergeQueue &&
+    config.factory.repo.toLowerCase() === config.product.repo.toLowerCase()
+  )
+    return factoryLandingQueue(config);
+  return productLandingQueue(config);
+}
+
+/**
+ * The `landing.queue` the step writes for an engine. Keeping the engine in use
+ * keeps its settings, so its switch and freeze variables stay the ones already
+ * set; a new engine gets the defaults and the step's freeze variable.
+ */
+export function landingQueueFor(
+  engine: EngineKind,
+  current: LandingQueue,
+): Record<string, string> {
   if (engine === 'none') return { engine: 'none' };
-  return { engine, freezeVariable: FREEZE_VARIABLE };
+  const kept: Record<string, string> = { engine };
+  if (current.engine === 'mergify' && engine === 'mergify') {
+    for (const key of ['bot', 'branchPrefix', 'variable', 'value'] as const)
+      if (current[key] !== DEFAULT_MERGIFY_QUEUE[key]) kept[key] = current[key];
+  }
+  if (
+    current.engine === 'github' &&
+    engine === 'github' &&
+    current.branchPrefix !== DEFAULT_GITHUB_QUEUE_PREFIX
+  )
+    kept.branchPrefix = current.branchPrefix;
+  kept.freezeVariable =
+    current.engine === engine && current.freezeVariable
+      ? current.freezeVariable
+      : FREEZE_VARIABLE;
+  return kept;
 }
 
 export type Edit = { text: string } | { error: string };
@@ -178,9 +222,24 @@ export function withLandingQueue(
   document.deleteIn(['product', 'mergeQueue']);
   document.setIn(
     ['landing', 'queue'],
-    document.createNode(landingQueueFor(engine)),
+    document.createNode(landingQueueFor(engine, engineInUse(config))),
   );
-  return { text: document.toString({ lineWidth: 0 }) };
+  return { text: renderLike(document, text) };
+}
+
+/**
+ * A document rendered in the flow style of the text it was read from: with or
+ * without spaces inside `[ ]` and `{ }`, whichever leaves more of its lines as
+ * they were, so an edit shows only the lines it changes.
+ */
+function renderLike(document: Document, text: string): string {
+  const before = new Set(text.split('\n'));
+  const kept = (out: string) =>
+    out.split('\n').filter((line) => before.has(line)).length;
+  const [padded, tight] = [true, false].map((flowCollectionPadding) =>
+    document.toString({ lineWidth: 0, flowCollectionPadding }),
+  ) as [string, string];
+  return kept(tight) >= kept(padded) ? tight : padded;
 }
 
 /** The events a workflow's `on:` names, or null when it has none it can read. */
