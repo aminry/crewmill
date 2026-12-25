@@ -12,6 +12,7 @@
 // Interactive collection reads only. The released tick also reports the
 // private-fork security fallback from the same open PR metadata.
 import { closesPartial } from '../closing-keywords.ts';
+import { productQueueEngine } from '../merge-queue/index.ts';
 import { checkRequestFacts, type RequestedChecks } from '../check-request.ts';
 import type { CheckRequestSettings } from '../project-types.ts';
 import {
@@ -1410,7 +1411,7 @@ const branchForEvent = (branch: string): string | null =>
 
 /** A train's number, or `qN` for the merge queue draft that is #N. */
 const trainOf = (branch: string, number: number) =>
-  branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+  productQueueEngine().isDraft({ branch })
     ? `q${number}`
     : /^train\/(\d+)$/.exec(branch)?.[1];
 
@@ -1856,7 +1857,7 @@ function collectGithub(
       if (ciActivity) facts.ciActivity = ciActivity;
       const failed = failedOf(rollup, Boolean(train));
       if (failed) facts.failed = failed;
-      if (pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix))
+      if (productQueueEngine().isDraft({ branch: pull.headRefName }))
         try {
           facts.members = queueDraft(run, pull.number);
         } catch (error) {

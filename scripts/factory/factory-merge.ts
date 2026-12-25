@@ -56,7 +56,6 @@ import { namesTeam, ownerOf, PROJECT } from './project.ts';
 import { readOwnerMarkers, withoutOwnerLines } from './pr-owner-markers.ts';
 import { FORK_LINK } from './fork-link.ts';
 import { ownerRecovery } from './pr-owner-recovery.ts';
-import { updateFactoryBranch } from './factory-branch-update.ts';
 import {
   chmodSync,
   existsSync,
@@ -103,7 +102,7 @@ import {
   reviewsEnabled,
   UUID,
 } from './review-request.ts';
-import type { RunResult, Runner } from './runner.ts';
+import type { Runner } from './runner.ts';
 import {
   foldInCount,
   foldInNotice,
@@ -115,18 +114,17 @@ import {
   ACK_MS,
   AUDIT_PAGE,
   AUDIT_WINDOW_MS,
-  botReply,
-  DEQUEUE_COMMAND,
-  QUEUE_COMMAND,
-  QUEUED_LABEL,
-  queueNotices,
-  readFreezeState,
-  readQueueMode,
-  unansweredNotice,
-  type BotComment,
-  type QueueEvent,
+  MERGE_RETRY_WAIT_MS,
+  MERGE_TRIES,
+  configuredQueueEngineForProject,
+  noneEngineForProject,
+  serverError,
+  type MergeQueueEngine,
+  type PullRef,
   type QueueMode,
-} from './factory-queue.ts';
+} from './merge-queue/index.ts';
+
+export { MERGE_RETRY_WAIT_MS, MERGE_TRIES, serverError };
 
 /** A writing pass runs at most this often. */
 export const PASS_EVERY_MS = 5 * 60_000;
@@ -138,10 +136,6 @@ export const REVIEWS_KEPT_MS = 30 * 60_000;
 export const UPDATED_CI_WAIT_MS = 30 * 60_000;
 /** Default maximum number of branch updates kept in flight at once. */
 export const DEFAULT_BRANCH_UPDATES_IN_FLIGHT = 2;
-/** A merge GitHub fails with a server error of its own is tried this often in one pass. */
-export const MERGE_TRIES = 3;
-/** The wait before the second try; each later try waits that much longer again. */
-export const MERGE_RETRY_WAIT_MS = 15_000;
 /** GitHub lists at most this many files of a comparison. */
 const FILE_LIMIT = 300;
 /** A notice is useful only while the landing is fresh. Issue closures still retry. */
@@ -202,34 +196,6 @@ export interface Pull {
   /** A fork's body as read had owner-marker lines, which asRead dropped. */
   ownerLines?: boolean;
 }
-
-/**
- * Whether a failed command failed on GitHub's side, so the same call may pass
- * a moment later: a 5xx, GraphQL's "Something went wrong", or a timeout. A
- * refusal (a push since, a ruleset, a conflict) is not one.
- */
-export function serverError(result: RunResult): boolean {
-  if (result.signal) return true;
-  return /HTTP 5\d\d\b|GraphQL: Something went wrong|\b50[234]\b|Bad Gateway|Service Unavailable|Gateway Time-?out|timed? ?out|ETIMEDOUT|ECONNRESET/i.test(
-    result.stderr,
-  );
-}
-
-/** The first line of a failure, without GitHub's timestamp and request ID. */
-function firstLine(stderr: string): string {
-  return (
-    (stderr.trim().split('\n')[0] ?? '')
-      .replace(/ on \d{4}-\d\d-\d\dT[\d:]+Z\.?/, '')
-      .replace(/\s*Please include `[^`]*` when reporting this issue\.?/, '')
-      .trim()
-      .slice(0, 160) || 'no message'
-  );
-}
-
-/** Blocks the pass, which runs on its own in the tick, for `ms`. */
-const sleep = (ms: number) => {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-};
 
 /** One check run of a commit. */
 export interface CheckRun {
@@ -1265,6 +1231,8 @@ export interface MergeDeps {
   factoryRepo?: string;
   /** The projects the contract runs cover (contract-targets.ts); the installation's by default. */
   contractTargets?: () => ContractTarget[];
+  /** Override the merge-queue engine (defaults to the project's configured engine). */
+  engine?: MergeQueueEngine;
 }
 
 class Unreadable extends Error {
@@ -1583,18 +1551,28 @@ export function factoryMerge(deps: MergeDeps): {
     save();
   }
 
-  // With a merge queue switched on, the pass admits instead of merging:
-  // factory-queue.ts. A switch it cannot read stops both.
-  const queueRules = project.mergeQueue;
-  const mode: QueueMode = queueRules
-    ? readQueueMode(run, repo, queueRules)
-    : { kind: 'off' };
+  // With a merge queue switched on, the pass admits through the queue engine
+  // instead of the `none` engine's direct merge. An unreadable switch stops both.
+  const noneEngine =
+    deps.engine?.kind === 'none'
+      ? deps.engine
+      : noneEngineForProject(project, run);
+  const queueEngine =
+    deps.engine !== undefined
+      ? deps.engine.kind === 'none'
+        ? undefined
+        : deps.engine
+      : configuredQueueEngineForProject(project, run);
+  const mode: QueueMode = queueEngine ? queueEngine.mode() : { kind: 'off' };
   if (mode.kind === 'unreadable') {
     say(`${mode.reason}: nothing is merged or queued this pass`);
     save();
     return { lines, failed: true, merged };
   }
-  const queueOn = mode.kind === 'on';
+  const activeEngine =
+    mode.kind === 'on' && queueEngine ? queueEngine : noneEngine;
+  const queueOn = activeEngine.kind !== 'none';
+  const notices = (queueEngine ?? activeEngine).notices;
   const forks = takesForks(project, queueOn, deps.factoryRepo);
   const freezeState =
     mode.kind === 'on' ? mode.freeze : ({ kind: 'off' } as const);
@@ -1619,6 +1597,25 @@ export function factoryMerge(deps: MergeDeps): {
     `https://github.com/${repo}/pull/${number}`;
   const labelled = (pull: Pull, name: string) =>
     (pull.labels ?? []).some((label) => label.name === name);
+  const pullRefOf = (pull: Pull): PullRef => ({
+    repo,
+    number: Number(pull.number),
+    head: pull.head?.sha,
+    base: pull.base?.ref ?? project.base,
+    labels: (pull.labels ?? []).flatMap((label) =>
+      typeof label.name === 'string' ? [label.name] : [],
+    ),
+    state: pull.state,
+    merged: pull.merged,
+    mergedBy: pull.merged_by?.login ?? null,
+    mergeCommitSha: pull.merge_commit_sha ?? null,
+    mergedAt: pull.merged_at ?? null,
+  });
+  const isQueuedByEngine = (pull: Pull): boolean => {
+    if (!queueEngine) return false;
+    const status = queueEngine.status(pullRefOf(pull));
+    return status.kind === 'queued' || status.kind === 'checking';
+  };
   const queue = (state.queue[repo] ??= {});
   const dequeues = (state.dequeues[repo] ??= {});
   const landedQueue = (state.landedQueue[repo] ??= {});
@@ -1633,8 +1630,8 @@ export function factoryMerge(deps: MergeDeps): {
     }
   }
   const queuedForRepair = (pull: Pull) => {
-    if (!queueRules) return false;
-    if (labelled(pull, QUEUED_LABEL)) return true;
+    if (!queueEngine) return false;
+    if (isQueuedByEngine(pull)) return true;
     const entry = queue[pull.number];
     return Boolean(
       queueOn &&
@@ -1682,35 +1679,6 @@ export function factoryMerge(deps: MergeDeps): {
       delete landedQueue[number];
   for (const number of Object.keys(dequeues))
     if (!open.has(number)) delete dequeues[number];
-  /** Posts a comment: its id, or why GitHub did not confirm it. */
-  const postComment = (
-    number: number | string,
-    body: string,
-  ): { id: number } | { error: string } => {
-    const result = run('gh', [
-      'api',
-      '--method',
-      'POST',
-      `repos/${repo}/issues/${number}/comments`,
-      '-f',
-      `body=${body}`,
-    ]);
-    if (result.code !== 0)
-      return { error: firstLine(result.stderr) || `exit ${result.code}` };
-    try {
-      const id = (JSON.parse(result.stdout) as { id?: unknown }).id;
-      return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
-        ? { id }
-        : { error: 'GitHub returned no comment id' };
-    } catch {
-      return { error: 'GitHub returned no comment id' };
-    }
-  };
-  /** Posts a comment; its id, or null when GitHub did not confirm it. */
-  const comment = (number: number | string, body: string): number | null => {
-    const posted = postComment(number, body);
-    return 'id' in posted ? posted.id : null;
-  };
   /** Sends `message` once for `key`, to the owner when named, else to the desk. */
   const once = (
     key: string,
@@ -1746,8 +1714,8 @@ export function factoryMerge(deps: MergeDeps): {
     owner: string | null,
   ): boolean => {
     if (alerts[ownerKey] || alerts[ownerlessKey]) return true;
-    // A withdrawal is our own dequeue command. Its notice can precede
-    // Mergify removing the queued label, so a gone-owner recovery may wait
+    // A withdrawal is our own dequeue request. Its notice can precede the
+    // engine releasing the pull request, so a gone-owner recovery may wait
     // and retry through the existing pending-notice record.
     const withdrawn = /^withdrawn:([1-9]\d*):([0-9a-f]{40})$/.exec(ownerKey);
     if (withdrawn && deps.recover) {
@@ -1768,7 +1736,7 @@ export function factoryMerge(deps: MergeDeps): {
           (pull) =>
             String(pull.number) === withdrawn[1] &&
             pull.head?.sha === withdrawn[2] &&
-            labelled(pull, QUEUED_LABEL),
+            isQueuedByEngine(pull),
         );
         if (!stillQueued) failed = true;
         say(
@@ -1798,7 +1766,7 @@ export function factoryMerge(deps: MergeDeps): {
     return false;
   };
   const deliverDequeue = (number: string, entry: Queued, pull: Pull) => {
-    const message = queueNotices.dequeued(
+    const message = notices.dequeued(
       pullUrl(number),
       entry.head,
       project.base,
@@ -1828,7 +1796,7 @@ export function factoryMerge(deps: MergeDeps): {
           alerts[`dequeued:${key}`] = now.toISOString();
           save();
         } else {
-          if (!labelled(pull, QUEUED_LABEL)) failed = true;
+          if (!isQueuedByEngine(pull)) failed = true;
           say(
             `could not record dequeued ownerless pull request #${number}, will retry`,
           );
@@ -1840,20 +1808,20 @@ export function factoryMerge(deps: MergeDeps): {
       `dequeued:${key}`,
       `ownerless:${key}`,
       message,
-      queueNotices.ownerless(message),
+      notices.ownerless(message),
       ownerOf(pull.body),
     );
     if ((dequeues[number] ?? 0) >= 2)
-      once(`repeated:${key}`, queueNotices.repeated(message));
+      once(`repeated:${key}`, notices.repeated(message));
   };
   /** Pull requests whose freeze hold this pass lifted: still held for the queue. */
   const lifted = new Set<string>();
-  /** Pull requests whose head moved since admission yet Mergify still holds queued. */
+  /** Pull requests whose head moved since admission yet the engine still holds queued. */
   const movedInQueue = new Map<string, string>();
   /** Tracked landings whose desk alert failed this pass and will retry from `queue`. */
   const pendingLandingAlert = new Set<string>();
-  if (merges && queueRules) {
-    // Retry any undelivered unadmit/withdrawn notices even after Mergify drops `queued`.
+  if (merges && queueEngine) {
+    // Retry any undelivered unadmit/withdrawn notices even after the engine releases the pull request.
     for (const [key, notice] of Object.entries(pendingNotices)) {
       const done =
         notice.owner !== undefined &&
@@ -1879,7 +1847,7 @@ export function factoryMerge(deps: MergeDeps): {
         if (
           labelled(pull, project.holdLabel) ||
           !(
-            labelled(pull, QUEUED_LABEL) ||
+            isQueuedByEngine(pull) ||
             (entry?.head === pull.head?.sha && !entry.dequeued)
           )
         )
@@ -1910,10 +1878,9 @@ export function factoryMerge(deps: MergeDeps): {
         say(`#${pull.number}: held for the queue freeze`);
       }
     } else if (freezeState.kind === 'off' && held.length > 0) {
-      const rollbackFreeze =
-        queueOn || !queueRules.freezeVariable
-          ? ({ kind: 'off' } as const)
-          : readFreezeState(run, repo, queueRules.freezeVariable);
+      const rollbackFreeze = queueOn
+        ? ({ kind: 'off' } as const)
+        : queueEngine.freezeState();
       if (rollbackFreeze.kind === 'unreadable') {
         failed = true;
         say(
@@ -1953,11 +1920,11 @@ export function factoryMerge(deps: MergeDeps): {
         const pull = open.get(number);
         if (!pull) {
           const read = api<Pull>(`pulls/${number}`);
-          if (read.merged === true) {
+          const closedStatus = queueEngine.status(pullRefOf(read));
+          if (closedStatus.kind === 'landed') {
             const byOther =
-              (entry.dequeued && read.merged_by?.login !== queueRules.bot) ||
-              (read.merged_by?.login !== undefined &&
-                read.merged_by.login !== queueRules.bot);
+              (entry.dequeued && !closedStatus.byEngine) ||
+              (read.merged_by?.login !== undefined && !closedStatus.byEngine);
             if (byOther) {
               const landedAt = Date.parse(String(read.merged_at ?? ''));
               const cutoff = Math.max(
@@ -1971,7 +1938,7 @@ export function factoryMerge(deps: MergeDeps): {
                 !needsBypass ||
                 once(
                   `bypass:${number}`,
-                  queueNotices.bypass(
+                  notices.bypass(
                     url,
                     read.merge_commit_sha,
                     project.base,
@@ -1991,7 +1958,7 @@ export function factoryMerge(deps: MergeDeps): {
               if (
                 once(
                   `moved:${number}`,
-                  queueNotices.headMoved(url, entry.head, landedHead),
+                  notices.headMoved(url, entry.head, landedHead),
                 ) === true
               ) {
                 delete queue[number];
@@ -2021,16 +1988,16 @@ export function factoryMerge(deps: MergeDeps): {
           continue;
         }
         // A push takes a pull request out of the queue: its new head starts afresh.
-        // If Mergify still holds the new head queued (e.g. a push between reread
-        // and the queue command), record it so the admission audit takes it out.
+        // If the engine still holds the new head queued (e.g. a push between reread
+        // and admission), record it so the admission audit takes it out.
         if (pull.head?.sha !== entry.head) {
-          if (queueOn && labelled(pull, QUEUED_LABEL))
+          if (queueOn && isQueuedByEngine(pull))
             movedInQueue.set(number, entry.head);
           delete queue[number];
           save();
           continue;
         }
-        if (entry.dequeued && labelled(pull, QUEUED_LABEL)) {
+        if (entry.dequeued && isQueuedByEngine(pull)) {
           // The lead queued the head again (a flake): judged as anyone's queue entry.
           queue[number] = {
             head: entry.head,
@@ -2048,7 +2015,7 @@ export function factoryMerge(deps: MergeDeps): {
         // Switched off, a head the queue does not hold is the merge job's again;
         // one it holds stays tracked for its landing.
         if (!queueOn) {
-          if (!labelled(pull, QUEUED_LABEL)) {
+          if (!isQueuedByEngine(pull)) {
             delete queue[number];
             save();
           }
@@ -2065,62 +2032,53 @@ export function factoryMerge(deps: MergeDeps): {
           save();
           continue;
         }
-        // The answer is the queue labelling this pull request after this
-        // command: a label left from an earlier head is not one.
         const since = Date.parse(entry.at);
-        if (!entry.acked) {
-          const pages = api<QueueEvent[][]>(
-            `issues/${number}/events?per_page=100`,
-            true,
-          );
-          if (!Array.isArray(pages)) throw new Unreadable('events: not a list');
-          if (
-            pages
-              .flat()
-              .some(
-                (event) =>
-                  event?.event === 'labeled' &&
-                  event.label?.name === QUEUED_LABEL &&
-                  event.actor?.login === queueRules.bot &&
-                  Date.parse(String(event.created_at)) >= since - 60_000,
-              )
-          ) {
+        const live = queueEngine.status(pullRefOf(pull), {
+          inspect: true,
+          since,
+          afterCommentId: entry.comment,
+          acked: entry.acked,
+        });
+        if (live.kind === 'unreadable') {
+          if (live.acked && !entry.acked) {
             entry.acked = true;
             delete entry.retryDue;
             save();
           }
+          failed = true;
+          say(`#${number}: could not read its queue entry: ${live.error}`);
+          continue;
         }
-        if (labelled(pull, QUEUED_LABEL)) {
+        if (live.kind === 'queued' || live.kind === 'checking') {
+          if (live.kind === 'queued' && live.acked && !entry.acked) {
+            entry.acked = true;
+            delete entry.retryDue;
+            save();
+          }
           if (entry.acked && !entry.adopted)
             once(
               `queued:${number}:${entry.head}`,
-              queueNotices.queued(url, entry.head, project.base),
+              notices.queued(url, entry.head, project.base),
               ownerOf(pull.body),
             );
           if (entry.acked) continue;
-        }
-        if (!labelled(pull, QUEUED_LABEL)) {
-          const pages = api<BotComment[][]>(
-            `issues/${number}/comments?since=${new Date(since - 60_000).toISOString()}&per_page=100`,
-            true,
-          );
-          if (!Array.isArray(pages))
-            throw new Unreadable('comments: not a list');
-          const reply = botReply(
-            pages.flat(),
-            queueRules.bot,
-            since,
-            entry.comment,
-          );
-          if (reply.kind === 'dequeued') {
+        } else if (live.kind === 'left') {
+          entry.acked = true;
+          delete entry.retryDue;
+          entry.dequeued = {
+            at: now.toISOString(),
+            reason: live.reason ?? 'no reason given',
+          };
+          dequeues[number] = (dequeues[number] ?? 0) + 1;
+          save();
+          say(`#${number}: left the merge queue (${entry.dequeued.reason})`);
+          deliverDequeue(number, entry, pull);
+          continue;
+        } else if (live.kind === 'absent') {
+          if (live.acked && !entry.acked) {
             entry.acked = true;
             delete entry.retryDue;
-            entry.dequeued = { at: now.toISOString(), reason: reply.reason };
-            dequeues[number] = (dequeues[number] ?? 0) + 1;
             save();
-            say(`#${number}: left the merge queue (${reply.reason})`);
-            deliverDequeue(number, entry, pull);
-            continue;
           }
           if (entry.acked) continue;
         }
@@ -2132,7 +2090,7 @@ export function factoryMerge(deps: MergeDeps): {
           save();
         }
         if (entry.reported) continue;
-        if (deps.notifyDesk?.(unansweredNotice(url, entry.comment))) {
+        if (deps.notifyDesk?.(notices.unanswered(url, entry.comment))) {
           entry.reported = true;
           save();
         } else {
@@ -2160,17 +2118,21 @@ export function factoryMerge(deps: MergeDeps): {
     movedFrom?: string,
   ) => {
     tell(number, `${at}: in the merge queue, but ${why}: dequeue`);
-    if (!merges) return;
+    if (!merges || !queueEngine) return;
     const key = `${number}:${head}`;
-    // Until Mergify has taken it out, a later pass still sees it queued.
+    // Until the engine has taken it out, a later pass still sees it queued.
     const ours =
       !movedFrom &&
       (alerts[`taken:${key}`] !== undefined ||
         (queue[number]?.head === head && !queue[number]!.adopted));
     if (!alerts[`dequeue:${key}`]) {
-      if (comment(number, DEQUEUE_COMMAND) === null) {
+      const dequeued = queueEngine.dequeue(
+        { repo, number, head, base: project.base },
+        why,
+      );
+      if (!dequeued.ok) {
         failed = true;
-        say(`#${number}: could not post ${DEQUEUE_COMMAND}, will retry`);
+        say(`#${number}: ${notices.dequeueFailure()}, will retry`);
         return;
       }
       alerts[`dequeue:${key}`] = now.toISOString();
@@ -2181,8 +2143,8 @@ export function factoryMerge(deps: MergeDeps): {
     if (!ours) {
       const noticeKey = movedFrom ? `movedInQueue:${key}` : `unadmitted:${key}`;
       const noticeMessage = movedFrom
-        ? queueNotices.movedInQueue(pullUrl(number), movedFrom, head)
-        : queueNotices.unadmitted(pullUrl(number), head, why);
+        ? notices.movedInQueue(pullUrl(number), movedFrom, head)
+        : notices.unadmitted(pullUrl(number), head, why);
       if (once(noticeKey, noticeMessage) !== true) {
         pendingNotices[noticeKey] = {
           key: noticeKey,
@@ -2195,8 +2157,8 @@ export function factoryMerge(deps: MergeDeps): {
     }
     const ownerKey = `withdrawn:${key}`;
     const ownerlessKey = `ownerless:withdrawn:${key}`;
-    const message = queueNotices.withdrawn(pullUrl(number), head, why);
-    const ownerlessMessage = queueNotices.ownerless(message);
+    const message = notices.withdrawn(pullUrl(number), head, why);
+    const ownerlessMessage = notices.ownerless(message);
     const owner = ownerOf(pull.body);
     if (
       !deliverToOwnerOrDesk(
@@ -2417,17 +2379,19 @@ export function factoryMerge(deps: MergeDeps): {
     const at = `#${number} at ${short(head) || '?'}`;
     // The queue's own draft pull requests are its business (bot author required).
     if (
-      queueRules &&
-      pull.user?.login === queueRules.bot &&
-      String(pull.head?.ref).startsWith(queueRules.branchPrefix)
+      queueEngine?.isDraft({
+        branch: pull.head?.ref,
+        author: pull.user?.login,
+        title: pull.title,
+      })
     )
       continue;
     const problem = pullProblem(project, pull, undefined, forks);
     if (problem) {
       if (
-        queueRules &&
+        queueEngine &&
         queueOn &&
-        labelled(pull, QUEUED_LABEL) &&
+        isQueuedByEngine(pull) &&
         pull.head?.repo?.full_name !== project.repo
       ) {
         unadmit(pull, number, head, at, problem);
@@ -2458,12 +2422,7 @@ export function factoryMerge(deps: MergeDeps): {
       );
       continue;
     }
-    if (
-      queueRules &&
-      queueOn &&
-      entry?.acked &&
-      !labelled(pull, QUEUED_LABEL)
-    ) {
+    if (queueEngine && queueOn && entry?.acked && !isQueuedByEngine(pull)) {
       resolveRefusal(number);
       tell(
         number,
@@ -2472,10 +2431,10 @@ export function factoryMerge(deps: MergeDeps): {
       continue;
     }
     // In the queue (the job's or somebody else's): the pass only checks that
-    // its admission still holds. With the switch off, only the queue's label counts.
+    // its admission still holds. With the switch off, only the queue's status counts.
     const inQueue =
-      queueRules !== undefined &&
-      (labelled(pull, QUEUED_LABEL) ||
+      queueEngine !== undefined &&
+      (isQueuedByEngine(pull) ||
         (queueOn && entry !== undefined && !entry.dequeued && !entry.retryDue));
     if (!inQueue && deferred.has(number)) {
       tell(number, `${at}: not merged, owner marker repair deferred`);
@@ -2498,7 +2457,7 @@ export function factoryMerge(deps: MergeDeps): {
       resolveRefusal(number);
       tell(
         number,
-        labelled(pull, QUEUED_LABEL)
+        isQueuedByEngine(pull)
           ? `${at}: in the merge queue`
           : `${at}: waiting for the merge queue to answer`,
       );
@@ -2750,7 +2709,7 @@ export function factoryMerge(deps: MergeDeps): {
       // The queue tests a head on the current base itself, so only an empty
       // change keeps it out (a head the base already has, moved on or not); a
       // conflict is read before admission.
-      const baseRefusal = queueOn
+      const baseRefusal = !activeEngine.requiresCurrentBase
         ? change.status === 'ahead' || change.status === 'diverged'
           ? null
           : `${short(head)} changes nothing`
@@ -2962,7 +2921,7 @@ export function factoryMerge(deps: MergeDeps): {
         if (checks) {
           tell(
             number,
-            labelled(pull, QUEUED_LABEL)
+            isQueuedByEngine(pull)
               ? `${at}: in the merge queue, ${checks}`
               : `${at}: waiting for the merge queue to answer`,
           );
@@ -2981,7 +2940,7 @@ export function factoryMerge(deps: MergeDeps): {
         }
         tell(
           number,
-          labelled(pull, QUEUED_LABEL)
+          isQueuedByEngine(pull)
             ? `${at}: in the merge queue (${why})`
             : `${at}: waiting for the merge queue to answer`,
         );
@@ -3024,7 +2983,7 @@ export function factoryMerge(deps: MergeDeps): {
           );
           continue;
         }
-        // Kept before the command, so a lost answer cannot post a second one.
+        // Kept before the admission call, so a lost answer cannot admit twice.
         const prior = entry?.retryDue ? entry : undefined;
         queue[number] = {
           head,
@@ -3044,18 +3003,19 @@ export function factoryMerge(deps: MergeDeps): {
         for (const kind of ['withdrawn', 'unadmitted', 'movedInQueue'])
           delete pendingNotices[`${kind}:${number}:${head}`];
         save();
-        const posted = postComment(number, QUEUE_COMMAND);
-        if ('error' in posted) {
+        const admitted = activeEngine.admit(pullRefOf(reread), head);
+        if (admitted.kind === 'failed') {
           if (prior) queue[number] = prior;
           else delete queue[number];
           save();
           failTell(
             number,
-            `${at}: not queued, GitHub did not confirm the queue command: ${posted.error}`,
+            `${at}: not queued, GitHub did not confirm the queue command: ${admitted.error}`,
           );
           continue;
         }
-        queue[number].comment = posted.id;
+        if (admitted.kind === 'queued' && admitted.commentId !== undefined)
+          queue[number].comment = admitted.commentId;
         delete refusals[number];
         save();
         tell(number, `${at}: ${prior ? 'queued again' : 'queued'} (${why})`);
@@ -3065,49 +3025,31 @@ export function factoryMerge(deps: MergeDeps): {
         followups[number] = {};
         save();
       }
-      const attempt = () =>
-        run('gh', [
-          'pr',
-          'merge',
-          String(number),
-          '--repo',
-          repo,
-          `--${project.mergeMethod}`,
-          '--match-head-commit',
-          head,
-        ]);
-      let result = attempt();
-      let tries = 1;
-      let landedAnyway = false;
-      let moved: string | null = null;
-      while (result.code !== 0 && serverError(result) && tries < MERGE_TRIES) {
-        (deps.wait ?? sleep)(MERGE_RETRY_WAIT_MS * tries);
-        // The failed call may have merged it, or the head may have moved since.
-        const fresh = api<Pull>(`pulls/${number}`);
-        if (fresh.merged === true) {
-          landedAnyway = true;
-          break;
-        }
-        moved =
-          pullProblem(project, fresh, undefined, forks) ??
-          (fresh.head?.sha !== head ? 'its head moved' : null);
-        if (moved) break;
-        if (!repairPullOwner(fresh, number)) {
-          moved = 'owner marker repair deferred';
-          break;
-        }
-        reread = fresh;
-        result = attempt();
-        tries += 1;
-      }
-      if (moved) {
+      const admitted = activeEngine.admit(pullRefOf(reread), head, {
+        wait: deps.wait,
+        recheck: () => {
+          // The failed call may have merged it, or the head may have moved since.
+          const fresh = api<Pull>(`pulls/${number}`);
+          if (fresh.merged === true) return { kind: 'landed' };
+          const problem =
+            pullProblem(project, fresh, undefined, forks) ??
+            (fresh.head?.sha !== head ? 'its head moved' : null);
+          if (problem) return { kind: 'moved', reason: problem };
+          if (!repairPullOwner(fresh, number))
+            return { kind: 'moved', reason: 'owner marker repair deferred' };
+          reread = fresh;
+          return { kind: 'continue' };
+        },
+      });
+      if (admitted.kind === 'moved') {
         delete refusals[number];
-        tell(number, `${at}: not merged, ${moved}`);
+        tell(number, `${at}: not merged, ${admitted.reason}`);
         continue;
       }
-      if (result.code !== 0 && !landedAnyway) {
-        const why = firstLine(result.stderr);
-        const ours = serverError(result);
+      if (admitted.kind === 'failed') {
+        const why = admitted.error;
+        const ours = admitted.serverError === true;
+        const tries = admitted.tries ?? 1;
         failTell(
           number,
           `${at}: merge refused by GitHub${ours ? ` (an error on GitHub's side, ${tries} tries)` : ''}: ${why}`,
@@ -3219,9 +3161,7 @@ export function factoryMerge(deps: MergeDeps): {
               : undefined;
           return current !== undefined;
         };
-        const update = updateFactoryBranch({
-          run,
-          project,
+        const update = activeEngine.updateBranch!({
           scratch: deps.scratch ?? process.env.FACTORY_SCRATCH,
           base,
           branch,
@@ -3290,13 +3230,13 @@ export function factoryMerge(deps: MergeDeps): {
       }
     }
   }
-  // Audit recent landings and settle any Mergify landing the pass did not
+  // Audit recent landings and settle any queue landing the pass did not
   // track while open (e.g. lead-queued PRs or in-place merges before adoption):
   // - While the queue is on, a landing of a head the pass did not admit is an
   //   INCIDENT for the lead.
-  // - Any landing merged by the queue bot gets the same follow-up (closing
+  // - Any landing merged by the queue engine gets the same follow-up (closing
   //   `Fixes:` issues and telling the owner) whether the switch is on or off.
-  if (merges && queueRules && (mode.kind === 'on' || landingRules)) {
+  if (merges && queueEngine && (mode.kind === 'on' || landingRules)) {
     try {
       const closed = api<Pull[]>(
         `pulls?state=closed&base=${encodeURIComponent(project.base)}&sort=updated&direction=desc&per_page=${AUDIT_PAGE}`,
@@ -3328,18 +3268,23 @@ export function factoryMerge(deps: MergeDeps): {
           continue;
         }
         try {
+          const listStatus = queueEngine.status({
+            ...pullRefOf(pull),
+            merged: true,
+          });
           // GitHub's closed-pulls list omits `merged_by`; read the single PR once.
           const read =
             pull.merged_by === undefined ||
             (!alreadySettled &&
               landingRules &&
-              pull.merged_by?.login === queueRules.bot)
+              listStatus.kind === 'landed' &&
+              listStatus.byEngine)
               ? api<Pull>(`pulls/${number}`)
               : pull;
           if (bypassNeeded) {
             once(
               `bypass:${number}`,
-              queueNotices.bypass(
+              notices.bypass(
                 pullUrl(number),
                 read.merge_commit_sha ?? pull.merge_commit_sha,
                 project.base,
@@ -3347,11 +3292,12 @@ export function factoryMerge(deps: MergeDeps): {
               ),
             );
           }
+          const readStatus = queueEngine.status(pullRefOf(read));
           if (
             !alreadySettled &&
             landingRules &&
-            read.merged === true &&
-            read.merged_by?.login === queueRules.bot
+            readStatus.kind === 'landed' &&
+            readStatus.byEngine
           ) {
             followups[number] ??= {};
             save();

@@ -49,6 +49,10 @@ import type { CheckRequestSettings } from './project-types.ts';
 import { checksWait } from './check-request.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import { QUEUE_WINDOW_MS, rootFailures, type QueueRuns } from './queue-runs.ts';
+import {
+  productQueueEngine,
+  type MergeQueueEngine,
+} from './merge-queue/index.ts';
 import { queueReason } from './queue-blockers.ts';
 import { foldInReason, pendingFoldIns } from './fold-in-hold.ts';
 import type { readFactoryReleaseBlock } from './watch-probes.ts';
@@ -262,17 +266,21 @@ export function pullKind(
   subject: SubjectState,
   draft?: SubjectState,
   policy: CompiledReviewPolicy = REVIEW_POLICY,
+  queueEngine: MergeQueueEngine = productQueueEngine(),
 ): PullKind {
   const { fields } = subject;
   const labels = strings(fields.labels);
   const reviews = currentHeadReviews(subject);
   if (reviews.some(({ word }) => word === 'CHANGES')) return 'changes';
   if (fields.draft === true) return 'draft';
-  if (
-    draft ||
-    labels.includes('queued') ||
-    (typeof fields.train === 'string' && !labels.includes('dequeued'))
-  )
+  const queueStatus = queueEngine.status({
+    repo: PRODUCT.repo,
+    number: Number(subject.id.replace(/^pr:/, '')) || 0,
+    labels,
+    hasDraft: Boolean(draft),
+    train: typeof fields.train === 'string' ? fields.train : null,
+  });
+  if (queueStatus.kind === 'queued' || queueStatus.kind === 'checking')
     return 'queued';
   if (
     !Array.isArray(fields.headReviews) &&
@@ -309,6 +317,7 @@ export function pullTrouble(
   draft?: SubjectState,
   now = Date.now(),
   checkRequest: CheckRequestSettings | null = CHECK_REQUEST,
+  queueEngine: MergeQueueEngine = productQueueEngine(),
 ): string | null {
   const { fields } = subject;
   const labels = strings(fields.labels);
@@ -318,8 +327,14 @@ export function pullTrouble(
       `blocked${typeof fields.reason === 'string' ? ` (${clip(fields.reason, 50)})` : ''}`,
     );
   if (labels.includes('hold')) why.push('hold');
-  if (labels.includes('dequeued') && !draft && !labels.includes('queued'))
-    why.push('dequeued');
+  const queueStatus = queueEngine.status({
+    repo: PRODUCT.repo,
+    number: Number(subject.id.replace(/^pr:/, '')) || 0,
+    labels,
+    hasDraft: Boolean(draft),
+    train: typeof fields.train === 'string' ? fields.train : null,
+  });
+  if (queueStatus.kind === 'left') why.push('dequeued');
   if (draft?.state === 'red')
     why.push(`queue draft ${queueDraftStatus(draft)}`);
   if (checksWait(subject, now, checkRequest) === 'missing')

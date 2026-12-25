@@ -39,6 +39,7 @@ import {
   mayResolve,
   mayWithdraw,
 } from './fold.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import {
   CLAIM_TTL_MS,
   RENEW_BELOW_MS,
@@ -386,7 +387,7 @@ function pullClaim(
     );
     const isQueueOrFork = (pull: (typeof named)[number]) =>
       pull.foreignHead ||
-      pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix);
+      productQueueEngine().isDraft({ branch: pull.headRefName });
     const product = named.filter((pull) => !isQueueOrFork(pull));
     // A fork's or a merge queue draft's pull request that names the issue
     // holds it as well, whoever else's pull request has no owner.

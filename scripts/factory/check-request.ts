@@ -7,6 +7,7 @@
 // every check on every push, as before.
 import type { SubjectState } from './fold.ts';
 import type { Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { readOwnerPull } from './pr-owner-markers.ts';
 import type { CheckRequestSettings } from './project-types.ts';
 import { CHECK_REQUEST, ownerOf, PRODUCT } from './project.ts';
@@ -181,7 +182,7 @@ export function checksWait(
     fields.foreign_head === true ||
     typeof fields.train === 'string' ||
     (typeof fields.branch === 'string' &&
-      fields.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)) ||
+      productQueueEngine().isDraft({ branch: fields.branch })) ||
     !subject.sha ||
     !/^[0-9a-f]{40}$/.test(subject.sha)
   )

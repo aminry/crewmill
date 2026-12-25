@@ -1,0 +1,224 @@
+// The merge-queue engine interface (docs/plans/easy-setup-and-runtimes.md,
+// "The merge-queue interface"). Landing goes through one engine (`none`,
+// `github` or `mergify`), while admission (approvals of the exact head,
+// required checks, holds, freezes) stays in the merge job and is shared by
+// every engine.
+import type { BranchUpdate } from '../factory-branch-update.ts';
+import type { ChangedFile } from '../patch-comparison.ts';
+import type { RunResult, Runner } from '../runner.ts';
+import type {
+  Answers,
+  Change,
+  Check,
+  Detected,
+  SetupContext,
+} from '../setup/step.ts';
+
+export type MergeQueueKind = 'none' | 'github' | 'mergify';
+
+/** A pull request reference handed to a merge-queue engine. */
+export interface PullRef {
+  repo: string;
+  number: number;
+  head?: string;
+  base?: string;
+  /** Pull request labels, when the caller already read them. */
+  labels?: readonly string[];
+  /** Whether an active queue draft is currently checking this pull request. */
+  hasDraft?: boolean;
+  /** Collector train identifier, when known from local state. */
+  train?: string | null;
+  /** Closed or merged fields, when already read from GitHub. */
+  state?: string;
+  merged?: boolean;
+  mergedBy?: string | null;
+  mergeCommitSha?: string | null;
+  mergedAt?: string | null;
+}
+
+/**
+ * A branch or pull request checked by `isDraft`. When the `author` property is
+ * present (even if undefined), the engine requires it to match its bot login so
+ * a look-alike branch from another actor never passes as a queue draft.
+ */
+export interface DraftRef {
+  branch?: string;
+  title?: string;
+  author?: string;
+}
+
+export type AdmitRecheckResult =
+  { kind: 'landed' } | { kind: 'moved'; reason: string } | { kind: 'continue' };
+
+export interface AdmitOptions {
+  /** Called between server-error retries on direct merges (`none` engine). */
+  recheck?: () => AdmitRecheckResult;
+  /** Wait function between retries (defaults to synchronous sleep). */
+  wait?: (ms: number) => void;
+  /** Maximum merge tries on server error. */
+  maxTries?: number;
+  /** Base wait between retries in milliseconds. */
+  retryWaitMs?: number;
+}
+
+export type AdmitResult =
+  | { kind: 'queued'; commentId?: number; createdAt?: string }
+  | { kind: 'landed' }
+  | { kind: 'moved'; reason: string }
+  | {
+      kind: 'failed';
+      error: string;
+      serverError?: boolean;
+      tries?: number;
+    };
+
+export type DequeueResult =
+  { ok: true; commentId?: number } | { ok: false; error: string };
+
+export interface StatusOptions {
+  /**
+   * When true, inspect live queue activity on GitHub (acknowledgement events,
+   * bot comments, or a GraphQL queue entry) in addition to snapshot fields on
+   * `pull`. When omitted or false, `status` performs no network calls.
+   */
+  inspect?: boolean;
+  /** Timestamp (ms) when the current head was admitted. */
+  since?: number;
+  /** Comment id of the admission command, to ignore older dequeue comments. */
+  afterCommentId?: number;
+  /** Whether admission was already acknowledged on an earlier pass. */
+  acked?: boolean;
+}
+
+export type QueueStatus =
+  | { kind: 'absent'; acked?: boolean }
+  | { kind: 'queued'; acked?: boolean }
+  | { kind: 'checking' }
+  | {
+      kind: 'landed';
+      byEngine: boolean;
+      head?: string;
+      sha?: string | null;
+      mergedBy?: string | null;
+      mergedAt?: string | null;
+    }
+  | { kind: 'left'; reason?: string }
+  | { kind: 'unreadable'; error: string; acked?: boolean };
+
+export type FreezeState =
+  { kind: 'off' } | { kind: 'on' } | { kind: 'unreadable'; reason: string };
+
+export type FreezeResult = { ok: true } | { ok: false; error: string };
+
+export type QueueMode =
+  | { kind: 'off' }
+  | { kind: 'on'; since: number; freeze: FreezeState }
+  | { kind: 'unreadable'; reason: string };
+
+export interface QueueNotices {
+  queued: (url: string, head: string, base: string) => string;
+  dequeued: (url: string, head: string, base: string, reason: string) => string;
+  repeated: (message: string) => string;
+  ownerless: (message: string) => string;
+  withdrawn: (url: string, head: string, why: string) => string;
+  unadmitted: (url: string, head: string, why: string) => string;
+  movedInQueue: (url: string, admitted: string, head: string) => string;
+  bypass: (url: string, sha: unknown, base: string, by: unknown) => string;
+  headMoved: (url: string, admitted: string, landed: string) => string;
+  unanswered: (url: string, comment?: number) => string;
+  dequeueFailure: () => string;
+  stackDequeueHint: string;
+  draftWait: (draftNumber: string) => string;
+}
+
+export interface EngineBranchUpdateOptions {
+  scratch?: string;
+  base: string;
+  branch: string;
+  head: string;
+  reviewed: { head: string; change: ChangedFile[] }[];
+  current: () => boolean;
+  retryable: (result: RunResult) => boolean;
+  beforeReviewPush?: (head: string) => void;
+}
+
+export interface MergeQueueSetup {
+  detect(context?: SetupContext): Promise<Detected>;
+  plan(answers: Answers, detected?: Detected): Change[];
+  test(context?: SetupContext): Promise<Check[]>;
+}
+
+export interface MergeQueueEngine {
+  readonly kind: MergeQueueKind;
+  /** Hand an admitted head to the engine; the factory decides admission. */
+  admit(pull: PullRef, head: string, options?: AdmitOptions): AdmitResult;
+  dequeue(pull: PullRef, reason: string): DequeueResult;
+  status(pull: PullRef, options?: StatusOptions): QueueStatus;
+  /** Whether a branch or pull request is the engine's own draft. */
+  isDraft(ref: DraftRef): boolean;
+  /** The checks the engine needs on a head and on its drafts. */
+  requiredChecks(): string[];
+  freeze(on: boolean): FreezeResult;
+  /** Read-only check of whether the engine's queue is currently frozen. */
+  freezeState(): FreezeState;
+  /** Read-only check of whether the engine's queue mode is on, off, or unreadable. */
+  mode(): QueueMode;
+  /** Whether the engine requires the head to contain the current base before admission. */
+  readonly requiresCurrentBase: boolean;
+  /** Engine-specific notice wording for queue lifecycle events. */
+  readonly notices: QueueNotices;
+  /** Behind-base branch update for engines that merge directly (`none`). */
+  updateBranch?: (options: EngineBranchUpdateOptions) => BranchUpdate;
+  /** Requeue an already-eligible pull request, where the engine distinguishes it from `admit`. */
+  requeue?: (pull: PullRef) => AdmitResult;
+  /** Classify a comment body as a queue command, for comment-driven engines. */
+  parseCommand?: (body: string) => 'queue' | 'requeue' | 'dequeue' | null;
+  /** GitHub login of the engine's bot, when the engine merges or comments as one. */
+  readonly bot?: string;
+  /** Branch prefix of the engine's own queue drafts, when it uses one. */
+  readonly branchPrefix?: string;
+  readonly setup: MergeQueueSetup;
+}
+
+/**
+ * Whether a failed command failed on GitHub's side, so the same call may pass
+ * a moment later: a 5xx, GraphQL's "Something went wrong", or a timeout. A
+ * refusal (a push since, a ruleset, a conflict) is not one.
+ */
+export function serverError(result: RunResult): boolean {
+  if (result.signal) return true;
+  return /HTTP 5\d\d\b|GraphQL: Something went wrong|\b50[234]\b|Bad Gateway|Service Unavailable|Gateway Time-?out|timed? ?out|ETIMEDOUT|ECONNRESET/i.test(
+    result.stderr,
+  );
+}
+
+/** The first line of a failure, without GitHub's timestamp and request ID. */
+export function firstLine(stderr: string): string {
+  return (
+    (stderr.trim().split('\n')[0] ?? '')
+      .replace(/ on \d{4}-\d\d-\d\dT[\d:]+Z\.?/, '')
+      .replace(/\s*Please include `[^`]*` when reporting this issue\.?/, '')
+      .trim()
+      .slice(0, 160) || 'no message'
+  );
+}
+
+/** Keeps untrusted text (bot reasons, PR paths) to bounded plain characters for notices. */
+export function plainReason(
+  text: unknown,
+  fallback = 'no reason given',
+): string {
+  const plain = (typeof text === 'string' ? text : '')
+    .replace(/[^\w .,:;()'/-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return plain || fallback;
+}
+
+/** Default runner that fails loudly if a read-only engine instance tries to run a command. */
+export const noOpRunner: Runner = (command) => ({
+  code: 1,
+  stdout: '',
+  stderr: `no runner supplied to merge-queue engine for ${command}`,
+});

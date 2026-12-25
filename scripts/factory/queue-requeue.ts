@@ -42,6 +42,7 @@ import {
   type QueueNotify,
 } from './mergify-notice.ts';
 import { MAIN_HEALTH, PRODUCT } from './project.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { hasPendingQueueCommand, submitQueueCommand } from './queue-command.ts';
 import { namedByTitle } from './queue-members.ts';
 import { failingTests } from './red-report.ts';
@@ -51,7 +52,7 @@ import { ownerRolesOf } from './watch-notify.ts';
 
 const REPO = PRODUCT.repo;
 const OWNER = PRODUCT.owner;
-const QUEUE_PREFIX = PRODUCT.mergeQueue.branchPrefix;
+const queueEngine = productQueueEngine();
 
 const REPORTS_PER_PASS = 5;
 const MAX_LOGS_PER_DRAFT = 10;
@@ -139,8 +140,10 @@ export function verifyMergifySpine(
   if (
     (draft.state !== undefined && draft.state !== 'closed') ||
     draft.merged_at !== null ||
-    draft.user?.login !== MERGE_BOT ||
-    !draft.head?.ref?.startsWith(QUEUE_PREFIX) ||
+    !queueEngine.isDraft({
+      branch: draft.head?.ref,
+      author: draft.user?.login,
+    }) ||
     draft.base?.ref !== PRODUCT.base ||
     !SHA.test(draft.head.sha) ||
     !SHA.test(draft.base.sha ?? '')
@@ -1081,11 +1084,8 @@ function alreadyRequeuedByComments(
     if (author !== OWNER) return false;
     if (body.split('\n').some((line) => line.trim() === headMarker))
       return true;
-    const trimmed = body.trim();
-    return (
-      (trimmed === '@mergifyio queue' || trimmed === '@mergifyio requeue') &&
-      Date.parse(at) >= left
-    );
+    const verb = queueEngine.parseCommand?.(body);
+    return (verb === 'queue' || verb === 'requeue') && Date.parse(at) >= left;
   });
 }
 
@@ -1201,8 +1201,10 @@ export function planStackedRequeues(
         pull &&
         positiveId(pull.number) &&
         typeof pull.head?.ref === 'string' &&
-        pull.head.ref.startsWith(QUEUE_PREFIX) &&
-        pull.user?.login === MERGE_BOT &&
+        queueEngine.isDraft({
+          branch: pull.head.ref,
+          author: pull.user?.login,
+        }) &&
         pull.merged_at === null &&
         pull.closed_at !== null &&
         Date.parse(pull.closed_at) >= since! &&
@@ -1301,8 +1303,10 @@ export function planStackedRequeues(
         const at = Date.parse(other.created_at ?? '');
         return (
           other.number !== draft.number &&
-          other.head?.ref?.startsWith(QUEUE_PREFIX) &&
-          other.user?.login === MERGE_BOT &&
+          queueEngine.isDraft({
+            branch: other.head?.ref,
+            author: other.user?.login,
+          }) &&
           Number.isFinite(at) &&
           at > created &&
           at <= left &&
