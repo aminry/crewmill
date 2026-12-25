@@ -1367,7 +1367,8 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
 - `merge-base` goes to the live owning builder only, once per head, when an approved pull request still conflicts with the base past the [pull request mover's](#the-pull-request-mover-pr-moverts) limit, a conflict dequeue included, and names up to ten conflicting files from a merge of the head with the base's tip; with no live builder owner it is not sent, and the hand-off passes give a gone owner's pull request, or the lead's own, to a builder seat.
   The GitHub collector refreshes these PRs in its batched rollup, so a change to the base alone can surface a conflict.
   `crewmill status` shows the blockers alongside approved PRs and queued PRs waiting for a draft.
-  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`; a draft's is the [pull request mover's](#the-pull-request-mover-pr-moverts)) once the Draft checks passed on that head (the check notice's record, or the head's own Draft runs when that record has none, as for a pull request with no live owner) and the Self-check for that gate is complete.
+  Ten minutes after a head is ready (the clock restarts on each push, so the head has not moved for that long), a review it owes that nobody asked for is asked by the factory (`review-ready`; a draft's is the [pull request mover's](#the-pull-request-mover-pr-moverts)) once the Draft checks passed on that head (a green the check notice told for it, or else the head's own Draft runs) and the Self-check for that gate is complete.
+  A red the check notice told is read again too: it records what was told, and a later run's green is told only to a live owner, so a red told before its owner ended would otherwise stand for a green head.
   The factory writes the `Head:` line itself only when it is missing from an otherwise complete Self-check, or names an earlier head whose own change is this head's, each against its merge base (the approval-carry rule), or an earlier head of its own since which every commit of the pull request's own is a merge (the mover's rule 1, which covers a merge that resolved a conflict); then it asks.
   The two compares of the base with each head that rule reads are read once per head in a pass.
   Otherwise `review-self-check` tells the owning builder, or the lead when no owner is live, exactly what the Self-check lacks, once per head and gate; at most ten pull request bodies are read in a pass.
@@ -1517,6 +1518,7 @@ The three-hour task check-in names the same wait in its diagnosis ([the task run
 
 The routed watch job (`--only routed --notify`, with the review queue on) runs one pass over every open pull request of the project on each tick, so the factory owns each one's progress from draft to merged (issue 3).
 It derives a state for each from facts the factory already holds: the collected state, the review queue's rows and the check notice's record, with no GitHub read.
+A told red makes a draft `draft-red` until a read finds its head green: the pass reads a red draft's checks itself, at most every five minutes, once its owner is away or the red has stood past its limit, since the check notice tells a later green only to a live owner.
 The states are `draft-red`, `review-blocked`, `review-owed`, `in-review`, `changes`, `approved-dirty`, `approved-waiting` and `queued`, with `held` for a `hold` label and `working` for a head that is its owner's with nothing due.
 `pr-mover.json` in the factory home keeps, per pull request, its head and when a pass first saw it, the state and since when, who owns the next step, the gates read on the head and the actions taken on it.
 A new head starts a new record, so its clock starts again.
@@ -1525,7 +1527,7 @@ The pass runs under `pr-mover.lock`, writes the file whole, and logs the GitHub 
 In the factory's own repository, which holds every project's pull requests, it handles only one whose body names this project's builder, as the recovery passes do.
 
 Build step 1 acts on a draft, which no other pass moves; a ready pull request's review stays the review-ready pass's (`review-ready`, above).
-A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: the check notice's record, or the head's own Draft checks runs (Factory CI in the factory's own repository), read again after five minutes while not green.
+A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository), read again after five minutes while not green.
 Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
 With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
@@ -1572,7 +1574,7 @@ No action is left:
 
 The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
 A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
-A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action yet on `draft-red`.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action on `draft-red` but reading its checks again.
 Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
 
 #### Measuring the mover

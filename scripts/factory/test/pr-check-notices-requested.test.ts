@@ -74,6 +74,9 @@ function fixture(settings: CheckRequestSettings | null = label) {
   const stateFile = join(testTempDir('pr-check-requested-'), 'notices.json');
   const runs: Run[] = [];
   const notices: string[] = [];
+  /** The live owner sessions, and what a delivery to the owner returns. */
+  const owners = new Set([owner]);
+  const delivery: { result: boolean | 'absent' } = { result: true };
   const run = vi.fn<Runner>((command, args) => {
     expect(command).toBe('gh');
     const path = args[1]!;
@@ -143,11 +146,11 @@ function fixture(settings: CheckRequestSettings | null = label) {
     prCheckNotices({
       run,
       stateFile,
-      owners: new Set([owner]),
+      owners,
       notify: (to, text) => {
         expect(to).toBe(owner);
-        notices.push(text);
-        return true;
+        if (delivery.result === true) notices.push(text);
+        return delivery.result;
       },
       out: () => {},
       checkRequest: settings,
@@ -182,6 +185,8 @@ function fixture(settings: CheckRequestSettings | null = label) {
   return {
     runs,
     notices,
+    owners,
+    delivery,
     tick,
     green,
     jobReads,
@@ -459,6 +464,46 @@ test.each(['failure', 'timed_out'])(
       notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
       notice('green', 101),
     ]);
+    expect(green()).toBe(true);
+    expect(green(fresh())).toBe(true);
+  },
+);
+
+test.each([
+  ['its owner session is gone', 'gone'],
+  ['the delivery to its owner is absent', 'absent'],
+] as const)(
+  'a head told red early reads green after the newer green when %s (issue 110)',
+  (_case, how) => {
+    const { runs, notices, owners, delivery, tick, green, fresh } =
+      fixture(null);
+    runs.push(
+      {
+        id: 100,
+        conclusion: 'failure',
+        jobs: [job('Draft checks', 'failure')],
+      },
+      pendingRun(101),
+    );
+    expect(tick()).toBe(true);
+    expect(notices).toEqual([
+      notice('red', 100, ` Failed in Draft checks.${stillRunning(101)}`),
+    ]);
+    expect(green()).toBe(false);
+
+    // The owner ends before the newer run's green is told.
+    if (how === 'gone') {
+      owners.clear();
+      owners.add('0'.repeat(8) + owner.slice(8));
+    } else delivery.result = 'absent';
+    finish(runs[1]!, {
+      id: 101,
+      status: 'completed',
+      conclusion: 'success',
+      jobs: [job('Draft checks')],
+    });
+    expect(tick()).toBe(true);
+    expect(notices).toHaveLength(1);
     expect(green()).toBe(true);
     expect(green(fresh())).toBe(true);
   },
