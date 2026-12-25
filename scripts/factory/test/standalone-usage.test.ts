@@ -77,7 +77,8 @@ const LIMIT_TEXT =
 
 // Each turn reads its quota and clock from $FAKE_CONFIG, adds the next real
 // turn's counts to the session's totals (kept in $FAKE_STATE), and answers. A
-// prompt with LIMIT is refused at the weekly limit, as the real CLI did.
+// prompt with LIMIT is refused at the weekly limit (or `limitType`), as the
+// real CLI did.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
@@ -90,22 +91,36 @@ const was = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { 
 const out = (event) => process.stdout.write(JSON.stringify({ ...event, session_id: id, written_at: config.at }) + '\\n');
 out({ type: 'system', subtype: 'init', mcp_servers: [] });
 if (prompt.includes('LIMIT')) {
-  out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: config.weekReset, rateLimitType: 'seven_day', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false } });
+  out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: config.weekReset, rateLimitType: config.limitType || 'seven_day', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false } });
   out({ type: 'assistant', message: { model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: config.limitText }] }, error: 'rate_limit' });
   // The last result's total read back a hair under, as a real 0.0039042800000000004 came back 0.00390428.
   out({ type: 'result', subtype: 'success', is_error: true, total_cost_usd: was.cost * (1 - 1e-13), modelUsage: was.usage, result: config.limitText });
   process.exit(1);
 }
-const add = config.turns[was.turn % config.turns.length];
-const prev = was.usage[config.model] || {};
-const sum = {};
-for (const [key, value] of Object.entries(add)) sum[key] = (prev[key] || 0) + value;
-const now = { turn: was.turn + 1, cost: was.cost + add.costUSD, usage: { [config.model]: { ...sum, contextWindow: 1000000, canonicalModel: config.model, provider: 'firstParty', costBasis: 'list' } } };
+// Each model of the turn adds its next real counts; with OMIT the second model
+// is not used and its totals are left out of the result, as a CLI may.
+const omit = prompt.includes('OMIT') && config.second;
+const usage = { ...was.usage };
+let cost = was.cost;
+for (const model of [config.model, ...(config.second ? [config.second] : [])]) {
+  if (omit && model === config.second) continue;
+  const add = model === config.model ? config.turns[was.turn % config.turns.length] : config.secondTurn;
+  const prev = usage[model] || {};
+  const sum = {};
+  for (const [key, value] of Object.entries(add)) sum[key] = (prev[key] || 0) + value;
+  usage[model] = { ...sum, contextWindow: 1000000, canonicalModel: model, provider: 'firstParty', costBasis: 'list' };
+  cost += add.costUSD;
+}
+const now = { turn: was.turn + 1, cost, usage };
 fs.writeFileSync(file, JSON.stringify(now));
 out({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: config.fiveReset, rateLimitType: 'five_hour', overageStatus: 'rejected', isUsingOverage: false,
   unifiedWindows: { five_hour: { utilization: config.five, resetsAt: config.fiveReset, status: 'allowed' }, seven_day: { utilization: config.week, resetsAt: config.weekReset, status: 'allowed' } } } });
+// With OVERAGE the week is refused, and the turn still completes on overage.
+if (prompt.includes('OVERAGE'))
+  out({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: config.weekReset, rateLimitType: 'seven_day', overageStatus: 'allowed', isUsingOverage: true } });
 out({ type: 'assistant', message: { model: config.model, role: 'assistant', content: [{ type: 'text', text: 'ok' }] } });
-out({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: now.cost, modelUsage: now.usage, result: 'ok' });
+const reported = omit ? Object.fromEntries(Object.entries(usage).filter(([model]) => model !== config.second)) : usage;
+out({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: now.cost, modelUsage: reported, result: 'ok' });
 `;
 
 const NOW = new Date('2026-12-25T18:09:21.000Z');
@@ -137,7 +152,9 @@ function setup() {
   const claude = join(bin, 'claude');
   standIn(claude, FAKE_CLAUDE);
   const config = join(root, 'config.json');
-  const configure = (quota: { five: number; week: number }) =>
+  const configure = (
+    quota: { five: number; week: number } & Record<string, unknown>,
+  ) =>
     writeFileSync(
       config,
       JSON.stringify({
@@ -326,10 +343,14 @@ describe("Claude Code's stream-json, read for cost and quota", () => {
         resetsAt: 1797922800,
       }),
     ).toBeNull();
-    // Nor does a refusal on one: the account's other models have room.
-    expect(
-      readRateLimit({ ...refused, rateLimitType: 'seven_day_opus' }),
-    ).toBeNull();
+    // A refusal on one gives no reading either, but binds the account until
+    // its reset, as the refusal's wording does on Paseo; so does one of a
+    // type the factory does not know.
+    for (const type of ['seven_day_opus', 'overage'])
+      expect(readRateLimit({ ...refused, rateLimitType: type })).toEqual({
+        windows: [],
+        rejected: { resetsAt: '2026-12-22T07:00:00.000Z' },
+      });
     // A refusal that names no window binds the account, with no window to fill.
     expect(readRateLimit({ status: 'rejected', resetsAt: 1797922800 })).toEqual(
       {
@@ -650,6 +671,89 @@ describe('the standalone runtime records each turn for the cost report and routi
     expect(route({})).toEqual(SOL);
     // Past the reset the limit is gone.
     expect(recordedLimits(t.env, new Date(WEEK_RESET))).toEqual([]);
+  });
+
+  test('a refusal on a per-model window binds the account too, by the refusal and by its wording alike', async () => {
+    const t = setup();
+    t.configure({
+      five: 0.49,
+      week: 0.27,
+      limitType: 'seven_day_opus',
+      limitText:
+        "You've hit your Opus limit · resets Dec 28 at 11pm (America/Los_Angeles)",
+    });
+    const id = t.start();
+    await t.turns(id, 1);
+    t.runtime.send(id, 'LIMIT');
+    const record = await t.turns(id, 2);
+    expect(record.lastTurn?.limit).toEqual({ resetsAt: WEEK_RESET });
+    expect(recordedLimits(t.env, NOW)).toEqual([
+      {
+        account: 'claude',
+        until: new Date(WEEK_RESET),
+        seen: NOW,
+        session: id,
+      },
+    ]);
+    // Read from the wording alone, the same limit: one rule for both signals.
+    t.store.update(id, (current) => ({
+      ...current,
+      lastTurn: { ...current.lastTurn!, limit: undefined },
+    }));
+    expect(
+      recordedLimits(t.env, NOW, 'America/Los_Angeles').map((one) =>
+        one.until.toISOString(),
+      ),
+    ).toEqual([WEEK_RESET]);
+    // The refusal gives no quota reading: its window is not the account's.
+    expect(t.runtime.usage().map((one) => one.usedPct)).toEqual([49, 27]);
+  });
+
+  test('a turn that completed after a refusal (on overage) records no limit', async () => {
+    const t = setup();
+    const id = t.start();
+    await t.turns(id, 1);
+    t.runtime.send(id, 'OVERAGE');
+    const record = await t.turns(id, 2);
+    expect(record.status).toBe('idle');
+    expect(record.lastTurn).toMatchObject({ outcome: 'completed' });
+    expect(record.lastTurn?.limit).toBeUndefined();
+    expect(limitOf(id, t.env)).toBeNull();
+    expect(recordedLimits(t.env, NOW)).toEqual([]);
+    // The refused week still reads as used up, for the router's own 100% rule.
+    expect(
+      t.runtime.usage().find((one) => one.window === 'weekly')?.usedPct,
+    ).toBe(100);
+  });
+
+  test('a model a result leaves out keeps its totals, so its tokens are not counted again when it comes back', async () => {
+    const t = setup();
+    const SECOND = 'claude-sonnet-5-5';
+    const each = {
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadInputTokens: 100,
+      cacheCreationInputTokens: 0,
+      cacheCreationEphemeral5mInputTokens: 0,
+      cacheCreationEphemeral1hInputTokens: 0,
+      costUSD: 0.0001,
+    };
+    t.configure({ five: 0.49, week: 0.27, second: SECOND, secondTurn: each });
+    const id = t.start();
+    await t.turns(id, 1);
+    // A turn that does not use the second model, whose result leaves it out.
+    t.runtime.send(id, 'OMIT');
+    await t.turns(id, 2);
+    t.runtime.send(id, 'third');
+    const record = await t.turns(id, 3);
+    // Two turns used it: twice its counts, not three times.
+    expect(record.tokens?.[DAY]?.[SECOND]).toMatchObject({
+      input: 20,
+      output: 10,
+      cacheRead: 200,
+    });
+    expect(record.tokens?.[DAY]?.[SECOND]?.costUsd).toBeCloseTo(0.0002, 10);
+    expect(record.providerUsage?.[SECOND]).toMatchObject({ input: 20 });
   });
 
   test("a limit named only in the turn's error is read from its wording", async () => {

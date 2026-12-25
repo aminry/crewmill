@@ -1183,7 +1183,7 @@ Each turn's cost, tokens and the account's quota come from the CLI's own JSON ou
 - The task runner's per-task tokens (`taskUsageReader`) read the same counts.
 - A turn's last `rate_limit_event` is the account's quota (`quota`): its `five_hour` and `seven_day` windows are the `5-hour` and `weekly` readings `usage()` gives the collect job's poll, the newest whole one per account and window, and a refusal (`status: rejected`) is its window used up.
 - A reported dollar total a float hair (`COST_NOISE_USD`) under the last one is the same total, not a restart, for the cost and the token totals.
-- A turn refused at the limit records `lastTurn.limit` with the provider's reset time; `limitOf` and `recordedLimits` read it, or the reset the turn's error names in the wording they read on Paseo, and routing rules the account out until then.
+- A failed turn the provider refused (`status: rejected`, whatever window it names, a per-model one included, as the same refusal's wording binds the account on Paseo) records `lastTurn.limit` with the provider's reset time; `limitOf` and `recordedLimits` read it, or the reset the turn's error names in the wording they read on Paseo, and routing rules the account out until then.
 
 ## Installing
 

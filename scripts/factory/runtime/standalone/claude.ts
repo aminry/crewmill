@@ -192,7 +192,7 @@ export function readModelUsage(
   return models;
 }
 
-/** Claude Code's names of the account-wide windows; per-model ones do not route. */
+/** Claude Code's names of the account-wide windows; a per-model one gives no quota reading. */
 const WINDOWS: Record<string, QuotaWindow['window']> = {
   five_hour: '5-hour',
   seven_day: 'weekly',
@@ -232,15 +232,16 @@ export function readRateLimit(
   if (isObject(info.unifiedWindows))
     for (const [name, one] of Object.entries(info.unifiedWindows))
       if (isObject(one)) add(name, one.utilization, one.resetsAt);
-  // A refusal at an account-wide window's limit, or one that names no window,
-  // binds the account; a refusal on a per-model window (`seven_day_opus`)
-  // leaves its other models room, so it does not route, as on Paseo.
-  const typed = typeof info.rateLimitType === 'string';
+  // Every refusal binds the account until its reset, whatever window it names
+  // (a per-model one such as `seven_day_opus`, or one the factory does not
+  // know): the same refusal's wording binds it on Paseo, and a refusal read
+  // as room would start sessions only to be refused. Only an account-wide
+  // window gives a quota reading.
+  const rejected = info.status === 'rejected';
   const refused =
-    info.status === 'rejected' && typed
-      ? WINDOWS[info.rateLimitType as string]
+    rejected && typeof info.rateLimitType === 'string'
+      ? WINDOWS[info.rateLimitType]
       : undefined;
-  const rejected = info.status === 'rejected' && (!typed || !!refused);
   // A refusal at a window's limit is that window used up.
   if (refused) {
     const at = windows.findIndex((one) => one.window === refused);
