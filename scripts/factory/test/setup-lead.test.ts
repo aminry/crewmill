@@ -1058,24 +1058,26 @@ describe('the first-work step', () => {
   test('a body filled in from the template holds the task on the issues it names', () => {
     const template = issueTemplate('o/r', labels);
     // The body lines as written to the body file: below "body:", without the
-    // listing's indent, with the placeholders filled in.
+    // listing's indent, with the placeholder filled in.
     const body = template
       .slice(template.indexOf('  body:') + 1)
       .filter((line) => line.startsWith('    '))
       .map((line) => line.slice(4))
       .join('\n')
-      .replaceAll('<N>', '12')
-      .replaceAll('<M>', '34');
+      .replaceAll('<N>', '12');
     expect(body).toBe(
-      '## Acceptance criteria\n- what is true once it is done, one line each\nDepends on: #12, #34',
+      '## Acceptance criteria\n- what is true once it is done, one line each\nDepends on: #12',
     );
-    expect(issueBodyDependencies(body)).toEqual(['12', '34']);
-    // One placeholder filled in, the other line deleted: one issue named.
-    expect(
-      issueBodyDependencies(
-        body.replace('Depends on: #12, #34', 'Depends on: #12'),
-      ),
-    ).toEqual(['12']);
+    expect(issueBodyDependencies(body)).toEqual(['12']);
+    // The note's form for several issues, written on the same line.
+    const several = /name several as (#\d+(?:, #\d+)+)/.exec(
+      template.join('\n'),
+    )?.[1];
+    expect(several).toBe('#12, #34');
+    expect(issueBodyDependencies(body.replace('#12', several!))).toEqual([
+      '12',
+      '34',
+    ]);
   });
 
   /** Each builder role label's open issues; a role not named has none. */

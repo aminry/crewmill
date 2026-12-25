@@ -105,8 +105,8 @@ export function issueTemplate(repo: string, labels: FirstWorkLabels): string[] {
     '    - what is true once it is done, one line each',
     // issueBodyDependencies (task-store/store.ts) reads only a line that
     // holds nothing else, so the note on it stays on a line of its own.
-    '    Depends on: #<N>, #<M>',
-    '  the Depends on line is optional: the task starts once every issue it names closes as completed',
+    '    Depends on: #<N>',
+    '  the Depends on line is optional: the task starts once every issue it names closes as completed (name several as #12, #34)',
     `  gh issue create -R ${repo} --title '<title>' ${exampleLabels.join(' ')} --body-file <file>`,
   ];
 }
