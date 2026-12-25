@@ -425,13 +425,13 @@ describe('installation setup step', () => {
 
 describe('checkoutPath', () => {
   test('expands ~/ and takes only absolute paths', () => {
-    expect(checkoutPath('~/code/widgets', '/Users/me')).toBe(
-      '/Users/me/code/widgets',
+    expect(checkoutPath('~/code/widgets', '/srv/me')).toBe(
+      '/srv/me/code/widgets',
     );
-    expect(checkoutPath(' /srv/widgets/ ', '/Users/me')).toBe('/srv/widgets');
-    expect(checkoutPath('widgets', '/Users/me')).toBeNull();
-    expect(checkoutPath('', '/Users/me')).toBeNull();
-    expect(checkoutPath(true, '/Users/me')).toBeNull();
+    expect(checkoutPath(' /srv/widgets/ ', '/srv/me')).toBe('/srv/widgets');
+    expect(checkoutPath('widgets', '/srv/me')).toBeNull();
+    expect(checkoutPath('', '/srv/me')).toBeNull();
+    expect(checkoutPath(true, '/srv/me')).toBeNull();
   });
 });
 
