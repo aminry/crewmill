@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process';
 import {
   appendFileSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   writeFileSync,
 } from 'node:fs';
@@ -184,7 +185,7 @@ describe('the chat feed', () => {
     ]);
   });
 
-  test('names a held or failed session once', () => {
+  test('names a held, failed or archived session once', () => {
     const t = installation();
     const feed = createChatFeed({
       store: t.store,
@@ -204,6 +205,12 @@ describe('the chat feed', () => {
         ],
       },
     ]);
+    expect(feed.poll()).toEqual([]);
+    t.store.update(t.lead, (record) => ({ ...record, status: 'archived' }));
+    expect(feed.poll()).toEqual([
+      { kind: 'state', lines: ['lead is archived'] },
+    ]);
+    expect(feed.poll()).toEqual([]);
     expect(feed.poll()).toEqual([]);
   });
 
@@ -376,6 +383,116 @@ describe('crewmill chat', () => {
       // eslint-disable-next-line no-control-regex
       expect(shown.replace(own, '')).not.toMatch(/[\x1b\x07\u202e]/);
     }
+  });
+
+  /** Run the chat on lines typed or piped in, ended by `end`: its exit status and what it showed. */
+  const chatOn = (t: ReturnType<typeof installation>, tty = false) => {
+    const out: string[] = [];
+    const input = new PassThrough();
+    const exit = runChat({
+      role: 'lead',
+      history: 0,
+      paths: factoryPaths(t.env),
+      env: t.env,
+      run: realRunner,
+      input,
+      write: (value) => out.push(value),
+      tty,
+      intervalMs: 10,
+    });
+    return { out, input, exit, shown: () => out.join('') };
+  };
+  /** The lead's first turn has taken its prompt and ended. */
+  const firstTurnEnded = (t: ReturnType<typeof installation>) => {
+    t.store.claim(t.lead, 1);
+    t.store.update(t.lead, (record) => ({
+      ...record,
+      status: 'idle',
+      turns: 1,
+      lastTurn: {
+        n: 1,
+        outcome: 'completed',
+        endedAt: '2026-12-25T10:01:00Z',
+        costUsd: 0,
+      },
+    }));
+  };
+
+  test('from a pipe, a held session ends the chat with exit 1, and the lines it did not take are named', async () => {
+    const t = installation();
+    firstTurnEnded(t);
+    const chat = chatOn(t);
+    chat.input.write('hello lead\n');
+    await until(() => chat.shown().includes('sent to lead'));
+    // The supervisor could not start its CLI: its turns are held, and the
+    // message stays in its inbox.
+    t.store.update(t.lead, (record) => ({
+      ...record,
+      status: 'failed',
+      reason: 'the claude CLI is not installed',
+      held: 'the claude CLI is not installed',
+    }));
+    chat.input.end();
+    expect(await chat.exit).toBe(1);
+    expect(chat.shown()).toContain(
+      'lead is held: the claude CLI is not installed; no turn starts until it is resumed',
+    );
+    expect(chat.shown()).toContain(
+      'a line you sent was not taken: lead is held, and its inbox keeps what you sent until it is resumed',
+    );
+    expect(t.store.waiting(t.lead)).toBeTruthy();
+  });
+
+  test('from a pipe, an archived session ends the chat with exit 1', async () => {
+    const t = installation();
+    firstTurnEnded(t);
+    const chat = chatOn(t);
+    chat.input.write('hello lead\n');
+    await until(() => chat.shown().includes('sent to lead'));
+    t.runtime.archive(t.lead);
+    chat.input.end();
+    expect(await chat.exit).toBe(1);
+    expect(chat.shown()).toContain(
+      'a line you sent was not taken: lead is archived; send again once the roster names its successor',
+    );
+  });
+
+  test('a lead replaced before it took the owner’s line says the line was lost, and follows the successor', async () => {
+    const t = installation();
+    firstTurnEnded(t);
+    const chat = chatOn(t, true);
+    chat.input.write('hello lead\r');
+    await until(() => chat.shown().includes('sent to lead'));
+    const next = t.runtime.start({
+      role: 'lead',
+      entry: ENTRY,
+      workspace: { folder: t.checkout },
+      labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+      prompt: 'You are the next lead.',
+      interactive: true,
+    }).id!;
+    writeFileSync(
+      join(t.home, 'roster.md'),
+      readFileSync(join(t.home, 'roster.md'), 'utf8').replace(t.lead, next),
+    );
+    await until(() => chat.shown().includes('the roster moved'));
+    chat.input.end();
+    expect(await chat.exit).toBe(0);
+    expect(chat.shown()).toContain(
+      `a line you sent was not taken: ${t.lead.slice(0, 8)} was replaced first, and its inbox went with it; send again`,
+    );
+    expect(chat.shown()).toContain(
+      `lead is now ${next.slice(0, 8)} (the roster moved from ${t.lead.slice(0, 8)})`,
+    );
+  });
+
+  test('from a pipe, a line the send refuses ends the chat with exit 1', async () => {
+    const t = installation();
+    firstTurnEnded(t);
+    const chat = chatOn(t);
+    chat.input.end('-not delivered\n');
+    expect(await chat.exit).toBe(1);
+    expect(chat.shown()).toContain('the message may not start with "-"');
   });
 
   test('refuses on Paseo, and without a standalone session on the roster', async () => {

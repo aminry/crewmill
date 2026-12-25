@@ -145,10 +145,11 @@ export function recipientProblem(
   unloaded?: (id: string) => string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  if (!Array.isArray(agents)) return 'the paseo session list could not be read';
+  if (!Array.isArray(agents))
+    return "the agent runtime's session list could not be read";
   const agent = (agents as Listed[]).find((one) => one?.id === id);
   if (!agent)
-    return `${id.slice(0, 8)} is not listed by paseo (archived, or the roster lags a recycle)`;
+    return `${id.slice(0, 8)} is not listed by the agent runtime (archived, or the roster lags a recycle)`;
   const label = ROLE_LABEL[role];
   if (
     label !== undefined &&
@@ -191,13 +192,16 @@ export function reloadProblem(
   runtime?: AgentRuntime,
 ): string | null {
   let body: SessionDetail | null = null;
+  let kind = runtime?.kind ?? 'paseo';
   try {
-    body = runtimeFor(run, { runtime }).inspect(id);
+    const resolved = runtimeFor(run, { runtime });
+    kind = resolved.kind;
+    body = resolved.inspect(id);
   } catch {
     // Unreadable or failed: refused below.
   }
   if (body?.id !== id || typeof body.archived !== 'boolean')
-    return `${id.slice(0, 8)} is unloaded, and paseo inspect could not show whether it is archived`;
+    return `${id.slice(0, 8)} is unloaded, and ${kind} inspect could not show whether it is archived`;
   if (body.archived)
     return `${id.slice(0, 8)} is archived: a message would revive it`;
   return null;
@@ -289,7 +293,7 @@ export function sendToRole(
   if (message.startsWith('-'))
     return fail(
       2,
-      'the message may not start with "-" (paseo would read a flag)',
+      'the message may not start with "-" (a runtime command line would read a flag)',
     );
   if (!deps.roster)
     return fail(
@@ -385,7 +389,7 @@ export function sendToRole(
   if (!sent.delivered)
     return fail(
       1,
-      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
+      `${runtime.kind} send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
     );
   if (role === 'lead') countLeadMessage(deps, message);
   deps.out(

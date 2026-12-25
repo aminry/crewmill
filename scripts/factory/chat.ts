@@ -116,6 +116,7 @@ export function createChatFeed(options: ChatFeedOptions) {
   const turns = new Map<number, TurnView>();
   let held: string | undefined;
   let failed: string | undefined;
+  let archived = false;
 
   const itemEntry = (item: FeedItem): ChatEntry =>
     item.kind === 'text'
@@ -213,8 +214,11 @@ export function createChatFeed(options: ChatFeedOptions) {
         if (why)
           entries.push({ kind: 'state', lines: [`${name} failed: ${why}`] });
       }
-      if (record.status === 'archived')
-        entries.push({ kind: 'state', lines: [`${name} is archived`] });
+      if ((record.status === 'archived') !== archived) {
+        archived = !archived;
+        if (archived)
+          entries.push({ kind: 'state', lines: [`${name} is archived`] });
+      }
       return entries;
     },
   };
@@ -334,6 +338,18 @@ export async function runChat(deps: ChatDeps): Promise<number> {
 
   let pending = '';
   let inputEnded = false;
+  // A line that did not reach the session: from a pipe, the chat then exits 1.
+  let undelivered = false;
+  /** The owner's lines no turn will take now, named once, then let go. */
+  const notTaken = (why: string) => {
+    if (!sent.length) return;
+    const many = sent.length > 1;
+    show([
+      `${many ? `${sent.length} lines you sent were` : 'a line you sent was'} not taken: ${why}`,
+    ]);
+    sent.length = 0;
+    undelivered = true;
+  };
   const send = (text: string) => {
     const notes: string[] = [];
     const result = sendToRole(
@@ -348,6 +364,7 @@ export async function runChat(deps: ChatDeps): Promise<number> {
       text,
     );
     if (result.code === 0) sent.push(deskTag(deps.role, deps.env) + text);
+    else undelivered = true;
     show([{ kind: 'note', lines: notes }]);
   };
   lines.on('line', (line) => {
@@ -373,6 +390,10 @@ export async function runChat(deps: ChatDeps): Promise<number> {
         const now = seated();
         if (now && now !== id) {
           show(feed.poll());
+          // The old session's inbox goes with it: what it did not take is lost.
+          notTaken(
+            `${id!.slice(0, 8)} was replaced first, and its inbox went with it; send again`,
+          );
           show([
             `${deps.role} is now ${now.slice(0, 8)} (the roster moved from ${id!.slice(0, 8)})`,
           ]);
@@ -382,9 +403,19 @@ export async function runChat(deps: ChatDeps): Promise<number> {
         show(feed.poll());
         if (inputEnded && !deps.tty) {
           const current = store.read(id!);
-          if (settled(store, current) && !sent.length) {
+          // Held or archived: no turn takes the lines left (a failed turn
+          // does not stop the next), so the chat names them and ends.
+          if (current.held || current.status === 'archived') {
             show(feed.poll());
-            finish(current.held || current.status === 'failed' ? 1 : 0);
+            notTaken(
+              current.held
+                ? `${deps.role} is held, and its inbox keeps what you sent until it is resumed`
+                : `${deps.role} is archived; send again once the roster names its successor`,
+            );
+            finish(1);
+          } else if (settled(store, current) && !sent.length) {
+            show(feed.poll());
+            finish(undelivered || current.status === 'failed' ? 1 : 0);
           }
         }
       } catch (error) {
