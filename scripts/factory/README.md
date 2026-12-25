@@ -929,6 +929,12 @@ It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED
 
 To add a step, write its module under `setup/steps/`, put it in its place in `SETUP_STEPS`, and keep its plan the only source of what it changes: the conformance test in `test/setup-engine.test.ts` runs every registered step's plan and apply and fails on a change it did not plan.
 
+## Agent runtimes (`runtime/`)
+
+Session reads go through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
+The Paseo implementation (`runtime/paseo.ts`) wraps Paseo's read-only commands (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`) with the same argument lists and error handling as before; write operations (`start`, `send`, `archive`, `resume`, workspace create and archive) follow in the next step.
+A boundary test in `test/runtime.test.ts` checks that no factory module outside `runtime/paseo.ts` invokes read-only `paseo` commands directly.
+
 ## Installing
 
 Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the launchd agent and the wrappers and keeps the log.

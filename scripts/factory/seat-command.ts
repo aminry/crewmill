@@ -1,10 +1,11 @@
 import { isBuilderRole } from './builders.ts';
 import { withLock } from './lock.ts';
-import { ensureRoot, type Paths } from './log.ts';
+import { ensureRoot, sharedRoot, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
 import { assignRoster, type PaseoAgent } from './roster.ts';
-import { json, type Runner } from './runner.ts';
-import { LISTING, projectScope, scopedRunner } from './session-listing.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import type { Runner } from './runner.ts';
+import { projectScope } from './session-listing.ts';
 import { importSeats, writeSeatPointers } from './seat-migration.ts';
 import {
   initSeatState,
@@ -24,6 +25,7 @@ export function seatCommand(
   run: Runner,
   now: Date,
   out: (line: string) => void,
+  runtime?: AgentRuntime,
 ) {
   const [action, name, third, reason] = args;
   const caller = env.PASEO_AGENT_ID;
@@ -76,11 +78,11 @@ export function seatCommand(
     ensureRoot(paths);
     return withLock(rosterLockPath(paths.root), () => {
       // A session Paseo created late counts as listed too (session-listing.ts).
-      const agents = json<PaseoAgent[]>(
-        scopedRunner(run, projectScope()),
-        'paseo',
-        [...LISTING],
-      );
+      const agents = runtimeFor(run, {
+        runtime,
+        root: sharedRoot(paths, env),
+        env,
+      }).list({ lateStarts: projectScope() }) as PaseoAgent[];
       assignRoster(paths.root, role, third, agents);
       out(`assigned ${role} in the private factory roster`);
       return 0;

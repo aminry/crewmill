@@ -80,6 +80,11 @@ import {
   type PendingLaunch,
   type ProjectCaps,
 } from './session-caps.ts';
+import {
+  runtimeFor,
+  type AgentRuntime,
+  type SessionDetail,
+} from './runtime/index.ts';
 import { json, type Runner } from './runner.ts';
 import { sendBehavior } from './send.ts';
 import { ensureScratchRoot } from './scratch.ts';
@@ -101,6 +106,7 @@ interface Workspace {
 interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   scratch: string;
   mode: 'dry' | 'on';
@@ -171,13 +177,14 @@ const occupant = (agent: Agent, review: ReviewRequest) =>
   agent.workspaceId === review.workspace &&
   UUID.test(agent.id);
 
-const workspaces = (run: Runner) =>
-  json<Workspace[]>(run, 'paseo', [
-    'workspace',
-    'ls',
-    '--background',
-    '--json',
-  ]);
+const workspaces = (run: Runner, runtime?: AgentRuntime): Workspace[] =>
+  runtimeFor(run, { runtime })
+    .workspace.list()
+    .flatMap((one) =>
+      typeof one.id === 'string' && typeof one.cwd === 'string'
+        ? [{ workspaceId: one.id, cwd: one.cwd }]
+        : [],
+    );
 
 /**
  * The Paseo project a review workspace opens in: the configured one, else the
@@ -188,17 +195,15 @@ export function reviewProjectId(
   run: Runner,
   configured: string,
   checkout: string,
+  runtime?: AgentRuntime,
 ) {
   if (configured) return configured;
-  return paseoProjectIdAt(
-    json<unknown>(run, 'paseo', ['project', 'ls', '--json']),
-    checkout,
-  );
+  return paseoProjectIdAt(runtimeFor(run, { runtime }).projects(), checkout);
 }
 
 /** Exported for its test; `configured` is the project file's or installation's ID. */
 export function openWorkspace(
-  deps: Pick<Deps, 'run'>,
+  deps: Pick<Deps, 'run' | 'runtime'> & Partial<Pick<Deps, 'paths'>>,
   cwd: string,
   title: string,
   configured = PRODUCT.paseoProjectId,
@@ -211,12 +216,21 @@ export function openWorkspace(
   const dir = lstatSync(cwd);
   if (!dir.isDirectory() || dir.uid !== process.getuid!() || dir.mode & 0o077)
     return;
-  const known = workspaces(deps.run).filter((one) => one.cwd === cwd);
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: deps.paths ? sharedRoot(deps.paths) : undefined,
+  });
+  const known = workspaces(deps.run, runtime).filter((one) => one.cwd === cwd);
   if (known.length > 1)
     throw new Error('More than one review workspace uses the same folder');
   const project = known[0]
     ? configured
-    : reviewProjectId(deps.run, configured, join(homedir(), PRODUCT.checkout));
+    : reviewProjectId(
+        deps.run,
+        configured,
+        join(homedir(), PRODUCT.checkout),
+        runtime,
+      );
   if (!known[0] && !project) return;
   const workspace =
     known[0] ??
@@ -238,11 +252,11 @@ export function openWorkspace(
     : undefined;
 }
 
-const listAgents = (run: Runner): Agent[] => {
-  const listed = json<Agent[]>(run, 'paseo', ['ls', '--json', '--background']);
+const listAgents = (run: Runner, runtime?: AgentRuntime): Agent[] => {
+  const listed = runtimeFor(run, { runtime }).list();
   if (!Array.isArray(listed))
     throw new Error('Unreadable review session listing');
-  return listed;
+  return listed as Agent[];
 };
 
 /**
@@ -605,14 +619,6 @@ function startReview(
   }
 }
 
-interface InspectedReview {
-  Id?: string;
-  Archived?: boolean;
-  CreatedAt?: string;
-  Model?: string;
-  LastUsage?: { CostUsd?: number };
-}
-
 function retireReview(
   deps: Deps,
   review: ReviewRequest,
@@ -637,6 +643,10 @@ function retireReview(
   )
     return;
   const workspace = review.workspace;
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
   let known: Workspace | undefined;
   if (workspace) {
     if (
@@ -645,23 +655,21 @@ function retireReview(
       )
     )
       return;
-    known = workspaces(deps.run).find((one) => one.workspaceId === workspace);
+    known = workspaces(deps.run, runtime).find(
+      (one) => one.workspaceId === workspace,
+    );
     if (known && known.cwd !== join(deps.scratch, `review-${review.id}`))
       return;
   }
   if (review.agent) {
-    const inspected = json<InspectedReview>(deps.run, 'paseo', [
-      'inspect',
-      review.agent,
-      '--json',
-    ]);
+    const inspected: SessionDetail = runtime.inspect(review.agent);
     if (
-      inspected.Id !== review.agent ||
-      typeof inspected.Archived !== 'boolean'
+      inspected.id !== review.agent ||
+      typeof inspected.archived !== 'boolean'
     )
       return;
-    if (!inspected.Archived && !agent) return;
-    const amount = inspected.LastUsage?.CostUsd;
+    if (!inspected.archived && !agent) return;
+    const amount = inspected.cost;
     if (
       !review.cost &&
       typeof amount === 'number' &&
@@ -673,14 +681,14 @@ function retireReview(
         current.cost = {
           amount,
           at: now,
-          model: inspected.Model ?? 'unknown',
-          created: inspected.CreatedAt ?? current.startedAt ?? now,
+          model: inspected.model ?? 'unknown',
+          created: inspected.createdAt ?? current.startedAt ?? now,
         };
         save();
       });
     }
     if (
-      !inspected.Archived &&
+      !inspected.archived &&
       deps.run('paseo', [
         'archive',
         review.agent,
@@ -825,7 +833,11 @@ export function tickReviews(deps: Deps) {
         writeDispatch(deps.paths, { ...baseDispatch(), noRoom: [] });
         return;
       }
-      const listed = listAgents(deps.run);
+      const runtime = runtimeFor(deps.run, {
+        runtime: deps.runtime,
+        root: sharedRoot(deps.paths),
+      });
+      const listed = listAgents(deps.run, runtime);
       /** Whoever waits for a request that will get no verdict is told, once: as the pass makes it `failed`. */
       const tellLost = (review: ReviewRequest) => {
         try {
@@ -876,7 +888,7 @@ export function tickReviews(deps: Deps) {
                     TURN_GRACE
                   )
                     return;
-                  const known = workspaces(deps.run).find(
+                  const known = workspaces(deps.run, runtime).find(
                     (one) =>
                       one.cwd === join(deps.scratch, `review-${review.id}`),
                   );
@@ -929,13 +941,9 @@ export function tickReviews(deps: Deps) {
                 deps.now().getTime() - Date.parse(since ?? '') >= span;
               const archived = () => {
                 if (agent || !review.agent) return false;
-                const inspected = json<InspectedReview>(deps.run, 'paseo', [
-                  'inspect',
-                  review.agent,
-                  '--json',
-                ]);
+                const inspected = runtime.inspect(review.agent);
                 return (
-                  inspected.Id === review.agent && inspected.Archived === true
+                  inspected.id === review.agent && inspected.archived === true
                 );
               };
               const ended =
@@ -1020,7 +1028,7 @@ export function tickReviews(deps: Deps) {
               check: (startingId) => {
                 let fresh: Agent[];
                 try {
-                  fresh = listAgents(deps.run);
+                  fresh = listAgents(deps.run, runtime);
                 } catch {
                   deps.out(
                     `REVIEW ACTION: could not check installation session cap before starting review ${startingId}`,

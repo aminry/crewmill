@@ -7,48 +7,36 @@
 // worktree folder and the product checkout), so a session of another team, of
 // another installation of the same project, or one that runs elsewhere, still
 // never counts.
-import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { paseoWorktreesIn } from './local-settings.ts';
 import { programDirectory } from './product.ts';
 import { PRODUCT, TASK_PROJECT } from './project.ts';
+import {
+  PASEO_GLOBAL_LISTING,
+  PASEO_LISTING,
+  fullPath,
+  inScope,
+  paseoScopedListing,
+  runtimeFor,
+  underRoots,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import { realRunner, type RunResult, type Runner } from './runner.ts';
 
+export { fullPath, inScope, underRoots };
+
 /** The plain listing every caller read before (`paseo ls --json --background`). */
-export const LISTING = ['ls', '--json', '--background'] as const;
+export const LISTING = PASEO_LISTING;
 /** The same listing across every workspace Paseo records. */
-export const GLOBAL_LISTING = [...LISTING, '--global'] as const;
+export const GLOBAL_LISTING = PASEO_GLOBAL_LISTING;
 
 /** Which sessions of the global listing count: this team's, in these folders. */
 export interface ListingScope {
   team: string;
   /** The installation's worktrees: the project's Paseo worktree folder (when known) and the checkout. */
   roots: readonly string[];
-}
-
-/** `paseo ls` shortens the home directory to `~`; paths are compared in full. */
-export const fullPath = (cwd: string, home = homedir()) =>
-  cwd === '~' || cwd.startsWith('~/') ? home + cwd.slice(1) : cwd;
-
-/** Whether a folder is one of the roots or inside one, by real path. */
-export function underRoots(path: string, roots: readonly string[]): boolean {
-  let real: string;
-  try {
-    real = realpathSync(path);
-  } catch {
-    return false;
-  }
-  return roots.some((root) => {
-    let base: string;
-    try {
-      base = realpathSync(root);
-    } catch {
-      return false;
-    }
-    return real === base || real.startsWith(`${base}/`);
-  });
 }
 
 /**
@@ -61,12 +49,12 @@ export function projectWorktrees(
   run: Runner,
   home = homedir(),
   configured = PRODUCT.paseoWorktrees,
+  runtime?: AgentRuntime,
 ): string | null {
   if (configured) return join(home, configured);
   let listed: unknown;
   try {
-    const listing = run('paseo', ['workspace', 'ls', '--json', '--background']);
-    listed = listing.code === 0 ? JSON.parse(listing.stdout) : undefined;
+    listed = runtimeFor(run, { runtime }).workspace.list();
   } catch {
     listed = undefined;
   }
@@ -112,37 +100,6 @@ export const projectScope = (): ListingScope => ({
   roots: installationRoots(),
 });
 
-const parsed = (result: RunResult): unknown[] | null => {
-  if (result.code !== 0) return null;
-  try {
-    const body = JSON.parse(result.stdout) as unknown;
-    return Array.isArray(body) ? body : null;
-  } catch {
-    return null;
-  }
-};
-
-/**
- * A global session that counts for the scope: it names the team, and its
- * folder is in one of the installation's worktrees.
- */
-export function inScope(session: unknown, scope: ListingScope): boolean {
-  if (!session || typeof session !== 'object') return false;
-  const { id, cwd, labels } = session as {
-    id?: unknown;
-    cwd?: unknown;
-    labels?: unknown;
-  };
-  return (
-    typeof id === 'string' &&
-    typeof cwd === 'string' &&
-    !!labels &&
-    typeof labels === 'object' &&
-    (labels as Record<string, unknown>).team === scope.team &&
-    underRoots(fullPath(cwd), scope.roots)
-  );
-}
-
 /**
  * `paseo ls --json --background`, with the sessions of the scope that only
  * `--global` lists added after the plain ones. The answer has the shape of
@@ -155,27 +112,7 @@ export function scopedListing(
   scope: ListingScope,
   options?: Parameters<Runner>[2],
 ): RunResult {
-  const plain = run('paseo', [...LISTING], options);
-  const local = parsed(plain);
-  if (!local) return plain;
-  const global = parsed(run('paseo', [...GLOBAL_LISTING], options));
-  if (!global) return plain;
-  const seen = new Set(
-    local.flatMap((one) =>
-      one && typeof (one as { id?: unknown }).id === 'string'
-        ? [(one as { id: string }).id]
-        : [],
-    ),
-  );
-  const added = global.filter(
-    (one) => inScope(one, scope) && !seen.has((one as { id: string }).id),
-  );
-  if (!added.length) return plain;
-  return {
-    code: 0,
-    stdout: JSON.stringify([...local, ...added]),
-    stderr: plain.stderr,
-  };
+  return paseoScopedListing(run, scope, options);
 }
 
 /**

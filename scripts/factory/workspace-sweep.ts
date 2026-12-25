@@ -52,8 +52,15 @@ import {
   relative,
 } from 'node:path';
 import type { Roster } from './product.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
 import { ROW } from './roster.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+  type RuntimeSession,
+  type RuntimeWorkspace,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault, SHARED } from './scratch.ts';
 
@@ -85,12 +92,12 @@ export function paseoWorktreesRel(
   run: WorkspaceSweepDeps['run'],
   home: string,
   configured = DEFAULT_PASEO_WORKTREES_REL,
+  runtime?: AgentRuntime,
 ) {
   if (configured) return configured;
   let listed: unknown;
   try {
-    const listing = run('paseo', ['workspace', 'ls', '--json', '--background']);
-    listed = listing.code === 0 ? JSON.parse(listing.stdout) : undefined;
+    listed = runtimeFor(run, { runtime }).workspace.list();
   } catch {
     listed = undefined;
   }
@@ -113,6 +120,7 @@ const ROSTER_ROLES: ReadonlySet<string> = new Set(Object.keys(ROW));
 export interface WorkspaceSweepDeps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   mode: 'off' | 'dry' | 'on';
   /** The factory scratch root (`FACTORY_SCRATCH`, ~/.cache/crewmill). */
@@ -520,53 +528,40 @@ function checkRoots(deps: WorkspaceSweepDeps): string | null {
 
 /** Gather all live Paseo, roster, lsof and git worktree evidence; fail-closed on any error. */
 function gather(deps: WorkspaceSweepDeps): Evidence | string {
-  const wsRun = deps.run('paseo', [
-    'workspace',
-    'ls',
-    '--json',
-    '--background',
-  ]);
-  let rawWorkspaces: unknown;
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
+  let rawWorkspaces: RuntimeWorkspace[];
   try {
-    rawWorkspaces = JSON.parse(wsRun.stdout);
-  } catch {
+    rawWorkspaces = runtime.workspace.list();
+  } catch (error) {
+    if (error instanceof RuntimeError && error.reason === 'unreadable-entry')
+      return 'the workspace list had an unreadable entry';
     return 'the workspace list could not be read';
   }
-  if (
-    wsRun.code !== 0 ||
-    !Array.isArray(rawWorkspaces) ||
-    !rawWorkspaces.length
-  )
-    return 'the workspace list could not be read';
+  if (!rawWorkspaces.length) return 'the workspace list could not be read';
   const workspaces: PaseoWorkspace[] = [];
   for (const item of rawWorkspaces) {
-    if (
-      !isRecord(item) ||
-      typeof item.workspaceId !== 'string' ||
-      typeof item.cwd !== 'string'
-    )
+    if (typeof item.id !== 'string' || typeof item.cwd !== 'string')
       return 'the workspace list had an unreadable entry';
     workspaces.push({
-      workspaceId: item.workspaceId,
-      project: typeof item.project === 'string' ? item.project : undefined,
-      name: typeof item.name === 'string' ? item.name : undefined,
-      isolation:
-        typeof item.isolation === 'string' ? item.isolation : undefined,
+      workspaceId: item.id,
+      project: item.project,
+      name: item.name,
+      isolation: item.isolation,
       cwd: item.cwd,
-      background:
-        typeof item.background === 'boolean' ? item.background : undefined,
+      background: item.background,
     });
   }
 
-  const agentRun = deps.run('paseo', ['ls', '--json', '-a', '-g']);
-  let rawAgents: unknown;
+  let rawAgents: RuntimeSession[];
   try {
-    rawAgents = JSON.parse(agentRun.stdout);
+    rawAgents = runtime.list({ global: true, includeArchived: true });
   } catch {
     return 'the session list could not be read';
   }
-  if (agentRun.code !== 0 || !Array.isArray(rawAgents) || !rawAgents.length)
-    return 'the session list could not be read';
+  if (!rawAgents.length) return 'the session list could not be read';
   const agents: PaseoAgent[] = [];
   for (const item of rawAgents) {
     if (
