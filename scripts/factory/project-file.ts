@@ -287,12 +287,8 @@ function checkProjectConfig(
   // What the file leaves out takes its default (project-defaults.ts); the
   // checks below see the settings the factory runs with.
   const config = withProjectDefaults(checked.config);
-  const warnings =
-    config.landing?.queue.engine === 'github'
-      ? [
-          'landing.queue engine github is not implemented yet; selecting it fails closed so the merge job merges and queues nothing until the GitHub engine lands',
-        ]
-      : [];
+  // Settings the factory runs with but that a reader should know of.
+  const warnings: string[] = [];
   // A value derived from another (the checkout from the repository's name)
   // holds to its own field's pattern, as it would if the file stated it.
   if (!validator()(config))

@@ -773,6 +773,8 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     const stubEngine: MergeQueueEngine = {
       kind: 'github',
       requiresCurrentBase: false,
+      enforcesPullRules: true,
+      takesForks: true,
       notices: queueNotices,
       admit(pull, head) {
         admitted.push({ number: pull.number, head });
@@ -1125,6 +1127,8 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     const checkingEngine: MergeQueueEngine = {
       kind: 'github',
       requiresCurrentBase: false,
+      enforcesPullRules: true,
+      takesForks: true,
       notices: queueNotices,
       admit: () => ({ kind: 'moved', reason: 'its head moved' }),
       dequeue: () => ({ ok: true }),
@@ -1457,7 +1461,7 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     ).not.toContain('.mergeQueue.branchPrefix');
   });
 
-  test('landing.queue selects the engine cleanly and fails closed for github until implemented', () => {
+  test('landing.queue selects the engine cleanly, and a github queue whose rules cannot be read stops the pass', () => {
     expect(productQueueEngine().kind).toBe('mergify');
     expect(configuredQueueEngineForProject(FACTORY)).toBeUndefined();
     expect(factoryQueueEngine(FACTORY).kind).toBe('none');
@@ -1477,6 +1481,7 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
       queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
     });
     expect(githubEngine.kind).toBe('github');
+    expect(githubEngine.enforcesPullRules).toBe(false);
     expect(githubEngine.branchPrefix).toBe('gh-readonly-queue/');
     expect(
       githubEngine.isDraft({ branch: 'gh-readonly-queue/main/pr-1-abc' }),
@@ -1487,20 +1492,12 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
         author: 'someone',
       }),
     ).toBe(false);
-    expect(githubEngine.mode()).toEqual({
-      kind: 'unreadable',
-      reason: 'the github merge-queue engine is not implemented yet',
-    });
-    expect(githubEngine.freezeState()).toEqual({
-      kind: 'unreadable',
-      reason: 'the github merge-queue engine is not implemented yet',
-    });
+    // Without a runner it reads nothing, and says so instead of guessing.
+    expect(githubEngine.mode()).toMatchObject({ kind: 'unreadable' });
+    expect(githubEngine.readQueue?.()).toMatchObject({ ok: false });
     expect(
       githubEngine.admit({ repo: PRODUCT.repo, number: 1 }, HEAD),
-    ).toMatchObject({
-      kind: 'failed',
-      error: 'the github merge-queue engine is not implemented yet',
-    });
+    ).toMatchObject({ kind: 'failed' });
 
     const ghProject: Project = {
       ...FACTORY,
@@ -1510,9 +1507,11 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
       FACTORY_HOME: testTempDir('merge-queue-github-failclosed-'),
     });
     writeFileSync(join(paths.root, 'factory-merge.on'), '');
+    const calls: string[][] = [];
     const res = factoryMerge({
       paths,
       run: (_cmd, args) => {
+        calls.push(args);
         if (args[0] === 'api' && args[1] === 'rate_limit') {
           return ok(
             JSON.stringify({
@@ -1520,7 +1519,7 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
             }),
           );
         }
-        return fail('should not call gh');
+        return fail('gh: HTTP 502: Bad Gateway');
       },
       write: true,
       project: ghProject,
@@ -1531,8 +1530,9 @@ describe('merge job, status and main safety delegate to MergeQueueEngine', () =>
     expect(res.failed).toBe(true);
     expect(res.merged).toBeNull();
     expect(res.lines[0]).toContain(
-      'the github merge-queue engine is not implemented yet: nothing is merged or queued this pass',
+      `could not read the rules of ${FACTORY.base}: gh: HTTP 502: Bad Gateway: nothing is merged or queued this pass`,
     );
+    expect(calls.filter((args) => args[0] === 'pr')).toEqual([]);
   });
 
   test('resolves legacy Crewmill project file to the same engines and settings as before', () => {

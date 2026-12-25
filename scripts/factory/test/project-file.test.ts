@@ -1164,9 +1164,7 @@ test('loads landing.queue for none, github and mergify with defaults and rejects
   expect(githubLoaded.config.landing).toEqual({
     queue: { engine: 'github', branchPrefix: 'gh-readonly-queue/' },
   });
-  expect(githubLoaded.warnings).toEqual([
-    'landing.queue engine github is not implemented yet; selecting it fails closed so the merge job merges and queues nothing until the GitHub engine lands',
-  ]);
+  expect(githubLoaded.warnings).toEqual([]);
   const validateGithub = spawnSync(
     process.execPath,
     [
@@ -1180,9 +1178,7 @@ test('loads landing.queue for none, github and mergify with defaults and rejects
   );
   expect(validateGithub.status).toBe(0);
   expect(validateGithub.stdout).toContain('valid factory configuration');
-  expect(validateGithub.stderr).toContain(
-    'warning: landing.queue engine github is not implemented yet',
-  );
+  expect(validateGithub.stderr).not.toContain('warning:');
 
   const githubFull = {
     ...base,
