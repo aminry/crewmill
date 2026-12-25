@@ -397,9 +397,11 @@ describe('the task runner on the standalone runtime', () => {
       home: t.home,
       now: () => new Date('2026-12-10T09:00:00.000Z'),
     }).claim(reviewer, 1);
+    // Its first turn ran and ended at 09:00.
     t.sessions.update(reviewer, (record) => ({
       ...record,
       status: 'idle',
+      turns: 1,
       updatedAt: '2026-12-10T09:00:00.000Z',
       lastActivityAt: '2026-12-10T09:00:00.000Z',
     }));
