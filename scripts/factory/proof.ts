@@ -94,7 +94,13 @@ function depthOf(title: string) {
 /** Pull requests whose subject is `landed` and names at least one criterion. */
 function namingPulls(state: FactoryState) {
   return Object.values(state.subjects).flatMap((subject) => {
-    if (subject.kind !== 'pr' || subject.state !== 'landed') return [];
+    if (
+      subject.kind !== 'pr' ||
+      subject.state !== 'landed' ||
+      (Array.isArray(subject.fields.labels) &&
+        subject.fields.labels.includes(PRODUCT.labels.noTask))
+    )
+      return [];
     // `blockCriteria` is from the pr:check block older pull requests carry.
     const criteria = [
       ...new Set(

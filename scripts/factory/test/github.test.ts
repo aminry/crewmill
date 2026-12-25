@@ -2,7 +2,7 @@ import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, expect, test } from 'vitest';
 import { checksWait } from '../check-request.ts';
-import { claimAlive } from '../claims.ts';
+import { candidates, claimAlive, landedBy } from '../claims.ts';
 import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { FORK_SECURITY_STATUS } from '../collectors/fork-security.ts';
@@ -1792,6 +1792,169 @@ describe('the criteria a pull request names (criterion-coverage parser)', () => 
     pass(fake.run);
     expect(linked(11)).toEqual([]);
     expect(linked(12)).toEqual([]);
+    expect(current(paths).subjects['pr:11'].fields.labels).toEqual(['no-task']);
+    expect(current(paths).subjects['pr:12'].fields.labels).toEqual(['no-task']);
+  });
+
+  test('a no-task pull request naming a task keeps ownership while open, and landing it leaves the task open and its issue claimable', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1554',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1555,
+        head: sha('a'),
+        branch: 'frontend-a/no-task-note',
+        labels: [PRODUCT.labels.noTask],
+        body: '<!-- factory-owner: 51904f8c-1470-47bd-9271-ff0c984b380b -->\nRefs: 2b-E3-04.AC1\nRelated task: 2b-E3-04',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+
+    // While open, ownership reads still see the task link and hold the issue.
+    const whileOpen = current(paths);
+    expect(whileOpen.subjects['pr:1555'].fields.refs).toEqual([
+      'task:2b-E3-04',
+    ]);
+    expect(whileOpen.subjects['pr:1555'].fields.linkCriteria).toEqual([]);
+    expect(
+      candidates(whileOpen, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual([]);
+
+    // Once the no-task pull request lands, the task stays open and its issue stays claimable.
+    pulls[0]!.state = 'MERGED';
+    pass(fake.run);
+    const afterNoTask = current(paths);
+    expect(afterNoTask.subjects['pr:1555'].state).toBe('landed');
+    expect(afterNoTask.subjects['pr:1555'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(afterNoTask.subjects['pr:1555'].fields.linkCriteria).toEqual([]);
+    expect(afterNoTask.subjects['task:2b-E3-04'].state).toBe('next');
+    expect(
+      landedBy(afterNoTask.subjects['issue:1554']!, afterNoTask),
+    ).toBeUndefined();
+    expect(
+      candidates(afterNoTask, 'frontend-a', new Date(clock)).map(
+        ({ id }) => id,
+      ),
+    ).toEqual(['1554']);
+
+    // A normal pull request naming the same task with criteria still records them.
+    pulls.push({
+      number: 1556,
+      head: sha('b'),
+      branch: 'frontend-a/issue-1554-part-1',
+      labels: [],
+      body: 'Refs: 2b-E3-04.AC1',
+    });
+    pass(fake.run);
+    expect(linked(1556)).toEqual(['2b-E3-04.AC1']);
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+    const afterPart1 = current(paths);
+    expect(linked(1556)).toEqual(['2b-E3-04.AC1']);
+    expect(
+      landedBy(afterPart1.subjects['issue:1554']!, afterPart1),
+    ).toBeUndefined();
+    expect(
+      candidates(afterPart1, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1554']);
+
+    pulls.push({
+      number: 1557,
+      head: sha('c'),
+      branch: 'frontend-a/issue-1554-part-2',
+      labels: [],
+      body: 'Refs: 2b-E3-04.AC2',
+    });
+    pass(fake.run);
+    pulls[2]!.state = 'MERGED';
+    pass(fake.run);
+    const afterPart2 = current(paths);
+    expect(linked(1557)).toEqual(['2b-E3-04.AC2']);
+    expect(landedBy(afterPart2.subjects['issue:1554']!, afterPart2)).toBe(
+      '1557',
+    );
+  });
+
+  test('a no-task label added or removed right before merge is recorded on landing', () => {
+    const append = (event: object) =>
+      writeFileSync(paths.log, `${JSON.stringify(event)}\n`, { flag: 'a' });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:plan',
+      op: 'set',
+      subject: 'task:2b-E3-04',
+      state: 'next',
+      fields: { criteria: ['2b-E3-04.AC1', '2b-E3-04.AC2'] },
+    });
+    append({
+      v: 1,
+      ts: stamp(new Date(clock - 60_000)),
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:1560',
+      state: 'open',
+      fields: { task_role: 'frontend', plan_id: '2b-E3-04' },
+    });
+    const pulls: FakePull[] = [
+      {
+        number: 1561,
+        head: sha('a'),
+        labels: [],
+        body: 'Refs: 2b-E3-04.AC1',
+      },
+      {
+        number: 1562,
+        head: sha('b'),
+        labels: [PRODUCT.labels.noTask],
+        body: 'Refs: 2b-E3-04.AC2',
+      },
+    ];
+    const fake = fakeGitHub(pulls);
+    pass(fake.run);
+    expect(linked(1561)).toEqual(['2b-E3-04.AC1']);
+    expect(linked(1562)).toEqual([]);
+
+    // 1561 gains no-task and merges: it must not complete the task.
+    pulls[0]!.labels = [PRODUCT.labels.noTask];
+    pulls[0]!.state = 'MERGED';
+    // 1562 loses no-task and merges: its criterion must be recorded.
+    pulls[1]!.labels = [];
+    pulls[1]!.state = 'MERGED';
+    pass(fake.run);
+
+    const state = current(paths);
+    expect(state.subjects['pr:1561'].fields.labels).toEqual([
+      PRODUCT.labels.noTask,
+    ]);
+    expect(linked(1561)).toEqual([]);
+    expect(state.subjects['pr:1562'].fields.labels).toEqual([]);
+    expect(linked(1562)).toEqual(['2b-E3-04.AC2']);
+    expect(landedBy(state.subjects['issue:1560']!, state)).toBeUndefined();
+    expect(
+      candidates(state, 'frontend-a', new Date(clock)).map(({ id }) => id),
+    ).toEqual(['1560']);
   });
 
   const landed = (numbers: number[]) =>

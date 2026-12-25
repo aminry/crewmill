@@ -4,6 +4,7 @@
 // same issue.
 import {
   PLAN_ID,
+  PRODUCT,
   REPORT_ONLY_ROLES,
   RETIRED_ROLES,
   TASK_PROJECT,
@@ -200,6 +201,11 @@ function landingTime(subject: SubjectState) {
   return Infinity;
 }
 
+/** Whether a pull request carries the project's `noTask` label (its criterion check does not run). */
+const isNoTask = (subject: SubjectState) =>
+  Array.isArray(subject.fields.labels) &&
+  subject.fields.labels.includes(PRODUCT.labels.noTask);
+
 /** The criteria a pull request lists (its links and its pr:check block), as strings. */
 function listedCriteria(subject: SubjectState): string[] {
   return [subject.fields.linkCriteria, subject.fields.blockCriteria].flatMap(
@@ -223,6 +229,10 @@ function landedNames(state: FactoryState): LandedNames {
           if (!before || landing.at > before.at)
             issues.set(`issue:${issue}`, landing);
         }
+      // A `no-task` landing is not checked against plan criteria, so its task
+      // references keep ownership reads working while open and carry no plan
+      // completion once landed.
+      if (isNoTask(subject)) continue;
       const criteria = listedCriteria(subject);
       for (const name of namedBy(subject)) {
         if (!name.startsWith('task:')) continue;

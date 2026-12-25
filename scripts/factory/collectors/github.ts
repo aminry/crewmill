@@ -1146,6 +1146,15 @@ const LANDED_NOT_FOUND_RETRY_MS = 24 * 60 * 60_000;
 /** How far back a landed pull request read before its branch was kept is read again: two cost weeks. */
 const OWNER_READ_DAYS = 15;
 
+/** Sorted label names from a REST pull request payload. */
+const labelNames = (labels?: { name?: unknown }[]) =>
+  (Array.isArray(labels)
+    ? labels.flatMap((label) =>
+        typeof label?.name === 'string' ? [label.name] : [],
+      )
+    : []
+  ).sort();
+
 /**
  * The criteria a pull request names, by the parser the landing run's
  * `criterion-coverage` check uses: named criteria on `Refs` lines, not a bare
@@ -1504,6 +1513,8 @@ function collectGithub(
     number: number;
     merged: boolean;
     train?: string;
+    labels: string[];
+    refs: string[];
     named: string[];
     reverts: number[];
     fixedIssues: number[];
@@ -1524,16 +1535,19 @@ function collectGithub(
       continue;
     }
     const train = trainOf(view.head.ref, number);
+    const foreignHead = view.head.repo?.full_name !== REPO;
     vanished.push({
       number,
       merged: stateText === 'MERGED',
       train,
-      // The body as it left: it may have changed since the last open read.
+      // The body and labels as it left: either may have changed since the last open read.
+      labels: labelNames(view.labels),
+      refs: refsOf(view.body ?? '', foreignHead ? undefined : view.head.ref),
       named: namedCriteria(view.body ?? '', view.labels),
       reverts: revertsOf(view.body ?? ''),
       fixedIssues: fixesOf(view),
       handoffs: handoffsOf(view),
-      foreignHead: view.head.repo?.full_name !== REPO,
+      foreignHead,
     });
     if (train)
       (stateText === 'MERGED' ? landedTrains : closedTrains).add(train);
@@ -1542,6 +1556,8 @@ function collectGithub(
     number,
     merged,
     train,
+    labels,
+    refs,
     named,
     reverts,
     fixedIssues,
@@ -1568,6 +1584,8 @@ function collectGithub(
       fields: landed
         ? {
             merged: landed,
+            labels,
+            refs,
             linkCriteria: named,
             fixedIssues,
             handoff_refs: handoffs,
@@ -1630,6 +1648,7 @@ function collectGithub(
           viewed === 'MERGED'
             ? {
                 merged: true,
+                labels: labelNames(parsed.labels),
                 fixedIssues: fixesOf(parsed),
                 handoff_refs: handoffsOf(parsed),
                 foreign_head: parsed.head.repo?.full_name !== REPO,
@@ -1726,6 +1745,7 @@ function collectGithub(
       subject: `pr:${number}`,
       ...(role && !state.subjects[`pr:${number}`]?.role ? { role } : {}),
       fields: {
+        labels: labelNames(labels),
         linkCriteria: namedCriteria(body ?? '', labels),
         fixedIssues: fixesOf(parsed),
         handoff_refs: handoffsOf(parsed),
@@ -1974,7 +1994,7 @@ function collectGithub(
     const subject = state.subjects[`pr:${pull.number}`];
     const train = inTrain.get(pull.number);
     const role = owner ? cache.agents[owner] : undefined;
-    const labels = pull.labels.map((label) => label.name).sort();
+    const labels = labelNames(pull.labels);
     const now = context.now.getTime();
     const reopened = subject?.state === 'closed';
     let reviewReadyAt: string | null = null;
