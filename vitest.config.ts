@@ -83,8 +83,8 @@ const load = loadavg()[0]!;
 // `GITHUB_ACTIONS`) keep back cores for the host's other work as it loads, down
 // to 1 worker (scripts/testing/workers.ts).
 const maxWorkers = testWorkers(cores, load, { dedicatedCi });
-// A contract run's log names the workers its run took (unless a `--maxWorkers`
-// overrides them), beside its `host pace:` line.
+// A contract run's log names the workers this config gives the run, beside its
+// `host pace:` line (a `--maxWorkers` on the command line is not reflected).
 if (runContract)
   process.stderr.write(
     `contract tests: ${maxWorkers} worker${maxWorkers === 1 ? '' : 's'} at a load of ${load.toFixed(1)} on ${cores} cores\n`,
