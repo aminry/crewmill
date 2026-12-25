@@ -9,6 +9,7 @@ import {
 } from '../model-routes.ts';
 import type { Runner } from '../runner.ts';
 import { probePaseo, type PaseoDetection } from '../runtime/paseo.ts';
+import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 
 export { probePaseo, type PaseoDetection };
 
@@ -178,7 +179,7 @@ export function probeRuntimes(
   return {
     paseo,
     clis,
-    standaloneUsable: clis.some((one) => one.installed && one.loggedIn),
+    standaloneUsable: standaloneAccountsFor(clis).length > 0,
   };
 }
 
@@ -200,11 +201,17 @@ export function paseoAccountsFor(providers: readonly string[]): string[] {
   return accounts;
 }
 
-/** Crewmill quota accounts available through logged-in standalone CLIs. */
+/**
+ * Crewmill quota accounts available through logged-in standalone CLIs: those
+ * the standalone runtime has an adapter for (runtime/standalone/adapters.ts).
+ */
 export function standaloneAccountsFor(
   clis: readonly ProviderCliDetection[],
 ): string[] {
+  const commands = new Set(
+    Object.values(STANDALONE_ADAPTERS).map((adapter) => adapter.command),
+  );
   return clis
-    .filter((one) => one.installed && one.loggedIn)
+    .filter((one) => one.installed && one.loggedIn && commands.has(one.cli))
     .map((one) => one.cli);
 }

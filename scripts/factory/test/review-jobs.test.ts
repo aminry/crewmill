@@ -116,7 +116,18 @@ function installation() {
       'reviews',
       ...args,
     );
-  return { root, bin, home, bash, tickAsync, plist, cli, reviews, launchctl };
+  return {
+    root,
+    bin,
+    factory,
+    home,
+    bash,
+    tickAsync,
+    plist,
+    cli,
+    reviews,
+    launchctl,
+  };
 }
 
 const HEAD = 'a'.repeat(40);
@@ -251,6 +262,54 @@ test('recycle/install.sh on installs the review job beside recycling, and dry or
   expect(launchctl()).toEqual(unload);
   expect(existsSync(plist('reviews'))).toBe(false);
   expect(existsSync(plist('recycle'))).toBe(false);
+});
+
+test('recycle/install.sh on a standalone installation needs the provider CLI on PATH, not paseo', () => {
+  const { bin, factory, home, root, plist, launchctl } = installation();
+  writeFileSync(
+    join(home, 'installation-settings.json'),
+    '{"version": 1, "runtime": "standalone"}\n',
+  );
+  // A PATH with the stand-ins and only the real tools the installer looks
+  // for, so no `paseo` is found anywhere on it.
+  const tools = join(root, 'tools');
+  mkdirSync(tools);
+  for (const tool of ['node', 'git'])
+    symlinkSync(
+      spawnSync('/bin/sh', ['-c', `command -v ${tool}`], {
+        encoding: 'utf8',
+      }).stdout.trim(),
+      join(tools, tool),
+    );
+  rmSync(join(bin, 'paseo'));
+  const path = `${bin}:${tools}:/usr/bin:/bin:/usr/sbin:/sbin`;
+  const run = () =>
+    spawnSync(
+      'bash',
+      [join(factory, 'scripts/factory/recycle/install.sh'), 'on'],
+      {
+        env: {
+          PATH: path,
+          HOME: join(root, 'home'),
+          FACTORY_HOME: home,
+          FACTORY_PRODUCT_DIR: join(root, 'product-source'),
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+  const without = run();
+  expect(without.status).toBe(1);
+  expect(without.stderr).toContain('recycle/install.sh: claude is not on PATH');
+  stub(bin, 'claude', 'exit 0');
+  const on = run();
+  expect([on.status, on.stderr]).toEqual([0, '']);
+  expect(launchctl()).toContain(
+    `bootstrap gui/${process.getuid!()} ${plist('recycle')}`,
+  );
+  expect(readFileSync(plist('recycle'), 'utf8')).toMatch(
+    new RegExp(`<key>PATH</key><string>[^<]*${bin}`),
+  );
 });
 
 test('the review tick runs a dispatch pass only once reviews get their own sessions', () => {

@@ -174,9 +174,37 @@ switch (process.argv[2]) {
     else if (role === TASK_PROJECT.desk) process.stdout.write(`${role}.md\n`);
     break;
   }
+  case 'runtime-tools': {
+    // The commands an agent runtime runs, which its jobs need on their PATH:
+    // `paseo`, or the standalone runtime's provider CLIs. The installation's
+    // runtime, or the one named.
+    const { configuredRuntimeKind, isRuntimeKind } =
+      await import('./runtime/settings.ts');
+    const { STANDALONE_ADAPTERS } =
+      await import('./runtime/standalone/adapters.ts');
+    try {
+      const named = process.argv[3];
+      if (named !== undefined && !isRuntimeKind(named))
+        throw new Error(`not a runtime: ${named}`);
+      const kind = named ?? configuredRuntimeKind();
+      process.stdout.write(
+        `${
+          kind === 'paseo'
+            ? 'paseo'
+            : Object.values(STANDALONE_ADAPTERS)
+                .map((one) => one.command)
+                .join(' ')
+        }\n`,
+      );
+    } catch (error) {
+      process.stderr.write(`${(error as Error).message}\n`);
+      process.exitCode = 1;
+    }
+    break;
+  }
   default:
     process.stderr.write(
-      'usage: project-cli.ts bootstrap|default-branch <checkout>|check-runtime|validate <checkout> [commit]|operator-command <name> [--with-home]|shell|interval <job>|standing-handover <role>\n',
+      'usage: project-cli.ts bootstrap|default-branch <checkout>|check-runtime|validate <checkout> [commit]|operator-command <name> [--with-home]|shell|interval <job>|standing-handover <role>|runtime-tools [paseo|standalone]\n',
     );
     process.exitCode = 2;
 }

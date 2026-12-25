@@ -1,5 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -9,6 +15,8 @@ import { readRoster } from '../product.ts';
 import { PRODUCT, PROJECT, TASK_PROJECT } from '../project.ts';
 import { workspaceSpec } from '../recycle.ts';
 import { paseoWorkspaceCreateArgs } from '../runtime/paseo.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import type {
   AgentRuntime,
@@ -665,6 +673,7 @@ describe('crewmill seat launch', () => {
           FACTORY_SCRATCH: join(t.home, 'scratch'),
         },
         prompt: firstLeadPrompt(t.home),
+        interactive: true,
       },
     ]);
     expect(firstLeadPrompt(t.home)).toContain(`${t.home}/handover/lead.md`);
@@ -673,6 +682,52 @@ describe('crewmill seat launch', () => {
       `To set a repository up under the factory for the owner, follow ${TASK_PROJECT.setupNote}.`,
     );
     expect(TASK_PROJECT.setupNote).toMatch(/\/docs\/notes\/setup\.md$/);
+  });
+
+  test('on the standalone runtime, starts the lead on the checkout with no Paseo project and seats it', () => {
+    const home = realpathSync(testTempDir('seat-launch-standalone-'));
+    const checkout = join(home, 'product');
+    mkdirSync(checkout);
+    saveSeatState(home, []);
+    const noPaseo: Runner = (command, args) => {
+      throw new Error(`unexpected ${command} ${args.join(' ')}`);
+    };
+    const runtime = createStandaloneRuntime({
+      home,
+      run: noPaseo,
+      env: { VITEST: '1' },
+    });
+    const t = direct(runtime, {
+      home,
+      checkout,
+      run: noPaseo,
+      paseoProjectId: '',
+    });
+    expect(t.code, t.out.join('\n')).toBe(0);
+    const [lead] = runtime.list();
+    expect(t.out).toEqual([
+      `started lead ${lead!.id} on claude/claude-opus-5-5 in ${lead!.workspaceId}`,
+      'assigned lead in the private factory roster',
+    ]);
+    expect(readRoster(rosterPath(home))?.lead).toBe(lead!.id);
+    expect(lead).toMatchObject({
+      cwd: checkout,
+      labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+      workspaceId: expect.stringMatching(/^ws-[0-9a-f]{12}$/),
+    });
+    const store = createSessionStore({ home, env: { VITEST: '1' } });
+    // The owner talks to it: its turns never wait behind the builders'.
+    expect(store.read(lead!.id).interactive).toBe(true);
+    expect(store.inbox(lead!.id)[0]!.message.text).toBe(firstLeadPrompt(home));
+    // A seated launch leaves no record; one that may still start late keeps
+    // the standalone workspace's ID.
+    expect(readLeadLaunch(home)).toBeNull();
+    const at = '2026-12-25T00:00:00.000Z';
+    writeFileSync(
+      join(home, 'lead-launch.json'),
+      JSON.stringify({ at, workspace: lead!.workspaceId }),
+    );
+    expect(readLeadLaunch(home)).toEqual({ at, workspace: lead!.workspaceId });
   });
 
   test('keeps a listed lead, refuses beside a running one, and takes only reviewed routes from the owner shell', () => {

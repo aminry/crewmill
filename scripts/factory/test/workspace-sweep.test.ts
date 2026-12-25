@@ -16,6 +16,7 @@ import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { Roster } from '../product.ts';
 import { realRunner, type Runner } from '../runner.ts';
+import type { AgentRuntime } from '../runtime/runtime.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import {
   AGENT_IDLE_MS,
@@ -484,6 +485,34 @@ describe('pass lifecycle, stop file and fail-closed evidence', () => {
     // Second tick within 24 h waits.
     expect(workspaceSweep(f.deps())).toBe('waiting');
     expect(f.told).toEqual([]);
+  });
+
+  test('stands down on the standalone runtime without reading or archiving anything', () => {
+    const f = makeFixture();
+    const calls: string[] = [];
+    const standalone = {
+      kind: 'standalone',
+      workspace: {
+        list: () => {
+          calls.push('workspace list');
+          return [];
+        },
+        archive: (id: string) => calls.push(`archive ${id}`),
+      },
+      list: () => {
+        calls.push('list');
+        return [];
+      },
+    } as unknown as AgentRuntime;
+    expect(workspaceSweep(f.deps({ runtime: standalone }))).toBe('off');
+    expect(f.logs.join('\n')).toContain(
+      "this sweep reads Paseo's workspaces only",
+    );
+    expect(calls).toEqual([]);
+    expect(f.told).toEqual([]);
+    expect(existsSync(join(f.factoryHome, 'workspace-sweep.json'))).toBe(
+      false,
+    );
   });
 
   test('refuses corrupt state file, invalid repo slug, and bad roots', () => {

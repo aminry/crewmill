@@ -570,7 +570,7 @@ describe('runtime step', () => {
     };
   }
 
-  test('does not offer or record unimplemented standalone runtime even when provider CLIs are logged in', async () => {
+  test('does not offer or record a runtime left out of implementedRuntimes even when provider CLIs are logged in', async () => {
     const userHome = testTempDir('setup-unimpl-home-');
     writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
     mkdirSync(join(userHome, '.gemini'), { recursive: true });
@@ -579,7 +579,10 @@ describe('runtime step', () => {
       '{"token":"do-not-print-this-secret"}\n',
       { mode: 0o600 },
     );
-    const step = createRuntimeStep({ userHome });
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo'],
+    });
 
     // Paseo running + Claude/Codex/Gemini logged in -> only implemented Paseo is offered, never leaks email/token.
     const withPaseo = makeHarness(
@@ -1120,9 +1123,45 @@ describe('accounts step', () => {
     }
   });
 
-  test('does not route standalone accounts while standalone is unimplemented', async () => {
+  test('does not route standalone accounts while standalone is left out of implementedRuntimes', async () => {
     const productDir = projectFixture(testTempDir('setup-no-standalone-'));
     const home = testTempDir('setup-no-standalone-home-');
+    writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createAccountsStep({
+      productDir,
+      now: () => new Date('2026-12-25T00:00:00Z'),
+      implementedRuntimes: ['paseo'],
+    });
+    const h = makeHarness(
+      [step],
+      accountsRunner({ claudeLoggedIn: true, codexLoggedIn: true }),
+      {
+        home,
+        env: {
+          FACTORY_HOME: home,
+          FACTORY_PRODUCT_DIR: productDir,
+          PATH: process.env.PATH,
+          HOME: home,
+        },
+      },
+    );
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          dryRun: true,
+          answers: { runtime: 'standalone', routingPreset: 'balanced' },
+        }),
+      ),
+    ).toBe(0);
+    expect(h.out.join('\n')).toContain('active runtime: none');
+    expect(h.out.join('\n')).toContain('available accounts: none');
+    expect(h.out.join('\n')).toContain('changes: none');
+  });
+
+  test('routes standalone only to the CLIs it has an adapter for', async () => {
+    const productDir = projectFixture(testTempDir('setup-standalone-'));
+    const home = testTempDir('setup-standalone-home-');
     writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
     const step = createAccountsStep({
       productDir,
@@ -1150,9 +1189,10 @@ describe('accounts step', () => {
         }),
       ),
     ).toBe(0);
-    expect(h.out.join('\n')).toContain('active runtime: none');
-    expect(h.out.join('\n')).toContain('available accounts: none');
-    expect(h.out.join('\n')).toContain('changes: none');
+    const text = h.out.join('\n');
+    expect(text).toContain('active runtime: standalone');
+    // Codex is logged in, but the standalone runtime has no Codex adapter yet.
+    expect(text).toContain('available accounts: claude\n');
   });
 
   test('supports interactive custom preset follow-up questions and surfaces config apply authorization errors', async () => {

@@ -25,11 +25,8 @@ import {
   type StartedSession,
 } from '../runtime.ts';
 import { sessionsIn, settleArchivedWorkspace } from './archive.ts';
-import {
-  claudeAdapter,
-  readClaudeOutput,
-  type ProviderAdapter,
-} from './claude.ts';
+import { STANDALONE_ADAPTERS } from './adapters.ts';
+import { readClaudeOutput, type ProviderAdapter } from './claude.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { createWorkspaceStore } from './workspaces.ts';
 
@@ -120,7 +117,7 @@ export function createStandaloneRuntime(
     env,
     now,
   });
-  const adapters = options.adapters ?? { claude: claudeAdapter };
+  const adapters = options.adapters ?? STANDALONE_ADAPTERS;
 
   const session = (id: string): SessionRecord => {
     if (!SESSION_ID.test(id) || !sessions.exists(id))

@@ -26,7 +26,8 @@ import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
 import { SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
-import { claudeAdapter, type ProviderAdapter } from './claude.ts';
+import { STANDALONE_ADAPTERS } from './adapters.ts';
+import type { ProviderAdapter } from './claude.ts';
 import {
   mcpConfigText,
   readRolesFile,
@@ -244,7 +245,7 @@ export class Supervisor {
       env: this.env,
       now: this.now,
     });
-    this.adapters = options.adapters ?? { claude: claudeAdapter };
+    this.adapters = options.adapters ?? STANDALONE_ADAPTERS;
     this.command = options.command ?? ((adapter) => adapter.command);
     this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
     this.processCommand = options.processCommand ?? processCommand;
