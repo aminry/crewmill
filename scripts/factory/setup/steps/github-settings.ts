@@ -156,7 +156,7 @@ export interface GithubSettingsStepOptions {
 }
 
 /** Flatten either a single JSON array or a `--paginate --slurp` array of pages. */
-function flattenPages(data: unknown): unknown[] | null {
+export function flattenPages(data: unknown): unknown[] | null {
   if (!Array.isArray(data)) return null;
   if (data.length === 0) return [];
   if (data.every((item) => Array.isArray(item))) return data.flat();
@@ -555,7 +555,10 @@ export function matchesRefPattern(
   return prev[n] === 1;
 }
 
-function targetsDefaultBranch(ruleset: GitHubRuleset, base: string): boolean {
+export function targetsDefaultBranch(
+  ruleset: GitHubRuleset,
+  base: string,
+): boolean {
   const include = ruleset.conditions?.ref_name?.include ?? [];
   const exclude = ruleset.conditions?.ref_name?.exclude ?? [];
   const fullRef = `refs/heads/${base}`;
@@ -568,13 +571,13 @@ function targetsDefaultBranch(ruleset: GitHubRuleset, base: string): boolean {
   return included && !excluded;
 }
 
-function isRepoLevelRuleset(ruleset: GitHubRuleset): boolean {
+export function isRepoLevelRuleset(ruleset: GitHubRuleset): boolean {
   return (
     ruleset.source_type === undefined || ruleset.source_type === 'Repository'
   );
 }
 
-function isDedicatedDefaultBranch(
+export function isDedicatedDefaultBranch(
   ruleset: GitHubRuleset,
   base: string,
 ): boolean {
@@ -657,7 +660,7 @@ function defaultStatusChecksRule(checks: readonly DesiredCheck[]): RulesetRule {
   };
 }
 
-function rulesetBody(
+export function rulesetBody(
   name: string,
   conditions: GitHubRuleset['conditions'],
   rules: RulesetRule[],
@@ -985,7 +988,7 @@ export function planRulesetMerge(
   };
 }
 
-function parseRuleset(raw: unknown): GitHubRuleset | null {
+export function parseRuleset(raw: unknown): GitHubRuleset | null {
   if (!isPlainObject(raw)) return null;
   if (
     typeof raw.id !== 'number' ||

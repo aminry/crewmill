@@ -11,6 +11,10 @@ import {
   QUEUE_PAGES,
 } from '../merge-queue/github.ts';
 import { queueEngineFromConfig } from '../merge-queue/index.ts';
+import {
+  SETUP_TEST_BRANCH_PREFIX,
+  SETUP_TEST_MARKER_PATH,
+} from '../merge-queue/setup-test.ts';
 import { FACTORY, type Project } from '../project.ts';
 import type { GitHubLandingQueue } from '../project-types.ts';
 import type { RunResult, Runner } from '../runner.ts';
@@ -980,6 +984,8 @@ describe("the merge job with GitHub's merge queue", () => {
       { user: { login: string }; body: string }[]
     > = {};
     const labelCalls: string[][] = [];
+    /** Each pull request's changed files, where a test reads them. */
+    const files: Record<number, Record<string, unknown>[]> = {};
     const queue = model(options);
     const notices: { owner: string; message: string }[] = [];
     const desk: string[] = [];
@@ -1014,6 +1020,13 @@ describe("the merge job with GitHub's merge queue", () => {
             }),
           ),
         );
+      const changed = /^pulls\/(\d+)\/files/.exec(rest);
+      if (changed) {
+        const listed = files[Number(changed[1])];
+        return listed
+          ? ok(JSON.stringify([listed]))
+          : fail('gh: Not Found (HTTP 404)');
+      }
       const one = /^pulls\/(\d+)$/.exec(rest);
       if (one) {
         const number = Number(one[1]);
@@ -1173,7 +1186,23 @@ describe("the merge job with GitHub's merge queue", () => {
         .graphqlCalls('dequeuePullRequest')
         .map((call) => queue.variable(call.slice(1), 'id'));
     const idOf = (number: number) => `PR_kwDOAAAAAA88AAAAB${number}`;
+    /** The setup step's test pull request, unapproved, in GitHub's queue, with these files. */
+    const setupTest = (
+      number: number,
+      changed: Record<string, unknown>[] = [
+        { filename: SETUP_TEST_MARKER_PATH, status: 'added' },
+      ],
+    ) => {
+      const pull = ready(number, false);
+      pull.head!.ref = `${SETUP_TEST_BRANCH_PREFIX}0123456789ab`;
+      pull.body = '';
+      files[number] = changed;
+      queue.pulls.get(number)!.entry = { state: 'QUEUED', enqueuedAt: at(0) };
+      return pull;
+    };
     return {
+      setupTest,
+      files,
       open,
       closed,
       queue,
@@ -1282,6 +1311,104 @@ describe("the merge job with GitHub's merge queue", () => {
     );
     expect(world.dequeued()).toEqual([world.idOf(11)]);
     expect(world.enqueued()).toEqual([]);
+  });
+
+  test("leaves the setup step's test in the queue, frozen or not, and does not audit its landing", () => {
+    const world = job({ variables: { MERGE_QUEUE_FREEZE: 'on' } });
+    world.setupTest(21);
+    world.ready(11);
+    world.queue.pulls.get(11)!.entry = { state: 'QUEUED', enqueuedAt: at(0) };
+    const frozen = world.pass(0);
+    expect(frozen.failed).toBe(false);
+    expect(frozen.lines.join('\n')).toContain(
+      '#21: the merge queue setup test, left in the queue',
+    );
+    expect(frozen.lines.join('\n')).toContain('#11: held for the queue freeze');
+    // Only the other queued pull request is held and taken out.
+    expect(world.dequeued()).toEqual([world.idOf(11)]);
+    expect(world.desk.some((message) => message.includes('/pull/21'))).toBe(
+      false,
+    );
+
+    const unfrozen = job();
+    unfrozen.setupTest(21);
+    const pass = unfrozen.pass(0);
+    expect(pass.failed).toBe(false);
+    expect(pass.lines.join('\n')).toContain(
+      '#21 at aaaaaaaa: the merge queue setup test, left to the queue',
+    );
+    expect(unfrozen.dequeued()).toEqual([]);
+    expect(unfrozen.enqueued()).toEqual([]);
+    unfrozen.land(21, 3, true, 'dev-one');
+    expect(unfrozen.pass(5).failed).toBe(false);
+    expect(unfrozen.desk).toEqual([]);
+  });
+
+  test('takes out a look-alike of the setup test as any pull request queued without admission', () => {
+    for (const changed of [
+      [
+        { filename: SETUP_TEST_MARKER_PATH, status: 'added' },
+        { filename: 'src/app.ts', status: 'modified' },
+      ],
+      [
+        {
+          filename: SETUP_TEST_MARKER_PATH,
+          status: 'renamed',
+          previous_filename: 'src/app.ts',
+        },
+      ],
+    ]) {
+      const world = job();
+      world.setupTest(21, changed);
+      world.pass(0);
+      expect(world.dequeued()).toEqual([world.idOf(21)]);
+      expect(world.desk).toEqual([
+        expect.stringContaining(
+          `INCIDENT https://github.com/${REPO}/pull/21 at aaaaaaaa was in GitHub's merge queue without the factory's admission`,
+        ),
+      ]);
+    }
+  });
+
+  test("a fork's pull request from a test branch is judged as any fork, without reading its files", () => {
+    const world = job();
+    const pull = world.setupTest(21);
+    pull.head!.repo = { full_name: 'someone/widgets' };
+    delete world.files[21];
+    const pass = world.pass(0);
+    expect(pass.lines.join('\n')).not.toContain('not judged');
+    expect(world.dequeued()).toEqual([world.idOf(21)]);
+  });
+
+  test('a landed test whose files it cannot read fails the audit, which reads it again next pass', () => {
+    const world = job();
+    world.setupTest(21);
+    world.pass(0);
+    world.land(21, 3, true, 'dev-one');
+    const files = world.files[21]!;
+    delete world.files[21];
+    const unread = world.pass(5);
+    expect(unread.failed).toBe(true);
+    expect(unread.lines.join('\n')).toContain(
+      '#21: could not audit the closed pull request',
+    );
+    world.files[21] = files;
+    expect(world.pass(10).failed).toBe(false);
+    expect(world.desk).toEqual([]);
+  });
+
+  test('judges a test branch whose files it cannot read on a later pass, taking nothing out', () => {
+    const world = job();
+    const pull = world.setupTest(21);
+    pull.head!.ref = `${SETUP_TEST_BRANCH_PREFIX}ba9876543210`;
+    delete world.files[21];
+    const pass = world.pass(0);
+    expect(pass.failed).toBe(true);
+    expect(pass.lines.join('\n')).toContain(
+      '#21 at aaaaaaaa: not judged, could not read',
+    );
+    expect(world.dequeued()).toEqual([]);
+    expect(world.desk).toEqual([]);
   });
 
   test('a head the queue took out is reported to its owner with GitHub’s reason, and not admitted again', () => {

@@ -365,6 +365,8 @@ describe('approval steps', () => {
       project: null,
       'project-file': null,
       'github-settings': 'changes GitHub repository settings',
+      'merge-queue':
+        'changes the default branch ruleset and repository variables for the merge queue',
       jobs: 'installs or switches launchd jobs',
       lead: 'starts a paid lead session and seats it',
       'first-work': null,
