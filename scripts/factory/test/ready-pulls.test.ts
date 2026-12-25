@@ -58,12 +58,21 @@ function draftRun(conclusion: string, number = 5) {
 const record = (entry: Record<string, unknown>) =>
   writeFileSync(file, JSON.stringify({ [`${PRODUCT.repo}#5`]: entry }));
 
-test("the check notice's record for this head answers with no read", () => {
+test('a green the check notice told for this head answers with no read', () => {
   record({ head: sha('a'), owner: 'x', result: 'green' });
   expect(draftChecksGreen(run, file, pull)).toBe(true);
-  record({ head: sha('a'), owner: 'x', result: 'red' });
-  expect(draftChecksGreen(run, file, pull)).toBe(false);
   expect(calls).toEqual([]);
+});
+
+test('a red the check notice told for this head reads the head, since a later run may be green (issue 110)', () => {
+  record({ head: sha('a'), owner: 'x', result: 'red' });
+  draftRun('failure');
+  expect(draftChecksGreen(run, file, pull)).toBe(false);
+  draftRun('success');
+  expect(draftChecksGreen(run, file, pull)).toBe(true);
+  answers = {};
+  expect(draftChecksGreen(run, file, pull)).toBe(false);
+  expect(calls.filter((path) => path.includes('/workflows/'))).toHaveLength(3);
 });
 
 test('a record for another head, with no result or for another pull request, reads the head', () => {

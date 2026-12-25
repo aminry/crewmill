@@ -1496,7 +1496,9 @@ const watchedRepositories = () =>
 /**
  * What the check notice last told the owner of this head of one of the
  * project's own pull requests, with no read: undefined when it told nothing
- * for this head, or its record is damaged.
+ * for this head, or its record is damaged. It is a delivery fact: a green is
+ * the head's for good, but a red stands only until a later run of the head
+ * goes green, which is told, and recorded, only while the owner is live.
  */
 export function deliveredResult(
   stateFile: string,
@@ -1513,14 +1515,17 @@ export function deliveredResult(
 
 /**
  * Whether the Draft checks (Factory CI in the factory's own repository)
- * passed on the pull request's head. The check
- * notice's record answers first with no GitHub read, but it holds a result
- * only for a pull request with a live owner it told; any other head is read:
- * its Draft runs, then the jobs of the newest finished one (two requests). A
- * run with no pull request named counts only for its own pull request, as on
- * a shared branch, and anything unreadable is not green. Under a check
- * request, a run that lists a requested check is green only when the
- * requested checks it lists passed in it.
+ * passed on the pull request's head. A green the check notice told for this
+ * head answers with no GitHub read, since the notice pass never reads a head
+ * again once it told it green. Any other head is read: its Draft runs, then
+ * the jobs of the newest finished one (two requests). That covers a head
+ * told red too: the record holds what was told, a delivery fact, and a later
+ * run's green is told only to a live owner, so a red told before its owner
+ * ended would otherwise stand for a green head (issue 110). A run with no
+ * pull request named counts only for its own pull request, as on a shared
+ * branch, and anything unreadable is not green. Under a check request, a run
+ * that lists a requested check is green only when the requested checks it
+ * lists passed in it.
  */
 export function draftChecksGreen(
   run: Runner,
@@ -1529,8 +1534,8 @@ export function draftChecksGreen(
   settings: CheckRequestSettings | null = CHECK_REQUEST,
 ): boolean {
   const config = ownChecks();
-  const delivered = deliveredResult(stateFile, pull.number, pull.headRefOid);
-  if (delivered !== undefined) return delivered === 'green';
+  if (deliveredResult(stateFile, pull.number, pull.headRefOid) === 'green')
+    return true;
   try {
     const api: Api = (path) =>
       json(run, 'gh', ['api', `repos/${config.repo}/${path}`]);
