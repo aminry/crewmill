@@ -233,6 +233,12 @@ export function guardedTaskStore(
       return inner.subTasks(parent, maxMembers);
     },
 
+    attachSubTask(parentId, childId) {
+      assertTaskId(parentId);
+      assertTaskId(childId);
+      return inner.attachSubTask(parentId, childId);
+    },
+
     detachSubTask(parentId, childId) {
       assertTaskId(parentId);
       assertTaskId(childId);

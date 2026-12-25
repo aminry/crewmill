@@ -30,6 +30,8 @@ export interface Task {
   commentCount?: number;
   closedAt?: string | null;
   updatedAt?: string | null;
+  /** The login that opened the task, when the store reports it. */
+  authorLogin?: string;
 }
 
 export interface TaskFilter {
@@ -186,6 +188,12 @@ export interface TaskStore {
 
   /** Read the child tasks of a parent/bundle task, or null when invalid or unavailable. */
   subTasks(parent: Task, maxMembers: number): Task[] | null;
+
+  /**
+   * Attach a task as a child of a parent task. Returns true once the store
+   * holds the link (also when it already did).
+   */
+  attachSubTask(parentId: string, childId: string): boolean;
 
   /** Detach a child task from its parent task. Returns true on confirmed removal. */
   detachSubTask(parentId: string, childId: string): boolean;

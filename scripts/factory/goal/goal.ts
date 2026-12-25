@@ -9,6 +9,7 @@ import { partialIssues } from '../closing-keywords.ts';
 import { json, type Runner } from '../runner.ts';
 import { isCurrentLeadSession } from '../send.ts';
 import type { Task, TaskStore } from '../task-store/store.ts';
+import { GOAL_LABEL } from './records.ts';
 import {
   checkPlan,
   estimateLine,
@@ -19,8 +20,7 @@ import {
   type PlanEstimate,
 } from './plan.ts';
 
-/** The label a goal issue carries; it has no role label, so no builder takes it. */
-export const GOAL_LABEL = 'goal';
+export { GOAL_LABEL } from './records.ts';
 /** The commit status `crewmill goal check` posts on a design pull request's head. */
 export const GOAL_STATUS = 'Crewmill goal plan';
 /** The longest outcome a goal issue holds, well inside GitHub's body limit. */
@@ -66,6 +66,26 @@ export function goalCallerProblem(
   if (!env.PASEO_AGENT_ID && !env.FACTORY_AGENT_ROLE) return null;
   if (isCurrentLeadSession(env, lead)) return null;
   return "a goal is opened from the owner's shell or by the current lead session; from another session, send the outcome to the lead";
+}
+
+/**
+ * Who approves a goal or files its tasks: the owner's shell (no session
+ * identity) or the roster's current lead session. Any other session is
+ * refused, with what it may do instead.
+ */
+export function goalActor(
+  env: NodeJS.ProcessEnv,
+  lead: string | undefined,
+  verb: 'approve' | 'file',
+): { actor: 'owner' | 'lead' } | { problem: string } {
+  if (!env.PASEO_AGENT_ID && !env.FACTORY_AGENT_ROLE) return { actor: 'owner' };
+  if (isCurrentLeadSession(env, lead)) return { actor: 'lead' };
+  return {
+    problem:
+      verb === 'approve'
+        ? "a goal is approved from the owner's shell, or by the current lead session asking the owner on the dashboard; from another session, ask the lead"
+        : "a goal's tasks are filed from the owner's shell or by the current lead session; from another session, ask the lead",
+  };
 }
 
 /** The marker that lets a second run find the goal the first one opened. */
@@ -115,9 +135,11 @@ export function goalBody(
     'The lead plans this goal in a design pull request, and no builder starts on it before the owner approves it.',
     '',
     "1. The plan is `docs/plans/<slug>.md`, and the pull request's body names this issue on a `Refs: issue <number>` line.",
-    `2. The plan ends with one \`${TASK_FENCE}\` block: per task its key, title, builder role (${roles.join(', ') || 'none is configured yet'}), acceptance criteria, the keys of the tasks it depends on and a size (S, M or L).`,
+    `2. The plan ends with one \`${TASK_FENCE}\` block: per task its key, title, builder role (${roles.join(', ') || 'none is configured yet'}), acceptance criteria, the keys of the tasks it depends on and a size (S, M or L), and optionally the wave and epic every filed issue carries.`,
     `3. \`crewmill goal check '${repo}#<pr>'\` checks the block at the pull request's head and posts the \`${GOAL_STATUS}\` status there, with the estimated cost from the median finished task.`,
-    '4. The design pull request goes through review like any other change; the owner then approves the goal, and the lead files one issue per task.',
+    '4. The design pull request goes through review like any other change.',
+    `5. The owner approves the design's exact head: \`crewmill goal approve <goal>\` in their own shell, or their passkey answer on the dashboard to the ask the lead's \`crewmill goal approve <goal>\` opens. A later push needs a new approval.`,
+    '6. `crewmill goal file <goal>` shows the issues it would file, and with `--yes` files one issue per task under this goal, with `Depends on:` lines; this goal closes when its last task closes.',
     '',
     'The task block:',
     '',
@@ -146,7 +168,7 @@ export function goalBody(
 
 /** What the lead is told once a goal is open. */
 export function goalMessage(repo: string, task: Task): string {
-  return `GOAL: issue #${task.id} "${task.title}" is open (https://github.com/${repo}/issues/${task.id}). Plan it in a design pull request: write docs/plans/<slug>.md ending in a ${TASK_FENCE} block (the issue shows its format), put "Refs: issue ${task.id}" in the body, and run crewmill goal check '${repo}#<pr>' after each push, which posts the ${GOAL_STATUS} status with the estimated cost. Ask for review as for any change, and file no task issue before the owner approves the goal.`;
+  return `GOAL: issue #${task.id} "${task.title}" is open (https://github.com/${repo}/issues/${task.id}). Plan it in a design pull request: write docs/plans/<slug>.md ending in a ${TASK_FENCE} block (the issue shows its format), put "Refs: issue ${task.id}" in the body, and run crewmill goal check '${repo}#<pr>' after each push, which posts the ${GOAL_STATUS} status with the estimated cost. Ask for review as for any change. Once it is reviewed, run crewmill goal approve ${task.id}, which asks the owner to approve that exact head on the dashboard (or the owner runs it in their own shell); then crewmill goal file ${task.id} shows the issues and crewmill goal file ${task.id} --yes files them. File no task issue by hand.`;
 }
 
 export interface OpenGoalDeps {
@@ -265,14 +287,26 @@ export interface DesignCheck {
 interface RestPull {
   state?: string;
   body?: string | null;
-  head?: { sha?: string };
+  head?: { sha?: string; repo?: { full_name?: unknown } | null };
+  merged_at?: string | null;
+  user?: { login?: unknown } | null;
 }
 
-/** Read a design pull request at its head and check its plan and goal. */
+/** What `readDesign` reads a design with: the store, the runner and the project's roles. */
+export type DesignReadDeps = Pick<DesignCheckDeps, 'run' | 'store' | 'roles'> &
+  Partial<Pick<DesignCheckDeps, 'median'>>;
+
+/**
+ * Read a design pull request at its head and check its plan and goal. A
+ * merged one is read too when `merged` is set: its head is the commit the
+ * owner approved, and a landed design is still the plan its tasks are filed
+ * from.
+ */
 export function readDesign(
-  deps: DesignCheckDeps,
+  deps: DesignReadDeps,
   repo: string,
   number: number,
+  options: { merged?: boolean; login?: string } = {},
 ): DesignCheck {
   const pull = json<RestPull>(deps.run, 'gh', [
     'api',
@@ -281,8 +315,28 @@ export function readDesign(
   const head = pull.head?.sha ?? '';
   if (!/^[0-9a-f]{40}$/.test(head))
     throw new Error(`${repo}#${number} has no readable head`);
-  if (pull.state !== 'open')
-    throw new Error(`${repo}#${number} is ${pull.state ?? 'not open'}`);
+  // Approving and filing take only the factory's own design: an outsider's
+  // plan would become the work builders do.
+  if (options.login !== undefined) {
+    const author = typeof pull.user?.login === 'string' ? pull.user.login : '';
+    const from =
+      typeof pull.head?.repo?.full_name === 'string'
+        ? pull.head.repo.full_name
+        : '';
+    if (from.toLowerCase() !== repo.toLowerCase())
+      throw new Error(
+        `${repo}#${number} comes from ${from ? `the fork ${from}` : 'a branch outside the repository'}: a design is a branch of ${repo}`,
+      );
+    if (author.toLowerCase() !== options.login.toLowerCase())
+      throw new Error(
+        `${repo}#${number} was opened by ${author || 'an unknown account'}, not the factory's login ${options.login}`,
+      );
+  }
+  const merged = pull.state === 'closed' && Boolean(pull.merged_at);
+  if (pull.state !== 'open' && !(options.merged && merged))
+    throw new Error(
+      `${repo}#${number} is ${merged ? 'merged' : (pull.state ?? 'not open')}`,
+    );
   const result: DesignCheck = {
     head,
     plan: null,
@@ -369,7 +423,10 @@ export function readDesign(
     result.plan = plan!.path;
     result.check = checkPlan(plan!.text, { roles: deps.roles });
     if (!result.check.errors.length)
-      result.estimate = estimatePlan(result.check.tasks.length, deps.median);
+      result.estimate = estimatePlan(
+        result.check.tasks.length,
+        deps.median ?? null,
+      );
   }
   return result;
 }

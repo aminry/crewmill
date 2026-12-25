@@ -79,6 +79,7 @@ interface RestIssue {
   closed_at?: string | null;
   updated_at?: string | null;
   state_reason?: string | null;
+  user?: { login?: unknown } | null;
 }
 
 interface RestComment {
@@ -181,6 +182,9 @@ function toTask(
     ...(item.comments !== undefined ? { commentCount: item.comments } : {}),
     ...(item.closed_at !== undefined ? { closedAt: item.closed_at } : {}),
     ...(item.updated_at !== undefined ? { updatedAt: item.updated_at } : {}),
+    ...(typeof item.user?.login === 'string'
+      ? { authorLogin: item.user.login }
+      : {}),
   };
 }
 
@@ -237,6 +241,21 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
     if (!ISSUE_ID.test(id))
       throw new Error(`invalid GitHub issue number: ${JSON.stringify(id)}`);
   };
+
+  /** Link an issue (by its internal ID) under a parent; true when GitHub took it. */
+  const postSubIssue = (parentId: string, subIssueId: number) =>
+    run(
+      'gh',
+      [
+        'api',
+        '--method',
+        'POST',
+        `repos/${repo}/issues/${parentId}/sub_issues`,
+        '-F',
+        `sub_issue_id=${subIssueId}`,
+      ],
+      { timeoutMs: 10_000 },
+    ).code === 0;
 
   const store: TaskStore = {
     kind: 'github-issues',
@@ -529,19 +548,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           throw new TaskStoreWriteError(
             `GitHub did not return an internal ID to attach #${created.number} to #${task.parentId}`,
           );
-        const attach = run(
-          'gh',
-          [
-            'api',
-            '--method',
-            'POST',
-            `repos/${repo}/issues/${task.parentId}/sub_issues`,
-            '-F',
-            `sub_issue_id=${created.id}`,
-          ],
-          { timeoutMs: 10_000 },
-        );
-        if (attach.code !== 0)
+        if (!postSubIssue(task.parentId, created.id!))
           throw new TaskStoreWriteError(
             `could not attach #${created.number} to parent #${task.parentId}`,
           );
@@ -850,6 +857,21 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       } catch {
         return null;
       }
+    },
+
+    attachSubTask(parentId: string, childId: string): boolean {
+      assertIssueId(parentId);
+      assertIssueId(childId);
+      let subIssueId = dbIds.get(childId);
+      if (subIssueId === undefined) {
+        store.get(childId);
+        subIssueId = dbIds.get(childId);
+      }
+      if (!Number.isSafeInteger(subIssueId) || subIssueId! <= 0) return false;
+      if (postSubIssue(parentId, subIssueId!)) return true;
+      // GitHub refuses a link it already holds: one an earlier try made, or a
+      // call whose answer was lost.
+      return store.get(childId)?.parentId === parentId;
     },
 
     detachSubTask(parentId: string, childId: string): boolean {
