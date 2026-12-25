@@ -369,7 +369,7 @@ export interface DraftDue {
  * holds, in the order they run, the draft itself, whose `runsOwed` counts the
  * rerun, then the drafts behind it. The draft's own runs must end
  * QUEUE_TIMEOUT_MARGIN_MS before its check timeout, and so must the runs of
- * each draft behind it whose runs would end in time without the rerun: a
+ * each draft behind it that owes runs which would end in time without it: a
  * rerun never pushes another draft past its timeout. A rerun starts only
  * while this is above zero, and waits for its turn no longer than this;
  * otherwise the suite is judged on its starved run, before Mergify's timeout
@@ -385,9 +385,10 @@ export function rerunSlack(
   drafts.forEach(({ deadline, runsOwed }, index) => {
     end += runsOwed * runMs;
     const left = deadline - QUEUE_TIMEOUT_MARGIN_MS - end;
-    // One behind that misses its timeout even without the rerun loses
-    // nothing to it.
-    if (index === 0 || left + runMs >= 0) slack = Math.min(slack, left);
+    // One behind that owes no run, or misses its timeout even without the
+    // rerun, loses nothing to it.
+    if (index === 0 || (runsOwed > 0 && left + runMs >= 0))
+      slack = Math.min(slack, left);
   });
   return slack;
 }
@@ -1161,9 +1162,15 @@ export function contractRuns(deps: ContractRunDeps): boolean {
           const planned = state.heads[other.head];
           return {
             deadline: deadlineOf(other),
-            runsOwed: planned
-              ? planned.contexts.filter((one) => !planned.results[one]).length
-              : deps.targets.length,
+            // One with a failed suite runs nothing more.
+            runsOwed: !planned
+              ? deps.targets.length
+              : planned.contexts.some(
+                    (one) => planned.results[one]?.state === 'failed',
+                  )
+                ? 0
+                : planned.contexts.filter((one) => !planned.results[one])
+                    .length,
           };
         });
       return rerunSlack(deps.now().getTime(), last!.ms, [
@@ -1275,11 +1282,16 @@ export function contractRuns(deps: ContractRunDeps): boolean {
         }
         let outcome: Outcome;
         const runFrom = deps.now().getTime();
+        let gone = false;
         try {
           startedHeads.add(item.head);
           post(target.context, 'running');
           save();
           outcome = runOne(deps, item, target, pairs[target.context] ?? '');
+          // Asked while the turn is held, so no pulls run gets in before an
+          // at-once rerun while GitHub answers.
+          if (deadline !== undefined && outcome.state !== 'waiting')
+            gone = !!outcome.starved && draftGone();
         } finally {
           release();
         }
@@ -1310,7 +1322,7 @@ export function contractRuns(deps: ContractRunDeps): boolean {
             // land before it, and before a pulls run can take the turn between
             // two ticks; unless Mergify closed or rebuilt it meanwhile.
             if (deadline === undefined) break targets;
-            if (draftGone()) {
+            if (gone) {
               out(
                 `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: no longer open at this head, so ${target.context} does not run again`,
               );

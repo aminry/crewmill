@@ -169,6 +169,8 @@ interface World {
   headOf?: (ref: string) => string;
   /** What `gh api repos/<repo>/pulls/<n>` says of a pull request now, as `<state> <head>`. */
   pullNow?: Record<number, string>;
+  /** For each `pullNow` read, whether the contract turn was held then. */
+  turnHeldAtRead?: boolean[];
   /** Called as `pnpm test:contract` runs, with the factory ref: its exit code, in place of `testCode`. */
   onTest?: (ref: string) => number | undefined;
 }
@@ -230,8 +232,10 @@ const run: Runner = (command, args, options) => {
   if (command === 'gh' && args[0] === 'api' && comments)
     return ok(JSON.stringify([world.comments?.[Number(comments[1])] ?? []]));
   const one = /^repos\/owner\/factory\/pulls\/(\d+)$/.exec(args[1] ?? '');
-  if (command === 'gh' && args[0] === 'api' && one && world.pullNow)
+  if (command === 'gh' && args[0] === 'api' && one && world.pullNow) {
+    (world.turnHeldAtRead ??= []).push(existsSync(join(root, TURN_LOCK)));
     return ok(`${world.pullNow[Number(one[1])] ?? ''}\n`);
+  }
   if (command === 'gh' && args[0] === 'api' && args.includes('--paginate')) {
     const number = Number(/pulls\/(\d+)\/files/.exec(args.join(' '))?.[1]);
     return ok((world.files[number] ?? ['scripts/factory/x.ts']).join('\n'));
@@ -907,8 +911,10 @@ describe('a pass', () => {
       expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(5, 1)])).toBe(
         50 * MINUTE,
       );
-      // A draft behind owing nothing costs nothing.
-      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(10, 0)])).toBe(0);
+      // A draft behind owing nothing costs nothing and is not held to its timeout.
+      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(5, 0)])).toBe(
+        50 * MINUTE,
+      );
     });
 
     test('three drafts the host starves on every run: each run ends before its draft times out, and each draft is judged before it does', () => {
@@ -1066,6 +1072,8 @@ describe('a pass', () => {
         expect(lines).toContain(
           'contract-runs: queue:30 at 11111111: no longer open at this head, so Contract: project 1 does not run again',
         );
+        // Read with the turn still held, so no pulls run gets in meanwhile.
+        expect(world.turnHeldAtRead).toEqual([true]);
       }
       // Still open at its head: it runs again.
       world.pullNow = { 30: `open ${sha('1')}` };
@@ -1100,26 +1108,61 @@ describe('a pass', () => {
       expect(runs).toHaveLength(STARVED_RERUNS + 1);
     });
 
-    test('a held draft behind, which runs nothing, does not stop a rerun', () => {
-      switchOn();
-      world.pulls = drafts(2).map((one) =>
-        // Draft 31 holds a fork's pull request nobody released, and opened
-        // so early that it would leave the front draft no rerun.
-        one.number === 8
-          ? { ...one, isCrossRepository: true }
-          : one.number === 31
-            ? {
-                ...one,
-                createdAt: new Date(OPENED - 25 * MINUTE).toISOString(),
-              }
-            : one,
-      );
-      host(12 * MINUTE, () => 1);
-      queuePass();
-      expect(runs.map(({ draft }) => draft)).toEqual([30, 30, 30]);
-      expect(
-        readContractState(root, 'queue').heads[sha('2')]!.held,
-      ).toBeTruthy();
+    test('a draft behind that runs nothing more, held, unread or already failed, does not stop a rerun', () => {
+      // Draft 31 opened so early that, if it still owed a run, it would leave
+      // the front draft no rerun.
+      const early = (one: OpenPull) =>
+        one.number === 31
+          ? { ...one, createdAt: new Date(OPENED - 25 * MINUTE).toISOString() }
+          : one;
+      for (const behind of ['held', 'unread', 'failed', 'owing'] as const) {
+        root = testTempDir('contract-runs-');
+        scratch = join(root, 'scratch');
+        mkdirSync(scratch);
+        world = { pulls: [], files: {}, calls: [], testCode: 0 };
+        switchOn();
+        world.pulls = drafts(2)
+          .map(early)
+          // Held: it holds a fork's pull request nobody released.
+          .map((one) =>
+            behind === 'held' && one.number === 8
+              ? { ...one, isCrossRepository: true }
+              : one,
+          )
+          // Unread: its pull request is outside the list, and GitHub cannot
+          // say what it is now.
+          .filter((one) => behind !== 'unread' || one.number !== 8);
+        if (behind === 'unread') world.memberViewDown = true;
+        if (behind === 'failed')
+          writeFileSync(
+            join(root, stateFile('queue')),
+            JSON.stringify({
+              version: 1,
+              heads: {
+                [sha('2')]: {
+                  subject: 'queue:31',
+                  pairs: batchPlan(
+                    [{ number: 8, body: '', isCrossRepository: false }],
+                    targets,
+                  ).pairs,
+                  contexts: ['Contract: project 1'],
+                  results: {
+                    'Contract: project 1': { state: 'failed', at: '' },
+                  },
+                  at: new Date(OPENED).toISOString(),
+                },
+              },
+            }),
+          );
+        host(12 * MINUTE, () => 1);
+        queuePass();
+        expect([behind, runs.map(({ draft }) => draft)]).toEqual([
+          behind,
+          // The control: one that still owes its run stops the rerun, and
+          // then runs it.
+          behind === 'owing' ? [30, 31] : [30, 30, 30],
+        ]);
+      }
     });
 
     test('a starved run whose length the state does not hold as a number runs again as before', () => {
