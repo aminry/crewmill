@@ -808,7 +808,8 @@ describe('factory reads go through the AgentRuntime seam without invoking Paseo 
     expect(
       listedSessions(noPaseo, { team: PROJECT.team, roots: [root] }, runtime),
     ).toHaveLength(1);
-    expect(ownerSessions(noPaseo, runtime)).toHaveLength(1);
+    expect(ownerSessions(noPaseo, runtime).live()).toHaveLength(1);
+    expect(ownerSessions(noPaseo, runtime).all()).toHaveLength(1);
     expect(projectWorktrees(noPaseo, root, '', runtime)).toBe(
       join(root, PRODUCT.paseoWorktreeRoot, 'abcd'),
     );
