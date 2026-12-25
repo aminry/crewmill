@@ -28,7 +28,12 @@ export interface RuntimeErrorDetails {
     | 'invalid-shape'
     | 'unreadable-entry'
     | 'not-implemented'
-    | 'workspace-dirty';
+    | 'workspace-dirty'
+    /**
+     * The runtime answered that it has no session of that ID: gone, as
+     * opposed to a read that failed or a runtime that did not answer.
+     */
+    | 'not-found';
 }
 
 /** Raised when a runtime read or write fails or returns an unreadable answer. */
@@ -49,6 +54,10 @@ export class RuntimeError extends Error {
     this.reason = details.reason ?? 'command-failed';
   }
 }
+
+/** Whether a runtime answered that it has no such session (`not-found`). */
+export const sessionNotFound = (error: unknown): boolean =>
+  error instanceof RuntimeError && error.reason === 'not-found';
 
 /** Which sessions of the global listing count for late-start inclusion. */
 export interface LateStartScope {
@@ -334,6 +343,7 @@ export interface AgentRuntime {
     behavior?: SendBehavior,
     options?: SendOptions,
   ): Delivery;
+  /** A session's detail; a RuntimeError of reason `not-found` when the runtime has no such session. */
   inspect(id: string): SessionDetail;
   logs(id: string, tail: number, options?: LogsOptions): SessionLogs;
   /**

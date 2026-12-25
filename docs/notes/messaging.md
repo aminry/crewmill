@@ -74,3 +74,10 @@ A verified factory pull request outside the product fold also establishes left-b
 Repair verified current-head CHANGES notices before bare dequeue observations, which may be stale.
 When no linked issue is open, delivery of the lead's ACTION notice is remembered in a private receipt cache per repository, pull request and head.
 Collector subjects in the event log are reserved for collect heartbeats, so notice receipts use a private cache.
+
+## Tell a gone session from a runtime that did not answer
+
+When code acts on a session being gone, read it through `runtime.inspect` and `sessionNotFound`, never by matching an error line.
+`paseo inspect <id> --json` (0.22.4) writes its error as JSON on standard error and exits 1: `AGENT_NOT_FOUND` for a session it does not have, and `DAEMON_NOT_RUNNING` or `DAEMON_UNREACHABLE` when no daemon answered, so only the first is a gone session.
+After one daemon restart, review rows whose sessions were gone stayed `active` for hours, because the review pass read every failed inspect as trouble to retry (issue 240).
+The review pass still waits 10 minutes of consistent not-found answers before it fails a row, in case a starting daemon answers so for a moment.

@@ -121,8 +121,17 @@ export function createStandaloneRuntime(
   const adapters = options.adapters ?? STANDALONE_ADAPTERS;
 
   const session = (id: string): SessionRecord => {
-    if (!SESSION_ID.test(id) || !sessions.exists(id))
+    if (!SESSION_ID.test(id))
       refuse(`no standalone session ${JSON.stringify(id)}`);
+    if (!sessions.exists(id)) {
+      // A record the store does not hold is gone (the sweep removes old
+      // ones), which a reader may act on; one it cannot read is not.
+      if (sessions.gone(id))
+        throw new RuntimeError(`no standalone session ${JSON.stringify(id)}`, {
+          reason: 'not-found',
+        });
+      refuse(`standalone session ${JSON.stringify(id)} cannot be read`);
+    }
     return sessions.read(id);
   };
 

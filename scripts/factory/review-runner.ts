@@ -24,6 +24,7 @@ import { currentProviders } from './runtime-providers.ts';
 import { current, record, type Draft } from './state.ts';
 import { readUsageHistory } from './usage.ts';
 import {
+  FACTORY,
   GATES,
   isBuilderRole,
   PRODUCT,
@@ -32,7 +33,11 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import type { ReviewSessionSettings } from './project-types.ts';
-import { earlierVerdicts } from './review-findings.ts';
+import {
+  earlierVerdicts,
+  gateVerdicts,
+  parseFindings,
+} from './review-findings.ts';
 import { reviewerLogin } from './review-gates-owed.ts';
 import { reviewPrompt } from './review-prompt.ts';
 import { fetchedDeltaReader, type OwnDeltaReader } from './review-delta.ts';
@@ -51,6 +56,7 @@ import {
 import {
   compactLoadedReviews,
   forkHead,
+  failedAsksAgain,
   getReviewPull,
   occupiesSlot,
   OTHER_PROJECT_PULL,
@@ -62,6 +68,7 @@ import {
   REVIEW_LABEL,
   REVIEW_LOCK_WAIT,
   REVIEW_VERDICT_GRACE,
+  reviewRequestMarkers,
   reviewTarget,
   reviewsEnabled,
   reviewableHead,
@@ -84,6 +91,7 @@ import {
 import {
   RuntimeError,
   runtimeFor,
+  sessionNotFound,
   type AgentRuntime,
   type SessionDetail,
   type SessionSpec,
@@ -658,6 +666,62 @@ function startReview(
   }
 }
 
+/**
+ * What the runtime says of a review's session that its listing does not show:
+ * `archived`, `missing` (it answered that it has no such session, as after a
+ * daemon restart lost it), or undefined (it holds the session, or holds
+ * another under that ID). A read that fails throws, so the pass tries again.
+ */
+function unlistedSession(
+  runtime: AgentRuntime,
+  id: string,
+): 'archived' | 'missing' | undefined {
+  let inspected: SessionDetail;
+  try {
+    inspected = runtime.inspect(id);
+  } catch (error) {
+    if (sessionNotFound(error)) return 'missing';
+    throw error;
+  }
+  return inspected.id === id && inspected.archived === true
+    ? 'archived'
+    : undefined;
+}
+
+/**
+ * The verdict a review's session posted on GitHub: the one its row recorded
+ * with the comment's ID, or else the reviewer's comment on the review's head
+ * that ends with this request's marker. `crewmill verdict` saves the word
+ * before it posts and the comment's ID after, so a session lost in between
+ * may have posted one it never recorded; a row with no word posted none.
+ */
+function postedVerdict(
+  deps: Pick<Deps, 'run'>,
+  review: ReviewRequest,
+): ReviewRequest['verdict'] | undefined {
+  if (!review.verdict) return undefined;
+  if (review.verdict.id !== undefined) return review.verdict;
+  const markers = reviewRequestMarkers(review.id);
+  const comments = issueCommentsRest(deps.run, review.number, review.repo);
+  const posted = gateVerdicts(comments, review, FACTORY.reviewerLogin)
+    .filter(
+      (verdict) =>
+        verdict.head === review.head &&
+        verdict.id !== undefined &&
+        Number.isSafeInteger(verdict.id) &&
+        verdict.id > 0 &&
+        markers.some((marker) => verdict.body.trimEnd().endsWith(marker)),
+    )
+    .at(-1);
+  if (!posted) return undefined;
+  const findings = parseFindings(posted.body);
+  return {
+    word: posted.word,
+    id: posted.id!,
+    ...(findings ? { findings } : {}),
+  };
+}
+
 function retireReview(
   deps: Deps,
   review: ReviewRequest,
@@ -698,8 +762,17 @@ function retireReview(
     )
       return;
   }
+  // A session the runtime no longer has needs no archive, and has no cost
+  // left to read.
+  let inspected: SessionDetail | undefined;
   if (review.agent) {
-    const inspected: SessionDetail = runtime.inspect(review.agent);
+    try {
+      inspected = runtime.inspect(review.agent);
+    } catch (error) {
+      if (!sessionNotFound(error) || agent) throw error;
+    }
+  }
+  if (review.agent && inspected) {
     if (
       inspected.id !== review.agent ||
       typeof inspected.archived !== 'boolean'
@@ -902,6 +975,8 @@ export function tickReviews(deps: Deps) {
         rows.filter((row) => row.status === 'failed').map((row) => row.id),
       );
       const retiredAgents = new Set<string>();
+      /** Rows a lost session's posted verdict settled: whoever waits is told of it as of a lost one. */
+      const settledLost = new Set<string>();
       try {
         for (const review of rows) {
           if (review.archivedAt || review.status === 'queued') continue;
@@ -966,13 +1041,23 @@ export function tickReviews(deps: Deps) {
                     );
                 }
               }
+              // What the runtime says of a session its listing no longer
+              // shows. A missing one counts as settled, so a review fails only
+              // once every pass for SETTLED_FOR found it missing: a runtime
+              // that answers so for a moment does not lose a live review.
+              const unlisted =
+                review.status === 'active' && !agent && review.agent
+                  ? unlistedSession(runtime, review.agent)
+                  : undefined;
+              const missing = unlisted === 'missing';
               const settled =
                 agent?.status === 'idle' ||
                 agent?.status === 'closed' ||
-                agent?.status === 'error';
+                agent?.status === 'error' ||
+                missing;
               // A settled session may only be between turns, waiting for work of its
               // own: it has ended when it stays so. An archived one has ended.
-              if (review.status === 'active' && agent) {
+              if (review.status === 'active' && (agent || missing)) {
                 if (settled && !review.settledAt) {
                   editReview(review, (current, save) => {
                     if (current.status !== 'active' || current.settledAt)
@@ -991,13 +1076,6 @@ export function tickReviews(deps: Deps) {
               }
               const past = (since: string | undefined, span: number) =>
                 deps.now().getTime() - Date.parse(since ?? '') >= span;
-              const archived = () => {
-                if (agent || !review.agent) return false;
-                const inspected = runtime.inspect(review.agent);
-                return (
-                  inspected.id === review.agent && inspected.archived === true
-                );
-              };
               const ended =
                 review.status === 'active' &&
                 settled &&
@@ -1027,7 +1105,46 @@ export function tickReviews(deps: Deps) {
                 );
                 return;
               }
-              if (ended || (review.status === 'active' && archived())) {
+              // A session the runtime lost may have posted its verdict before
+              // it went: that comment stands, so the row settles from it, and
+              // the review fails only when it posted none.
+              if (ended && missing) {
+                const read = postedVerdict(deps, review);
+                const outcome = editReview(review, (current, save) => {
+                  if (current.status !== 'active') return undefined;
+                  // A comment ID recorded since the read counts as well.
+                  const posted =
+                    read ??
+                    (current.verdict?.id !== undefined
+                      ? current.verdict
+                      : undefined);
+                  current.ended = 'agent-lost';
+                  current.finishedAt = deps.now().toISOString();
+                  if (posted) current.verdict = posted;
+                  // A product G6 approval adds its label after the comment,
+                  // so its row asks again, as for any session that failed.
+                  current.status =
+                    posted && !failedAsksAgain(current) ? 'finished' : 'failed';
+                  save();
+                  return { status: current.status, posted };
+                });
+                if (outcome) {
+                  retire = true;
+                  const { posted } = outcome;
+                  if (outcome.status === 'finished') settledLost.add(review.id);
+                  deps.out(
+                    `REVIEW ACTION: ${review.reviewer} ${reviewTarget(review)} lost its session ${
+                      posted
+                        ? `after posting ${posted.word} at ${review.head} (comment ${posted.id}); ${
+                            outcome.status === 'finished'
+                              ? 'the verdict stands'
+                              : 'check its labels or request it again'
+                          }`
+                        : `without a verdict at ${review.head} (the agent runtime has no session ${review.agent}); request it again`
+                    }`,
+                  );
+                }
+              } else if (ended || unlisted === 'archived') {
                 const markedFailed = editReview(review, (current, save) => {
                   if (current.status !== 'active') return false;
                   current.status = 'failed';
@@ -1059,7 +1176,10 @@ export function tickReviews(deps: Deps) {
         }
       } finally {
         for (const review of rows)
-          if (review.status === 'failed' && !wasFailed.has(review.id))
+          if (
+            (review.status === 'failed' && !wasFailed.has(review.id)) ||
+            settledLost.has(review.id)
+          )
             tellLost(review);
       }
 

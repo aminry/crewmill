@@ -17,6 +17,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -303,6 +304,20 @@ export function createSessionStore(options: SessionStoreOptions) {
 
     exists(id: string): boolean {
       return SESSION_ID.test(id) && existsSync(recordPath(id));
+    },
+
+    /**
+     * Whether the store holds no record of that ID: only a folder that answers
+     * it has no such file, not one that cannot be read (`exists` is false for
+     * both).
+     */
+    gone(id: string): boolean {
+      try {
+        lstatSync(recordPath(id));
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT';
+      }
     },
 
     /** Every session ID with a record, in ID order (random, not by age). */
