@@ -168,6 +168,8 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
   const hooks: {
     beforeFreshPull?: () => void;
     sessionsUnavailable?: boolean;
+    /** Fail only the full listing, the live one still reads. */
+    archiveUnavailable?: boolean;
     patch?: 'refused' | 'lost reply';
     clock?: () => Date;
     conflict?: boolean;
@@ -200,7 +202,7 @@ function fixture(repo = PRODUCT.repo, archived = repo === FACTORY.repo) {
       listings.push(
         `${all ? 'all' : 'live'}${existsSync(paths.lock) ? ' (locked)' : ''}`,
       );
-      return hooks.sessionsUnavailable
+      return hooks.sessionsUnavailable || (all && hooks.archiveUnavailable)
         ? { code: 1, stdout: '', stderr: 'Paseo unavailable' }
         : ok(
             all
@@ -773,6 +775,58 @@ test("the collector leaves another project's PR alone on the expected branch and
   );
   expect(replay.writes).toEqual([]);
   expect(replay.repairs()).toEqual([]);
+});
+
+describe('with the live listing readable and the archive not (issue 140)', () => {
+  test('the collector leaves a PR with an unfamiliar owner unjudged and unwritten', () => {
+    const replay = fixture();
+    replay.hooks.archiveUnavailable = true;
+    const observed = replay.collectNow()?.fields;
+    expect(observed?.owner_marker_problem).toBeUndefined();
+    expect(observed?.owner_marker_repair).toBeUndefined();
+    expect(replay.pull.body).toBe(body(mistyped));
+    expect(replay.writes).toEqual([]);
+    expect(replay.listings).toEqual(['live', 'all']);
+  });
+
+  test('notice recovery defers restamping an archived owner', () => {
+    const replay = fixture(FACTORY.repo);
+    replay.pull.body = factoryBody(predecessor);
+    replay.hooks.archiveUnavailable = true;
+    const result = replay.merge();
+    expect(result.lines.join('\n')).toContain(
+      `${FACTORY.repo}#4601: owner marker repair deferred`,
+    );
+    expect(replay.pull.body).toBe(factoryBody(predecessor));
+    expect(replay.writes).toEqual([]);
+  });
+
+  test("a successor opening from its predecessor's description is told to retry", () => {
+    const replay = fixture();
+    replay.sessions.push({
+      id: predecessor,
+      status: 'closed',
+      archivedAt: '2026-12-18T12:00:00Z',
+      labels: { team: TASK_PROJECT.team, role },
+    });
+    replay.hooks.archiveUnavailable = true;
+    const file = join(replay.paths.root, 'description.md');
+    writeFileSync(file, body(predecessor));
+    expect(
+      replay.command(
+        'pr-open',
+        frontendBranch,
+        '--title',
+        'One header',
+        '--body-file',
+        file,
+      ),
+    ).toBe(1);
+    expect(replay.messages.at(-1)).toBe(
+      'refused: could not read the Paseo session archive; retry',
+    );
+    expect(replay.writes).toEqual([]);
+  });
 });
 
 test('a successor can open and edit from its archived predecessor’s description file', () => {

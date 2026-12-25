@@ -82,6 +82,9 @@ export function builderPull(options: Options, action: Action): number {
     action.kind === 'open' && owner && owner !== session
       ? sessions.find(owner)
       : undefined;
+  // A retry clears an unreadable archive, so do not blame the markers.
+  if (previous === null)
+    return refuse('could not read the Paseo session archive; retry');
   const archivedSource =
     previous &&
     previous.archivedAt !== null &&
