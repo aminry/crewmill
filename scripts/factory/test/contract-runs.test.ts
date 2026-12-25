@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test } from 'vitest';
+import { parse } from 'yaml';
 import {
   CONTRACT_RUNS_LOGS,
   CONTRACT_RUNS_SWITCH,
@@ -33,8 +34,12 @@ import {
   contractTick,
   PULL_HEADS_PER_PASS,
   pairRefs,
+  QUEUE_CHECKS_TIMEOUT_MS,
   QUEUE_NEXT_LOCK,
+  QUEUE_TIMEOUT_MARGIN_MS,
   readContractState,
+  recordComplete,
+  rerunSlack,
   STARVED_RERUNS,
   TURN_LOCK,
   takeTurn,
@@ -160,6 +165,10 @@ interface World {
   typeCode?: number;
   /** What `pnpm test:contract` prints, in place of its default line. */
   testOutput?: string;
+  /** The commit a fetched `/head` ref is at, in place of HEAD. */
+  headOf?: (ref: string) => string;
+  /** Called as `pnpm test:contract` runs, with the factory ref: its exit code, in place of `testCode`. */
+  onTest?: (ref: string) => number | undefined;
 }
 let world: World;
 let factoryRef = '';
@@ -250,7 +259,7 @@ const run: Runner = (command, args, options) => {
       factoryRef = args.at(-1)!;
     if (args.at(-1) === 'FETCH_HEAD' && args.includes('rev-parse'))
       return ok(
-        `${factoryRef === 'refs/heads/main' ? MAIN : factoryRef.endsWith('/head') ? HEAD : MERGE}\n`,
+        `${factoryRef === 'refs/heads/main' ? MAIN : factoryRef.endsWith('/head') ? (world.headOf?.(factoryRef) ?? HEAD) : MERGE}\n`,
       );
     if (args.at(-1) === 'refs/remotes/origin/trunk^2')
       return ok(`${world.pairedMerged ?? PAIRED}\n`);
@@ -272,7 +281,7 @@ const run: Runner = (command, args, options) => {
   if (command === 'pnpm' && args.includes('test:contract')) {
     (world.testedAt ??= []).push(Date.now());
     return {
-      code: world.testCode,
+      code: world.onTest?.(factoryRef) ?? world.testCode,
       stdout: world.testOutput ?? `${SECRET_NAME} test output`,
       stderr: '',
     };
@@ -757,6 +766,252 @@ describe('a pass', () => {
       reason: 'the contract tests failed',
     });
     expect(runLogs().join('')).toContain('host pace: not measured\n');
+  });
+
+  describe("a starved queue draft and the merge queue's check timeout", () => {
+    const MINUTE = 60_000;
+    const OPENED = Date.parse('2026-12-23T10:00:00Z');
+    /** Drafts 30, 31, ... opened a minute apart, each holding one pull request. */
+    const drafts = (count: number) =>
+      Array.from({ length: count }, (_, index) => [
+        pull({
+          number: 30 + index,
+          headRefOid: sha(String(index + 1)),
+          headRefName: `mergify/merge-queue/d${index}`,
+          isDraft: true,
+          author: BOT,
+          title: DRAFT_TITLE(7 + index),
+          createdAt: new Date(OPENED + index * MINUTE).toISOString(),
+          // The last opened is the last updated: updatedAt order would run
+          // the back of the queue first.
+          updatedAt: new Date(OPENED + (10 + index) * MINUTE).toISOString(),
+        }),
+        pull({ number: 7 + index, headRefOid: sha(String(index + 5)) }),
+      ]).flat();
+    const deadlineOf = (draft: number) =>
+      OPENED + (draft - 30) * MINUTE + QUEUE_CHECKS_TIMEOUT_MS;
+    let clock = 0;
+    /** Every test run, by draft, with when it started and ended by the clock. */
+    let runs: { draft: number; from: number; to: number }[] = [];
+    /** When each draft's `Contract runs` failure was posted, by the clock. */
+    let judgedAt: Map<number, number>;
+    /** Every run takes `runMs` on the clock; `code` says how it ends. */
+    const host = (
+      runMs: number,
+      code: (draft: number, run: number) => number,
+    ) => {
+      clock = OPENED + 3 * MINUTE;
+      runs = [];
+      judgedAt = new Map();
+      world.headOf = (ref) => sha(String(Number(/\d+/.exec(ref)![0]) - 29));
+      world.pace = paced(5);
+      world.onTest = (ref) => {
+        const draft = Number(/refs\/pull\/(\d+)\/head/.exec(ref)![1]);
+        runs.push({ draft, from: clock, to: clock + runMs });
+        clock += runMs;
+        return code(draft, runs.filter((one) => one.draft === draft).length);
+      };
+    };
+    const timed: Runner = (command, args, options) => {
+      const head = args
+        .map((arg) => /\/statuses\/([0-9a-f]{40})$/.exec(arg)?.[1])
+        .find(Boolean);
+      if (
+        head &&
+        args.includes('state=failure') &&
+        args.includes(`context=Contract runs`)
+      )
+        judgedAt.set(29 + parseInt(head[0]!, 16), clock);
+      return run(command, args, options);
+    };
+    const queuePass = (turnWaitMs?: number) => {
+      const lines: string[] = [];
+      contractRuns({
+        run: timed,
+        root,
+        scratch,
+        repo: REPO,
+        base: 'main',
+        url: `https://github.com/${REPO}.git`,
+        targets,
+        write: true,
+        now: () => new Date(clock),
+        out: (line) => lines.push(line),
+        buildEnv: (dir) => contractBuildEnv(dir, scratch, { PATH: '/bin' }),
+        pace: () => () => world.pace ?? [],
+        lane: 'queue',
+        ...(turnWaitMs === undefined ? {} : { turnWaitMs }),
+      });
+      return lines;
+    };
+    /** A tick a minute, as the job runs, until every draft has a result. */
+    const ticks = (count: number) => {
+      const lines: string[] = [];
+      for (let tick = 0; tick < 20; tick += 1) {
+        lines.push(...queuePass());
+        clock += MINUTE;
+        const state = readContractState(root, 'queue');
+        if (
+          Array.from(
+            { length: count },
+            (_, index) => state.heads[sha(String(index + 1))],
+          ).every((record) => record && recordComplete(record))
+        )
+          return lines;
+      }
+      throw new Error('the drafts never all got a result');
+    };
+    const resultOf = (draft: number) =>
+      readContractState(root, 'queue').heads[sha(String(draft - 29))]!.results[
+        'Contract: project 1'
+      ];
+
+    test("the check timeout is the merge queue's own, for every queue rule", () => {
+      const mergify = parse(
+        readFileSync(
+          join(import.meta.dirname, '../../../.mergify.yml'),
+          'utf8',
+        ),
+      ) as { queue_rules: { name: string; checks_timeout?: string }[] };
+      expect(mergify.queue_rules.length).toBeGreaterThan(0);
+      for (const rule of mergify.queue_rules)
+        expect([rule.name, rule.checks_timeout]).toEqual([
+          rule.name,
+          `${QUEUE_CHECKS_TIMEOUT_MS / MINUTE} min`,
+        ]);
+    });
+
+    test('a rerun fits only while it ends in time, and leaves each draft behind it in time that would be without it', () => {
+      const now = OPENED;
+      const due = (minutes: number, runsOwed: number) => ({
+        deadline: now + minutes * MINUTE + QUEUE_TIMEOUT_MARGIN_MS,
+        runsOwed,
+      });
+      // Alone: the rerun ends 10 minutes before the margin.
+      expect(rerunSlack(now, 10 * MINUTE, [due(20, 1)])).toBe(10 * MINUTE);
+      // Its other owed runs count too.
+      expect(rerunSlack(now, 10 * MINUTE, [due(20, 3)])).toBe(-10 * MINUTE);
+      // A draft behind, in time without the rerun, must stay in time.
+      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(25, 1)])).toBe(
+        5 * MINUTE,
+      );
+      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(15, 1)])).toBe(
+        -5 * MINUTE,
+      );
+      // One that misses its timeout even without the rerun does not stop it.
+      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(5, 1)])).toBe(
+        50 * MINUTE,
+      );
+      // A draft behind owing nothing costs nothing.
+      expect(rerunSlack(now, 10 * MINUTE, [due(60, 1), due(10, 0)])).toBe(0);
+    });
+
+    test('three drafts the host starves on every run: each run ends before its draft times out, and each draft is judged before it does', () => {
+      switchOn();
+      world.pulls = drafts(3);
+      host(12 * MINUTE, () => 1);
+      const lines = ticks(3);
+      // In queue order, the front draft's rerun at once, and no rerun that
+      // would push a draft behind past its timeout.
+      expect(runs.map(({ draft }) => draft)).toEqual([30, 30, 31, 32]);
+      for (const { draft, to } of runs)
+        expect(to).toBeLessThanOrEqual(
+          deadlineOf(draft) - QUEUE_TIMEOUT_MARGIN_MS,
+        );
+      for (const draft of [30, 31, 32]) {
+        expect(judgedAt.get(draft)).toBeLessThan(deadlineOf(draft));
+        expect(resultOf(draft)).toMatchObject({ state: 'failed' });
+      }
+      expect(resultOf(30)!.reason).toBe(
+        "the contract tests failed while the host starved them, in 2 runs, with no time left for another before the merge queue's check timeout",
+      );
+      expect(resultOf(31)!.reason).toBe(
+        "the contract tests failed while the host starved them, in 1 run, with no time left for another before the merge queue's check timeout",
+      );
+      // The judged run keeps its log.
+      expect(resultOf(32)!.log).toMatch(/^333333333333-p1-[0-9a-f]{6}\.log$/);
+      expect(
+        lines.filter((line) => line.includes(' runs again, ')),
+      ).toHaveLength(1);
+    });
+
+    test('a front draft the host starves once runs again at once and passes before the drafts behind it run', () => {
+      switchOn();
+      world.pulls = drafts(2);
+      host(6 * MINUTE, (draft, run) => (draft === 30 && run === 1 ? 1 : 0));
+      ticks(2);
+      expect(runs.map(({ draft }) => draft)).toEqual([30, 30, 31]);
+      for (const { draft, to } of runs)
+        expect(to).toBeLessThanOrEqual(
+          deadlineOf(draft) - QUEUE_TIMEOUT_MARGIN_MS,
+        );
+      expect(resultOf(30)).toMatchObject({ state: 'passed' });
+      expect(resultOf(31)).toMatchObject({ state: 'passed' });
+      expect(judgedAt.size).toBe(0);
+    });
+
+    test('with time to spare, a starved draft still runs at most STARVED_RERUNS more times', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(2 * MINUTE, () => 1);
+      ticks(1);
+      expect(runs).toHaveLength(STARVED_RERUNS + 1);
+      expect(resultOf(30)!.reason).toBe(
+        `the contract tests failed while the host starved them, in ${STARVED_RERUNS + 1} runs`,
+      );
+    });
+
+    test('a rerun waits for its turn no longer than the time it has left, then is judged on its starved run', () => {
+      switchOn();
+      world.pulls = drafts(1);
+      host(10 * MINUTE, () => 1);
+      const context = 'Contract: project 1';
+      writeFileSync(
+        join(root, stateFile('queue')),
+        JSON.stringify({
+          version: 1,
+          heads: {
+            [sha('1')]: {
+              subject: 'queue:30',
+              pairs: batchPlan(
+                [{ number: 7, body: '', isCrossRepository: false }],
+                targets,
+              ).pairs,
+              contexts: [context],
+              results: {},
+              starved: { [context]: 1 },
+              lastStarved: {
+                [context]: {
+                  result: { state: 'failed', at: '', log: 'starved.log' },
+                  ms: 10 * MINUTE,
+                },
+              },
+              at: new Date(OPENED).toISOString(),
+            },
+          },
+        }),
+      );
+      // Two seconds left once the rerun and the margin are kept free.
+      clock = deadlineOf(30) - QUEUE_TIMEOUT_MARGIN_MS - 10 * MINUTE - 2_000;
+      const release = takeLock(join(root, TURN_LOCK), {
+        self: { pid: process.pid, start: '' },
+      });
+      const started = Date.now();
+      // The default wait for the turn is half an hour.
+      const lines = queuePass();
+      release();
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(runs).toEqual([]);
+      expect(resultOf(30)).toMatchObject({
+        state: 'failed',
+        log: 'starved.log',
+        reason:
+          "the contract tests failed while the host starved them, in 1 run, with no time left for another before the merge queue's check timeout",
+      });
+      expect(lines).toContain(
+        `contract-runs: queue:30 at 11111111: ${context} failed, ${resultOf(30)!.reason}`,
+      );
+    }, 30_000);
   });
 
   test('a head that changes only documentation runs nothing and passes', () => {
