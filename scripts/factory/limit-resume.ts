@@ -437,17 +437,10 @@ export function resumeLimited(deps: {
     const key = `${one.id} ${reset.toISOString()}`;
     if (sent[key]) continue;
     const who = `${(one.labels!.role ?? '').replace(/[^\w-]/g, '')} ${one.id.slice(0, 8)}`;
-    const result = deps.run('paseo', [
-      'send',
-      one.id,
-      PROMPT,
-      '--behavior',
-      'queue',
-      '--no-wait',
-    ]);
-    if (result.code !== 0) {
+    const result = runtime.resume(one.id, PROMPT);
+    if (!result.delivered) {
       deps.out(
-        `limit reset: ${who} was not resumed: ${result.stderr.trim().split('\n')[0]?.slice(0, 120) || 'no message'}`,
+        `limit reset: ${who} was not resumed: ${(result.error ?? '').split('\n')[0]?.slice(0, 120) || 'no message'}`,
       );
       continue;
     }

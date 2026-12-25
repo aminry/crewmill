@@ -6234,7 +6234,7 @@ describe('a closed session that holds no claim frees its slot (issue 4967)', () 
       JSON.parse(
         readFileSync(join(home, 'task-costs.json'), 'utf8'),
       ) as CostBook;
-    const prompt = (calls: string[][]) => runs(calls)[0]!.at(-2)!;
+    const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
     const toLead = (calls: string[][]) =>
       calls.filter((call) => call[1] === 'send' && call[2] === LEAD);
     const toLeadText = (calls: string[][]) => toLead(calls)[0]?.[3];
@@ -6508,7 +6508,7 @@ describe('a closed session that holds no claim frees its slot (issue 4967)', () 
         expect(archivedOld(t)).toBe(true);
         expect(kept(t.home).hardStops?.[OLD]).toBeUndefined();
         for (const call of runs(t.calls))
-          expect(call.at(-2)).not.toContain('First run `crewmill-task adopt');
+          expect(call.at(-1)).not.toContain('First run `crewmill-task adopt');
       },
     );
 
@@ -9548,7 +9548,7 @@ describe('the task runner handles an idle claim without activity', () => {
       now = NOW;
       pass();
       expect(runs(t.calls)).toHaveLength(1);
-      expect(runs(t.calls)[0]?.at(-2)).toContain(handoverPath(t.program));
+      expect(runs(t.calls)[0]?.at(-1)).toContain(handoverPath(t.program));
       expect(archives(t.calls)).toEqual([['paseo', 'archive', OLD]]);
       expect(
         current(t.deps.paths).subjects['issue:4099']?.fields.claimed_by,
@@ -9677,7 +9677,7 @@ describe('the task runner handles an idle claim without activity', () => {
       recycle(t.deps, current(t.deps.paths));
       expect(sendsTo(t.calls, OLD)).toHaveLength(1);
       expect(runs(t.calls)).toHaveLength(1);
-      expect(runs(t.calls)[0]?.at(-2)).toContain(
+      expect(runs(t.calls)[0]?.at(-1)).toContain(
         `https://github.com/${FACTORY.repo}/pull/94 has new activity (${kind})`,
       );
     },
@@ -12280,7 +12280,7 @@ describe('the soft cost limit', () => {
       join(home, 'task-handovers', `issue-4099-${OLD}.md`);
     const toLead = (calls: string[][]) =>
       sends(calls).filter((call) => call[2] === LEAD);
-    const prompt = (calls: string[][]) => runs(calls)[0]!.at(-2)!;
+    const prompt = (calls: string[][]) => runs(calls)[0]!.at(-1)!;
 
     test('a replay of a stop the desk already heard of starts the slot on the next tick with the claim and the saved handover', () => {
       const t = setup({

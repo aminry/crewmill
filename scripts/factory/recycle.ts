@@ -134,7 +134,14 @@ import {
 } from './session-caps.ts';
 export { projectCapsOf, type ProjectCaps };
 import { lostReviewNotice } from './verdict.ts';
-import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import {
+  PREVIEW_WORKSPACE,
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+  type SessionSpec,
+  type WorkspaceSpec,
+} from './runtime/index.ts';
 import { fullPath, underRoots } from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { readRoster, type Roster } from './product.ts';
@@ -155,7 +162,7 @@ import {
   ownerDecisions,
   overdueOwnerSummary,
 } from './decision-context.ts';
-import type { Runner } from './runner.ts';
+import type { RunResult, Runner } from './runner.ts';
 import { ROLE_NAMES, sendToRole } from './send.ts';
 import { sessionWork } from './session-work.ts';
 import { eventProblem, isRetiredRole, stamp } from './schema.ts';
@@ -182,6 +189,7 @@ import {
   type UsageReadings,
 } from './usage.ts';
 import { Router, type Route } from './router.ts';
+import { currentProviders } from './runtime-providers.ts';
 import { taskUsageReader } from './tokens.ts';
 import {
   COST_KEEP,
@@ -957,70 +965,51 @@ const isPlaceholderPaseoProject = (id: string) =>
 
 const projectIdOf = (deps: Deps) => deps.paseoProjectId ?? PROJECT;
 
-/** The argument list that opens a session's workspace on its worktree, inside the team's project. */
-export const workspaceArgs = (
+/** The workspace a session opens on its worktree, inside the team's project. */
+export const workspaceSpec = (
   role: string,
   cwd: string,
   projectId = PROJECT,
-) => [
-  'workspace',
-  'create',
-  '--isolation',
-  'local',
-  '--path',
-  cwd,
-  '--project',
-  projectId,
-  '--title',
-  `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
-  '--json',
-];
+): WorkspaceSpec => ({
+  isolation: 'local',
+  path: cwd,
+  project: projectId,
+  title: `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
+});
 
 /** `YYYYMMDD-HHMM` in UTC, for the names of a task's branch and worktree. */
 const minuteStamp = (now: Date) =>
   `${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.toISOString().slice(11, 16).replace(':', '')}`;
 
 /**
- * The argument list that opens a fresh slot session's workspace: a worktree
- * Paseo makes from the main checkout, on a new branch off origin/main named for
- * the slot and the issue, inside the team's project. Archiving the workspace
- * later lets Paseo remove the worktree once it is clean.
+ * The workspace a fresh slot session opens: a worktree the runtime makes from
+ * the main checkout, on a new branch off origin/main named for the slot and
+ * the issue, inside the team's project. Archiving the workspace later lets
+ * the runtime remove the worktree once it is clean.
  */
-export const taskWorkspaceArgs = (
+export const taskWorkspaceSpec = (
   slot: string,
   issue: string,
   checkout: string,
   now: Date,
   projectId = PROJECT,
-) => [
-  'workspace',
-  'create',
-  '--isolation',
-  'worktree',
-  '--path',
-  checkout,
-  '--project',
-  projectId,
-  '--title',
-  `${TASK_PROJECT.prefix.toUpperCase()} ${slot} #${issue}`,
-  '--mode',
-  'branch-off',
-  '--new-branch',
-  `${slot}/issue-${issue}-${minuteStamp(now)}`,
-  '--base',
-  `origin/${PRODUCT.base}`,
-  '--worktree-slug',
-  `${TASK_PROJECT.prefix}-${slot}-${issue}-${minuteStamp(now)}`,
-  '--json',
-];
+): WorkspaceSpec => ({
+  isolation: 'worktree',
+  path: checkout,
+  project: projectId,
+  title: `${TASK_PROJECT.prefix.toUpperCase()} ${slot} #${issue}`,
+  branch: `${slot}/issue-${issue}-${minuteStamp(now)}`,
+  base: `origin/${PRODUCT.base}`,
+  slug: `${TASK_PROJECT.prefix}-${slot}-${issue}-${minuteStamp(now)}`,
+});
 
-/** The argument list of the one `paseo run`: an entry of the reviewed table, no other flags. */
-export function runArgs(
+/** What the one start of a session runs with: an entry of the reviewed table, its labels, environment and prompt. */
+export function sessionSpec(
   role: string,
   program: string,
   name: string,
   file?: string,
-  workspace = '<new workspace>',
+  workspace: string = PREVIEW_WORKSPACE,
   scratch?: string,
   entry: Entry = firstEntry(role),
   limited = false,
@@ -1028,37 +1017,29 @@ export function runArgs(
   /** A builder's task: its issue goes in the prompt and on a `task` label. */
   task?: SlotTask,
   wake: string[] = [],
-) {
+): SessionSpec {
   const seat = standing(role);
-  return [
-    'run',
-    '--no-wait',
-    '--title',
-    name,
-    '--provider',
-    providerText(entry),
-    '--thinking',
-    entry.thinking,
-    '--mode',
-    entry.mode,
-    '--workspace',
+  return {
+    role,
+    title: name,
+    entry,
     workspace,
-    '--label',
-    `team=${TEAM}`,
-    '--label',
-    `role=${role}`,
-    '--label',
-    'phase=2',
-    ...(task?.issue ? ['--label', `${TASK_LABEL}=${task.issue}`] : []),
-    '--env',
-    `FACTORY_AGENT_ROLE=${seat?.role ?? role}`,
-    ...(scratch ? ['--env', `FACTORY_SCRATCH=${scratch}`] : []),
-    // Every replacement addresses its own project's state in a shared installation.
-    ...(process.env.FACTORY_PROJECT_ID
-      ? ['--env', `FACTORY_PROJECT_ID=${process.env.FACTORY_PROJECT_ID}`]
-      : []),
-    promptFor(role, program, file, limited, closed, task, wake),
-  ];
+    labels: {
+      team: TEAM,
+      role,
+      phase: '2',
+      ...(task?.issue ? { [TASK_LABEL]: task.issue } : {}),
+    },
+    env: {
+      FACTORY_AGENT_ROLE: seat?.role ?? role,
+      ...(scratch ? { FACTORY_SCRATCH: scratch } : {}),
+      // Every replacement addresses its own project's state in a shared installation.
+      ...(process.env.FACTORY_PROJECT_ID
+        ? { FACTORY_PROJECT_ID: process.env.FACTORY_PROJECT_ID }
+        : {}),
+    },
+    prompt: promptFor(role, program, file, limited, closed, task, wake),
+  };
 }
 
 const toldPath = (deps: Deps) => join(deps.paths.root, 'recycle-told.json');
@@ -2053,11 +2034,11 @@ function archiveOnce(
   what: string,
   { flags = [], defer = true, owed }: ArchiveOptions = {},
 ) {
-  const answer = deps.run(
-    'paseo',
+  const runtime = runtimeOf(deps);
+  const answer = outcome(() =>
     kind === 'session'
-      ? ['archive', id, ...flags]
-      : ['workspace', 'archive', id],
+      ? runtime.archive(id, { force: flags.includes('--force') })
+      : runtime.workspace.archive(id),
   );
   if (answer.code === 0) return answer;
   const said = errorTail(answer);
@@ -2085,7 +2066,27 @@ function archiveOnce(
   return answer;
 }
 
-/** `paseo archive` of a session, checked again or left pending when its call fails (archiveOnce). */
+/**
+ * A runtime write's answer in the shape of a command's: code 0 when it was
+ * made, else the code, output and signal of the call that failed (1 for a
+ * write the runtime refused before running anything).
+ */
+function outcome(write: () => void): RunResult {
+  try {
+    write();
+    return { code: 0, stdout: '', stderr: '' };
+  } catch (error) {
+    if (!(error instanceof RuntimeError)) throw error;
+    return {
+      code: error.code || 1,
+      stdout: error.stdout,
+      stderr: error.stderr || error.message,
+      ...(error.signal ? { signal: error.signal } : {}),
+    };
+  }
+}
+
+/** The runtime's archive of a session, checked again or left pending when its call fails (archiveOnce). */
 function archiveSession(
   deps: Deps,
   id: string,
@@ -2095,7 +2096,7 @@ function archiveSession(
   return archiveOnce(deps, 'session', id, what, options);
 }
 
-/** `paseo workspace archive`, checked again or left pending when its call fails (archiveOnce). */
+/** The runtime's archive of a workspace, checked again or left pending when its call fails (archiveOnce). */
 function archiveWorkspace(
   deps: Deps,
   id: string,
@@ -2349,31 +2350,27 @@ function settlePendingArchives(
   return archived;
 }
 
-/** Start one session: its ID, false on a nonzero exit, null on an unconfirmed success. */
+/** Start one session: its ID, false when the start failed, null on an unconfirmed success. */
 function launch(
   deps: Deps,
-  args: string[],
-  /** Told what a nonzero exit said. */
+  spec: SessionSpec,
+  /** Told what a failed start said. */
   failed: (why: string) => void = () => {},
 ): string | false | null {
-  const started = deps.run('paseo', [...args, '--json']);
-  if (started.code !== 0 || started.signal) {
-    // A run killed by a signal (its timeout included) may still have its
-    // create in flight in the daemon: it is waited on as a late start too.
-    const tail = errorTail(started);
+  let started;
+  try {
+    started = runtimeOf(deps).start(spec);
+  } catch (error) {
+    if (!(error instanceof RuntimeError)) throw error;
+    // A start stopped by a signal (its timeout included) may still have its
+    // create in flight in the runtime: it is waited on as a late start too.
+    const tail = errorTail(error);
     failed(
-      `${started.signal ? `paseo run was stopped by ${started.signal}` : `paseo run exited ${started.code}`}${tail ? `: ${tail}` : ''}`,
+      `${error.signal ? `paseo run was stopped by ${error.signal}` : `paseo run exited ${error.code ?? 1}`}${tail ? `: ${tail}` : ''}`,
     );
     return false;
   }
-  let created: unknown;
-  try {
-    const body = JSON.parse(started.stdout) as Record<string, unknown> | null;
-    created = body?.id ?? body?.agentId ?? body?.Id;
-  } catch {
-    created = started.stdout.trim();
-  }
-  return typeof created === 'string' && SESSION.test(created) ? created : null;
+  return started.id ?? null;
 }
 
 export type Result = 'off' | 'idle' | 'dry' | 'done' | 'refused' | 'failed';
@@ -2386,28 +2383,27 @@ const settle = (results: Result[]): Result =>
 
 /**
  * Open a workspace for a new session inside the team's Paseo project, on the
- * role's worktree (`paseo workspace create`): its ID, or null when none opened.
+ * role's worktree (workspaceSpec): its ID, or null when none opened.
  */
 function openWorkspace(deps: Deps, role: string, cwd: string): string | null {
   // An unresolved project ID opens nothing (recyclePass resolves it first).
   if (!projectIdOf(deps).trim()) return null;
-  const made = deps.run('paseo', workspaceArgs(role, cwd, projectIdOf(deps)));
-  if (made.code !== 0) return null;
   try {
-    const id = String(
-      (JSON.parse(made.stdout) as { workspaceId?: unknown }).workspaceId ?? '',
-    );
-    return WORKSPACE_ID.test(id) ? id : null;
-  } catch {
-    return null;
+    const id = runtimeOf(deps).workspace.create(
+      workspaceSpec(role, cwd, projectIdOf(deps)),
+    ).id;
+    return id && WORKSPACE_ID.test(id) ? id : null;
+  } catch (error) {
+    if (error instanceof RuntimeError) return null;
+    throw error;
   }
 }
 
 /**
- * Open a fresh slot session's workspace on a new worktree (taskWorkspaceArgs):
- * its ID, or null when none opened. The worktree Paseo made must sit under the
- * reviewed roots and not be the main checkout; one that does not is said and
- * its workspace archived again.
+ * Open a fresh slot session's workspace on a new worktree (taskWorkspaceSpec):
+ * its ID, or null when none opened. The worktree the runtime made must sit
+ * under the reviewed roots and not be the main checkout; one that does not is
+ * said and its workspace archived again.
  */
 function openTaskWorkspace(
   deps: Deps,
@@ -2416,26 +2412,19 @@ function openTaskWorkspace(
   now: Date,
 ): string | null {
   if (!projectIdOf(deps).trim()) return null;
-  const made = deps.run(
-    'paseo',
-    taskWorkspaceArgs(slot, issue, deps.checkout, now, projectIdOf(deps)),
-  );
-  if (made.code !== 0) return null;
-  let id: string;
-  let folder: unknown;
+  let id: string | undefined;
+  let folder: string | undefined;
   try {
-    const body = JSON.parse(made.stdout) as {
-      workspaceId?: unknown;
-      cwd?: unknown;
-    };
-    id = String(body.workspaceId ?? '');
-    folder = body.cwd;
-  } catch {
-    return null;
+    ({ id, cwd: folder } = runtimeOf(deps).workspace.create(
+      taskWorkspaceSpec(slot, issue, deps.checkout, now, projectIdOf(deps)),
+    ));
+  } catch (error) {
+    if (error instanceof RuntimeError) return null;
+    throw error;
   }
-  if (!WORKSPACE_ID.test(id)) return null;
+  if (!id || !WORKSPACE_ID.test(id)) return null;
   const path =
-    typeof folder === 'string' && folder !== ''
+    folder !== undefined && folder !== ''
       ? fullPath(folder)
       : workspaceFolders(deps)?.get(id);
   if (path && underRoots(path, deps.roots) && !samePath(path, deps.checkout))
@@ -2474,7 +2463,7 @@ function startSession(
   entry: Entry,
   /** Opens the session's workspace: its ID, or null when none opened. */
   open: () => string | null,
-  argsFor: (workspace: string, scratch?: string) => string[] | null,
+  specFor: (workspace: string, scratch?: string) => SessionSpec | null,
   capGuard?: LaunchCapGuard,
   /** The session this launch replaces, if any. */
   replaces?: string,
@@ -2512,14 +2501,14 @@ function startSession(
     const listed = listSessions(deps);
     const found = listed ? lateSession(late, listed) : undefined;
     if (found) {
-      const args = argsFor(found.workspaceId!, scratchRoot);
-      if (!args) {
+      const spec = specFor(found.workspaceId!, scratchRoot);
+      if (!spec) {
         const reason = `${role}: its late start ${found.id.slice(0, 8)} cannot be taken yet: the seat's launch is put off`;
         deps.out(`waiting: ${reason}`);
         deps.pending?.push(reason);
         return 'deferred';
       }
-      const task = launchLabels(args)[TASK_LABEL];
+      const task = spec.labels?.[TASK_LABEL];
       if (task !== late.task) {
         // Refused once: the record ends, so the session is listed as any
         // other again, and the duplicate checks see it.
@@ -2557,7 +2546,7 @@ function startSession(
     return null;
   }
   let created: string | false | null = null;
-  let launchedArgs: string[] | undefined;
+  let launchedSpec: SessionSpec | undefined;
   let launchedAt: Date | undefined;
   let deferred = false;
   let refused = false;
@@ -2575,7 +2564,7 @@ function startSession(
         why = 'factory seat state marks it stopped';
         return null;
       }
-      const args = argsFor(workspace, scratchRoot);
+      const spec = specFor(workspace, scratchRoot);
       const excluded = accountExclusion(
         accountOf(entry.provider, entry.model),
         role,
@@ -2587,11 +2576,11 @@ function startSession(
         deferred = true;
         return null;
       }
-      if (args) {
+      if (spec) {
         attempted = true;
-        launchedArgs = args;
+        launchedSpec = spec;
         launchedAt = deps.now();
-        return launch(deps, args, (error) => {
+        return launch(deps, spec, (error) => {
           why = error;
           deps.out(`${role}: ${error}`);
         });
@@ -2676,11 +2665,11 @@ function startSession(
     // it is remembered with what its session will carry, and the seat waits
     // for it (above) instead of failing the pass.
     const cwd =
-      created === false && launchedArgs && launchedAt
+      created === false && launchedSpec && launchedAt
         ? workspaceFolders(deps)?.get(workspace)
         : undefined;
-    if (cwd && launchedArgs && launchedAt) {
-      const labels = launchLabels(launchedArgs);
+    if (cwd && launchedSpec && launchedAt) {
+      const labels = launchedSpec.labels ?? {};
       rememberLateStart(deps, {
         role,
         at: launchedAt.toISOString(),
@@ -2902,18 +2891,6 @@ function lateReservations(deps: Deps): Map<string, string> {
       one.task ? [[one.task, one.role] as const] : [],
     ),
   );
-}
-
-/** The `--label key=value` pairs of a `paseo run`. */
-function launchLabels(args: readonly string[]): Record<string, string> {
-  const labels: Record<string, string> = {};
-  args.forEach((arg, index) => {
-    if (arg !== '--label') return;
-    const pair = args[index + 1] ?? '';
-    const at = pair.indexOf('=');
-    if (at > 0) labels[pair.slice(0, at)] = pair.slice(at + 1);
-  });
-  return labels;
 }
 
 /**
@@ -4259,12 +4236,10 @@ function reconcileTaskSession(
       return null;
     }
     if (
-      deps.run('paseo', [
-        'send',
+      !runtimeOf(deps).send(
         agent.id,
         draft.why + taskReviewNotice(deps.run, open, current(deps.paths)),
-        '--no-wait',
-      ]).code !== 0
+      ).delivered
     )
       return fail(
         deps,
@@ -4310,9 +4285,7 @@ function reconcileTaskSession(
           pinningPulls(state, readPulls, agent, slot, issue),
           live,
         );
-      if (
-        deps.run('paseo', ['send', agent.id, message, '--no-wait']).code !== 0
-      )
+      if (!runtimeOf(deps).send(agent.id, message).delivered)
         return fail(
           deps,
           `${slot}: the ${action.kind} message could not be sent to ${short}`,
@@ -4414,7 +4387,7 @@ function reconcileTaskSession(
       ? `; and clear owner markers on ${clearable.join(', ')}`
       : '';
     deps.out(
-      `DRY: would archive ${slot} (${short}): ${why}${'id' in workspace ? `; and its workspace (paseo workspace archive ${workspace.id})` : ''}${clearNote}`,
+      `DRY: would archive ${slot} (${short}): ${why}${'id' in workspace ? `; and its workspace (${runtimeOf(deps).describe({ kind: 'workspace.archive', id: workspace.id })})` : ''}${clearNote}`,
     );
     return 'dry';
   }
@@ -6098,13 +6071,13 @@ function runTasks(
         : {}),
     };
     const name = `${TASK_PROJECT.prefix.toUpperCase()} ${slot} #${issue}`;
-    const argsFor = (
+    const specFor = (
       workspace?: string,
       scratch?: string,
       live = state,
       context?: string,
     ) =>
-      runArgs(
+      sessionSpec(
         slot,
         deps.program,
         name,
@@ -6192,8 +6165,8 @@ function runTasks(
     if (deps.mode === 'dry') {
       deps.out(
         resume
-          ? `DRY: would resume ${slot} on issue ${issue} after ${stopName(resume, true)}: open a workspace on the stopped session's worktree and run: paseo ${argsFor(undefined, deps.scratch).slice(0, -1).join(' ')} <fixed prompt>`
-          : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (paseo ${taskWorkspaceArgs(slot, issue, deps.checkout, now, projectIdOf(deps)).join(' ')}) and run: paseo ${argsFor(undefined, deps.scratch).slice(0, -1).join(' ')} <fixed prompt>`,
+          ? `DRY: would resume ${slot} on issue ${issue} after ${stopName(resume, true)}: open a workspace on the stopped session's worktree and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`
+          : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: taskWorkspaceSpec(slot, issue, deps.checkout, now, projectIdOf(deps)) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       started.set(slot, null);
       reserved.add(issue);
@@ -6258,7 +6231,7 @@ function runTasks(
           if (brief === null) return null;
           context = brief;
         }
-        return argsFor(workspace, scratch, live, context);
+        return specFor(workspace, scratch, live, context);
       },
       caps.installation !== undefined
         ? {
@@ -6888,7 +6861,7 @@ function recycleDesk(
           `Overdue owner decisions for the daily summary (JSON data):\n${overdue.join('\n') || '(none)'}`,
           `Open owner decisions (JSON data):\n${decisions.join('\n') || '(none)'}`,
         ];
-        return runArgs(
+        return sessionSpec(
           role,
           deps.paths.root,
           desk.name,
@@ -7233,6 +7206,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     now,
     inactiveRoles,
     state,
+    // Read when a role is first routed: a tick that starts nothing reads none.
+    providers: () =>
+      currentProviders(runtimeOf(deps), shared, deps.now(), {
+        keep: deps.mode === 'on',
+      }),
   });
   try {
     tickReviews({
@@ -7872,13 +7850,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
               .filter((item) => item.type === 'assistant_message')
               .at(-1)?.id ?? '')
           : undefined;
-        const sent = deps.run('paseo', [
-          'send',
-          agent.id,
-          message,
-          '--no-wait',
-        ]);
-        if (sent.code === 0) {
+        const sent = runtimeOf(deps).send(agent.id, message);
+        if (sent.delivered) {
           pendingWakes[agent.id] = {
             role,
             at: now.toISOString(),
@@ -7897,7 +7870,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         }
         wakeSendFailed = true;
         deps.out(
-          `wake failed: ${role} (${agent.id.slice(0, 8)}): paseo send returned ${sent.code}; replacing from handover`,
+          `wake failed: ${role} (${agent.id.slice(0, 8)}): paseo send failed: ${errorTail({ stderr: sent.error ?? '', stdout: '' }) || 'no message'}; replacing from handover`,
         );
       } else {
         wakeSendFailed = true;
@@ -8072,8 +8045,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
             );
       if (reviews) wake.push(reviews.trimStart());
     }
-    const argsFor = (workspace?: string, scratch?: string) =>
-      runArgs(
+    const specFor = (workspace?: string, scratch?: string) =>
+      sessionSpec(
         role,
         seat ? deps.paths.root : deps.program,
         inspected.Name,
@@ -8088,7 +8061,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       );
     if (deps.mode === 'dry') {
       deps.out(
-        `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (paseo ${workspaceArgs(role, inspected.Cwd, projectIdOf(deps)).join(' ')}) and run: paseo ${argsFor(undefined, deps.scratch).slice(0, -1).join(' ')} <fixed prompt>`,
+        `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: workspaceSpec(role, inspected.Cwd, projectIdOf(deps)) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       if (slot) dryReplaced.add(agent.id);
       results.push('dry');
@@ -8100,7 +8073,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       role,
       entry,
       () => openWorkspace(deps, role, inspected.Cwd),
-      argsFor,
+      specFor,
       undefined,
       agent.id,
     );

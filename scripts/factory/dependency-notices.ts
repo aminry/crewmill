@@ -182,6 +182,9 @@ function recipient(
 }
 
 /** Read GitHub at most once per distinct dependency in a tick. */
+/** How long one runtime call of the locked delivery may take. */
+const RUNTIME_TIMEOUT_MS = 2500;
+
 export function dependencyNotices(deps: Deps): boolean {
   const pending = Object.values(current(deps.paths).subjects).flatMap(
     (issue) => {
@@ -195,7 +198,7 @@ export function dependencyNotices(deps: Deps): boolean {
     deps.run(command, args, {
       // The locked delivery can run ls, inspect and send. Keep their combined
       // timeouts below the ledger's ten-second writer lock wait.
-      timeoutMs: command === 'paseo' ? 2500 : 5000,
+      timeoutMs: command === 'paseo' ? RUNTIME_TIMEOUT_MS : 5000,
     });
   let limited: string | undefined;
   try {
@@ -293,14 +296,16 @@ export function dependencyNotices(deps: Deps): boolean {
               },
             ],
             beforeWrite: () =>
-              read('paseo', [
-                'send',
+              runtimeFor(read, {
+                runtime: deps.runtime,
+                root: sharedRoot(deps.paths, deps.env),
+                env: deps.env,
+              }).send(
                 id,
                 notice(latest, issue, ended),
-                '--behavior',
                 sendBehavior(deps.env),
-                '--no-wait',
-              ]).code === 0
+                { timeoutMs: RUNTIME_TIMEOUT_MS },
+              ).delivered
                 ? undefined
                 : 'Paseo rejected the send',
           };

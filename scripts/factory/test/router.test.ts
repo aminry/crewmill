@@ -12,6 +12,7 @@ import {
   type Route,
   type RouterInput,
 } from '../router.ts';
+import type { ProvidersReading } from '../runtime-providers.ts';
 import { eventProblem, stamp } from '../schema.ts';
 import type { Draft } from '../state.ts';
 import { usageLimit, type HistoryEntry, type Reading } from '../usage.ts';
@@ -558,6 +559,7 @@ describe('the starts of one tick', () => {
       'best',
       'builderRoute',
       'candidates',
+      'cannotStart',
       'choice',
       'constructor',
       'lines',
@@ -1234,5 +1236,123 @@ describe('a builder last resort (owner, 2026-12-22: Claude last for builders)', 
     expect(
       router({ routes, usage: busy, policy }).route('security'),
     ).toMatchObject({ account: 'claude' });
+  });
+});
+
+describe('an entry the agent runtime cannot start (issue 102)', () => {
+  const reading = (
+    providers: { provider: string; available: boolean; reason?: string }[],
+  ): ProvidersReading => ({
+    kind: 'paseo',
+    observedAt: NOW.toISOString(),
+    providers,
+  });
+  const noAntigravity = reading([
+    { provider: 'claude', available: true },
+    { provider: 'codex', available: true },
+    {
+      provider: 'antigravity',
+      available: false,
+      reason: 'Paseo reports it unavailable',
+    },
+  ]);
+
+  test('is skipped with the reason, and the next entry with room starts', () => {
+    const routes: Routes = { reviewer: [OPUS, NEON] };
+    const usage = [weekly('claude', 5), weekly('antigravity-gemini', 5)];
+    // With nothing known of the runtime, the preferred Claude account wins.
+    expect(router({ routes, usage }).route('reviewer')?.entry).toEqual(OPUS);
+    const route = router({
+      routes,
+      usage,
+      providers: () =>
+        reading([
+          {
+            provider: 'claude',
+            available: false,
+            reason: 'Paseo reports it unavailable',
+          },
+          { provider: 'antigravity', available: true },
+        ]),
+    }).route('reviewer');
+    expect(route?.entry).toEqual(NEON);
+    expect(route?.reason).toContain(
+      '(the paseo runtime cannot start claude: Paseo reports it unavailable)',
+    );
+  });
+
+  test('a provider the runtime does not list is one it cannot start', () => {
+    const route = router({
+      routes: { reviewer: [SOL, OPUS] },
+      providers: () =>
+        reading([
+          { provider: 'claude', available: true },
+          { provider: 'antigravity', available: true },
+        ]),
+    }).route('reviewer');
+    expect(route?.entry).toEqual(OPUS);
+    expect(route?.reason).toContain(
+      '(the paseo runtime has no codex provider)',
+    );
+  });
+
+  test('a role whose every entry the runtime cannot start waits, naming why', () => {
+    const route = router({
+      routes: { reviewer: [NEON] },
+      providers: () => noAntigravity,
+    }).route('reviewer');
+    expect(route?.entry).toBeNull();
+    expect(route?.reason).toBe(
+      'no account has room: antigravity-gemini has no weekly reading (the paseo runtime cannot start antigravity: Paseo reports it unavailable)',
+    );
+  });
+
+  test('no reading, an empty one, or one that lists every provider skips nothing', () => {
+    const routes: Routes = { reviewer: [OPUS, NEON] };
+    const usage = [weekly('claude', 5), weekly('antigravity-gemini', 5)];
+    for (const providers of [
+      () => null,
+      () => reading([]),
+      () =>
+        reading([
+          { provider: 'claude', available: true },
+          { provider: 'antigravity', available: true },
+        ]),
+    ])
+      expect(
+        router({ routes, usage, providers }).route('reviewer')?.entry,
+      ).toEqual(OPUS);
+  });
+
+  test('the runtime is read once a tick, only when a role is routed', () => {
+    let reads = 0;
+    const r = router({
+      routes: { reviewer: [NEON, OPUS], security: [OPUS] },
+      providers: () => {
+        reads += 1;
+        return noAntigravity;
+      },
+    });
+    expect(reads).toBe(0);
+    r.route('reviewer');
+    r.route('security');
+    r.route('reviewer');
+    expect(reads).toBe(1);
+  });
+
+  test('crewmill capacity and the status report name the entry it cannot start', () => {
+    const lines = capacityLines(
+      { reviewer: [NEON] },
+      {},
+      NOW,
+      [],
+      undefined,
+      [],
+      null,
+      noAntigravity,
+    );
+    expect(lines).toContain(
+      '  reviewer would wait: no account has room: antigravity-gemini has no weekly reading (the paseo runtime cannot start antigravity: Paseo reports it unavailable)',
+    );
   });
 });

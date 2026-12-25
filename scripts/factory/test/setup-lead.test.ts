@@ -7,7 +7,8 @@ import { factoryPaths } from '../log.ts';
 import { firstLeadPrompt, launchLead, readLeadLaunch } from '../lead-launch.ts';
 import { readRoster } from '../product.ts';
 import { PRODUCT, PROJECT, TASK_PROJECT } from '../project.ts';
-import { workspaceArgs } from '../recycle.ts';
+import { workspaceSpec } from '../recycle.ts';
+import { paseoWorkspaceCreateArgs } from '../runtime/paseo.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import type {
   AgentRuntime,
@@ -356,11 +357,17 @@ describe('the lead step', () => {
 describe('crewmill seat launch', () => {
   function fakeRuntime(
     listings: (RuntimeSession[] | Error)[],
-    starts: (string | Error)[] = [STARTED],
+    starts: (string | Error | undefined)[] = [STARTED],
+    archive: (id: string) => void = () => {},
   ) {
-    const calls: { workspaces: WorkspaceSpec[]; starts: SessionSpec[] } = {
+    const calls: {
+      workspaces: WorkspaceSpec[];
+      starts: SessionSpec[];
+      archived: string[];
+    } = {
       workspaces: [],
       starts: [],
+      archived: [],
     };
     let listed = 0;
     const runtime = {
@@ -376,12 +383,19 @@ describe('crewmill seat launch', () => {
           calls.workspaces.push(spec);
           return { id: 'wks_0a1b' };
         },
+        archive: (id: string) => {
+          calls.archived.push(id);
+          archive(id);
+        },
       },
       start: (spec: SessionSpec) => {
         calls.starts.push(spec);
-        const next = starts[Math.min(calls.starts.length, starts.length) - 1]!;
+        const next = starts[Math.min(calls.starts.length, starts.length) - 1];
         if (next instanceof Error) throw next;
-        return { id: next, workspaceId: spec.workspace };
+        return {
+          ...(next ? { id: next } : {}),
+          workspaceId: spec.workspace,
+        };
       },
     } as unknown as AgentRuntime;
     return { runtime, calls };
@@ -601,16 +615,80 @@ describe('crewmill seat launch', () => {
       ]);
       writeFileSync(
         join(first.home, 'lead-launch.json'),
-        JSON.stringify({ ...pending }),
+        JSON.stringify({ ...pending, workspace: 'wks_0dead' }),
       );
       const third = direct(late.runtime, {
         home: first.home,
         now: minutes(11),
       });
       expect(third.code).toBe(0);
+      // The first launch's workspace, in which no session started, is archived.
+      expect(late.calls.archived).toEqual(['wks_0dead']);
+      expect(third.out[0]).toBe(
+        'archived the workspace wks_0dead of the lead launch at 2026-12-25T10:00:00.000Z: no session started in it',
+      );
       expect(late.calls.starts).toHaveLength(1);
       expect(readRoster(rosterPath(first.home))?.lead).toBe(STARTED);
       expect(existsSync(join(first.home, 'lead-launch.json'))).toBe(false);
+    });
+  });
+
+  test('past the grace, an earlier launch’s workspace a session runs in is kept, and one that will not archive is named', () => {
+    const at = new Date('2026-12-25T10:00:00.000Z');
+    const after = () => new Date(at.getTime() + 11 * 60_000);
+    const stale = (home: string) =>
+      writeFileSync(
+        join(home, 'lead-launch.json'),
+        JSON.stringify({ at: at.toISOString(), workspace: 'wks_0dead' }),
+      );
+    const other = {
+      ...session('44444444-4444-4444-8444-444444444444', {
+        team: PROJECT.team,
+        role: 'backend-a',
+      }),
+      workspaceId: 'wks_0dead',
+    };
+    const lead = session(STARTED, {
+      team: PROJECT.team,
+      role: 'lead',
+      phase: '2',
+    });
+    const used = fakeRuntime([[other], [other, lead]]);
+    const home = testTempDir('seat-launch-stale-');
+    saveSeatState(home, []);
+    stale(home);
+    const kept = direct(used.runtime, { home, now: after });
+    expect(kept.code).toBe(0);
+    expect(used.calls.archived).toEqual([]);
+    expect(kept.out[0]).toBe(
+      `started lead ${STARTED} on claude/claude-opus-5-5 in wks_0a1b`,
+    );
+
+    const refused = fakeRuntime([[], [lead]], [STARTED], () => {
+      throw new Error('paseo workspace archive failed: busy');
+    });
+    const second = testTempDir('seat-launch-stale-');
+    saveSeatState(second, []);
+    stale(second);
+    const named = direct(refused.runtime, { home: second, now: after });
+    expect(named.code).toBe(0);
+    expect(named.out[0]).toBe(
+      'the workspace wks_0dead of the lead launch at 2026-12-25T10:00:00.000Z was not archived (paseo workspace archive failed: busy): archive it by hand',
+    );
+    expect(refused.calls.starts).toHaveLength(1);
+  });
+
+  test('a start the runtime took without naming its session is unconfirmed and holds off a second launch', () => {
+    const at = new Date('2026-12-25T10:00:00.000Z');
+    const { runtime } = fakeRuntime([[]], [undefined]);
+    const t = direct(runtime, { now: () => at });
+    expect(t.code).toBe(1);
+    expect(t.out).toEqual([
+      "FAILED: the lead's start in workspace wks_0a1b was not confirmed (the runtime named no session): it may still start late, so no new launch before 2026-12-25T10:10:00.000Z; once it is listed, crewmill setup --only lead seats it",
+    ]);
+    expect(readLeadLaunch(t.home)).toEqual({
+      at: '2026-12-25T10:00:00.000Z',
+      workspace: 'wks_0a1b',
     });
   });
 
@@ -731,7 +809,9 @@ describe('crewmill setup --only lead, end to end', () => {
     expect(readRoster(rosterPath(home))?.lead).toBe(STARTED);
     const [workspace, run] = writes();
     expect(workspace).toEqual(
-      workspaceArgs('lead', workspace![5]!, PRODUCT.paseoProjectId),
+      paseoWorkspaceCreateArgs(
+        workspaceSpec('lead', workspace![5]!, PRODUCT.paseoProjectId),
+      ),
     );
     expect(run).toEqual([
       'run',
