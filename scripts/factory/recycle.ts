@@ -43,17 +43,15 @@ import { dirname, join } from 'node:path';
 import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
-import {
-  issueFactsWithBlockers,
-  readBundleMembers,
-  readIssue,
-} from './collectors/backlog.ts';
+import { issueFactsWithBlockers } from './collectors/backlog.ts';
 import {
   BUNDLE_LABEL,
   bundleMembers,
+  MAX_BUNDLE_MEMBERS,
   openBundleMembers,
   type BundleBrief,
 } from './bundles.ts';
+import { taskStore } from './task-store/index.ts';
 import {
   accountExclusion,
   accountOf,
@@ -5109,11 +5107,12 @@ function stillSlotHead(
   /** The start bypassed two-tick agreement only because the issue was urgent: confirm it still is live. */
   requireUrgent = false,
 ): { bundle?: BundleBrief } | false {
-  const fresh = readIssue(deps.run, issue);
+  const store = taskStore(deps.run);
+  const fresh = store.get(issue);
   if (fresh?.state !== 'open') return false;
   let live;
   try {
-    live = issueFactsWithBlockers(deps.run, fresh);
+    live = issueFactsWithBlockers(deps.run, fresh, store);
   } catch {
     return false;
   }
@@ -5128,16 +5127,21 @@ function stillSlotHead(
   )
     return false;
   if (fields.issue_parent && !fields.bundle) {
-    const parent = readIssue(deps.run, fields.issue_parent);
+    const parent = store.get(fields.issue_parent);
     if (
       !parent ||
-      ((parent.state === 'open' || parent.state_reason === 'completed') &&
-        parent.labels.some(({ name }) => name === BUNDLE_LABEL))
+      ((parent.state === 'open' || parent.stateReason === 'completed') &&
+        parent.labels.includes(BUNDLE_LABEL))
     )
       return false;
   }
   try {
-    const handoff = latestLeadHandoff(deps.run, issue, fresh.comments);
+    const handoff = latestLeadHandoff(
+      deps.run,
+      issue,
+      fresh.commentCount,
+      store,
+    );
     if (handoff && handoff.id !== previous.fields.desk_handoff_comment) {
       if (deps.mode === 'dry') {
         // Preview the hold without recording the handoff or telling the lead.
@@ -5185,22 +5189,20 @@ function stillSlotHead(
   };
   let bundle: BundleBrief | undefined;
   if (fields.bundle) {
-    const members = readBundleMembers(deps.run, fresh);
+    const members = store.subTasks(fresh, MAX_BUNDLE_MEMBERS);
     if (!members) return false;
     const open = members.filter((member) => member.state === 'open');
     const known = openBundleMembers(state, issue);
     if (
       open.length !== known.length ||
-      open.some((member) => reserved.has(String(member.number))) ||
-      !open.every((member) =>
-        known.some(({ id }) => id === String(member.number)),
-      )
+      open.some((member) => reserved.has(member.id)) ||
+      !open.every((member) => known.some(({ id }) => id === member.id))
     )
       return false;
     for (const member of members) {
       let item;
       try {
-        item = issueFactsWithBlockers(deps.run, member);
+        item = issueFactsWithBlockers(deps.run, member, store);
       } catch {
         return false;
       }
@@ -5209,7 +5211,7 @@ function stillSlotHead(
       updated.subjects[item.subject] = {
         ...previous,
         kind: 'issue',
-        id: String(member.number),
+        id: member.id,
         title: item.title,
         since: previous?.since ?? null,
         updated: previous?.updated ?? now.toISOString(),
@@ -5224,8 +5226,8 @@ function stillSlotHead(
       };
     }
     bundle = {
-      members: open.map(({ number, title, body }) => ({
-        number,
+      members: open.map(({ id, title, body }) => ({
+        number: Number(id),
         title,
         body: body ?? '',
       })),

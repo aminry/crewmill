@@ -15,13 +15,13 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { fixesIssue, namedBy } from './claims.ts';
-import { readIssue } from './collectors/backlog.ts';
 import type { FactoryState } from './fold.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';
-import { NOTICE_SETTINGS, PRODUCT, TASK_PROJECT } from './project.ts';
+import { NOTICE_SETTINGS, TASK_PROJECT } from './project.ts';
 import type { Runner } from './runner.ts';
 import { sendToRole } from './send.ts';
+import { taskStore, type TaskStore } from './task-store/index.ts';
 
 const PER_PAGE = 30;
 
@@ -33,14 +33,6 @@ export interface LeadNote {
   url: string | null;
   /** The `Blocked reason:` line of a handoff, or the first line after the heading. */
   detail: string;
-}
-
-interface Comment {
-  id: number;
-  body: string;
-  author_association: string;
-  created_at?: string;
-  html_url?: string;
 }
 
 const HANDOFF = /^#{1,6}[ \t]+Handoff to (?:the )?(?:release )?lead[ \t]*$/i;
@@ -73,32 +65,23 @@ export function latestLeadNote(
   issue: string,
   count: number | undefined,
   options: FindOptions = {},
+  store: TaskStore = taskStore(run),
 ): LeadNote | null {
   if (!ISSUE.test(issue)) throw new Error('invalid issue number');
   if (!count) return null;
   const kinds = options.kinds ?? ['handoff', 'measurement'];
   const last = Math.ceil(count / PER_PAGE);
   for (let page = last; page >= Math.max(1, last - 1); page--) {
-    const response = run(
-      'gh',
-      [
-        'api',
-        `repos/${PRODUCT.repo}/issues/${issue}/comments?per_page=${PER_PAGE}&page=${page}`,
-      ],
-      { timeoutMs: 10_000 },
-    );
-    if (response.code !== 0) throw new Error('issue comments unavailable');
-    const listed: unknown = JSON.parse(response.stdout);
-    if (!Array.isArray(listed)) throw new Error('invalid issue comments');
-    for (const comment of (listed as Comment[]).reverse()) {
+    const listed = store.comments(issue, { perPage: PER_PAGE, page });
+    for (const comment of [...listed].reverse()) {
       if (
-        !Number.isSafeInteger(comment?.id) ||
-        typeof comment.body !== 'string' ||
-        comment.author_association !== 'OWNER'
+        !Number.isSafeInteger(comment.id) ||
+        comment.id <= 0 ||
+        !comment.isOwner
       )
         continue;
       if (options.since !== undefined) {
-        const at = Date.parse(comment.created_at ?? '');
+        const at = Date.parse(comment.createdAt ?? '');
         if (!Number.isFinite(at)) throw new Error('invalid issue comment time');
         if (at < options.since) return null;
       }
@@ -129,7 +112,7 @@ export function latestLeadNote(
       return {
         kind,
         id: comment.id,
-        url: typeof comment.html_url === 'string' ? comment.html_url : null,
+        url: comment.url ?? null,
         detail: oneLine(reason || after || '(no detail)'),
       };
     }
@@ -283,12 +266,19 @@ export function tellLeadNote(deps: NoteDeps, context: NoticeContext): boolean {
   };
   let note: LeadNote | null;
   try {
-    const fresh = readIssue(deps.run, context.issue);
+    const store = taskStore(deps.run);
+    const fresh = store.get(context.issue);
     if (!fresh) return settle(false, false);
-    note = latestLeadNote(deps.run, context.issue, fresh.comments, {
-      kinds: kindsFor(tracker, context.accepted, includeMeasurements(deps)),
-      since: context.since,
-    });
+    note = latestLeadNote(
+      deps.run,
+      context.issue,
+      fresh.commentCount,
+      {
+        kinds: kindsFor(tracker, context.accepted, includeMeasurements(deps)),
+        since: context.since,
+      },
+      store,
+    );
   } catch {
     return settle(false, false);
   }
@@ -326,16 +316,23 @@ export function unsentLeadNote(
   context: NoticeContext,
 ): { note: LeadNote | null; failed: boolean } {
   try {
-    const fresh = readIssue(deps.run, context.issue);
+    const store = taskStore(deps.run);
+    const fresh = store.get(context.issue);
     if (!fresh) return { note: null, failed: true };
-    const note = latestLeadNote(deps.run, context.issue, fresh.comments, {
-      kinds: kindsFor(
-        trackerOf(deps),
-        context.accepted,
-        includeMeasurements(deps),
-      ),
-      since: context.since,
-    });
+    const note = latestLeadNote(
+      deps.run,
+      context.issue,
+      fresh.commentCount,
+      {
+        kinds: kindsFor(
+          trackerOf(deps),
+          context.accepted,
+          includeMeasurements(deps),
+        ),
+        since: context.since,
+      },
+      store,
+    );
     const sent = readBook(deps.paths).sent[context.issue] ?? 0;
     return { note: note && note.id > sent ? note : null, failed: false };
   } catch {

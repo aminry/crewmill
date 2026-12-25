@@ -88,6 +88,7 @@ import {
   REVERT_WINDOW_MS,
   type FactoryLanding,
 } from './task-runner.ts';
+import { taskStore } from './task-store/index.ts';
 import { CLAIM_TTL_MS } from './claims.ts';
 import {
   FACTORY,
@@ -493,59 +494,10 @@ export function readClosingIssues(
   number: number,
   head: string | null,
 ): ClosingIssue[] | null {
-  const [owner, name] = repo.split('/');
-  const read = run('gh', [
-    'api',
-    'graphql',
-    '-f',
-    'query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid closingIssuesReferences(first: 100) { totalCount nodes { number repository { nameWithOwner } } } } } }',
-    '-F',
-    `owner=${owner}`,
-    '-F',
-    `name=${name}`,
-    '-F',
-    `number=${number}`,
-  ]);
-  if (read.code !== 0) return null;
-  try {
-    const pull = (
-      JSON.parse(read.stdout) as {
-        data?: {
-          repository?: {
-            pullRequest?: {
-              headRefOid?: unknown;
-              closingIssuesReferences?: {
-                totalCount?: unknown;
-                nodes?: {
-                  number?: unknown;
-                  repository?: { nameWithOwner?: unknown };
-                }[];
-              };
-            } | null;
-          } | null;
-        };
-      }
-    ).data?.repository?.pullRequest;
-    const refs = pull?.closingIssuesReferences;
-    if (
-      !pull ||
-      (head !== null && pull.headRefOid !== head) ||
-      !Array.isArray(refs?.nodes) ||
-      refs.totalCount !== refs.nodes.length
-    )
-      return null;
-    const issues: ClosingIssue[] = [];
-    for (const node of refs.nodes) {
-      const issue = Number(node?.number);
-      const at = node?.repository?.nameWithOwner;
-      if (!Number.isSafeInteger(issue) || issue <= 0 || typeof at !== 'string')
-        return null;
-      issues.push({ repo: at, number: issue });
-    }
-    return issues;
-  } catch {
-    return null;
-  }
+  const closed = taskStore(run, { repo }).closedBy({ repo, number, head });
+  return closed
+    ? closed.map(({ repo: at, id }) => ({ repo: at, number: Number(id) }))
+    : null;
 }
 
 export function latestCheck(
@@ -1392,21 +1344,15 @@ export function factoryMerge(deps: MergeDeps): {
     for (const { repo: at, number: issue } of closing) {
       if (at.toLowerCase() === issueRepo.toLowerCase() && linked.has(issue))
         continue;
-      const read = api<{ state?: string; pull_request?: unknown }>(
-        `issues/${issue}`,
-        false,
-        at,
-      );
-      if (read?.pull_request || read?.state !== 'closed') continue;
-      const open = run('gh', [
-        'api',
-        '--method',
-        'PATCH',
-        `repos/${at}/issues/${issue}`,
-        '-f',
-        'state=open',
-      ]);
-      if (open.code !== 0) throw new Unreadable('could not reopen');
+      const targetStore = taskStore(run, { repo: at });
+      const read = targetStore.inspect(String(issue));
+      if (read.kind === 'error') throw new Unreadable('issue state');
+      if (read.kind !== 'closed') continue;
+      try {
+        targetStore.update(String(issue), { state: 'open' });
+      } catch {
+        throw new Unreadable('could not reopen');
+      }
       reopened.push(`${at}#${issue}`);
     }
     return reopened;
@@ -1495,56 +1441,40 @@ export function factoryMerge(deps: MergeDeps): {
     const age = now.getTime() - landing.at;
     landing.issues = landing.issues.filter((issue) => {
       const target = landingRules.issueRepo;
-      const path = `issues/${issue}`;
-      const endpoint = `repos/${target}/${path}`;
+      const targetStore = taskStore(run, { repo: target });
+      const id = String(issue);
       const body = `Fixed by ${pullUrl}, merged as ${landing.sha}.`;
       try {
-        const read = api<{ state?: string; pull_request?: unknown }>(
-          path,
-          false,
-          target,
-        );
-        if (read?.pull_request) {
+        const read = targetStore.inspect(id);
+        if (read.kind === 'pull_request') {
           say(`#${number}: ${target}#${issue} is a pull request`);
           return false;
         }
-        if (read?.state === 'closed') return false;
-        if (read?.state !== 'open') throw new Unreadable('issue state');
-        const notes = api<
-          ({ body?: string; user?: { login?: string } } | null)[][]
-        >(`${path}/comments?per_page=100`, true, target);
-        if (!Array.isArray(notes) || !notes.every(Array.isArray))
+        if (read.kind === 'closed') return false;
+        if (read.kind !== 'open') throw new Unreadable('issue state');
+        let notes;
+        try {
+          notes = targetStore.comments(id, { all: true });
+        } catch {
           throw new Unreadable('issue comments');
-        if (
-          !notes
-            .flat()
-            .some(
-              (note) =>
-                note?.body === body &&
-                note.user?.login === project.reviewerLogin,
-            )
-        ) {
-          const comment = run('gh', [
-            'api',
-            '--method',
-            'POST',
-            `${endpoint}/comments`,
-            '-f',
-            `body=${body}`,
-          ]);
-          if (comment.code !== 0) throw new Unreadable('could not comment');
         }
-        const close = run('gh', [
-          'api',
-          '--method',
-          'PATCH',
-          endpoint,
-          '-f',
-          'state=closed',
-          '-f',
-          'state_reason=completed',
-        ]);
-        if (close.code !== 0) throw new Unreadable('could not close');
+        if (
+          !notes.some(
+            (note) =>
+              note.body === body && note.authorLogin === project.reviewerLogin,
+          )
+        ) {
+          try {
+            targetStore.comment(id, body);
+          } catch {
+            throw new Unreadable('could not comment');
+          }
+        }
+        try {
+          targetStore.close(id, 'completed');
+        } catch {
+          throw new Unreadable('could not close');
+        }
         say(`#${number}: closed ${target}#${issue}`);
         return false;
       } catch (error) {

@@ -19,7 +19,7 @@ import {
   MAX_BUNDLE_MEMBERS,
   openBundleMembers,
 } from './bundles.ts';
-import { readBundleMembers, readIssue } from './collectors/backlog.ts';
+import { taskStore, type TaskStore } from './task-store/index.ts';
 
 /** Most issues closed in one pass, and the least time between writing passes. */
 export const CLOSES_PER_PASS = 10;
@@ -100,27 +100,19 @@ export function closingComment(
   );
 }
 
-/** Why the issue, read just now, must be left alone. */
-function refusal(task: string, run: Runner, issue: number): string | undefined {
-  const view = run('gh', [
-    'issue',
-    'view',
-    String(issue),
-    '--json',
-    'state,stateReason,title,labels',
-  ]);
-  if (view.code !== 0) return 'could not be read';
-  const read = JSON.parse(view.stdout) as {
-    state: string;
-    stateReason: string;
-    title: string;
-    labels: { name: string }[];
-  };
-  if (read.state !== 'OPEN') return 'is not open';
-  if (read.stateReason === 'REOPENED') return 'was reopened';
+/** Why the task, read just now, must be left alone. Label rules stay above the store. */
+function refusal(
+  task: string,
+  store: TaskStore,
+  issue: number,
+): string | undefined {
+  const read = store.get(String(issue));
+  if (!read) return 'could not be read';
+  if (read.state !== 'open') return 'is not open';
+  if (read.stateReason === 'reopened') return 'was reopened';
   if (!new RegExp(`^${task}(?![\\w-])`).test(read.title))
     return 'is not titled with the task';
-  if (!read.labels.some((label) => label.name === PRODUCT.labels.task))
+  if (!read.labels.includes(PRODUCT.labels.task))
     return 'is not labelled type:task';
   return undefined;
 }
@@ -162,8 +154,10 @@ export function closeTasks(options: {
   run: Runner;
   now: Date;
   write: boolean;
+  store?: TaskStore;
 }): { lines: string[]; failed: boolean } {
   const { paths, run, now } = options;
+  const store = options.store ?? taskStore(run);
   const lines: string[] = [];
   let failed = false;
   let write = options.write;
@@ -199,41 +193,30 @@ export function closeTasks(options: {
   if (write) writeFileSync(stamp, now.toISOString(), { mode: 0o600 });
   let closed = 0;
   for (const bundle of bundles.slice(0, CLOSES_PER_PASS)) {
-    const fresh = readIssue(run, bundle.id);
+    const fresh = store.get(bundle.id);
     if (!fresh) {
       failed = true;
       say(`bundle #${bundle.id} left: it could not be read`);
       continue;
     }
-    if (
-      fresh.state !== 'open' ||
-      !fresh.labels.some(({ name }) => name === BUNDLE_LABEL)
-    )
+    if (fresh.state !== 'open' || !fresh.labels.includes(BUNDLE_LABEL))
       continue;
-    const members = readBundleMembers(run, fresh);
+    const members = store.subTasks(fresh, MAX_BUNDLE_MEMBERS);
     if (!members || members.some(({ state }) => state !== 'closed')) continue;
     closed++;
-    const refs = members.map(({ number }) => `#${number}`).join(', ');
+    const refs = members.map(({ id }) => `#${id}`).join(', ');
     const comment = `The factory closed this bundle because all its member issues are closed (${refs}).`;
     if (!write) {
       say(`bundle #${bundle.id} would close: ${refs}`);
       continue;
     }
-    const result = run('gh', [
-      'issue',
-      'close',
-      bundle.id,
-      '--repo',
-      REPO,
-      '--reason',
-      'completed',
-      '--comment',
-      comment,
-    ]);
-    if (result.code !== 0) {
+    try {
+      store.close(bundle.id, 'completed', comment);
+      say(`bundle #${bundle.id} closed: ${refs}`);
+    } catch {
       failed = true;
       say(`bundle #${bundle.id} left: closing it failed`);
-    } else say(`bundle #${bundle.id} closed: ${refs}`);
+    }
   }
   if (!found.length) return { lines, failed };
   let read: ReturnType<typeof landedPulls>;
@@ -277,7 +260,7 @@ export function closeTasks(options: {
       continue;
     }
     if (closed >= CLOSES_PER_PASS) continue;
-    const why = refusal(task, run, issue);
+    const why = refusal(task, store, issue);
     if (why) {
       if (why === 'could not be read') failed = true;
       say(`${name} left: it ${why}`);
@@ -291,19 +274,13 @@ export function closeTasks(options: {
       lines.push(`  comment: ${comment}`);
       continue;
     }
-    const result = run('gh', [
-      'issue',
-      'close',
-      String(issue),
-      '--reason',
-      'completed',
-      '--comment',
-      comment,
-    ]);
-    if (result.code !== 0) {
+    try {
+      store.close(String(issue), 'completed', comment);
+      say(`${name} closed ${evidence}`);
+    } catch {
       failed = true;
       say(`${name} left: closing it failed`);
-    } else say(`${name} closed ${evidence}`);
+    }
   }
   return { lines, failed };
 }
