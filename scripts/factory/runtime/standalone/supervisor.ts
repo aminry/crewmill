@@ -93,6 +93,8 @@ export interface SupervisorOptions {
   stopGraceMs?: number;
   /** A process's full command line, or '' when it has none. */
   processCommand?: (pid: number) => string;
+  /** The group leaders whose command line holds a marker (`groupLeadersNaming`); throws when it cannot tell. */
+  groupLeaders?: (marker: string) => number[];
   /** Where the supervisor's own lines go. */
   say?: (line: string) => void;
   /** Runs git for archived sessions' worktrees. */
@@ -177,19 +179,15 @@ export function signalTurn(pid: number, signal: NodeJS.Signals): number[] {
 /**
  * The process group leaders whose command line holds `marker`, as `ps` lists
  * them now: a turn's CLI leads its own group (spawned `detached`), and its
- * command line names a file in its session's folder.
+ * command line names a file in its session's folder. Throws when `ps` cannot
+ * list them, since an empty answer would read as no CLI running.
  */
 export function groupLeadersNaming(marker: string): number[] {
-  let table: string;
-  try {
-    table = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command='], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 16 * 1024 * 1024,
-    });
-  } catch {
-    return [];
-  }
+  const table = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command='], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 16 * 1024 * 1024,
+  });
   const found: number[] = [];
   for (const line of table.split('\n')) {
     const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
@@ -259,6 +257,7 @@ export class Supervisor {
   private readonly now: () => Date;
   private readonly stopGraceMs: number;
   private readonly processCommand: (pid: number) => string;
+  private readonly groupLeaders: (marker: string) => number[];
   private readonly say: (line: string) => void;
   /**
    * The turn pids this supervisor has seen alive as their CLI. Only these
@@ -298,6 +297,7 @@ export class Supervisor {
     this.command = options.command ?? ((adapter) => adapter.command);
     this.stopGraceMs = options.stopGraceMs ?? STOP_GRACE_MS;
     this.processCommand = options.processCommand ?? processCommand;
+    this.groupLeaders = options.groupLeaders ?? groupLeadersNaming;
     this.say = options.say ?? ((line) => console.log(line));
   }
 
@@ -425,7 +425,15 @@ export class Supervisor {
   ): SessionRecord {
     const n = record.turns + 1;
     if (!this.store.turnMessages(record.id, n).length) return record;
-    const [pid] = groupLeadersNaming(`${this.store.folder(record.id)}/`);
+    // Unsettled when it cannot be told which process is the turn's CLI: a
+    // listing that failed, or more than one leader naming the folder (someone
+    // following a turn's output), so neither a second CLI nor the wrong one.
+    const leaders = this.groupLeaders(`${this.store.folder(record.id)}/`);
+    if (leaders.length > 1)
+      throw new Error(
+        `turn ${n} was never recorded, and processes ${leaders.join(', ')} all name the session's folder, so none is adopted as its CLI`,
+      );
+    const [pid] = leaders;
     if (pid === undefined) {
       // An archived session's messages reach no turn: they stay where they are.
       if (record.status === 'archived') return record;

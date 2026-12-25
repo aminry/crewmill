@@ -682,6 +682,46 @@ describe('the standalone runtime', () => {
     }
   });
 
+  test('a turn no record names stays unsettled, with no CLI started, while the process listing fails or names more than one process', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    t.store.claim(id, 1);
+    let leaders: () => number[] = () => {
+      throw new Error('ps: fork failed');
+    };
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'bin', 'claude'),
+      say: (line) => t.lines.push(line),
+      groupLeaders: () => leaders(),
+    });
+    const unsettled = () => {
+      expect(t.store.read(id).turn).toBeUndefined();
+      expect(t.store.inbox(id)).toEqual([]);
+      expect(t.store.turnMessages(id, 1)).toHaveLength(1);
+      expect(t.readCalls()).toEqual([]);
+    };
+    supervisor.tick();
+    unsettled();
+    expect(t.lines).toEqual([`session ${id}: ps: fork failed`]);
+    leaders = () => [111, 222];
+    supervisor.tick();
+    unsettled();
+    expect(t.lines[1]).toBe(
+      `session ${id}: turn 1 was never recorded, and processes 111, 222 all name the session's folder, so none is adopted as its CLI`,
+    );
+    // Once the listing answers that none runs, the messages go back and run.
+    leaders = () => [];
+    supervisor.tick();
+    expect(t.store.read(id).turn).toBeDefined();
+  });
+
   test('a turn whose record cannot be written after its CLI started is adopted at the next tick, and no second CLI starts', async () => {
     const t = setup();
     const id = t.runtime().start({
