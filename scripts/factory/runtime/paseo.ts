@@ -735,7 +735,6 @@ function ran(args: string[], result: RunResult): void {
   if (result.code !== 0 || result.signal) throw commandFailed(args, result);
 }
 
-/** A message's answer: delivered, or refused with what Paseo said. */
 /** A send's arguments, or the refused Delivery of arguments that would not be safe to run. */
 function refusedOr(
   build: () => string[],
@@ -748,6 +747,7 @@ function refusedOr(
   }
 }
 
+/** A message's answer: delivered, or refused with what Paseo said. */
 function delivery(result: RunResult): Delivery {
   return result.code === 0 && !result.signal
     ? { delivered: true }

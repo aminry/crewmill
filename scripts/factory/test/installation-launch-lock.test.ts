@@ -10,10 +10,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, test } from 'vitest';
 import { BUILDERS } from '../builders.ts';
 import type { Entry, Routes } from '../capacity.ts';
-import { appendLines, factoryPaths } from '../log.ts';
+import { appendLines, factoryPaths, sharedRoot } from '../log.ts';
 import { releaseLocksOf } from '../pass-watchdog.ts';
 import { PRODUCT, PRODUCT_REPO, PROJECT, REVIEW_ROLES } from '../project.ts';
 import { recycle, type PaseoAgent } from '../recycle.ts';
+import { runtimeFor } from '../runtime/index.ts';
+import { RuntimeError } from '../runtime/runtime.ts';
 import { readDispatch } from '../review-dispatch.ts';
 import {
   enqueueReview,
@@ -467,6 +469,106 @@ describe('installation-launch.lock ordering, fail-closed, and busy behavior', ()
     });
     expect(lockFiles(shared)).toEqual([]);
     expect(lockFiles(projectHome)).toEqual([]);
+  });
+
+  test('a builder start the runtime refuses before running holds no pending launch under the cap', () => {
+    const shared = testTempDir('install-refused-');
+    const projectHome = join(shared, 'projects', 'a');
+    const program = testTempDir('install-refused-program-');
+    const checkout = join(program, 'main');
+    const scratch = testTempDir('install-refused-scratch-');
+    mkdirSync(join(program, 'handover'), { recursive: true });
+    mkdirSync(checkout, { recursive: true });
+    process.env.FACTORY_INSTALLATION_HOME = shared;
+    const paths = prepareProjectHome(projectHome, { issues: [4100] });
+    const archived: string[] = [];
+    const run: Runner = (command, args): RunResult => {
+      const ok = (stdout: string): RunResult => ({
+        code: 0,
+        stdout,
+        stderr: '',
+      });
+      if (command === 'paseo' && args[0] === 'project' && args[1] === 'ls')
+        return ok(JSON.stringify([{ projectId: PRODUCT.paseoProjectId }]));
+      if (command === 'paseo' && args[0] === 'ls')
+        return ok(
+          JSON.stringify([
+            {
+              id: LEAD,
+              name: 'lead',
+              status: 'idle',
+              labels: { team: PROJECT.team, role: 'lead' },
+            },
+          ]),
+        );
+      if (command === 'paseo' && args[0] === 'workspace') {
+        if (args[1] === 'archive') archived.push(args[2]!);
+        const cwd = join(scratch, 'wt-1');
+        mkdirSync(cwd, { recursive: true });
+        return ok(JSON.stringify({ workspaceId: 'wks_b0000001', cwd }));
+      }
+      if (command === 'gh' && args[0] === 'api') {
+        const path = args[1] ?? '';
+        if (path.includes('/issues/') && !path.includes('/dependencies/'))
+          return ok(
+            JSON.stringify({
+              number: 4100,
+              title: 'Task 4100',
+              state: 'open',
+              labels: [
+                { name: 'role:backend' },
+                { name: 'wave:factory' },
+                { name: 'epic:FAC' },
+                { name: 'ready' },
+              ],
+              body: '',
+            }),
+          );
+        return ok('[]');
+      }
+      return ok('');
+    };
+    const base = runtimeFor(run, { root: sharedRoot(paths) });
+    let starts = 0;
+    const out: string[] = [];
+    recycle(
+      {
+        paths,
+        run,
+        runtime: {
+          ...base,
+          start: () => {
+            starts++;
+            throw new RuntimeError('the title would read as a flag', {
+              reason: 'invalid-shape',
+            });
+          },
+        },
+        now: () => new Date(NOW),
+        mode: 'on',
+        program,
+        roots: [checkout, scratch],
+        checkout,
+        scratch,
+        routes: ONE_ENTRY,
+        maxBuilderSessions: 9,
+        projectCaps: { installation: 4, siblings: [] },
+        out: (line) => out.push(line),
+      },
+      current(paths),
+    );
+    // Every free builder slot tries, and none of them holds a cap slot.
+    expect(starts, out.join('\n')).toBeGreaterThan(0);
+    expect(out.join('\n')).toContain(
+      'the runtime refused the start: the title would read as a flag',
+    );
+    expect(
+      readPendingLaunches(paths, Date.parse(NOW), {
+        FACTORY_INSTALLATION_HOME: shared,
+      }),
+    ).toEqual([]);
+    expect(archived).toEqual(Array(starts).fill('wks_b0000001'));
+    expect(lockFiles(shared)).toEqual([]);
   });
 
   test('review launch fails closed and skips cleanly when installation-launch.lock is busy or broken', () => {
