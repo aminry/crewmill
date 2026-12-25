@@ -46,6 +46,8 @@ export interface ContextDirs {
   codexArchivedDir?: string;
   /** Antigravity's conversation databases, one <cascade id>.db each; none read when absent. */
   antigravityDirs?: string[];
+  /** The installation home whose standalone runtime session records are read; none when absent. */
+  standaloneHome?: string;
 }
 
 export function defaultContextDirs(home = homedir()): ContextDirs {

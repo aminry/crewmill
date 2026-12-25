@@ -18,12 +18,13 @@ export { createStandaloneRuntime } from './standalone/runtime.ts';
 
 /**
  * The factory jobs that run on the standalone runtime so far: the review job
- * (step D4 of the runtimes plan) and the task runner's builder sessions with
- * the commands and notices they use (D5). Every other caller fails closed on
- * an installation set to it, and the task runner starts no standing seat
- * there, until the lead runs on it (D6).
+ * (step D4 of the runtimes plan), the task runner's builder sessions with
+ * the commands and notices they use (D5), and the cost report's snapshot and
+ * the collect job's quota poll (D8). Every other caller fails closed on an
+ * installation set to it, and the task runner starts no standing seat there,
+ * until the lead runs on it (D6).
  */
-export const STANDALONE_JOBS = ['reviews', 'tasks'] as const;
+export const STANDALONE_JOBS = ['reviews', 'tasks', 'cost', 'usage'] as const;
 
 export type StandaloneJob = (typeof STANDALONE_JOBS)[number];
 

@@ -31,6 +31,11 @@ import {
   textOf,
   wire,
 } from './antigravity.ts';
+import { wholeTotals, type ModelTotals } from './runtime/standalone/usage.ts';
+import {
+  createSessionStore,
+  type SessionRecord,
+} from './runtime/standalone/store.ts';
 import {
   agentRecord,
   agentRecords,
@@ -40,7 +45,7 @@ import {
   harnessSession,
   type ContextDirs,
 } from './context.ts';
-import { listPrice, type RequestTokens } from './prices.ts';
+import { listPrice, standardListPrice, type RequestTokens } from './prices.ts';
 
 export {
   listPrice,
@@ -271,6 +276,8 @@ export interface SessionTokens {
   role: string;
   /** The session's harness: `claude`, `codex`, `antigravity`, `devin` ... Absent in readings before 2026-12-10: Claude. */
   provider?: string;
+  /** Read from the standalone runtime's records, not Paseo's; absent for Paseo's. */
+  runtime?: 'standalone';
   /** Usage by UTC day; a day with no request is absent. */
   days?: Record<string, Usage>;
   /** Not readable: the harness with no usage record here (devin ...) or the record that is missing, and the days it was active. */
@@ -798,15 +805,96 @@ function sessionUsageReader(dirs: ContextDirs) {
   };
 }
 
+// The standalone runtime. Its supervisor keeps each session's tokens by
+// billing class in the session's record, per UTC day of the turn that
+// reported them and by model, from the CLI's own counts (its JSON output),
+// with the CLI's list-price cost of them when it gave one; this prices the
+// rest from the price table.
+
+/** One model's tokens on a day as Usage: the CLI's cost of them, or their list price. */
+function modelUsage(model: string, totals: ModelTotals): Usage {
+  const tokens = {
+    input: totals.input,
+    write5m: totals.cacheWrite5m,
+    write1h: totals.cacheWrite1h,
+    read: totals.cacheRead,
+    output: totals.output,
+  };
+  // A day's sum of many requests: the standard card, as for a session total.
+  const dollars = totals.costUsd ?? standardListPrice(model, tokens);
+  return {
+    input: totals.input,
+    cacheWrite: totals.cacheWrite5m + totals.cacheWrite1h,
+    cacheRead: totals.cacheRead,
+    output: totals.output,
+    dollars: dollars ?? 0,
+    unpriced: dollars === null ? 1 : 0,
+  };
+}
+
+/** A standalone session's tokens on each of `days` (UTC), or on every day it has with none given. */
+export function standaloneUsage(
+  record: Pick<SessionRecord, 'tokens'>,
+  days: string[] | null,
+): Record<string, Usage> {
+  const byDay: Record<string, Usage> = {};
+  for (const [day, models] of Object.entries(record.tokens ?? {})) {
+    if (days && !days.includes(day)) continue;
+    const usage = emptyUsage();
+    let read = 0;
+    for (const [model, totals] of Object.entries(models ?? {}))
+      // Counts the record does not hold whole are left out, not read as zero.
+      if (wholeTotals(totals)) {
+        addUsage(usage, modelUsage(model, totals));
+        read++;
+      }
+    if (!read) continue;
+    usage.dollars = Math.round(usage.dollars * 1e6) / 1e6;
+    byDay[day] = usage;
+  }
+  return byDay;
+}
+
+/** The standalone runtime's session records in `home` that parse, archived ones included. */
+function standaloneRecords(home: string | undefined): SessionRecord[] {
+  if (!home) return [];
+  const store = createSessionStore({ home });
+  return store.ids().flatMap((id) => {
+    try {
+      return [store.read(id)];
+    } catch {
+      // Being written, or not a record.
+      return [];
+    }
+  });
+}
+
+/** Why a standalone session that ran turns has no tokens: its turns predate their recording, reported none, or the record's are not whole. */
+export const STANDALONE_MISSING = 'no readable token counts in its turns';
+
 /** A single task's lifetime usage, with the same accounting as the cost report. */
 export function taskUsageReader(dirs: ContextDirs, team: string) {
   const read = sessionUsageReader(dirs);
+  const standalone = dirs.standaloneHome
+    ? createSessionStore({ home: dirs.standaloneHome })
+    : null;
   return (
     id: string,
     provider: string | null,
     created: number,
   ): Usage | null => {
     if (!UUID.test(id) || !Number.isFinite(created)) return null;
+    if (standalone?.exists(id)) {
+      try {
+        const own = standalone.read(id);
+        if (own.labels.team !== team || own.entry.provider !== provider)
+          return null;
+        const usage = Object.values(standaloneUsage(own, null));
+        return usage.length ? usage.reduce(addUsage, emptyUsage()) : null;
+      } catch {
+        return null;
+      }
+    }
     const record = agentRecord(id, dirs.agentsDir);
     if (
       !record ||
@@ -827,9 +915,9 @@ export function taskUsageReader(dirs: ContextDirs, team: string) {
 }
 
 /**
- * Every session of `team` (its Paseo `team` label) active on any of `days` (UTC, in any order), from
- * Paseo's stored agent records, with its tokens on those days, or why they
- * cannot be read. Claude Code's transcripts, Codex's rollouts and
+ * Every session of `team` (its `team` label) active on any of `days` (UTC, in
+ * any order), from Paseo's stored agent records and the standalone runtime's
+ * session records, with its tokens on those days, or why they cannot be read. Claude Code's transcripts, Codex's rollouts and
  * Antigravity's conversation databases are read; any other harness is listed
  * as unreadable by its name. A readable session with no request on those days
  * is left out. Keyed by agent ID.
@@ -876,6 +964,37 @@ export function readSessionTokens(
     // A session that made no request on those days adds nothing: left out.
     if (Object.keys(usage).length)
       sessions[id] = { role, provider, days: usage };
+  }
+  for (const record of standaloneRecords(dirs.standaloneHome)) {
+    if (record.labels.team !== team || !record.turns) continue;
+    const created = Date.parse(record.createdAt) || 0;
+    const active = Date.parse(record.lastActivityAt) || Infinity;
+    const activeDays = ordered.filter((day) => {
+      const start = Date.parse(`${day}T00:00:00Z`);
+      return created < start + 86_400_000 && active >= start;
+    });
+    if (!activeDays.length) continue;
+    const role = record.labels.role || 'unlabelled';
+    const provider = record.entry.provider;
+    const usage = standaloneUsage(record, ordered);
+    if (Object.keys(usage).length)
+      sessions[record.id] = {
+        role,
+        provider,
+        runtime: 'standalone',
+        days: usage,
+      };
+    // No counts kept, or none whole on a day it was active: unknown, not zero.
+    else if (
+      !record.tokens ||
+      activeDays.some((day) => Object.hasOwn(record.tokens!, day))
+    )
+      sessions[record.id] = {
+        role,
+        provider,
+        runtime: 'standalone',
+        unreadable: { reason: STANDALONE_MISSING, days: activeDays },
+      };
   }
   return sessions;
 }

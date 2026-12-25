@@ -17,6 +17,7 @@ import {
   type TurnInput,
   type TurnReading,
 } from './adapter.ts';
+import type { ModelTotals, QuotaReading, QuotaWindow } from './usage.ts';
 
 export type {
   Availability,
@@ -85,6 +86,114 @@ export function claudeTurnArgs(input: TurnInput): string[] {
   ];
 }
 
+const tokenCount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
+    ? value
+    : null;
+
+/**
+ * `modelUsage` by model: each model's tokens by billing class and cost. A
+ * model whose counts are not whole numbers is left out, not counted as zero.
+ */
+export function readModelUsage(
+  value: unknown,
+): Record<string, ModelTotals> | undefined {
+  if (!isObject(value)) return undefined;
+  const models: Record<string, ModelTotals> = {};
+  for (const [model, raw] of Object.entries(value)) {
+    if (!isObject(raw) || !model) continue;
+    const input = tokenCount(raw.inputTokens);
+    const output = tokenCount(raw.outputTokens);
+    const cacheRead = tokenCount(raw.cacheReadInputTokens);
+    const written = tokenCount(raw.cacheCreationInputTokens ?? 0);
+    if (input === null || output === null || cacheRead === null) continue;
+    if (written === null) continue;
+    const write1h = tokenCount(raw.cacheCreationEphemeral1hInputTokens ?? 0);
+    const split5m = tokenCount(raw.cacheCreationEphemeral5mInputTokens);
+    if (write1h === null || write1h > written) continue;
+    // Without the split, a cache write is priced as the 5-minute one.
+    const write5m =
+      split5m === null ? written - write1h : Math.min(split5m, written);
+    const cost = raw.costUSD;
+    models[model] = {
+      input,
+      cacheWrite5m: write5m,
+      cacheWrite1h: write1h,
+      cacheRead,
+      output,
+      ...(typeof cost === 'number' && Number.isFinite(cost) && cost >= 0
+        ? { costUsd: cost }
+        : {}),
+    };
+  }
+  return models;
+}
+
+/** Claude Code's names of the account-wide windows; a per-model one gives no quota reading. */
+const WINDOWS: Record<string, QuotaWindow['window']> = {
+  five_hour: '5-hour',
+  seven_day: 'weekly',
+};
+
+const epochTime = (value: unknown): string | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? new Date(value * 1000).toISOString()
+    : undefined;
+
+/** A `rate_limit_event`'s windows and refusal; null when it names none. */
+export function readRateLimit(
+  info: unknown,
+  observedAt?: string,
+): QuotaReading | null {
+  if (!isObject(info)) return null;
+  const windows: QuotaWindow[] = [];
+  const add = (name: unknown, used: unknown, resets: unknown) => {
+    const window = typeof name === 'string' ? WINDOWS[name] : undefined;
+    const resetsAt = epochTime(resets);
+    if (
+      !window ||
+      !resetsAt ||
+      typeof used !== 'number' ||
+      !Number.isFinite(used) ||
+      used < 0 ||
+      windows.some((one) => one.window === window)
+    )
+      return;
+    // The CLI gives a share (0.49); a reading keeps a percentage, to 0.1.
+    windows.push({
+      window,
+      usedPct: Math.round(Math.min(used, 1) * 1000) / 10,
+      resetsAt,
+    });
+  };
+  if (isObject(info.unifiedWindows))
+    for (const [name, one] of Object.entries(info.unifiedWindows))
+      if (isObject(one)) add(name, one.utilization, one.resetsAt);
+  // Every refusal binds the account until its reset, whatever window it names
+  // (a per-model one such as `seven_day_opus`, or one the factory does not
+  // know): the same refusal's wording binds it on Paseo, and a refusal read
+  // as room would start sessions only to be refused. Only an account-wide
+  // window gives a quota reading.
+  const rejected = info.status === 'rejected';
+  const refused =
+    rejected && typeof info.rateLimitType === 'string'
+      ? WINDOWS[info.rateLimitType]
+      : undefined;
+  // A refusal at a window's limit is that window used up.
+  if (refused) {
+    const at = windows.findIndex((one) => one.window === refused);
+    if (at >= 0) windows.splice(at, 1);
+    add(info.rateLimitType, 1, info.resetsAt);
+  } else add(info.rateLimitType, info.utilization, info.resetsAt);
+  if (!windows.length && !rejected) return null;
+  const resetsAt = epochTime(info.resetsAt);
+  return {
+    ...(observedAt ? { observedAt } : {}),
+    windows,
+    ...(rejected ? { rejected: resetsAt ? { resetsAt } : {} } : {}),
+  };
+}
+
 /** Read a turn's stream-json output; a line that is not JSON is skipped. */
 export function readClaudeOutput(text: string): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
@@ -99,6 +208,14 @@ export function readClaudeOutput(text: string): TurnReading {
             ? [server.name]
             : [],
         );
+    } else if (event.type === 'rate_limit_event') {
+      const at =
+        typeof event.written_at === 'string' &&
+        Number.isFinite(Date.parse(event.written_at))
+          ? new Date(event.written_at).toISOString()
+          : undefined;
+      const quota = readRateLimit(event.rate_limit_info, at);
+      if (quota) reading.quota = quota;
     } else if (event.type === 'assistant' && isObject(event.message)) {
       const content = event.message.content;
       if (Array.isArray(content))
@@ -114,10 +231,12 @@ export function readClaudeOutput(text: string): TurnReading {
       if (typeof event.session_id === 'string' && reading.sawInit)
         reading.providerSessionId = event.session_id;
       const cost = event.total_cost_usd;
+      const models = readModelUsage(event.modelUsage);
       reading.result = {
         isError: event.is_error === true,
         sessionCostUsd:
           typeof cost === 'number' && Number.isFinite(cost) ? cost : 0,
+        ...(models ? { modelUsage: models } : {}),
         ...(typeof event.subtype === 'string'
           ? { subtype: event.subtype }
           : {}),

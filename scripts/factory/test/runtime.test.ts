@@ -62,7 +62,7 @@ import {
   type SessionLogs,
 } from '../runtime/index.ts';
 import { reloadProblem, sendToRole } from '../send.ts';
-import { initSeatState } from '../seat-state.ts';
+import { initSeatState, rosterPath } from '../seat-state.ts';
 import { projectWorktrees } from '../session-listing.ts';
 import { sweep } from '../sweep.ts';
 import { listedSessions } from '../task-adopt.ts';
@@ -712,14 +712,18 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(createRuntime({ run: dummyRun, root: projectRoot }).kind).toBe(
       'paseo',
     );
-    // The review job (step D4) and the builders' task job (step D5) run on
-    // it; every other job still fails closed.
+    // The review job (step D4), the builders' task job (step D5), and the
+    // cost and usage jobs (step D8) run on it; every other job still fails closed.
     expect(
       createRuntime({ run: dummyRun, root: installRoot, job: 'reviews' }).kind,
     ).toBe('standalone');
     expect(
       createRuntime({ run: dummyRun, root: installRoot, job: 'tasks' }).kind,
     ).toBe('standalone');
+    for (const job of ['cost', 'usage'] as const)
+      expect(
+        createRuntime({ run: dummyRun, root: installRoot, job }).kind,
+      ).toBe('standalone');
     expect(
       runtimeFor(dummyRun, { root: installRoot, job: 'reviews' }).list(),
     ).toEqual([]);
@@ -729,7 +733,9 @@ describe('installation settings name the runtime and default to paseo', () => {
       throw new Error(`unexpected ${command} ${args.join(' ')}`);
     };
     const installPaths = factoryPaths({ FACTORY_HOME: installRoot });
-    expect(() =>
+    // The cost snapshot, the quota poll and the limit resume read the
+    // standalone runtime's records there (step D8), and never ask Paseo.
+    expect(
       takeSnapshot({
         paths: installPaths,
         run: neverCalled,
@@ -738,27 +744,27 @@ describe('installation settings name the runtime and default to paseo', () => {
           agentsDir: join(installRoot, 'agents'),
           projectsDir: join(installRoot, 'claude'),
           codexSessionsDir: join(installRoot, 'codex'),
+          standaloneHome: installRoot,
         },
-      }),
-    ).toThrow(/standalone.*not implemented/i);
-    expect(() =>
-      collectUsage(
-        installRoot,
-        neverCalled,
-        () => new Date('2026-12-24T12:00:00.000Z'),
-        () => true,
-        () => undefined,
-      ),
-    ).toThrow(/standalone.*not implemented/i);
-    expect(() =>
-      resumeLimited({
-        run: neverCalled,
-        now: new Date('2026-12-24T12:00:00.000Z'),
-        root: installRoot,
-        env: { FACTORY_HOME: installRoot },
-        out: () => undefined,
-      }),
-    ).toThrow(/standalone.*not implemented/i);
+      }).agents,
+    ).toEqual({});
+    collectUsage(
+      installRoot,
+      neverCalled,
+      () => new Date('2026-12-24T12:00:00.000Z'),
+      () => true,
+      () => undefined,
+    );
+    expect(
+      readUsage(installRoot, new Date('2026-12-24T12:00:00.000Z')),
+    ).toEqual([]);
+    resumeLimited({
+      run: neverCalled,
+      now: new Date('2026-12-24T12:00:00.000Z'),
+      root: installRoot,
+      env: { FACTORY_HOME: installRoot },
+      out: () => undefined,
+    });
     // The recycle pass runs the builders there, and never asks Paseo.
     initSeatState(installRoot);
     expect(() =>
@@ -902,14 +908,22 @@ describe('installation settings name the runtime and default to paseo', () => {
 
   test('a factory command fails closed when installation-settings.json selects an unimplemented runtime', () => {
     // pr-check-notices ran here until the builders' task job moved to the
-    // standalone runtime (step D5); the cost tick still has no standalone side.
-    const root = testTempDir('runtime-cost-tick-');
+    // standalone runtime (step D5), and the cost tick until the cost job did
+    // (step D8); assigning a seat still has no standalone side.
+    const root = testTempDir('runtime-seat-assign-');
     const checkout = projectFixture(join(root, 'product'));
     writeInstallationSettings(root, { runtime: 'standalone' });
     const cli = resolve(import.meta.dirname, '../factory.ts');
     const result = spawnSync(
       process.execPath,
-      ['--experimental-strip-types', cli, 'cost', 'tick'],
+      [
+        '--experimental-strip-types',
+        cli,
+        'seat',
+        'assign',
+        'lead',
+        '0f5b1c3e-2d4a-4b6c-8e9f-1a2b3c4d5e6f',
+      ],
       {
         encoding: 'utf8',
         env: {
@@ -927,8 +941,7 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(result.stderr + result.stdout).toMatch(
       /standalone.*not implemented/i,
     );
-    expect(existsSync(join(root, 'cost-snapshots.jsonl'))).toBe(false);
-    expect(existsSync(join(root, 'cost'))).toBe(false);
+    expect(existsSync(rosterPath(root))).toBe(false);
   });
 });
 
