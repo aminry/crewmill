@@ -232,6 +232,12 @@ export interface SessionSpec {
    * the start returns as soon as the runtime has taken it.
    */
   waitSeconds?: number;
+  /**
+   * The owner talks to this session (the lead): a runtime that caps the turns
+   * running at once starts its turns even when the cap is full, so a reply
+   * never waits behind other sessions' turns. Paseo has no such cap.
+   */
+  interactive?: boolean;
 }
 
 export interface StartedSession {

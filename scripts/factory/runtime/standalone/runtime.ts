@@ -289,6 +289,7 @@ export function createStandaloneRuntime(
         cwd: place.cwd,
         ...(place.workspaceId ? { workspaceId: place.workspaceId } : {}),
         env: sessionEnv,
+        ...(spec.interactive ? { interactive: true as const } : {}),
         provider: { sessionId: randomUUID(), started: false },
         status: 'starting',
         costUsd: 0,
@@ -361,7 +362,9 @@ export function createStandaloneRuntime(
         cwd: record.cwd,
         archived: record.status === 'archived',
         createdAt: record.createdAt,
-        updatedAt: record.updatedAt,
+        // Its last activity, as the listing says: a record write (an archive,
+        // a hold) is not the session doing anything.
+        updatedAt: record.lastActivityAt,
       };
     },
 

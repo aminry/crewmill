@@ -1063,6 +1063,8 @@ export function sessionSpec(
         : {}),
     },
     prompt: promptFor(role, program, file, limited, closed, task, wake),
+    // The owner talks to the desk: its turns never wait behind the others'.
+    ...(role === TASK_PROJECT.desk ? { interactive: true } : {}),
   };
 }
 
@@ -1820,13 +1822,12 @@ const runtimeOf = (deps: Deps) =>
   runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
-    job: 'tasks',
   });
 
 /**
  * Whether the installation runs its sessions on the standalone runtime: its
- * session list is its own records, so an empty one is the truth, it has no
- * Paseo project, and it runs builders but no standing seat yet (step D6).
+ * session list is its own records, so an empty one is the truth, and it has
+ * no Paseo project.
  */
 const onStandalone = (deps: Deps) => runtimeOf(deps).kind === 'standalone';
 
@@ -2522,14 +2523,6 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
-  // The standalone runtime runs builders and reviews; the lead and the other
-  // standing seats move to it in step D6 of the runtimes plan.
-  if (!(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)) {
-    deps.out(
-      `REFUSED: ${role}: the standalone runtime starts builder sessions only, until the standing seats run on it`,
-    );
-    return 'refused';
-  }
   // The scratch root the session is told of; one that cannot be made is said
   // so and the session starts without it.
   const made = ensureScratchRoot(deps.scratch, {

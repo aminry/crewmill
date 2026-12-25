@@ -22,7 +22,6 @@ export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
 import {
   callerSessionId,
-  RuntimeError,
   runtimeFor,
   type AgentRuntime,
   type SessionDetail,
@@ -191,7 +190,7 @@ export function reloadProblem(
 ): string | null {
   let body: SessionDetail | null = null;
   try {
-    body = runtimeFor(run, { runtime, job: 'tasks' }).inspect(id);
+    body = runtimeFor(run, { runtime }).inspect(id);
   } catch {
     // Unreadable or failed: refused below.
   }
@@ -313,20 +312,10 @@ export function sendToRole(
   const named = deps.roster[role];
   if (!named && !askerPrefix)
     return fail(1, `the factory roster has no ${name} in its roster`);
-  let runtime: AgentRuntime;
-  try {
-    runtime = runtimeFor(deps.run, {
-      runtime: deps.runtime,
-      env: deps.env,
-      job: 'tasks',
-    });
-  } catch (error) {
-    // A runtime this job does not run on yet (the standalone runtime, which
-    // runs only reviews so far) is a refusal, not a crash: a verdict that
-    // was posted still says its notice did not go.
-    if (!(error instanceof RuntimeError)) throw error;
-    return fail(1, `not sent to ${name}: ${error.message}`);
-  }
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    env: deps.env,
+  });
   let agents: unknown = null;
   try {
     agents = runtime.list();

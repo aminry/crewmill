@@ -14,7 +14,10 @@ const inside = (cwd: string, workspace: WorkspaceRecord) =>
 
 /**
  * The live sessions, other than `except`, that run in a workspace: by its ID,
- * or by a folder in it (a session started on the worktree's path).
+ * or, for a worktree the runtime removes, by a folder in it (a session
+ * started on the worktree's path). A local workspace is a record on a folder
+ * that stays, so another workspace's session in that folder (the lead's
+ * successor on the same checkout) does not hold it.
  */
 export function sessionsIn(
   sessions: SessionStore,
@@ -34,7 +37,8 @@ export function sessionsIn(
     .filter(
       (other) =>
         other.status !== 'archived' &&
-        (other.workspaceId === workspace.id || inside(other.cwd, workspace)),
+        (other.workspaceId === workspace.id ||
+          (workspace.isolation === 'worktree' && inside(other.cwd, workspace))),
     );
 }
 

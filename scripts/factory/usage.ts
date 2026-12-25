@@ -10,6 +10,7 @@ import { withLock } from './lock.ts';
 import { refuseRealFactoryHome } from './log.ts';
 import { USAGE_POLICY } from './project.ts';
 import {
+  RuntimeError,
   USAGE_ACCOUNT_NAMES,
   parsePaseoUsageReports,
   runtimeFor,
@@ -374,17 +375,20 @@ export function collectUsage(
     if (age >= 0 && age < USAGE_POLICY.pollMs) return;
 
     let read: Reading[] = [];
-    let available = true;
+    let unavailable: string | undefined;
     try {
       read = rt.usage();
-    } catch {
+    } catch (error) {
       // Paseo diagnostics can contain account details. Only log a fixed line.
-      available = false;
+      unavailable =
+        error instanceof RuntimeError && error.reason === 'not-implemented'
+          ? `the ${rt.kind} runtime has no usage readings yet`
+          : 'Paseo reports are unavailable';
     }
     const at = now();
-    if (!available)
+    if (unavailable)
       out(
-        'subscription usage: keeping readings until their resets because Paseo reports are unavailable',
+        `subscription usage: keeping readings until their resets because ${unavailable}`,
       );
     state.checkedAt = started.toISOString();
     state.readings = mergeReadings(state.readings, read, at);

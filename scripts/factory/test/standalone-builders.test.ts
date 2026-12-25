@@ -5,7 +5,13 @@
 // by real git from a real checkout, as it does through Paseo
 // (task-runner.test.ts). GitHub answers from a fixture; no turn runs.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { BUILDERS } from '../builders.ts';
@@ -13,7 +19,7 @@ import type { Entry, Routes } from '../capacity.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { PRODUCT_REPO, PROJECT } from '../project.ts';
 import { recycle, sessionSpec, type Deps } from '../recycle.ts';
-import { ROW } from '../roster.ts';
+import { BEGIN, END, ROW } from '../roster.ts';
 import { realRunner, type RunResult, type Runner } from '../runner.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
@@ -27,7 +33,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import { fixtureGit } from './project-fixture.ts';
 
 const NOW = '2026-12-10T10:00:00.000Z';
-/** The roster's lead: not a session of the standalone runtime (step D6 moves it). */
+/** The roster's lead, unless a test seats one of the runtime's sessions. */
 const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
 const SONNET: Entry = {
   provider: 'claude',
@@ -79,17 +85,19 @@ function setup(options: Options = {}) {
   const program = testTempDir('sa-program-');
   mkdirSync(join(program, 'handover'));
   const checkout = checkoutWithOrigin();
-  const writeRoster = (rows: Record<string, string>) =>
+  const writeRoster = (rows: Record<string, string>, lead = LEAD) =>
     writeFileSync(
       join(home, 'roster.md'),
       [
         '## Roster',
+        BEGIN,
         '| Role | Agent ID | Model |',
         '| --- | --- | --- |',
-        `| Lead | ${LEAD} | Claude |`,
+        `| Lead | ${lead} | Claude |`,
         ...Object.entries(rows).map(
           ([slot, id]) => `| ${ROW[slot]} | ${id} | Claude |`,
         ),
+        END,
         '',
       ].join('\n'),
     );
@@ -243,6 +251,20 @@ function builder(
   return id;
 }
 
+/** The session's first turn ran and ended at `at`: it waits between turns. */
+function endFirstTurn(t: Setup, id: string, at: string) {
+  const store = createSessionStore({ home: t.home, now: () => new Date(at) });
+  store.claim(id, 1);
+  store.update(id, (record) => ({
+    ...record,
+    status: 'idle',
+    turns: 1,
+    lastTurn: { n: 1, outcome: 'completed', endedAt: at, costUsd: 0 },
+    provider: { ...record.provider, started: true },
+    lastActivityAt: at,
+  }));
+}
+
 /** Claim an issue as the session's own `crewmill-task claim` would. */
 function claimAs(t: Setup, slot: string, id: string, issue: string) {
   const out: string[] = [];
@@ -373,11 +395,10 @@ describe('the task runner on the standalone runtime', () => {
     expect(existsSync(t.runtime.inspect(newer).cwd!)).toBe(true);
   });
 
-  test('refuses to replace a standing seat on the standalone runtime and starts nothing for it', () => {
+  test('replaces a handed-over standing seat on the standalone runtime', () => {
     const t = setup();
     // A G5 reviewer seat, started at 09:00, that handed over at 10:00: the
-    // recycle job replaces such a seat, which the standalone runtime refuses
-    // until the standing seats move to it (step D6).
+    // recycle job replaces such a seat with a fresh session.
     const earlier = createStandaloneRuntime({
       home: t.home,
       run: t.deps.run,
@@ -393,16 +414,7 @@ describe('the task runner on the standalone runtime', () => {
       labels: { team: PROJECT.team, role: 'reviewer' },
       prompt: 'review',
     }).id!;
-    createSessionStore({
-      home: t.home,
-      now: () => new Date('2026-12-10T09:00:00.000Z'),
-    }).claim(reviewer, 1);
-    t.sessions.update(reviewer, (record) => ({
-      ...record,
-      status: 'idle',
-      updatedAt: '2026-12-10T09:00:00.000Z',
-      lastActivityAt: '2026-12-10T09:00:00.000Z',
-    }));
+    endFirstTurn(t, reviewer, '2026-12-10T09:00:00.000Z');
     t.writeRoster({ reviewer });
     mkdirSync(join(t.home, 'handover'), { recursive: true });
     writeFileSync(
@@ -410,12 +422,69 @@ describe('the task runner on the standalone runtime', () => {
       'RECYCLE-OK issue:790 2026-12-10T10:00:00Z\n',
     );
     recycle(t.deps, t.state);
-    expect(text(t.out)).toContain(
-      'REFUSED: reviewer: the standalone runtime starts builder sessions only, until the standing seats run on it',
+    expect(text(t.out)).toMatch(
+      new RegExp(`recycled reviewer: ${reviewer.slice(0, 8)} to [0-9a-f]{8}`),
     );
-    expect(
-      t.runtime.list().filter((one) => one.labels?.role === 'reviewer'),
-    ).toEqual([expect.objectContaining({ id: reviewer })]);
+    const [next] = t.runtime
+      .list()
+      .filter((one) => one.labels?.role === 'reviewer');
+    expect(next!.id).not.toBe(reviewer);
+    expect(t.runtime.inspect(reviewer).archived).toBe(true);
+    expect(t.sessions.inbox(next!.id)[0]!.message.text).toContain(
+      'a fresh session replacing your predecessor',
+    );
+    // A standing gate does not talk to the owner: its turns wait their turn.
+    expect(t.sessions.read(next!.id).interactive).toBeUndefined();
+    expect(t.calls.filter(([command]) => command === 'paseo')).toEqual([]);
+  });
+
+  test("restarts the lead at its daily restart on the standalone runtime, and the owner's line goes to the new one", () => {
+    const t = setup();
+    // Yesterday's lead, idle since 08:00, on the product checkout.
+    const yesterday = createStandaloneRuntime({
+      home: t.home,
+      run: t.deps.run,
+      now: () => new Date('2026-12-09T08:00:00.000Z'),
+    });
+    const lead = yesterday.start({
+      role: 'lead',
+      entry: SONNET,
+      workspace: { folder: t.checkout },
+      title: 'lead',
+      labels: { team: PROJECT.team, role: 'lead', phase: '2' },
+      prompt: 'first',
+      interactive: true,
+    }).id!;
+    endFirstTurn(t, lead, '2026-12-10T08:00:00.000Z');
+    t.writeRoster({}, lead);
+    mkdirSync(join(t.home, 'handover'), { recursive: true });
+    writeFileSync(join(t.home, 'handover', 'lead.md'), '# Lead\n');
+    recycle({ ...t.deps, deskStatus: () => 'status: fine' }, t.state);
+    const match = new RegExp(
+      `recycled lead: ${lead.slice(0, 8)} to ([0-9a-f]{8}) \\(daily desk restart`,
+    ).exec(text(t.out));
+    expect(match, text(t.out)).not.toBeNull();
+    const [next] = t.runtime
+      .list()
+      .filter((one) => one.labels?.role === 'lead');
+    expect(next!.id.startsWith(match![1]!)).toBe(true);
+    expect(t.runtime.inspect(lead).archived).toBe(true);
+    // The old lead's workspace record goes with it; the checkout stays.
+    expect(t.runtime.workspace.list().map((one) => one.id)).toEqual([
+      next!.workspaceId,
+    ]);
+    expect(existsSync(t.checkout)).toBe(true);
+    // The successor is the owner's line: seated on the roster, its turns
+    // never wait behind the builders', and its prompt carries the status.
+    expect(readFileSync(join(t.home, 'roster.md'), 'utf8')).toContain(
+      `| Lead | ${next!.id} |`,
+    );
+    const record = t.sessions.read(next!.id);
+    expect(record).toMatchObject({ interactive: true, cwd: t.checkout });
+    expect(t.sessions.inbox(next!.id)[0]!.message.text).toContain(
+      'status: fine',
+    );
+    expect(t.calls.filter(([command]) => command === 'paseo')).toEqual([]);
   });
 
   test('a hard stop archives the session and keeps its worktree for the task that takes it over', () => {

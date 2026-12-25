@@ -57,7 +57,6 @@ export default {
       const runtime = runtimeFor(realRunner, {
         root: sharedRoot(paths),
         env: process.env,
-        job: 'tasks',
       });
       try {
         const agents = runtime.list() as PaseoAgent[];

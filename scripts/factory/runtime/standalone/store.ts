@@ -106,6 +106,8 @@ export interface SessionRecord {
    * folder, an entry the adapter refuses), and its messages are back in the inbox.
    */
   held?: string;
+  /** The owner talks to this session: its turns start past the turn cap (SessionSpec.interactive). */
+  interactive?: true;
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
