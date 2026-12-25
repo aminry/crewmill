@@ -54,6 +54,8 @@ crewmill fork-link <repo>#<pr> <issue>  (the lead only: link a fork's pull reque
 crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)
 crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice
 crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted
+crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey
+crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing
 crewmill host-offline [--write]   tell CI placement which hosts have no runner online (writes TRAIN_HOSTS_OFFLINE only with --write and host-offline.on in the factory home)
 crewmill init <owner/repo>
 crewmill installations [list] [--json]
@@ -758,6 +760,7 @@ Otherwise (for example, `no-task` was added just before merge on an older releas
 The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
 
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
+It also closes a bundle once its members are closed, and a goal once its filed tasks are closed (see "Close a goal" under [Goal mode](#goal-mode-crewmill-goal)).
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
 It reads the issue again first, closes at most 10 a pass, and writes at most once every 30 minutes.
 Stop every write with `touch ~/.local/share/crewmill/close-tasks.off`; remove the file to resume.
@@ -784,8 +787,7 @@ Bug and flaky issues have no criteria to prove: the pull request that fixes one 
 ## Goal mode (`crewmill goal`)
 
 Goal mode lets the owner describe an outcome and have the lead plan it in a reviewed design pull request before any builder starts ([the plan](../../docs/plans/easy-setup-and-runtimes.md#goal-mode)).
-This release has its first half: opening the goal and checking the design pull request.
-Approving a goal and filing its tasks (`crewmill goal approve` and `crewmill goal file`) come next.
+The steps are: open the goal, plan it in a design pull request, check the plan, review it, have the owner approve its exact head, file its tasks, and close the goal when its last task closes.
 
 `crewmill goal "<outcome>"` (one quoted argument) or `crewmill goal --from <file>` opens one issue labelled `goal` in the project's repository through the task store, and sends the lead a `GOAL:` message with its link.
 The issue holds the outcome, how the goal is planned and the task block's format.
@@ -817,6 +819,7 @@ tasks:
 ````
 
 [`goal/tasks.schema.json`](goal/tasks.schema.json) is its schema: per task a key, a title, a builder role without its label prefix, one or more acceptance lines, the keys it depends on and a size of `S`, `M` or `L`, at most 50 tasks.
+The block may also name a `wave` and an `epic`, without their label prefixes, which every filed issue carries.
 Beyond the schema, keys are unique, each `depends` key names another task of the block, the dependencies have no cycle, and each role is the label of one of the project's builder seats.
 A block shown inside another fence (as above) is an example, not the plan.
 A plan over 256 KiB is not read, and a message that quotes the plan writes each control character as a `\u` escape.
@@ -830,6 +833,49 @@ The lead runs it after each push, since a status belongs to one head; `--dry-run
 A project's own CI cannot run this check, since the median is the installation's.
 
 The factory's own CI runs the same checks on its `docs/plans/*.md` (`node scripts/factory/goal/check-plan.ts --if-present docs/plans/*.md`), where a plan written before goal mode has no block and passes.
+
+### Approve a goal (`crewmill goal approve`)
+
+`crewmill goal approve <goal> [--design <pr>] [--dry-run]` approves the goal's design pull request at its current head.
+Without `--design` it takes the one open or merged pull request, among the 300 most recently updated, whose body names the goal on a `Refs:` line, and refuses when there is none or more than one.
+Only the factory's own pull requests count, here and with `--design`: opened by the login `gh` is signed in as, from a branch of the repository itself; a fork's or another account's is refused, since its plan would become the work builders do.
+It reads the design at its head again, with the same checks as `crewmill goal check`, rather than trusting the status, since anyone with write access can post one; a plan with an error is not approved.
+A merged design is read at its head, so the owner can approve before or after it lands.
+
+- **From the owner's shell** (no session identity) the command is the approval.
+- **From the current lead session** it opens an ask for the owner, `ask:goal-<goal>-<first 12 of the head>`, linked to the goal issue and the pull request, with the head, the task count and the estimate in its question.
+  The owner answers it on the dashboard; the lead runs the command again, and it records the approval only when the owner answered `1` (approve) with a verified passkey.
+  An answer the desk relayed is not the owner's own and approves nothing; nor does another answer, a withdrawn ask or one still open.
+- Any other session is refused and is told to ask the lead.
+
+The approval is a comment on the goal issue that names the pull request and the full head, and ends with a `crewmill-goal-approval` marker that `crewmill goal file` reads.
+Only comments posted with the factory's own login (the one `gh` is signed in as, read with `gh api user`) count; GitHub's author association cannot say so, since that login is a `MEMBER`, not the `OWNER`, of a repository an organization owns.
+A push to the design afterwards is a new head that needs a new approval, and from the lead a new ask.
+Every session runs with the owner's login, so the record is the guard, not a permission: an owner who wants a hard guard approves from their own shell.
+
+### File a goal's tasks (`crewmill goal file`)
+
+`crewmill goal file <goal>` shows the issues the approved head files, one line per task with its labels and the tasks it waits for, and files nothing.
+`crewmill goal file <goal> --yes` files them.
+Only the owner's shell or the current lead session runs it.
+
+- It refuses a goal with no approval, and a design whose head is no longer the one the newest approval names.
+- Each task becomes one issue under the goal (a GitHub sub-issue), with the task's title, its acceptance criteria, the labels `role:<role>` and `size:<size>`, the block's `wave` (else the first of `task.startWaves`, else of `task.waveOrder`) and its `epic`, each with the project's label prefixes.
+  It notes a wave that `task.startWaves` does not list, since no builder starts on such an issue.
+- Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those is closed as completed.
+- Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
+  Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
+  A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
+- Once every task is filed, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
+  A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.
+
+The filed issues are task issues like any other: the backlog collector reads their labels and dependencies, and the dispatcher starts builders on them.
+
+### Close a goal
+
+The backlog collector observes every open goal issue, outside the backlog (`goal: true`, `backlog: false`), so no builder takes it.
+`crewmill close-tasks` closes a goal once the collector has seen every issue under it closed: it reads the goal again and closes it as completed only when its newest filed record is for its newest approved head and every issue the record names and every sub-issue is closed, however each was closed.
+A pass with no such goal makes no GitHub call.
 
 ## Main push CI rollback
 

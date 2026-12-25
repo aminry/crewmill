@@ -10,6 +10,7 @@ import { isBuilderLabel } from '../claims.ts';
 import { BUNDLE_LABEL, issueParent, MAX_BUNDLE_MEMBERS } from '../bundles.ts';
 import { type Collector, type Observation } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
+import { GOAL_LABEL } from '../goal/records.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import type { Runner } from '../runner.ts';
 import {
@@ -211,6 +212,9 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       labels: [...labels].sort(),
       issue_parent: taskItem.parentId,
       bundle: bundle || null,
+      // A goal issue (goal mode): not a task, but close-tasks closes it once
+      // its filed tasks are closed.
+      goal: labels.includes(GOAL_LABEL) || null,
       bundle_total: bundle ? count(summary?.total) : null,
       bundle_closed: bundle ? count(summary?.completed) : null,
       bundle_g6: labels.includes(LABELS.needsG6) || null,
@@ -364,7 +368,12 @@ export function collectBacklog(
   for (const task of all) {
     const parent = task.parentId;
     const key = `issue:${task.id}`;
-    if (!holding.has(key) && parent && bundles.has(parent)) {
+    // A goal is seen outside the backlog (backlog false), so close-tasks
+    // knows it is open and its close is observed.
+    if (
+      !holding.has(key) &&
+      ((parent && bundles.has(parent)) || task.labels.includes(GOAL_LABEL))
+    ) {
       observations.push(facts(task));
       holding.add(key);
     }

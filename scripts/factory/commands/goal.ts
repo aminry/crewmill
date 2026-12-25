@@ -5,9 +5,11 @@ import { commandPaths, type Command } from '../command-registry.ts';
 const USAGE = [
   'crewmill goal "<outcome>" | --from <file>  open one goal issue (label goal) for an outcome and send it to the lead, who plans it in a design pull request; a goal already open for the same outcome is sent again, not opened twice',
   "crewmill goal check <owner/repo>#<pr> [--dry-run] | <plan.md>  check a design pull request's crewmill-tasks block at its head and post the Crewmill goal plan status there, with each error's line or the estimated cost from the median finished task; a file is checked locally and nothing is posted",
+  "crewmill goal approve <goal> [--design <pr>] [--dry-run]  approve the goal's design pull request at its current head, recorded on the goal issue: from the owner's shell it approves; from the lead's session it asks the owner on the dashboard, and records the approval once the owner answers with their passkey",
+  'crewmill goal file <goal> [--yes]  show the issues the approved design head files, and with --yes file one issue per task under the goal (labels, Depends on lines, a marker per task), so a second run files only what is missing',
 ];
 
-const VERBS = new Set(['check']);
+const GOAL_ID = /^#?([1-9]\d{0,6})$/;
 
 function usage() {
   process.stderr.write(USAGE.map((line) => `usage: ${line}\n`).join(''));
@@ -141,12 +143,140 @@ async function check(rest: string[]): Promise<number> {
   );
 }
 
+/** The caller's standing for approve and file, or null after saying why it has none. */
+async function actor(verb: 'approve' | 'file') {
+  const { readRoster } = await import('../product.ts');
+  const { goalActor } = await import('../goal/goal.ts');
+  const found = goalActor(process.env, readRoster()?.lead, verb);
+  if ('problem' in found) {
+    process.stderr.write(`crewmill goal ${verb}: ${found.problem}\n`);
+    return null;
+  }
+  return found.actor;
+}
+
+async function approve(rest: string[]): Promise<number> {
+  let goal: string | undefined;
+  let design: number | null = null;
+  let dryRun = false;
+  for (let at = 0; at < rest.length; at += 1) {
+    const word = rest[at]!;
+    if (word === '--dry-run' && !dryRun) dryRun = true;
+    else if (word === '--design' && design === null) {
+      const value = GOAL_ID.exec(rest[++at] ?? '');
+      if (!value) return usage();
+      design = Number(value[1]);
+    } else if (goal === undefined && GOAL_ID.test(word))
+      goal = GOAL_ID.exec(word)![1]!;
+    else return usage();
+  }
+  if (goal === undefined) return usage();
+  const paths = await commandPaths();
+  const caller = await actor('approve');
+  if (!caller) return 1;
+  const { PRODUCT_REPO } = await import('../project.ts');
+  const { realRunner } = await import('../runner.ts');
+  const { taskStore } = await import('../task-store/index.ts');
+  const { current } = await import('../state.ts');
+  const { approveGoal } = await import('../goal/approve.ts');
+  const { run: recordDecision } = await import('../task-main.ts');
+  const out = (line: string) => process.stdout.write(`${line}\n`);
+  const cost = await median();
+  return approveGoal(
+    {
+      run: realRunner,
+      store: taskStore(realRunner, { repo: PRODUCT_REPO }),
+      roles: await projectRoles(),
+      caller,
+      median: cost.median,
+      samples: cost.samples,
+      readAsk(slug) {
+        const ask = current(paths).subjects[`ask:${slug}`];
+        if (!ask) return undefined;
+        return {
+          state: ask.state as 'open' | 'resolved' | 'withdrawn',
+          ...(typeof ask.fields.answer === 'string'
+            ? { answer: ask.fields.answer }
+            : {}),
+          ...(typeof ask.fields.answered_via === 'string'
+            ? { via: ask.fields.answered_via }
+            : {}),
+        };
+      },
+      // The ask goes through crewmill-task decision, as the lead's own would.
+      openAsk: (ask) => ({
+        code: recordDecision(
+          [
+            'decision',
+            ask.slug,
+            '--question',
+            ask.question,
+            '--summary',
+            ask.summary,
+            ...ask.options.flatMap((option) => ['--option', option]),
+            '--for',
+            'owner',
+            ...ask.links.flatMap((link) => ['--link', link]),
+          ],
+          {
+            env: process.env,
+            out,
+            err: (line) => process.stderr.write(`${line}\n`),
+          },
+        ),
+      }),
+      dryRun,
+      out,
+    },
+    goal,
+    design,
+  );
+}
+
+async function file(rest: string[]): Promise<number> {
+  const yes = rest.includes('--yes');
+  const args = rest.filter((word) => word !== '--yes');
+  if (args.length !== 1 || rest.length - args.length > 1) return usage();
+  const id = GOAL_ID.exec(args[0]!)?.[1];
+  if (!id) return usage();
+  await commandPaths();
+  if (!(await actor('file'))) return 1;
+  const { PRODUCT_REPO, PROJECT_CONFIG, TASK_PROJECT } =
+    await import('../project.ts');
+  const { realRunner } = await import('../runner.ts');
+  const { taskStore } = await import('../task-store/index.ts');
+  const { fileGoal } = await import('../goal/file.ts');
+  const declared = PROJECT_CONFIG.product.labels;
+  return fileGoal(
+    {
+      run: realRunner,
+      store: taskStore(realRunner, { repo: PRODUCT_REPO }),
+      roles: await projectRoles(),
+      labels: {
+        role: declared.role,
+        size: declared.size,
+        wave: declared.wave,
+        epic: declared.epic,
+        startWaves: TASK_PROJECT.startWaves,
+        waveOrder: TASK_PROJECT.waveOrder ?? [],
+      },
+      yes,
+      out: (line) => process.stdout.write(`${line}\n`),
+    },
+    id,
+  );
+}
+
+/** The verbs; any other first word is a goal's outcome. */
+const VERBS = { check, approve, file };
+
 export default {
   names: ['goal'],
   usage: USAGE,
   async run(rest) {
     if (!rest.length) return usage();
-    if (VERBS.has(rest[0]!)) return check(rest.slice(1));
+    if (Object.hasOwn(VERBS, rest[0]!))
+      return VERBS[rest[0] as keyof typeof VERBS](rest.slice(1));
     return open(rest);
   },
 } satisfies Command;

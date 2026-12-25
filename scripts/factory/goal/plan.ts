@@ -61,6 +61,9 @@ export interface PlanCheck {
   block: { start: number; end: number } | null;
   /** The tasks, only when the block has no error. */
   tasks: PlanTask[];
+  /** The block's wave and epic without their label prefixes, only when it has no error and names them. */
+  wave?: string;
+  epic?: string;
   errors: PlanError[];
   /** Set when the plan is over MAX_PLAN and was not read: it may hold a block. */
   oversized?: true;
@@ -151,6 +154,8 @@ function where(path: readonly (string | number)[]): string {
 const PATTERN_MEANING: Record<string, string> = {
   key: 'a lowercase key: a letter, then letters, digits or hyphens, at most 40',
   role: 'a role name without its label prefix: a lowercase letter, then letters, digits or hyphens',
+  label:
+    'a label name without its prefix: a letter or digit, then letters, digits, dots, underscores or hyphens, at most 40',
   text: 'one line with text on it',
 };
 
@@ -167,7 +172,7 @@ function schemaMessage(error: ErrorObject): string {
     case 'additionalProperties':
       return path.length
         ? `${at} has an unknown field ${String(params.additionalProperty)} (the fields are ${FIELDS})`
-        : `the block has an unknown field ${String(params.additionalProperty)} (the fields are version and tasks)`;
+        : `the block has an unknown field ${String(params.additionalProperty)} (the fields are version, wave, epic and tasks)`;
     case 'enum':
       return `${at} must be one of ${(params.allowedValues as unknown[]).join(', ')}`;
     case 'const':
@@ -342,18 +347,27 @@ export function checkPlan(
   if (!valid || errors.length)
     return { block, tasks: [], errors: sorted(errors) };
 
-  const tasks = (value as { tasks: Omit<PlanTask, 'line'>[] }).tasks.map(
-    (task, index): PlanTask => ({
-      key: task.key,
-      title: task.title,
-      role: task.role,
-      acceptance: task.acceptance,
-      depends: task.depends ?? [],
-      size: task.size,
-      line: views[index]!.line,
-    }),
-  );
-  return { block, tasks, errors: [] };
+  const plan = value as {
+    wave?: string;
+    epic?: string;
+    tasks: Omit<PlanTask, 'line'>[];
+  };
+  const tasks = plan.tasks.map((task, index): PlanTask => ({
+    key: task.key,
+    title: task.title,
+    role: task.role,
+    acceptance: task.acceptance,
+    depends: task.depends ?? [],
+    size: task.size,
+    line: views[index]!.line,
+  }));
+  return {
+    block,
+    tasks,
+    errors: [],
+    ...(plan.wave !== undefined ? { wave: plan.wave } : {}),
+    ...(plan.epic !== undefined ? { epic: plan.epic } : {}),
+  };
 }
 
 interface TaskView {
