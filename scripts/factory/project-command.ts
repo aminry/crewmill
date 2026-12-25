@@ -305,7 +305,28 @@ export async function runCollectTick(
   registry: Registry,
   deps: ProjectDeps,
 ): Promise<number> {
-  const entries = enabledProjects(registry);
+  deps = { ...deps, seatsOf: readOnce(deps.seatsOf) };
+  // A project whose session team an earlier one has runs no phase, as in
+  // runForProjects: its runs would start in its environment, where no command
+  // checks again.
+  let refused = 0;
+  const entries = enabledProjects(registry).filter((entry) => {
+    const shared = sharedTeam(registry, entry, deps);
+    if (shared) {
+      deps.err(`[${entry.id}] ${sharedTeamRefusal(entry, shared)}`);
+      refused = 1;
+    }
+    return !shared;
+  });
+  return Math.max(refused, await collectProjects(registry, entries, deps));
+}
+
+/** The collect tick of the projects that may run. */
+async function collectProjects(
+  registry: Registry,
+  entries: ProjectEntry[],
+  deps: ProjectDeps,
+): Promise<number> {
   const env = { ...deps.env };
   delete env.FACTORY_COLLECT_ADMITTED;
   delete env.FACTORY_TICK_ACCOUNTING;

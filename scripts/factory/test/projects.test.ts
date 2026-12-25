@@ -650,6 +650,46 @@ describe('crewmill project', () => {
     expect(f.errors).not.toContain('[c] exited with status 0');
   });
 
+  test('collect runs no phase of a project whose session team an earlier project has', async () => {
+    const root = testTempDir('projects-collect-team-');
+    const f = fake(root);
+    for (const id of ['a', 'b', 'c']) {
+      await projectCommand(['add', id, `acme/${id}`], f.deps);
+      mkdirSync(join(root, 'projects', id), { recursive: true });
+    }
+    f.seats.a = { team: 'api', roles: ['a-1'] };
+    f.seats.b = { team: 'api', roles: ['b-1'] };
+    f.seats.c = { team: 'team-c', roles: ['c-1'] };
+    const scripts = join(root, 'app/scripts/factory');
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(scripts, 'tick-phase-v1.sh'), '');
+    const order: string[] = [];
+    f.deps.exec = async (command, env) => {
+      order.push(`${env.FACTORY_PROJECT_ID}:${command[2]}`);
+      return 0;
+    };
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(1);
+    expect(order).toEqual([
+      'a:prepare',
+      'c:prepare',
+      'a:work',
+      'c:work',
+      'a:finish',
+      'c:finish',
+    ]);
+    expect(f.errors).toContain(
+      '[b] crewmill project: b is not run: a, which comes first, has its session team "api"; set project.team in one of their project files',
+    );
+    // Without the phase script, the complete ticks leave it out as well.
+    unlinkSync(join(scripts, 'tick-phase-v1.sh'));
+    unlinkSync(join(root, 'collect-start'));
+    order.length = 0;
+    f.errors.length = 0;
+    expect(await projectCommand(['collect-tick'], f.deps)).toBe(1);
+    expect(order.map((run) => run.split(':')[0])).toEqual(['a', 'c']);
+    expect(f.errors.filter((line) => line.startsWith('[b]'))).toHaveLength(1);
+  });
+
   test('collect prepares and finishes in order, overlapping only two project work phases', async () => {
     const root = testTempDir('projects-collect-phases-');
     const f = fake(root);
