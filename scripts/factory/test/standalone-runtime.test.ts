@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
@@ -519,6 +519,235 @@ describe('the standalone runtime', () => {
     await running;
     expect(t.store.read(id).status).toBe('idle');
     expect(t.lines).toEqual([]);
+  });
+
+  test('the runtime reads from its lock whether a supervisor runs: held while one runs, not once it stops, its holder is gone or reused, or the lock names none', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const lock = join(t.home, 'sessions', '.supervisor.lock');
+    const none = {
+      alive: false,
+      detail: 'no process holds sessions/.supervisor.lock',
+    };
+    expect(runtime.supervisor!()).toEqual(none);
+    const controller = new AbortController();
+    const running = t
+      .supervisor()
+      .run({ intervalMs: 50, signal: controller.signal });
+    expect(runtime.supervisor!()).toEqual({
+      alive: true,
+      detail: `pid ${process.pid} holds sessions/.supervisor.lock`,
+    });
+    controller.abort();
+    await running;
+    expect(runtime.supervisor!()).toEqual(none);
+
+    // A supervisor killed while it held the lock leaves it behind: its pid is
+    // gone, or alive with another start time (another process took the pid).
+    const owner = (value: string) => {
+      rmSync(lock, { recursive: true, force: true });
+      mkdirSync(lock);
+      writeFileSync(join(lock, 'owner'), value);
+    };
+    const gone = spawnSync(process.execPath, ['-e', '']).pid;
+    owner(JSON.stringify({ pid: gone, start: 'Thu Dec 24 09:00:00 2026' }));
+    expect(runtime.supervisor!()).toEqual({
+      alive: false,
+      detail: `pid ${gone}, which took sessions/.supervisor.lock, no longer runs`,
+    });
+    owner(
+      JSON.stringify({ pid: process.pid, start: 'Thu Jan  1 00:00:00 1970' }),
+    );
+    expect(runtime.supervisor!().alive).toBe(false);
+    owner('not an owner');
+    expect(runtime.supervisor!()).toEqual({
+      alive: false,
+      detail:
+        'sessions/.supervisor.lock names no holder, so no supervisor can take it',
+    });
+  });
+
+  test('a supervisor that starts hands back the messages a stopped one claimed for a turn it never recorded', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    const runFor = async (done: () => boolean) => {
+      const controller = new AbortController();
+      const running = t
+        .supervisor()
+        .run({ intervalMs: 50, signal: controller.signal });
+      const deadline = Date.now() + 20_000;
+      while (!done() && Date.now() < deadline) await sleep(50);
+      controller.abort();
+      await running;
+      expect(done()).toBe(true);
+    };
+    // A supervisor stopped between taking the messages and naming the turn
+    // (startTurn's spawn): with nothing to give them back, the session lists
+    // as `running` and no turn would ever come.
+    t.store.claim(id, 1);
+    expect(t.store.inbox(id)).toEqual([]);
+    expect(runtime.list()).toMatchObject([{ id, status: 'running' }]);
+    await runFor(() => t.store.read(id).status === 'idle');
+    // The CLI never ran with them, so they go as they were, with no note.
+    expect(t.readCalls().map((call) => call.prompt)).toEqual(['hello']);
+    expect(t.store.read(id)).toMatchObject({
+      turns: 1,
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+    const turns = join(t.store.folder(id), 'turns');
+    expect(readdirSync(turns)).toEqual([
+      '1',
+      expect.stringMatching(/^1\.orphaned-\d+$/),
+    ]);
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+      'turn 1 took 1 message(s) and was never recorded, and no CLI runs for it: back in the inbox\n',
+    );
+
+    // One whose CLI wrote output may have seen them: they come back marked
+    // as redelivered, so the next turn says they may repeat.
+    t.store.enqueue(id, 'again', 'queue');
+    t.store.claim(id, 2);
+    writeFileSync(
+      join(t.store.turnPath(id, 2), 'output.jsonl'),
+      '{"type":"system","subtype":"init"}\n',
+    );
+    await runFor(() => t.store.read(id).turns === 2 && !t.store.read(id).turn);
+    expect(t.readCalls().map((call) => call.prompt)).toEqual([
+      'hello',
+      `${REDELIVERY_NOTE}\n\nagain`,
+    ]);
+    expect(t.store.read(id).lastTurn).toMatchObject({
+      n: 2,
+      outcome: 'completed',
+    });
+    expect(t.lines).toEqual([]);
+  });
+
+  test('a CLI still running for a turn no record names is adopted as that turn, so no second CLI starts beside it', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    // A supervisor spawned the turn's CLI (its own group, a file in the
+    // session folder on its command line) and stopped before recording it.
+    t.store.claim(id, 1);
+    const cli = spawn(
+      process.execPath,
+      [
+        '-e',
+        'setTimeout(() => {}, 60000)',
+        join(t.store.turnPath(id, 1), 'output.jsonl'),
+      ],
+      { detached: true, stdio: 'ignore' },
+    );
+    try {
+      const supervisor = t.supervisor();
+      await until(supervisor, () => !!t.store.read(id).turn);
+      expect(t.store.read(id)).toMatchObject({
+        turns: 1,
+        status: 'running',
+        turn: { n: 1, pid: cli.pid },
+      });
+      supervisor.tick();
+      expect(t.readCalls()).toEqual([]);
+      expect(t.store.inbox(id)).toEqual([]);
+      expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+        `turn 1 was never recorded, but its CLI still runs (pid ${cli.pid}): adopted as turn 1\n`,
+      );
+      // Once it ends with no result, it is a lost turn like any other: its
+      // messages come back once, and the next turn says they may repeat.
+      process.kill(cli.pid!, 'SIGKILL');
+      await until(
+        supervisor,
+        () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+      );
+      expect(t.store.read(id).lastTurn).toMatchObject({
+        n: 2,
+        outcome: 'completed',
+      });
+      expect(t.readCalls().map((call) => call.prompt)).toEqual([
+        `${REDELIVERY_NOTE}\n\nhello`,
+      ]);
+    } finally {
+      if (alive(cli.pid!)) process.kill(cli.pid!, 'SIGKILL');
+    }
+  });
+
+  test('a turn no record names stays unsettled, with no CLI started, while the process listing fails or names more than one process', () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    t.store.claim(id, 1);
+    let leaders: () => number[] = () => {
+      throw new Error('ps: fork failed');
+    };
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      command: () => join(t.root, 'bin', 'claude'),
+      say: (line) => t.lines.push(line),
+      groupLeaders: () => leaders(),
+    });
+    const unsettled = () => {
+      expect(t.store.read(id).turn).toBeUndefined();
+      expect(t.store.inbox(id)).toEqual([]);
+      expect(t.store.turnMessages(id, 1)).toHaveLength(1);
+      expect(t.readCalls()).toEqual([]);
+    };
+    supervisor.tick();
+    unsettled();
+    expect(t.lines).toEqual([`session ${id}: ps: fork failed`]);
+    leaders = () => [111, 222];
+    supervisor.tick();
+    unsettled();
+    expect(t.lines[1]).toBe(
+      `session ${id}: turn 1 was never recorded, and processes 111, 222 all name the session's folder, so none is adopted as its CLI`,
+    );
+    // Once the listing answers that none runs, the messages go back and run.
+    leaders = () => [];
+    supervisor.tick();
+    expect(t.store.read(id).turn).toBeDefined();
+  });
+
+  test('a turn whose record cannot be written after its CLI started is adopted at the next tick, and no second CLI starts', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW work',
+    }).id!;
+    const supervisor = t.supervisor();
+    // The write that names the turn fails once (its record lock was busy).
+    vi.spyOn(supervisor.store, 'update').mockImplementationOnce(() => {
+      throw new Error('the record lock is busy');
+    });
+    supervisor.tick();
+    expect(t.lines).toEqual([`session ${id}: the record lock is busy`]);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(t.store.inbox(id)).toEqual([]);
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls().map((call) => call.prompt)).toEqual(['SLOW work']);
+    expect(t.store.read(id)).toMatchObject({
+      turns: 1,
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1 was never recorded, but its CLI still runs \(pid \d+\): adopted as turn 1\n/,
+    );
   });
 
   test('a turn running while the supervisor restarts is picked up and ended by the next one', async () => {

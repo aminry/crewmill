@@ -20,6 +20,7 @@
 //   which needs a breaker to die and three waiters to race inside it.
 import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -98,6 +99,39 @@ function readOwner(path: string): Owner | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Who holds the lock at `path`, read without taking it: `free` when no lock
+ * is there, `unreadable` when one is there with no owner a waiter could read
+ * (no writer can take it until it goes), else its owner and whether it still
+ * runs, by the test a waiter calls a holder stale with: a pid that is gone,
+ * or alive with another start time. A start time ps cannot read counts as
+ * running, as a waiter waits for it.
+ */
+export type LockHolder =
+  | { state: 'free' }
+  | { state: 'unreadable' }
+  | { state: 'held' | 'stale'; owner: Owner };
+
+export function lockHolder(
+  path: string,
+  options: Pick<LockOptions, 'alive' | 'startOf'> = {},
+): LockHolder {
+  const alive = options.alive ?? processAlive;
+  const startOf = options.startOf ?? processStart;
+  const owner = readOwner(path);
+  if (!owner)
+    return existsSync(path) ? { state: 'unreadable' } : { state: 'free' };
+  if (!alive(owner.pid)) return { state: 'stale', owner };
+  const now = startOf(owner.pid);
+  return {
+    state:
+      now !== '' && owner.start !== '' && now !== owner.start
+        ? 'stale'
+        : 'held',
+    owner,
+  };
 }
 
 const same = (a: Owner | undefined, b: Owner | undefined) =>
