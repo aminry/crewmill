@@ -510,9 +510,7 @@ describe('pass lifecycle, stop file and fail-closed evidence', () => {
     );
     expect(calls).toEqual([]);
     expect(f.told).toEqual([]);
-    expect(existsSync(join(f.factoryHome, 'workspace-sweep.json'))).toBe(
-      false,
-    );
+    expect(existsSync(join(f.factoryHome, 'workspace-sweep.json'))).toBe(false);
   });
 
   test('refuses corrupt state file, invalid repo slug, and bad roots', () => {

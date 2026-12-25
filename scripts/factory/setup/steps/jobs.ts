@@ -543,13 +543,13 @@ export function createJobsStep(
 
     questions(detected, answers): Question[] {
       const { facts } = detected;
-      const allInstallablePresent = specsFor(facts.runtime).filter(
-        (spec) => spec.installer !== null,
-      ).every(
-        (spec) =>
-          hasExistingPlist(facts.jobs[spec.id]) ||
-          facts.jobs[spec.id].agents.some((agent) => agent.loaded),
-      );
+      const allInstallablePresent = specsFor(facts.runtime)
+        .filter((spec) => spec.installer !== null)
+        .every(
+          (spec) =>
+            hasExistingPlist(facts.jobs[spec.id]) ||
+            facts.jobs[spec.id].agents.some((agent) => agent.loaded),
+        );
       if (
         (!facts.appPresent || allInstallablePresent) &&
         !Object.hasOwn(answers, 'jobs')
