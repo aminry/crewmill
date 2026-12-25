@@ -20,6 +20,7 @@ import { verdicts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { issueDecisions } from './issue-decisions.ts';
 import type { Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import {
   readOwnerMarkers,
   readOwnerPull,
@@ -1041,7 +1042,7 @@ export function dryClearablePulls(
       continue;
     if (
       pr.repo === PRODUCT.repo &&
-      pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix)
+      productQueueEngine().isDraft({ branch: pr.branch })
     )
       continue;
     if (
@@ -1132,7 +1133,7 @@ export function clearArchivedOwnerPulls(
         pr.repo !== PRODUCT.repo &&
         pr.base !== FACTORY.base) ||
       (pr.repo === PRODUCT.repo &&
-        pr.branch.startsWith(PRODUCT.mergeQueue.branchPrefix))
+        productQueueEngine().isDraft({ branch: pr.branch }))
     )
       continue;
     if (skipIssues?.size) {
@@ -1183,7 +1184,7 @@ export function clearArchivedOwnerPulls(
             pr.repo !== PRODUCT.repo &&
             freshPull.base?.ref !== FACTORY.base) ||
           (pr.repo === PRODUCT.repo &&
-            freshPull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix)) ||
+            productQueueEngine().isDraft({ branch: freshPull.head.ref })) ||
           !Array.isArray(freshPull.labels) ||
           typeof freshPull.body !== 'string'
         )
