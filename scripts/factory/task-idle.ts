@@ -22,6 +22,7 @@ import { issueDecisions } from './issue-decisions.ts';
 import { LockBusyError } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import {
   readOwnerMarkers,
   readOwnerPull,
@@ -141,28 +142,14 @@ type Message = {
 };
 
 /** Paseo reports messages in chronological order. Its own wake is identifiable by its full text. */
-export function recentMessages(run: Runner, session: string): Message[] | null {
-  const answer = run('paseo', [
-    'logs',
-    session,
-    '--tail',
-    '20',
-    '--filter',
-    'text',
-    '--json',
-  ]);
-  if (answer.code !== 0) return null;
+export function recentMessages(
+  run: Runner,
+  session: string,
+  runtime?: AgentRuntime,
+): Message[] | null {
   try {
-    const read = JSON.parse(answer.stdout);
-    if (read?.agentId !== session || !Array.isArray(read.items)) return null;
-    return read.items.flatMap(
-      (item: { messageId?: unknown; text?: unknown; type?: unknown }) =>
-        (item?.type === 'user_message' || item?.type === 'assistant_message') &&
-        typeof item.messageId === 'string' &&
-        typeof item.text === 'string'
-          ? [{ id: item.messageId, type: item.type, text: item.text }]
-          : [],
-    );
+    return runtimeFor(run, { runtime }).logs(session, 20, { filter: 'text' })
+      .messages;
   } catch {
     return null;
   }

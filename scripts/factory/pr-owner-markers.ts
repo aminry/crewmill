@@ -4,6 +4,7 @@ import {
   OWNER_MARKER_NAMES,
 } from './project.ts';
 import { UUID } from './review-request.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 
 const markerPrefix = (kind: keyof typeof OWNER_MARKER_NAMES) =>
@@ -186,14 +187,17 @@ interface Session {
 }
 
 /** Include archived sessions so an unfamiliar UUID can be distinguished from an archived one. */
-export function ownerSessions(run: Runner): Session[] | null {
-  const answer = run('paseo', ['ls', '--global', '--all', '--json'], {
-    timeoutMs: 5_000,
-  });
-  if (answer.code !== 0) return null;
+export function ownerSessions(
+  run: Runner,
+  runtime?: AgentRuntime,
+): Session[] | null {
   let parsed: Session[];
   try {
-    parsed = JSON.parse(answer.stdout);
+    parsed = runtimeFor(run, { runtime }).list({
+      global: true,
+      includeArchived: true,
+      timeoutMs: 5_000,
+    }) as Session[];
   } catch {
     return null;
   }

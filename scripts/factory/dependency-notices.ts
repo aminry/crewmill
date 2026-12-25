@@ -1,10 +1,11 @@
 import { rateProblem } from './collectors/github.ts';
 import { liveClaim } from './claims.ts';
 import { clearWait, dependencyWait, storedWait } from './dependency-ref.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
 import { FACTORY, PRODUCT_REPO, ROLE_LABEL, PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
-import { json, type Runner } from './runner.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import type { Runner } from './runner.ts';
 import {
   commandRole,
   recipientProblem,
@@ -147,6 +148,7 @@ function completion(run: Runner, ref: Ref): Completion | undefined {
 interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   roster: () => Roster | null;
   env: NodeJS.ProcessEnv;
   out: (line: string) => void;
@@ -216,11 +218,12 @@ function recipient(
   const role = commandRole(wait.role);
   const id = role && deps.roster()?.[role];
   if (!id || !SESSION.test(id)) return;
-  const listed = json<ListedSession[]>(run, 'paseo', [
-    'ls',
-    '--json',
-    '--background',
-  ]);
+  const runtime = runtimeFor(run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths, deps.env),
+    env: deps.env,
+  });
+  const listed = runtime.list() as ListedSession[];
   if (!Array.isArray(listed)) return;
   const session = listed.find((agent) => agent?.id === id);
   if (
@@ -237,7 +240,7 @@ function recipient(
         !hasParent(agent.labels),
     ) ||
     recipientProblem(listed, id, role, (unloaded) =>
-      reloadProblem(run, unloaded),
+      reloadProblem(run, unloaded, runtime),
     )
   )
     return;

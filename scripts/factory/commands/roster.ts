@@ -10,12 +10,13 @@ export default {
   async run(rest) {
     const { rosterRole } = await import('../collectors/roster.ts');
     const { withLock } = await import('../lock.ts');
-    const { json, realRunner } = await import('../runner.ts');
+    const { sharedRoot } = await import('../log.ts');
+    const { realRunner } = await import('../runner.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { KEY, run: roster } = await import('../roster.ts');
     const { rosterLockPath, rosterPath } = await import('../seat-state.ts');
     const { current } = await import('../state.ts');
-    const { LISTING, projectScope, scopedRunner } =
-      await import('../session-listing.ts');
+    const { projectScope } = await import('../session-listing.ts');
 
     const paths = await commandPaths();
     if (rest.length > 1 || (rest[0] && rest[0] !== '--write')) {
@@ -24,11 +25,10 @@ export default {
     }
     return withLock(rosterLockPath(paths.root), () => {
       // A session Paseo created late counts as listed too (session-listing.ts).
-      const agents = json<PaseoAgent[]>(
-        scopedRunner(realRunner, projectScope()),
-        'paseo',
-        [...LISTING],
-      );
+      const agents = runtimeFor(realRunner, {
+        root: sharedRoot(paths),
+        env: process.env,
+      }).list({ lateStarts: projectScope() }) as PaseoAgent[];
       const folded = current(paths);
       const observed = Object.fromEntries(
         Object.values(KEY).flatMap((role) => {

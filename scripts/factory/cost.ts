@@ -27,7 +27,13 @@ import {
 import { join } from 'node:path';
 import { agentRecords, type ContextDirs } from './context.ts';
 import type { FactoryState } from './fold.ts';
-import type { Paths } from './log.ts';
+import { sharedRoot, type Paths } from './log.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+  type SessionDetail,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { withLock } from './lock.ts';
 import {
@@ -79,6 +85,7 @@ export interface Snapshot extends TokenReading {
 export interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   /** Where Paseo's agent records and Claude Code's transcripts are. */
   dirs: ContextDirs;
@@ -99,9 +106,22 @@ interface ListedAgent {
 /** One snapshot of every session of the project's team, appended. Returns it. */
 export function takeSnapshot(deps: Deps): Snapshot {
   const { team } = deps.project ?? PROJECT;
-  const listed = JSON.parse(
-    deps.run('paseo', ['ls', '--json', '--background']).stdout || '[]',
-  ) as ListedAgent[];
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
+  let listed: ListedAgent[];
+  try {
+    listed = runtime.list() as ListedAgent[];
+  } catch (error) {
+    if (
+      error instanceof RuntimeError &&
+      error.code === 0 &&
+      error.stdout === ''
+    )
+      listed = [];
+    else throw error;
+  }
   const agents: Snapshot['agents'] = {};
   // A closed session is read once more (its final cost may have landed after
   // the last reading) and then no more: its cost no longer moves.
@@ -112,22 +132,27 @@ export function takeSnapshot(deps: Deps): Snapshot {
       if (agent.closed) finished.add(id);
   for (const agent of listed) {
     if (agent.labels?.team !== team || finished.has(agent.id)) continue;
-    const inspected = JSON.parse(
-      deps.run('paseo', ['inspect', agent.id, '--json']).stdout || '{}',
-    ) as {
-      Model?: string;
-      CreatedAt?: string;
-      LastUsage?: { CostUsd?: number };
-    };
-    const cost = inspected.LastUsage?.CostUsd;
+    let inspected: SessionDetail;
+    try {
+      inspected = runtime.inspect(agent.id);
+    } catch (error) {
+      if (
+        error instanceof RuntimeError &&
+        error.code === 0 &&
+        error.stdout === ''
+      )
+        inspected = {};
+      else throw error;
+    }
+    const cost = inspected.cost;
     // A session that is running reports 0 for its usage: not a measure.
     if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0)
       continue;
     agents[agent.id] = {
       role: agent.labels?.role ?? 'unlabelled',
-      model: inspected.Model ?? 'unknown',
+      model: inspected.model ?? 'unknown',
       cost,
-      created: inspected.CreatedAt ?? '',
+      created: inspected.createdAt ?? '',
       ...(agent.status === 'closed' ? { closed: true } : {}),
     };
   }

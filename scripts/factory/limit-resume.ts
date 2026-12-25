@@ -20,6 +20,11 @@ import {
   ANTIGRAVITY_GEMINI,
 } from './capacity.ts';
 import { defaultContextDirs } from './context.ts';
+import {
+  RuntimeError,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { isRetiredRole } from './schema.ts';
 
@@ -384,6 +389,7 @@ function readJson<T>(read: () => string, otherwise: T): T {
  */
 export function resumeLimited(deps: {
   run: Runner;
+  runtime?: AgentRuntime;
   now: Date;
   /** The factory home. */
   root: string;
@@ -392,9 +398,19 @@ export function resumeLimited(deps: {
   out: (line: string) => void;
 }): void {
   if (existsSync(join(deps.root, 'limit-resume.off'))) return;
-  const listed = deps.run('paseo', ['ls', '--json', '--background']);
-  if (listed.code !== 0) return;
-  const sessions = readJson<Session[]>(() => listed.stdout, []);
+  const runtime = runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: deps.env.FACTORY_INSTALLATION_HOME || deps.root,
+    env: deps.env,
+  });
+  let sessions: Session[];
+  try {
+    sessions = runtime.list() as Session[];
+  } catch (error) {
+    if (error instanceof RuntimeError && error.reason === 'command-failed')
+      return;
+    sessions = [];
+  }
   const team = sessions.filter(
     (one) =>
       one.labels?.team === PROJECT.team &&

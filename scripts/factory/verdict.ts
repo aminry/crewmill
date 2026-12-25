@@ -19,6 +19,7 @@ import {
   rewordAdvice,
   type PublicTextGuard,
 } from './public-text.ts';
+import type { AgentRuntime } from './runtime/index.ts';
 import { json, type Runner } from './runner.ts';
 import { ownerReadable } from './pr-owner-markers.ts';
 import { BUILDER_ROLES, sendToRole } from './send.ts';
@@ -695,7 +696,9 @@ function otherGateText(other: ReviewRequest, approval: boolean): string {
  * coming, or it posted one and a later step failed, so no notice was sent.
  */
 export function lostReviewNotice(
-  deps: Pick<Deps, 'run' | 'roster' | 'env' | 'out'>,
+  deps: Pick<Deps, 'run' | 'roster' | 'env' | 'out'> & {
+    runtime?: AgentRuntime;
+  },
   review: ReviewRequest,
 ): void {
   // A proof plan gets no review of its own any more, so there is nothing to

@@ -136,12 +136,8 @@ import {
 } from './session-caps.ts';
 export { projectCapsOf, type ProjectCaps };
 import { lostReviewNotice } from './verdict.ts';
-import {
-  fullPath,
-  LISTING,
-  scopedListing,
-  underRoots,
-} from './session-listing.ts';
+import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import { fullPath, underRoots } from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { readRoster, type Roster } from './product.ts';
 import { assignRoster, KEY, modelText, ROW } from './roster.ts';
@@ -433,6 +429,7 @@ export interface Inspected {
 export interface Deps {
   paths: Paths;
   run: Runner;
+  runtime?: AgentRuntime;
   now: () => Date;
   mode: 'off' | 'dry' | 'on';
   /** True when `mode` came from the default (`FACTORY_RECYCLE` unset), not from the installation. */
@@ -1139,6 +1136,7 @@ function tellFaults(
     const sent = sendToRole(
       {
         run: deps.run,
+        runtime: runtimeOf(deps),
         roster: { ...roster, [ROLE_NAMES[role]!]: agent.id },
         env: process.env,
         out: deps.out,
@@ -1428,7 +1426,7 @@ function transferReplacedOwner(
     let recipient = currentSuccessor();
     if (!recipient) {
       if (!claim) {
-        const listed = listedSessions(deps.run);
+        const listed = listedSessions(deps.run, undefined, runtimeOf(deps));
         if (listed && !listed.some(({ id }) => chain.has(id))) {
           deps.out(`${prefix} stopped: no replacement session is listed`);
           return true;
@@ -1815,33 +1813,34 @@ function noteContext(
   return over;
 }
 
+const runtimeOf = (deps: Deps) =>
+  runtimeFor(deps.run, {
+    runtime: deps.runtime,
+    root: sharedRoot(deps.paths),
+  });
+
 /** One `paseo project ls --json`, or null when the command failed or did not answer with a list. */
 function listProjects(deps: Deps): { projectId?: unknown }[] | null {
-  const listing = deps.run('paseo', ['project', 'ls', '--json']);
-  if (listing.code !== 0) return null;
+  const runtime = runtimeOf(deps);
   try {
-    const body = JSON.parse(listing.stdout) as unknown;
-    return Array.isArray(body) ? (body as { projectId?: unknown }[]) : null;
+    return runtime.projects();
   } catch {
     return null;
   }
 }
 
-/** One `paseo ls`, or null when the command failed or did not answer with a list. Each caller spells its listing, so the background-agents audit sees it. */
-function listSessions(deps: Deps, args: string[]): PaseoAgent[] | null {
+/** One `paseo ls`, or null when the command failed or did not answer with a list. */
+function listSessions(deps: Deps): PaseoAgent[] | null {
   // The plain listing also takes this team's sessions in the installation's
   // worktrees that only the global one shows (session-listing.ts).
-  const listing =
-    args.join(' ') === LISTING.join(' ')
-      ? scopedListing(deps.run, {
-          team: TEAM,
-          roots: deps.listingRoots ?? deps.roots,
-        })
-      : deps.run('paseo', args);
-  if (listing.code !== 0) return null;
+  const runtime = runtimeOf(deps);
   try {
-    const body = JSON.parse(listing.stdout) as unknown;
-    return Array.isArray(body) ? (body as PaseoAgent[]) : null;
+    return runtime.list({
+      lateStarts: {
+        team: TEAM,
+        roots: deps.listingRoots ?? deps.roots,
+      },
+    }) as PaseoAgent[];
   } catch {
     return null;
   }
@@ -1849,17 +1848,45 @@ function listSessions(deps: Deps, args: string[]): PaseoAgent[] | null {
 
 /** What `paseo inspect` says of one session, or null when it failed or answered without the facts the job judges by. */
 function inspect(deps: Deps, id: string): Inspected | null {
-  const answer = deps.run('paseo', ['inspect', id, '--json']);
-  if (answer.code !== 0) return null;
+  const runtime = runtimeOf(deps);
   try {
-    const body = JSON.parse(answer.stdout) as Inspected;
-    return typeof body.Archived === 'boolean' &&
-      typeof body.Cwd === 'string' &&
-      body.Cwd !== '' &&
-      Number.isFinite(Date.parse(body.CreatedAt)) &&
-      Number.isFinite(Date.parse(body.UpdatedAt))
-      ? body
-      : null;
+    const detail = runtime.inspect(id);
+    if (
+      typeof detail.archived !== 'boolean' ||
+      typeof detail.cwd !== 'string' ||
+      detail.cwd === '' ||
+      typeof detail.createdAt !== 'string' ||
+      !Number.isFinite(Date.parse(detail.createdAt)) ||
+      typeof detail.updatedAt !== 'string' ||
+      !Number.isFinite(Date.parse(detail.updatedAt))
+    )
+      return null;
+    return {
+      Id: detail.id ?? '',
+      Name: detail.name ?? '',
+      Mode: detail.mode ?? '',
+      Model: detail.model ?? '',
+      ...(detail.thinking !== undefined ? { Thinking: detail.thinking } : {}),
+      Cwd: detail.cwd,
+      Archived: detail.archived,
+      CreatedAt: detail.createdAt,
+      UpdatedAt: detail.updatedAt,
+      ...(detail.cost !== undefined ||
+      detail.cachedTokens !== undefined ||
+      detail.contextWindowUsedTokens !== undefined
+        ? {
+            LastUsage: {
+              ...(detail.cachedTokens !== undefined
+                ? { CachedTokens: detail.cachedTokens }
+                : {}),
+              ...(detail.contextWindowUsedTokens !== undefined
+                ? { ContextWindowUsedTokens: detail.contextWindowUsedTokens }
+                : {}),
+              ...(detail.cost !== undefined ? { CostUsd: detail.cost } : {}),
+            },
+          }
+        : {}),
+    };
   } catch {
     return null;
   }
@@ -2290,7 +2317,7 @@ function settlePendingArchives(
       continue;
     }
     if (one.kind === 'workspace') {
-      listed ??= listSessions(deps, [...LISTING]);
+      listed ??= listSessions(deps);
       if (!listed) {
         wait(one, 'the session list could not be read');
         continue;
@@ -2484,7 +2511,7 @@ function startSession(
   const late = liveLateStarts(deps).find((one) => one.role === role);
   if (late) {
     deps.lateLooked?.add(role);
-    const listed = listSessions(deps, [...LISTING]);
+    const listed = listSessions(deps);
     const found = listed ? lateSession(late, listed) : undefined;
     if (found) {
       const args = argsFor(found.workspaceId!, scratchRoot);
@@ -2638,10 +2665,7 @@ function startSession(
     }
   }
   if (!created) {
-    const fresh =
-      created === false
-        ? listSessions(deps, ['ls', '--json', '--background'])
-        : null;
+    const fresh = created === false ? listSessions(deps) : null;
     if (attempted && !launchedNothing(fresh, workspace, role)) {
       deps.out(
         `FAILED: ${role}: launch unconfirmed; keeping workspace ${workspace} for the next listing`,
@@ -2785,7 +2809,7 @@ function forgetLateStart(
   deps: Deps,
   role: string,
   keep?: string,
-  listed: PaseoAgent[] | null = listSessions(deps, [...LISTING]),
+  listed: PaseoAgent[] | null = listSessions(deps),
 ) {
   const list = readLateStarts(deps);
   const ended = list.filter((one) => one.role === role);
@@ -2841,7 +2865,7 @@ function forgetLateStart(
 function endLateStarts(deps: Deps, stopped: ReadonlySet<string>) {
   const records = readLateStarts(deps);
   if (!records.length) return;
-  const listed = listSessions(deps, [...LISTING]);
+  const listed = listSessions(deps);
   const now = deps.now().getTime();
   for (const one of records) {
     const expired = now - Date.parse(one.at) >= LATE_START_RECORD_MS;
@@ -3006,20 +3030,13 @@ export function staleWorkspace(
 
 /** Each workspace's folder from `paseo workspace ls --json`, or null when it cannot be read. */
 function workspaceFolders(deps: Deps): Map<string, string> | null {
-  const listing = deps.run('paseo', [
-    'workspace',
-    'ls',
-    '--background',
-    '--json',
-  ]);
-  if (listing.code !== 0) return null;
+  const runtime = runtimeOf(deps);
   try {
-    const body = JSON.parse(listing.stdout) as unknown;
-    if (!Array.isArray(body)) return null;
+    const body = runtime.workspace.list();
     return new Map(
-      body.flatMap((one: { workspaceId?: unknown; cwd?: unknown }) =>
-        typeof one?.workspaceId === 'string' && typeof one.cwd === 'string'
-          ? [[one.workspaceId, one.cwd] as [string, string]]
+      body.flatMap((one) =>
+        typeof one.id === 'string' && typeof one.cwd === 'string'
+          ? [[one.id, one.cwd] as [string, string]]
           : [],
       ),
     );
@@ -3228,7 +3245,13 @@ function flushTaskDigest(
     return;
   }
   const sent = sendToRole(
-    { run: deps.run, roster, env: process.env, out: deps.out },
+    {
+      run: deps.run,
+      runtime: runtimeOf(deps),
+      roster,
+      env: process.env,
+      out: deps.out,
+    },
     TASK_PROJECT.desk,
     text,
   );
@@ -3274,7 +3297,13 @@ function tellCost(
     return;
   }
   const sent = sendToRole(
-    { run: deps.run, roster, env: process.env, out: deps.out },
+    {
+      run: deps.run,
+      runtime: runtimeOf(deps),
+      roster,
+      env: process.env,
+      out: deps.out,
+    },
     desk,
     note,
   );
@@ -3382,6 +3411,7 @@ function checkInWithTask(
   const sent = sendToRole(
     {
       run: deps.run,
+      runtime: runtimeOf(deps),
       env: process.env,
       out: deps.out,
       skipUnloaded: true,
@@ -3490,7 +3520,7 @@ function idleAction(
   }
   if (dependencyWait(state.subjects[`issue:${issue}`])) return;
   const wake = `Your claim on issue #${issue} is idle. Finish it, hand it back with crewmill-task release ${issue} (post the question and add the blocked label first if waiting on a decision), or record what you are waiting for in your handover.`;
-  const messages = recentMessages(deps.run, agent.id);
+  const messages = recentMessages(deps.run, agent.id, runtimeOf(deps));
   if (!messages) return;
   const dependencies = taskDependencies(handover, messages).filter(
     (key) => key !== `issue:${issue}`,
@@ -3827,6 +3857,7 @@ function tellDeskOfBackstops(
         const sent = sendToRole(
           {
             run: deps.run,
+            runtime: runtimeOf(deps),
             env: process.env,
             out: deps.out,
             skipUnloaded: true,
@@ -3890,7 +3921,13 @@ function tellDeskOfBackstops(
       continue;
     }
     const sent = sendToRole(
-      { run: deps.run, roster, env: process.env, out: deps.out },
+      {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        roster,
+        env: process.env,
+        out: deps.out,
+      },
       TASK_PROJECT.desk,
       message,
     );
@@ -4191,7 +4228,7 @@ function reconcileTaskSession(
   if (work === 'unread') return stays('the process list could not be read');
   if (work) return stays(`${work.what} of its own is alive (pid ${work.pid})`);
   // The list again, now: a message since the first read may have woken it.
-  const fresh = listSessions(deps, ['ls', '--json', '--background']);
+  const fresh = listSessions(deps);
   if (!fresh) {
     deps.out(
       `DOUBT: ${slot}: the session list could not be read again: ${short} is left alone`,
@@ -4845,6 +4882,7 @@ function stopOverdueTasks(
         sendToRole(
           {
             run: deps.run,
+            runtime: runtimeOf(deps),
             env: process.env,
             out: deps.out,
             skipUnloaded: true,
@@ -5047,6 +5085,7 @@ function stopOverdueTasks(
     const sent = sendToRole(
       {
         run: deps.run,
+        runtime: runtimeOf(deps),
         roster,
         env: process.env,
         out: deps.out,
@@ -5355,7 +5394,7 @@ function openResumeWorkspace(
     return null;
   }
   // A worktree another live session works in is not shared: try again later.
-  const fresh = listSessions(deps, ['ls', '--json', '--background']);
+  const fresh = listSessions(deps);
   const occupied = fresh
     ? spawnRefusal(fresh, slot, cwd, null, fullPath, false)
     : 'the session list could not be read';
@@ -5858,7 +5897,7 @@ function runTasks(
   ):
     | { ok: true; fresh: PaseoAgent[] }
     | { ok: false; kind: 'deferred' | 'refused' } => {
-    const fresh = listSessions(deps, ['ls', '--json', '--background']);
+    const fresh = listSessions(deps);
     if (!fresh) {
       deps.out(`REFUSED: ${slot}: the session list could not be read`);
       return { ok: false, kind: 'refused' };
@@ -6429,15 +6468,17 @@ function askRow(
   if (!row.test(readFileSync(rosterPath(deps.paths.root), 'utf8')))
     return false;
   const role = STANDING[label].role;
+  const runtime = runtimeOf(deps);
   return (
     sendToRole(
       {
         run: deps.run,
+        runtime,
         roster,
         env: process.env,
         out: deps.out,
         deskContext: (id) =>
-          decisionsSinceTurn(deps.run, id, () => current(deps.paths)),
+          decisionsSinceTurn(deps.run, id, () => current(deps.paths), runtime),
       },
       'lead',
       `ROSTER: Review the ${role} successor (${modelText(provider)}), then run crewmill seat assign ${role} ${next}. The roster still names ${old}.`,
@@ -6492,7 +6533,7 @@ function remindRows(
 function discover(
   deps: Deps,
 ): { listed: PaseoAgent[]; roster: Roster; unread: Set<string> } | string {
-  const listed = listSessions(deps, ['ls', '--json', '--background']);
+  const listed = listSessions(deps);
   if (!listed) return 'the session list could not be read';
   if (
     !listed.some((one) => one.labels?.team === TEAM && one.status !== 'closed')
@@ -6812,7 +6853,7 @@ function recycleDesk(
   deps.lateLooked?.add(role);
   if (deps.mode === 'dry') return 'dry';
 
-  const listing = () => listSessions(deps, ['ls', '--json', '--background']);
+  const listing = () => listSessions(deps);
   // Keep roster assignment serialized with manual changes. Once assigned, the
   // successor can receive notices before its predecessor is archived.
   return withLock(rosterLockPath(deps.paths.root), () => {
@@ -7136,7 +7177,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   const now = deps.now();
   const tellLead = (message: string) =>
     sendToRole(
-      { run: deps.run, roster, env: process.env, out: deps.out },
+      {
+        run: deps.run,
+        runtime: runtimeOf(deps),
+        roster,
+        env: process.env,
+        out: deps.out,
+      },
       'lead',
       message,
     ).code === 0;
@@ -7197,7 +7244,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       state,
       lost: (review) =>
         lostReviewNotice(
-          { run: deps.run, roster, env: process.env, out: deps.out },
+          {
+            run: deps.run,
+            runtime: runtimeOf(deps),
+            roster,
+            env: process.env,
+            out: deps.out,
+          },
           review,
         ),
     });
@@ -7473,7 +7526,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           pending.updatedAt !== inspected.UpdatedAt &&
           pending.lastAssistantId !== undefined
         ) {
-          const afterMessages = recentMessages(deps.run, agent.id);
+          const afterMessages = recentMessages(
+            deps.run,
+            agent.id,
+            runtimeOf(deps),
+          );
           const latestAssistant = afterMessages
             ?.filter((item) => item.type === 'assistant_message')
             .at(-1)?.id;
@@ -7644,7 +7701,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
 
             if (dependencyWait(claim)) continue;
             const handover = currentHandover(deps.program, role, 0);
-            const messages = recentMessages(deps.run, agent.id);
+            const messages = recentMessages(
+              deps.run,
+              agent.id,
+              runtimeOf(deps),
+            );
             if (
               !messages ||
               taskDependencies(handover, messages).some(
@@ -7717,7 +7778,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         results.push('refused');
         continue;
       }
-      const freshWake = listSessions(deps, ['ls', '--json', '--background']);
+      const freshWake = listSessions(deps);
       if (!freshWake) {
         deps.out(`REFUSED: ${role}: the session list could not be read`);
         continue;
@@ -7799,7 +7860,11 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         message.trim() !== '' &&
         !message.startsWith('-')
       ) {
-        const beforeMessages = recentMessages(deps.run, agent.id);
+        const beforeMessages = recentMessages(
+          deps.run,
+          agent.id,
+          runtimeOf(deps),
+        );
         const lastAssistantId = beforeMessages
           ? (beforeMessages
               .filter((item) => item.type === 'assistant_message')
@@ -7916,7 +7981,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     // Read the list again, now: a session started since the first read counts,
     // but not one a refused launch of the role made late: that one is the
     // replacement startSession takes.
-    const fresh = listSessions(deps, ['ls', '--json', '--background']);
+    const fresh = listSessions(deps);
     const late = fresh ? lateSessionIds(deps, fresh) : new Set<string>();
     const duplicate = fresh
       ? spawnRefusal(
