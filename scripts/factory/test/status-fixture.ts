@@ -65,6 +65,8 @@ export function world(): FactoryState {
       'open',
       { title: 'An expired claim' },
       {
+        // A builder claimed it, so it carries a builder role label.
+        task_role: 'backend',
         claimed_by: 'backend-b:86e357b4',
         claim_until: '2026-12-02T06:32:08Z',
       },

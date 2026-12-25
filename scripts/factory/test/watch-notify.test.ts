@@ -299,6 +299,7 @@ test('only the kinds in the table are ever sent', () => {
     'train-red-unclassified': 'log',
     'rm-recycle-due': 'log',
     'ask-open': 'lead',
+    'issue-never-starts': 'lead',
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
     'review-waiting': 'reviewer',
@@ -1652,6 +1653,39 @@ test('an issue no builder can start goes to the lead once for each issue and lab
   expect(
     t.send(['ACTION issue-no-seat issue:4092 no-seat alpha-site'], 24 * 60 + 8),
   ).toEqual(['ACTION issue-no-seat issue:4092 no-seat alpha-site']);
+  expect(t.sends).toHaveLength(3);
+});
+
+test('an issue dispatch never starts goes to the lead once for each issue and cause, with what to decide', () => {
+  const t = setup();
+  const line = 'ACTION issue-never-starts issue:4110 no-role 0';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      expect.stringContaining(
+        'WATCH: ACTION issue-never-starts issue:4110 no-role 0 | dispatch never starts it: add a builder role label or close it',
+      ),
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Still there later, or gone and back: not sent again.
+  expect(t.send([line], 2)).toEqual([]);
+  expect(t.send([], 24 * 60)).toEqual([]);
+  expect(t.send([line], 24 * 60 + 2)).toEqual([]);
+  // Another cause of the same issue, or another issue, is news.
+  expect(
+    t.send(['ACTION issue-never-starts issue:4110 done 0'], 24 * 60 + 4),
+  ).toEqual(['ACTION issue-never-starts issue:4110 done 0']);
+  expect(t.sends[1]![2]).toContain(
+    'dispatch never starts it: close it, or file what is still to do as a new issue',
+  );
+  expect(
+    t.send(['ACTION issue-never-starts issue:4111 no-role 0'], 24 * 60 + 6),
+  ).toEqual(['ACTION issue-never-starts issue:4111 no-role 0']);
   expect(t.sends).toHaveLength(3);
 });
 
