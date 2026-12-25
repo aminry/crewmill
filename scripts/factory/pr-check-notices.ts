@@ -760,20 +760,27 @@ function checksInPlace(config: Repository): NamedCheck[] | null {
     return null;
   return FACTORY.requiredChecks.map(({ name, app }) => ({
     name,
-    appId: app.id,
+    app: { id: app.id, slug: app.slug },
   }));
 }
 
 /**
  * The checks the project requires to land (`product.queueChecks`), read in
- * place of a Draft workflow the project's repository does not have.
+ * place of a Draft workflow the project's repository does not have, and the
+ * checks its check request starts: under a request, a green is the head's
+ * only once the requested checks ran and passed on it, as on the Draft
+ * workflow.
  */
-function queueChecks(): NamedCheck[] {
+function queueChecks(requested?: Requested): NamedCheck[] {
   if (!PRODUCT.queueChecks.length)
     throw new Error(
       `${PRODUCT.repo} has no ${draftWorkflow} workflow and product.queueChecks names no check to read in its place`,
     );
-  return PRODUCT.queueChecks.map((name) => ({ name }));
+  const asked = new Set(requested?.checks);
+  return [...new Set([...PRODUCT.queueChecks, ...asked])].map((name) => ({
+    name,
+    ...(asked.has(name) ? { requested: true } : {}),
+  }));
 }
 
 const notFound = (error: unknown) =>
@@ -790,14 +797,21 @@ function headRuns(
   pull: { number: number; headRefOid: string; headRefName: string },
   sharedBranch: boolean,
   inPlace: NamedCheck[] | null,
-  dispatched?: boolean,
+  requested?: Requested,
 ):
   | { runs: ReturnType<typeof pullWorkflowRuns>; checks?: undefined }
   | { runs?: undefined; checks: NamedCheck[] } {
   if (inPlace) return { checks: inPlace };
   try {
     return {
-      runs: pullWorkflowRuns(api, config, pull, sharedBranch, 10, dispatched),
+      runs: pullWorkflowRuns(
+        api,
+        config,
+        pull,
+        sharedBranch,
+        10,
+        requested?.dispatched,
+      ),
     };
   } catch (error) {
     if (
@@ -806,7 +820,7 @@ function headRuns(
       !notFound(error)
     )
       throw error;
-    return { checks: queueChecks() };
+    return { checks: queueChecks(requested) };
   }
 }
 
@@ -1217,7 +1231,7 @@ export function prCheckNotices(deps: Deps): boolean {
             pull,
             sharedBranch,
             inPlace,
-            requested?.dispatched,
+            requested,
           );
           inPlace = heads.checks ?? null;
           const told =
@@ -1673,7 +1687,7 @@ export function draftChecksGreen(
       pull,
       true,
       checksInPlace(config),
-      requested?.dispatched,
+      requested,
     );
     const notice = read.checks
       ? checksNotice(api, config, pull, read.checks).notice

@@ -10,7 +10,13 @@
 export interface NamedCheck {
   name: string;
   /** Set: only this app's check runs count, as the factory merge job reads them. */
-  appId?: number;
+  app?: { id: number; slug: string };
+  /**
+   * A check the project's check request starts (`checks.request`): a skipped
+   * run of it is a push's cheap run, which did not run it, so only a run that
+   * was not skipped counts, as `crewmill-task request-checks` reads it.
+   */
+  requested?: boolean;
 }
 
 export interface CheckRun {
@@ -19,7 +25,7 @@ export interface CheckRun {
   head_sha?: string;
   status?: string;
   conclusion?: string | null;
-  app?: { id?: number } | null;
+  app?: { id?: number; slug?: string } | null;
 }
 
 interface CommitStatus {
@@ -77,7 +83,9 @@ export function checkState(
         validId(run.id) &&
         run.name === check.name &&
         run.head_sha === head &&
-        (check.appId === undefined || run.app?.id === check.appId),
+        (!check.requested || run.conclusion !== 'skipped') &&
+        (check.app === undefined ||
+          (run.app?.id === check.app.id && run.app.slug === check.app.slug)),
     )
     .sort((a, b) => b.id - a.id)[0];
   if (latest) {
@@ -90,7 +98,7 @@ export function checkState(
           runId: latest.id,
         };
   }
-  if (check.appId !== undefined) return { state: 'missing' };
+  if (check.app !== undefined) return { state: 'missing' };
   const status = statuses.find(({ context }) => context === check.name);
   if (!status) return { state: 'missing' };
   if (status.state === 'success') return { state: 'success' };
@@ -117,7 +125,7 @@ export function requiredChecksResult(
       check_name: check.name,
       filter: 'all',
       per_page: '100',
-      ...(check.appId === undefined ? {} : { app_id: String(check.appId) }),
+      ...(check.app === undefined ? {} : { app_id: String(check.app.id) }),
     });
     const { check_runs: runs, total_count: total } = api<{
       check_runs?: CheckRun[];
@@ -147,7 +155,7 @@ export function requiredChecksResult(
   const states = checks.map((check) => {
     const own = runs.get(check)!;
     const needsStatus =
-      check.appId === undefined &&
+      check.app === undefined &&
       !own.some((run) => run.name === check.name && run.head_sha === head);
     return {
       check,

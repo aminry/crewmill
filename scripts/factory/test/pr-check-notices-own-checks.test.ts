@@ -10,6 +10,7 @@ import { testTempDir } from '../../testing/temp-dir.ts';
 import * as exampleNotices from '../pr-check-notices.ts';
 import * as exampleProject from '../project.ts';
 import { GITHUB_ACTIONS_APP_ID } from '../project-file.ts';
+import type { CheckRequestSettings } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import { starterProjectFile } from '../setup/steps/project-file.ts';
 import { projectFixture } from './project-fixture.ts';
@@ -28,7 +29,7 @@ interface CheckRun {
   head_sha: string;
   status: string;
   conclusion: string | null;
-  app: { id: number };
+  app: { id: number; slug: string };
 }
 
 /** A check run of the head, from GitHub Actions unless another app is named. */
@@ -37,13 +38,14 @@ const checkRun = (
   name: string,
   conclusion: string | null = 'success',
   appId = GITHUB_ACTIONS_APP_ID,
+  slug = appId === GITHUB_ACTIONS_APP_ID ? 'github-actions' : 'another-app',
 ): CheckRun => ({
   id,
   name,
   head_sha: head,
   status: conclusion === null ? 'in_progress' : 'completed',
   conclusion,
-  app: { id: appId },
+  app: { id: appId, slug },
 });
 
 /** The check names a pass read check runs of. */
@@ -57,7 +59,11 @@ const checkNamesRead = (reads: readonly string[]) =>
  * empty listing for any other: the head's check runs and commit statuses, and
  * a Draft workflow only while `draftWorkflow` is set.
  */
-function fixture(notices: Notices, project: ProjectModule) {
+function fixture(
+  notices: Notices,
+  project: ProjectModule,
+  checkRequest: CheckRequestSettings | null = null,
+) {
   const repo = project.PRODUCT.repo;
   const stateFile = join(testTempDir('pr-check-own-'), 'notices.json');
   const told: string[] = [];
@@ -67,6 +73,10 @@ function fixture(notices: Notices, project: ProjectModule) {
     statuses: [] as { context: string; state: string }[],
     /** The project's repository has a Draft workflow with one green run. */
     draftWorkflow: false,
+    /** gh's error output for the Draft workflow's runs, in place of its answer. */
+    draftError: undefined as string | undefined,
+    /** A check whose check runs GitHub says do not fit on the page. */
+    overflow: undefined as string | undefined,
   };
   const reads: string[] = [];
   const answer = (value: unknown) => ({
@@ -110,11 +120,17 @@ function fixture(notices: Notices, project: ProjectModule) {
           one.name === query.get('check_name') &&
           (app === null || String(one.app.id) === app),
       );
-      return answer({ check_runs: listed, total_count: listed.length });
+      return answer({
+        check_runs: listed,
+        total_count:
+          listed.length + (query.get('check_name') === github.overflow ? 1 : 0),
+      });
     }
     if (at === `commits/${head}/status?per_page=100`)
       return answer({ statuses: github.statuses });
     if (at.startsWith('actions/workflows/draft-checks.yml/runs?')) {
+      if (github.draftError)
+        return { stdout: '', stderr: github.draftError, code: 1 };
       if (!github.draftWorkflow) return notFound;
       const query = new URLSearchParams(at.split('?')[1]);
       const runs =
@@ -156,14 +172,14 @@ function fixture(notices: Notices, project: ProjectModule) {
       },
       notifyLead: () => true,
       out: (line) => output.push(line),
-      checkRequest: null,
+      checkRequest,
     });
   const green = () =>
     notices.draftChecksGreen(
       run,
       stateFile,
       { number, headRefOid: head, headRefName: branch },
-      null,
+      checkRequest,
     );
   return { github, green, output, reads, tick, told };
 }
@@ -277,6 +293,130 @@ describe("the example project's file, whose repository has no Draft workflow", (
     expect(green()).toBe(true);
   });
 
+  test('a cancelled check with nothing else running is told red at once', () => {
+    const { github, tick, told } = fixture(exampleNotices, exampleProject);
+    const [first] = checks;
+    github.checkRuns = [
+      ...allGreen().slice(1),
+      checkRun(200, first!, 'cancelled'),
+    ];
+    expect(tick()).toBe(true);
+    expect(told).toEqual([
+      `Required checks red for ${subject} at ${head}. Failed in ${first} (cancelled). https://github.com/${repo}/runs/200`,
+    ]);
+  });
+
+  test("an ending outside GitHub's own shape reaches the notice only as unknown", () => {
+    const { github, tick, told } = fixture(exampleNotices, exampleProject);
+    const [first, second] = checks;
+    github.checkRuns = [
+      checkRun(200, first!, 'failure; see https://example.com/x'),
+      ...allGreen().slice(2),
+    ];
+    github.statuses = [{ context: second!, state: 'ERROR' }];
+    expect(tick()).toBe(true);
+    expect(told).toEqual([
+      `Required checks red for ${subject} at ${head}. Failed in ${first} (unknown) and ${second} (unknown). https://github.com/${repo}/runs/200`,
+    ]);
+  });
+
+  test('a check with more runs than one page holds gives no result and is logged', () => {
+    const { github, green, output, tick, told } = fixture(
+      exampleNotices,
+      exampleProject,
+    );
+    github.checkRuns = allGreen();
+    github.overflow = checks[0];
+    expect(tick()).toBe(false);
+    expect(told).toEqual([]);
+    expect(output).toEqual([
+      `pr-check-notices: ${subject}: could not verify and report checks: ${checks[0]} has more check runs on the head than one page holds`,
+    ]);
+    expect(green()).toBe(false);
+  });
+
+  test.each([
+    ['HTTP 502', 'gh: HTTP 502: Bad Gateway\n{"message":"Bad Gateway"}'],
+    [
+      'HTTP 403',
+      'gh: Resource not accessible by integration (HTTP 403)\n{"message":"Forbidden"}',
+    ],
+  ])(
+    'any other error reading the Draft runs (%s) fails the check and reads no required checks',
+    (_, error) => {
+      const { github, green, output, reads, tick, told } = fixture(
+        exampleNotices,
+        exampleProject,
+      );
+      github.checkRuns = allGreen();
+      github.draftError = error;
+      expect(tick()).toBe(false);
+      expect(told).toEqual([]);
+      expect(output).toHaveLength(1);
+      expect(output[0]).toMatch(
+        new RegExp(
+          `^pr-check-notices: ${subject}: could not verify and report checks: gh api repos/${repo}/actions/workflows/draft-checks\\.yml/runs`,
+        ),
+      );
+      expect(green()).toBe(false);
+      expect(
+        checkNamesRead(reads).filter((name) => checks.includes(name)),
+      ).toEqual([]);
+    },
+  );
+
+  test('under a check request, a green waits for the requested checks to run and pass', () => {
+    const request: CheckRequestSettings = {
+      kind: 'label',
+      label: 'run-heavy',
+      checks: ['Heavy suite', checks[0]!],
+    };
+    const { github, green, reads, tick, told } = fixture(
+      exampleNotices,
+      exampleProject,
+      request,
+    );
+    // A push's cheap run: the required checks passed, the requested ones
+    // skipped, and one of them is also a required check.
+    github.checkRuns = [
+      ...allGreen().slice(1),
+      checkRun(100, checks[0]!, 'skipped'),
+      checkRun(101, 'Heavy suite', 'skipped'),
+    ];
+    expect(tick()).toBe(true);
+    expect(told).toEqual([]);
+    expect(green()).toBe(false);
+    expect(checkNamesRead(reads)).toContain('Heavy suite');
+
+    // The requested run.
+    github.checkRuns.push(
+      checkRun(300, checks[0]!),
+      checkRun(301, 'Heavy suite', null),
+    );
+    expect(tick()).toBe(true);
+    expect(told).toEqual([]);
+    github.checkRuns[github.checkRuns.length - 1] = checkRun(
+      301,
+      'Heavy suite',
+    );
+    expect(green()).toBe(true);
+    expect(tick()).toBe(true);
+    expect(told).toEqual([
+      `Required checks green for ${subject} at ${head}. https://github.com/${repo}/pull/${number}/checks`,
+    ]);
+
+    // A requested check that failed is red.
+    const red = fixture(exampleNotices, exampleProject, request);
+    red.github.checkRuns = [
+      ...allGreen(),
+      checkRun(400, 'Heavy suite', 'failure'),
+    ];
+    expect(red.tick()).toBe(true);
+    expect(red.told).toEqual([
+      `Required checks red for ${subject} at ${head}. Failed in Heavy suite (failure). https://github.com/${repo}/runs/400`,
+    ]);
+  });
+
   test("a repository with a Draft workflow keeps today's Draft checks notice and reads no check runs", () => {
     const { github, reads, tick, told } = fixture(
       exampleNotices,
@@ -361,7 +501,11 @@ describe('a starter project file, whose pull requests land in its own repository
 
   test("only the merge job's app counts: another app's check of the same name is not the head's", () => {
     const { github, green, tick, told } = fixture(notices, project);
-    github.checkRuns = [checkRun(700, 'CI result', 'success', 99)];
+    github.checkRuns = [
+      checkRun(700, 'CI result', 'success', 99),
+      // The app's id with another slug is not the app the merge job reads.
+      checkRun(710, 'CI result', 'success', GITHUB_ACTIONS_APP_ID, 'other'),
+    ];
     expect(tick()).toBe(true);
     expect(told).toEqual([]);
     expect(green()).toBe(false);

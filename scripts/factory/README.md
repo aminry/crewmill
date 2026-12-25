@@ -245,6 +245,7 @@ The watch tick reads the product's `draft-checks.yml` workflow and the factory's
 A project whose repository has no `draft-checks.yml` (GitHub answers 404 for it) is read by the checks its project file requires to land (`product.queueChecks`) instead, and so is a repository the factory merge job lands whose required checks (`factory.requiredChecks`) do not name `Factory CI result`, as a starter project file that leaves out the `factory` block sets one up, only from the app each check names (issue 204, `pr-required-checks.ts`).
 Each check counts by its newest check run on the head, or, for a check no app is named for, its commit status; the notice says `Required checks green` once every one succeeded, and `Required checks red` once one ended otherwise (a skipped one too, since the merge job lands only on a success), naming each and linking the failed check's run.
 A cancelled check waits while another required check still runs; a failure or timeout is told at once and names the checks still running.
+Under `checks.request`, the requested checks are read beside them, and a skipped run of one (a push's cheap run) does not count, so a green waits for the requested run.
 Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
