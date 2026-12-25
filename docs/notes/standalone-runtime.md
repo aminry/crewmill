@@ -19,10 +19,9 @@ The design is "The standalone runtime" in [the runtimes plan](../plans/easy-setu
 - A supervisor started from an agent's shell has that agent's `PASEO_AGENT_ID`; a turn that kept it would post as that agent, and `crewmill verdict` would refuse it, so turns drop another runtime's session variables.
 - Give the supervisor the installation's own `crewmill` command first on its `PATH`: the installed wrapper sets `FACTORY_HOME` to its own installation, so another installation's wrapper would post for that one.
 - The factory reads a project's file from its checkout's `origin` default branch, not the working tree: to rehearse on a scratch installation with a project file of its own, make the product's `origin` a local bare clone with the file committed on its default branch.
-
 - A builder ran end to end on a scratch installation set to `standalone`, with the real `claude` CLI and the supervisor run by hand: two recycle ticks five minutes apart started it in a fresh worktree, it claimed its issue with `crewmill-task claim` and opened a draft pull request with `crewmill-task pr-open` whose owner markers named its standalone session, a `crewmill send` reached it as its next turn, and once the issue closed the next pass archived it, released its claim, removed its clean worktree and started the next issue's session at once.
-- `claude -p --resume` reports the session's cumulative cost in each `result` event's `total_cost_usd`, not the turn's: a one-word second turn reported the first turn's cost plus its own.
 - The task runner's two ticks must be at least five minutes apart (`AGREE_MIN_MS`) before a fresh builder starts, so a rehearsal waits between them or seeds `recycle-seen.json`.
+
 ## What the code relies on
 
 - On macOS, `kill(-pgid)` answers EPERM when the group's only member has exited and is not yet reaped; treat it as nothing left to signal.
