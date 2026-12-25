@@ -2109,7 +2109,7 @@ A finished worktree that only its uncommitted changes keep is told to the lead o
 `crewmill workspace-sweep release <workspace>`, run with the owner's OK, records the changes as they are, read as bytes (git's patch and each untracked file's content), so an edit in any encoding shows.
 A later pass whose every other guard lets the worktree go lists it, and the next one copies the changes into `kept-changes/<workspace>-<time>/` in the installation home (mode `0700`): `changes.patch`, which git writes itself (`git diff --binary --output=...`, never a configured external diff or text conversion, and in the default format whatever `diff.noprefix` or `color.diff` say), the untracked files under `untracked/`, and `kept.json` with the branch and `HEAD`.
 It then proves the copy before anything is removed: the changes read again are still the released ones, the saved patch and every saved file hold the same bytes, and the patch reverses cleanly in the worktree (`git apply --check --reverse`).
-On any doubt the worktree stays, the unproven copy is removed, the release ends at once (even when a later group refuses the pass), and the lead is told why.
+On any doubt the worktree stays, the unproven copy is removed, the release ends at once and its group leaves the listing (even when a later group refuses the pass, so the next pass is not held), and the lead is told why.
 Only then is the worktree removed with `git worktree remove --force` (once, so a locked worktree still stays) and its records archived.
 Any change to the changes after the release makes it lapse, and the worktree stays until it is released again.
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.

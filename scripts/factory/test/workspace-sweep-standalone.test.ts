@@ -899,4 +899,37 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(existsSync(other.cwd)).toBe(false);
     expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
   });
+
+  test('a release that ends on the first armed pass, which then refuses, does not hold the sweep', () => {
+    const f = fixture();
+    const ws = f.worktree('first', OLD_TIME - 3_600_000);
+    writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
+    f.archived(ws);
+    const other = f.worktree('second');
+    f.archived(other, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    f.backdate(other.cwd);
+    const root = join(f.install, 'worktrees');
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.pass()).toBe('dry');
+    f.fail((command, args) => {
+      if (command !== 'git' || !args.includes('apply')) return false;
+      chmodSync(root, 0o777);
+      return true;
+    });
+    expect(f.pass()).toBe('refused');
+    f.fail(null);
+    chmodSync(root, 0o700);
+    expect(f.pass()).toBe('swept');
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).not.toContain('used again since it was listed');
+    expect(existsSync(other.cwd)).toBe(false);
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
+    const state = JSON.parse(
+      readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+    ) as { released: Record<string, unknown>; held?: string[] };
+    expect(state.released).toEqual({});
+    expect(state.held ?? []).toEqual([]);
+  });
 });

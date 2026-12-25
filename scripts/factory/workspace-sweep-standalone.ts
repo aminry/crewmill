@@ -155,7 +155,7 @@ function clearReadFolders(deps: WorkspaceSweepDeps) {
       const stat = deps.lstat(folder);
       if (
         stat.isDirectory() &&
-        // Writing the patch in it moves its change time on.
+        // Making the patch file in it moves the folder's modification time.
         Date.now() - stat.mtimeMs > READ_LEFT_MS
       )
         rmSync(folder, { recursive: true, force: true });
@@ -1199,8 +1199,20 @@ export function standaloneWorkspaceSweep(
   );
   if (tally.failed.length) {
     // The releases end now, before a refusal further on can return, so the
-    // next tick neither saves them again nor tells the lead again.
-    saveState(deps, { ...state, reportedDirty, released: stillReleased });
+    // next tick neither saves them again nor tells the lead again. The sweep
+    // ended them itself, so their groups leave the listing too: no one used
+    // them, and a listing that still held them would hold the sweep.
+    const settled = (key: string) =>
+      tally.done.has(key) ||
+      tally.failed.some(({ group }) => group.key === key);
+    saveState(deps, {
+      ...state,
+      reportedDirty,
+      released: stillReleased,
+      listed: Object.fromEntries(
+        Object.entries(strings(state.listed)).filter(([key]) => !settled(key)),
+      ),
+    });
     deps.tell(
       `workspace-sweep: the released changes of ${tally.failed
         .map(
