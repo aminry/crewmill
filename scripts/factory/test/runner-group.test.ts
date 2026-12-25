@@ -193,16 +193,24 @@ test('a signal to run-group kills and drains the child process group before exit
 });
 
 describe('drainGroup', () => {
-  test('returns gone immediately on ESRCH and ignores non-positive pgids', async () => {
+  test('returns gone immediately on ESRCH and ignores invalid pgids', async () => {
     const calls: Array<[number, NodeJS.Signals | number]> = [];
     const kill = (pid: number, signal: NodeJS.Signals | number) => {
       calls.push([pid, signal]);
       throw errno('ESRCH');
     };
-    expect(killGroupOnce(0, kill)).toBe('gone');
-    expect(killGroupOnce(-5, kill)).toBe('gone');
+    for (const invalid of [
+      0,
+      -5,
+      1,
+      Number.NaN,
+      1.5,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      expect(killGroupOnce(invalid, kill)).toBe('gone');
+      expect(await drainGroup(invalid, { kill })).toBe('gone');
+    }
     expect(await drainGroup(undefined, { kill })).toBe('gone');
-    expect(await drainGroup(0, { kill })).toBe('gone');
     expect(calls).toEqual([]);
 
     expect(await drainGroup(4321, { kill, pollMs: 1, timeoutMs: 500 })).toBe(

@@ -24,6 +24,9 @@ export interface DrainOptions {
   pollMs?: number;
 }
 
+const isProcessGroupId = (pgid: number | undefined): pgid is number =>
+  pgid !== undefined && Number.isInteger(pgid) && pgid > 1;
+
 /**
  * Send SIGKILL to `-pgid` and report whether the process group is gone.
  * Only `ESRCH` proves every member has exited and been reaped: on macOS,
@@ -33,7 +36,7 @@ export function killGroupOnce(
   pgid: number,
   kill: (pid: number, signal: NodeJS.Signals | number) => void = process.kill,
 ): 'gone' | 'present' {
-  if (!Number.isInteger(pgid) || pgid <= 0) return 'gone';
+  if (!isProcessGroupId(pgid)) return 'gone';
   try {
     kill(-pgid, 'SIGKILL');
     return 'present';
@@ -53,8 +56,7 @@ export function drainGroup(
   pgid: number | undefined,
   options: DrainOptions = {},
 ): Promise<'gone' | 'timed-out'> {
-  if (pgid === undefined || !Number.isInteger(pgid) || pgid <= 0)
-    return Promise.resolve('gone');
+  if (!isProcessGroupId(pgid)) return Promise.resolve('gone');
   const kill = options.kill ?? process.kill;
   const now = options.now ?? (() => performance.now());
   const timeoutMs = options.timeoutMs ?? DRAIN_TIMEOUT_MS;
