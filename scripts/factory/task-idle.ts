@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { BUNDLE_LABEL } from './bundles.ts';
+import { BUNDLE_LABEL, MAX_BUNDLE_MEMBERS } from './bundles.ts';
 import { BUILDER_SEATS, isBuilderRole } from './builders.ts';
 import {
   adoptableState,
@@ -9,13 +9,13 @@ import {
   heldByLabel,
   namedBy,
 } from './claims.ts';
-import { readBundleMembers, readIssue } from './collectors/backlog.ts';
 import {
   blockFacts,
   issueCommentsRest,
   MAX_OPEN_PAGES,
   refsOf,
 } from './collectors/github.ts';
+import { taskStore } from './task-store/index.ts';
 import { verdicts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import { issueDecisions } from './issue-decisions.ts';
@@ -222,6 +222,7 @@ export function dependenciesClosed(
   state: FactoryState,
   keys: string[],
 ): boolean {
+  const store = taskStore(run);
   return keys.every((key) => {
     const subject = state.subjects[key];
     if (
@@ -231,7 +232,7 @@ export function dependenciesClosed(
       return true;
     const [kind, issue] = key.split(':');
     if (!issue || !isIssueNumber(issue)) return false;
-    if (kind === 'issue') return readIssue(run, issue)?.state === 'closed';
+    if (kind === 'issue') return store.get(issue)?.state === 'closed';
     const item = readObject(run, `repos/${PRODUCT.repo}/pulls/${issue}`);
     return item?.number === Number(issue) && item.state === 'closed';
   });
@@ -637,24 +638,26 @@ export function draftWakeRecord(
  * GitHub's since filter includes edits. Only a new comment is a wake.
  */
 export function issueCommentReader(run: Runner) {
+  const store = taskStore(run);
   const cache = new Map<string, boolean>();
   return (issue: string, after: number, now: Date): boolean => {
     if (!isIssueNumber(issue) || !(after < now.getTime())) return false;
-    const since = encodeURIComponent(new Date(after).toISOString());
-    const endpoint = `repos/${PRODUCT.repo}/issues/${issue}/comments?since=${since}&per_page=100`;
-    const cached = cache.get(endpoint);
+    const since = new Date(after).toISOString();
+    const key = `${issue}:${since}`;
+    const cached = cache.get(key);
     if (cached !== undefined) return cached;
-    const rows = readJson(run, endpoint);
-    const fresh =
-      Array.isArray(rows) &&
-      rows.some((row) => {
+    let fresh: boolean;
+    try {
+      const rows = store.comments(issue, { since, perPage: 100 });
+      fresh = rows.some((row) => {
         const created =
-          typeof row?.created_at === 'string'
-            ? Date.parse(row.created_at)
-            : NaN;
+          typeof row.createdAt === 'string' ? Date.parse(row.createdAt) : NaN;
         return created > after && created <= now.getTime();
       });
-    cache.set(endpoint, fresh);
+    } catch {
+      fresh = false;
+    }
+    cache.set(key, fresh);
     return fresh;
   };
 }
@@ -833,7 +836,7 @@ function readObject(
     : null;
 }
 
-/** Establish the hold on GitHub before giving up the claim. */
+/** Establish the hold on the task store before giving up the claim. */
 export function postTaskHandoff(
   deps: TaskEffects,
   slot: string,
@@ -843,35 +846,41 @@ export function postTaskHandoff(
   reopenBundle = false,
 ) {
   if (!isIssueNumber(entry.issue)) return false;
-  const endpoint = `repos/${PRODUCT.repo}/issues/${entry.issue}`;
-  const issue = readIssue(deps.run, entry.issue);
+  const store = taskStore(deps.run);
+  const issue = store.get(entry.issue);
   if (!issue) return false;
   const reopen =
     issue.state === 'closed' &&
     reopenBundle &&
-    issue.state_reason === 'completed' &&
-    issue.labels.some(({ name }) => name === BUNDLE_LABEL);
+    issue.stateReason === 'completed' &&
+    issue.labels.includes(BUNDLE_LABEL);
   if (reopenBundle && (reopen || issue.state === 'open')) {
-    if (!issue.labels.some(({ name }) => name === BUNDLE_LABEL)) return false;
-    const members = readBundleMembers(deps.run, issue);
+    if (!issue.labels.includes(BUNDLE_LABEL)) return false;
+    const members = store.subTasks(issue, MAX_BUNDLE_MEMBERS);
     if (!members) return false;
     if (members.every(({ state }) => state === 'closed')) return true;
   } else if (issue.state === 'closed') return true;
-  const post = (suffix: string, field: string) =>
-    deps.run('gh', ['api', '--method', 'POST', endpoint + suffix, '-f', field])
-      .code === 0;
   if (!entry.posted) {
-    if (!post('/comments', `body=${comment}`)) return false;
+    try {
+      store.comment(entry.issue, comment);
+    } catch {
+      return false;
+    }
     entry.posted = true;
     if (!saveIdle(deps, slot, entry)) return false;
   }
-  if (!post('/labels', `labels[]=${PRODUCT.labels.blocked}`)) return false;
-  if (
-    reopen &&
-    deps.run('gh', ['api', '--method', 'PATCH', endpoint, '-f', 'state=open'])
-      .code !== 0
-  )
+  try {
+    store.update(entry.issue, { addLabels: [PRODUCT.labels.blocked] });
+  } catch {
     return false;
+  }
+  if (reopen) {
+    try {
+      store.update(entry.issue, { state: 'open' });
+    } catch {
+      return false;
+    }
+  }
   return record(
     deps.paths,
     () => ({

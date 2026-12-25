@@ -655,7 +655,14 @@ const run: Runner = (command, args, options) => {
       return ok({ state });
     }
     if (path.includes('/comments'))
-      return ok([notes.map((body) => ({ body, user: { login: REVIEWER } }))]);
+      return ok([
+        notes.map((body, index) => ({
+          id: index + 1,
+          author_association: 'OWNER',
+          body,
+          user: { login: REVIEWER },
+        })),
+      ]);
     return ok({ state: world.issues[number] ?? 'open' });
   }
   const repo = world.repo ?? FACTORY_REPO;
