@@ -750,10 +750,25 @@ export function createMergeQueueStep(
         const last = script?.waits.get(changes.length);
         if (last) await waitFor(last, context);
       } catch (error) {
-        // A freeze this apply set is lifted even when a wait gives up.
+        // A freeze this apply set is lifted even when a wait gives up; one that
+        // cannot be is named, with the error that stopped the run.
+        const stuck: string[] = [];
         for (const { after, undo } of script?.release ?? [])
-          if (made.has(after) && !made.has(undo))
-            await context.perform(changes[undo]!);
+          if (made.has(after) && !made.has(undo)) {
+            const lift = changes[undo]!;
+            try {
+              await context.perform(lift);
+            } catch (failed) {
+              stuck.push(
+                `could not ${lift.summary} (${failed instanceof Error ? failed.message : String(failed)}): delete ${lift.kind === 'github' ? lift.path.split('/').pop() : 'it'} by hand once nothing needs it frozen`,
+              );
+            }
+          }
+        if (stuck.length)
+          throw new Error(
+            `${error instanceof Error ? error.message : String(error)}; ${stuck.join('; ')}`,
+            { cause: error },
+          );
         throw error;
       }
       return { changes };

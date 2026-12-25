@@ -62,12 +62,15 @@ export function admitTestPull(
   const changed = files.ok ? flattenPages(files.data) : null;
   if (!changed)
     return `the files of #${number} are unreadable (${files.ok ? 'unexpected response' : files.error})`;
-  const paths = changed.map((row) =>
-    isPlainObject(row) && typeof row.filename === 'string'
-      ? row.filename
-      : null,
-  );
-  if (paths.length !== 1 || paths[0] !== TEST_MARKER_PATH)
+  // Only the marker, added or edited in place: a rename onto its path would
+  // land the deletion of the file it came from.
+  const onlyMarker =
+    changed.length === 1 &&
+    isPlainObject(changed[0]) &&
+    changed[0].filename === TEST_MARKER_PATH &&
+    (changed[0].status === 'added' || changed[0].status === 'modified') &&
+    changed[0].previous_filename === undefined;
+  if (!onlyMarker)
     return `#${number} changes more than ${TEST_MARKER_PATH}, so it is not the step's test`;
 
   const admitted = createGitHubEngine({

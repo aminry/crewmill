@@ -174,6 +174,8 @@ interface MockOptions {
   newPullChecks?: MockRun[];
   /** GitHub's queue takes a pull request out instead of landing it. */
   queueFails?: string;
+  /** Writes (`DELETE <path>`) GitHub refuses. */
+  refuse?: string[];
 }
 
 const protectMain = (extra: Ruleset['rules'] = []): Ruleset => ({
@@ -491,7 +493,11 @@ function mockGitHub(options: MockOptions = {}) {
       ? (JSON.parse(runOptions.input) as Record<string, unknown>)
       : {};
     if (method === 'GET') reads.push([target]);
-    else writes.push({ command: 'gh api', method, path: target, body });
+    else {
+      writes.push({ command: 'gh api', method, path: target, body });
+      if (options.refuse?.includes(`${method} ${target}`))
+        return fail(403, 'Resource not accessible by integration');
+    }
 
     if (rest === '' && method === 'GET')
       return ok({
@@ -615,7 +621,14 @@ function mockGitHub(options: MockOptions = {}) {
       const ours = commits.get(branches.get('main')!)!;
       const changed = [...new Set([...theirs.keys(), ...ours.keys()])]
         .filter((path) => theirs.get(path) !== ours.get(path))
-        .map((filename) => ({ filename }));
+        .map((filename) => ({
+          filename,
+          status: !theirs.has(filename)
+            ? 'removed'
+            : ours.has(filename)
+              ? 'modified'
+              : 'added',
+        }));
       return ok(args.includes('--slurp') ? [changed] : changed);
     }
     const runs = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(rest);
@@ -1233,13 +1246,13 @@ describe('admitTestPull', () => {
   const BRANCH = `${TEST_BRANCH_PREFIX}0123456789ab`;
   const HEAD = 'a'.repeat(40);
   /** A GitHub that answers the admission's reads with these pulls and files. */
-  const replying = (pulls: unknown[], files: string[]) => {
+  const replying = (pulls: unknown[], files: Record<string, string>[]) => {
     const calls: string[][] = [];
     const run: Runner = (_command, args) => {
       calls.push([...args]);
       const target = args.find((arg) => arg.startsWith('repos/')) ?? '';
       const reply = target.includes('/files')
-        ? [files.map((filename) => ({ filename }))]
+        ? [files]
         : args[1] === 'graphql'
           ? { errors: [{ message: 'not reached in these tests' }] }
           : pulls;
@@ -1247,13 +1260,14 @@ describe('admitTestPull', () => {
     };
     return { run, calls };
   };
+  const added = (filename: string) => ({ filename, status: 'added' });
   const pull = (ref = BRANCH, repo = REPO) => ({
     number: 9,
     head: { ref, sha: HEAD, repo: { full_name: repo } },
   });
 
   test('admits nothing but a test branch of the step', () => {
-    const gh = replying([pull()], [TEST_MARKER_PATH]);
+    const gh = replying([pull()], [added(TEST_MARKER_PATH)]);
     expect(admitTestPull(gh.run, REPO, 'main', 'feature/x')).toBe(
       'feature/x is not a test branch of the merge queue step',
     );
@@ -1269,17 +1283,34 @@ describe('admitTestPull', () => {
     );
     expect(
       admitTestPull(
-        replying([pull(BRANCH, 'someone/shop')], [TEST_MARKER_PATH]).run,
+        replying([pull(BRANCH, 'someone/shop')], [added(TEST_MARKER_PATH)]).run,
         REPO,
         'main',
         BRANCH,
       ),
     ).toBe(`0 open pull requests come from ${BRANCH}, not one`);
-    const wider = replying([pull()], [TEST_MARKER_PATH, 'src/app.ts']);
+    const wider = replying(
+      [pull()],
+      [added(TEST_MARKER_PATH), added('src/app.ts')],
+    );
     expect(admitTestPull(wider.run, REPO, 'main', BRANCH)).toBe(
       `#9 changes more than ${TEST_MARKER_PATH}, so it is not the step's test`,
     );
     expect(wider.calls.some((args) => args[1] === 'graphql')).toBe(false);
+    // A rename onto the marker's path would land the deletion of its source.
+    const renamed = replying(
+      [pull()],
+      [
+        {
+          filename: TEST_MARKER_PATH,
+          status: 'renamed',
+          previous_filename: 'src/app.ts',
+        },
+      ],
+    );
+    expect(admitTestPull(renamed.run, REPO, 'main', BRANCH)).toBe(
+      `#9 changes more than ${TEST_MARKER_PATH}, so it is not the step's test`,
+    );
   });
 });
 
@@ -1669,6 +1700,42 @@ describe('the merge-queue step', () => {
       'DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE',
     ]);
     expect(gh.variables.get('MERGE_QUEUE')?.value).toBe('mergify');
+  });
+
+  test('a freeze it cannot lift is named with the error that stopped the run', async () => {
+    const gh = mockGitHub({
+      ownerType: 'User',
+      projectFile: STARTER.replace(
+        'engine: none',
+        'engine: mergify\n    freezeVariable: MERGE_QUEUE_FREEZE',
+      ),
+      files: { '.mergify.yml': 'queue_rules: []\n' },
+      variables: { MERGE_QUEUE: 'mergify' },
+      mergifyQueued: 1,
+      drainAfterPolls: Number.POSITIVE_INFINITY,
+      refuse: ['DELETE repos/acme/shop/actions/variables/MERGE_QUEUE_FREEZE'],
+    });
+    const step = createMergeQueueStep({
+      checkout: '/nonexistent',
+      now: (() => {
+        let t = NOW;
+        return () => (t += 30 * 60_000);
+      })(),
+      sleep: async () => {},
+      pollMs: 0,
+    });
+    const h = harness(gh);
+    h.deps.steps = [step as SetupStep];
+    expect(await runSetup(h.deps, answering('none'))).toBe(1);
+    const err = h.err.join('\n');
+    expect(err).toContain('gave up after');
+    expect(err).toContain(
+      "could not unfreeze the factory's admission (MERGE_QUEUE_FREEZE)",
+    );
+    expect(err).toContain(
+      'delete MERGE_QUEUE_FREEZE by hand once nothing needs it frozen',
+    );
+    expect(gh.variables.get('MERGE_QUEUE_FREEZE')?.value).toBe('on');
   });
 
   test('a switch with no freeze variable and a queue that is not empty does not start', async () => {
