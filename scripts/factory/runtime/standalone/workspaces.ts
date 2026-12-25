@@ -64,6 +64,9 @@ export function worktreeFolderName(branch: string, id: string): string {
   return `${safe || 'worktree'}-${id.slice(3, 9)}`;
 }
 
+/** Where the runtime adds its worktrees: `<home>/worktrees`. */
+export const worktreeRoot = (home: string): string => join(home, 'worktrees');
+
 export interface WorkspaceStoreOptions {
   home: string;
   run: Runner;
@@ -77,7 +80,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
   const { home, run } = options;
   const now = options.now ?? (() => new Date());
   const records = join(home, 'workspaces');
-  const worktrees = join(home, 'worktrees');
+  const worktrees = worktreeRoot(home);
   refuseRealSettings(records, options.env ?? process.env);
   const recordPath = (id: string) => {
     if (!WORKSPACE_ID.test(id))
@@ -145,15 +148,25 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const id = `ws-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const title =
         spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
-      if (spec.isolation === 'local')
+      if (spec.isolation === 'local') {
+        // A folder that is a worktree this runtime made opens as that
+        // workspace, so the worktree goes when its last session does, as
+        // Paseo removes a worktree with its last workspace (a replacement or
+        // a resumed task goes on in its predecessor's worktree).
+        const folder = realpathSync(path);
+        const worktree = store
+          .list()
+          .find((one) => one.isolation === 'worktree' && one.cwd === folder);
+        if (worktree) return worktree;
         return save({
           version: 1,
           id,
           isolation: 'local',
-          cwd: realpathSync(path),
+          cwd: folder,
           ...(title ? { title } : {}),
           createdAt: now().toISOString(),
         });
+      }
       if (spec.isolation !== 'worktree')
         fail(`unknown workspace isolation ${JSON.stringify(spec.isolation)}`);
       const branch = spec.branch ?? '';

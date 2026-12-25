@@ -30,7 +30,8 @@
 //
 // Common options: --title "...", --link <typed link> (repeatable), --role <owner role>.
 // A bare number is a pull request; a plan task ID is a task.
-// The writer is FACTORY_AGENT_ROLE plus the first 8 digits of PASEO_AGENT_ID.
+// The writer is FACTORY_AGENT_ROLE plus the first 8 digits of the session's ID
+// (PASEO_AGENT_ID, or CREWMILL_SESSION_ID on the standalone runtime).
 import {
   type FactoryState,
   type SubjectState,
@@ -82,6 +83,7 @@ import {
   TASK_PROJECT,
 } from './project.ts';
 import {
+  callerSessionId,
   RuntimeError,
   runtimeFor,
   type AgentRuntime,
@@ -236,14 +238,17 @@ export function target(text: string | undefined): string {
 
 function writerOf(env: NodeJS.ProcessEnv): string {
   const role = env.FACTORY_AGENT_ROLE;
-  const agent = env.PASEO_AGENT_ID?.replace(/-/g, '').slice(0, 8).toLowerCase();
+  const agent = callerSessionId(env)
+    ?.replace(/-/g, '')
+    .slice(0, 8)
+    .toLowerCase();
   if (!role)
     throw new Usage(
       'FACTORY_AGENT_ROLE is missing; set it to your roster role',
     );
   if (!agent)
     throw new Usage(
-      'PASEO_AGENT_ID is missing; run crewmill-task inside the Paseo agent session',
+      'PASEO_AGENT_ID is missing (CREWMILL_SESSION_ID on the standalone runtime); run crewmill-task inside the agent session',
     );
   const by = `${role}:${agent}`;
   const writer = parseWriter(by);
@@ -274,7 +279,8 @@ function queueOutageWriteProblem(
   const expected = roleKey
     ? readRoster(rosterPath(paths.root))?.[roleKey]
     : undefined;
-  if (!env.PASEO_AGENT_ID || env.PASEO_AGENT_ID !== expected)
+  const caller = callerSessionId(env);
+  if (!caller || caller !== expected)
     return `only the current ${TASK_PROJECT.desk} session on the roster may change queue-gate outage incident ${subject}`;
   return undefined;
 }
@@ -284,16 +290,23 @@ const runtimeForIo = (io: Io, paths: Paths | undefined = io.paths) =>
     runtime: io.runtime,
     root: paths ? sharedRoot(paths, io.env) : undefined,
     env: io.env,
+    job: 'tasks',
   });
 
-/** Only a current, top-level Paseo task session can take builder work. */
+/** Only a current, top-level task session of the runtime can take builder work. */
 function requireClaimSession(io: Io, role: string): void {
+  const runtime = runtimeForIo(io);
+  // Paseo's own words for Paseo, so its messages read as they always have.
+  const paseo = runtime.kind === 'paseo';
+  const lister = paseo ? 'Paseo' : 'the standalone runtime';
+  const kind = paseo ? 'Paseo' : 'standalone';
   // A session Paseo created late counts as listed too (session-listing.ts).
-  const invalidListing =
-    'paseo ls --json --background did not return a session list';
+  const invalidListing = paseo
+    ? 'paseo ls --json --background did not return a session list'
+    : 'the standalone runtime did not return a session list';
   let sessions: SlotSession[];
   try {
-    sessions = runtimeForIo(io).list({
+    sessions = runtime.list({
       lateStarts: projectScope(),
     }) as SlotSession[];
   } catch (error) {
@@ -307,7 +320,9 @@ function requireClaimSession(io: Io, role: string): void {
             'cannot reach the Paseo daemon from this shell: run crewmill-task outside the sandbox',
           );
         throw new Usage(
-          'paseo ls --json --background failed; check the Paseo session listing',
+          paseo
+            ? 'paseo ls --json --background failed; check the Paseo session listing'
+            : `the standalone runtime's session list failed: ${error.message}`,
         );
       }
       if (error.reason === 'invalid-json' || error.reason === 'invalid-shape')
@@ -315,18 +330,19 @@ function requireClaimSession(io: Io, role: string): void {
     }
     throw error;
   }
-  const session = sessions.find((one) => one?.id === io.env.PASEO_AGENT_ID);
-  if (!session) throw new Usage('this session is not listed by Paseo');
+  const caller = callerSessionId(io.env);
+  const session = sessions.find((one) => one?.id === caller);
+  if (!session) throw new Usage(`this session is not listed by ${lister}`);
   if (session.labels?.team !== TASK_PROJECT.team)
-    throw new Usage('this Paseo session needs the expected team label');
+    throw new Usage(`this ${kind} session needs the expected team label`);
   if (session.labels.role !== role)
-    throw new Usage('this Paseo session needs the expected role label');
+    throw new Usage(`this ${kind} session needs the expected role label`);
   if (hasParent(session.labels))
     throw new Usage(
-      'only top-level Paseo sessions can claim work; this session has a parent agent',
+      `only top-level ${kind} sessions can claim work; this session has a parent agent`,
     );
   if (labelledTask(session) === null)
-    throw new Usage('this Paseo session needs a valid task label');
+    throw new Usage(`this ${kind} session needs a valid task label`);
 }
 
 /**
@@ -373,7 +389,7 @@ function pullClaim(
     return pulls;
   };
   const owns = (body: string) =>
-    ownerOf(body) === io.env.PASEO_AGENT_ID && ownerRoleOf(body) === role;
+    ownerOf(body) === callerSessionId(io.env) && ownerRoleOf(body) === role;
   try {
     // The rule the task runner's fresh start reads GitHub by too (issue 47).
     const names =
@@ -857,7 +873,7 @@ export function run(argv: string[], io: Io): number {
         run: io.runner ?? realRunner,
         paths,
         role: io.env.FACTORY_AGENT_ROLE!,
-        session: io.env.PASEO_AGENT_ID!,
+        session: callerSessionId(io.env)!,
         bodyFile,
         out: io.out,
         err: io.err,
@@ -913,7 +929,7 @@ export function run(argv: string[], io: Io): number {
         run: io.runner ?? realRunner,
         paths,
         by,
-        session: io.env.PASEO_AGENT_ID!,
+        session: callerSessionId(io.env)!,
         pr: Number(pr),
         now,
         sleep: io.sleep ?? sleepSync,
@@ -938,7 +954,7 @@ export function run(argv: string[], io: Io): number {
         now,
         run: io.runner ?? realRunner,
         by,
-        actor: io.env.PASEO_AGENT_ID!,
+        actor: callerSessionId(io.env)!,
         pr,
         factory: kind === 'factory-pr',
         to: one(parsed, 'to'),

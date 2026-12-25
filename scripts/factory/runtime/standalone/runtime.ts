@@ -323,7 +323,10 @@ export function createStandaloneRuntime(
       };
     },
 
-    archive(id: string, archiveOptions: { force?: boolean } = {}): void {
+    archive(
+      id: string,
+      archiveOptions: { force?: boolean; keepWorkspace?: boolean } = {},
+    ): void {
       const record = session(id);
       if (record.status !== 'archived') {
         if (record.turn) {
@@ -332,19 +335,26 @@ export function createStandaloneRuntime(
               `session ${id} is running turn ${record.turn.n}; archive it with force to stop the turn`,
             );
         }
-        // The supervisor stops a running turn of an archived session, so the
-        // turn's CLI is checked and its tools tracked in one place.
-        const at = now().toISOString();
-        sessions.update(id, (current) => ({
+      }
+      // The supervisor stops a running turn of an archived session, so the
+      // turn's CLI is checked and its tools tracked in one place. Archiving
+      // again without keepWorkspace settles a workspace an earlier archive kept.
+      const at = now().toISOString();
+      sessions.update(id, (current) => {
+        const next: SessionRecord = {
           ...current,
           status: 'archived',
-          archivedAt: at,
-        }));
+          archivedAt: current.archivedAt ?? at,
+        };
+        if (archiveOptions.keepWorkspace) next.keepWorkspace = true;
+        else delete next.keepWorkspace;
+        return next;
+      });
+      if (record.status !== 'archived')
         sessions.log(
           id,
-          record.turn ? 'archived; its turn is stopping' : 'archived',
+          `${record.turn ? 'archived; its turn is stopping' : 'archived'}${archiveOptions.keepWorkspace ? '; its workspace stays' : ''}`,
         );
-      }
       // With a turn still stopping, the supervisor settles the workspace when it ends.
       settleArchivedWorkspace(sessions, workspaces, id);
     },

@@ -1014,7 +1014,7 @@ A reading that cannot be taken stands in from the kept one for 30 minutes, and t
 ### The standalone runtime (`runtime/standalone/`)
 
 The standalone runtime runs provider CLIs directly, with Claude Code as its first adapter (`claude.ts`); `createStandaloneRuntime` builds it on an installation home.
-`createRuntime` chooses it only for the jobs in `STANDALONE_JOBS` (the review job, `job: 'reviews'`), so every other job still fails closed with `not-implemented` on an installation set to `standalone`, until builders and the lead run on it.
+`createRuntime` chooses it only for the jobs in `STANDALONE_JOBS` (the review job, `job: 'reviews'`, and the task runner's builders with the commands and notices they use, `job: 'tasks'`), so every other job still fails closed with `not-implemented` on an installation set to `standalone`, until the lead runs on it.
 Everything it knows is in the installation home:
 
 | Path                                 | What it holds                                                                                                                                                                                                                       |
@@ -1042,15 +1042,29 @@ Everything it knows is in the installation home:
 
 #### Reviews on the standalone runtime
 
-On an installation set to `standalone`, the review job (`crewmill reviews`, `recycle/reviews-tick.sh`) starts, counts and retires its review sessions on the standalone runtime; the recycle pass, which also dispatches reviews, fails closed with the rest until builders run there, so the review job alone dispatches them.
+On an installation set to `standalone`, the review job (`crewmill reviews`, `recycle/reviews-tick.sh`) starts, counts and retires its review sessions on the standalone runtime, and the recycle pass dispatches them too, as on Paseo.
 
 - A review's workspace is a standalone local workspace on `review-<id>` in the scratch root, with no Paseo project; folders are compared by real path, since the runtime keeps a folder's real path.
 - The session gets the same `reviewSessionSpec` as on Paseo (the gate's routed entry, the `team`, `role` and `review` labels, `FACTORY_AGENT_ROLE`, `FACTORY_SCRATCH` and `FACTORY_HOME`), and the reviewer role's MCP servers, tools and turn limit come from `runtime-roles.json` under its role label (`reviewer`, `security`), with none by default.
 - The supervisor runs its turn; its `crewmill verdict` names the session by `CREWMILL_SESSION_ID`, so the verdict is checked against the review row as a Paseo agent's is.
-- The verdict notice to the builder does not go yet, since `crewmill send` fails closed there: the verdict is posted and recorded, and the command says `comment posted, but the notice failed`.
+- The verdict notice goes to the builder through the runtime's inbox, as any `crewmill send` does there.
 - Review slots count the review rows as on Paseo, and the installation cap counts the runtime's listing, which holds every session of the installation's projects in its home, by their labels; the supervisor's `maxTurns` also caps the turns running at once, and a review waiting for a turn lists as `running`.
 - Once the verdict is in and the session is idle, the job archives the session and then its workspace record (the folder stays for the scratch sweep), and records the cost the CLI reported for its turns.
 - The supervisor must run (`agents/install.sh on`), with the installation's `crewmill` command on its `PATH`, since a review session runs `crewmill verdict`.
+
+#### Builders on the standalone runtime
+
+On an installation set to `standalone`, the task runner (the recycle job) starts, caps, checks in with, stops and recycles its builder sessions on the standalone runtime with the same rules as on Paseo; `crewmill-task`, the roster, the collectors and the notices to builders (`crewmill send`, check, landing and dependency notices) use it as the `tasks` job.
+
+- A fresh builder's workspace is a standalone worktree (`<home>/worktrees/`) on a new branch off the project's `origin/<base>`, added from the project's checkout, with no Paseo project: the pass neither looks one up nor refuses without one, and the reviewed worktree roots are the runtime's folder and the checkout (`commands/recycle.ts`).
+- The runtime's session list is its own records, so an empty one is the truth: a pass and a fresh start do not need some live team session listed first, as they do against Paseo, whose listing can come back empty by mistake.
+- The session's first prompt is the slot's (`slotPrompt` with `runtime: 'standalone'`), which names no Paseo command; it claims, opens and edits its pull request with `crewmill-task`, which knows it by `CREWMILL_SESSION_ID` (`callerSessionId`), and its pull request's owner markers name that session.
+- Session caps and duplicate checks count the runtime's listing, which shows a session's status in Paseo's names; the recycle job finds a session's running tests and landings by `CREWMILL_SESSION_ID` in its processes' environments (`session-work.ts`) before it archives it.
+- Archiving a finished builder removes its worktree when it is clean, as archiving its Paseo workspace does; a hard stop, or a session that left its pull request open, is archived with `keepWorkspace`, so the worktree stays for the session that takes the task over.
+- A local workspace opened on a folder that is one of the runtime's worktrees is that worktree's workspace, so a replacement or a resumed task works in it, and the worktree goes when its last session is archived, as Paseo removes a worktree with its last workspace.
+- The lead and the other standing seats do not run there yet: the recycle job refuses to start one (`the standalone runtime starts builder sessions only`), and the roster's lead, which the runtime does not list, is left alone.
+- Usage limits and cost come from the CLI's own output only (step D8): a builder whose turn failed lists as `error`, as on Paseo, but no reset time is read for it.
+- The supervisor's `PATH` must hold the installation's `crewmill-task` command as well as `crewmill`, since a builder runs both.
 
 ## Installing
 

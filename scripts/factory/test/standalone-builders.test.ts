@@ -1,0 +1,606 @@
+// The task runner's builder sessions on the standalone runtime (step D5 of
+// docs/plans/easy-setup-and-runtimes.md): the recycle job starts, caps,
+// refuses duplicates of and recycles builder sessions through a real
+// standalone runtime in a temporary installation home, with worktrees added
+// by real git from a real checkout, as it does through Paseo
+// (task-runner.test.ts). GitHub answers from a fixture; no turn runs.
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, test } from 'vitest';
+import { BUILDERS } from '../builders.ts';
+import type { Entry, Routes } from '../capacity.ts';
+import { appendLines, factoryPaths } from '../log.ts';
+import { PRODUCT_REPO, PROJECT } from '../project.ts';
+import { recycle, sessionSpec, type Deps } from '../recycle.ts';
+import { ROW } from '../roster.ts';
+import { realRunner, type RunResult, type Runner } from '../runner.ts';
+import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
+import { createSessionStore } from '../runtime/standalone/store.ts';
+import { worktreeRoot } from '../runtime/standalone/workspaces.ts';
+import type { AgentRuntime } from '../runtime/runtime.ts';
+import { saveSeatState } from '../seat-state.ts';
+import { current } from '../state.ts';
+import { slotPrompt } from '../task-runner.ts';
+import { run as taskCommand } from '../task-main.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { fixtureGit } from './project-fixture.ts';
+
+const NOW = '2026-12-10T10:00:00.000Z';
+/** The roster's lead: not a session of the standalone runtime (step D6 moves it). */
+const LEAD = '9cf01db2-b5de-49f5-8044-3d6fb5e0b665';
+const SONNET: Entry = {
+  provider: 'claude',
+  model: 'claude-sonnet-5-5',
+  thinking: 'high',
+  mode: 'auto',
+};
+const ONE_ENTRY: Routes = Object.fromEntries(
+  BUILDERS.map((role) => [role, [SONNET]]),
+);
+
+interface Issue {
+  id: number;
+  state?: 'open' | 'closed';
+  role?: string;
+}
+
+interface Options {
+  issues?: Issue[];
+  /** The builder session cap; 3 by default. */
+  maxBuilderSessions?: number;
+  /** Starts under 30 minutes ago, so a test sees only the slots it is about. */
+  cooldowns?: readonly string[];
+  /** Roster rows: slot to session ID. */
+  rows?: Record<string, string>;
+}
+
+function git(cwd: string, ...args: string[]) {
+  return fixtureGit(cwd, ...args);
+}
+
+/** A checkout with an `origin/main` to branch builders' worktrees from. */
+function checkoutWithOrigin(): string {
+  const origin = testTempDir('sa-origin-');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', origin]);
+  const checkout = testTempDir('sa-checkout-');
+  execFileSync('git', ['clone', '-q', origin, checkout], { stdio: 'ignore' });
+  writeFileSync(join(checkout, 'README.md'), 'scratch\n');
+  git(checkout, 'add', 'README.md');
+  git(checkout, 'commit', '-q', '-m', 'first');
+  git(checkout, 'push', '-q', 'origin', 'HEAD:main');
+  git(checkout, 'fetch', '-q', 'origin');
+  return realpathSync(checkout);
+}
+
+function setup(options: Options = {}) {
+  const home = testTempDir('sa-builders-');
+  const paths = factoryPaths({ FACTORY_HOME: home });
+  const program = testTempDir('sa-program-');
+  mkdirSync(join(program, 'handover'));
+  const checkout = checkoutWithOrigin();
+  const writeRoster = (rows: Record<string, string>) =>
+    writeFileSync(
+      join(home, 'roster.md'),
+      [
+        '## Roster',
+        '| Role | Agent ID | Model |',
+        '| --- | --- | --- |',
+        `| Lead | ${LEAD} | Claude |`,
+        ...Object.entries(rows).map(
+          ([slot, id]) => `| ${ROW[slot]} | ${id} | Claude |`,
+        ),
+        '',
+      ].join('\n'),
+    );
+  writeRoster(options.rows ?? {});
+  saveSeatState(home, []);
+  // An earlier tick saw every slot startable ten minutes ago.
+  writeFileSync(
+    join(home, 'recycle-seen.json'),
+    JSON.stringify(
+      Object.fromEntries(
+        BUILDERS.map((slot) => [
+          slot,
+          { since: '2026-12-10T09:50:00Z', seen: '2026-12-10T09:50:00Z' },
+        ]),
+      ),
+    ),
+  );
+  if (options.cooldowns)
+    writeFileSync(
+      join(home, 'recycle-last.json'),
+      JSON.stringify(
+        Object.fromEntries(options.cooldowns.map((slot) => [slot, NOW])),
+      ),
+    );
+  const issues = options.issues ?? [];
+  const calls: string[][] = [];
+  const run: Runner = (command, args, runOptions) => {
+    calls.push([command, ...args]);
+    const ok = (stdout: string): RunResult => ({ code: 0, stdout, stderr: '' });
+    // Git is real: the runtime adds and removes worktrees with it.
+    if (command === 'git') return realRunner(command, args, runOptions);
+    if (command === process.execPath) return ok('roster rewritten');
+    if (command === 'ps')
+      return ok(
+        args[0]!.includes('E')
+          ? `${process.pid} node factory recycle PATH=/bin`
+          : `  ${process.pid}  1 node factory recycle`,
+      );
+    if (command === 'gh' && args[0] === 'api') {
+      const path = args[1] === '--method' ? (args[3] ?? '') : (args[1] ?? '');
+      if (args[1] === '--method') return ok('{}');
+      if (path.includes('/pulls?')) return ok('[]');
+      if (/\/comments\?/.test(path)) return ok('[]');
+      if (/\/dependencies\/blocked_by\?/.test(path)) return ok('[]');
+      const id = new RegExp(`^repos/${PRODUCT_REPO}/issues/([1-9]\\d*)$`).exec(
+        path,
+      )?.[1];
+      const issue = issues.find((one) => String(one.id) === id);
+      if (issue)
+        return ok(
+          JSON.stringify({
+            number: issue.id,
+            title: `Item ${issue.id}`,
+            state: issue.state ?? 'open',
+            body: '',
+            labels: [{ name: `role:${issue.role ?? 'backend'}` }],
+          }),
+        );
+    }
+    throw new Error(`unexpected ${command} ${args.join(' ')}`);
+  };
+  const runtime = createStandaloneRuntime({
+    home,
+    run,
+    now: () => new Date(NOW),
+  });
+  // What a collector saw of the issues, in the log `crewmill-task` reads too.
+  appendLines(paths, issues.map(issueLine('2026-12-10T08:00:00Z')));
+  const state = current(paths);
+  const out: string[] = [];
+  const deps: Deps = {
+    paths,
+    run,
+    runtime,
+    now: () => new Date(NOW),
+    mode: 'on',
+    program,
+    roots: [worktreeRoot(home), checkout],
+    scratch: join(program, 'scratch-root'),
+    checkout,
+    routes: ONE_ENTRY,
+    roster: { command: process.execPath, args: ['roster', '--write'] },
+    maxBuilderSessions: options.maxBuilderSessions ?? 3,
+    out: (line) => out.push(line),
+  };
+  const sessions = createSessionStore({ home, now: () => new Date(NOW) });
+  return {
+    deps,
+    state,
+    calls,
+    out,
+    home,
+    paths,
+    checkout,
+    program,
+    runtime,
+    sessions,
+    writeRoster,
+  };
+}
+
+type Setup = ReturnType<typeof setup>;
+
+const text = (out: string[]) => out.join('\n');
+
+/** The runtime's live sessions of a slot. */
+const slotSessions = (runtime: AgentRuntime, slot: string) =>
+  runtime.list().filter((one) => one.labels?.role === slot);
+
+/** Start a builder session for an issue as the task runner does, on a worktree of its own. */
+function builder(
+  t: Setup,
+  slot: string,
+  issue: string,
+  /** When the session starts; NOW by default. */
+  at = NOW,
+): string {
+  const runtime = createStandaloneRuntime({
+    home: t.home,
+    run: t.deps.run,
+    now: () => new Date(at),
+  });
+  const workspace = runtime.workspace.create({
+    isolation: 'worktree',
+    path: t.checkout,
+    branch: `${slot}/issue-${issue}-${at.slice(11, 13)}`,
+    base: 'origin/main',
+    slug: `${slot}-${issue}`,
+  });
+  const spec = sessionSpec(
+    slot,
+    t.program,
+    `${slot} #${issue}`,
+    undefined,
+    workspace.id!,
+    undefined,
+    SONNET,
+    false,
+    false,
+    { issue },
+  );
+  const id = runtime.start(spec).id!;
+  // Its first turn ran and ended: the session waits between turns.
+  t.sessions.claim(id, 1);
+  t.sessions.update(id, (record) => ({
+    ...record,
+    status: 'idle',
+    turns: 1,
+    provider: { ...record.provider, started: true },
+  }));
+  return id;
+}
+
+/** Claim an issue as the session's own `crewmill-task claim` would. */
+function claimAs(t: Setup, slot: string, id: string, issue: string) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = taskCommand(['claim', issue], {
+    env: {
+      FACTORY_HOME: t.home,
+      FACTORY_AGENT_ROLE: slot,
+      CREWMILL_SESSION_ID: id,
+      VITEST: 'true',
+    },
+    paths: t.paths,
+    now: () => new Date(NOW),
+    runner: t.deps.run,
+    runtime: t.runtime,
+    out: (line) => out.push(line),
+    err: (line) => err.push(line),
+  });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+
+describe('the task runner on the standalone runtime', () => {
+  test('starts a builder for a ready issue in an installation with no session and no Paseo project', () => {
+    const t = setup({
+      issues: [{ id: 4100 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const [started] = slotSessions(t.runtime, 'backend-a');
+    expect(started).toMatchObject({
+      status: 'running',
+      labels: { team: PROJECT.team, role: 'backend-a', task: '4100' },
+    });
+    // A worktree of its own in the runtime's folder, on a new branch off origin/main.
+    expect(started!.workspaceId).toMatch(/^ws-[0-9a-f]{12}$/);
+    expect(
+      started!.cwd!.startsWith(`${realpathSync(worktreeRoot(t.home))}/`),
+    ).toBe(true);
+    expect(git(started!.cwd!, 'rev-parse', '--abbrev-ref', 'HEAD')).toMatch(
+      /^backend-a\/issue-4100-\d{8}-\d{4}$/,
+    );
+    // Paseo is never asked anything.
+    expect(t.calls.filter(([command]) => command === 'paseo')).toEqual([]);
+    expect(text(t.out)).toContain('started backend-a:');
+    // Its first prompt is the slot's, in the standalone runtime's words.
+    const prompt = t.sessions.inbox(started!.id)[0]!.message.text;
+    expect(prompt).toContain('Your task is issue #4100.');
+    expect(prompt).toContain(
+      'Run `crewmill-task` and `crewmill` commands outside the sandbox',
+    );
+    expect(prompt).not.toContain('`paseo`');
+    expect(prompt).not.toContain('Paseo');
+  });
+
+  test('the session it started claims its issue under its standalone session ID', () => {
+    const t = setup({
+      issues: [{ id: 4100 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    const [started] = slotSessions(t.runtime, 'backend-a');
+    t.writeRoster({ 'backend-a': started!.id });
+    const claimed = claimAs(t, 'backend-a', started!.id, '4100');
+    expect(claimed).toMatchObject({ code: 0, err: '' });
+    expect(claimed.out).toContain('issue:4100: claimed until');
+    expect(current(t.paths).subjects['issue:4100']?.fields.claimed_by).toBe(
+      `backend-a:${started!.id.replace(/-/g, '').slice(0, 8)}`,
+    );
+    // A session the runtime does not list cannot claim, whatever it says it is.
+    const stranger = claimAs(
+      t,
+      'backend-a',
+      'dddddddd-1111-4222-8333-444444444444',
+      '4100',
+    );
+    expect(stranger.code).toBe(2);
+    expect(stranger.err).toContain(
+      'this session is not listed by the standalone runtime',
+    );
+  });
+
+  test('counts standalone builder sessions against the builder session cap', () => {
+    const t = setup({
+      issues: [{ id: 4100 }, { id: 4101, role: 'frontend' }],
+      maxBuilderSessions: 1,
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const other = builder(t, 'frontend-a', '4099');
+    t.sessions.update(other, (record) => ({ ...record, status: 'running' }));
+    expect(recycle(t.deps, t.state)).not.toBe('failed');
+    expect(slotSessions(t.runtime, 'backend-a')).toEqual([]);
+    expect(text(t.out)).toContain(
+      'not started: backend-a: 1 builder sessions run, the cap is 1',
+    );
+  });
+
+  test('starts no second session for a slot whose standalone session is unarchived', () => {
+    const t = setup({
+      issues: [{ id: 4100 }, { id: 4101 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const first = builder(t, 'backend-a', '4100');
+    t.writeRoster({ 'backend-a': first });
+    expect(claimAs(t, 'backend-a', first, '4100').code).toBe(0);
+    expect(recycle(t.deps, current(t.paths))).not.toBe('failed');
+    expect(slotSessions(t.runtime, 'backend-a').map(({ id }) => id)).toEqual([
+      first,
+    ]);
+    expect(text(t.out)).not.toContain('started backend-a:');
+  });
+
+  test('archives the older of two standalone sessions of a slot, as with Paseo, and removes its clean worktree', () => {
+    const t = setup({
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const older = builder(t, 'backend-a', '4099', '2026-12-10T09:00:00.000Z');
+    const newer = builder(t, 'backend-a', '4100');
+    t.writeRoster({ 'backend-a': newer });
+    const worktree = t.runtime.inspect(older).cwd!;
+    recycle(t.deps, t.state);
+    expect(text(t.out)).toContain(
+      `the older backend-a session ${older.slice(0, 8)} is archived: the role has a newer session ${newer.slice(0, 8)}`,
+    );
+    expect(slotSessions(t.runtime, 'backend-a').map(({ id }) => id)).toEqual([
+      newer,
+    ]);
+    expect(existsSync(worktree)).toBe(false);
+    expect(existsSync(t.runtime.inspect(newer).cwd!)).toBe(true);
+  });
+
+  test('refuses to replace a standing seat on the standalone runtime and starts nothing for it', () => {
+    const t = setup();
+    // A G5 reviewer seat, started at 09:00, that handed over at 10:00: the
+    // recycle job replaces such a seat, which the standalone runtime refuses
+    // until the standing seats move to it (step D6).
+    const earlier = createStandaloneRuntime({
+      home: t.home,
+      run: t.deps.run,
+      now: () => new Date('2026-12-10T09:00:00.000Z'),
+    });
+    const reviewer = earlier.start({
+      role: 'reviewer',
+      entry: SONNET,
+      workspace: earlier.workspace.create({
+        isolation: 'local',
+        path: t.checkout,
+      }).id!,
+      labels: { team: PROJECT.team, role: 'reviewer' },
+      prompt: 'review',
+    }).id!;
+    createSessionStore({
+      home: t.home,
+      now: () => new Date('2026-12-10T09:00:00.000Z'),
+    }).claim(reviewer, 1);
+    t.sessions.update(reviewer, (record) => ({
+      ...record,
+      status: 'idle',
+      updatedAt: '2026-12-10T09:00:00.000Z',
+      lastActivityAt: '2026-12-10T09:00:00.000Z',
+    }));
+    t.writeRoster({ reviewer });
+    mkdirSync(join(t.home, 'handover'), { recursive: true });
+    writeFileSync(
+      join(t.home, 'handover', 'g5.md'),
+      'RECYCLE-OK issue:790 2026-12-10T10:00:00Z\n',
+    );
+    recycle(t.deps, t.state);
+    expect(text(t.out)).toContain(
+      'REFUSED: reviewer: the standalone runtime starts builder sessions only, until the standing seats run on it',
+    );
+    expect(
+      t.runtime.list().filter((one) => one.labels?.role === 'reviewer'),
+    ).toEqual([expect.objectContaining({ id: reviewer })]);
+  });
+
+  test('a hard stop archives the session and keeps its worktree for the task that takes it over', () => {
+    const t = setup({
+      issues: [{ id: 4099 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const id = builder(t, 'backend-a', '4099', '2026-12-10T02:00:00.000Z');
+    t.writeRoster({ 'backend-a': id });
+    expect(claimAs(t, 'backend-a', id, '4099').code).toBe(0);
+    // Eight hours of active turns: the task hard stop's figure.
+    writeFileSync(
+      join(t.home, 'task-costs.json'),
+      JSON.stringify({
+        finished: {},
+        told: {},
+        active: { [id]: { ms: 8 * 60 * 60_000, seenAt: NOW } },
+      }),
+    );
+    const worktree = t.runtime.inspect(id).cwd!;
+    const at = (iso: string) => {
+      t.deps.now = () => new Date(iso);
+      recycle(t.deps, current(t.paths));
+    };
+    at(NOW);
+    // The session is asked for its final handover first.
+    expect(t.sessions.inbox(id).map(({ message }) => message.text)).toEqual([
+      expect.stringMatching(/^TASK HARD STOP:/),
+    ]);
+    at('2026-12-10T10:10:00.000Z');
+    expect(text(t.out)).toContain(
+      `archived backend-a (${id.slice(0, 8)}) at its task hard stop on issue 4099`,
+    );
+    expect(t.runtime.inspect(id)).toMatchObject({ archived: true });
+    expect(existsSync(worktree)).toBe(true);
+    // The next session on that folder works in the same worktree workspace,
+    // which goes once that session is archived with nothing left uncommitted.
+    const resumed = t.runtime.workspace.create({
+      isolation: 'local',
+      path: worktree,
+    });
+    expect(resumed.id).toBe(
+      t.runtime.list({ includeArchived: true }).find((one) => one.id === id)!
+        .workspaceId,
+    );
+  });
+
+  test('recycles a finished task: archives the session, releases its claim, removes its clean worktree and starts the next issue', () => {
+    const t = setup({
+      issues: [{ id: 4100 }, { id: 4101 }],
+      cooldowns: BUILDERS.filter((slot) => slot !== 'backend-a'),
+    });
+    const first = builder(t, 'backend-a', '4100');
+    t.writeRoster({ 'backend-a': first });
+    expect(claimAs(t, 'backend-a', first, '4100').code).toBe(0);
+    const worktree = t.runtime.inspect(first).cwd!;
+    expect(existsSync(worktree)).toBe(true);
+    // The issue closed; the next one is ready.
+    const issues: Issue[] = [{ id: 4100, state: 'closed' }, { id: 4101 }];
+    const closed = setupIssues(t, issues);
+    expect(recycle(t.deps, closed)).toBe('done');
+    expect(text(t.out)).toContain(
+      `archived backend-a (${first.slice(0, 8)}): its task is finished: issue 4100 is closed`,
+    );
+    expect(t.runtime.inspect(first)).toMatchObject({ archived: true });
+    expect(existsSync(worktree)).toBe(false);
+    expect(
+      current(t.paths).subjects['issue:4100']?.fields.claimed_by ?? null,
+    ).toBeNull();
+    // The slot it emptied starts at once, for the next issue.
+    const next = slotSessions(t.runtime, 'backend-a');
+    expect(next).toHaveLength(1);
+    expect(next[0]).toMatchObject({ labels: { task: '4101' } });
+    expect(next[0]!.id).not.toBe(first);
+  });
+});
+
+/** One collector line for an issue, at a time. */
+const issueLine = (ts: string) => (issue: Issue) =>
+  JSON.stringify({
+    v: 1,
+    ts,
+    op: 'set',
+    by: 'collector:test',
+    subject: `issue:${issue.id}`,
+    state: issue.state ?? 'open',
+    fields: { task_role: issue.role ?? 'backend' },
+  });
+
+/** The state after a collector saw these issues, which GitHub now answers. */
+function setupIssues(t: Setup, issues: Issue[]) {
+  appendLines(t.paths, issues.map(issueLine('2026-12-10T09:59:00Z')));
+  const run = t.deps.run;
+  t.deps.run = (command, args, options) => {
+    const path = args[1] ?? '';
+    const id = new RegExp(`^repos/${PRODUCT_REPO}/issues/([1-9]\\d*)$`).exec(
+      path,
+    )?.[1];
+    const issue = issues.find((one) => String(one.id) === id);
+    if (command === 'gh' && issue)
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          number: issue.id,
+          title: `Item ${issue.id}`,
+          state: issue.state ?? 'open',
+          body: '',
+          labels: [{ name: `role:${issue.role ?? 'backend'}` }],
+        }),
+      };
+    return run(command, args, options);
+  };
+  return current(t.paths);
+}
+
+describe('standalone workspaces as the task runner uses them', () => {
+  test('an archive that keeps the workspace leaves a clean worktree; archiving again removes it', () => {
+    const t = setup();
+    const id = builder(t, 'backend-a', '4099');
+    const worktree = t.runtime.inspect(id).cwd!;
+    t.runtime.archive(id, { keepWorkspace: true });
+    expect(t.runtime.inspect(id)).toMatchObject({ archived: true });
+    expect(existsSync(worktree)).toBe(true);
+    t.runtime.archive(id);
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test('a session started on a kept worktree shares its workspace, which goes with that session', () => {
+    const t = setup();
+    const stopped = builder(t, 'backend-a', '4099');
+    const worktree = t.runtime.inspect(stopped).cwd!;
+    const workspace = t.runtime
+      .list()
+      .find((one) => one.id === stopped)!.workspaceId;
+    t.runtime.archive(stopped, { keepWorkspace: true });
+    const opened = t.runtime.workspace.create({
+      isolation: 'local',
+      path: worktree,
+    });
+    expect(opened).toMatchObject({ id: workspace, isolation: 'worktree' });
+    const next = t.runtime.start({
+      role: 'backend-a',
+      entry: SONNET,
+      workspace: opened.id!,
+      labels: { team: PROJECT.team, role: 'backend-a', task: '4099' },
+      prompt: 'continue',
+    }).id!;
+    // The session it took the worktree over from is archived again: the
+    // worktree stays while the new session works in it.
+    t.runtime.archive(stopped);
+    expect(existsSync(worktree)).toBe(true);
+    t.runtime.archive(next);
+    expect(existsSync(worktree)).toBe(false);
+  });
+
+  test('a local folder that is no worktree of the runtime still opens a workspace of its own', () => {
+    const t = setup();
+    const opened = t.runtime.workspace.create({
+      isolation: 'local',
+      path: t.checkout,
+    });
+    expect(opened).toMatchObject({ isolation: 'local', cwd: t.checkout });
+  });
+});
+
+describe('the slot prompt names the runtime it runs on', () => {
+  test("Paseo's prompt is unchanged; the standalone one names no Paseo command or session", () => {
+    const paseo = slotPrompt({
+      slot: 'backend-a',
+      program: '/program',
+      issue: '4100',
+    });
+    expect(paseo).toContain(
+      'Run `crewmill-task` and `paseo` commands outside the sandbox',
+    );
+    expect(paseo).toContain('stamp the owner markers from your Paseo session');
+    const standalone = slotPrompt({
+      slot: 'backend-a',
+      program: '/program',
+      issue: '4100',
+      runtime: 'standalone',
+    });
+    expect(standalone).not.toContain('`paseo`');
+    expect(standalone).not.toContain('Paseo');
+    expect(standalone).toContain('stamp the owner markers from your session');
+  });
+});

@@ -138,7 +138,9 @@ import {
   PREVIEW_WORKSPACE,
   RuntimeError,
   runtimeFor,
+  WORKSPACE_ID,
   type AgentRuntime,
+  type RuntimeKind,
   type SessionSpec,
   type WorkspaceSpec,
 } from './runtime/index.ts';
@@ -805,6 +807,8 @@ export interface SlotTask {
    * when one exists.
    */
   resumed?: { pull: string; savedHandover?: string; left?: boolean };
+  /** The runtime the session runs on, for what its prompt says of it (Paseo when absent). */
+  runtime?: RuntimeKind;
 }
 
 /**
@@ -863,6 +867,7 @@ export function promptFor(
       unownedPull: task.unownedPull,
       otherPull: task.otherPull,
       recovery: task.recovery,
+      ...(task.runtime ? { runtime: task.runtime } : {}),
     });
   return [
     `You are the ${TASK_PROJECT.name} ${seat.title}, a fresh session replacing your predecessor.`,
@@ -921,6 +926,8 @@ export function spawnRefusal(
   expand: (path: string) => string = fullPath,
   /** The role works in a checkout others work in too: only the role must be free. */
   shared = false,
+  /** The list is the runtime's own records (the standalone runtime's): an empty one is the truth. */
+  complete = false,
 ): string | null {
   // A list that does not show the session being replaced is not the real list
   // (an empty answer parses as []): never start a session on it.
@@ -934,6 +941,7 @@ export function spawnRefusal(
   }
   if (
     oldId === null &&
+    !complete &&
     !listed.some((one) => one.labels?.team === TEAM && one.status !== 'closed')
   )
     return `the session list shows no live ${TEAM} session`;
@@ -953,9 +961,6 @@ export function spawnRefusal(
   return null;
 }
 
-/** What Paseo names a workspace: it reaches `paseo run --workspace` and `paseo workspace archive` as an argument. */
-const WORKSPACE_ID = /^wks_[0-9a-f]+$/;
-
 export const PLACEHOLDER_PASEO_PROJECT_ID = 'prj_0000000000000000';
 /** The one Paseo project every team session runs in (owner, 2026-12-06): a workspace per session, never a project of its own. */
 export const PROJECT = PRODUCT.paseoProjectId;
@@ -965,15 +970,27 @@ const isPlaceholderPaseoProject = (id: string) =>
 
 const projectIdOf = (deps: Deps) => deps.paseoProjectId ?? PROJECT;
 
+/**
+ * The Paseo project a new workspace opens in, as `{ id }`: null on the
+ * standalone runtime, where a workspace is its folder alone. Undefined when
+ * Paseo's is not known.
+ */
+function workspaceProject(deps: Deps): { id: string | null } | undefined {
+  if (onStandalone(deps)) return { id: null };
+  const id = projectIdOf(deps);
+  return id.trim() ? { id } : undefined;
+}
+
 /** The workspace a session opens on its worktree, inside the team's project. */
 export const workspaceSpec = (
   role: string,
   cwd: string,
-  projectId = PROJECT,
+  /** The Paseo project, or null on the standalone runtime, which has none. */
+  projectId: string | null = PROJECT,
 ): WorkspaceSpec => ({
   isolation: 'local',
   path: cwd,
-  project: projectId,
+  ...(projectId !== null ? { project: projectId } : {}),
   title: `${TASK_PROJECT.prefix.toUpperCase()} ${role}`,
 });
 
@@ -992,11 +1009,12 @@ export const taskWorkspaceSpec = (
   issue: string,
   checkout: string,
   now: Date,
-  projectId = PROJECT,
+  /** The Paseo project, or null on the standalone runtime, which has none. */
+  projectId: string | null = PROJECT,
 ): WorkspaceSpec => ({
   isolation: 'worktree',
   path: checkout,
-  project: projectId,
+  ...(projectId !== null ? { project: projectId } : {}),
   title: `${TASK_PROJECT.prefix.toUpperCase()} ${slot} #${issue}`,
   branch: `${slot}/issue-${issue}-${minuteStamp(now)}`,
   base: `origin/${PRODUCT.base}`,
@@ -1796,7 +1814,15 @@ const runtimeOf = (deps: Deps) =>
   runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
+    job: 'tasks',
   });
+
+/**
+ * Whether the installation runs its sessions on the standalone runtime: its
+ * session list is its own records, so an empty one is the truth, it has no
+ * Paseo project, and it runs builders but no standing seat yet (step D6).
+ */
+const onStandalone = (deps: Deps) => runtimeOf(deps).kind === 'standalone';
 
 /** One `paseo project ls --json`, or null when the command failed or did not answer with a list. */
 function listProjects(deps: Deps): { projectId?: unknown }[] | null {
@@ -2018,6 +2044,12 @@ interface ArchiveOptions {
   defer?: boolean;
   /** The replacement steps owed once it is archived, read only when it is left pending. */
   owed?: () => ReplacementOwed;
+  /**
+   * A session's workspace stays for the task that takes its work over (a hard
+   * stop, a pull request left open): the standalone runtime would otherwise
+   * remove a clean worktree with the session. Only with `defer: false`.
+   */
+  keepWorkspace?: boolean;
 }
 
 /**
@@ -2032,12 +2064,15 @@ function archiveOnce(
   kind: PendingArchive['kind'],
   id: string,
   what: string,
-  { flags = [], defer = true, owed }: ArchiveOptions = {},
+  { flags = [], defer = true, owed, keepWorkspace }: ArchiveOptions = {},
 ) {
   const runtime = runtimeOf(deps);
   const answer = outcome(() =>
     kind === 'session'
-      ? runtime.archive(id, { force: flags.includes('--force') })
+      ? runtime.archive(id, {
+          force: flags.includes('--force'),
+          ...(keepWorkspace ? { keepWorkspace } : {}),
+        })
       : runtime.workspace.archive(id),
   );
   if (answer.code === 0) return answer;
@@ -2392,11 +2427,12 @@ const settle = (results: Result[]): Result =>
  * role's worktree (workspaceSpec): its ID, or null when none opened.
  */
 function openWorkspace(deps: Deps, role: string, cwd: string): string | null {
+  const project = workspaceProject(deps);
   // An unresolved project ID opens nothing (recyclePass resolves it first).
-  if (!projectIdOf(deps).trim()) return null;
+  if (!project) return null;
   try {
     const id = runtimeOf(deps).workspace.create(
-      workspaceSpec(role, cwd, projectIdOf(deps)),
+      workspaceSpec(role, cwd, project.id),
     ).id;
     return id && WORKSPACE_ID.test(id) ? id : null;
   } catch (error) {
@@ -2417,12 +2453,13 @@ function openTaskWorkspace(
   issue: string,
   now: Date,
 ): string | null {
-  if (!projectIdOf(deps).trim()) return null;
+  const project = workspaceProject(deps);
+  if (!project) return null;
   let id: string | undefined;
   let folder: string | undefined;
   try {
     ({ id, cwd: folder } = runtimeOf(deps).workspace.create(
-      taskWorkspaceSpec(slot, issue, deps.checkout, now, projectIdOf(deps)),
+      taskWorkspaceSpec(slot, issue, deps.checkout, now, project.id),
     ));
   } catch (error) {
     if (error instanceof RuntimeError) return null;
@@ -2479,6 +2516,14 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
+  // The standalone runtime runs builders and reviews; the lead and the other
+  // standing seats move to it in step D6 of the runtimes plan.
+  if (!(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)) {
+    deps.out(
+      `REFUSED: ${role}: the standalone runtime starts builder sessions only, until the standing seats run on it`,
+    );
+    return 'refused';
+  }
   // The scratch root the session is told of; one that cannot be made is said
   // so and the session starts without it.
   const made = ensureScratchRoot(deps.scratch, {
@@ -2993,7 +3038,7 @@ export function staleWorkspace(
   if (!old.workspaceId)
     return { stays: 'the session list names no workspace for it' };
   if (!WORKSPACE_ID.test(old.workspaceId))
-    return { stays: 'its workspace ID is not one Paseo names' };
+    return { stays: 'its workspace ID is not one the runtime names' };
   if (old.workspaceId === keep) return { stays: 'it is the new one' };
   if (old.cwd && samePath(fullPath(old.cwd), checkout))
     return { stays: 'it is the main checkout' };
@@ -3093,7 +3138,7 @@ export function ownWorkspace(
   if (!old.workspaceId)
     return { stays: 'the session list names no workspace for it' };
   if (!WORKSPACE_ID.test(old.workspaceId))
-    return { stays: 'its workspace ID is not one Paseo names' };
+    return { stays: 'its workspace ID is not one the runtime names' };
   // Archiving a workspace removes its worktree: fail closed on its folder.
   const folders = place.folders.flatMap((one) =>
     typeof one === 'string' && one !== '' ? [fullPath(one)] : [],
@@ -4437,8 +4482,10 @@ function reconcileTaskSession(
     );
   }
   if (
-    archiveSession(deps, agent.id, `${slot}: ${short}`, { defer: false })
-      .code !== 0
+    archiveSession(deps, agent.id, `${slot}: ${short}`, {
+      defer: false,
+      keepWorkspace: 'stays' in workspace,
+    }).code !== 0
   )
     return fail(
       deps,
@@ -4955,7 +5002,12 @@ function stopOverdueTasks(
             deps,
             id,
             `${slot}: ${id.slice(0, 8)} at its task hard stop`,
-            { flags: idle ? [] : ['--force'], defer: false },
+            {
+              flags: idle ? [] : ['--force'],
+              defer: false,
+              // The resumed task goes on in its worktree (openResumeWorkspace).
+              keepWorkspace: true,
+            },
           ).code !== 0
         ) {
           deps.out(
@@ -5382,7 +5434,7 @@ function openResumeWorkspace(
   // A worktree another live session works in is not shared: try again later.
   const fresh = listSessions(deps);
   const occupied = fresh
-    ? spawnRefusal(fresh, slot, cwd, null, fullPath, false)
+    ? spawnRefusal(fresh, slot, cwd, null, fullPath, false, onStandalone(deps))
     : 'the session list could not be read';
   if (occupied) {
     deps.out(
@@ -5899,7 +5951,15 @@ function runTasks(
     }
     const duplicate = other
       ? `an unarchived ${slot} session ${other.id.slice(0, 8)} exists`
-      : spawnRefusal(fresh, slot, deps.checkout, null, fullPath, true);
+      : spawnRefusal(
+          fresh,
+          slot,
+          deps.checkout,
+          null,
+          fullPath,
+          true,
+          onStandalone(deps),
+        );
     if (duplicate) {
       deps.out(`REFUSED: ${slot}: ${duplicate}`);
       return { ok: false, kind: 'refused' };
@@ -6102,6 +6162,7 @@ function runTasks(
           ...task,
           decisionContext: issueAnswerContext(live, issue),
           bundleContext: context,
+          runtime: runtimeOf(deps).kind,
         },
       );
     const urgentFastStart =
@@ -6177,7 +6238,7 @@ function runTasks(
       deps.out(
         resume
           ? `DRY: would resume ${slot} on issue ${issue} after ${stopName(resume, true)}: open a workspace on the stopped session's worktree and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`
-          : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: taskWorkspaceSpec(slot, issue, deps.checkout, now, projectIdOf(deps)) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
+          : `DRY: would start a fresh ${slot} session for issue ${issue}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: taskWorkspaceSpec(slot, issue, deps.checkout, now, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       started.set(slot, null);
       reserved.add(issue);
@@ -6521,7 +6582,10 @@ function discover(
 ): { listed: PaseoAgent[]; roster: Roster; unread: Set<string> } | string {
   const listed = listSessions(deps);
   if (!listed) return 'the session list could not be read';
+  // Paseo can answer an empty list it did not mean; the standalone runtime's
+  // list is its own records, so an installation with no session reads as one.
   if (
+    !onStandalone(deps) &&
     !listed.some((one) => one.labels?.team === TEAM && one.status !== 'closed')
   )
     return `the session list shows no live ${TEAM} session`;
@@ -7073,49 +7137,53 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     deps.out('DOUBT: private factory seat state must be initialized');
     return 'refused';
   }
-  let projectId = projectIdOf(deps);
-  let projects: { projectId?: unknown }[] | null = null;
-  // A project file and installation that leave the ID out take the one Paseo
-  // project whose folder is the checkout (local-settings.ts) for this tick.
-  if (!projectId.trim()) {
-    projects = listProjects(deps);
+  // A standalone installation opens its workspaces on folders alone: it has
+  // no Paseo project to find.
+  if (!onStandalone(deps)) {
+    let projectId = projectIdOf(deps);
+    let projects: { projectId?: unknown }[] | null = null;
+    // A project file and installation that leave the ID out take the one Paseo
+    // project whose folder is the checkout (local-settings.ts) for this tick.
+    if (!projectId.trim()) {
+      projects = listProjects(deps);
+      if (!projects) {
+        deps.out(
+          'DOUBT: the Paseo project list could not be read: nothing is done this tick',
+        );
+        return 'refused';
+      }
+      projectId = paseoProjectIdAt(projects, deps.checkout);
+      if (!projectId) {
+        deps.out(
+          `DOUBT: no one Paseo project has the checkout (${deps.checkout}) as its folder, and no product.paseoProjectId is set: nothing is done this tick`,
+        );
+        return 'refused';
+      }
+      deps.paseoProjectId = projectId;
+    }
+    if (isPlaceholderPaseoProject(projectId)) {
+      deps.out(
+        `DOUBT: product.paseoProjectId (${projectId}) is a placeholder: nothing is done this tick`,
+      );
+      return 'refused';
+    }
+    projects ??= listProjects(deps);
     if (!projects) {
       deps.out(
         'DOUBT: the Paseo project list could not be read: nothing is done this tick',
       );
       return 'refused';
     }
-    projectId = paseoProjectIdAt(projects, deps.checkout);
-    if (!projectId) {
+    if (
+      !projects.some(
+        (one) => one && typeof one === 'object' && one.projectId === projectId,
+      )
+    ) {
       deps.out(
-        `DOUBT: no one Paseo project has the checkout (${deps.checkout}) as its folder, and no product.paseoProjectId is set: nothing is done this tick`,
+        `DOUBT: product.paseoProjectId (${projectId}) is unknown to Paseo: nothing is done this tick`,
       );
       return 'refused';
     }
-    deps.paseoProjectId = projectId;
-  }
-  if (isPlaceholderPaseoProject(projectId)) {
-    deps.out(
-      `DOUBT: product.paseoProjectId (${projectId}) is a placeholder: nothing is done this tick`,
-    );
-    return 'refused';
-  }
-  projects ??= listProjects(deps);
-  if (!projects) {
-    deps.out(
-      'DOUBT: the Paseo project list could not be read: nothing is done this tick',
-    );
-    return 'refused';
-  }
-  if (
-    !projects.some(
-      (one) => one && typeof one === 'object' && one.projectId === projectId,
-    )
-  ) {
-    deps.out(
-      `DOUBT: product.paseoProjectId (${projectId}) is unknown to Paseo: nothing is done this tick`,
-    );
-    return 'refused';
   }
   const stoppedByOperator = readStoppedRoles(deps.paths.root);
   const reviewRunnerEnabled = reviewsEnabled(deps.paths);
@@ -8067,12 +8135,12 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         entry,
         stuck !== undefined,
         revived,
-        task,
+        task && { ...task, runtime: runtimeOf(deps).kind },
         wake,
       );
     if (deps.mode === 'dry') {
       deps.out(
-        `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: workspaceSpec(role, inspected.Cwd, projectIdOf(deps)) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
+        `DRY: would archive ${agent.id.slice(0, 8)}, open a workspace (${runtimeOf(deps).describe({ kind: 'workspace.create', spec: workspaceSpec(role, inspected.Cwd, (workspaceProject(deps) ?? { id: projectIdOf(deps) }).id) })}) and run: ${runtimeOf(deps).describe({ kind: 'start', spec: specFor(undefined, deps.scratch) })}`,
       );
       if (slot) dryReplaced.add(agent.id);
       results.push('dry');

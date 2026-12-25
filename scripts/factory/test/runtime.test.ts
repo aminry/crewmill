@@ -19,6 +19,7 @@ import { decisionsSinceTurn } from '../decision-context.ts';
 import { emptyState, foldLines } from '../fold.ts';
 import { InstallationError } from '../installation.ts';
 import { defaultHome } from '../installation-registry.ts';
+import { resumeLimited } from '../limit-resume.ts';
 import { factoryPaths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { ownerSessions } from '../pr-owner-markers.ts';
@@ -711,9 +712,13 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(createRuntime({ run: dummyRun, root: projectRoot }).kind).toBe(
       'paseo',
     );
-    // The review job runs on it (step D4); every other job still fails closed.
+    // The review job (step D4) and the builders' task job (step D5) run on
+    // it; every other job still fails closed.
     expect(
       createRuntime({ run: dummyRun, root: installRoot, job: 'reviews' }).kind,
+    ).toBe('standalone');
+    expect(
+      createRuntime({ run: dummyRun, root: installRoot, job: 'tasks' }).kind,
     ).toBe('standalone');
     expect(
       runtimeFor(dummyRun, { root: installRoot, job: 'reviews' }).list(),
@@ -745,6 +750,16 @@ describe('installation settings name the runtime and default to paseo', () => {
         () => undefined,
       ),
     ).toThrow(/standalone.*not implemented/i);
+    expect(() =>
+      resumeLimited({
+        run: neverCalled,
+        now: new Date('2026-12-24T12:00:00.000Z'),
+        root: installRoot,
+        env: { FACTORY_HOME: installRoot },
+        out: () => undefined,
+      }),
+    ).toThrow(/standalone.*not implemented/i);
+    // The recycle pass runs the builders there, and never asks Paseo.
     initSeatState(installRoot);
     expect(() =>
       recycle(
@@ -761,7 +776,7 @@ describe('installation settings name the runtime and default to paseo', () => {
         },
         emptyState(),
       ),
-    ).toThrow(/standalone.*not implemented/i);
+    ).not.toThrow();
   });
 
   test('refuses option-like IDs, invalid filters, and conflicting ListScope combinations at the Paseo boundary', () => {
@@ -885,14 +900,16 @@ describe('installation settings name the runtime and default to paseo', () => {
     ).toThrow(InstallationError);
   });
 
-  test('pr-check-notices fails closed when installation-settings.json selects an unimplemented runtime', () => {
-    const root = testTempDir('runtime-pr-check-notices-');
+  test('a factory command fails closed when installation-settings.json selects an unimplemented runtime', () => {
+    // pr-check-notices ran here until the builders' task job moved to the
+    // standalone runtime (step D5); the cost tick still has no standalone side.
+    const root = testTempDir('runtime-cost-tick-');
     const checkout = projectFixture(join(root, 'product'));
     writeInstallationSettings(root, { runtime: 'standalone' });
     const cli = resolve(import.meta.dirname, '../factory.ts');
     const result = spawnSync(
       process.execPath,
-      ['--experimental-strip-types', cli, 'pr-check-notices'],
+      ['--experimental-strip-types', cli, 'cost', 'tick'],
       {
         encoding: 'utf8',
         env: {
@@ -910,8 +927,8 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(result.stderr + result.stdout).toMatch(
       /standalone.*not implemented/i,
     );
-    expect(existsSync(join(root, 'pr-check-notices.json'))).toBe(false);
-    expect(existsSync(join(root, 'budget-rulings.json'))).toBe(false);
+    expect(existsSync(join(root, 'cost-snapshots.jsonl'))).toBe(false);
+    expect(existsSync(join(root, 'cost'))).toBe(false);
   });
 });
 

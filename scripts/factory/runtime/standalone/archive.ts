@@ -3,7 +3,8 @@
 // is clean and no other live session runs in it; otherwise it stays, and the
 // session record says why (`workspaceKept`), git's own refusal included.
 // Archiving the session again tries again, so a kept worktree goes once its
-// changes are committed.
+// changes are committed. A session archived with `keepWorkspace` leaves its
+// workspace to the caller, as Paseo does with every archive.
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
 
@@ -43,7 +44,12 @@ export function settleArchivedWorkspace(
   id: string,
 ): void {
   const record = sessions.read(id);
-  if (record.status !== 'archived' || record.turn || !record.workspaceId)
+  if (
+    record.status !== 'archived' ||
+    record.turn ||
+    !record.workspaceId ||
+    record.keepWorkspace
+  )
     return;
   const workspace = workspaces.read(record.workspaceId);
   if (workspace.archivedAt) return;

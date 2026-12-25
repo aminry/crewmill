@@ -14,6 +14,7 @@ import { join, posix } from 'node:path';
 import { isBuilderRole, seatOf, type BuilderRole } from './builders.ts';
 import { checkoutGit, PRODUCT_DIR } from './project-bootstrap.ts';
 import type { CheckRequestSettings } from './project-types.ts';
+import type { RuntimeKind } from './runtime/runtime.ts';
 import {
   CHECK_REQUEST,
   MAIN_HEALTH,
@@ -631,6 +632,8 @@ export interface SlotPrompt {
   measurementSelfPost?: boolean;
   /** The project's check request; CHECK_REQUEST when absent. */
   checkRequest?: CheckRequestSettings | null;
+  /** The runtime the session runs on; Paseo when absent. */
+  runtime?: RuntimeKind;
 }
 
 /** Resolve the slot's notebook from the same reviewed tree as the project settings. */
@@ -706,7 +709,7 @@ export function slotPrompt(options: SlotPrompt): string {
       ? 'Continue the adopted pull request and answer the review verdicts, queue failures and landing notice that come to you as messages. '
       : 'Build it, open its pull request, and answer the review verdicts, queue failures and landing notice that come to you as messages. ' +
         'Open builder drafts with `crewmill-task pr-open <branch> --title <title> --body-file <file>` (add `--repo factory` for a factory PR). ') +
-    'Edit descriptions with `crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>`. Both commands stamp the owner markers from your Paseo session.';
+    `Edit descriptions with \`crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>\`. Both commands stamp the owner markers from your ${options.runtime === 'standalone' ? '' : 'Paseo '}session.`;
   const checkRequest =
     options.checkRequest === undefined ? CHECK_REQUEST : options.checkRequest;
   // Under a check request the heavy checks run only when asked (check-request.ts).
@@ -722,7 +725,9 @@ export function slotPrompt(options: SlotPrompt): string {
     'After pushing, wait for the factory notice with the check result for your current head, including while the PR is a draft. Do not poll GitHub or ask the lead for the result. ' +
     'Once your pull request is approved and green, take your own landing step as the rules say (mark a draft ready; queue it where its repository has a merge queue), then end your turn and wait for the message that comes to you (the landing, a queue failure, or why GitHub refused the merge): do not watch logs, poll GitHub or check the merge yourself.';
   const shell =
-    'Run `crewmill-task` and `paseo` commands outside the sandbox (use escalated execution when available).';
+    options.runtime === 'standalone'
+      ? 'Run `crewmill-task` and `crewmill` commands outside the sandbox (use escalated execution when available).'
+      : 'Run `crewmill-task` and `paseo` commands outside the sandbox (use escalated execution when available).';
   const seat = seatOf(slot);
   const second =
     seat === slot
