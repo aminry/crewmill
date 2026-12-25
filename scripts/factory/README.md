@@ -63,6 +63,7 @@ crewmill landed [--write]         process landings from Mergify (dry by default;
 crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
 crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
 crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 crewmill offboard --new --name <name> [--dry-run] [--yes]
@@ -1125,6 +1126,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A head needs G6 when its labels say so or when the paths it changes match the product's own rule (`guarded-paths`, the rule `Review gates` applies).
   G6 is also required after an incomplete file read or when the PR reaches the gate's 300-file limit.
   The collector reads the paths when G5 approves, `crewmill status` lists such a pull request under "waiting for review" (or in the queue) as "waiting for G6" with its other queue blockers kept, the builder check-in says the same, and `labelsNeedG6`, `g6Needed` and `g6Missing` in `review-facts.ts` are the one factory copy of the decision.
+- `pr-stalled` goes to the lead as a `DECISION` once per head and state, when the [pull request mover](#the-pull-request-mover-pr-moverts) has no action left on a state that has outlived twice its limit; the hint names the pull request, the state, its age and what was tried.
 - `review-queued` goes to the lead once per review request and reason when a request has stayed queued `notices.reviewQueuedMin` minutes, and again when the reason changes ([a review that stays queued](#a-review-that-stays-queued)).
 - `ask-open` goes to the desk as a decision.
   `gate-budget` and `reset-over-cap` stay in the log because the reset job acts or opens an ask.
@@ -1277,6 +1279,7 @@ With a Self-check complete for every gate the head needs, it asks the owed gates
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
 When only the `Head:` line is missing, on a Self-check that names no head, a head whose own change is this head's (the approval-carry rule), or a head since which only merges came (rule 1), it writes the line, once per head, and asks.
 Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
+An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head from every gate it asked, it reached the queue and is done; otherwise it is lost, and asked again as a failed request is, within the same three tries, while a gate already queued keeps its row.
 Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
 The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
 A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
@@ -1300,8 +1303,32 @@ Once the base is merged, a clean merge carries the approvals; otherwise the revi
 `approved-waiting` acts on an approved draft with green checks, where each gate the head needs (at least one) gave its latest verdict as an approval of this very head, whose owner session is gone (closed, stopped, or no longer listed by Paseo) or is the roster's lead: the factory takes the owner's landing step and marks it ready, through the same GraphQL mutation auto-queue uses, after a fresh read finds it open, still a draft on this head of the project's own repository and not held.
 It leaves a draft whose owner is a live builder or that has no owner marker, one that needs no gate or holds only an approval carried from an earlier head (auto-queue holds the same for promoting a draft), one whose approval lists fold-in items still to push, one held by a recorded decision, a lead handoff or an open ask on its issues, and one not on a landing branch.
 For an approved draft whose checks the pass has not seen green, it reads them only when it would mark that draft ready and its head has settled.
-A failed mark is tried again after ten minutes, at most three times on a head.
+A failed mark is tried again after ten minutes, at most three times on a head, and so is a mark a stopped pass left unfinished on a pull request still a draft (one GitHub shows ready is done).
 The later build steps act on the other states.
+
+#### Stalled: the lead hears when the mover has nothing left to try
+
+Each state has a limit, for a normal and a priority pull request (`STATE_LIMIT_MIN`, the design's table): `draft-red` 60 and 20 minutes, `in-review` 45 and 20, `changes` 30 and 15, `approved-dirty` 15 and 10, `approved-waiting` 15 and 5.
+The two the table acts on at once are measured from the wait before their action: `review-owed` from the ten-minute settle time, `review-blocked` from the 30 (or 15) minutes an owner has for a fix.
+When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state (`pr-mover-stalled.ts` decides; the pass records the report before it gives the line to the routes).
+No action is left:
+
+- on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again (a stale `Head:` line on a branch build step 3 routes is step 3's until an ask follows it);
+- on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
+- on `approved-waiting` once the pass marked the draft ready, or its marks failed or were lost three times.
+
+The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
+A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action yet on `draft-red`.
+Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
+
+#### Measuring the mover
+
+`pr-mover.json` keeps a week and a day of hours: each hour's passes, GitHub requests and the actions taken by kind.
+The lead-message ledger (`lead-messages-<month>.jsonl` in the factory home, `lead-messages.ts`) gets one line for each message delivered to the lead's session, with no text: when, by which path, and its kinds.
+A watch message counts the route kind of each of its lines; a message sent with `sendToRole` (`crewmill send lead`, or a factory pass) counts its first word (`decision`, `blocked`, `incident`, `owner`, ..., else `other`).
+`crewmill mover-report [--days <1-8>]` prints the last days' passes, requests against the 5,000 an hour the account shares, actions by kind, and lead messages by day and kind, for the week's measurement the design asks for.
 
 ## Main CI safety net
 

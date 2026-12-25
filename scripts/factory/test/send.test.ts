@@ -20,6 +20,7 @@ import { emptyState, foldLines } from '../fold.ts';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
+import { readLeadMessages } from '../lead-messages.ts';
 
 const ID = {
   lead: '9cf01db2-b5de-49f5-8044-3d6fb5e0b665',
@@ -889,4 +890,43 @@ test('a wake notice to the desk carries only open owner decisions newer than its
       '{"ask":"ask:new-owner","question":"Proceed?","options":[{"id":"1","label":"Go"},{"id":"2","label":"Wait"}]}',
     'An unrelated notice',
   ]);
+});
+
+test('a message delivered to the lead is counted in the ledger by its first word, with no text', () => {
+  const root = testTempDir('send-ledger-');
+  const calls: string[][] = [];
+  let sendCode = 0;
+  const run: Runner = (_command, args) => {
+    calls.push(args);
+    return {
+      code: args[0] === 'send' ? sendCode : 0,
+      stderr: '',
+      stdout: JSON.stringify(
+        args[0] === 'ls' ? listed : { Id: args[1], Archived: false },
+      ),
+    };
+  };
+  const deps = {
+    roster,
+    run,
+    env: { FACTORY_PROJECT_ID: 'p-1' },
+    out: () => undefined,
+    now: () => Date.parse('2026-12-24T12:00:00Z'),
+    ledgerRoot: root,
+  };
+  expect(sendToRole(deps, 'lead', 'DECISION: the secret plan').code).toBe(0);
+  expect(sendToRole(deps, 'lead', 'BLOCKED: no runner').code).toBe(0);
+  expect(sendToRole(deps, 'lead', 'Hello there').code).toBe(0);
+  expect(sendToRole(deps, 'platform', 'DECISION: not the lead').code).toBe(0);
+  sendCode = 1;
+  expect(sendToRole(deps, 'lead', 'DECISION: undelivered').code).toBe(1);
+  const text = readFileSync(join(root, 'lead-messages-2026-12.jsonl'), 'utf8');
+  expect(text).not.toContain('secret');
+  expect(readLeadMessages(root, new Date(0), new Date('2027-01-01'))).toEqual(
+    ['decision', 'blocked', 'other'].map((kind) => ({
+      at: '2026-12-24T12:00:00.000Z',
+      via: 'send',
+      kinds: [kind],
+    })),
+  );
 });
