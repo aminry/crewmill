@@ -5,6 +5,7 @@
 import { json, type Runner } from '../runner.ts';
 import {
   issueBodyDependencies,
+  TaskAttachError,
   TaskStoreWriteError,
   type CloseReason,
   type ClosingTask,
@@ -45,6 +46,8 @@ function isValidRepo(repo: string): boolean {
 
 const MAX_PAGES = 20;
 const BLOCKER_PAGE = 100;
+/** How many times a sub-issue link is posted before it counts as failed. */
+const LINK_TRIES = 2;
 const VALID_STATES = new Set(['open', 'closed', 'all']);
 const VALID_SORTS = new Set(['created', 'updated']);
 const VALID_DIRECTIONS = new Set(['asc', 'desc']);
@@ -242,20 +245,43 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
       throw new Error(`invalid GitHub issue number: ${JSON.stringify(id)}`);
   };
 
-  /** Link an issue (by its internal ID) under a parent; true when GitHub took it. */
-  const postSubIssue = (parentId: string, subIssueId: number) =>
-    run(
-      'gh',
-      [
-        'api',
-        '--method',
-        'POST',
-        `repos/${repo}/issues/${parentId}/sub_issues`,
-        '-F',
-        `sub_issue_id=${subIssueId}`,
-      ],
-      { timeoutMs: 10_000 },
-    ).code === 0;
+  /**
+   * Link an issue under a parent: null once GitHub holds the link, else why
+   * not. GitHub refuses a link it already holds (one an earlier try made, or a
+   * call whose answer was lost), so a refusal is read back. A link still
+   * missing is tried once more, unless the issue is under another parent,
+   * which a second try does not change.
+   */
+  const linkSubIssue = (parentId: string, childId: string): string | null => {
+    if (!dbIds.has(childId)) store.get(childId);
+    const subIssueId = dbIds.get(childId);
+    if (subIssueId === undefined)
+      return `GitHub did not supply the internal ID of #${childId}`;
+    let reason = '';
+    for (let attempt = 0; attempt < LINK_TRIES; attempt += 1) {
+      const result = run(
+        'gh',
+        [
+          'api',
+          '--method',
+          'POST',
+          `repos/${repo}/issues/${parentId}/sub_issues`,
+          '-F',
+          `sub_issue_id=${subIssueId}`,
+        ],
+        { timeoutMs: 10_000 },
+      );
+      if (result.code === 0) return null;
+      reason = result.stderr.trim() || `exit ${result.code}`;
+      const child = store.get(childId);
+      if (child?.parentId === parentId) return null;
+      if (child?.parentId)
+        return `#${childId} is under #${child.parentId}: ${reason}`;
+      if (child?.hasForeignParent)
+        return `#${childId} is under an issue of another repository: ${reason}`;
+    }
+    return reason;
+  };
 
   const store: TaskStore = {
     kind: 'github-issues',
@@ -543,17 +569,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           `GitHub did not return an issue number for ${repo}`,
         );
       rememberDbId(created);
-      if (task.parentId !== undefined) {
-        if (!Number.isSafeInteger(created.id) || created.id! <= 0)
-          throw new TaskStoreWriteError(
-            `GitHub did not return an internal ID to attach #${created.number} to #${task.parentId}`,
-          );
-        if (!postSubIssue(task.parentId, created.id!))
-          throw new TaskStoreWriteError(
-            `could not attach #${created.number} to parent #${task.parentId}`,
-          );
-      }
-      return toTask(
+      const made = toTask(
         {
           ...created,
           title: created.title ?? task.title,
@@ -561,12 +577,21 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
           state: created.state ?? 'open',
           labels:
             created.labels ?? (task.labels ?? []).map((name) => ({ name })),
-          ...(task.parentId !== undefined && !created.parent_issue_url
-            ? { parent_issue_url: `${repoUrl}/issues/${task.parentId}` }
-            : {}),
         },
         repoUrl,
       );
+      if (task.parentId === undefined || made.parentId === task.parentId)
+        return made;
+      // The issue exists from here on: a link that fails throws it with the
+      // error, so the caller links it rather than creating a second one.
+      const why = linkSubIssue(task.parentId, made.id);
+      if (why !== null)
+        throw new TaskAttachError(
+          `could not attach #${made.id} to parent #${task.parentId}: ${why}`,
+          made,
+          task.parentId,
+        );
+      return { ...made, parentId: task.parentId };
     },
 
     update(id: string, change: TaskChange): void {
@@ -862,16 +887,7 @@ export function createGitHubTaskStore(run: Runner, repo: string): TaskStore {
     attachSubTask(parentId: string, childId: string): boolean {
       assertIssueId(parentId);
       assertIssueId(childId);
-      let subIssueId = dbIds.get(childId);
-      if (subIssueId === undefined) {
-        store.get(childId);
-        subIssueId = dbIds.get(childId);
-      }
-      if (!Number.isSafeInteger(subIssueId) || subIssueId! <= 0) return false;
-      if (postSubIssue(parentId, subIssueId!)) return true;
-      // GitHub refuses a link it already holds: one an earlier try made, or a
-      // call whose answer was lost.
-      return store.get(childId)?.parentId === parentId;
+      return linkSubIssue(parentId, childId) === null;
     },
 
     detachSubTask(parentId: string, childId: string): boolean {

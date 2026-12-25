@@ -17,6 +17,7 @@ import { current } from '../state.ts';
 import {
   createGitHubTaskStore,
   guardedTaskStore,
+  TaskAttachError,
   TaskStoreWriteError,
   taskStore,
   type NewTask,
@@ -423,6 +424,144 @@ describe('GitHubTaskStore implementation', () => {
     linked = false;
     expect(store.attachSubTask('40', '43')).toBe(false);
     expect(() => store.attachSubTask('40', '../1')).toThrow(/invalid/);
+  });
+
+  test('create with a parent tries a failed link once more, reads a lost answer back, and carries the created task when the link keeps failing', () => {
+    const calls: string[] = [];
+    // Each outcome GitHub gives the link POSTs, in order: true makes the link.
+    let links: ('link' | 'fail' | 'lost')[] = [];
+    let linked = false;
+    const run: Runner = (command, args) => {
+      if (args[3] === `repos/${repo}/issues`) {
+        calls.push('create');
+        linked = false;
+        return ok({
+          id: 9042,
+          number: 42,
+          title: 'Goal task',
+          body: 'Details',
+          state: 'open',
+          labels: [{ name: 'role:backend' }],
+          repository_url: repoUrl,
+        });
+      }
+      if (args[3] === `repos/${repo}/issues/40/sub_issues`) {
+        calls.push(`link ${args.at(-1)}`);
+        const outcome = links.shift() ?? 'fail';
+        if (outcome === 'fail')
+          return linked
+            ? { code: 1, stdout: '', stderr: 'HTTP 422: already a sub-issue' }
+            : { code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway\n' };
+        linked = true;
+        return outcome === 'link'
+          ? ok({ id: 9042 })
+          : { code: 1, stdout: '', stderr: 'timed out after 10000 ms' };
+      }
+      if (args[1] === `repos/${repo}/issues/42`) {
+        calls.push('read');
+        return ok({
+          id: 9042,
+          number: 42,
+          title: 'Goal task',
+          body: 'Details',
+          state: 'open',
+          labels: [{ name: 'role:backend' }],
+          repository_url: repoUrl,
+          ...(linked ? { parent_issue_url: `${repoUrl}/issues/40` } : {}),
+        });
+      }
+      return { code: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` };
+    };
+    const store = taskStore(run, { repo, guard: GUARD });
+    const input = {
+      title: 'Goal task',
+      body: 'Details',
+      labels: ['role:backend'],
+      parentId: '40',
+    };
+
+    // A link that fails once is read back, then tried once more.
+    links = ['fail', 'link'];
+    expect(store.create(input)).toMatchObject({ id: '42', parentId: '40' });
+    expect(calls).toEqual([
+      'create',
+      'link sub_issue_id=9042',
+      'read',
+      'link sub_issue_id=9042',
+    ]);
+
+    // A link GitHub made but whose answer was lost is read back, not posted again.
+    calls.length = 0;
+    links = ['lost'];
+    expect(store.create(input)).toMatchObject({ id: '42', parentId: '40' });
+    expect(calls).toEqual(['create', 'link sub_issue_id=9042', 'read']);
+
+    // A link that keeps failing throws with the created task, and nothing undoes the create.
+    calls.length = 0;
+    links = ['fail', 'fail'];
+    let caught: unknown;
+    try {
+      store.create(input);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(TaskAttachError);
+    expect(caught).toBeInstanceOf(TaskStoreWriteError);
+    const failure = caught as TaskAttachError;
+    expect(failure.message).toBe(
+      'could not attach #42 to parent #40: HTTP 502: Bad Gateway',
+    );
+    expect(failure.parentId).toBe('40');
+    expect(failure.task).toMatchObject({
+      id: '42',
+      title: 'Goal task',
+      labels: ['role:backend'],
+      parentId: null,
+    });
+    expect(calls).toEqual([
+      'create',
+      'link sub_issue_id=9042',
+      'read',
+      'link sub_issue_id=9042',
+      'read',
+    ]);
+
+    // The caller puts the carried task under the parent by its ID.
+    calls.length = 0;
+    links = ['link'];
+    expect(store.attachSubTask(failure.parentId, failure.task.id)).toBe(true);
+    expect(calls).toEqual(['link sub_issue_id=9042']);
+  });
+
+  test('a link refused because the task is under another parent is not tried again', () => {
+    const calls: string[] = [];
+    const run: Runner = (command, args) => {
+      if (args[3] === `repos/${repo}/issues/40/sub_issues`) {
+        calls.push('link');
+        return {
+          code: 1,
+          stdout: '',
+          stderr: 'HTTP 422: issue may not contain duplicate sub-issues',
+        };
+      }
+      if (args[1] === `repos/${repo}/issues/43`) {
+        calls.push('read');
+        return ok({
+          id: 9043,
+          number: 43,
+          title: 'Filed task',
+          body: '',
+          state: 'open',
+          labels: [],
+          repository_url: repoUrl,
+          parent_issue_url: `${repoUrl}/issues/39`,
+        });
+      }
+      return { code: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` };
+    };
+    const store = taskStore(run, { repo, guard: GUARD });
+    expect(store.attachSubTask('40', '43')).toBe(false);
+    expect(calls).toEqual(['read', 'link', 'read']);
   });
 
   test('create, update, comment, close, detachSubTask and closedBy issue exact GitHub calls', () => {

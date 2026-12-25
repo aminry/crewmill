@@ -872,7 +872,10 @@ Only the owner's shell or the current lead session runs it.
 - Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
   Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
   A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
-- Once every task is filed, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
+- The task store links each new issue under the goal itself: a refused link is read back, since GitHub refuses a link it already holds, and a link still missing is tried once more.
+  When the link still fails, the store hands back the issue it created, so the run keeps its number for the tasks that depend on it, files the rest, and tries that link again at the end.
+  An issue still not under the goal fails the run without a record, and the next run puts it under the goal; a filed issue is never closed to undo its create.
+- Once every task is filed and under the goal, it posts a `crewmill-goal-filed` record on the goal with the head and the issues.
   A newer approved head files only its new tasks and posts a new record; an issue filed from an earlier head whose task the plan dropped is left as it is.
 
 The filed issues are task issues like any other: the backlog collector reads their labels and dependencies, and the dispatcher starts builders on them.
