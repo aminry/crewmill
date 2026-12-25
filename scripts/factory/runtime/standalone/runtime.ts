@@ -58,15 +58,37 @@ function singleLine(value: string, what: string): string {
   return value;
 }
 
-function sessionView(record: SessionRecord): RuntimeSession {
+/**
+ * A session's status in the names the factory reads (RuntimeSession.status):
+ * `running` while a turn runs or a message waits for one, `error` once a turn
+ * failed or turns are held until `resume`, `closed` once archived, and `idle`
+ * between turns with nothing waiting. The record keeps the runtime's own.
+ */
+export function factoryStatus(
+  record: SessionRecord,
+  waiting: boolean,
+): 'running' | 'idle' | 'error' | 'closed' {
+  if (record.status === 'archived') return 'closed';
+  if (record.turn) return 'running';
+  if (record.held) return 'error';
+  if (waiting) return 'running';
+  return record.status === 'failed' ? 'error' : 'idle';
+}
+
+const providerName = (record: SessionRecord) =>
+  record.entry.model === undefined
+    ? record.entry.provider
+    : `${record.entry.provider}/${record.entry.model}`;
+
+function sessionView(
+  record: SessionRecord,
+  status: RuntimeSession['status'],
+): RuntimeSession {
   return {
     id: record.id,
     ...(record.title ? { name: record.title } : {}),
-    provider:
-      record.entry.model === undefined
-        ? record.entry.provider
-        : `${record.entry.provider}/${record.entry.model}`,
-    status: record.status,
+    provider: providerName(record),
+    status,
     cwd: record.cwd,
     workspaceId: record.workspaceId ?? null,
     labels: { ...record.labels },
@@ -103,6 +125,17 @@ export function createStandaloneRuntime(
     if (!SESSION_ID.test(id) || !sessions.exists(id))
       refuse(`no standalone session ${JSON.stringify(id)}`);
     return sessions.read(id);
+  };
+
+  const statusOf = (record: SessionRecord) => {
+    let waiting: boolean;
+    try {
+      waiting = sessions.waiting(record.id);
+    } catch {
+      // An inbox it cannot read holds work all the same.
+      waiting = true;
+    }
+    return factoryStatus(record, waiting);
   };
 
   const live = (id: string): SessionRecord => {
@@ -262,7 +295,7 @@ export function createStandaloneRuntime(
       sessions.enqueue(record.id, spec.prompt, 'queue');
       sessions.log(
         record.id,
-        `started: role ${record.role}, ${sessionView(record).provider}, in ${record.cwd}`,
+        `started: role ${record.role}, ${providerName(record)}, in ${record.cwd}`,
       );
       if (spec.waitSeconds !== undefined) waitFor(record.id, spec.waitSeconds);
       return {
@@ -287,7 +320,7 @@ export function createStandaloneRuntime(
         }
         if (record.status === 'archived' && !scope.includeArchived) return [];
         if (label && record.labels[label[0]] !== label[1]) return [];
-        return [sessionView(record)];
+        return [sessionView(record, statusOf(record))];
       });
     },
 
@@ -314,7 +347,7 @@ export function createStandaloneRuntime(
       return {
         id: record.id,
         ...(record.title ? { name: record.title } : {}),
-        status: record.status,
+        status: statusOf(record),
         ...(record.entry.mode ? { mode: record.entry.mode } : {}),
         ...(record.entry.model ? { model: record.entry.model } : {}),
         ...(record.entry.thinking ? { thinking: record.entry.thinking } : {}),

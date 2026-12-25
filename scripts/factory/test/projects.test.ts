@@ -289,6 +289,10 @@ describe('choosing a project', () => {
     expect(
       pick({ env: { FACTORY_HOME: dir, PASEO_AGENT_ID: blogReviewer } }),
     ).toBe('blog');
+    // A standalone session names itself with CREWMILL_SESSION_ID.
+    expect(
+      pick({ env: { FACTORY_HOME: dir, CREWMILL_SESSION_ID: blogReviewer } }),
+    ).toBe('blog');
 
     // --project and FACTORY_PROJECT_ID override the seat lookup.
     expect(

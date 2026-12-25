@@ -221,8 +221,11 @@ describe('the standalone runtime', () => {
       prompt: 'first task',
       title: 'Builder one',
     }).id!;
+    // The record says `starting`; the listing says what the factory reads:
+    // its first prompt waits for a turn, so it is running.
+    expect(t.store.read(id).status).toBe('starting');
     expect(t.runtime().list()).toMatchObject([
-      { id, status: 'starting', labels: { team: 'crew', role: 'builder' } },
+      { id, status: 'running', labels: { team: 'crew', role: 'builder' } },
     ]);
 
     const first = t.supervisor();
@@ -260,9 +263,14 @@ describe('the standalone runtime', () => {
 
     // A new supervisor and a new runtime: only the records carry the session.
     const second = t.supervisor();
-    expect(t.runtime().send(id, 'second task', 'queue')).toEqual({
+    // A message with no behavior waits for the running turn, as `queue`.
+    expect(t.runtime().send(id!, 'second task')).toEqual({
       delivered: true,
     });
+    expect(t.store.inbox(id!)).toMatchObject([
+      { message: { behavior: 'queue', text: 'second task' } },
+    ]);
+    expect(t.runtime().list()).toMatchObject([{ id, status: 'running' }]);
     await until(
       second,
       () => t.store.read(id).turns === 2 && !t.store.read(id).turn,

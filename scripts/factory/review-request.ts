@@ -59,13 +59,15 @@ import { tierForHead, tierOfDelta } from './review-tier-read.ts';
 import { limitFor } from './priority-labels.ts';
 import { REVIEW_WAIT_MIN } from './resets/watch.ts';
 import { json, type Runner } from './runner.ts';
+import { WORKSPACE_ID } from './runtime/runtime.ts';
 import { writePrivate } from './seat-state.ts';
 import type { FactoryState } from './fold.ts';
 import { current } from './state.ts';
 
 export const SHA = /^[0-9a-f]{40}$/;
 export const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-export const WORKSPACE = /^wks_[0-9a-f]+$/;
+/** A review's workspace, which the installation's runtime opened (runtime.ts). */
+export const WORKSPACE = WORKSPACE_ID;
 export { REVIEW_LABEL } from './project-roles.ts';
 export const REVIEW_ROLLOUT = 'review-sessions.on';
 export { REVIEW_ARCHIVE } from './review-archive.ts';
