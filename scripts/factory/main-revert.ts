@@ -13,12 +13,8 @@ import { rateProblem } from './collectors/github.ts';
 import { jobLog } from './job-log.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';
-import {
-  issueComments,
-  landingOwner,
-  MERGE_BOT,
-  namedBuilder,
-} from './mergify-landed.ts';
+import { issueComments, landingOwner, namedBuilder } from './mergify-landed.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { pushRevert } from './main-revert-git.ts';
 import { failingTests, matchFlake, type FlakyIssue } from './red-report.ts';
 import { guardedPaths, needsG6 } from './project-input.ts';
@@ -603,9 +599,15 @@ function autoRevert(deps: Deps, say: (reason: string) => void): void {
     read<Pull>(`pulls/${linked.number}`),
     PRODUCT.repo,
   );
+  const landed = productQueueEngine(run).status({
+    repo: PRODUCT.repo,
+    number: landing.number,
+    merged: Boolean(landing.merged_at),
+    mergedBy: landing.merged_by?.login ?? null,
+  });
   if (
     landing.number !== linked.number ||
-    landing.merged_by?.login !== MERGE_BOT ||
+    !(landed.kind === 'landed' && landed.byEngine) ||
     landing.merge_commit_sha !== sha ||
     !landing.merged_at ||
     landing.base?.ref !== PRODUCT.base
@@ -722,9 +724,15 @@ function autoSafetyRevert(
   if (!elapsed) return false;
 
   const landing = ownerReadable(read<Pull>(`pulls/${number}`), PRODUCT.repo);
+  const landed = productQueueEngine(run).status({
+    repo: PRODUCT.repo,
+    number: landing.number,
+    merged: Boolean(landing.merged_at),
+    mergedBy: landing.merged_by?.login ?? null,
+  });
   if (
     landing.number !== number ||
-    landing.merged_by?.login !== MERGE_BOT ||
+    !(landed.kind === 'landed' && landed.byEngine) ||
     landing.merge_commit_sha !== sha ||
     !landing.merged_at ||
     landing.base?.ref !== PRODUCT.base

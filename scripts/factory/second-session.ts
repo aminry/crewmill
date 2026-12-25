@@ -7,7 +7,10 @@
 // does not hold. Anything unread or unclear counts as work to do.
 import { issueCommentsRest } from './collectors/github.ts';
 import { latestCheck, type CheckRun } from './factory-merge.ts';
-import { QUEUED_LABEL } from './factory-queue.ts';
+import {
+  configuredQueueEngineForProject,
+  productQueueEngine,
+} from './merge-queue/index.ts';
 import type { SubjectState } from './fold.ts';
 import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
@@ -42,8 +45,14 @@ export interface PullFacts {
 export function pullWait(facts: PullFacts): string | null {
   const { draft, labels, checks } = facts;
   if (facts.changes || facts.conflict || checks === 'failure') return null;
-  if (labels.includes('queued')) return 'in the merge queue';
-  if (labels.includes('dequeued') || facts.gateFailed) return null;
+  const queueStatus = productQueueEngine().status({
+    repo: PRODUCT.repo,
+    number: 0,
+    labels,
+  });
+  if (queueStatus.kind === 'queued' || queueStatus.kind === 'checking')
+    return 'in the merge queue';
+  if (queueStatus.kind === 'left' || facts.gateFailed) return null;
   if (labels.includes(FACTORY.holdLabel)) return 'held';
   if (facts.reviewPending) return 'in review';
   if (checks === 'pending') return 'running checks';
@@ -264,13 +273,22 @@ export function factoryWait(
     }
     const subject = input.subjects[`pr:${number}`];
     if (!subject || subject.sha !== head) continue;
+    const productEngine = productQueueEngine();
+    const productStatus = productEngine.status({
+      repo,
+      number,
+      labels: names(subject.fields.labels),
+    });
     if (
       subject.state === 'queued' ||
-      names(subject.fields.labels).includes(QUEUED_LABEL)
+      productStatus.kind === 'queued' ||
+      productStatus.kind === 'checking'
     )
       return named(pull, 'in the merge queue');
     if (subject.fields.ci === 'pending') return named(pull, 'running checks');
   }
+  const factoryEngine =
+    configuredQueueEngineForProject(FACTORY) ?? productQueueEngine();
   for (const pull of live) {
     let facts: ReturnType<typeof factoryLive>;
     try {
@@ -281,7 +299,12 @@ export function factoryWait(
     // A conflicting head gets no CI run at all (GitHub runs no
     // `pull_request` workflow on it), so a check not reported is no wait.
     if (!facts || facts.mergeable === false) continue;
-    if (facts.labels.includes(QUEUED_LABEL))
+    const factoryStatus = factoryEngine.status({
+      repo: pull.repo,
+      number: pull.number,
+      labels: facts.labels,
+    });
+    if (factoryStatus.kind === 'queued' || factoryStatus.kind === 'checking')
       return named(pull, 'in the merge queue');
     if (facts.checks === 'pending') return named(pull, 'running checks');
   }

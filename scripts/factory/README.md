@@ -63,6 +63,7 @@ crewmill landed [--write]         process landings from Mergify (dry by default;
 crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
 crewmill memory-check [dir]       report memory files that break the role-prefix rule (changes nothing)
 crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]  builder outcomes per model and work type, per project and in total
+crewmill mover-report [--days <1-8>]  the pull request mover's GitHub requests and actions, and the messages delivered to the lead by kind, over the last days (default 7; mover-report.ts)
 crewmill nightly                  (the watch job's: dispatch the nightly full run when none has started by 03:05Z; `nightly-dispatch.off` in the factory home stops it)
 crewmill offboard <id> --join <installation> [--dry-run] [--yes]
 crewmill offboard --new --name <name> [--dry-run] [--yes]
@@ -247,8 +248,8 @@ So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no g
 A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
 With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
 Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
-When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
-The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
+When exactly one job of a product draft attempt stopped at a slot guard (`Require a draft slot` or `Require a secret slot`), the watcher retries it once per head after verifying the PR still uses the base workflow.
+The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft criterion preflight`, `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
 A job of a called workflow is never taken for a refusal, since the base-workflow check does not cover its code.
 An ordinary failure, a refused retry or a failed second attempt reaches the builder in a red notice.
@@ -742,7 +743,17 @@ It checks at most 5 pull requests a tick, never-checked and longest-unchecked fi
 
 A criterion is named by a `Refs <TASK>.<ACn>` line of a landed pull request, read with the parser of the landing run's `criterion-coverage` check, or by the `pr:check` block older pull requests carry.
 A bare `Refs <TASK>` and a `no-task` pull request name none.
+A pull request with the project's `noTask` label (`no-task` by default) keeps its task references while open so ownership reads work as usual, and never completes a plan task or proves any criterion once landed; the `github` collector writes the landing's `labels` as it leaves or is backfilled so a label change right before merge is kept.
 A task is `done` once its landed pull requests name all its criteria between them.
+
+Correcting a task already marked done only by such a landing: if the landed pull request's record in `events.jsonl` already carries the `noTask` label, folding with the fix leaves the task open and its issue claimable with no log edit.
+Otherwise (for example, `no-task` was added just before merge on an older release, or a landing that covered only part of a task needs to link only the criteria it covered), append one `collector:github` `set` event for `pr:<N>` to `events.jsonl` under `events.lock` (never rewrite the log):
+
+- To keep the landing from completing the task at all, set `fields.labels` to include the project's `noTask` label (preserving its other labels) or drop `task:<ID>` from `fields.refs`, for example `{"v":1,"ts":"<UTC>","by":"collector:github","op":"set","subject":"pr:<N>","fields":{"labels":["no-task"]}}`.
+- To credit only the criteria it actually covered, set `fields.linkCriteria` to only those criterion IDs and omit the `noTask` label from `fields.labels` (and remove that label on GitHub if the landing is still eligible for `github` backfill so a later backfill does not overwrite `linkCriteria`).
+- If `task:<ID>` itself was already set to `state: "done"`, reopen its issue on GitHub (which `history` clears on its next pass) or append a `collector:plan` `set` event with `"state":"next","fields":{"done_at":null,"pr":null,"proved_by":null}` for `task:<ID>`.
+
+The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
 
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
@@ -1125,6 +1136,7 @@ The self-watch job never sends them, and the lead's `crewmill watch --all` shows
   A head needs G6 when its labels say so or when the paths it changes match the product's own rule (`guarded-paths`, the rule `Review gates` applies).
   G6 is also required after an incomplete file read or when the PR reaches the gate's 300-file limit.
   The collector reads the paths when G5 approves, `crewmill status` lists such a pull request under "waiting for review" (or in the queue) as "waiting for G6" with its other queue blockers kept, the builder check-in says the same, and `labelsNeedG6`, `g6Needed` and `g6Missing` in `review-facts.ts` are the one factory copy of the decision.
+- `pr-stalled` goes to the lead as a `DECISION` once per head and state, when the [pull request mover](#the-pull-request-mover-pr-moverts) has no action left on a state that has outlived twice its limit; the hint names the pull request, the state, its age and what was tried.
 - `review-queued` goes to the lead once per review request and reason when a request has stayed queued `notices.reviewQueuedMin` minutes, and again when the reason changes ([a review that stays queued](#a-review-that-stays-queued)).
 - `ask-open` goes to the desk as a decision.
   `gate-budget` and `reset-over-cap` stay in the log because the reset job acts or opens an ask.
@@ -1224,7 +1236,7 @@ A failed send is not recorded, so the next run tries again; a line that disappea
 `watch/install.sh --uninstall` removes the job.
 
 Before it sends, the job runs `crewmill nightly`.
-With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>`.
+With a merge-freeze probe configured, the factory admits the nightly at 03:05 UTC on the configured base with `nightly=true` and `pool=<runner.nightlyPool>` (empty for a project with no `runner`).
 An active freeze, a release-candidate run (a `Full CI` dispatch on the base or any branch, or any dispatch of the CI workflow on a `release/*` branch or a `release-*` tag, whatever its title), or an active main CI safety net defers it until the hold clears.
 The factory runs at most one heavy full run at a time: a release run first, then the safety net, then the nightly.
 While the project's release tool keeps `release-window.json` in the factory home (name, branch, opened, expires; written on cut, refreshed on each release step, removed on deploy or `window close`), the nightly and the main CI safety net both wait, until its `expires` and never more than 12 hours after the file was last written.
@@ -1277,6 +1289,7 @@ With a Self-check complete for every gate the head needs, it asks the owed gates
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
 When only the `Head:` line is missing, on a Self-check that names no head, a head whose own change is this head's (the approval-carry rule), or a head since which only merges came (rule 1), it writes the line, once per head, and asks.
 Otherwise the owner gets `review-self-check` once per head and gate with what the Self-check lacks, the same line the review-ready pass sends, and the pass reads the body again every ten minutes, so a Self-check completed without a push is asked.
+An ask the pass recorded but never finished (it stopped mid-ask) is settled by the next pass: with a review row for its head from every gate it asked, it reached the queue and is done; otherwise it is lost, and asked again as a failed request is, within the same three tries, while a gate already queued keeps its row.
 Build step 3 routes a fix that waits on its owner to a seat, with a deadline (rule 3), on a ready pull request or a draft of a builder's branch.
 The fix is a `CHANGES` verdict on the head, or rule 1's stale head: a Self-check complete but for a `Head:` line that names another head whose change since is more than base merges, which the factory may not replace.
 A live builder owner has 30 minutes from the verdict (15 for a priority pull request), or 10 minutes from the `review-self-check` line for a stale head, then gets `pr-deadline` with a time another 30 (or 15) minutes on.
@@ -1300,8 +1313,32 @@ Once the base is merged, a clean merge carries the approvals; otherwise the revi
 `approved-waiting` acts on an approved draft with green checks, where each gate the head needs (at least one) gave its latest verdict as an approval of this very head, whose owner session is gone (closed, stopped, or no longer listed by Paseo) or is the roster's lead: the factory takes the owner's landing step and marks it ready, through the same GraphQL mutation auto-queue uses, after a fresh read finds it open, still a draft on this head of the project's own repository and not held.
 It leaves a draft whose owner is a live builder or that has no owner marker, one that needs no gate or holds only an approval carried from an earlier head (auto-queue holds the same for promoting a draft), one whose approval lists fold-in items still to push, one held by a recorded decision, a lead handoff or an open ask on its issues, and one not on a landing branch.
 For an approved draft whose checks the pass has not seen green, it reads them only when it would mark that draft ready and its head has settled.
-A failed mark is tried again after ten minutes, at most three times on a head.
+A failed mark is tried again after ten minutes, at most three times on a head, and so is a mark a stopped pass left unfinished on a pull request still a draft (one GitHub shows ready is done).
 The later build steps act on the other states.
+
+#### Stalled: the lead hears when the mover has nothing left to try
+
+Each state has a limit, for a normal and a priority pull request (`STATE_LIMIT_MIN`, the design's table): `draft-red` 60 and 20 minutes, `in-review` 45 and 20, `changes` 30 and 15, `approved-dirty` 15 and 10, `approved-waiting` 15 and 5.
+The two the table acts on at once are measured from the wait before their action: `review-owed` from the ten-minute settle time, `review-blocked` from the 30 (or 15) minutes an owner has for a fix.
+When a state the pass acted on has lasted twice its limit on the head, at least one limit has passed since the pass's last action, and the pass has no action of its own left, the lead gets one `pr-stalled` line for that head and state (`pr-mover-stalled.ts` decides; the pass records the report before it gives the line to the routes).
+No action is left:
+
+- on a draft's `review-owed` once its last ask was refused, found nothing owed, reached the queue and ended with no verdict, or failed or was lost three times;
+- on a draft's `review-blocked` once its owner was told what the Self-check lacks and no ask is left to make again (a stale `Head:` line on a branch build step 3 routes is step 3's until an ask follows it);
+- on `approved-dirty` once its owner was told to merge the base, or the scratch merge found the head clean three times while GitHub still calls it conflicting (`merge-check:clean(3)`);
+- on `approved-waiting` once the pass marked the draft ready, or its marks failed or were lost three times.
+
+The line names the state, its age in minutes and what was tried, as `<kind>:<result>` with a count past one (`ask:error(2),ask:lost`).
+A pull request a recorded decision or lead hand-off holds is not reported, a new head starts the clock again, and a `hold` label is the `held` state, which has no limit.
+A state the pass took no action on is not reported by it: a ready pull request's review is the review-ready pass's, a stuck review is the `review-queued` notice's, an approved pull request whose owner is gone or is the lead is the hand-off passes', a `CHANGES` fix (`changes`) and a stale `Head:` line are build step 3's, which tells the lead itself (`pr-unrouted`) when no seat takes one, and the pass has no action yet on `draft-red`.
+Step 3's deadline, hand-off or `pr-unrouted` line on a head holds no other state's report, and a stale `Head:` line on a branch step 3 does not route (one no builder slot names) is reported as any other gap.
+
+#### Measuring the mover
+
+`pr-mover.json` keeps a week and a day of hours: each hour's passes, GitHub requests and the actions taken by kind.
+The lead-message ledger (`lead-messages-<month>.jsonl` in the factory home, `lead-messages.ts`) gets one line for each message delivered to the lead's session, with no text: when, by which path, and its kinds.
+A watch message counts the route kind of each of its lines; a message sent with `sendToRole` (`crewmill send lead`, or a factory pass) counts its first word (`decision`, `blocked`, `incident`, `owner`, ..., else `other`).
+`crewmill mover-report [--days <1-8>]` prints the last days' passes, requests against the 5,000 an hour the account shares, actions by kind, and lead messages by day and kind, for the week's measurement the design asks for.
 
 ## Main CI safety net
 

@@ -9,6 +9,8 @@
 // prompt, so it gets the message (lead, 2026-12-02) once no other session of its
 // role is awake and `paseo inspect` shows it unarchived. The watch job shares
 // the check but reloads nothing.
+import { recordLeadMessage, sentKind } from './lead-messages.ts';
+import { factoryPaths } from './log.ts';
 import {
   BUILDER_SEATS,
   matchOwnerMarker,
@@ -203,6 +205,8 @@ export interface SendDeps {
   joinTurn?: boolean;
   /** The clock for the turn age in the delivery line; defaults to Date.now. */
   now?: () => number;
+  /** The factory home whose lead-message ledger counts a message to the lead; the environment's home when absent. */
+  ledgerRoot?: string;
 }
 
 /**
@@ -211,6 +215,27 @@ export interface SendDeps {
 export function deskTag(role: string, env: NodeJS.ProcessEnv): string {
   const project = env.FACTORY_PROJECT_ID;
   return role === 'lead' && project ? `[${project}] ` : '';
+}
+
+/**
+ * Count a message delivered to the lead in the ledger of the factory home
+ * this process runs for (lead-messages.ts). Counting never stops a message:
+ * a home that cannot be named (a test's thin environment) counts nothing.
+ */
+function countLeadMessage(deps: SendDeps, message: string) {
+  let root: string;
+  try {
+    root = deps.ledgerRoot ?? factoryPaths(deps.env).root;
+  } catch {
+    return;
+  }
+  recordLeadMessage(
+    root,
+    'send',
+    [sentKind(message)],
+    new Date((deps.now ?? Date.now)()),
+    deps.out,
+  );
 }
 
 /** 0 sent, 1 refused or failed, 2 a usage error. */
@@ -324,6 +349,7 @@ export function sendToRole(
       1,
       `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : sent.stderr.trim().split('\n')[0]?.slice(0, 160) || 'no message'}`,
     );
+  if (role === 'lead') countLeadMessage(deps, message);
   deps.out(
     deliveryLine(
       name,

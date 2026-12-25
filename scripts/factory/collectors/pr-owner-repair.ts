@@ -4,6 +4,7 @@ import type { Context } from '../collect.ts';
 import type { FactoryState } from '../fold.ts';
 import { readRoster } from '../product.ts';
 import { namesTeam, PRODUCT, TASK_PROJECT } from '../project.ts';
+import { productQueueEngine } from '../merge-queue/index.ts';
 import {
   ownerSessions,
   readOwnerMarkers,
@@ -76,7 +77,7 @@ export function repairOwnerMarkers(
         project === undefined || namesTeam(project, TASK_PROJECT.team))(
         readOwnerMarkers(pull.body).project,
       ) &&
-      !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
+      !productQueueEngine().isDraft({ branch: pull.headRefName }) &&
       BUILDER_SEATS.some(({ role }) => pull.headRefName.startsWith(`${role}/`)),
   );
   if (!builders.length) return problems;

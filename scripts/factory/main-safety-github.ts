@@ -1,7 +1,10 @@
 // GitHub and first-parent evidence for the main CI safety net.
 import { jobLog } from './job-log.ts';
 import { landingOf } from './landings.ts';
-import { MERGE_BOT } from './mergify-landed.ts';
+import {
+  productQueueEngine,
+  type MergeQueueEngine,
+} from './merge-queue/index.ts';
 import { namedByTitle } from './queue-members.ts';
 import { coversFullRun, greenReleaseRuns } from './release-ci.ts';
 import {
@@ -239,7 +242,11 @@ function runIsMainDispatch(item: Run): boolean {
   );
 }
 
-export function safetyGitHub(run: Runner, product: string) {
+export function safetyGitHub(
+  run: Runner,
+  product: string,
+  queueEngine: MergeQueueEngine = productQueueEngine(run),
+) {
   const read: Runner = (command, args, options) =>
     run(command, args, { ...options, timeoutMs: options?.timeoutMs ?? 15_000 });
   const api = <T>(path: string) =>
@@ -447,10 +454,13 @@ export function safetyGitHub(run: Runner, product: string) {
       for (const pull of recentPulls) {
         if (
           !validId(pull.number) ||
-          pull.user?.login !== MERGE_BOT ||
           pull.user?.type !== 'Bot' ||
           pull.head?.repo?.full_name !== PRODUCT.repo ||
-          !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix) ||
+          !queueEngine.isDraft({
+            branch: pull.head.ref,
+            author: pull.user?.login,
+            title: pull.title,
+          }) ||
           !SHA.test(pull.head.sha) ||
           pull.base?.repo?.full_name !== PRODUCT.repo ||
           pull.base?.ref !== PRODUCT.base ||
@@ -505,12 +515,18 @@ export function safetyGitHub(run: Runner, product: string) {
     pull: (commit: Commit) => {
       if (!validId(commit.pull)) return null;
       const pull = api<Pull>(`pulls/${commit.pull}`);
+      const landed = queueEngine.status({
+        repo: PRODUCT.repo,
+        number: pull.number,
+        merged: Boolean(pull.merged_at),
+        mergedBy: pull.merged_by?.login ?? null,
+      });
       return pull.number === commit.pull &&
         pull.base?.ref === PRODUCT.base &&
         pull.base?.repo?.full_name === PRODUCT.repo &&
         pull.merge_commit_sha === commit.sha &&
-        pull.merged_at &&
-        pull.merged_by?.login === MERGE_BOT
+        landed.kind === 'landed' &&
+        landed.byEngine
         ? pull
         : null;
     },

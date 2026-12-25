@@ -8,6 +8,11 @@ import { ROLL_UPS, isNoVerdict, isRollUp } from './ci-jobs.ts';
 import { jobLog } from './job-log.ts';
 import { checkedSpec, fullTitle } from './main-safety-github.ts';
 import {
+  createMergifyEngine,
+  createNoneEngine,
+  type MergeQueueEngine,
+} from './merge-queue/index.ts';
+import {
   RETRY_WAIT_MS,
   STANDING_MARKER,
   STANDING_TITLE,
@@ -72,6 +77,8 @@ export interface HealthProject {
   standingLabels: string[];
   /** Who opens the merge queue's drafts, and their branches. */
   mergeQueue?: { bot: string; branchPrefix: string };
+  /** Merge-queue engine used to recognize drafts and query queue runs. */
+  queueEngine?: MergeQueueEngine;
 }
 
 export interface HealthConfig {
@@ -785,14 +792,35 @@ export function healthGitHub(
   }
 
   /** The draft pull request a queue run tested, its members and its changed paths. */
+  const queueEngine: MergeQueueEngine =
+    project.queueEngine ??
+    (project.mergeQueue
+      ? createMergifyEngine({
+          repo,
+          base,
+          config: {
+            bot: project.mergeQueue.bot,
+            branchPrefix: project.mergeQueue.branchPrefix,
+            variable: '',
+            value: '',
+          },
+          requiredChecks: [],
+          run,
+        })
+      : createNoneEngine({
+          repo,
+          base,
+          mergeMethod: 'squash',
+          requiredChecks: [],
+          run,
+        }));
+
   function draftOf(item: SignalRun) {
-    const bot = project.mergeQueue?.bot;
     let number = item.draft;
     // A closed draft's run names no pull request, and GitHub lists none for
     // its commit: its branch finds it.
     if (number === undefined) {
-      if (!item.branch?.startsWith(project.mergeQueue!.branchPrefix))
-        return 'none';
+      if (!queueEngine.isDraft({ branch: item.branch })) return 'none';
       const query = new URLSearchParams({
         state: 'all',
         head: `${repo.split('/')[0]}:${item.branch}`,
@@ -818,8 +846,11 @@ export function healthGitHub(
     if (!pull) return null;
     if (
       pull.number !== number ||
-      pull.user?.login !== bot ||
-      !pull.head?.ref?.startsWith(project.mergeQueue!.branchPrefix) ||
+      !queueEngine.isDraft({
+        branch: pull.head?.ref,
+        author: pull.user?.login,
+        title: pull.title,
+      }) ||
       pull.base?.ref !== base
     )
       return 'none';
@@ -831,7 +862,7 @@ export function healthGitHub(
     // The paths of the pull request the run tested, read whole or not at all.
     let files: string[] | null = null;
     if (
-      pull.head.sha === item.sha &&
+      pull.head?.sha === item.sha &&
       typeof pull.changed_files === 'number' &&
       pull.changed_files < DRAFT_FILES_LIMIT
     ) {
@@ -921,7 +952,7 @@ export function healthGitHub(
         tests: listed.tests,
         failedJobs,
       };
-    if (!project.mergeQueue) return empty;
+    if (queueEngine.kind === 'none') return empty;
     const draft = draftOf(item);
     if (draft === 'none') return empty;
     if (!draft) return later();
@@ -1089,15 +1120,14 @@ export function healthGitHub(
           )
             listed.push(signal('push', item));
       }
-      const queue = project.mergeQueue;
-      if (sources?.queue && queue) {
+      if (sources?.queue && queueEngine.kind !== 'none') {
         // Only a red draft can name a test. A project's CI may cancel the
         // rest of a draft once a job failed, so a cancelled draft is read too.
         for (const status of QUEUE_RED) {
           const query = new URLSearchParams({
             event: 'pull_request',
             status,
-            actor: queue.bot,
+            ...(queueEngine.bot ? { actor: queueEngine.bot } : {}),
             per_page: '100',
           });
           const runs = actionData<{
@@ -1121,7 +1151,7 @@ export function healthGitHub(
               item.conclusion !== status ||
               item.event !== 'pull_request' ||
               typeof item.head_branch !== 'string' ||
-              !item.head_branch.startsWith(queue.branchPrefix) ||
+              !queueEngine.isDraft({ branch: item.head_branch }) ||
               item.head_repository?.full_name !== repo
             )
               continue;

@@ -19,10 +19,12 @@ import { BUILDER_SEATS } from './builders.ts';
 import { conditionText } from './approved-waiting.ts';
 import {
   DEADLINE_LINE,
+  STALLED_LINE,
   UNROUTED_LINE,
   type LeadReason,
 } from './pr-mover-lines.ts';
 import { REVIEW_QUEUED_KIND, reviewQueuedHint } from './review-queued.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import type { Roster } from './product.ts';
 import type { Runner } from './runner.ts';
 import {
@@ -300,6 +302,8 @@ export interface NotifyDeps {
    * a transient API failure does not clear and duplicate an active alert.
    */
   preserveKinds?: ReadonlySet<string>;
+  /** Count a message delivered to the lead, with its lines' kinds (lead-messages.ts). */
+  leadMessage?: (kinds: string[]) => void;
   out: (line: string) => void;
 }
 
@@ -394,6 +398,17 @@ function addressees(
     const hint = reviewQueuedHint(line);
     return hint ? [{ role: 'lead', hint }] : [];
   }
+  if (kind === 'pr-stalled') {
+    const parsed = STALLED_LINE.exec(line);
+    if (!parsed) return [];
+    const [, number, state, head, minutes, tried] = parsed;
+    return [
+      {
+        role: 'lead',
+        hint: `https://github.com/${PRODUCT.repo}/pull/${number} has been ${state} for ${minutes} min at ${head!.slice(0, 9)}, and the factory has no action left on it (tried ${tried!.split(',').join(', ')}): hand it to a seat, rule on it, or hold it.`,
+      },
+    ];
+  }
   if (to === 'lead' && kind === 'pr-unrouted') {
     const parsed = UNROUTED_LINE.exec(line);
     if (!parsed) return [];
@@ -410,7 +425,7 @@ function addressees(
       kind === 'queue-draft-no-ci'
         ? {
             role: 'lead',
-            hint: 'dequeue from the top of that stack (@mergifyio dequeue) and queue them again in order',
+            hint: productQueueEngine().notices.stackDequeueHint,
           }
         : kind === INCIDENT_KIND
           ? { role: 'lead', hint: OWNER_STEP }
@@ -487,7 +502,7 @@ function addressees(
       : kind === 'pr-waiting'
         ? 'check the pull request and its current workflow state'
         : queueDraft
-          ? `your pull request is in Mergify's queue (draft #${queueDraft}): its page shows the queue state, and a dequeue after a failed draft is reported there`
+          ? productQueueEngine().notices.draftWait(queueDraft)
           : 'check the pull request and its queue state';
   const owners = (deps.ownerRoles?.(subject) ?? []).filter((role) =>
     BUILDER_ROLES.has(role),
@@ -784,6 +799,8 @@ export function notifyRoutes(lines: string[], deps: NotifyDeps): string[] {
       refuse(batch);
       continue;
     }
+    if (role === 'lead')
+      deps.leadMessage?.(batch.map((item) => item.key.split(' ')[0]!));
     for (const item of batch) {
       for (const key of item.deferredKeys ?? []) deferred.delete(key);
       if (!item.deferredKeys || lineKey(item.line))

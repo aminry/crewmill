@@ -1,12 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Factory project configuration",
-  "description": "Version 1 of .factory/project.yml, read from the project's default-branch commit.",
+  "description": "Version 1 of .factory/project.yml, read from the project's default-branch commit. A field left out takes the default docs/reference/project-file-defaults.md lists, and a part that serves only some products (a runner fleet, staging, resets, databases) defaults to none.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "version": {
       "const": 1
+    },
+    "preset": {
+      "description": "How the project is run, which picks the review policy it takes when it sets none: solo takes G5 on every change but documentation (agent configuration is not documentation), team G5 on every change and G6 too on workflows, settings, manifests and security paths, and custom (the default) adds none.",
+      "enum": ["solo", "team", "custom"]
     },
     "queueGate": {
       "type": "object",
@@ -269,27 +273,7 @@
             "taskSession": {
               "$ref": "#/$defs/text"
             }
-          },
-          "required": [
-            "role",
-            "size",
-            "wave",
-            "epic",
-            "type",
-            "task",
-            "epicType",
-            "deferred",
-            "blocked",
-            "trainPriority",
-            "releaseCritical",
-            "flaky",
-            "bug",
-            "ready",
-            "noTask",
-            "needsG6",
-            "risk",
-            "taskSession"
-          ]
+          }
         },
         "workflows": {
           "type": "object",
@@ -307,8 +291,7 @@
             "reviewGates": {
               "$ref": "#/$defs/relativePath"
             }
-          },
-          "required": ["ci", "reviewGates"]
+          }
         },
         "reviewGates": {
           "type": "object",
@@ -488,30 +471,7 @@
           "$ref": "#/$defs/positiveInteger"
         }
       },
-      "required": [
-        "repo",
-        "owner",
-        "name",
-        "base",
-        "paseoProject",
-        "paseoWorktreeRoot",
-        "checkout",
-        "programDir",
-        "checkoutFromProgram",
-        "plansDir",
-        "inputScript",
-        "teamDoc",
-        "ledger",
-        "releaseLog",
-        "workerPackage",
-        "labels",
-        "workflows",
-        "reviewGates",
-        "queueChecks",
-        "prCheck",
-        "mergeQueue",
-        "trainLogIssue"
-      ]
+      "required": ["repo", "base", "queueChecks"]
     },
     "builderSeats": {
       "type": "array",
@@ -536,8 +496,7 @@
         "costNoteMultiple": {
           "$ref": "#/$defs/positiveInteger"
         }
-      },
-      "required": ["team", "ownerBranches", "costNoteMultiple"]
+      }
     },
     "planId": {
       "type": "object",
@@ -619,14 +578,7 @@
         "scratch": {
           "$ref": "#/$defs/relativePath"
         }
-      },
-      "required": [
-        "home",
-        "configDir",
-        "dashboardConfig",
-        "heavySlots",
-        "scratch"
-      ]
+      }
     },
     "factoryJobPrefix": {
       "$ref": "#/$defs/launchdName"
@@ -880,10 +832,9 @@
               }
             }
           },
-          "required": ["maxRounds", "default", "classes"]
+          "required": ["default"]
         }
-      },
-      "required": ["g6Approval", "roles", "exempt", "scriptReadMarkdown"]
+      }
     },
     "standing": {
       "type": "object",
@@ -895,8 +846,7 @@
         "security": {
           "$ref": "#/$defs/standing"
         }
-      },
-      "required": ["reviewer", "security"]
+      }
     },
     "reportOnlyRoles": {
       "type": "array",
@@ -1169,16 +1119,7 @@
         "costSamples": {
           "$ref": "#/$defs/positiveInteger"
         }
-      },
-      "required": [
-        "prefix",
-        "rules",
-        "areas",
-        "startsPerTick",
-        "maxBuilderSessions",
-        "desk",
-        "costSamples"
-      ]
+      }
     },
     "usage": {
       "type": "object",
@@ -1262,8 +1203,7 @@
             }
           }
         }
-      },
-      "required": ["pollMs", "sessionPct", "weeklyPct", "weeklyPaceMarginPct"]
+      }
     },
     "resetRecipes": {
       "type": "object",
@@ -1563,30 +1503,10 @@
           "description": "Prints a full run's per-test report for main health, given the run ID; the run's report artifact is the fallback.",
           "$ref": "#/$defs/opsHook"
         }
-      },
-      "required": ["scheduled", "watchProbes"]
+      }
     }
   },
-  "required": [
-    "version",
-    "product",
-    "builderSeats",
-    "project",
-    "planId",
-    "factoryPaths",
-    "factoryJobPrefix",
-    "retiredJobs",
-    "dashboardName",
-    "runner",
-    "review",
-    "standing",
-    "reportOnlyRoles",
-    "retiredRoles",
-    "factory",
-    "task",
-    "usage",
-    "ops"
-  ],
+  "required": ["version", "product", "builderSeats"],
   "$defs": {
     "text": {
       "type": "string",
@@ -1665,16 +1585,25 @@
           "$ref": "#/$defs/slug"
         },
         "row": {
+          "description": "The roster row. Default: the role's words capitalized (platform-a: Platform A).",
           "$ref": "#/$defs/text"
         },
         "key": {
+          "description": "The roster key. Default: the role in camel case (platform-a: platformA).",
           "$ref": "#/$defs/roleKey"
         },
         "label": {
+          "description": "The issue label the seat takes first, as role:<label>. Default: the role.",
           "$ref": "#/$defs/slug"
+        },
+        "slots": {
+          "description": "How many seats of the role: one (the default) is the role itself, more are <role>-a, <role>-b and so on, each with its own row and key, and all with the role as their label.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 26
         }
       },
-      "required": ["role", "row", "key", "label"]
+      "required": ["role"]
     },
     "standing": {
       "type": "object",
