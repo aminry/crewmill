@@ -281,7 +281,8 @@ test('recycle/install.sh on a standalone installation needs the provider CLI on 
       }).stdout.trim(),
       join(tools, tool),
     );
-  rmSync(join(bin, 'paseo'));
+  // The fixture stands in for every runtime's command: here neither is there.
+  for (const tool of ['paseo', 'claude']) rmSync(join(bin, tool));
   const path = `${bin}:${tools}:/usr/bin:/bin:/usr/sbin:/sbin`;
   const run = () =>
     spawnSync(

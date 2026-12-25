@@ -180,21 +180,14 @@ switch (process.argv[2]) {
     // runtime, or the one named.
     const { configuredRuntimeKind, isRuntimeKind } =
       await import('./runtime/settings.ts');
-    const { STANDALONE_ADAPTERS } =
+    const { runtimeCommands } =
       await import('./runtime/standalone/adapters.ts');
     try {
       const named = process.argv[3];
       if (named !== undefined && !isRuntimeKind(named))
         throw new Error(`not a runtime: ${named}`);
-      const kind = named ?? configuredRuntimeKind();
       process.stdout.write(
-        `${
-          kind === 'paseo'
-            ? 'paseo'
-            : Object.values(STANDALONE_ADAPTERS)
-                .map((one) => one.command)
-                .join(' ')
-        }\n`,
+        `${runtimeCommands(named ?? configuredRuntimeKind()).join(' ')}\n`,
       );
     } catch (error) {
       process.stderr.write(`${(error as Error).message}\n`);
