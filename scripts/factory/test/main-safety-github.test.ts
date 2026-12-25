@@ -394,8 +394,28 @@ test('reads open issues and comments for the red issues, and fails closed', () =
   const marker = '<!-- factory-main-safety: run 1 ' + sha + ' -->';
   const has = (code: number, stdout: string, issue = 77) =>
     safetyGitHub(answer(code, stdout), 'product').hasComment(issue, marker);
-  expect(has(0, 'earlier\n' + marker + '\nThe run')).toBe(true);
-  expect(has(0, 'earlier comments only')).toBe(false);
+  expect(
+    has(
+      0,
+      JSON.stringify([
+        [
+          {
+            id: 1,
+            author_association: 'OWNER',
+            body: 'earlier\n' + marker + '\nThe run',
+          },
+        ],
+      ]),
+    ),
+  ).toBe(true);
+  expect(
+    has(
+      0,
+      JSON.stringify([
+        [{ id: 1, author_association: 'OWNER', body: 'earlier comments only' }],
+      ]),
+    ),
+  ).toBe(false);
   // A listing that failed says nothing: it is not "no comment".
   expect(has(1, marker)).toBeNull();
   expect(has(0, marker, -5)).toBe(false);

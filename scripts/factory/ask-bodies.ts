@@ -11,6 +11,7 @@ import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { PRODUCT } from './project.ts';
 import type { Runner } from './runner.ts';
 import { stamp } from './schema.ts';
+import { taskStore, type TaskStore } from './task-store/index.ts';
 
 export const ASK_BODIES_FILE = 'ask-bodies.json';
 /** Cap stored comment Markdown so a huge comment cannot bloat state.json. */
@@ -21,8 +22,6 @@ export const ASK_BODY_TTL_MS = 5 * 60_000;
 const TRUNCATION_NOTE = '\n\n...(truncated)';
 const COMMENT_ID = /^[1-9]\d{0,14}$/;
 const ISSUE_NUMBER = /^[1-9]\d{0,6}$/;
-const ISSUE_API_URL =
-  /^https:\/\/api\.github\.com\/repos\/([\w.-]+\/[\w.-]+)\/issues\/([1-9]\d{0,6})$/i;
 
 function validEntry(raw: unknown): AskBodyEntry | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -97,15 +96,6 @@ export function writeAskBodies(
   renameSync(temp, file);
 }
 
-interface RestIssueComment {
-  id?: unknown;
-  body?: unknown;
-  author_association?: unknown;
-  html_url?: unknown;
-  issue_url?: unknown;
-  updated_at?: unknown;
-}
-
 function capBody(body: string): string {
   const normalized = body.replace(/\r\n/g, '\n');
   if (normalized.length <= MAX_ASK_BODY) return normalized;
@@ -113,42 +103,19 @@ function capBody(body: string): string {
 }
 
 function fetchCommentBody(
-  run: Runner,
+  store: TaskStore,
   ref: CommentRef,
   now: Date,
 ): AskBodyEntry | null {
   if (ref.repo && ref.repo.toLowerCase() !== PRODUCT.repo.toLowerCase())
     return null;
-  const response = run(
-    'gh',
-    ['api', `repos/${PRODUCT.repo}/issues/comments/${ref.commentId}`],
-    { timeoutMs: 10_000 },
-  );
-  if (response.code !== 0) return null;
-  let parsed: RestIssueComment;
-  try {
-    parsed = JSON.parse(response.stdout) as RestIssueComment;
-  } catch {
-    return null;
-  }
-  if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    parsed.id !== Number(ref.commentId) ||
-    parsed.author_association !== 'OWNER' ||
-    typeof parsed.body !== 'string' ||
-    typeof parsed.issue_url !== 'string'
-  )
-    return null;
-  const match = ISSUE_API_URL.exec(parsed.issue_url);
-  if (!match) return null;
-  const [, repo, issueNumber] = match;
-  if (repo!.toLowerCase() !== PRODUCT.repo.toLowerCase()) return null;
-  if (ref.number && issueNumber !== ref.number) return null;
-  const issue = issueNumber!;
+  const comment = store.getComment(ref.commentId);
+  if (!comment || !comment.isOwner || !comment.taskId) return null;
+  if (ref.number && comment.taskId !== ref.number) return null;
+  const issue = comment.taskId;
   const kind = ref.kind ?? 'issues';
   const htmlUrl =
-    typeof parsed.html_url === 'string' ? safeGithubUrl(parsed.html_url) : null;
+    typeof comment.url === 'string' ? safeGithubUrl(comment.url) : null;
   const fallbackUrl = safeGithubUrl(
     `https://github.com/${PRODUCT.repo}/${kind}/${issue}#issuecomment-${ref.commentId}`,
   );
@@ -160,13 +127,13 @@ function fetchCommentBody(
       ? htmlUrl
       : (fallbackUrl ?? undefined);
   const updated_at =
-    typeof parsed.updated_at === 'string' &&
-    Number.isFinite(Date.parse(parsed.updated_at))
-      ? parsed.updated_at
+    typeof comment.updatedAt === 'string' &&
+    Number.isFinite(Date.parse(comment.updatedAt))
+      ? comment.updatedAt
       : undefined;
   return {
     comment_id: ref.commentId,
-    body: capBody(parsed.body),
+    body: capBody(comment.body),
     ...(url ? { url } : {}),
     ...(issue ? { issue } : {}),
     repo: PRODUCT.repo,
@@ -176,7 +143,7 @@ function fetchCommentBody(
 }
 
 /**
- * Fetch and cache linked GitHub issue comment bodies for open owner asks.
+ * Fetch and cache linked task comment bodies for open owner asks.
  * Runs in the collector, never in the browser. Only reads comments from this
  * project's own repository (`PRODUCT.repo`).
  */
@@ -185,7 +152,9 @@ export function syncAskBodies(ctx: {
   run: Runner;
   paths: Paths;
   now: Date;
+  store?: TaskStore;
 }): string[] {
+  const store = ctx.store ?? taskStore(ctx.run);
   const existing = readAskBodies(ctx.paths.root);
   const next: Record<string, AskBodyEntry> = {};
   const errors: string[] = [];
@@ -212,7 +181,7 @@ export function syncAskBodies(ctx: {
       next[key] = cached;
       continue;
     }
-    const fetched = fetchCommentBody(ctx.run, ref, ctx.now);
+    const fetched = fetchCommentBody(store, ref, ctx.now);
     if (fetched) {
       next[key] = fetched;
     } else {
