@@ -1,9 +1,10 @@
 // The `jobs` setup step (docs/plans/easy-setup-and-runtimes.md, "The steps",
-// step 10): detect the installation's launchd agents and their switches, ask
-// for optional jobs with a preset-based suggestion, install missing jobs
-// through each job's installer (with the task runner starting `dry`), and
-// verify the loaded agents.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+// step 10): detect the installation's jobs (launchd agents on macOS, systemd
+// user units on Linux: platform/scheduler.ts) and their switches, ask for
+// optional jobs with a preset-based suggestion, install missing jobs through
+// each job's installer (with the task runner starting `dry`), and verify the
+// loaded jobs.
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { installationName } from '../../installation.ts';
@@ -19,7 +20,7 @@ import {
 } from '../../project-bootstrap.ts';
 import { PRESETS, type Preset } from '../../project-defaults.ts';
 import { loadProjectSnapshot } from '../../project-file.ts';
-import { launchdPlistPath } from '../changes.ts';
+import { createScheduler, type Scheduler } from '../../platform/index.ts';
 import {
   performAll,
   type Answers,
@@ -48,9 +49,9 @@ export type OptionalJobId = (typeof OPTIONAL_JOBS)[number];
 export type JobId = CoreJobId | OptionalJobId;
 
 interface AgentSpec {
-  /** Suffix appended to the installation's launchd job prefix. */
+  /** Suffix appended to the installation's job prefix. */
   name: string;
-  /** Mode variable read from the plist's EnvironmentVariables, if any. */
+  /** Mode variable read from the job definition's environment, if any. */
   modeEnv?: string;
   /** Pause marker file in the installation home, if any. */
   offFile?: string;
@@ -168,13 +169,13 @@ const JOB_SPECS: readonly JobSpec[] = [
 
 const OPTIONAL_SET = new Set<string>(OPTIONAL_JOBS);
 const PRESET_SET = new Set<string>(PRESETS);
-const MAX_PLIST_BYTES = 256 * 1024;
 
 export interface DetectedAgent {
   name: string;
   label: string;
-  plist: string;
-  plistPresent: boolean;
+  /** The file that defines the job: its property list or its systemd unit. */
+  definition: string;
+  defined: boolean;
   loaded: boolean;
   mode: string | null;
   pausedBy: string | null;
@@ -190,7 +191,9 @@ export interface JobsFacts {
   installation: string | null;
   prefix: string;
   userHome: string;
-  agentsDir: string;
+  /** launchd or systemd. */
+  scheduler: Scheduler['kind'];
+  definitionsDir: string;
   scriptsDir: string;
   /** Whether `<home>/app/.git` exists so job installers can run. */
   appPresent: boolean;
@@ -205,34 +208,17 @@ export interface JobsStepOptions {
   scriptsDir?: string;
 }
 
-const escapeRegex = (value: string) =>
-  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 /** Read one string key from a launchd XML plist's EnvironmentVariables. */
-export function readPlistEnv(plistText: string, key: string): string | null {
-  const withoutComments = plistText.replace(/<!--[\s\S]*?-->/g, '');
-  const match = new RegExp(
-    `<key>${escapeRegex(key)}</key>\\s*<string>([^<]*)</string>`,
-  ).exec(withoutComments);
-  return match ? match[1]!.trim() || null : null;
-}
+export { readPlistEnv } from '../../platform/launchd.ts';
 
-function readRegularFileCapped(path: string): string | null {
-  try {
-    const stat = statSync(path);
-    if (!stat.isFile() || stat.size > MAX_PLIST_BYTES) return null;
-    return readFileSync(path, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-function isRegularFile(path: string): boolean {
-  try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
+/** The scheduler a setup step reads the installation's jobs through. */
+export function setupScheduler(context: SetupContext): Scheduler {
+  return createScheduler({
+    run: context.run,
+    userHome: context.userHome ?? context.env.HOME ?? homedir(),
+    uid: context.uid ?? process.getuid?.() ?? 0,
+    env: context.env,
+  });
 }
 
 function resolveCheckout(
@@ -367,15 +353,24 @@ function selectedOptionalJobs(
   return new Set(presetOptionalJobs(effectivePreset(facts, answers)));
 }
 
-function formatAgentStatus(agent: DetectedAgent, modeEnv?: string): string {
+/** What the scheduler's job definition is called in a status line. */
+function definitionWord(kind: Scheduler['kind']) {
+  return kind === 'launchd' ? 'plist' : 'unit file';
+}
+
+function formatAgentStatus(
+  agent: DetectedAgent,
+  word: string,
+  modeEnv?: string,
+): string {
   const details: string[] = [];
   if (agent.mode && modeEnv) details.push(`${modeEnv}=${agent.mode}`);
   else if (agent.mode) details.push(`switch: ${agent.mode}`);
   if (agent.pausedBy) details.push(`paused by ${agent.pausedBy}`);
   const suffix = details.length ? ` (${details.join(', ')})` : '';
-  if (agent.plistPresent && agent.loaded) return `loaded${suffix}`;
-  if (agent.plistPresent) return `plist present, not loaded${suffix}`;
-  if (agent.loaded) return `loaded without plist${suffix}`;
+  if (agent.defined && agent.loaded) return `loaded${suffix}`;
+  if (agent.defined) return `${word} present, not loaded${suffix}`;
+  if (agent.loaded) return `loaded without ${word}${suffix}`;
   return 'not installed';
 }
 
@@ -383,39 +378,40 @@ function detectJobLine(
   spec: JobSpec,
   state: DetectedJob,
   recycleAgent: DetectedAgent,
+  word: string,
 ): string {
   const labels = state.agents.map((agent) => agent.label).join(', ');
   if (spec.id === 'collect') {
     const agent = state.agents[0]!;
-    if (!agent.plistPresent && !agent.loaded)
+    if (!agent.defined && !agent.loaded)
       return `collect (${agent.label}): not installed (installed by scripts/factory/install.sh)`;
-    return `collect (${agent.label}): ${formatAgentStatus(agent)}`;
+    return `collect (${agent.label}): ${formatAgentStatus(agent, word)}`;
   }
   if (spec.id === 'reviews') {
     const agent = state.agents[0]!;
-    if (agent.plistPresent || agent.loaded)
-      return `reviews (${agent.label}): ${formatAgentStatus(agent, spec.agents[0]!.modeEnv)}`;
+    if (agent.defined || agent.loaded)
+      return `reviews (${agent.label}): ${formatAgentStatus(agent, word, spec.agents[0]!.modeEnv)}`;
     if (recycleAgent.loaded && recycleAgent.mode === 'on')
       return `reviews (${agent.label}): not installed (recycle is on)`;
     return `reviews (${agent.label}): not installed (starts when recycle is switched on)`;
   }
   if (state.agents.length === 1) {
     const agent = state.agents[0]!;
-    return `${spec.id} (${agent.label}): ${formatAgentStatus(agent, spec.agents[0]!.modeEnv)}`;
+    return `${spec.id} (${agent.label}): ${formatAgentStatus(agent, word, spec.agents[0]!.modeEnv)}`;
   }
   if (state.installed) return `${spec.id} (${labels}): loaded`;
-  if (state.agents.every((agent) => !agent.plistPresent))
+  if (state.agents.every((agent) => !agent.defined))
     return `${spec.id} (${labels}): not installed`;
   const parts = state.agents.map(
     (agent, index) =>
-      `${agent.name}: ${formatAgentStatus(agent, spec.agents[index]!.modeEnv)}`,
+      `${agent.name}: ${formatAgentStatus(agent, word, spec.agents[index]!.modeEnv)}`,
   );
   return `${spec.id} (${labels}): ${parts.join('; ')}`;
 }
 
-/** Whether a job already has any plist on disk, so `jobs` leaves it alone. */
-function hasExistingPlist(state: DetectedJob): boolean {
-  return state.agents.some((agent) => agent.plistPresent);
+/** Whether a job already has any definition on disk, so `jobs` leaves it alone. */
+function hasExistingDefinition(state: DetectedJob): boolean {
+  return state.agents.some((agent) => agent.defined);
 }
 
 export function createJobsStep(
@@ -423,12 +419,11 @@ export function createJobsStep(
 ): SetupStep<JobsFacts> {
   return {
     id: 'jobs',
-    title: 'the installation launchd jobs',
-    approval: 'installs or switches launchd jobs',
+    title: "the installation's jobs (launchd or systemd)",
+    approval: "installs or switches the installation's jobs",
 
     async detect(context): Promise<Detected<JobsFacts>> {
       const userHome = context.userHome ?? context.env.HOME ?? homedir();
-      const uid = context.uid ?? process.getuid?.() ?? 0;
       const installation = installationName(context.env) ?? null;
       const { prefix, detectedPreset } = detectProjectSettings(
         context,
@@ -436,8 +431,8 @@ export function createJobsStep(
         installation ?? undefined,
         options.checkout,
       );
-      const agentsDir = join(userHome, 'Library', 'LaunchAgents');
-      const agentsDirPresent = existsSync(agentsDir);
+      const scheduler = setupScheduler({ ...context, userHome });
+      const definitionsDirPresent = existsSync(scheduler.dir);
       const appDir = context.home ? join(context.home, 'app') : '';
       const appPresent = Boolean(appDir) && existsSync(join(appDir, '.git'));
       const scriptsDir = resolveScriptsDir(context, options.scriptsDir);
@@ -446,25 +441,17 @@ export function createJobsStep(
       for (const spec of JOB_SPECS) {
         const agents: DetectedAgent[] = spec.agents.map((agentSpec) => {
           const label = `${prefix}${agentSpec.name}`;
-          const plist = launchdPlistPath(userHome, label);
-          const plistPresent = isRegularFile(plist);
-          let loaded = false;
-          let mode: string | null = null;
-          // Probe launchctl whenever a plist or LaunchAgents folder exists so
-          // loaded agents without a plist (such as orphan reviews or a job
+          const definition = scheduler.definitionPath(label);
+          const defined = scheduler.defined(label);
+          // Ask the scheduler whenever a definition or its folder exists so
+          // jobs loaded without a definition (such as orphan reviews or a job
           // loaded from elsewhere) are detected and never silently overwritten.
-          if (plistPresent || agentsDirPresent) {
-            const printed = context.run(
-              'launchctl',
-              ['print', `gui/${uid}/${label}`],
-              { env: context.env },
-            );
-            loaded = printed.code === 0;
-          }
-          if (plistPresent && agentSpec.modeEnv) {
-            const text = readRegularFileCapped(plist);
-            if (text !== null) mode = readPlistEnv(text, agentSpec.modeEnv);
-          }
+          const loaded =
+            (defined || definitionsDirPresent) && scheduler.loaded(label);
+          const mode =
+            defined && agentSpec.modeEnv
+              ? scheduler.env(label, agentSpec.modeEnv)
+              : null;
           const pausedBy =
             agentSpec.offFile &&
             context.home &&
@@ -474,8 +461,8 @@ export function createJobsStep(
           return {
             name: agentSpec.name,
             label,
-            plist,
-            plistPresent,
+            definition,
+            defined,
             loaded,
             mode,
             pausedBy,
@@ -483,9 +470,7 @@ export function createJobsStep(
         });
         jobs[spec.id] = {
           category: spec.category,
-          installed: agents.every(
-            (agent) => agent.plistPresent && agent.loaded,
-          ),
+          installed: agents.every((agent) => agent.defined && agent.loaded),
           agents,
         };
       }
@@ -494,7 +479,8 @@ export function createJobsStep(
         installation,
         prefix,
         userHome,
-        agentsDir,
+        scheduler: scheduler.kind,
+        definitionsDir: scheduler.dir,
         scriptsDir,
         appPresent,
         detectedPreset,
@@ -508,8 +494,14 @@ export function createJobsStep(
         `installation: ${installation ?? 'default'} (job prefix ${prefix})`,
         appLine,
         `preset: ${detectedPreset ?? 'custom (default)'}`,
+        `scheduler: ${scheduler.kind} (${scheduler.dir})`,
         ...JOB_SPECS.map((spec) =>
-          detectJobLine(spec, jobs[spec.id], recycleAgent),
+          detectJobLine(
+            spec,
+            jobs[spec.id],
+            recycleAgent,
+            definitionWord(scheduler.kind),
+          ),
         ),
       ];
       return { facts, lines };
@@ -521,7 +513,7 @@ export function createJobsStep(
         (spec) => spec.installer !== null,
       ).every(
         (spec) =>
-          hasExistingPlist(facts.jobs[spec.id]) ||
+          hasExistingDefinition(facts.jobs[spec.id]) ||
           facts.jobs[spec.id].agents.some((agent) => agent.loaded),
       );
       if (
@@ -559,29 +551,32 @@ export function createJobsStep(
           continue;
         const state = facts.jobs[spec.id];
         // Leave alone any job already installed, loaded, or with an existing
-        // plist on disk so an owner's switch (such as dry) or bootout stays intact.
+        // definition on disk so an owner's switch (such as dry) or bootout stays intact.
         if (
           state.installed ||
-          hasExistingPlist(state) ||
+          hasExistingDefinition(state) ||
           state.agents.some((agent) => agent.loaded)
         )
           continue;
         // `recycle/install.sh dry` boots out and deletes `reviews`, so never
-        // run it while `reviews` exists on disk or is loaded in launchd.
+        // run it while `reviews` exists on disk or is loaded.
         if (
           spec.id === 'recycle' &&
-          (reviewsAgent.plistPresent || reviewsAgent.loaded)
+          (reviewsAgent.defined || reviewsAgent.loaded)
         )
           continue;
 
         const labels = state.agents.map((agent) => agent.label).join(', ');
         const detail: string[] = [];
         for (const agent of state.agents) {
-          detail.push(`label: ${agent.label}`, `plist: ${agent.plist}`);
+          detail.push(
+            `label: ${agent.label}`,
+            `${definitionWord(facts.scheduler)}: ${agent.definition}`,
+          );
         }
         if (spec.id === 'recycle') {
           detail.push(
-            `switch: FACTORY_RECYCLE=dry (verify switches it on after owner confirmation, which also loads ${reviewsAgent.label} from ${reviewsAgent.plist})`,
+            `switch: FACTORY_RECYCLE=dry (verify switches it on after owner confirmation, which also loads ${reviewsAgent.label} from ${reviewsAgent.definition})`,
           );
         } else if (spec.switchNote) {
           detail.push(`switch: ${spec.switchNote}`);
@@ -601,8 +596,11 @@ export function createJobsStep(
     apply: performAll,
 
     async verify(context): Promise<Check[]> {
-      const uid = context.uid ?? process.getuid?.() ?? 0;
       const { facts } = await this.detect(context);
+      const scheduler = setupScheduler(context);
+      const word = definitionWord(scheduler.kind);
+      const load = (agent: DetectedAgent) =>
+        `load ${agent.label} with ${scheduler.loadCommand(agent.label)}`;
       const checks: Check[] = [];
       if (!facts.appPresent) {
         const collectLabel = facts.jobs.collect.agents[0]!.label;
@@ -633,17 +631,17 @@ export function createJobsStep(
         const state = facts.jobs[spec.id];
         if (spec.id === 'collect') {
           const agent = state.agents[0]!;
-          const ok = agent.plistPresent && agent.loaded;
+          const ok = agent.defined && agent.loaded;
           const installerPath = join(facts.scriptsDir, 'install.sh');
           const fix = ok
             ? undefined
-            : agent.plistPresent
-              ? `load ${agent.label} with launchctl bootstrap gui/${uid} ${agent.plist} (or run ${installerPath})`
+            : agent.defined
+              ? `${load(agent)} (or run ${installerPath})`
               : `run ${installerPath} to install the installation and ${agent.label}`;
           checks.push({
             name: 'collect',
             ok,
-            lines: [detectJobLine(spec, state, recycleAgent)],
+            lines: [detectJobLine(spec, state, recycleAgent, word)],
             ...(fix ? { fix } : {}),
           });
           continue;
@@ -653,12 +651,12 @@ export function createJobsStep(
           const agent = state.agents[0]!;
           const recycleInstaller = join(facts.scriptsDir, 'recycle/install.sh');
           if (recycleAgent.loaded && recycleAgent.mode === 'on') {
-            const ok = agent.plistPresent && agent.loaded;
+            const ok = agent.defined && agent.loaded;
             checks.push({
               name: 'reviews',
               ok,
               lines: [
-                `reviews (${agent.label}): ${formatAgentStatus(agent, spec.agents[0]!.modeEnv)}`,
+                `reviews (${agent.label}): ${formatAgentStatus(agent, word, spec.agents[0]!.modeEnv)}`,
               ],
               ...(ok
                 ? {}
@@ -666,12 +664,12 @@ export function createJobsStep(
                     fix: `run ${recycleInstaller} on to load ${agent.label}`,
                   }),
             });
-          } else if (!agent.plistPresent && agent.loaded) {
+          } else if (!agent.defined && agent.loaded) {
             checks.push({
               name: 'reviews',
               ok: false,
               lines: [
-                `reviews (${agent.label}): ${formatAgentStatus(agent, spec.agents[0]!.modeEnv)}`,
+                `reviews (${agent.label}): ${formatAgentStatus(agent, word, spec.agents[0]!.modeEnv)}`,
               ],
               fix: `run ${recycleInstaller} on after owner confirmation, or ${recycleInstaller} off to unload ${agent.label}`,
             });
@@ -680,8 +678,8 @@ export function createJobsStep(
               name: 'reviews',
               ok: true,
               lines: [
-                agent.plistPresent && agent.loaded
-                  ? `reviews (${agent.label}): ${formatAgentStatus(agent, spec.agents[0]!.modeEnv)}`
+                agent.defined && agent.loaded
+                  ? `reviews (${agent.label}): ${formatAgentStatus(agent, word, spec.agents[0]!.modeEnv)}`
                   : `reviews (${agent.label}): waiting for verify to switch recycle on`,
               ],
             });
@@ -692,7 +690,7 @@ export function createJobsStep(
         if (spec.category === 'optional') {
           const selected = explicitOptional.has(spec.id as OptionalJobId);
           const anyPresentOrLoaded =
-            hasExistingPlist(state) ||
+            hasExistingDefinition(state) ||
             state.agents.some((agent) => agent.loaded);
           if (!selected && !anyPresentOrLoaded) continue;
         }
@@ -700,27 +698,27 @@ export function createJobsStep(
         if (spec.id === 'recycle') {
           const agent = state.agents[0]!;
           const validMode = agent.mode === 'dry' || agent.mode === 'on';
-          const ok = agent.plistPresent && agent.loaded && validMode;
-          const line = detectJobLine(spec, state, recycleAgent);
+          const ok = agent.defined && agent.loaded && validMode;
+          const line = detectJobLine(spec, state, recycleAgent, word);
           const recycleInstaller = join(facts.scriptsDir, 'recycle/install.sh');
           let fix: string | undefined;
           if (!ok) {
             if (!facts.appPresent) {
               fix = `run ${join(facts.scriptsDir, 'install.sh')} first, then crewmill setup --only jobs`;
             } else if (
-              !agent.plistPresent &&
-              (reviewsAgent.plistPresent || reviewsAgent.loaded)
+              !agent.defined &&
+              (reviewsAgent.defined || reviewsAgent.loaded)
             ) {
               fix = `${reviewsAgent.label} is present or loaded without ${agent.label}; run ${recycleInstaller} on after owner confirmation, or ${recycleInstaller} off before installing dry`;
-            } else if (!agent.plistPresent && agent.loaded) {
+            } else if (!agent.defined && agent.loaded) {
               fix = `inspect ${agent.label} and run ${recycleInstaller} dry (or on after owner confirmation, or off to unload)`;
-            } else if (agent.plistPresent && !agent.loaded) {
+            } else if (agent.defined && !agent.loaded) {
               fix =
                 agent.mode === 'on'
-                  ? `load ${agent.label} with launchctl bootstrap gui/${uid} ${agent.plist} (or run ${recycleInstaller} on after owner confirmation)`
-                  : `inspect ${agent.plist} and load ${agent.label} with launchctl bootstrap gui/${uid} ${agent.plist} (or run ${recycleInstaller} dry, or on after owner confirmation)`;
-            } else if (agent.plistPresent && agent.loaded && !validMode) {
-              fix = `inspect ${agent.plist} and run ${recycleInstaller} dry (or on after owner confirmation)`;
+                  ? `${load(agent)} (or run ${recycleInstaller} on after owner confirmation)`
+                  : `inspect ${agent.definition} and ${load(agent)} (or run ${recycleInstaller} dry, or on after owner confirmation)`;
+            } else if (agent.defined && agent.loaded && !validMode) {
+              fix = `inspect ${agent.definition} and run ${recycleInstaller} dry (or on after owner confirmation)`;
             } else {
               fix = `run crewmill setup --only jobs (or ${recycleInstaller} dry)`;
             }
@@ -735,8 +733,8 @@ export function createJobsStep(
         }
 
         const ok = state.installed;
-        const line = detectJobLine(spec, state, recycleAgent);
-        const anyPlist = hasExistingPlist(state);
+        const line = detectJobLine(spec, state, recycleAgent, word);
+        const anyDefined = hasExistingDefinition(state);
         const anyLoaded = state.agents.some((agent) => agent.loaded);
         const existingMode =
           state.agents.length === 1 ? state.agents[0]!.mode : null;
@@ -752,13 +750,13 @@ export function createJobsStep(
         if (!ok) {
           if (!facts.appPresent) {
             fix = `run ${join(facts.scriptsDir, 'install.sh')} first, then crewmill setup --only jobs`;
-          } else if (anyPlist || anyLoaded) {
+          } else if (anyDefined || anyLoaded) {
             const unloaded = state.agents.filter(
-              (agent) => agent.plistPresent && !agent.loaded,
+              (agent) => agent.defined && !agent.loaded,
             );
             fix =
               unloaded.length === 1 && state.agents.length === 1
-                ? `load ${unloaded[0]!.label} with launchctl bootstrap gui/${uid} ${unloaded[0]!.plist} (or run ${installerCmd})`
+                ? `${load(unloaded[0]!)} (or run ${installerCmd})`
                 : `run ${installerCmd} to restore ${state.agents.map((agent) => agent.label).join(', ')}`;
           } else {
             fix = `run crewmill setup --only jobs (or ${installerCmd})`;

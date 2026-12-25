@@ -225,11 +225,18 @@ test('recycle/install.sh on installs the review job beside recycling, and dry or
   const { bash, plist, launchctl } = installation();
   const domain = `gui/${process.getuid!()}`;
   const job = (name: string) => `${domain}/io.github.crewmill.${name}`;
-  const unload = [`bootout ${job('recycle')}`, `bootout ${job('reviews')}`];
-  const load = (name: string) => `bootstrap ${domain} ${plist(name)}`;
+  // Each job is loaded again from its new plist; a removed one is checked unloaded.
+  const load = (name: string) => [
+    `bootout ${job(name)}`,
+    `bootstrap ${domain} ${plist(name)}`,
+  ];
+  const unload = (name: string) => [
+    `bootout ${job(name)}`,
+    `print ${job(name)}`,
+  ];
   const on = bash('recycle/install.sh', 'on');
   expect([on.status, on.stderr]).toEqual([0, '']);
-  expect(launchctl()).toEqual([...unload, load('recycle'), load('reviews')]);
+  expect(launchctl()).toEqual([...load('recycle'), ...load('reviews')]);
   const installed = readFileSync(plist('reviews'), 'utf8');
   expect(installed).toContain('scripts/factory/recycle/reviews-tick.sh');
   expect(installed).toContain(
@@ -241,14 +248,14 @@ test('recycle/install.sh on installs the review job beside recycling, and dry or
   );
 
   expect(bash('recycle/install.sh', 'dry').status).toBe(0);
-  expect(launchctl()).toEqual([...unload, load('recycle')]);
+  expect(launchctl()).toEqual([...unload('reviews'), ...load('recycle')]);
   expect(existsSync(plist('reviews'))).toBe(false);
   expect(existsSync(plist('recycle'))).toBe(true);
 
   expect(bash('recycle/install.sh', 'on').status).toBe(0);
-  expect(launchctl()).toEqual([...unload, load('recycle'), load('reviews')]);
+  expect(launchctl()).toEqual([...load('recycle'), ...load('reviews')]);
   expect(bash('recycle/install.sh', '--uninstall').status).toBe(0);
-  expect(launchctl()).toEqual(unload);
+  expect(launchctl()).toEqual([...unload('recycle'), ...unload('reviews')]);
   expect(existsSync(plist('reviews'))).toBe(false);
   expect(existsSync(plist('recycle'))).toBe(false);
 });

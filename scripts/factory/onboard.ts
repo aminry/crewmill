@@ -45,6 +45,7 @@ import {
   FACTORY_SCRATCH,
   factoryJobPrefixes,
 } from './project-bootstrap.ts';
+import { jobDefinitionPath } from './platform/index.ts';
 import { originRepo } from './project-select.ts';
 import {
   ID,
@@ -433,15 +434,15 @@ function newSteps(options: Options, branch: string, deps: OnboardDeps): Step[] {
     'dashboard.json',
   );
   const cli = join(deps.home, '.local/bin', commandNames(name).cli);
-  // The dashboard's settings stay when it is uninstalled: its launchd agent says whether it is installed.
+  // The dashboard's settings stay when it is uninstalled: its job's definition says whether it is installed.
   const jobPrefixes = factoryJobPrefixes();
   const hasAgent = (job: string) =>
     jobPrefixes.some((prefix) =>
       deps.exists(
-        join(
+        jobDefinitionPath(
           deps.home,
-          'Library/LaunchAgents',
-          `${jobPrefixWithName(prefix, name)}${job}.plist`,
+          `${jobPrefixWithName(prefix, name)}${job}`,
+          deps.env,
         ),
       ),
     );

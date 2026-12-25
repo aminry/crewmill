@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Install the factory on this Mac (step1-design.md section 1, step2-design.md),
+# Install the factory on this machine (step1-design.md section 1, step2-design.md),
 # once the factory code is on main. Under the factory home:
 # - app, a link to the prepared checkout of origin/main: the code the jobs run;
 # - product, a separate clone of the product repository at origin/main: what they read and
 #   where they run, so gh, the roster and the ledger resolve to the product;
 # and:
 # - ~/.local/bin/crewmill-task and crewmill, which run the app's code;
-# - the collectors' launchd agent (tick.sh, every 2 minutes).
+# - the collectors' job (tick.sh, every 2 minutes), run by launchd on macOS or
+#   systemd user units on Linux (platform/scheduler.ts).
 #
 #   install.sh
-#   install.sh --uninstall              removes the agents and wrappers, keeps the log and state
+#   install.sh --uninstall              removes the jobs and wrappers, keeps the log and state
 #
 # Run it from any checkout of this repository; running it again updates it all.
 # The first install needs FACTORY_PRODUCT_REPO=<a checkout of the product repository>,
@@ -25,7 +26,6 @@ app="$home/app"
 product="$home/product"
 source=$(CDPATH='' cd -- "$factory_scripts/../.." && pwd -P)
 bin="$HOME/.local/bin"
-agents="$HOME/Library/LaunchAgents"
 read_project() {
   FACTORY_PRODUCT_DIR="$product" load_factory_project "$factory_scripts"
   collect="${project_jobs}collect"
@@ -35,15 +35,10 @@ read_project() {
 }
 
 remove_agent() {
-  local label=$1
-  local service
-  service="gui/$(id -u)/$label"
-  launchctl bootout "$service" 2>/dev/null || true
-  if launchctl print "$service" >/dev/null 2>&1; then
-    echo "install.sh: could not unload $label" >&2
+  factory_job "$factory_scripts" remove "$1" || {
+    echo "install.sh: could not unload $1" >&2
     return 1
-  fi
-  rm -f "$agents/$label.plist"
+  }
 }
 
 if [[ ${1:-} == --uninstall ]]; then
@@ -52,7 +47,7 @@ if [[ ${1:-} == --uninstall ]]; then
     remove_agent "$label"
   done
   bash "$factory_scripts/install-commands.sh" "$home" --uninstall
-  echo "removed the launchd agents and the wrappers; $home is kept"
+  echo "removed the jobs and the wrappers; $home is kept"
   # `crewmill offboard --new` sets FACTORY_OFFBOARD and frees the ports in its next step, so the line would be untrue there.
   if [[ -n ${FACTORY_INSTALLATION:-} && -z ${FACTORY_OFFBOARD:-} ]]; then
     # Its ports stay reserved for it: its settings keep them, and installing again must find the same ones.
@@ -120,7 +115,7 @@ if [[ -z ${FACTORY_INSTALLATION:-} && $home == "$HOME/$project_home" ]]; then
   fi
 fi
 
-mkdir -p "$home" "$bin" "$agents"
+mkdir -p "$home" "$bin"
 chmod 700 "$home"
 # Moves a checkout to exactly origin/main.
 latest() {
@@ -190,7 +185,7 @@ bash "$factory_scripts/install-commands.sh" "$home"
 for label in ${retired_agents[@]+"${retired_agents[@]}"}; do
   remove_agent "$label"
 done
-# launchd starts jobs with a bare PATH: give it the directories of the tools
+# The scheduler starts jobs with a bare PATH: give it the directories of the tools
 # the collectors run, as they are found now. Nothing else
 # from this shell is passed on: no credential variables (G6, step 2).
 path=/usr/bin:/bin:/usr/sbin:/sbin
@@ -209,49 +204,17 @@ else
   echo "install.sh: $product has no pnpm-lock.yaml, so no product packages are installed"
 fi
 # Older worktrees whose heavy.sh predates the machine-wide root count slots
-# under ${TMPDIR:-/tmp}; launchd gives none, so set TMPDIR to the per-user
-# temporary directory that current heavy.sh and agents share.
-tmp=$(getconf DARWIN_USER_TEMP_DIR)
+# under ${TMPDIR:-/tmp}; launchd gives none, so set TMPDIR to the temporary
+# directory that current heavy.sh and agents share (platform/index.ts).
+tmp=$(factory_job "$factory_scripts" temp-dir)
 
-# plist <label> <script> <seconds> <log> [<key> <value>]...
-plist() {
-  local label=$1 script=$2 seconds=$3 log=$4
-  shift 4
-  local extra=''
-  while (($#)); do
-    extra+="    <key>$1</key><string>$2</string>"$'\n'
-    shift 2
-  done
-  cat >"$agents/$label.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$app/scripts/factory/$script</string></array>
-  <key>StartInterval</key><integer>$seconds</integer>
-  <key>RunAtLoad</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
-    <key>FACTORY_PRODUCT_DIR</key><string>$product</string>
-    <key>TMPDIR</key><string>$tmp</string>
-$extra  </dict>
-  <key>StandardOutPath</key><string>$home/$log</string>
-  <key>StandardErrorPath</key><string>$home/$log</string>
-</dict>
-</plist>
-EOF
-  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$agents/$label.plist"
-}
-
-plist "$collect" tick.sh 120 collect.log
+factory_job "$factory_scripts" install "$collect" --every 120 --log "$home/collect.log" \
+  --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
+  --env "FACTORY_PRODUCT_DIR=$product" --env "TMPDIR=$tmp" \
+  -- /bin/bash "$app/scripts/factory/tick.sh"
 if [[ -n ${FACTORY_INSTALLATION:-} ]]; then
   commands="$bin/crewmill-$FACTORY_INSTALLATION, crewmill-task-$FACTORY_INSTALLATION"
 else
   commands="$bin/crewmill, crewmill-task, crewmill-slots"
 fi
-echo "installed: $app at $(git -C "$factory_scripts" rev-parse --short HEAD), $product at $(git -C "$product" rev-parse --short HEAD); $commands; launchd $collect (2 min, $home/collect.log)"
+echo "installed: $app at $(git -C "$factory_scripts" rev-parse --short HEAD), $product at $(git -C "$product" rev-parse --short HEAD); $commands; $(factory_job "$factory_scripts" kind) $collect (2 min, $home/collect.log)"

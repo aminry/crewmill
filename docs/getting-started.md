@@ -6,16 +6,17 @@ Most of your time goes into reviewing the onboarding pull request.
 
 ```mermaid
 flowchart LR
-  a["1. Prepare the Mac"] --> b["2. Run setup"]
+  a["1. Prepare the machine"] --> b["2. Run setup"]
   b --> c["3. Merge the onboarding pull request"]
   c --> d["4. Run setup again"]
   d --> e["5. Switch the task runner on"]
   e --> f["6. File the first issue"]
 ```
 
-## 1. Prepare the Mac
+## 1. Prepare the machine
 
-The factory runs on macOS.
+The factory runs on macOS, or on Linux with systemd, which runs its jobs there as your user's units.
+On Linux, run setup in a login session where `systemctl --user` answers, and run `loginctl enable-linger` once, so the jobs keep running after you log out.
 Setup checks everything it needs and says how to install what is missing, but it starts from four things it cannot install for you:
 
 - Git, the Node version in [`.nvmrc`](../.nvmrc) or newer, and pnpm, which the setup script itself runs on.
@@ -69,7 +70,7 @@ The run goes through the remaining steps:
 | `merge-queue` | Suggests how pull requests land (no queue, GitHub's merge queue or Mergify) from the repository's last 14 days, and sets that up. |
 | `lead` | Registers your project's checkout as a Paseo project when it is not one yet, then starts the lead session (the desk you talk to) there on the model you choose, seats it and initializes the seat state. |
 | `first-work` | Lists the open task issues, or prints a template for the first one. |
-| `jobs` | Installs the factory's launchd jobs for the preset, with the task runner `dry`. |
+| `jobs` | Installs the factory's jobs for the preset (launchd agents on macOS, systemd user units on Linux), with the task runner `dry`. |
 | `state` | Checks the product checkout, the owner keys and the runner exposure of a public repository. |
 | `verify` | Waits for the task runner's first dry pass and shows what it logged. |
 

@@ -88,10 +88,13 @@ fan_out_projects() {
   exit $?
 }
 
-# The entry (after a newline, so the default installation's plist is unchanged) a launchd agent's environment needs for a named installation, so what
-# it runs and the commands it starts use that installation's names; nothing for
-# the default installation.
-installation_plist_env() {
-  [ -z "${FACTORY_INSTALLATION:-}" ] ||
-    printf '\n    <key>FACTORY_INSTALLATION</key><string>%s</string>' "$FACTORY_INSTALLATION"
+# The installation's job scheduler (platform/scheduler-cli.ts): launchd on macOS,
+# systemd user units on Linux. Installers install, remove and read their jobs
+# only through it.  $1 is scripts/factory.
+#   factory_job <factory scripts> install <label> --every <seconds> --log <file> [--env NAME=value]... -- <program> [argument]...
+#   factory_job <factory scripts> remove <label>...
+factory_job() {
+  factory_job_scripts=$1
+  shift
+  node --disable-warning=ExperimentalWarning --experimental-strip-types "$factory_job_scripts/platform/scheduler-cli.ts" "$@"
 }

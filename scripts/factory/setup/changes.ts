@@ -10,9 +10,10 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute } from 'node:path';
 import { PULL_QUERY, QUEUE_QUERY } from '../merge-queue/github.ts';
 import { ghApiArgs, ghWrites } from '../public-text.ts';
+import { launchdPlistPath as plistPath } from '../platform/launchd.ts';
 import type { Runner } from '../runner.ts';
 import { contentsPath, isValidRepo } from './github-read.ts';
 import type { Change } from './step.ts';
@@ -63,7 +64,7 @@ const COMMAND_NAME = /^(\/[^\0]+|[A-Za-z0-9_][A-Za-z0-9_.+-]*)$/;
 export function launchdPlistPath(userHome: string, label: string) {
   if (!LAUNCHD_LABEL.test(label))
     throw new Error(`setup: launchd label ${label.slice(0, 60)} is not valid`);
-  return join(userHome, 'Library', 'LaunchAgents', `${label}.plist`);
+  return plistPath(userHome, label);
 }
 
 const CONTEXT = 2;
@@ -529,6 +530,23 @@ function securityReads(args: readonly string[]) {
   }
 }
 
+/** `systemctl --user` reads a job's record or its unit, and nothing it says starts or stops one. */
+function systemctlReads(args: readonly string[]) {
+  return (
+    args[0] === '--user' &&
+    ['show', 'status', 'cat', 'is-active', 'is-enabled', 'is-failed'].includes(
+      args[1] ?? '',
+    ) &&
+    args
+      .slice(2)
+      .every(
+        (arg) =>
+          !arg.startsWith('-') ||
+          /^--(property|value|no-pager|lines)\b/.test(arg),
+      )
+  );
+}
+
 function paseoReads(args: readonly string[]) {
   if (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!))
     return true;
@@ -596,7 +614,7 @@ const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
 
 /**
  * Whether a read-only phase may run a command. `gh`, `git`, `launchctl`,
- * `security`, `paseo`, `claude`, `codex` and `brew` run only in the forms
+ * `systemctl`, `loginctl`, `security`, `paseo`, `claude`, `codex` and `brew` run only in the forms
  * listed here. Any other program runs only to report its version, or when it
  * only ever reports (REPORTERS). A step that needs another probe adds its form
  * here, where review sees it. The state step's owner-key read fetches the
@@ -612,6 +630,10 @@ export function readsOnly(command: string, args: readonly string[]) {
       return ['print', 'list', 'blame', 'print-disabled'].includes(
         args[0] ?? '',
       );
+    case 'systemctl':
+      return systemctlReads(args);
+    case 'loginctl':
+      return args[0] === 'show-user';
     case 'security':
       return securityReads(args);
     case 'paseo':

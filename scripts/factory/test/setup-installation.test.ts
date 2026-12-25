@@ -198,6 +198,8 @@ function world(
         FACTORY_HOME: home,
         FACTORY_PRODUCT_DIR: product,
         FACTORY_SCRATCH: scratch,
+        // These tests model a Mac's launchd, on any host.
+        FACTORY_SCHEDULER: 'launchd',
       },
       run,
       io: {
