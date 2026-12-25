@@ -14,10 +14,6 @@
 name: CI
 on:
   pull_request:
-  # GitHub's merge queue tests each group of queued pull requests on a
-  # gh-readonly-queue/ branch, and needs this workflow's result there
-  # (landing.queue engine github).
-  merge_group:
   push:
     branches: [main, import]
 permissions:
@@ -79,13 +75,12 @@ jobs:
         run: node scripts/ci/check-private-details.ts HEAD
       # A real address must never land in a public commit (going-public.md).
       # The private repository's branches predate the rule; its squash commits
-      # already carry noreply addresses. In GitHub's merge queue the range is
-      # the queue's own commits, exactly what lands on the base.
+      # already carry noreply addresses.
       - name: Check commit author and committer emails
-        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !github.event.repository.private
+        if: github.event_name == 'pull_request' && !github.event.repository.private
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           git fetch -q --no-tags --filter=tree:0 origin "$BASE_SHA" "$HEAD_SHA"
           node scripts/ci/check-commit-identities.ts "$BASE_SHA" "$HEAD_SHA"

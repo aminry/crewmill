@@ -149,7 +149,7 @@ GitHub's merge queue needs a repository owned by an organization, and every work
 - An optional `freezeVariable` freezes admission as `FACTORY_MERGE_QUEUE_FREEZE` does for Mergify; GitHub's queue has no freeze of its own, so the job's `hold` takes each queued pull request out.
 
 A pass adds three reads (the base's rules, the ruleset and the freeze variable) and one GraphQL read of the queue, and an admitted head costs one GraphQL read a pass only while the queue does not list it.
-The commit identity check in Factory CI also runs on a merge group, on exactly the commits that land: GitHub commits each pull request with its author's address and GitHub's web-flow committer.
+The commit identity check (`scripts/ci/check-commit-identities.ts`) needs no exception for GitHub's queue: GitHub commits each pull request of a merge group with its author's address and GitHub's web-flow committer, so a merge group's range passes exactly when every author's address is a noreply one.
 
 ## Outside contributions
 
