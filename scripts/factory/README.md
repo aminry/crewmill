@@ -2089,7 +2089,10 @@ A project workspace is archived with `paseo workspace archive <id>` (never `--fo
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch or is the head commit of a merged or closed pull request.
+A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
+`HEAD` is inside a merged or closed pull request when GitHub lists that pull request for the commit and `git merge-base --is-ancestor` finds `HEAD` an ancestor of its final head, fetched as `refs/pull/<n>/head` (which GitHub keeps after the branch is deleted, writing no ref, not even one a configured fetch refspec would update, and no `FETCH_HEAD`) when it is not already in the checkout.
+A worktree often stops a few commits short of its pull request's final head, when a later session or a merge of the base branch pushed the last commit.
+A fetch that fails, or a final head that cannot be read, keeps the worktree.
 Every other worktree is logged with why it was kept and left untouched.
 When Paseo, the roster, `lsof`, git worktrees or the root checks cannot be read, the pass is refused and removes nothing.
 
@@ -2101,10 +2104,11 @@ A locked worktree whose workspaces are all finished, and which every other guard
 
 There are two lanes, each with its own part of `workspace-sweep.json`.
 The daily lane runs once a day over everything else and keeps `lastPass`, its listing, `held` and `armed`.
-The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
+The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request, or inside one: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
 A finished workspace whose PR merged is so archived about two to three hours after its session is archived, instead of three to four days.
 Quick passes tell the lead nothing; the next daily summary counts what they did.
 Every pass rewrites `waiting`, the finished workspaces still there and why, which `crewmill status` shows as a count with the top reasons.
+A workspace kept because its `HEAD` is on no origin branch and in no merged or closed pull request (a detached `HEAD`, or a branch with no pull request) only a person can settle, so `crewmill status` also names those workspaces on a line of their own.
 
 `workspace-sweep/install.sh off|dry|on` installs the launchd job (`io.github.crewmill.workspace-sweep`), which ticks hourly, logging to `workspace-sweep.log` in the factory home.
 With `on`, the first pass is dry and logs what it would archive or remove; the next pass acts only on items listed unchanged within 48 hours, and stays dry (held) if any listed item was used again before arming, until a person removes `workspace-sweep.json`.
