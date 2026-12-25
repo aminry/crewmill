@@ -10,7 +10,10 @@ import {
   isRuntimeKind,
   readInstallationSettings,
 } from '../../runtime/settings.ts';
-import type { RuntimeKind } from '../../runtime/runtime.ts';
+import {
+  IMPLEMENTED_RUNTIMES,
+  type RuntimeKind,
+} from '../../runtime/runtime.ts';
 import {
   probeRuntimes,
   type PaseoDetection,
@@ -28,6 +31,7 @@ export interface RuntimeFacts {
   paseo: PaseoDetection;
   clis: ProviderCliDetection[];
   standaloneUsable: boolean;
+  implementedRuntimes: RuntimeKind[];
   usableRuntimes: RuntimeKind[];
   recorded: RuntimeKind | null;
   settingsPath: string | null;
@@ -35,6 +39,8 @@ export interface RuntimeFacts {
 
 export interface RuntimeStepOptions {
   userHome?: string;
+  /** Runtimes whose adapter is implemented; defaults to IMPLEMENTED_RUNTIMES. */
+  implementedRuntimes?: readonly RuntimeKind[];
 }
 
 function detectRuntime(
@@ -42,10 +48,16 @@ function detectRuntime(
   options: RuntimeStepOptions,
 ): { facts: RuntimeFacts; lines: string[] } {
   const userHome = options.userHome ?? context.env.HOME ?? homedir();
+  const implemented = [
+    ...(options.implementedRuntimes ?? IMPLEMENTED_RUNTIMES),
+  ];
   const probe = probeRuntimes(context.run, context.env, userHome);
+  const paseoUsable = probe.paseo.usable && implemented.includes('paseo');
+  const standaloneUsable =
+    probe.standaloneUsable && implemented.includes('standalone');
   const usableRuntimes: RuntimeKind[] = [
-    ...(probe.paseo.usable ? (['paseo'] as const) : []),
-    ...(probe.standaloneUsable ? (['standalone'] as const) : []),
+    ...(paseoUsable ? (['paseo'] as const) : []),
+    ...(standaloneUsable ? (['standalone'] as const) : []),
   ];
   const settingsPath = context.home
     ? installationSettingsPath(context.home)
@@ -55,6 +67,9 @@ function detectRuntime(
       ? readInstallationSettings(context.home).runtime
       : null;
 
+  const loggedInClis = probe.clis
+    .filter((one) => one.installed && one.loggedIn)
+    .map((one) => one.cli);
   const lines: string[] = [
     probe.paseo.installed
       ? probe.paseo.running
@@ -66,6 +81,11 @@ function detectRuntime(
         ? `${one.cli}: ${one.version ?? 'installed'}, ${one.detail}`
         : `${one.cli}: not installed`,
     ),
+    ...(probe.standaloneUsable && !implemented.includes('standalone')
+      ? [
+          `standalone: logged in (${loggedInClis.join(', ')}), not yet implemented in this version of Crewmill`,
+        ]
+      : []),
     `usable runtimes: ${usableRuntimes.length ? usableRuntimes.join(', ') : 'none'}`,
     `recorded runtime: ${recorded ?? 'not set'}`,
   ];
@@ -74,7 +94,8 @@ function detectRuntime(
     facts: {
       paseo: probe.paseo,
       clis: probe.clis,
-      standaloneUsable: probe.standaloneUsable,
+      standaloneUsable,
+      implementedRuntimes: implemented,
       usableRuntimes,
       recorded,
       settingsPath,
@@ -112,7 +133,8 @@ export function createRuntimeStep(
         answers.runtime === undefined
       )
         return [];
-      const suggestPaseo = facts.paseo.running && facts.paseo.usable;
+      const suggestPaseo =
+        facts.paseo.running && facts.usableRuntimes.includes('paseo');
       const suggestion: RuntimeKind = suggestPaseo
         ? 'paseo'
         : facts.usableRuntimes[0]!;
@@ -158,8 +180,9 @@ export function createRuntimeStep(
 
     async verify(context) {
       const { facts } = detectRuntime(context, options);
-      const fix =
-        'start Paseo (`paseo start`) with an available provider, or install and sign in to `claude`, `codex` or `gemini`';
+      const fix = facts.implementedRuntimes.includes('standalone')
+        ? 'start Paseo (`paseo start`) with an available provider, or install and sign in to `claude`, `codex` or `gemini`'
+        : 'install and start Paseo (`paseo start`) with an available provider';
       if (facts.recorded !== null) {
         const ok = facts.usableRuntimes.includes(facts.recorded);
         const check: Check = {

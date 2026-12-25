@@ -469,16 +469,23 @@ function codexReads(args: readonly string[]) {
   );
 }
 
+function brewReads(args: readonly string[]) {
+  return (
+    args.length === 1 &&
+    ['--version', '-v', '-V', '--prefix'].includes(args[0]!)
+  );
+}
+
 /** Programs a probe may run with any arguments: each only reports. */
 const REPORTERS = new Set(['sw_vers', 'uname', 'whoami', 'id']);
 
 /**
  * Whether a read-only phase may run a command. `gh`, `git`, `launchctl`,
- * `security`, `paseo`, `claude` and `codex` run only in the forms listed here.
- * Any other program runs only to report its version, or when it only ever
- * reports (REPORTERS). A step that needs another probe adds its form here,
- * where review sees it. The state step's owner-key read fetches the factory
- * checkout's origin/main outside this runner, as the doctor always has.
+ * `security`, `paseo`, `claude`, `codex` and `brew` run only in the forms
+ * listed here. Any other program runs only to report its version, or when it
+ * only ever reports (REPORTERS). A step that needs another probe adds its form
+ * here, where review sees it. The state step's owner-key read fetches the
+ * factory checkout's origin/main outside this runner, as the doctor always has.
  */
 export function readsOnly(command: string, args: readonly string[]) {
   switch (command) {
@@ -498,6 +505,8 @@ export function readsOnly(command: string, args: readonly string[]) {
       return claudeReads(args);
     case 'codex':
       return codexReads(args);
+    case 'brew':
+      return brewReads(args);
     default:
       return (
         REPORTERS.has(command) ||

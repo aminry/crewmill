@@ -8,6 +8,8 @@ import {
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { accountExclusion, accountOf, entriesOf } from '../capacity.ts';
+import { modelRoutes } from '../model-routes.ts';
 import {
   installationSettingsPath,
   parseInstallationSettings,
@@ -135,6 +137,10 @@ describe('read-only allowlist and installation settings', () => {
     ['codex', ['exec', 'hi'], false],
     ['gemini', ['--version'], true],
     ['gemini', ['-p', 'hi'], false],
+    ['brew', ['--version'], true],
+    ['brew', ['--prefix'], true],
+    ['brew', ['install', 'gh'], false],
+    ['brew', ['upgrade', 'node'], false],
   ] as const)('%s %j readsOnly=%s', (command, args, allowed) => {
     expect(readsOnly(command, args)).toBe(allowed);
     const runner = readOnlyRunner(() => ok(), 'runtime detect');
@@ -225,6 +231,8 @@ describe('prerequisites step', () => {
         return state.brew === null
           ? fail()
           : ok(`Homebrew ${state.brew ?? '4.5.0'}\n`);
+      if (command === 'brew' && args[0] === '--prefix')
+        return state.brew === null ? fail() : ok('/opt/homebrew\n');
       if (
         command === 'brew' &&
         (args[0] === 'install' || args[0] === 'upgrade')
@@ -276,6 +284,7 @@ describe('prerequisites step', () => {
     const step = createPrerequisitesStep({
       platform: 'darwin',
       nvmrcPath: nvmrcDir(),
+      nodeBinaryPath: '/opt/homebrew/bin/node',
     });
     const installed: string[] = [];
     const state = {
@@ -328,6 +337,37 @@ describe('prerequisites step', () => {
     expect(withYes.out).toContain('  prerequisites: done');
   });
 
+  test('plans a manual version-manager upgrade instead of brew upgrade when outdated Node is not owned by Homebrew', async () => {
+    const nvmRoot = testTempDir('setup-nvm-home-');
+    const step = createPrerequisitesStep({
+      platform: 'darwin',
+      nvmrcPath: nvmrcDir(),
+      nodeBinaryPath: join(
+        nvmRoot,
+        '.nvm',
+        'versions',
+        'node',
+        'v22.13.0',
+        'bin',
+        'node',
+      ),
+    });
+    const ran: string[][] = [];
+    const h = makeHarness([step], toolRunner({ node: '22.13.0', ran }));
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    const plan = JSON.parse(h.out.join('\n'));
+    expect(plan.steps[0].changes).toEqual([
+      {
+        kind: 'manual',
+        summary: 'upgrade node',
+        instructions: ['Run: nvm install 24.22.3 && nvm use 24.22.3'],
+      },
+    ]);
+    expect(ran.some(([cmd, sub]) => cmd === 'brew' && sub === 'upgrade')).toBe(
+      false,
+    );
+  });
+
   test('detects missing gh login, missing scopes, active multi-account blocks and fine-grained tokens without leaking tokens', () => {
     const multiAccount = [
       'github.com',
@@ -371,6 +411,24 @@ describe('prerequisites step', () => {
     );
     expect(loggedOut.loggedIn).toBe(false);
     expect(loggedOut.detail).toContain('gh auth login');
+
+    // Never fall back to an inactive account when the active account failed login.
+    const activeFailed = [
+      'github.com',
+      '  ✓ Logged in to github.com account inactiveuser (keyring)',
+      '  - Active account: false',
+      "  - Token scopes: 'repo', 'workflow', 'read:org'",
+      '',
+      '  X Failed to log in to github.com account brokenactive (keyring)',
+      '  - Active account: true',
+    ].join('\n');
+    const failedResult = parseGhAuthStatus(activeFailed, '', 1, [
+      'repo',
+      'workflow',
+      'read:org',
+    ]);
+    expect(failedResult.loggedIn).toBe(false);
+    expect(failedResult.detail).toContain('gh auth login');
   });
 
   test('falls back to manual instructions when Homebrew is absent or platform is not macOS', async () => {
@@ -458,11 +516,19 @@ describe('runtime step', () => {
     };
   }
 
-  test('offers both runtimes when both are usable, suggests Paseo when running, and leaks no account email', async () => {
-    const userHome = testTempDir('setup-claude-home-');
+  test('does not offer or record unimplemented standalone runtime even when provider CLIs are logged in', async () => {
+    const userHome = testTempDir('setup-unimpl-home-');
     writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
+    mkdirSync(join(userHome, '.gemini'), { recursive: true });
+    writeFileSync(
+      join(userHome, '.gemini', 'oauth_creds.json'),
+      '{"token":"do-not-print-this-secret"}\n',
+      { mode: 0o600 },
+    );
     const step = createRuntimeStep({ userHome });
-    const h = makeHarness(
+
+    // Paseo running + Claude/Codex/Gemini logged in -> only implemented Paseo is offered, never leaks email/token.
+    const withPaseo = makeHarness(
       [step],
       runtimeRunner({
         paseoInstalled: true,
@@ -470,17 +536,125 @@ describe('runtime step', () => {
         paseoProviders: ['claude', 'codex'],
         claude: 'logged-in',
         codex: 'logged-in',
+        gemini: 'installed',
       }),
       { userHome },
     );
-    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
-    const jsonText = h.out.join('\n');
+    expect(await runSetup(withPaseo.deps, options({ planJson: true }))).toBe(0);
+    const jsonText = withPaseo.out.join('\n');
     expect(jsonText).not.toContain('private@example.invalid');
+    expect(jsonText).not.toContain('do-not-print-this-secret');
     const plan = JSON.parse(jsonText);
     expect(plan.steps[0].questions).toEqual([
       expect.objectContaining({
         id: 'runtime',
         kind: 'choice',
+        options: [expect.objectContaining({ value: 'paseo' })],
+        suggestion: 'paseo',
+        reason: 'Paseo daemon is already running',
+      }),
+    ]);
+
+    // Refuses runtime=standalone while unimplemented.
+    const refusedStandalone = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude'],
+        claude: 'logged-in',
+      }),
+      { userHome },
+    );
+    expect(
+      await runSetup(
+        refusedStandalone.deps,
+        options({ yes: true, answers: { runtime: 'standalone' } }),
+      ),
+    ).toBe(2);
+    expect(refusedStandalone.err[0]).toContain(
+      'the answer is one of paseo, not "standalone"',
+    );
+    expect(existsSync(installationSettingsPath(refusedStandalone.home))).toBe(
+      false,
+    );
+
+    // Paseo stopped + CLIs logged in -> standalone is not offered, verify fails cleanly.
+    const paseoStopped = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: false,
+        claude: 'logged-in',
+        gemini: 'installed',
+      }),
+      { userHome },
+    );
+    expect(await runSetup(paseoStopped.deps, options({ yes: true }))).toBe(1);
+    expect(paseoStopped.err[0]).toContain('stopped at runtime: runtime failed');
+    expect(existsSync(installationSettingsPath(paseoStopped.home))).toBe(false);
+
+    // Records Paseo in installation-settings.json (mode 0600) and a second run is idempotent.
+    const apply = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude', 'codex'],
+        claude: 'logged-in',
+      }),
+      { userHome },
+    );
+    expect(
+      await runSetup(
+        apply.deps,
+        options({ yes: true, answers: { runtime: 'paseo' } }),
+      ),
+    ).toBe(0);
+    const settingsFile = installationSettingsPath(apply.home);
+    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toEqual({
+      version: 1,
+      runtime: 'paseo',
+    });
+    expect(statSync(settingsFile).mode & 0o777).toBe(0o600);
+    expect(apply.out).toContain('  runtime: done');
+
+    const rerun = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude', 'codex'],
+      }),
+      { home: apply.home, userHome },
+    );
+    expect(await runSetup(rerun.deps, options())).toBe(0);
+    expect(rerun.out).toContain('  changes: none');
+    expect(rerun.asked).toEqual([]);
+  });
+
+  test('when standalone is enabled in implementedRuntimes, offers both and suggests Paseo when running', async () => {
+    const userHome = testTempDir('setup-both-rt-home-');
+    writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const both = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude', 'codex'],
+        claude: 'logged-in',
+      }),
+      { userHome },
+    );
+    expect(await runSetup(both.deps, options({ planJson: true }))).toBe(0);
+    const bothPlan = JSON.parse(both.out.join('\n'));
+    expect(bothPlan.steps[0].questions).toEqual([
+      expect.objectContaining({
+        id: 'runtime',
         options: [
           expect.objectContaining({ value: 'paseo' }),
           expect.objectContaining({ value: 'standalone' }),
@@ -489,89 +663,31 @@ describe('runtime step', () => {
         reason: 'Paseo daemon is already running',
       }),
     ]);
-  });
 
-  test('offers only standalone when Paseo daemon is stopped or missing, and refuses runtime=paseo', async () => {
-    const userHome = testTempDir('setup-gemini-home-');
-    mkdirSync(join(userHome, '.gemini'), { recursive: true });
-    writeFileSync(
-      join(userHome, '.gemini', 'oauth_creds.json'),
-      '{"token":"do-not-print-this-secret"}\n',
-      { mode: 0o600 },
+    const onlyStandalone = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: false,
+        claude: 'logged-in',
+      }),
+      { userHome },
     );
-    const step = createRuntimeStep({ userHome });
-    const runner = runtimeRunner({
-      paseoInstalled: true,
-      paseoRunning: false,
-      gemini: 'installed',
-    });
-
-    const planRun = makeHarness([step], runner, { userHome });
-    expect(await runSetup(planRun.deps, options({ planJson: true }))).toBe(0);
-    const planText = planRun.out.join('\n');
-    expect(planText).not.toContain('do-not-print-this-secret');
-    const plan = JSON.parse(planText);
-    expect(plan.steps[0].questions).toEqual([
+    expect(
+      await runSetup(onlyStandalone.deps, options({ planJson: true })),
+    ).toBe(0);
+    const standalonePlan = JSON.parse(onlyStandalone.out.join('\n'));
+    expect(standalonePlan.steps[0].questions).toEqual([
       expect.objectContaining({
         id: 'runtime',
         options: [expect.objectContaining({ value: 'standalone' })],
         suggestion: 'standalone',
       }),
     ]);
-
-    // Refuses an unusable runtime answer.
-    const refused = makeHarness([step], runner, { userHome });
-    expect(
-      await runSetup(
-        refused.deps,
-        options({ yes: true, answers: { runtime: 'paseo' } }),
-      ),
-    ).toBe(2);
-    expect(refused.err[0]).toContain(
-      'the answer is one of standalone, not "paseo"',
-    );
-
-    // Records standalone in settings.json, and a second run is idempotent.
-    const apply = makeHarness([step], runner, { userHome });
-    expect(
-      await runSetup(
-        apply.deps,
-        options({ yes: true, answers: { runtime: 'standalone' } }),
-      ),
-    ).toBe(0);
-    const settingsFile = installationSettingsPath(apply.home);
-    expect(JSON.parse(readFileSync(settingsFile, 'utf8'))).toEqual({
-      version: 1,
-      runtime: 'standalone',
-    });
-    expect(statSync(settingsFile).mode & 0o777).toBe(0o600);
-    expect(apply.out).toContain('  runtime: done');
-
-    // Second run asks nothing and plans nothing.
-    const rerun = makeHarness([step], runner, { home: apply.home, userHome });
-    expect(await runSetup(rerun.deps, options())).toBe(0);
-    expect(rerun.out).toContain('  changes: none');
-    expect(rerun.asked).toEqual([]);
   });
 
-  test('offers only Paseo when no standalone CLI is logged in, and fails verify when no runtime is usable', async () => {
+  test('fails verify when no runtime is usable', async () => {
     const step = createRuntimeStep();
-    const onlyPaseo = makeHarness(
-      [step],
-      runtimeRunner({
-        paseoInstalled: true,
-        paseoRunning: true,
-        paseoProviders: ['claude'],
-        claude: 'logged-out',
-        codex: 'missing',
-      }),
-    );
-    expect(await runSetup(onlyPaseo.deps, options({ planJson: true }))).toBe(0);
-    const plan = JSON.parse(onlyPaseo.out.join('\n'));
-    expect(
-      plan.steps[0].questions[0].options.map((o: { value: string }) => o.value),
-    ).toEqual(['paseo']);
-
     const none = makeHarness(
       [step],
       runtimeRunner({ paseoInstalled: false, claude: 'logged-out' }),
@@ -753,34 +869,27 @@ describe('accounts step', () => {
     ).toHaveLength(1);
   });
 
-  test('supports custom providers from answers YAML object and standalone runtime', async () => {
+  test('refuses codex-only reviewers and leaves every role eligible across every preset and custom answer', async () => {
     const productDir = projectFixture(testTempDir('setup-custom-product-'));
-    const home = testTempDir('setup-custom-home-');
-    writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
-    writeFileSync(
-      installationSettingsPath(home),
-      `${JSON.stringify({ version: 1, runtime: 'standalone' }, null, 2)}\n`,
-      { mode: 0o600 },
-    );
-    const step = createAccountsStep({
-      productDir,
-      now: () => new Date('2026-12-25T00:00:00Z'),
-    });
+    const { config: defaults } = loadProjectSnapshot(productDir);
     const runner = accountsRunner({
-      claudeLoggedIn: true,
-      codexLoggedIn: true,
+      paseoProviders: ['claude', 'codex', 'antigravity'],
     });
-    const env = {
-      FACTORY_HOME: home,
+    const now = new Date('2026-12-25T00:00:00Z');
+    const step = createAccountsStep({ productDir, now: () => now });
+
+    // Refuses codex-only reviewers in an answers-file `providers` object.
+    const badHome = testTempDir('setup-bad-codex-');
+    const badEnv = {
+      FACTORY_HOME: badHome,
       FACTORY_PRODUCT_DIR: productDir,
       PATH: process.env.PATH,
-      HOME: home,
+      HOME: badHome,
     };
-
-    const h = makeHarness([step], runner, { home, env });
+    const badFile = makeHarness([step], runner, { home: badHome, env: badEnv });
     expect(
       await runSetup(
-        h.deps,
+        badFile.deps,
         options({
           yes: true,
           answers: {
@@ -792,29 +901,147 @@ describe('accounts step', () => {
           },
         }),
       ),
-    ).toBe(0);
-    const { config: defaults } = loadProjectSnapshot(productDir);
-    const opsFile = operationsPath(home, defaults.product.repo);
-    const overrides = readOperations(opsFile, join(home, 'events.jsonl'));
-    const effective = effectiveProjectConfig(defaults, overrides);
-    const builderRoles = defaults.builderSeats.map((seat) => seat.role);
-    expect(routingSettings(effective.usage)).toMatchObject({
-      preferred: ['claude', 'codex'],
-      reserved: {
-        claude: [defaults.task.desk, ...builderRoles],
-        codex: [defaults.review.roles.g5.label, ...builderRoles],
-      },
-      builderLastResort: [],
+    ).toBe(2);
+    expect(badFile.err[0]).toContain(
+      'reviewers must include at least one non-codex account for G6 security reviews',
+    );
+    expect(existsSync(join(badHome, ROUTING_PATCH_FILE))).toBe(false);
+
+    // Refuses codex-only reviewers in interactive custom prompt, then accepts claude,codex.
+    const interactiveHome = testTempDir('setup-int-codex-');
+    const interactiveEnv = {
+      FACTORY_HOME: interactiveHome,
+      FACTORY_PRODUCT_DIR: productDir,
+      PATH: process.env.PATH,
+      HOME: interactiveHome,
+    };
+    const interactive = makeHarness([step], runner, {
+      home: interactiveHome,
+      env: interactiveEnv,
+      interactive: true,
+      confirm: true,
+      typed: ['custom', 'claude', 'codex', 'codex', 'claude,codex'],
     });
+    expect(await runSetup(interactive.deps, options())).toBe(0);
+    expect(interactive.err).toContain(
+      '  reviewers must include at least one non-codex account for G6 security reviews',
+    );
+    // Preview explicitly names unlisted accounts (antigravity-claude, antigravity-gemini) staying available to all roles.
+    expect(interactive.out.join('\n')).toContain(
+      'unlisted accounts remain available to all roles: antigravity-claude, antigravity-gemini',
+    );
+
+    // Verify every preset and custom answer leaves at least one eligible account for desk, G5, G6 and each builder seat.
+    const cases: { name: string; answers: Record<string, unknown> }[] = [
+      { name: 'balanced', answers: { routingPreset: 'balanced' } },
+      {
+        name: 'protect-reviews',
+        answers: { routingPreset: 'protect-reviews' },
+      },
+      {
+        name: 'dedicated-reviews',
+        answers: { routingPreset: 'dedicated-reviews' },
+      },
+      {
+        name: 'custom-yaml',
+        answers: {
+          providers: {
+            lead: 'claude',
+            builders: ['claude', 'codex'],
+            reviewers: ['claude', 'codex'],
+          },
+        },
+      },
+    ];
+    const allRoles = [
+      defaults.task.desk,
+      defaults.review.roles.g5.label,
+      defaults.review.roles.g6.label,
+      ...defaults.builderSeats.map((seat) => seat.role),
+    ];
+    for (const one of cases) {
+      const home = testTempDir(`setup-elig-${one.name}-`);
+      const env = {
+        FACTORY_HOME: home,
+        FACTORY_PRODUCT_DIR: productDir,
+        PATH: process.env.PATH,
+        HOME: home,
+      };
+      const h = makeHarness([step], runner, { home, env });
+      expect(
+        await runSetup(
+          h.deps,
+          options({
+            yes: true,
+            answers: one.answers as SetupOptions['answers'],
+          }),
+        ),
+      ).toBe(0);
+      const opsFile = operationsPath(home, defaults.product.repo);
+      const overrides = readOperations(opsFile, join(home, 'events.jsonl'));
+      const effective = effectiveProjectConfig(defaults, overrides);
+      const routing = routingSettings(effective.usage);
+      const routes = modelRoutes(effective);
+      for (const role of allRoles) {
+        const eligible = entriesOf(role, routes).filter(
+          (entry) =>
+            accountExclusion(
+              accountOf(entry.provider, entry.model),
+              role,
+              now,
+              undefined,
+              routing.reserved,
+            ) === null,
+        );
+        expect(
+          eligible.length,
+          `${one.name}: role ${role} has no eligible account`,
+        ).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  test('does not route standalone accounts while standalone is unimplemented', async () => {
+    const productDir = projectFixture(testTempDir('setup-no-standalone-'));
+    const home = testTempDir('setup-no-standalone-home-');
+    writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createAccountsStep({
+      productDir,
+      now: () => new Date('2026-12-25T00:00:00Z'),
+    });
+    const h = makeHarness(
+      [step],
+      accountsRunner({ claudeLoggedIn: true, codexLoggedIn: true }),
+      {
+        home,
+        env: {
+          FACTORY_HOME: home,
+          FACTORY_PRODUCT_DIR: productDir,
+          PATH: process.env.PATH,
+          HOME: home,
+        },
+      },
+    );
+    expect(
+      await runSetup(
+        h.deps,
+        options({
+          dryRun: true,
+          answers: { runtime: 'standalone', routingPreset: 'balanced' },
+        }),
+      ),
+    ).toBe(0);
+    expect(h.out.join('\n')).toContain('active runtime: none');
+    expect(h.out.join('\n')).toContain('available accounts: none');
+    expect(h.out.join('\n')).toContain('changes: none');
   });
 
   test('supports interactive custom preset follow-up questions and surfaces config apply authorization errors', async () => {
     const productDir = projectFixture(testTempDir('setup-auth-product-'));
     const home = testTempDir('setup-auth-home-');
-    writeFileSync(join(home, '.claude.json'), '{}\n', { mode: 0o600 });
     writeFileSync(
       installationSettingsPath(home),
-      `${JSON.stringify({ version: 1, runtime: 'standalone' }, null, 2)}\n`,
+      `${JSON.stringify({ version: 1, runtime: 'paseo' }, null, 2)}\n`,
       { mode: 0o600 },
     );
     const step = createAccountsStep({
@@ -822,11 +1049,9 @@ describe('accounts step', () => {
       now: () => new Date('2026-12-25T00:00:00Z'),
     });
     const runner = accountsRunner({
-      claudeLoggedIn: true,
-      codexLoggedIn: true,
+      paseoProviders: ['claude', 'codex'],
     });
 
-    // Interactive custom questions flow (preview via dry-run after interactive answers isn't run; test full interactive with confirm=true, unauthorized builder caller).
     const h = makeHarness([step], runner, {
       home,
       interactive: true,

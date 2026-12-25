@@ -20,13 +20,17 @@ import {
   routingSettings,
 } from '../../project-operations.ts';
 import { createPaseoRuntime } from '../../runtime/paseo.ts';
-import type { RuntimeKind } from '../../runtime/runtime.ts';
+import {
+  IMPLEMENTED_RUNTIMES,
+  type RuntimeKind,
+} from '../../runtime/runtime.ts';
 import {
   installationSettingsPath,
   isRuntimeKind,
   readInstallationSettings,
 } from '../../runtime/settings.ts';
-import { readUsage, type Reading } from '../../usage.ts';
+import type { Reading } from '../../usage.ts';
+import { SetupStop } from '../engine.ts';
 import {
   paseoAccountsFor,
   probeRuntimes,
@@ -69,6 +73,7 @@ export interface ProjectRolesInfo {
 export interface AccountsFacts {
   recordedRuntime: RuntimeKind | null;
   inferredRuntime: RuntimeKind | null;
+  implementedRuntimes: RuntimeKind[];
   accountsByRuntime: {
     paseo: string[];
     standalone: string[];
@@ -87,6 +92,8 @@ export interface AccountsStepOptions {
   now?: () => Date;
   factoryCli?: string;
   productDir?: string;
+  /** Runtimes whose adapter is implemented; defaults to IMPLEMENTED_RUNTIMES. */
+  implementedRuntimes?: readonly RuntimeKind[];
 }
 
 function canonicalRouting(slice: RoutingSlice): RoutingSlice {
@@ -181,26 +188,34 @@ function readProjectRouting(
   }
 }
 
-function detectAccounts(
+async function detectAccounts(
   context: SetupContext,
   options: AccountsStepOptions,
-): { facts: AccountsFacts; lines: string[] } {
+): Promise<{ facts: AccountsFacts; lines: string[] }> {
   const now = (options.now ?? (() => new Date()))();
   const userHome = options.userHome ?? context.env.HOME ?? homedir();
+  const implemented = [
+    ...(options.implementedRuntimes ?? IMPLEMENTED_RUNTIMES),
+  ];
   const recordedRuntime =
     context.home && existsSync(installationSettingsPath(context.home))
       ? readInstallationSettings(context.home).runtime
       : null;
   const probe = probeRuntimes(context.run, context.env, userHome);
-  const paseoAccounts = paseoAccountsFor(probe.paseo.providers);
-  const standaloneAccounts = standaloneAccountsFor(probe.clis);
+  const paseoAccounts = implemented.includes('paseo')
+    ? paseoAccountsFor(probe.paseo.providers)
+    : [];
+  const standaloneAccounts = implemented.includes('standalone')
+    ? standaloneAccountsFor(probe.clis)
+    : [];
   const inferredRuntime: RuntimeKind | null =
-    recordedRuntime ??
-    (probe.paseo.usable
-      ? 'paseo'
-      : probe.standaloneUsable
-        ? 'standalone'
-        : null);
+    recordedRuntime && implemented.includes(recordedRuntime)
+      ? recordedRuntime
+      : probe.paseo.usable && implemented.includes('paseo')
+        ? 'paseo'
+        : probe.standaloneUsable && implemented.includes('standalone')
+          ? 'standalone'
+          : null;
 
   let freshReadings: Reading[] = [];
   if (probe.paseo.usable) {
@@ -210,7 +225,17 @@ function detectAccounts(
       // Paseo usage may be unavailable; keep cached readings only.
     }
   }
-  const cachedReadings = context.home ? readUsage(context.home, now) : [];
+  let cachedReadings: readonly Reading[] = [];
+  if (context.home) {
+    try {
+      // Dynamic import: usage.ts imports project.ts, which must not abort doctor
+      // startup when the project checkout has a broken configuration.
+      const { readUsage } = await import('../../usage.ts');
+      cachedReadings = readUsage(context.home, now);
+    } catch {
+      cachedReadings = [];
+    }
+  }
   const readings = mergeActiveReadings(cachedReadings, freshReadings, now);
 
   const project = readProjectRouting(context, options);
@@ -249,6 +274,7 @@ function detectAccounts(
     facts: {
       recordedRuntime,
       inferredRuntime,
+      implementedRuntimes: implemented,
       accountsByRuntime: {
         paseo: paseoAccounts,
         standalone: standaloneAccounts,
@@ -269,8 +295,15 @@ function effectiveRuntime(
   facts: AccountsFacts,
   answers: Answers,
 ): RuntimeKind | null {
-  if (isRuntimeKind(answers.runtime)) return answers.runtime;
-  return facts.recordedRuntime ?? facts.inferredRuntime;
+  if (
+    isRuntimeKind(answers.runtime) &&
+    facts.implementedRuntimes.includes(answers.runtime)
+  )
+    return answers.runtime;
+  return facts.recordedRuntime &&
+    facts.implementedRuntimes.includes(facts.recordedRuntime)
+    ? facts.recordedRuntime
+    : facts.inferredRuntime;
 }
 
 function accountsForAnswers(facts: AccountsFacts, answers: Answers): string[] {
@@ -298,30 +331,66 @@ interface CustomProviders {
   reviewers: string[];
 }
 
+type ParsedProviders =
+  { ok: true; value: CustomProviders } | { ok: false; error: string };
+
+const G6_CODEX_ERROR =
+  'reviewers must include at least one non-codex account for G6 security reviews';
+
 function parseProvidersObject(
   value: AnswerValue | undefined,
   accounts: readonly string[],
-): CustomProviders | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+): ParsedProviders {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return {
+      ok: false,
+      error: 'providers must be an object with lead, builders and reviewers',
+    };
   const { lead, builders, reviewers } = value;
-  if (typeof lead !== 'string' || !accounts.includes(lead)) return null;
+  if (typeof lead !== 'string' || !accounts.includes(lead))
+    return {
+      ok: false,
+      error: `providers.lead must be one of ${accounts.join(', ')}`,
+    };
   const validList = (list: unknown): list is string[] =>
     Array.isArray(list) &&
     list.length > 0 &&
     list.every((item) => typeof item === 'string' && accounts.includes(item));
-  if (!validList(builders) || !validList(reviewers)) return null;
+  if (!validList(builders))
+    return {
+      ok: false,
+      error: `providers.builders must list at least one of ${accounts.join(', ')}`,
+    };
+  if (!validList(reviewers))
+    return {
+      ok: false,
+      error: `providers.reviewers must list at least one of ${accounts.join(', ')}`,
+    };
+  if (!reviewers.some((account) => account !== 'codex'))
+    return { ok: false, error: G6_CODEX_ERROR };
   return {
-    lead,
-    builders: [...new Set(builders)],
-    reviewers: [...new Set(reviewers)],
+    ok: true,
+    value: {
+      lead,
+      builders: [...new Set(builders)],
+      reviewers: [...new Set(reviewers)],
+    },
   };
+}
+
+function unlistedCustomAccounts(
+  custom: CustomProviders,
+  accounts: readonly string[],
+): string[] {
+  const used = new Set([custom.lead, ...custom.builders, ...custom.reviewers]);
+  return accounts.filter((account) => !used.has(account));
 }
 
 function routingFromCustom(
   custom: CustomProviders,
   accounts: readonly string[],
   roles: ProjectRolesInfo,
-): RoutingSlice {
+): { routing: RoutingSlice; unlisted: string[] } {
   const preferred = [
     ...new Set([custom.lead, ...custom.reviewers, ...custom.builders]),
   ];
@@ -337,6 +406,7 @@ function routingFromCustom(
     if (custom.builders.includes(account)) allowed.push(...roles.builders);
     const uniqueAllowed = [...new Set(allowed)];
     // Restrict accounts assigned to a non-empty strict subset of roles.
+    // Accounts left out of every list stay unreserved (available to all roles).
     if (
       uniqueAllowed.length > 0 &&
       uniqueAllowed.length < new Set(allRoles).size
@@ -344,11 +414,14 @@ function routingFromCustom(
       reserved[account] = uniqueAllowed;
     }
   }
-  return canonicalRouting({
-    preferred,
-    reserved,
-    builderLastResort: [],
-  });
+  return {
+    routing: canonicalRouting({
+      preferred,
+      reserved,
+      builderLastResort: [],
+    }),
+    unlisted: unlistedCustomAccounts(custom, accounts),
+  };
 }
 
 function preferredBalanced(accounts: readonly string[]): string[] {
@@ -363,27 +436,36 @@ function routingForPreset(
   accounts: readonly string[],
   roles: ProjectRolesInfo,
   answers: Answers,
-): RoutingSlice | null {
+): { routing: RoutingSlice; unlisted: string[] } | null {
   const primary = primaryReviewAccount(accounts);
   switch (preset) {
     case 'balanced':
-      return canonicalRouting({
-        preferred: preferredBalanced(accounts),
-        reserved: {},
-        builderLastResort: [],
-      });
+      return {
+        routing: canonicalRouting({
+          preferred: preferredBalanced(accounts),
+          reserved: {},
+          builderLastResort: [],
+        }),
+        unlisted: [],
+      };
     case 'protect-reviews':
-      return canonicalRouting({
-        preferred: preferredBalanced(accounts),
-        reserved: {},
-        builderLastResort: [primary],
-      });
+      return {
+        routing: canonicalRouting({
+          preferred: preferredBalanced(accounts),
+          reserved: {},
+          builderLastResort: [primary],
+        }),
+        unlisted: [],
+      };
     case 'dedicated-reviews':
-      return canonicalRouting({
-        preferred: preferredBalanced(accounts),
-        reserved: { [primary]: [roles.desk, roles.g5, roles.g6] },
-        builderLastResort: [],
-      });
+      return {
+        routing: canonicalRouting({
+          preferred: preferredBalanced(accounts),
+          reserved: { [primary]: [roles.desk, roles.g5, roles.g6] },
+          builderLastResort: [],
+        }),
+        unlisted: [],
+      };
     case 'custom': {
       const lead = answers['providers.lead'];
       const builders = answers['providers.builders'];
@@ -396,7 +478,9 @@ function routingForPreset(
         },
         accounts,
       );
-      return parsed ? routingFromCustom(parsed, accounts, roles) : null;
+      return parsed.ok
+        ? routingFromCustom(parsed.value, accounts, roles)
+        : null;
     }
     default:
       return null;
@@ -414,6 +498,17 @@ function validateAccountList(
   );
   if (invalid.length)
     return `each account must be one of ${accounts.join(', ')}`;
+  return undefined;
+}
+
+function validateReviewersList(
+  value: AnswerValue,
+  accounts: readonly string[],
+): string | undefined {
+  const base = validateAccountList(value, accounts);
+  if (base) return base;
+  if (!(value as string[]).some((account) => account !== 'codex'))
+    return G6_CODEX_ERROR;
   return undefined;
 }
 
@@ -440,13 +535,24 @@ export function createAccountsStep(
         answers.providers === undefined
       )
         return [];
-      // Accept a `providers: { lead, builders, reviewers }` block from an answers file directly.
-      if (parseProvidersObject(answers.providers, accounts)) return [];
+      // Accept a `providers: { lead, builders, reviewers }` block from an answers file directly,
+      // and reject an invalid one loudly so bad answers never silently degrade routing.
+      if (answers.providers !== undefined) {
+        const parsed = parseProvidersObject(answers.providers, accounts);
+        if (!parsed.ok)
+          throw new SetupStop(
+            `setup: question providers (accounts): ${parsed.error}`,
+            2,
+          );
+        return [];
+      }
 
       const primary = primaryReviewAccount(accounts);
       const others = accounts.filter((account) => account !== primary);
       const canSeparate =
         accounts.length >= 2 && primary !== 'codex' && others.length > 0;
+      const canCustom =
+        accounts.length >= 2 && accounts.some((account) => account !== 'codex');
       const presetOptions: { value: string; label: string }[] = [
         {
           value: 'balanced',
@@ -464,12 +570,12 @@ export function createAccountsStep(
               },
             ]
           : []),
-        ...(accounts.length >= 2
+        ...(canCustom
           ? [
               {
                 value: 'custom',
                 label:
-                  'Choose providers for lead, builders and reviewers individually',
+                  'Choose providers for lead, builders and reviewers individually (unlisted accounts stay available to all roles)',
               },
             ]
           : []),
@@ -498,7 +604,7 @@ export function createAccountsStep(
           },
           {
             id: 'providers.builders',
-            prompt: `Which provider accounts should serve builders? (${accounts.join(', ')})`,
+            prompt: `Which provider accounts should serve builders? (${accounts.join(', ')}; unlisted accounts stay available to all roles)`,
             kind: 'list',
             suggestion: [...accounts],
             reason: 'spreads builder sessions across available accounts',
@@ -506,11 +612,11 @@ export function createAccountsStep(
           },
           {
             id: 'providers.reviewers',
-            prompt: `Which provider accounts should serve reviewers? (${accounts.join(', ')}; G6 security reviews do not run on codex)`,
+            prompt: `Which provider accounts should serve reviewers? (${accounts.join(', ')}; must include a non-codex account for G6; unlisted accounts stay available to all roles)`,
             kind: 'list',
             suggestion: reviewCapableAccounts(accounts),
             reason: 'keeps review gates on review-capable accounts',
-            validate: (value) => validateAccountList(value, accounts),
+            validate: (value) => validateReviewersList(value, accounts),
           },
         );
       }
@@ -528,21 +634,23 @@ export function createAccountsStep(
       )
         return [];
 
-      const customFromObject = parseProvidersObject(
-        answers.providers,
-        accounts,
-      );
-      const desired = customFromObject
-        ? routingFromCustom(customFromObject, accounts, facts.roles)
-        : typeof answers.routingPreset === 'string'
-          ? routingForPreset(
-              answers.routingPreset,
-              accounts,
-              facts.roles,
-              answers,
-            )
+      const customFromObject =
+        answers.providers !== undefined
+          ? parseProvidersObject(answers.providers, accounts)
           : null;
-      if (!desired) return [];
+      const planned =
+        customFromObject && customFromObject.ok
+          ? routingFromCustom(customFromObject.value, accounts, facts.roles)
+          : typeof answers.routingPreset === 'string'
+            ? routingForPreset(
+                answers.routingPreset,
+                accounts,
+                facts.roles,
+                answers,
+              )
+            : null;
+      if (!planned) return [];
+      const { routing: desired, unlisted } = planned;
       if (
         facts.currentRouting &&
         isDeepStrictEqual(canonicalRouting(facts.currentRouting), desired)
@@ -550,10 +658,13 @@ export function createAccountsStep(
         return [];
 
       const patch = { routingPolicy: desired };
+      const unlistedNote = unlisted.length
+        ? ` (unlisted accounts remain available to all roles: ${unlisted.join(', ')})`
+        : '';
       const changes: Change[] = [
         {
           kind: 'file',
-          summary: 'write routing patch for crewmill config apply',
+          summary: `write routing patch for crewmill config apply${unlistedNote}`,
           path: facts.patchPath,
           content: `${JSON.stringify(patch, null, 2)}\n`,
           mode: 0o600,
@@ -581,7 +692,7 @@ export function createAccountsStep(
     apply: performAll,
 
     async verify(context) {
-      const { facts } = detectAccounts(context, options);
+      const { facts } = await detectAccounts(context, options);
       const active =
         facts.inferredRuntime === 'standalone'
           ? facts.accountsByRuntime.standalone

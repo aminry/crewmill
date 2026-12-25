@@ -8,6 +8,9 @@ export const RUNTIME_KINDS = ['paseo', 'standalone'] as const;
 
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
 
+/** Runtimes whose adapter is implemented and safe to select in setup. */
+export const IMPLEMENTED_RUNTIMES: readonly RuntimeKind[] = ['paseo'];
+
 export const DEFAULT_RUNTIME: RuntimeKind = 'paseo';
 
 export interface RuntimeErrorDetails {

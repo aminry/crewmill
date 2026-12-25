@@ -310,6 +310,21 @@ test('crewmill setup previews through the command line and changes nothing', () 
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac`,
   );
+  stub(
+    bin,
+    'paseo',
+    `case "$*" in
+  "--version") echo '0.19.2' ;;
+  "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
+  "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
+  *) echo "unexpected paseo call: $*" >&2; exit 1 ;;
+esac`,
+  );
+  stub(bin, 'claude', 'exit 1');
+  stub(bin, 'codex', 'exit 1');
+  stub(bin, 'gemini', 'exit 1');
+  stub(bin, 'brew', 'echo "Homebrew 4.5.0"');
+  stub(bin, 'pnpm', 'echo "10.22.0"');
   const run = (...args: string[]) =>
     spawnSync(
       process.execPath,

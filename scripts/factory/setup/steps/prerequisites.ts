@@ -3,9 +3,15 @@
 // and `gh` with its login and scopes. Every missing or outdated tool is
 // reported with its install command (Homebrew where it applies), and install
 // commands run only when `--yes` is passed.
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Runner } from '../../runner.ts';
 import { shellLine } from '../changes.ts';
@@ -29,6 +35,7 @@ export interface ToolStatus {
   version: string | null;
   required?: string;
   installCommand: { command: string; args: string[] } | null;
+  manualInstruction?: string;
   detail: string;
 }
 
@@ -64,6 +71,8 @@ export interface PrerequisitesStepOptions {
   platform?: NodeJS.Platform;
   nvmrcPath?: string;
   requiredScopes?: readonly string[];
+  /** Override resolved `node` executable path, for tests. */
+  nodeBinaryPath?: string | null;
 }
 
 type Semver = readonly [number, number, number];
@@ -120,11 +129,11 @@ export function parseGhAuthStatus(
   requiredScopes: readonly string[],
 ): GhAuthStatus {
   const combined = `${stdout}\n${stderr}`;
-  const blocks = combined.split(
-    /(?=✓\s+Logged in to github\.com\b|Logged in to github\.com\b)/,
-  );
+  // Split into per-account blocks so a failed active account is never merged
+  // into an adjacent logged-in inactive account's block.
+  const blocks = combined.split(/(?=^\s*(?:✓|✗|X)\s+|\n\s*\n)/m);
   const githubBlocks = blocks.filter((block) =>
-    /Logged in to github\.com\b/.test(block),
+    /(?:^|✓\s+)Logged in to github\.com\b/m.test(block),
   );
   if (githubBlocks.length === 0) {
     return {
@@ -135,10 +144,22 @@ export function parseGhAuthStatus(
       detail: `not logged in (run: gh auth login -h github.com -s ${requiredScopes.join(',')})`,
     };
   }
-  // Prefer the active account block when multiple accounts are signed in.
+  // Prefer the active account block when multiple accounts are signed in;
+  // never fall back to an inactive block when the active account failed login.
   const active =
     githubBlocks.find((block) => /Active account:\s*true\b/i.test(block)) ??
-    githubBlocks[0]!;
+    (githubBlocks.every((block) => !/Active account:\s*false\b/i.test(block))
+      ? githubBlocks[0]
+      : undefined);
+  if (!active) {
+    return {
+      checked: true,
+      loggedIn: false,
+      scopes: null,
+      missingScopes: [...requiredScopes],
+      detail: `not logged in (run: gh auth login -h github.com -s ${requiredScopes.join(',')})`,
+    };
+  }
   const scopesMatch = /Token scopes:\s*(.+)/i.exec(active);
   if (!scopesMatch) {
     return {
@@ -178,6 +199,61 @@ function formatInstall(
   return cmd ? shellLine(cmd.command, cmd.args) : '';
 }
 
+function findExecutableOnPath(
+  name: string,
+  pathEnv: string | undefined,
+): string | null {
+  if (!pathEnv) return null;
+  for (const dir of pathEnv.split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Not executable here; try next PATH entry.
+    }
+  }
+  return null;
+}
+
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function isUnderPrefix(path: string, prefix: string): boolean {
+  const realPath = safeRealpath(path);
+  const realPrefix = safeRealpath(prefix).replace(/\/+$/, '');
+  return (
+    realPrefix.length > 0 &&
+    (realPath === realPrefix || realPath.startsWith(`${realPrefix}${sep}`))
+  );
+}
+
+function nodeUpgradeInstruction(
+  nodePath: string | null,
+  requiredNode: string,
+): string {
+  if (nodePath) {
+    const normalized = `${nodePath} ${safeRealpath(nodePath)}`;
+    if (/\.nvm\/|\/nvm\//i.test(normalized))
+      return `nvm install ${requiredNode} && nvm use ${requiredNode}`;
+    if (/\.fnm\/|\/fnm\//i.test(normalized))
+      return `fnm install ${requiredNode} && fnm use ${requiredNode}`;
+    if (/\.volta\/|\/volta\//i.test(normalized))
+      return `volta install node@${requiredNode}`;
+    if (/\.asdf\/|\/asdf\//i.test(normalized))
+      return `asdf install nodejs ${requiredNode} && asdf local nodejs ${requiredNode}`;
+    if (/\.local\/share\/mise\/|\/mise\//i.test(normalized))
+      return `mise install node@${requiredNode} && mise use node@${requiredNode}`;
+  }
+  return `install Node ${requiredNode} (from .nvmrc) with your Node version manager`;
+}
+
 function detectAll(
   context: SetupContext,
   options: PrerequisitesStepOptions,
@@ -198,12 +274,13 @@ function detectAll(
   const macos = { ok: isMac, platform, version: macVersion };
 
   // Point Homebrew's cache at /dev/null so `brew --version` writes nothing under $HOME.
+  const brewEnv: NodeJS.ProcessEnv = {
+    ...context.env,
+    HOMEBREW_CACHE: '/dev/null',
+    HOMEBREW_NO_AUTO_UPDATE: '1',
+  };
   const brewProbe = isMac
-    ? versionOf(context.run, 'brew', ['--version'], {
-        ...context.env,
-        HOMEBREW_CACHE: '/dev/null',
-        HOMEBREW_NO_AUTO_UPDATE: '1',
-      })
+    ? versionOf(context.run, 'brew', ['--version'], brewEnv)
     : { installed: false, version: null };
 
   const simpleTool = (
@@ -253,20 +330,46 @@ function detectAll(
     nodeProbe.installed &&
     nodeSemver !== null &&
     compareSemver(nodeSemver, requiredNodeSemver) >= 0;
-  const nodeInstall = nodeProbe.installed
-    ? { command: 'brew', args: ['upgrade', 'node'] }
-    : { command: 'brew', args: ['install', 'node'] };
+  let nodeInstall: { command: string; args: string[] } | null = null;
+  let nodeManual: string | undefined;
+  if (!nodeOk) {
+    if (!nodeProbe.installed) {
+      nodeInstall = { command: 'brew', args: ['install', 'node'] };
+    } else {
+      const nodePath =
+        options.nodeBinaryPath !== undefined
+          ? options.nodeBinaryPath
+          : findExecutableOnPath('node', context.env.PATH);
+      const prefixResult =
+        isMac && brewProbe.installed
+          ? context.run('brew', ['--prefix'], {
+              timeoutMs: 10_000,
+              env: brewEnv,
+            })
+          : null;
+      const brewPrefix =
+        prefixResult && prefixResult.code === 0
+          ? prefixResult.stdout.trim()
+          : '';
+      if (nodePath && brewPrefix && isUnderPrefix(nodePath, brewPrefix)) {
+        nodeInstall = { command: 'brew', args: ['upgrade', 'node'] };
+      } else {
+        nodeManual = nodeUpgradeInstruction(nodePath, requiredNode);
+      }
+    }
+  }
   const node: ToolStatus = {
     name: 'node',
     ok: nodeOk,
     installed: nodeProbe.installed,
     version: nodeProbe.version,
     required: requiredNode,
-    installCommand: nodeOk ? null : nodeInstall,
+    installCommand: nodeInstall,
+    ...(nodeManual ? { manualInstruction: nodeManual } : {}),
     detail: nodeOk
       ? `${nodeProbe.version} (meets .nvmrc ${requiredNode})`
       : nodeProbe.installed
-        ? `${nodeProbe.version ?? 'unknown'}, requires >= ${requiredNode} from .nvmrc (install: ${formatInstall(nodeInstall)})`
+        ? `${nodeProbe.version ?? 'unknown'}, requires >= ${requiredNode} from .nvmrc (${nodeInstall ? `install: ${formatInstall(nodeInstall)}` : `run: ${nodeManual}`})`
         : `missing, requires >= ${requiredNode} from .nvmrc (install: ${formatInstall(nodeInstall)})`,
   };
   // Disable Corepack network downloads and pnpm auto-download so probing stays read-only.
@@ -359,8 +462,8 @@ export function createPrerequisitesStep(
       }
       const list = [tools.git, tools.node, tools.pnpm, tools.python3, tools.gh];
       for (const tool of list) {
-        if (tool.ok || !tool.installCommand) continue;
-        if (macos.ok && brew.installed) {
+        if (tool.ok) continue;
+        if (tool.installCommand && macos.ok && brew.installed) {
           changes.push({
             kind: 'command',
             summary: tool.installed
@@ -370,7 +473,15 @@ export function createPrerequisitesStep(
             args: tool.installCommand.args,
             requireYes: true,
           });
-        } else {
+        } else if (tool.manualInstruction) {
+          changes.push({
+            kind: 'manual',
+            summary: tool.installed
+              ? `upgrade ${tool.name}`
+              : `install ${tool.name}`,
+            instructions: [`Run: ${tool.manualInstruction}`],
+          });
+        } else if (tool.installCommand) {
           changes.push({
             kind: 'manual',
             summary: tool.installed
@@ -437,7 +548,9 @@ export function createPrerequisitesStep(
             : {
                 fix: tool.installCommand
                   ? `run ${formatInstall(tool.installCommand)} (or re-run crewmill setup --yes)`
-                  : `install ${tool.name}`,
+                  : tool.manualInstruction
+                    ? `run ${tool.manualInstruction}`
+                    : `install ${tool.name}`,
               }),
         });
       }
