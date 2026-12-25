@@ -45,6 +45,11 @@ export interface TurnReading {
   texts: string[];
 }
 
+/** What one line of a turn's output shows a person following the session. */
+export type FeedItem =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; name: string; detail?: string };
+
 export interface Availability {
   available: boolean;
   reason?: string;
@@ -58,6 +63,8 @@ export interface ProviderAdapter {
   entryRefusal(entry: SessionEntrySpec): string | null;
   turnArgs(input: TurnInput): string[];
   readOutput(text: string): TurnReading;
+  /** What one complete output line shows as it streams (`crewmill chat`). */
+  feedItems(line: string): FeedItem[];
   /** The environment of a turn, from the supervisor's own and the session's. */
   turnEnv(
     base: NodeJS.ProcessEnv,
@@ -200,12 +207,53 @@ export function readClaudeOutput(text: string): TurnReading {
   return reading;
 }
 
+/** The input field a tool call is best named by, in order. */
+const TOOL_DETAIL = ['command', 'file_path', 'path', 'pattern', 'url', 'query'];
+
+/**
+ * What one stream-json line shows as it streams: each assistant text block,
+ * and each tool call by its name and its main input (a Bash command, a file).
+ */
+export function claudeFeedItems(line: string): FeedItem[] {
+  let event: unknown;
+  try {
+    event = JSON.parse(line);
+  } catch {
+    return [];
+  }
+  if (
+    !isObject(event) ||
+    event.type !== 'assistant' ||
+    !isObject(event.message) ||
+    !Array.isArray(event.message.content)
+  )
+    return [];
+  return event.message.content.flatMap((block: unknown): FeedItem[] => {
+    if (!isObject(block)) return [];
+    if (
+      block.type === 'text' &&
+      typeof block.text === 'string' &&
+      block.text.trim()
+    )
+      return [{ kind: 'text', text: block.text }];
+    if (block.type !== 'tool_use' || typeof block.name !== 'string') return [];
+    const input = isObject(block.input) ? block.input : {};
+    const detail = TOOL_DETAIL.map((key) => input[key]).find(
+      (value): value is string => typeof value === 'string' && !!value.trim(),
+    );
+    return [
+      { kind: 'tool', name: block.name, ...(detail ? { detail } : {}) },
+    ];
+  });
+}
+
 export const claudeAdapter: ProviderAdapter = {
   provider: 'claude',
   command: 'claude',
   entryRefusal: claudeEntryRefusal,
   turnArgs: claudeTurnArgs,
   readOutput: readClaudeOutput,
+  feedItems: claudeFeedItems,
   turnEnv(base, session) {
     const env: NodeJS.ProcessEnv = { ...base, ...session };
     for (const name of NESTING) delete env[name];
