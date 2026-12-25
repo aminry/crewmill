@@ -1370,6 +1370,33 @@ describe("the merge job with GitHub's merge queue", () => {
     }
   });
 
+  test("a fork's pull request from a test branch is judged as any fork, without reading its files", () => {
+    const world = job();
+    const pull = world.setupTest(21);
+    pull.head!.repo = { full_name: 'someone/widgets' };
+    delete world.files[21];
+    const pass = world.pass(0);
+    expect(pass.lines.join('\n')).not.toContain('not judged');
+    expect(world.dequeued()).toEqual([world.idOf(21)]);
+  });
+
+  test('a landed test whose files it cannot read fails the audit, which reads it again next pass', () => {
+    const world = job();
+    world.setupTest(21);
+    world.pass(0);
+    world.land(21, 3, true, 'dev-one');
+    const files = world.files[21]!;
+    delete world.files[21];
+    const unread = world.pass(5);
+    expect(unread.failed).toBe(true);
+    expect(unread.lines.join('\n')).toContain(
+      '#21: could not audit the closed pull request',
+    );
+    world.files[21] = files;
+    expect(world.pass(10).failed).toBe(false);
+    expect(world.desk).toEqual([]);
+  });
+
   test('judges a test branch whose files it cannot read on a later pass, taking nothing out', () => {
     const world = job();
     const pull = world.setupTest(21);

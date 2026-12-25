@@ -319,6 +319,7 @@ function mockGitHub(options: MockOptions = {}) {
     created_at: iso(pull.createdAt),
     updated_at: iso(pull.mergedAt ?? pull.createdAt),
     merged_at: iso(pull.mergedAt),
+    labels: pull.labels.map((name) => ({ name })),
   });
   /** GitHub's queue lands a queued pull request: the base takes its head's files. */
   const land = (pull: MockPull) => {
@@ -331,11 +332,14 @@ function mockGitHub(options: MockOptions = {}) {
     branches.set('main', sha);
     pull.mergeCommit = sha;
   };
-  const drain = () => {
+  /** A read of a queue: after enough of them, its pull requests have landed. */
+  const drain = (queue: 'github' | 'mergify') => {
     polls++;
     if (polls >= (options.drainAfterPolls ?? 1))
       for (const pull of pulls)
-        if (pull.labels.includes('queued') || pull.queued) {
+        if (
+          queue === 'mergify' ? pull.labels.includes('queued') : pull.queued
+        ) {
           pull.labels = [];
           pull.queued = false;
           pull.state = 'closed';
@@ -350,7 +354,7 @@ function mockGitHub(options: MockOptions = {}) {
     }
     const query = fields.get('query');
     if (query === QUEUE_QUERY) {
-      drain();
+      drain('github');
       const queued = pulls.filter(
         (pull) => pull.queued || pull.labels.includes('queued'),
       );
@@ -574,6 +578,12 @@ function mockGitHub(options: MockOptions = {}) {
     }
     if (rest === '/pulls' && method === 'GET') {
       const state = query.get('state');
+      // Mergify's queue (its labelled pull requests) empties as the step reads it.
+      if (
+        state === 'open' &&
+        pulls.some((pull) => pull.labels.includes('queued'))
+      )
+        drain('mergify');
       const head = query.get('head');
       const rows = pulls
         .filter((pull) => pull.state === state)
@@ -727,16 +737,6 @@ function mockGitHub(options: MockOptions = {}) {
         variables.delete(name!);
         return ok({});
       }
-    }
-    if (rest === '/issues' && query.get('labels') === 'queued') {
-      drain();
-      return ok([
-        pulls
-          .filter(
-            (pull) => pull.state === 'open' && pull.labels.includes('queued'),
-          )
-          .map((pull) => ({ number: pull.number, pull_request: {} })),
-      ]);
     }
     throw new Error(`unexpected gh api ${method} ${target}`);
   };
@@ -1604,7 +1604,8 @@ describe('the merge-queue step', () => {
       variables: { MERGE_QUEUE: 'mergify' },
       landings: { count: 3, minutes: 10, mergify: true },
       mergifyQueued: 2,
-      drainAfterPolls: 3,
+      // Detect reads the open pull requests too: the queue empties only during apply.
+      drainAfterPolls: 8,
     });
     const h = harness(gh);
     expect(await runSetup(h.deps, answering('none'))).toBe(1);

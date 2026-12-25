@@ -313,6 +313,7 @@ interface PullRow {
   createdAt: string | null;
   mergedAt: number | null;
   updatedAt: number | null;
+  labels: string[];
 }
 
 function pullRows(data: unknown, repo: string): PullRow[] {
@@ -340,6 +341,13 @@ function pullRows(data: unknown, repo: string): PullRow[] {
         createdAt: typeof row.created_at === 'string' ? row.created_at : null,
         mergedAt: time(row.merged_at),
         updatedAt: time(row.updated_at),
+        labels: Array.isArray(row.labels)
+          ? row.labels.flatMap((label) =>
+              isPlainObject(label) && typeof label.name === 'string'
+                ? [label.name]
+                : [],
+            )
+          : [],
       },
     ];
   });
@@ -422,23 +430,13 @@ export function readQueueSize(
     return read.ok ? read.entries.size : read.error;
   }
   // Mergify labels a queued pull request and opens a draft per group it tests.
-  const labelled = readJson(run, [
-    'api',
-    '--paginate',
-    '--slurp',
-    `repos/${repo}/issues?state=open&labels=${QUEUED_LABEL}&per_page=100`,
-  ]);
-  if (!labelled.ok || !Array.isArray(labelled.data))
-    return `queued pull requests are unreadable (${labelled.ok ? 'unexpected response' : labelled.error})`;
-  const queued = (flattenPages(labelled.data) ?? []).filter(
-    (row) => isPlainObject(row) && isPlainObject(row.pull_request),
-  ).length;
   const open = readOpenPulls(run, repo, base);
   if (open.error) return open.error;
-  const drafts = open.rows.filter((row) =>
-    row.ref.startsWith(queue.branchPrefix),
+  return open.rows.filter(
+    (row) =>
+      row.labels.includes(QUEUED_LABEL) ||
+      row.ref.startsWith(queue.branchPrefix),
   ).length;
-  return queued + drafts;
 }
 
 function variableFacts(run: Runner, repo: string, name: string) {

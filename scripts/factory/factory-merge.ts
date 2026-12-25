@@ -1841,8 +1841,9 @@ export function factoryMerge(deps: MergeDeps): {
           )
         )
           continue;
-        // The setup step's test stays in the queue; one whose files cannot be
-        // read is held as any other.
+        // The setup step's test stays in the queue. One whose files cannot be
+        // read gets the hold label, which GitHub's queue ignores; the judging
+        // pass below leaves it queued and judges it once its files read.
         if (setupTest(pull) === true) {
           say(`#${pull.number}: the merge queue setup test, left in the queue`);
           continue;

@@ -19,7 +19,8 @@
 //
 // Switching away from a queue that is on freezes the factory's admission
 // (unless something else already froze it, which stays), waits for the queue
-// to empty, turns the queue off and unfreezes, all inside one apply; the merge job then lands directly until the new engine is set up.
+// to empty, turns the queue off and unfreezes, all inside one apply; the
+// merge job then lands directly until the new engine is set up.
 // Every change goes through a pull request or the API as a previewed record,
 // and a run plans nothing once the step's outcome is in place.
 import { fileURLToPath } from 'node:url';
