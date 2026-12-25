@@ -545,6 +545,15 @@ async function setupRun(
     if (options.dryRun) continue;
     if (changes.length > 0) {
       if (!options.yes) {
+        if (
+          changes.some(
+            (change) => change.kind === 'command' && change.requireYes,
+          )
+        )
+          throw new SetupStop(
+            `setup: step ${step.id} has install commands that run only with --yes: run them yourself or run again with --yes`,
+            2,
+          );
         if (!io.interactive)
           throw new SetupStop(
             options.answersFile

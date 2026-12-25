@@ -906,12 +906,19 @@ The dashboard labels answers recorded by the desk as relayed and unverified.
 
 Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
 Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
-`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl` and `security` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd or the keychain.
+`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl`, `security`, `paseo`, `claude`, `codex` and `brew` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd, the keychain, Homebrew or provider state.
 Any other program runs there only to print its version, unless `readsOnly` names it as one that only reports, and git runs without its optional locks.
-The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has.
-A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments, or a `manual` change a person makes.
+The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has; the `accounts` step also reads `.factory/project.yml` through `ownProjectRevision`/`loadProjectSnapshot` (read-only git commands).
+A step's every effect is a typed `Change` record that `plan` returns: a GitHub API call with its method, path and body, a file with its content, a launchd agent with its property list, a command with its arguments (optionally marked `requireYes`, which runs only when `--yes` is passed), or a `manual` change a person makes.
 The preview prints each record exactly (a file as a diff against what is there now), and `apply` makes a change only through `context.perform`, which takes each planned record once and refuses any other; a step that makes fewer than it planned also stops the run.
 After its changes the step detects afresh and must plan nothing more, then `verify` checks that its outcome holds.
+
+The registered steps run in plan order:
+`prerequisites` checks macOS, Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`runtime` detects Paseo and its daemon alongside the `claude`, `codex` and `gemini` CLIs and their login status, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
+`accounts` detects the active runtime's provider accounts and quota readings, asks for a routing preset or custom provider assignment, previews the routing patch and applies it through `crewmill config apply`;
+`github-settings` reconciles labels, merge methods, the default branch ruleset and repository variables;
+`state` holds the checks the doctor made before setup had steps.
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
 A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
