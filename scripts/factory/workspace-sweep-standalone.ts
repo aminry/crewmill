@@ -132,7 +132,14 @@ const patchTo = (path: string, file: string) =>
 /** Where `dirtyState` reads a patch: a private folder of the installation home, gone after the read. */
 const READ_FOLDER = '.workspace-sweep-read-';
 
-/** Remove read folders a stopped pass left behind (the caller holds the sweep's lock). */
+/** A read takes seconds: an older read folder is one a stopped pass left behind. */
+const READ_LEFT_MS = 60 * 60_000;
+
+/**
+ * Remove the read folders a stopped pass left behind. The sweep's lock is the
+ * factory home's, and several project homes can share one installation home,
+ * so only a folder older than any read is removed, never one in use.
+ */
 function clearReadFolders(deps: WorkspaceSweepDeps) {
   const home = homeOf(deps);
   let names: string[];
@@ -141,9 +148,21 @@ function clearReadFolders(deps: WorkspaceSweepDeps) {
   } catch {
     return;
   }
-  for (const name of names)
-    if (name.startsWith(READ_FOLDER))
-      rmSync(join(home, name), { recursive: true, force: true });
+  for (const name of names) {
+    if (!name.startsWith(READ_FOLDER)) continue;
+    const folder = join(home, name);
+    try {
+      const stat = deps.lstat(folder);
+      if (
+        stat.isDirectory() &&
+        // Writing the patch in it moves its change time on.
+        Date.now() - stat.mtimeMs > READ_LEFT_MS
+      )
+        rmSync(folder, { recursive: true, force: true });
+    } catch {
+      // Gone already, or another pass's.
+    }
+  }
 }
 const WINDOW = '48 h';
 
@@ -1171,27 +1190,31 @@ export function standaloneWorkspaceSweep(
     deps.tell(
       `workspace-sweep: removed ${tally.removed} standalone worktrees, archived ${tally.archived} workspace records${refused ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
     );
-  if (tally.failed.length)
-    deps.tell(
-      `workspace-sweep: the released changes of ${tally.failed
-        .map(
-          ({ group, why }) =>
-            `${JSON.stringify(group.anchor.cwd)} (${group.anchor.id}): ${why}`,
-        )
-        .join(
-          '; ',
-        )} could not be saved, so the worktree stays and its release ends; look at it, then release it again or commit or discard the changes`,
-    );
-  if (refused) return 'refused';
-  deps.out(
-    `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
-  );
   const stillReleased = Object.fromEntries(
     Object.entries(released).filter(
       ([id]) =>
         !tally.done.has(id) &&
         !tally.failed.some(({ group }) => group.key === id),
     ),
+  );
+  if (tally.failed.length) {
+    // The releases end now, before a refusal further on can return, so the
+    // next tick neither saves them again nor tells the lead again.
+    saveState(deps, { ...state, reportedDirty, released: stillReleased });
+    deps.tell(
+      `workspace-sweep: the released changes of ${tally.failed
+        .map(
+          ({ group, why }) =>
+            `${JSON.stringify(group.anchor.cwd)} (${group.anchor.id}) could not be saved (${why})`,
+        )
+        .join(
+          '; ',
+        )}, so the worktree stays and its release ends; look at it, then release it again or commit or discard the changes`,
+    );
+  }
+  if (refused) return 'refused';
+  deps.out(
+    `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
   );
   saveState(deps, {
     reportedDirty,

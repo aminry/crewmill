@@ -168,11 +168,11 @@ function fixture() {
   });
 
   /** A builder's worktree workspace, made 50 h ago, aged past the window. */
-  const worktree = (slug: string) => {
+  const worktree = (slug: string, made = OLD_TIME) => {
     const record = createWorkspaceStore({
       home: install,
       run: realRunner,
-      now: () => new Date(OLD_TIME),
+      now: () => new Date(made),
     }).create({
       isolation: 'worktree',
       path: repo,
@@ -791,13 +791,18 @@ describe('the workspace sweep on the standalone runtime', () => {
     git(f.repo, 'config', 'diff.noprefix', 'true');
     git(f.repo, 'config', 'diff.mnemonicPrefix', 'true');
     git(f.repo, 'config', 'color.diff', 'always');
-    // A read folder a stopped pass left behind goes with the next pass.
-    mkdirSync(join(f.install, '.workspace-sweep-read-left'));
+    // A read folder a stopped pass left behind goes with the next pass; one
+    // that may be in use stays.
+    const left = join(f.install, '.workspace-sweep-read-left');
+    const fresh = join(f.install, '.workspace-sweep-read-fresh');
+    mkdirSync(left);
+    mkdirSync(fresh);
+    const hours = (Date.now() - 2 * 3_600_000) / 1000;
+    utimesSync(left, hours, hours);
     expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
     expect(f.pass()).toBe('dry');
-    expect(existsSync(join(f.install, '.workspace-sweep-read-left'))).toBe(
-      false,
-    );
+    expect(existsSync(left)).toBe(false);
+    expect(existsSync(fresh)).toBe(true);
     expect(f.pass()).toBe('swept');
     expect(existsSync(ws.cwd)).toBe(false);
     const [saved] = readdirSync(join(f.install, KEPT_CHANGES));
@@ -830,7 +835,7 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(existsSync(ws.cwd)).toBe(true);
     expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
     expect(f.told.at(-1)).toContain(
-      `the released changes of "${ws.cwd}" (${ws.id}): the saved patch does not apply to the worktree could not be saved`,
+      `the released changes of "${ws.cwd}" (${ws.id}) could not be saved (the saved patch does not apply to the worktree), so the worktree stays and its release ends`,
     );
     const state = JSON.parse(
       readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
@@ -846,5 +851,52 @@ describe('the workspace sweep on the standalone runtime', () => {
     );
     expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
     expect(existsSync(ws.cwd)).toBe(true);
+  });
+
+  test('a release ends at once when its save fails, even when a later group refuses the pass', () => {
+    const f = fixture();
+    // Armed first, so a changed listing does not hold it.
+    expect(f.pass()).toBe('dry');
+    expect(f.pass()).toBe('swept');
+    // Made first, so it is settled first.
+    const ws = f.worktree('first', OLD_TIME - 3_600_000);
+    writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
+    f.archived(ws);
+    const other = f.worktree('second');
+    f.archived(other, { keepWorkspace: true });
+    f.backdate(ws.cwd);
+    f.backdate(other.cwd);
+    const root = join(f.install, 'worktrees');
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(other.cwd)).toBe(true);
+    // The first group's proof fails, and the root turns unsafe before the
+    // second group's removal.
+    f.fail((command, args) => {
+      if (command !== 'git' || !args.includes('apply')) return false;
+      chmodSync(root, 0o777);
+      return true;
+    });
+    expect(f.pass()).toBe('refused');
+    expect(f.logs.join('\n')).toContain(
+      'REFUSED: the worktree folder can be written by others',
+    );
+    const ended = () =>
+      f.told.filter((one) => one.includes('its release ends')).length;
+    expect(ended()).toBe(1);
+    const state = () =>
+      JSON.parse(
+        readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+      ) as { released: Record<string, unknown> };
+    expect(state().released).toEqual({});
+    // The next tick, the root safe again: the first stays unreleased and
+    // nothing is saved or told again; the second goes.
+    f.fail(null);
+    chmodSync(root, 0o700);
+    expect(f.pass()).toBe('swept');
+    expect(ended()).toBe(1);
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(existsSync(other.cwd)).toBe(false);
+    expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
   });
 });
