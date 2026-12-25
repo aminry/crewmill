@@ -3,7 +3,11 @@
 // is clean and no other live session runs in it; otherwise it stays, and the
 // session record says why (`workspaceKept`), git's own refusal included.
 // Archiving the session again tries again, so a kept worktree goes once its
-// changes are committed.
+// changes are committed. A session archived with `keepWorkspace` leaves its
+// workspace to the caller, as Paseo does with every archive. A session that
+// worked in a local workspace on such a worktree's folder (a replacement's, or
+// a resumed task's) settles the worktree too, once no other live session runs
+// in it: the worktree is left to such sessions, not held by them.
 import type { SessionRecord, SessionStore } from './store.ts';
 import type { WorkspaceRecord, WorkspaceStore } from './workspaces.ts';
 
@@ -33,8 +37,38 @@ export function sessionsIn(
     .filter(
       (other) =>
         other.status !== 'archived' &&
-        (other.workspaceId === workspace.id || inside(other.cwd, workspace)),
+        (other.workspaceId === workspace.id ||
+          // A local record's folder is not its own: only its sessions use it.
+          (workspace.isolation === 'worktree' && inside(other.cwd, workspace))),
     );
+}
+
+/**
+ * Who keeps a workspace from being archived: `holders`, the live sessions
+ * that hold it, and `heirs`, the live sessions in a local workspace of their
+ * own inside a worktree (a replacement's, or a resumed task's), which the
+ * worktree is left to: the last of them to be archived settles it.
+ */
+export function workspaceUsers(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  workspace: WorkspaceRecord,
+  except?: string,
+): { holders: SessionRecord[]; heirs: SessionRecord[] } {
+  const holders: SessionRecord[] = [];
+  const heirs: SessionRecord[] = [];
+  for (const user of sessionsIn(sessions, workspace, except)) {
+    let local = false;
+    if (user.workspaceId && user.workspaceId !== workspace.id)
+      try {
+        const own = workspaces.read(user.workspaceId);
+        local = own.isolation === 'local' && !own.archivedAt;
+      } catch {
+        // An unreadable record holds the worktree.
+      }
+    (local ? heirs : holders).push(user);
+  }
+  return { holders, heirs };
 }
 
 export function settleArchivedWorkspace(
@@ -43,20 +77,61 @@ export function settleArchivedWorkspace(
   id: string,
 ): void {
   const record = sessions.read(id);
-  if (record.status !== 'archived' || record.turn || !record.workspaceId)
+  if (
+    record.status !== 'archived' ||
+    record.turn ||
+    !record.workspaceId ||
+    record.keepWorkspace
+  )
     return;
   const workspace = workspaces.read(record.workspaceId);
-  if (workspace.archivedAt) return;
-  const users = sessionsIn(sessions, workspace, id);
+  if (!workspace.archivedAt && !settle(sessions, workspaces, id, workspace))
+    return;
+  // A local workspace on a worktree this runtime made (a replacement's, or a
+  // resumed task's): the worktree goes with the last session working in it,
+  // as Paseo removes a worktree with its last workspace. Archiving the local
+  // workspace by itself (a start that did not happen) never removes it.
+  if (workspace.isolation !== 'local') return;
+  const worktree = workspaces
+    .list()
+    .find((one) => one.isolation === 'worktree' && inside(workspace.cwd, one));
+  if (worktree) settle(sessions, workspaces, id, worktree);
+}
+
+/**
+ * Archive a workspace the archived session `id` worked in, unless another live
+ * session runs in it or git keeps the worktree: whether it went. The session
+ * record says why a workspace stayed (`workspaceKept`).
+ */
+function settle(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  id: string,
+  workspace: WorkspaceRecord,
+): boolean {
+  const { holders, heirs } = workspaceUsers(
+    sessions,
+    workspaces,
+    workspace,
+    id,
+  );
+  if (!holders.length && heirs.length) {
+    sessions.log(
+      id,
+      `worktree ${workspace.cwd} left to session ${heirs[0]!.id}, which works in it`,
+    );
+    clearKept(sessions, id);
+    return true;
+  }
   let outcome: { removed: boolean; reason?: string };
-  if (users.length)
+  if (holders.length)
     outcome = {
       removed: false,
-      reason: `the workspace ${workspace.cwd} is still used by session ${users[0]!.id}`,
+      reason: `the workspace ${workspace.cwd} is still used by session ${holders[0]!.id}`,
     };
   else
     try {
-      outcome = workspaces.archive(record.workspaceId);
+      outcome = workspaces.archive(workspace.id);
     } catch (error) {
       // A locked worktree, one with submodules, a moved repository: git
       // refused, and the worktree stays with git's reason.
@@ -71,7 +146,7 @@ export function settleArchivedWorkspace(
       ...current,
       workspaceKept: { path: workspace.cwd, reason: outcome.reason! },
     }));
-    return;
+    return false;
   }
   sessions.log(
     id,
@@ -79,10 +154,36 @@ export function settleArchivedWorkspace(
       ? `worktree ${workspace.cwd} removed`
       : `workspace ${workspace.cwd} archived; the folder stays`,
   );
-  if (record.workspaceKept)
+  if (outcome.removed) archiveUnused(sessions, workspaces, workspace);
+  clearKept(sessions, id);
+  return true;
+}
+
+/** Drop a `workspaceKept` the session's record still has. */
+function clearKept(sessions: SessionStore, id: string): void {
+  if (sessions.read(id).workspaceKept)
     sessions.update(id, (current) => {
       const next = { ...current };
       delete next.workspaceKept;
       return next;
     });
+}
+
+/**
+ * Once a worktree is removed, archive the local records left on its folder
+ * that no live session works in (a start that did not happen kept its own,
+ * and a session archived with `keepWorkspace` left its own).
+ */
+function archiveUnused(
+  sessions: SessionStore,
+  workspaces: WorkspaceStore,
+  worktree: WorkspaceRecord,
+): void {
+  for (const one of workspaces.list())
+    if (
+      one.isolation === 'local' &&
+      inside(one.cwd, worktree) &&
+      !sessionsIn(sessions, one).length
+    )
+      workspaces.archive(one.id);
 }

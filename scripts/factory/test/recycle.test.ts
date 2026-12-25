@@ -2827,7 +2827,7 @@ describe('the workspace of a session (owner, 2026-12-06)', () => {
     [
       'not a workspace ID',
       { oldWorkspace: '--force' },
-      'is not one Paseo names',
+      'is not one the runtime names',
     ],
     [
       'on another folder than the new workspace',

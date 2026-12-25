@@ -60,7 +60,7 @@ export function builderPull(options: Options, action: Action): number {
     actor.labels.role !== role ||
     hasParent(actor.labels)
   )
-    return refuse('PR changes require a live top-level Paseo builder session');
+    return refuse('PR changes require a live top-level builder session');
 
   let source: string;
   try {
@@ -84,7 +84,7 @@ export function builderPull(options: Options, action: Action): number {
       : undefined;
   // A retry clears an unreadable archive, so do not blame the markers.
   if (previous === null)
-    return refuse('could not read the Paseo session archive; retry');
+    return refuse('could not read the session archive; retry');
   const archivedSource =
     previous &&
     previous.archivedAt !== null &&
@@ -100,7 +100,7 @@ export function builderPull(options: Options, action: Action): number {
         (markedRole && markedRole !== role)))
   )
     return refuse(
-      `use owner ${session}, role ${role} and project ${project}, or omit the markers to stamp this Paseo session automatically`,
+      `use owner ${session}, role ${role} and project ${project}, or omit the markers to stamp this session automatically`,
     );
   const body = withOwnerMarkers(source, session, role, project);
   const stamped = readOwnerMarkers(body);

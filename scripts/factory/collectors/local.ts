@@ -245,7 +245,12 @@ export function pendingHeartbeats(
 export const paseo: Collector = {
   name: 'paseo',
   collect({ env, run, state, now, paths }) {
-    const runtime = runtimeFor(run, { root: sharedRoot(paths, env), env });
+    // The roster's builders run on either runtime (`tasks`, runtime/index.ts).
+    const runtime = runtimeFor(run, {
+      root: sharedRoot(paths, env),
+      env,
+      job: 'tasks',
+    });
     const agents = new Map(
       (runtime.list() as PaseoAgent[]).map((agent) => [agent.id, agent]),
     );

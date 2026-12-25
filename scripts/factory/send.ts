@@ -21,6 +21,7 @@ import {
 export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
 import {
+  callerSessionId,
   RuntimeError,
   runtimeFor,
   type AgentRuntime,
@@ -47,7 +48,7 @@ export const ownerRoleOf = (body: string) =>
 
 /** `--behavior queue` needs an agent sender; from outside one, `steer` joins the running turn. */
 export function sendBehavior(env: NodeJS.ProcessEnv): 'queue' | 'steer' {
-  return env.PASEO_AGENT_ID ? 'queue' : 'steer';
+  return callerSessionId(env) ? 'queue' : 'steer';
 }
 
 /** Whether the caller is the roster's current lead session. */
@@ -55,7 +56,7 @@ export function isCurrentLeadSession(
   env: NodeJS.ProcessEnv,
   lead: string | undefined,
 ): boolean {
-  const caller = env.PASEO_AGENT_ID;
+  const caller = callerSessionId(env);
   return Boolean(
     caller && lead && env.FACTORY_AGENT_ROLE === 'lead' && caller === lead,
   );
@@ -66,7 +67,7 @@ export function mayInterrupt(
   env: NodeJS.ProcessEnv,
   lead: string | undefined,
 ): boolean {
-  const caller = env.PASEO_AGENT_ID;
+  const caller = callerSessionId(env);
   if (!caller) return !env.FACTORY_AGENT_ROLE;
   return isCurrentLeadSession(env, lead);
 }
@@ -190,7 +191,7 @@ export function reloadProblem(
 ): string | null {
   let body: SessionDetail | null = null;
   try {
-    body = runtimeFor(run, { runtime }).inspect(id);
+    body = runtimeFor(run, { runtime, job: 'tasks' }).inspect(id);
   } catch {
     // Unreadable or failed: refused below.
   }
@@ -317,6 +318,7 @@ export function sendToRole(
     runtime = runtimeFor(deps.run, {
       runtime: deps.runtime,
       env: deps.env,
+      job: 'tasks',
     });
   } catch (error) {
     // A runtime this job does not run on yet (the standalone runtime, which

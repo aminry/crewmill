@@ -823,7 +823,7 @@ describe('with the live listing readable and the archive not (issue 140)', () =>
       ),
     ).toBe(1);
     expect(replay.messages.at(-1)).toBe(
-      'refused: could not read the Paseo session archive; retry',
+      'refused: could not read the session archive; retry',
     );
     expect(replay.writes).toEqual([]);
   });

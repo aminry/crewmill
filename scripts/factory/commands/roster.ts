@@ -28,6 +28,7 @@ export default {
       const agents = runtimeFor(realRunner, {
         root: sharedRoot(paths),
         env: process.env,
+        job: 'tasks',
       }).list({ lateStarts: projectScope() }) as PaseoAgent[];
       const folded = current(paths);
       const observed = Object.fromEntries(

@@ -58,6 +58,9 @@ const fail = (message: string): never => {
 /** A worktree folder's name, as the factory's slugs are. */
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
+/** Where the runtime adds its worktrees: `<home>/worktrees`. */
+export const worktreeRoot = (home: string): string => join(home, 'worktrees');
+
 export interface WorkspaceStoreOptions {
   home: string;
   run: Runner;
@@ -71,7 +74,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
   const { home, run } = options;
   const now = options.now ?? (() => new Date());
   const records = join(home, 'workspaces');
-  const worktrees = join(home, 'worktrees');
+  const worktrees = worktreeRoot(home);
   refuseRealSettings(records, options.env ?? process.env);
   const recordPath = (id: string) => {
     if (!WORKSPACE_ID.test(id))
@@ -139,6 +142,8 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const id = `ws-${randomUUID().replaceAll('-', '').slice(0, 12)}`;
       const title =
         spec.title && !/[\n\r]/.test(spec.title) ? spec.title : undefined;
+      // A local workspace on a worktree this runtime made is a record of its
+      // own: the worktree goes with the last session working in it (archive.ts).
       if (spec.isolation === 'local')
         return save({
           version: 1,

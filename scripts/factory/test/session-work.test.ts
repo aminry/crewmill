@@ -5,7 +5,7 @@ import { sessionWork } from '../session-work.ts';
 const AGENT = 'f0000000-0000-4000-8000-000000000001';
 
 /** A process list in which one process, under a session of AGENT, runs `command`. */
-function processes(command: string): Runner {
+function processes(command: string, variable = 'PASEO_AGENT_ID'): Runner {
   const rows = [
     [100, 1, '/bin/sh runner'],
     [200, 100, command],
@@ -16,8 +16,7 @@ function processes(command: string): Runner {
     stdout: args.includes('-axEww')
       ? rows
           .map(
-            ([pid, , text]) =>
-              `${pid} ${text} PATH=/bin PASEO_AGENT_ID=${AGENT}`,
+            ([pid, , text]) => `${pid} ${text} PATH=/bin ${variable}=${AGENT}`,
           )
           .join('\n')
       : rows
@@ -39,4 +38,21 @@ test.each([
 
 test('does not count a read-only command of the same program', () => {
   expect(sessionWork(processes('node crewmill status'), AGENT, 100)).toBeNull();
+});
+
+test('finds the work of a standalone runtime session by its CREWMILL_SESSION_ID', () => {
+  expect(
+    sessionWork(
+      processes('node node_modules/.bin/vitest run', 'CREWMILL_SESSION_ID'),
+      AGENT,
+      100,
+    ),
+  ).toEqual({ pid: 200, what: 'a Vitest run' });
+  expect(
+    sessionWork(
+      processes('node node_modules/.bin/vitest run', 'CREWMILL_RUNTIME'),
+      AGENT,
+      100,
+    ),
+  ).toBeNull();
 });
