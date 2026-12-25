@@ -743,7 +743,17 @@ It checks at most 5 pull requests a tick, never-checked and longest-unchecked fi
 
 A criterion is named by a `Refs <TASK>.<ACn>` line of a landed pull request, read with the parser of the landing run's `criterion-coverage` check, or by the `pr:check` block older pull requests carry.
 A bare `Refs <TASK>` and a `no-task` pull request name none.
+A pull request with the project's `noTask` label (`no-task` by default) keeps its task references while open so ownership reads work as usual, and never completes a plan task or proves any criterion once landed; the `github` collector writes the landing's `labels` as it leaves or is backfilled so a label change right before merge is kept.
 A task is `done` once its landed pull requests name all its criteria between them.
+
+Correcting a task already marked done only by such a landing: if the landed pull request's record in `events.jsonl` already carries the `noTask` label, folding with the fix leaves the task open and its issue claimable with no log edit.
+Otherwise (for example, `no-task` was added just before merge on an older release, or a landing that covered only part of a task needs to link only the criteria it covered), append one `collector:github` `set` event for `pr:<N>` to `events.jsonl` under `events.lock` (never rewrite the log):
+
+- To keep the landing from completing the task at all, set `fields.labels` to include the project's `noTask` label (preserving its other labels) or drop `task:<ID>` from `fields.refs`, for example `{"v":1,"ts":"<UTC>","by":"collector:github","op":"set","subject":"pr:<N>","fields":{"labels":["no-task"]}}`.
+- To credit only the criteria it actually covered, set `fields.linkCriteria` to only those criterion IDs and omit the `noTask` label from `fields.labels` (and remove that label on GitHub if the landing is still eligible for `github` backfill so a later backfill does not overwrite `linkCriteria`).
+- If `task:<ID>` itself was already set to `state: "done"`, reopen its issue on GitHub (which `history` clears on its next pass) or append a `collector:plan` `set` event with `"state":"next","fields":{"done_at":null,"pr":null,"proved_by":null}` for `task:<ID>`.
+
+The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
 
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
