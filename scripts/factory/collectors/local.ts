@@ -15,7 +15,13 @@ import {
   type Reviewer,
   UUID,
 } from '../review-request.ts';
-import { json, type Runner } from '../runner.ts';
+import { sharedRoot } from '../log.ts';
+import {
+  runtimeFor,
+  type AgentRuntime,
+  type RuntimeSchedule,
+} from '../runtime/index.ts';
+import type { Runner } from '../runner.ts';
 import { textProblem } from '../schema.ts';
 import { rosterRoles } from './roster.ts';
 
@@ -201,11 +207,6 @@ const AGENT_STATE: Record<string, string> = {
   error: 'gone',
 };
 
-interface PaseoSchedule {
-  status?: unknown;
-  target?: unknown;
-}
-
 const AGENT_TARGET =
   /^agent:([0-9a-f]{7,8}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -219,18 +220,16 @@ const AGENT_TARGET =
 export function pendingHeartbeats(
   run: Runner,
   ids: readonly string[],
+  runtime?: AgentRuntime,
 ): Map<string, number> {
   const counts = new Map<string, number>();
-  const result = run('paseo', ['schedule', 'ls', '--all', '--json']);
-  if (result.code !== 0) return counts;
-  let parsed: unknown;
+  let parsed: RuntimeSchedule[];
   try {
-    parsed = JSON.parse(result.stdout);
+    parsed = runtimeFor(run, { runtime }).schedules();
   } catch {
     return counts;
   }
-  if (!Array.isArray(parsed)) return counts;
-  for (const item of parsed as PaseoSchedule[]) {
+  for (const item of parsed) {
     if (item?.status !== 'active' || typeof item.target !== 'string') continue;
     const match = AGENT_TARGET.exec(item.target);
     if (!match) continue;
@@ -246,10 +245,9 @@ export function pendingHeartbeats(
 export const paseo: Collector = {
   name: 'paseo',
   collect({ env, run, state, now, paths }) {
+    const runtime = runtimeFor(run, { root: sharedRoot(paths, env), env });
     const agents = new Map(
-      json<PaseoAgent[]>(run, 'paseo', ['ls', '--json', '--background']).map(
-        (agent) => [agent.id, agent],
-      ),
+      (runtime.list() as PaseoAgent[]).map((agent) => [agent.id, agent]),
     );
     const reviewRollout = reviewsEnabled(paths);
     const recordedReviews = new Map<string, RecordedReview>();
@@ -277,7 +275,7 @@ export const paseo: Collector = {
       recordedReviews,
     );
     const roster = rosterRoles();
-    const heartbeats = pendingHeartbeats(run, [...roster.keys()]);
+    const heartbeats = pendingHeartbeats(run, [...roster.keys()], runtime);
     const observations: Observation[] = [];
     for (const [id, role] of roster) {
       const agent = agents.get(id);
