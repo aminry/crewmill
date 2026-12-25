@@ -105,9 +105,17 @@ test('one measurement spends its slice of CPU time and says how long it took', (
 test('the real sampler measures until it is stopped, and then writes nothing more', async () => {
   const file = join(testTempDir('host-pace-'), 'pace');
   const stop = startPace(file, 60_000);
-  await new Promise((done) =>
-    setTimeout(done, PACE_INTERVAL_MS + 3 * PACE_SLICE_MS + 1_000),
-  );
+  // Two samples, however slowly a busy host runs the sampler.
+  const read = () => {
+    try {
+      return parsePace(readFileSync(file, 'utf8'));
+    } catch {
+      return [];
+    }
+  };
+  const deadline = Date.now() + 20_000;
+  while (read().length < 2 && Date.now() < deadline)
+    await new Promise((done) => setTimeout(done, 100));
   const samples = stop();
   expect(samples.length).toBeGreaterThanOrEqual(2);
   for (const sample of samples)
@@ -158,7 +166,8 @@ const waited = setInterval(() => {
       return false;
     }
   };
-  const deadline = Date.now() + 10_000;
+  // It looks at its parent before each sample, a few seconds apart.
+  const deadline = Date.now() + 20_000;
   while (alive() && Date.now() < deadline)
     await new Promise((done) => setTimeout(done, 100));
   expect(alive()).toBe(false);
