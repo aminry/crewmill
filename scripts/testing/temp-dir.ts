@@ -17,7 +17,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-/** The test the runner is running, as `vitest/suite`'s `getCurrentTest` gives it. */
+/** The test the runner is running, as Vitest's `TestRunner.getCurrentTest()` gives it. */
 type RunningTest = { concurrent?: boolean };
 
 /** The hooks temp-dir-setup.ts passes in, from Vitest. */
