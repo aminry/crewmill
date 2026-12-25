@@ -126,7 +126,16 @@ describe('read-only allowlist and installation settings', () => {
     ['paseo', ['usage', 'ls', '--refresh', '--json'], true],
     ['paseo', ['usage', 'ls', '--host', 'evil.example', '--json'], false],
     ['paseo', ['status', '--host', 'evil.example', '--json'], false],
+    ['paseo', ['ls', '--json', '--background'], true],
+    ['paseo', ['ls', '--json', '--background', '--global'], true],
+    [
+      'paseo',
+      ['ls', '--json', '--background', '--host', 'evil.example'],
+      false,
+    ],
+    ['paseo', ['ls', '--json', '--background', '--global', '--all'], false],
     ['paseo', ['run', 'hello'], false],
+    ['paseo', ['workspace', 'create', '--isolation', 'local'], false],
     ['paseo', ['send', 'abc', 'hi'], false],
     ['claude', ['--version'], true],
     ['claude', ['auth', 'status', '--json'], true],
@@ -187,7 +196,7 @@ describe('read-only allowlist and installation settings', () => {
     ).toThrow(/unknown key: extra/);
   });
 
-  test('SETUP_STEPS registers prerequisites, runtime, accounts, project, project-file, github-settings, jobs and state in order', () => {
+  test('SETUP_STEPS registers prerequisites, runtime, accounts, project, project-file, github-settings, jobs, lead, first-work and state in order', () => {
     expect(SETUP_STEPS.map((step) => step.id)).toEqual([
       'prerequisites',
       'runtime',
@@ -196,6 +205,8 @@ describe('read-only allowlist and installation settings', () => {
       'project-file',
       'github-settings',
       'jobs',
+      'lead',
+      'first-work',
       'state',
     ]);
   });

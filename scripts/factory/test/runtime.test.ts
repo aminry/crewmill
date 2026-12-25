@@ -23,7 +23,7 @@ import { factoryPaths } from '../log.ts';
 import { tellLiveSession } from '../mergify-landed.ts';
 import { ownerSessions } from '../pr-owner-markers.ts';
 import { PRODUCT, PROJECT } from '../project.ts';
-import { recycle } from '../recycle.ts';
+import { recycle, runArgs, workspaceArgs } from '../recycle.ts';
 import { reviewProjectId } from '../review-runner.ts';
 import type { Runner, RunResult } from '../runner.ts';
 import { projectFixture } from './project-fixture.ts';
@@ -40,8 +40,10 @@ import {
   paseoListArgs,
   paseoLogsArgs,
   paseoProjectListArgs,
+  paseoRunArgs,
   paseoScheduleListArgs,
   paseoUsageArgs,
+  paseoWorkspaceCreateArgs,
   paseoWorkspaceListArgs,
   readInstallationSettings,
   RuntimeError,
@@ -435,7 +437,7 @@ describe('Paseo argument lists match today’s CLI calls', () => {
     ]);
   });
 
-  test('createPaseoRuntime reports structured errors and stubs D2 write methods', () => {
+  test('createPaseoRuntime reports structured errors and stubs the D2 write methods it does not run yet', () => {
     const failing = createPaseoRuntime(() => ({
       code: 1,
       stdout: '',
@@ -474,7 +476,23 @@ describe('Paseo argument lists match today’s CLI calls', () => {
     }
 
     const rt = createPaseoRuntime(() => ok([]));
-    expect(() => rt.providers()).toThrow(RuntimeError);
+    const notImplemented = (call: () => unknown) => {
+      try {
+        call();
+        expect.unreachable();
+      } catch (error) {
+        expect((error as RuntimeError).reason).toBe('not-implemented');
+      }
+    };
+    notImplemented(() => rt.providers());
+    notImplemented(() => rt.send(SESSION_ID, 'hi', 'queue'));
+    notImplemented(() => rt.archive(SESSION_ID));
+    notImplemented(() => rt.resume(SESSION_ID));
+    notImplemented(() =>
+      rt.workspace.create({ isolation: 'worktree', path: '/tmp/x' }),
+    );
+    notImplemented(() => rt.workspace.archive('wks_1'));
+    // A start or workspace whose answer carries no ID is an error, not a session.
     expect(() =>
       rt.start({
         role: 'platform-a',
@@ -482,14 +500,156 @@ describe('Paseo argument lists match today’s CLI calls', () => {
         workspace: 'wks_1',
         prompt: 'hi',
       }),
-    ).toThrow(RuntimeError);
-    expect(() => rt.send(SESSION_ID, 'hi', 'queue')).toThrow(RuntimeError);
-    expect(() => rt.archive(SESSION_ID)).toThrow(RuntimeError);
-    expect(() => rt.resume(SESSION_ID)).toThrow(RuntimeError);
-    expect(() => rt.workspace.create({ isolation: 'local' })).toThrow(
-      RuntimeError,
+    ).toThrow('paseo run did not return a session ID');
+    expect(() =>
+      rt.workspace.create({
+        isolation: 'local',
+        path: '/tmp/x',
+        project: 'prj_1',
+        title: 'T',
+      }),
+    ).toThrow('paseo workspace create did not return a workspace ID');
+  });
+
+  test('start and a local workspace.create run the flags the recycle job runs, and read back their IDs', () => {
+    const calls: { args: string[]; options: unknown }[] = [];
+    const rt = createPaseoRuntime((_command, args, options) => {
+      calls.push({ args, options });
+      return args[0] === 'workspace'
+        ? ok({ workspaceId: 'wks_0a1b', cwd: '/work/shop' })
+        : ok({ agentId: SESSION_ID });
+    });
+    expect(
+      rt.workspace.create({
+        isolation: 'local',
+        path: '/work/shop',
+        project: 'prj_a1b2',
+        title: 'SHOP lead',
+      }),
+    ).toEqual({ id: 'wks_0a1b', cwd: '/work/shop' });
+    expect(calls[0]).toEqual({
+      args: workspaceArgs('lead', '/work/shop', 'prj_a1b2'),
+      options: undefined,
+    });
+    expect(
+      rt.start({
+        role: 'lead',
+        entry: {
+          provider: 'claude',
+          model: 'claude-opus-5-5',
+          thinking: 'high',
+          mode: 'auto',
+        },
+        workspace: 'wks_0a1b',
+        title: 'Shop lead',
+        labels: { team: 'shop', role: 'lead', phase: '2' },
+        env: { FACTORY_AGENT_ROLE: 'lead', FACTORY_SCRATCH: undefined },
+        prompt: 'You are the lead.\nRead the rules.',
+      }),
+    ).toEqual({ id: SESSION_ID, workspaceId: 'wks_0a1b' });
+    expect(calls[1]!.args).toEqual([
+      'run',
+      '--no-wait',
+      '--title',
+      'Shop lead',
+      '--provider',
+      'claude/claude-opus-5-5',
+      '--thinking',
+      'high',
+      '--mode',
+      'auto',
+      '--workspace',
+      'wks_0a1b',
+      '--label',
+      'team=shop',
+      '--label',
+      'role=lead',
+      '--label',
+      'phase=2',
+      '--env',
+      'FACTORY_AGENT_ROLE=lead',
+      '--json',
+      'You are the lead.\nRead the rules.',
+    ]);
+    // The flags up to the workspace are recycle's own for the same entry.
+    expect(calls[1]!.args.slice(0, 12)).toEqual(
+      runArgs(
+        'lead',
+        '/program',
+        'Shop lead',
+        'lead.md',
+        'wks_0a1b',
+        undefined,
+        {
+          provider: 'claude',
+          model: 'claude-opus-5-5',
+          thinking: 'high',
+          mode: 'auto',
+        },
+      ).slice(0, 12),
     );
-    expect(() => rt.workspace.archive('wks_1')).toThrow(RuntimeError);
+    // A provider with no model, thinking or mode runs with Paseo's defaults.
+    expect(
+      paseoRunArgs({
+        role: 'platform-a',
+        entry: { provider: 'codex' },
+        workspace: 'wks_1',
+        prompt: 'hi',
+      }),
+    ).toEqual([
+      'run',
+      '--no-wait',
+      '--title',
+      'platform-a',
+      '--provider',
+      'codex',
+      '--workspace',
+      'wks_1',
+      '--json',
+      'hi',
+    ]);
+  });
+
+  test('start and workspace.create refuse a value Paseo would read as another flag or line', () => {
+    const spec = {
+      role: 'lead',
+      entry: { provider: 'claude', model: 'claude-opus-5-5' },
+      workspace: 'wks_1',
+      prompt: 'hi',
+    };
+    const refused = (call: () => unknown) => {
+      try {
+        call();
+        expect.unreachable();
+      } catch (error) {
+        expect((error as RuntimeError).reason).toBe('invalid-shape');
+      }
+    };
+    refused(() => paseoRunArgs({ ...spec, prompt: '--mode=bypass' }));
+    refused(() => paseoRunArgs({ ...spec, workspace: '--workspace' }));
+    refused(() => paseoRunArgs({ ...spec, title: 'two\nlines' }));
+    refused(() =>
+      paseoRunArgs({ ...spec, entry: { provider: 'claude', mode: '-x' } }),
+    );
+    refused(() => paseoRunArgs({ ...spec, labels: { 'a=b': 'c' } }));
+    refused(() => paseoRunArgs({ ...spec, labels: { role: 'a\nb' } }));
+    refused(() => paseoRunArgs({ ...spec, env: { 'BAD NAME': 'x' } }));
+    refused(() =>
+      paseoWorkspaceCreateArgs({
+        isolation: 'local',
+        path: 'relative/path',
+        project: 'prj_1',
+        title: 'T',
+      }),
+    );
+    refused(() =>
+      paseoWorkspaceCreateArgs({
+        isolation: 'local',
+        path: '/work',
+        project: '--project',
+        title: 'T',
+      }),
+    );
   });
 });
 

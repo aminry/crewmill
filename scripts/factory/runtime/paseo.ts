@@ -1,8 +1,10 @@
 // The Paseo implementation of AgentRuntime (docs/plans/easy-setup-and-runtimes.md,
 // section "The Paseo runtime"). Moves today's read-only `paseo` CLI calls behind
-// the runtime interface without changing their argument lists or semantics.
+// the runtime interface without changing their argument lists or semantics,
+// and starts a session in a local workspace (the setup step's lead).
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
+import { isAbsolute } from 'node:path';
 import type { RunResult, Runner } from '../runner.ts';
 import {
   RuntimeError,
@@ -19,8 +21,11 @@ import {
   type RuntimeWorkspace,
   type SessionDetail,
   type SessionLogs,
+  type SessionSpec,
+  type StartedSession,
   type UsageAccountName,
   type UsageWindowName,
+  type WorkspaceSpec,
 } from './runtime.ts';
 
 /** The plain listing every caller read before (`paseo ls --json --background`). */
@@ -126,6 +131,110 @@ export const paseoScheduleListArgs = (): string[] => [
   '--all',
   '--json',
 ];
+
+const LABEL_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
+const PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/;
+const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
+/** A workspace ID `paseo workspace create --json` returns. */
+export const PASEO_WORKSPACE_ID = /^wks_[0-9a-f]+$/;
+/** A session ID `paseo run --json` returns. */
+export const PASEO_SESSION_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function requireValue(value: string, what: string, shape: RegExp): string {
+  if (!shape.test(value))
+    throw new RuntimeError(`invalid ${what} for paseo command`, {
+      reason: 'invalid-shape',
+    });
+  return value;
+}
+
+/** One line of text: a title or a label or variable value. */
+function requireLine(value: string, what: string): string {
+  if (/[\r\n\0]/.test(value)) {
+    throw new RuntimeError(`invalid ${what} for paseo command`, {
+      reason: 'invalid-shape',
+    });
+  }
+  return value;
+}
+
+/**
+ * Exact `paseo` argument list that opens a local workspace on a folder inside
+ * a Paseo project: the same flags, in the same order, as the recycle job's
+ * `workspaceArgs`.
+ */
+export function paseoWorkspaceCreateArgs(spec: WorkspaceSpec): string[] {
+  if (spec.isolation !== 'local')
+    throw new RuntimeError(
+      'Paseo runtime method workspace.create is implemented for local workspaces only',
+      { reason: 'not-implemented' },
+    );
+  if (!spec.path || !isAbsolute(spec.path))
+    throw new RuntimeError('a local workspace needs an absolute path', {
+      reason: 'invalid-shape',
+    });
+  return [
+    'workspace',
+    'create',
+    '--isolation',
+    'local',
+    '--path',
+    requireLine(spec.path, 'workspace path'),
+    '--project',
+    requirePositional(spec.project ?? '', 'project id'),
+    '--title',
+    requireLine(requirePositional(spec.title ?? '', 'title'), 'title'),
+    '--json',
+  ];
+}
+
+/**
+ * Exact `paseo` argument list that starts a session from a spec: an entry of
+ * the reviewed table (provider, model, thinking and mode), its workspace, its
+ * labels and environment, and the prompt, last.
+ */
+export function paseoRunArgs(spec: SessionSpec): string[] {
+  const { entry } = spec;
+  const provider = requireValue(entry.provider, 'provider', PROVIDER_ID);
+  const providerText =
+    entry.model === undefined
+      ? provider
+      : `${provider}/${requireValue(entry.model, 'model', OPTION_ID)}`;
+  const labels = Object.entries(spec.labels ?? {}).flatMap(([key, value]) => [
+    '--label',
+    `${requireValue(key, 'label', LABEL_KEY)}=${requireLine(value, 'label value')}`,
+  ]);
+  const env = Object.entries(spec.env ?? {}).flatMap(([name, value]) =>
+    value === undefined
+      ? []
+      : [
+          '--env',
+          `${requireValue(name, 'environment variable', ENV_NAME)}=${requireLine(value, 'environment value')}`,
+        ],
+  );
+  return [
+    'run',
+    '--no-wait',
+    '--title',
+    requireLine(requirePositional(spec.title ?? spec.role, 'title'), 'title'),
+    '--provider',
+    providerText,
+    ...(entry.thinking === undefined
+      ? []
+      : ['--thinking', requireValue(entry.thinking, 'thinking', OPTION_ID)]),
+    ...(entry.mode === undefined
+      ? []
+      : ['--mode', requireValue(entry.mode, 'mode', OPTION_ID)]),
+    '--workspace',
+    requireValue(spec.workspace, 'workspace id', PASEO_WORKSPACE_ID),
+    ...labels,
+    ...env,
+    '--json',
+    requirePositional(spec.prompt, 'prompt'),
+  ];
+}
 
 /** `paseo ls` shortens the home directory to `~`; paths are compared in full. */
 export const fullPath = (cwd: string, home = homedir()) =>
@@ -561,8 +670,23 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
         });
       },
 
-      create() {
-        return notImplemented('workspace.create');
+      create(spec: WorkspaceSpec): RuntimeWorkspace {
+        const args = paseoWorkspaceCreateArgs(spec);
+        const result = run('paseo', args);
+        const raw = parseJson(args, result);
+        const id = isRecord(raw) ? raw.workspaceId : undefined;
+        if (typeof id !== 'string' || !PASEO_WORKSPACE_ID.test(id))
+          throw new RuntimeError(
+            'paseo workspace create did not return a workspace ID',
+            {
+              code: result.code,
+              stdout: result.stdout,
+              stderr: result.stderr,
+              reason: 'invalid-shape',
+            },
+          );
+        const cwd = isRecord(raw) ? raw.cwd : undefined;
+        return { id, ...(typeof cwd === 'string' ? { cwd } : {}) };
       },
 
       archive() {
@@ -574,8 +698,20 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
       return notImplemented('providers');
     },
 
-    start() {
-      return notImplemented('start');
+    start(spec: SessionSpec): StartedSession {
+      const args = paseoRunArgs(spec);
+      const result = run('paseo', args);
+      const raw = parseJson(args, result);
+      const body = asRecord(raw);
+      const id = body.agentId ?? body.id ?? body.Id;
+      if (typeof id !== 'string' || !PASEO_SESSION_ID.test(id))
+        throw new RuntimeError('paseo run did not return a session ID', {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'invalid-shape',
+        });
+      return { id, workspaceId: spec.workspace };
     },
 
     send() {
