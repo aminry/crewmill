@@ -7,6 +7,7 @@ import type { FactoryMergeQueue } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import type { SetupContext } from '../setup/step.ts';
 import {
+  ACK_MS,
   firstLine,
   noOpRunner,
   plainReason,
@@ -30,7 +31,7 @@ import {
   writeFreezeVariable,
 } from './variables.ts';
 
-export { readFreezeState };
+export { ACK_MS, readFreezeState };
 
 /** Mergify's own labels (its defaults `queued_label` and `dequeued_label`). */
 export const QUEUED_LABEL = 'queued';
@@ -39,8 +40,6 @@ export const DEQUEUED_LABEL = 'dequeued';
 export const QUEUE_COMMAND = '@mergifyio queue';
 export const DEQUEUE_COMMAND = '@mergifyio dequeue';
 export const REQUEUE_COMMAND = '@mergifyio requeue';
-/** How long a queue command may go unanswered before the head is admitted once more. */
-export const ACK_MS = 5 * 60_000;
 /** Landings older than this are past the closed pull request audit and follow-up scan. */
 export const AUDIT_WINDOW_MS = 24 * 60 * 60_000;
 /** Closed pull requests read for the bypass audit and Mergify follow-up, newest update first. */

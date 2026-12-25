@@ -1876,6 +1876,15 @@ export function factoryMerge(deps: MergeDeps): {
           const closedStatus = queueEngine.status(pullRefOf(read), {
             inspect: read.merged === true,
           });
+          // A landing the engine could not read stays the job's admission
+          // and is read again next pass, never taken for somebody else's.
+          if (closedStatus.kind === 'unreadable') {
+            failed = true;
+            say(
+              `#${number}: could not read its landing: ${closedStatus.error}`,
+            );
+            continue;
+          }
           if (closedStatus.kind === 'landed') {
             const byOther =
               (entry.dequeued && !closedStatus.byEngine) ||
@@ -3291,6 +3300,12 @@ export function factoryMerge(deps: MergeDeps): {
             { ...pullRefOf(read), merged: true },
             { inspect: true },
           );
+          // Left unaudited, so the next pass reads it again.
+          if (readStatus.kind === 'unreadable') {
+            failed = true;
+            say(`#${number}: could not read its landing: ${readStatus.error}`);
+            continue;
+          }
           if (
             !alreadySettled &&
             landingRules &&

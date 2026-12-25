@@ -16,6 +16,9 @@ import type {
 
 export type MergeQueueKind = 'none' | 'github' | 'mergify';
 
+/** How long an admission may go unanswered before the head is admitted once more. */
+export const ACK_MS = 5 * 60_000;
+
 /** A pull request reference handed to a merge-queue engine. */
 export interface PullRef {
   repo: string;

@@ -144,7 +144,8 @@ GitHub's merge queue needs a repository owned by an organization, and every work
 - Each pass reads the whole queue for the base once (`mergeQueue.entries`) and judges every pull request in it by the same rules as the job's own.
 - GitHub's queue looks at neither the `hold` label nor a pull request's title or body, so the job takes out with `dequeuePullRequest` every queued pull request that fails its pull request rules: for the job's own admission (including a freeze's `hold`) the owner is told why, and for one somebody else queued the lead gets an `INCIDENT`.
 - A pull request's `RemovedFromMergeQueueEvent` after admission says why it left (`failed_checks`, for one), which goes to the owner as a dequeue does with Mergify.
-- GitHub records the enqueuer as `merged_by`, so a landing counts as the queue's only when the pull request's timeline holds the queue's own `RemovedFromMergeQueueEvent` with reason `merged` for the merge commit; any other landing on the base since the queue was on, whose head the job did not admit, is an `INCIDENT` for the lead.
+- GitHub records the enqueuer as `merged_by`, so a landing counts as the queue's only when the pull request's timeline holds a `RemovedFromMergeQueueEvent` with reason `merged` by the queue's bot (`github-merge-queue`, of type `Bot`) at exactly the merge commit; any other landing on the base since the queue was on, whose head the job did not admit, is an `INCIDENT` for the lead.
+- A landing the job cannot read from GitHub keeps its admission and is read again on the next pass, so one failed read never turns the job's own landing into somebody else's.
 - The engine takes no fork's pull request: GitHub's queue lands the repository's squash message, not a fork's title alone as Mergify's `fork` rule does.
 - An optional `freezeVariable` freezes admission as `FACTORY_MERGE_QUEUE_FREEZE` does for Mergify; GitHub's queue has no freeze of its own, so the job's `hold` takes each queued pull request out.
 

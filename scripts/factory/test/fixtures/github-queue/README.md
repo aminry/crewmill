@@ -10,3 +10,5 @@ The repository, logins, node IDs and commit IDs are replaced with stand-ins, the
 - `enqueue.json` and `dequeue.json`: the answers to `enqueuePullRequest` and `dequeuePullRequest`.
 - `queue-one.json`: the queue entries while that pull request was in the queue.
 - `rules.json` and `ruleset.json`: the base branch's rules, with the merge queue rule, and the ruleset that holds it.
+
+`pull-open.json`, `pull-queued.json` and `pull-left-manual.json` were recorded before the engine's query asked for the type of a removal's actor (`actor { __typename login }`), so their removal actor has a login alone; the engine reads that type only for a `merged` removal, and the other files were recorded again with it.

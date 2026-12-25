@@ -610,35 +610,55 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
       ),
     ).toMatchObject({ kind: 'landed', byEngine: false, mergedBy: 'dev-one' });
 
-    // A removal the queue did not make, or of another commit, is not its landing.
-    const lookalike = JSON.parse(recorded('pull-landed.json')) as {
-      data: {
-        repository: {
-          pullRequest: {
-            timelineItems: { nodes: Record<string, unknown>[] };
+    // Only the queue's bot removing it as merged at the landed commit counts.
+    const variant = (
+      change: (
+        removal: Record<string, unknown>,
+        pull: Record<string, unknown>,
+      ) => void,
+    ) => {
+      const read = JSON.parse(recorded('pull-landed.json')) as {
+        data: {
+          repository: {
+            pullRequest: Record<string, unknown> & {
+              timelineItems: { nodes: Record<string, unknown>[] };
+            };
           };
         };
       };
+      const pull = read.data.repository.pullRequest;
+      change(pull.timelineItems.nodes[1]!, pull);
+      return model({ answer: () => ok(JSON.stringify(read)) }).engine.status(
+        { repo: REPO, number: 50, merged: true },
+        { inspect: true },
+      );
     };
-    const removal =
-      lookalike.data.repository.pullRequest.timelineItems.nodes[1]!;
-    removal.actor = { login: 'dev-one' };
-    const other = model({ answer: () => ok(JSON.stringify(lookalike)) });
-    expect(
-      other.engine.status(
-        { repo: REPO, number: 50, merged: true },
-        { inspect: true },
-      ),
-    ).toMatchObject({ byEngine: false });
-    removal.actor = { login: GITHUB_QUEUE_ACTORS[1] };
-    removal.beforeCommit = { oid: OTHER };
-    const moved = model({ answer: () => ok(JSON.stringify(lookalike)) });
-    expect(
-      moved.engine.status(
-        { repo: REPO, number: 50, merged: true },
-        { inspect: true },
-      ),
-    ).toMatchObject({ byEngine: false });
+    expect(variant(() => undefined)).toMatchObject({ byEngine: true });
+    for (const change of [
+      (removal: Record<string, unknown>) => {
+        removal.actor = { __typename: 'User', login: 'dev-one' };
+      },
+      (removal: Record<string, unknown>) => {
+        // A user named like the queue is not its bot.
+        removal.actor = { __typename: 'User', login: GITHUB_QUEUE_ACTORS[0] };
+      },
+      (removal: Record<string, unknown>) => {
+        removal.actor = { login: GITHUB_QUEUE_ACTORS[0] };
+      },
+      (removal: Record<string, unknown>) => {
+        removal.beforeCommit = { oid: OTHER };
+      },
+      (removal: Record<string, unknown>) => {
+        removal.beforeCommit = null;
+      },
+      (_removal: Record<string, unknown>, pull: Record<string, unknown>) => {
+        pull.mergeCommit = null;
+      },
+      (removal: Record<string, unknown>) => {
+        removal.reason = 'manual';
+      },
+    ])
+      expect(variant(change)).toMatchObject({ byEngine: false });
   });
 
   test("a recorded removal after admission is the queue's reason it left", () => {
@@ -690,7 +710,7 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
               __typename: 'RemovedFromMergeQueueEvent',
               createdAt: at(-20),
               reason: 'failed_checks',
-              actor: { login: 'github-merge-queue' },
+              actor: { __typename: 'Bot', login: 'github-merge-queue' },
             },
             {
               __typename: 'AddedToMergeQueueEvent',
@@ -711,7 +731,7 @@ describe('github merge-queue engine: the queue and a pull request in it', () => 
               __typename: 'RemovedFromMergeQueueEvent',
               createdAt: at(4),
               reason: 'merge_conflict',
-              actor: { login: 'github-merge-queue' },
+              actor: { __typename: 'Bot', login: 'github-merge-queue' },
             },
           ],
         },
@@ -1120,7 +1140,7 @@ describe("the merge job with GitHub's merge queue", () => {
                 __typename: 'RemovedFromMergeQueueEvent',
                 createdAt: at(minutes),
                 reason: 'merged',
-                actor: { login: 'github-merge-queue' },
+                actor: { __typename: 'Bot', login: 'github-merge-queue' },
                 beforeCommit: { oid: MERGE },
               },
             ]
@@ -1275,7 +1295,7 @@ describe("the merge job with GitHub's merge queue", () => {
       __typename: 'RemovedFromMergeQueueEvent',
       createdAt: at(7),
       reason: 'failed_checks',
-      actor: { login: 'github-merge-queue' },
+      actor: { __typename: 'Bot', login: 'github-merge-queue' },
       beforeCommit: { oid: OTHER },
     });
     const { lines } = world.pass(10);
@@ -1294,6 +1314,102 @@ describe("the merge job with GitHub's merge queue", () => {
     expect(world.pass(15).failed).toBe(false);
     expect(world.enqueued()).toHaveLength(1);
     expect(world.notices).toHaveLength(2);
+  });
+
+  /** A job whose pull request reads fail while `down.on` is set. */
+  const flaky = () => {
+    const down = { on: false };
+    const world = job({
+      answer: (args) =>
+        down.on && args.some((arg) => arg.includes('pullRequest(number'))
+          ? fail('gh: HTTP 502: Bad Gateway')
+          : undefined,
+    });
+    const pullReads = (number: number) =>
+      world.queue
+        .graphqlCalls('pullRequest(number')
+        .filter((call) => call.includes(`number=${number}`)).length;
+    return { world, down, pullReads };
+  };
+
+  test('a landing of its own it cannot read stays its admission and is settled once it can', () => {
+    const { world, down } = flaky();
+    world.ready(11);
+    world.pass(0);
+    world.pass(5);
+    world.land(11, 7, true);
+    down.on = true;
+    const unread = world.pass(10);
+    expect(unread.failed).toBe(true);
+    expect(unread.lines.join('\n')).toContain(
+      '#11: could not read its landing: gh: HTTP 502: Bad Gateway',
+    );
+    expect(world.desk).toEqual([]);
+    down.on = false;
+    const read = world.pass(15);
+    expect(read.failed).toBe(false);
+    expect(read.lines.join('\n')).toContain(
+      '#11: landed through the merge queue',
+    );
+    expect(world.desk).toEqual([]);
+  });
+
+  test('a landing the audit cannot read is audited again on the next pass', () => {
+    const { world, down, pullReads } = flaky();
+    world.land(13, 2, false, 'someone-else');
+    down.on = true;
+    const unread = world.pass(5);
+    expect(unread.failed).toBe(true);
+    expect(unread.lines.join('\n')).toContain(
+      '#13: could not read its landing: gh: HTTP 502: Bad Gateway',
+    );
+    // Not admitted, so it is an incident whatever the engine says of it.
+    expect(world.desk).toHaveLength(1);
+    down.on = false;
+    const before = pullReads(13);
+    expect(world.pass(10).failed).toBe(false);
+    expect(pullReads(13)).toBeGreaterThan(before);
+    const audited = pullReads(13);
+    world.pass(15);
+    expect(pullReads(13)).toBe(audited);
+    expect(world.desk).toHaveLength(1);
+  });
+
+  test('a head that lands between the list and its read is settled next pass as its own', () => {
+    const world = job();
+    world.ready(11);
+    world.pass(0);
+    world.pass(5);
+    // GitHub merges it after the open list was read, before the job reads it.
+    const pull = world.queue.pulls.get(11)!;
+    Object.assign(pull, {
+      state: 'MERGED',
+      entry: null,
+      mergeCommit: MERGE,
+      mergedBy: 'dev-one',
+      mergedAt: at(9),
+      timeline: [
+        ...(pull.timeline ?? []),
+        {
+          __typename: 'RemovedFromMergeQueueEvent',
+          createdAt: at(9),
+          reason: 'merged',
+          actor: { __typename: 'Bot', login: 'github-merge-queue' },
+          beforeCommit: { oid: MERGE },
+        },
+      ],
+    });
+    const raced = world.pass(10);
+    expect(raced.failed).toBe(false);
+    expect(raced.lines.join('\n')).not.toContain('left the merge queue (');
+    expect(world.notices).toHaveLength(1);
+    world.land(11, 9, true);
+    const settled = world.pass(15);
+    expect(settled.lines.join('\n')).toContain(
+      '#11: landed through the merge queue',
+    );
+    expect(world.desk).toEqual([]);
+    expect(world.enqueued()).toHaveLength(1);
   });
 
   test('an unreadable queue stops the pass: nothing is merged or queued', () => {

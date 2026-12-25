@@ -22,7 +22,7 @@
               "__typename": "RemovedFromMergeQueueEvent",
               "createdAt": "2026-12-25T01:57:21Z",
               "reason": "failed_checks",
-              "actor": { "login": "github-merge-queue" },
+              "actor": { "__typename": "Bot", "login": "github-merge-queue" },
               "beforeCommit": {
                 "oid": "8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d"
               }

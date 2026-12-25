@@ -12,6 +12,7 @@ import type { GitHubLandingQueue } from '../project-types.ts';
 import type { RunResult, Runner } from '../runner.ts';
 import type { SetupContext } from '../setup/step.ts';
 import {
+  ACK_MS,
   firstLine,
   noOpRunner,
   plainReason,
@@ -34,8 +35,6 @@ import {
 } from './engine.ts';
 import { readFreezeState, writeFreezeVariable } from './variables.ts';
 
-/** How long an admission may go without GitHub holding it before it is admitted once more. */
-export const GITHUB_ACK_MS = 5 * 60_000;
 /** The queue's own actor on its timeline events (with and without the app suffix). */
 export const GITHUB_QUEUE_ACTORS: readonly string[] = [
   'github-merge-queue',
@@ -71,7 +70,7 @@ export const githubQueueNotices: QueueNotices = {
   headMoved: (url, admitted, landed) =>
     `INCIDENT ${url} landed at ${short(landed)}, not at ${short(admitted)}, the head the factory admitted to the merge queue. Check what landed.`,
   unanswered: (url) =>
-    `GitHub's merge queue did not hold ${url} within ${GITHUB_ACK_MS / 60_000} minutes of the factory's admission. The factory admits it once more if it still passes every merge rule; check the queue if GitHub does not hold that either.`,
+    `GitHub's merge queue did not hold ${url} within ${ACK_MS / 60_000} minutes of the factory's admission. The factory admits it once more if it still passes every merge rule; check the queue if GitHub does not hold that either.`,
   dequeueFailure: () => "could not take it out of GitHub's merge queue",
   stackDequeueHint:
     'take that stack out of the merge queue from the top and queue it again in order',
@@ -134,7 +133,7 @@ interface TimelineNode {
   __typename?: unknown;
   createdAt?: unknown;
   reason?: unknown;
-  actor?: { login?: unknown } | null;
+  actor?: { __typename?: unknown; login?: unknown } | null;
   beforeCommit?: { oid?: unknown } | null;
 }
 
@@ -163,7 +162,7 @@ const PULL_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
         nodes {
           __typename
           ... on AddedToMergeQueueEvent { createdAt actor { login } }
-          ... on RemovedFromMergeQueueEvent { createdAt reason actor { login } beforeCommit { oid } }
+          ... on RemovedFromMergeQueueEvent { createdAt reason actor { __typename login } beforeCommit { oid } }
         }
       }
     }
@@ -214,17 +213,20 @@ export function removalReason(reason: unknown): string {
   );
 }
 
-/** Whether the pull request's timeline shows the queue itself merged it. */
+/**
+ * Whether the pull request's timeline shows the queue itself merged it: its
+ * bot removed the pull request as `merged` at the very commit that landed.
+ */
 export function landedByQueue(pull: PullNode): boolean {
   const merge = pull.mergeCommit?.oid;
+  if (typeof merge !== 'string' || !SHA.test(merge)) return false;
   return (pull.timelineItems?.nodes ?? []).some(
     (event) =>
       event?.__typename === 'RemovedFromMergeQueueEvent' &&
       event.reason === 'merged' &&
-      isQueueActor(event.actor?.login) &&
-      (typeof merge !== 'string' ||
-        typeof event.beforeCommit?.oid !== 'string' ||
-        event.beforeCommit.oid === merge),
+      event.actor?.__typename === 'Bot' &&
+      isQueueActor(event.actor.login) &&
+      event.beforeCommit?.oid === merge,
   );
 }
 
