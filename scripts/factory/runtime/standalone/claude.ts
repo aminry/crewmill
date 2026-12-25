@@ -241,9 +241,7 @@ export function claudeFeedItems(line: string): FeedItem[] {
     const detail = TOOL_DETAIL.map((key) => input[key]).find(
       (value): value is string => typeof value === 'string' && !!value.trim(),
     );
-    return [
-      { kind: 'tool', name: block.name, ...(detail ? { detail } : {}) },
-    ];
+    return [{ kind: 'tool', name: block.name, ...(detail ? { detail } : {}) }];
   });
 }
 
