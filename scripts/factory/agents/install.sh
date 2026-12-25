@@ -70,7 +70,8 @@ cat >"$agents/$label.plist" <<PLIST
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
+    <key>FACTORY_HOME</key><string>$home</string>
+    <key>FACTORY_PRODUCT_DIR</key><string>$home/product</string>$(installation_plist_env)
   </dict>
   <key>StandardOutPath</key><string>$home/agents.log</string>
   <key>StandardErrorPath</key><string>$home/agents.log</string>
