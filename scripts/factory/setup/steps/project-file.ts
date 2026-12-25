@@ -335,7 +335,7 @@ export function onboardingBody(
     '',
     '## Next',
     '',
-    'Review the files and merge this pull request, then run `crewmill setup` again: its next step applies the labels, the default branch ruleset and the merge settings the project file names.',
+    'Review the files and merge this pull request, then run setup again (`scripts/setup.sh` on a first install, else `crewmill setup`): its next steps install the factory for this repository and apply the labels, the default branch ruleset and the merge settings the project file names.',
     '',
   ].join('\n');
 }

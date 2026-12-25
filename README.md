@@ -69,17 +69,17 @@ Read [How the factory works](docs/concepts/overview.md) for the full picture.
 
 ## Quick start
 
-On macOS with Git, the GitHub CLI, Node and pnpm at the pinned versions, and [Paseo](https://github.com/getpaseo/paseo) with a Codex provider:
+On macOS with Git, Node and pnpm at the pinned versions, [Paseo](https://github.com/getpaseo/paseo) with a Claude or Codex account, and admin access to your repository:
 
 ```sh
 git clone https://github.com/aminry/crewmill.git
 cd crewmill
-pnpm install --frozen-lockfile
-node scripts/factory/factory.ts init OWNER/REPOSITORY
+scripts/setup.sh OWNER/REPOSITORY
 ```
 
-The last command opens a draft pull request in your repository with its factory settings and validates them.
-Review and merge it, then install the factory's jobs as [Getting started](docs/getting-started.md) shows.
+Setup checks the Mac and opens a pull request in your repository with its factory settings.
+Review and merge it, then run the same command again: it installs the factory, applies the repository settings, seats the lead and runs the task runner's first dry pass.
+[Getting started](docs/getting-started.md) walks through every step.
 
 ## How a project plugs in
 
