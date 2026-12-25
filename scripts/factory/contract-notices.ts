@@ -124,7 +124,7 @@ export function contractFailures(
   });
 }
 
-/** "Contract: project 2: the contract tests failed, first failing test ..., log /home/contract-runs/x.log" */
+/** "Contract: project 2: the contract tests failed, first failing test ..., log <home>/contract-runs/<name>.log" */
 export function failureText(
   failures: readonly ContractFailure[],
   home: string,
