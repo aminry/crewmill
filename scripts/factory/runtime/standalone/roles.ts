@@ -59,7 +59,12 @@ function toolList(value: unknown, where: string): string[] {
   if (
     !Array.isArray(value) ||
     value.some(
-      (tool) => typeof tool !== 'string' || !tool.trim() || /[\n\r]/.test(tool),
+      (tool) =>
+        typeof tool !== 'string' ||
+        !tool.trim() ||
+        /[\n\r]/.test(tool) ||
+        // The CLI would read it as a flag.
+        tool.trimStart().startsWith('-'),
     )
   )
     fail(`${where} must be a list of tool names`);

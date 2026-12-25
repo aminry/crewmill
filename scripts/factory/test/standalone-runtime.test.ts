@@ -4,13 +4,14 @@
 // servers, and worktrees that archiving removes only when clean. Turns run a
 // stand-in `claude` that answers in Claude Code's stream-json shape and writes
 // down every call it gets.
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -49,6 +50,8 @@ import {
 //   FAIL   answers with an error result
 //   STUBBORN  ignores SIGTERM and starts a `sleep` in a group of its own, as
 //          Claude Code runs its Bash tool (pid in $FAKE_STATE/grandchild)
+//   TOOL   exits on SIGTERM, as Claude Code does, and starts a tool in a group
+//          of its own that ignores SIGTERM (pid in $FAKE_STATE/grandchild)
 //   CRASH  exits 3 without a result
 const FAKE_CLAUDE = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -79,7 +82,11 @@ if (prompt.includes('FAIL')) {
   out({ type: 'result', subtype: 'success', is_error: true, session_id: id, total_cost_usd: 0.002, result: 'API Error: overloaded' });
   process.exit(1);
 }
-if (prompt.includes('STUBBORN')) {
+if (prompt.includes('TOOL')) {
+  const child = spawn('sh', ['-c', 'trap "" TERM; while :; do sleep 1; done'], { stdio: 'ignore', detached: true });
+  fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
+  setInterval(() => {}, 1000);
+} else if (prompt.includes('STUBBORN')) {
   process.on('SIGTERM', () => {});
   const child = spawn('sleep', ['300'], { stdio: 'ignore', detached: true });
   fs.writeFileSync(process.env.FAKE_STATE + '/grandchild', String(child.pid));
@@ -396,6 +403,65 @@ describe('the standalone runtime', () => {
     );
   });
 
+  test('a tool that ignores SIGTERM in a group of its own gets SIGKILL after the grace period, though its CLI exited', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'TOOL',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => existsSync(join(t.state, 'grandchild')));
+    const { pid } = t.store.read(id).turn!;
+    const tool = Number(readFileSync(join(t.state, 'grandchild'), 'utf8'));
+    runtime.send(id, 'stop', 'interrupt');
+    // The CLI exits on SIGTERM; its tool, reparented and ignoring SIGTERM, does not.
+    await until(supervisor, () => !alive(pid) && t.store.read(id).turns === 2);
+    await until(supervisor, () => !alive(tool));
+    expect(t.store.read(id).lastTurn?.n).toBe(2);
+  });
+
+  test('a recorded pid that is no longer the turn’s CLI is never signalled', async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    const id = runtime.start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id;
+    // Another process now holds the recorded pid, as after a restart.
+    const other = spawn('sleep', ['30'], { stdio: 'ignore', detached: true });
+    try {
+      t.store.claim(id, 1);
+      t.store.update(id, (record) => ({
+        ...record,
+        status: 'running',
+        turns: 1,
+        turn: {
+          n: 1,
+          pid: other.pid!,
+          startedAt: '2026-12-25T12:00:00.000Z',
+          deadline: '2026-12-25T12:00:01.000Z',
+        },
+      }));
+      runtime.archive(id, { force: true });
+      t.supervisor().tick();
+      expect(alive(other.pid!)).toBe(true);
+      expect(t.store.read(id)).toMatchObject({
+        status: 'archived',
+        lastTurn: { n: 1, outcome: 'lost' },
+      });
+      expect(t.store.read(id).turn).toBeUndefined();
+      // An archived session gets nothing handed back.
+      expect(t.store.inbox(id)).toEqual([]);
+    } finally {
+      other.kill('SIGKILL');
+    }
+  });
+
   test('queue and steer wait for the turn to end; steer is delivered first', async () => {
     const t = setup();
     const runtime = t.runtime();
@@ -518,6 +584,14 @@ describe('the standalone runtime', () => {
     expect(
       roleConfig(parseRolesFile(JSON.stringify(roles)), 'builder').turnMinutes,
     ).toBe(30);
+    expect(() =>
+      parseRolesFile(
+        JSON.stringify({
+          version: 1,
+          roles: { r: { allowedTools: ['--model'] } },
+        }),
+      ),
+    ).toThrow(/list of tool names/);
   });
 
   test('no role file means no MCP server at all, and a broken one starts no turn', async () => {
@@ -670,6 +744,31 @@ describe('the standalone runtime', () => {
     const supervisor = t.supervisor();
     await until(supervisor, () => t.store.read(id).status === 'idle');
     expect(t.readCalls()[0]!.args).toContain('--session-id');
+  });
+
+  test('a free slot goes to the session whose message has waited longest', () => {
+    const t = setup({ roles: { version: 1, maxTurns: 1 } });
+    const runtime = t.runtime();
+    const ids = ['x', 'y']
+      .map(
+        (role) =>
+          runtime.start({ role, entry, workspace: t.work, prompt: 'SLOW' }).id,
+      )
+      .sort();
+    // The session that sorts last by ID holds the older message.
+    let clock = Date.parse('2026-12-25T09:00:00Z');
+    const timed = createSessionStore({
+      home: t.home,
+      env: t.env,
+      now: () => new Date((clock += 1000)),
+    });
+    for (const id of ids)
+      for (const { file } of t.store.inbox(id))
+        rmSync(join(t.store.folder(id), 'inbox', file));
+    timed.enqueue(ids[1]!, 'SLOW older', 'queue');
+    timed.enqueue(ids[0]!, 'SLOW newer', 'queue');
+    t.supervisor().tick();
+    expect(ids.map((id) => !!t.store.read(id).turn)).toEqual([false, true]);
   });
 
   test('turns at once stay under maxTurns', async () => {
@@ -857,9 +956,17 @@ describe('standalone workspaces', () => {
       workspace: shared.id!,
       prompt: 'b',
     }).id;
+    // A session started on the worktree's folder itself, not its workspace ID.
+    mkdirSync(join(shared.cwd!, 'sub'));
+    const c = runtime.start({
+      role: 'z',
+      entry,
+      workspace: join(shared.cwd!, 'sub'),
+      prompt: 'c',
+    }).id;
     const supervisor = t.supervisor();
     await until(supervisor, () =>
-      [a, b].every((id) => t.store.read(id).status === 'idle'),
+      [a, b, c].every((id) => t.store.read(id).status === 'idle'),
     );
     expect(() => runtime.workspace.archive(shared.id!)).toThrow(
       /used by session/,
@@ -870,7 +977,45 @@ describe('standalone workspaces', () => {
       /still used by session/,
     );
     runtime.archive(b);
+    expect(existsSync(shared.cwd!)).toBe(true);
+    expect(t.store.read(b).workspaceKept?.reason).toContain(c);
+    runtime.archive(c);
+    rmSync(join(shared.cwd!, 'sub'), { recursive: true });
+    runtime.archive(b);
     expect(existsSync(shared.cwd!)).toBe(false);
+  });
+
+  test('a worktree git refuses to remove stays, with git’s reason, until archived again', async () => {
+    const t = setup();
+    const { repo, git } = repository(t.root);
+    const runtime = t.runtime();
+    const locked = runtime.workspace.create({
+      isolation: 'worktree',
+      path: repo,
+      branch: 'task/locked',
+    });
+    const id = runtime.start({
+      role: 'x',
+      entry,
+      workspace: locked.id!,
+      prompt: 'SLOW',
+    }).id;
+    const supervisor = t.supervisor();
+    await until(supervisor, () => !!t.store.read(id).turn);
+    git('worktree', 'lock', locked.cwd!);
+    // Archived mid-turn: the supervisor settles the workspace when the turn ends.
+    runtime.archive(id, { force: true });
+    await until(supervisor, () => !t.store.read(id).turn);
+    expect(existsSync(locked.cwd!)).toBe(true);
+    expect(t.store.read(id).workspaceKept).toEqual({
+      path: locked.cwd,
+      reason: expect.stringMatching(/stays: git worktree failed: .*locked/),
+    });
+    expect(t.lines).toEqual([]);
+    git('worktree', 'unlock', locked.cwd!);
+    runtime.archive(id);
+    expect(existsSync(locked.cwd!)).toBe(false);
+    expect(t.store.read(id).workspaceKept).toBeUndefined();
   });
 
   test('a local workspace is never removed', () => {

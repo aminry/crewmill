@@ -267,7 +267,7 @@ export function createSessionStore(options: SessionStoreOptions) {
       return SESSION_ID.test(id) && existsSync(recordPath(id));
     },
 
-    /** Every session ID with a record, oldest file name order. */
+    /** Every session ID with a record, in ID order (random, not by age). */
     ids(): string[] {
       let names: string[];
       try {

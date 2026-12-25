@@ -4,7 +4,7 @@
 // installation home, and the supervisor (supervisor.ts, the `agents` launchd
 // agent) runs the turns. Claude Code is its first adapter.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { Runner } from '../../runner.ts';
 import {
@@ -22,13 +22,12 @@ import {
   type SessionSpec,
   type StartedSession,
 } from '../runtime.ts';
-import { settleArchivedWorkspace } from './archive.ts';
+import { sessionsIn, settleArchivedWorkspace } from './archive.ts';
 import {
   claudeAdapter,
   readClaudeOutput,
   type ProviderAdapter,
 } from './claude.ts';
-import { processCommand, signalTurn } from './supervisor.ts';
 import { createSessionStore, SESSION_ID, type SessionRecord } from './store.ts';
 import { createWorkspaceStore } from './workspaces.ts';
 
@@ -46,7 +45,6 @@ export interface StandaloneRuntimeOptions {
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
   adapters?: Record<string, ProviderAdapter>;
-  processCommand?: (pid: number) => string;
 }
 
 const refuse = (message: string): never => {
@@ -98,7 +96,6 @@ export function createStandaloneRuntime(
     now,
   });
   const adapters = options.adapters ?? { claude: claudeAdapter };
-  const commandOf = options.processCommand ?? processCommand;
 
   const session = (id: string): SessionRecord => {
     if (!SESSION_ID.test(id) || !sessions.exists(id))
@@ -124,7 +121,8 @@ export function createStandaloneRuntime(
       refuse('a session needs a standalone workspace ID or an absolute folder');
     if (!existsSync(workspace) || !statSync(workspace).isDirectory())
       refuse(`${workspace} is not a folder`);
-    return { cwd: workspace };
+    // The real path, as workspace folders are kept, so a session in one is found by its folder.
+    return { cwd: realpathSync(workspace) };
   };
 
   return {
@@ -298,23 +296,14 @@ export function createStandaloneRuntime(
             refuse(
               `session ${id} is running turn ${record.turn.n}; archive it with force to stop the turn`,
             );
-          // Only the turn's own CLI: a pid in a record may be another process by now.
-          if (commandOf(record.turn.pid).includes(record.provider.sessionId))
-            signalTurn(record.turn.pid, 'SIGTERM');
         }
+        // The supervisor stops a running turn of an archived session, so the
+        // turn's CLI is checked and its tools tracked in one place.
         const at = now().toISOString();
         sessions.update(id, (current) => ({
           ...current,
           status: 'archived',
           archivedAt: at,
-          ...(current.turn
-            ? {
-                turn: {
-                  ...current.turn,
-                  stopping: { at, why: 'archived' as const },
-                },
-              }
-            : {}),
         }));
         sessions.log(
           id,
@@ -353,14 +342,7 @@ export function createStandaloneRuntime(
         return workspaces.list().map(workspaces.view);
       },
       archive(id: string) {
-        const user = sessions.ids().find((other) => {
-          try {
-            const record = sessions.read(other);
-            return record.status !== 'archived' && record.workspaceId === id;
-          } catch {
-            return false;
-          }
-        });
+        const user = sessionsIn(sessions, workspaces.read(id))[0]?.id;
         if (user)
           refuse(
             `workspace ${id} is used by session ${user}; archive the session instead`,

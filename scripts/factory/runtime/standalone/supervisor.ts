@@ -21,7 +21,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { takeLock } from '../../lock.ts';
+import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import { claudeAdapter, type ProviderAdapter } from './claude.ts';
@@ -127,15 +127,18 @@ export function descendants(pid: number): number[] {
  * CLI, since a CLI may run its tools in groups of their own (Claude Code does).
  * Call it only for a CLI just checked to be the turn's own.
  */
-export function signalTurn(pid: number, signal: NodeJS.Signals): void {
+export function signalTurn(pid: number, signal: NodeJS.Signals): number[] {
   const below = descendants(pid);
   signalGroup(pid, signal);
+  const reached: number[] = [];
   for (const child of below)
     try {
       process.kill(child, signal);
+      reached.push(child);
     } catch {
       // Gone already, or no longer ours to signal.
     }
+  return reached;
 }
 
 function exists(pid: number): boolean {
@@ -185,6 +188,14 @@ export class Supervisor {
    * may belong to another process by now.
    */
   private readonly seen = new Set<number>();
+  /**
+   * Processes below a stopped turn's CLI that SIGTERM reached, each with its
+   * start time: a tool may ignore SIGTERM after its CLI has exited and been
+   * reparented, where `descendants` no longer finds it, so it gets SIGKILL
+   * at the end of the grace period whatever its CLI did.
+   */
+  private readonly stopping: { pid: number; start: string; killAt: number }[] =
+    [];
   /** The turn pids already sent SIGKILL, so it is sent and logged once. */
   private readonly killed = new Set<number>();
   /** The roles file's last error, so it is said once. */
@@ -214,6 +225,7 @@ export class Supervisor {
 
   /** One pass over every session: end, stop and start turns as their state says. */
   tick(): void {
+    this.killLeftovers();
     let roles: RolesFile | Error;
     try {
       roles = readRolesFile(this.home);
@@ -242,11 +254,22 @@ export class Supervisor {
     }
     this.rolesError = undefined;
     let running = [...records.values()].filter((record) => record.turn).length;
+    // Free slots go to the sessions whose oldest waiting message is oldest
+    // (inbox file names start with their time), so none waits behind the rest.
+    const waiting: { record: SessionRecord; first: string }[] = [];
     for (const record of records.values()) {
       if (record.turn || record.held || record.status === 'archived') continue;
+      try {
+        const first = this.store.inbox(record.id)[0];
+        if (first) waiting.push({ record, first: first.file });
+      } catch (error) {
+        this.say(`session ${record.id}: ${(error as Error).message}`);
+      }
+    }
+    waiting.sort((a, b) => a.first.localeCompare(b.first));
+    for (const { record } of waiting) {
       if (running >= roles.maxTurns) break;
       try {
-        if (!this.store.inbox(record.id).length) continue;
         if (this.startTurn(record, roles)) running++;
       } catch (error) {
         this.say(`session ${record.id}: ${(error as Error).message}`);
@@ -295,6 +318,22 @@ export class Supervisor {
     }
   }
 
+  /** SIGKILL what SIGTERM reached below a stopped CLI and still runs past the grace period. */
+  private killLeftovers(): void {
+    const now = this.now().getTime();
+    for (const entry of [...this.stopping]) {
+      if (now < entry.killAt) continue;
+      this.stopping.splice(this.stopping.indexOf(entry), 1);
+      // The same process: a pid reused since has another start time.
+      if (!entry.start || processStart(entry.pid) !== entry.start) continue;
+      try {
+        process.kill(entry.pid, 'SIGKILL');
+      } catch {
+        // Gone already.
+      }
+    }
+  }
+
   /** Whether the turn's CLI still runs: its pid is alive and is still that CLI. */
   private leaderAlive(record: SessionRecord, turn: ActiveTurn): boolean {
     if (!exists(turn.pid)) return false;
@@ -306,7 +345,9 @@ export class Supervisor {
     why: NonNullable<ActiveTurn['stopping']>['why'],
   ): SessionRecord {
     const turn = record.turn!;
-    signalTurn(turn.pid, 'SIGTERM');
+    const killAt = this.now().getTime() + this.stopGraceMs;
+    for (const pid of signalTurn(turn.pid, 'SIGTERM'))
+      this.stopping.push({ pid, start: processStart(pid), killAt });
     this.store.log(
       record.id,
       `turn ${turn.n}: ${why}, SIGTERM to its process group and the processes below it`,
@@ -391,7 +432,7 @@ export class Supervisor {
         `the CLI reported an error (${result?.subtype ?? 'no detail'})`;
     else if (outcome === 'timed-out')
       error = `turn ${turn.n} passed its time limit (deadline ${turn.deadline})`;
-    else if (outcome === 'lost') {
+    else if (outcome === 'lost' && record.status !== 'archived') {
       const messages = this.store.turnMessages(record.id, turn.n);
       const again = messages.filter(
         (message) => (message.redelivered ?? 0) < 1,
@@ -526,9 +567,7 @@ export class Supervisor {
       );
     }
     this.seen.add(pid);
-    for (const message of messages)
-      this.store.log(record.id, `${message.behavior}: ${message.text}`);
-    this.store.log(record.id, `turn ${n} started (pid ${pid})`);
+    // The record names the turn first, so nothing after this can leave a CLI no record tracks.
     this.store.update(record.id, (current) => ({
       ...current,
       turns: n,
@@ -544,6 +583,9 @@ export class Supervisor {
       },
       lastActivityAt: startedAt.toISOString(),
     }));
+    for (const message of messages)
+      this.store.log(record.id, `${message.behavior}: ${message.text}`);
+    this.store.log(record.id, `turn ${n} started (pid ${pid})`);
     return true;
   }
 }
