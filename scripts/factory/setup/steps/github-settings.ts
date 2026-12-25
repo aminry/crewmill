@@ -18,6 +18,7 @@ import {
 import { loadProjectFile } from '../../project-file.ts';
 import type { Project, ProjectFile } from '../../project-types.ts';
 import type { Runner } from '../../runner.ts';
+import { FORK_APPROVAL } from '../../runner-exposure.ts';
 import {
   checkProjectText,
   isPlainObject,
@@ -142,6 +143,18 @@ export interface GithubSettingsFacts {
     existing: Record<string, string>;
     missing: DesiredVariable[];
     differing: DesiredVariable[];
+    error: string | null;
+  };
+  /**
+   * The approval GitHub asks for before it runs a fork's pull request
+   * workflows. A public repository needs it for every outside contributor, as
+   * the `state` step's runner exposure check requires (runner-exposure.ts).
+   */
+  forkApproval: {
+    /** Whether the repository is public; null when unknown. */
+    public: boolean | null;
+    current: string | null;
+    needsUpdate: boolean;
     error: string | null;
   };
 }
@@ -1068,6 +1081,8 @@ interface RepoMetadata {
   fullName: string;
   defaultBranch: string;
   admin: boolean;
+  /** Whether the repository is public; null when GitHub did not say. */
+  public: boolean | null;
   mergeSettings: MergeMethodSettings;
 }
 
@@ -1094,6 +1109,12 @@ function readRepoMetadata(
       fullName: read.data.full_name,
       defaultBranch: read.data.default_branch,
       admin: permissions?.admin === true,
+      public:
+        read.data.private === false
+          ? true
+          : read.data.private === true
+            ? false
+            : null,
       mergeSettings: {
         allow_squash_merge: read.data.allow_squash_merge === true,
         allow_merge_commit: read.data.allow_merge_commit === true,
@@ -1141,7 +1162,63 @@ function emptyFacts(
       differing: [],
       error: null,
     },
+    forkApproval: {
+      public: null,
+      current: null,
+      needsUpdate: false,
+      error: null,
+    },
     ...overrides,
+  };
+}
+
+/** The fork pull request approval of a public repository: read only when it is public. */
+function inspectForkApproval(
+  run: Runner,
+  repo: string,
+  isPublic: boolean | null,
+): GithubSettingsFacts['forkApproval'] & { line: string } {
+  if (isPublic === false)
+    return {
+      public: false,
+      current: null,
+      needsUpdate: false,
+      error: null,
+      line: 'fork pull request approval: not needed (private repository)',
+    };
+  if (isPublic === null)
+    return {
+      public: null,
+      current: null,
+      needsUpdate: false,
+      error: 'visibility unknown',
+      line: 'fork pull request approval: unreadable (visibility unknown)',
+    };
+  const read = readJson(run, [
+    'api',
+    `repos/${repo}/actions/permissions/fork-pr-contributor-approval`,
+  ]);
+  const policy =
+    read.ok && isPlainObject(read.data) ? read.data.approval_policy : undefined;
+  if (typeof policy !== 'string') {
+    const error = read.ok ? 'unexpected approval response' : read.error;
+    return {
+      public: true,
+      current: null,
+      needsUpdate: false,
+      error,
+      line: `fork pull request approval: unreadable (${error})`,
+    };
+  }
+  const needsUpdate = policy !== FORK_APPROVAL;
+  return {
+    public: true,
+    current: policy,
+    needsUpdate,
+    error: null,
+    line: needsUpdate
+      ? `fork pull request approval: ${policy}, needs update to ${FORK_APPROVAL} (public repository)`
+      : `fork pull request approval: ${FORK_APPROVAL} (ok)`,
   };
 }
 
@@ -1554,8 +1631,16 @@ function inspectGithubSettings(
     lines.push(`repository variables: ${variablesError}`);
   }
 
+  const { line: forkLine, ...forkApproval } = inspectForkApproval(
+    context.run,
+    repo,
+    meta.public,
+  );
+  lines.push(forkLine);
+
   return {
     facts: {
+      forkApproval,
       repo,
       base,
       projectSource,
@@ -1605,7 +1690,7 @@ export function createGithubSettingsStep(
   return {
     id: 'github-settings',
     title:
-      'GitHub labels, merge settings, default branch ruleset and repository variables',
+      "GitHub labels, merge settings, default branch ruleset, repository variables and a public repository's fork pull request approval",
     approval: 'changes GitHub repository settings',
 
     async detect(context) {
@@ -1627,7 +1712,8 @@ export function createGithubSettingsStep(
         facts.ruleset.action === 'unreadable' ||
         facts.ruleset.action === 'conflict' ||
         facts.ruleset.conflicts.length > 0 ||
-        facts.variables.error
+        facts.variables.error ||
+        facts.forkApproval.error
       ) {
         return [];
       }
@@ -1651,6 +1737,17 @@ export function createGithubSettingsStep(
             allow_merge_commit: facts.mergeSettings.desired.allow_merge_commit,
             allow_rebase_merge: facts.mergeSettings.desired.allow_rebase_merge,
           },
+        });
+      }
+
+      // Who GitHub asks before it runs a fork's workflows (a public repository).
+      if (facts.forkApproval.needsUpdate) {
+        changes.push({
+          kind: 'github',
+          summary: `ask before running the workflows of every outside contributor's fork pull request (was ${facts.forkApproval.current})`,
+          method: 'PUT',
+          path: `repos/${repo}/actions/permissions/fork-pr-contributor-approval`,
+          body: { approval_policy: FORK_APPROVAL },
         });
       }
 
@@ -1907,6 +2004,30 @@ export function createGithubSettingsStep(
           ],
         });
       }
+
+      // 5. Fork pull request approval (a public repository)
+      if (facts.forkApproval.error)
+        checks.push({
+          name: 'fork approval',
+          ok: false,
+          lines: [
+            `fork pull request approval: unreadable (${facts.forkApproval.error})`,
+          ],
+          fix: `Check admin access to the Actions settings of ${facts.repo} and run again`,
+        });
+      else if (facts.forkApproval.public)
+        checks.push({
+          name: 'fork approval',
+          ok: !facts.forkApproval.needsUpdate,
+          lines: [
+            `fork pull request approval: ${facts.forkApproval.current}${facts.forkApproval.needsUpdate ? `, expected ${FORK_APPROVAL}` : ''}`,
+          ],
+          ...(facts.forkApproval.needsUpdate
+            ? {
+                fix: 'Run crewmill setup --only github-settings so every outside contributor fork pull request waits for approval',
+              }
+            : {}),
+        });
 
       return checks;
     },

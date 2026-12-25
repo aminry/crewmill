@@ -10,7 +10,7 @@ import {
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { projectFixture, fixtureGit } from './project-fixture.ts';
-import { folder, install } from './product-pin-fixture.ts';
+import { folder, install, stub } from './product-pin-fixture.ts';
 import {
   readInstallations,
   unregisterInstallation,
@@ -536,4 +536,37 @@ test('a name that would make another installation’s command is refused by the 
   expect(result.status).toBe(2);
   expect(result.stderr).toContain('not an installation name');
   expect(existsSync(join(env.HOME, '.local/bin'))).toBe(false);
+});
+
+test('install.sh installs the product packages only for a product with a pnpm lockfile', () => {
+  const { root, bin, env, execute, git } = install();
+  const calls = join(root, 'pnpm.calls');
+  // The fixture's pnpm stand-in, which also writes down each call.
+  stub(
+    bin,
+    'pnpm',
+    `echo "$*" >>${JSON.stringify(calls)}; test "$3" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" "$2/node_modules" 2>/dev/null || true`,
+  );
+  const product = join(root, 'product-source');
+  const productCalls = () =>
+    (existsSync(calls) ? readFileSync(calls, 'utf8') : '')
+      .split('\n')
+      .filter((line) => line.includes(join(env.FACTORY_HOME, 'product')));
+
+  const bare = execute('scripts/factory/install.sh');
+  expect(bare.status, bare.stderr).toBe(0);
+  expect(bare.stdout).toContain(
+    `install.sh: ${join(env.FACTORY_HOME, 'product')} has no pnpm-lock.yaml, so no product packages are installed`,
+  );
+  expect(productCalls()).toEqual([]);
+
+  writeFileSync(join(product, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+  git(product, 'add', 'pnpm-lock.yaml');
+  git(product, 'commit', '-qm', 'lockfile');
+  git(product, 'push', '-q', 'origin', 'HEAD');
+  const locked = execute('scripts/factory/install.sh');
+  expect(locked.status, locked.stderr).toBe(0);
+  expect(productCalls()).toEqual([
+    `--dir ${join(env.FACTORY_HOME, 'product')} install --frozen-lockfile --prefer-offline`,
+  ]);
 });

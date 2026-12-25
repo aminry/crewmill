@@ -60,6 +60,13 @@ export interface Question {
    * kind that names the secret by question ID and is previewed without it.
    */
   secret?: boolean;
+  /**
+   * `false`: an approval asked again on every run. Its answer is taken from
+   * the answers file or the person in this run, and never written to or read
+   * from the setup state, so a yes given once cannot make the change again in
+   * a later run after someone undid it.
+   */
+  remember?: false;
   /** A reason the value is refused, or undefined when it is acceptable. */
   validate?: (value: AnswerValue) => string | undefined;
 }
@@ -164,6 +171,12 @@ export interface SetupContext {
   env: NodeJS.ProcessEnv;
   /** Non-secret answers known so far (CLI arguments, answers file, setup state). */
   answers?: Answers;
+  /**
+   * Set in a run that changes nothing (`crewmill doctor`, `--dry-run`,
+   * `--plan --json`), which reports what is there now: a step does not wait
+   * there for something to finish.
+   */
+  checking?: boolean;
   /** Read-only during detect, plan and verify: a `gh` write is refused. */
   run: Runner;
   /**

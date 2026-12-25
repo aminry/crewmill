@@ -1,10 +1,12 @@
 # Putting a project under the factory
 
-This guide takes a GitHub repository from nothing to a project the factory serves.
+This guide puts a GitHub repository under the factory, for the first project on a Mac or for one more.
 It covers the two places a project can go: into an installation that already runs on this Mac, or into an installation of its own.
-The commands are `crewmill onboard` and `crewmill offboard`.
+The commands are `scripts/setup.sh` and `crewmill setup` for an installation, and `crewmill onboard` and `crewmill offboard` for a project that joins or leaves one.
 
 ## Choose where the project goes
+
+The first project on a Mac takes the default installation: follow [Getting started](../getting-started.md).
 
 Join an installation when the project should share the dashboard, provider accounts and the Mac's session capacity with the projects already there.
 Each project keeps its own desk, home, event log, roster, claims and checkout, and the installation runs the jobs once for each project in its priority order.
@@ -16,11 +18,34 @@ Either way, nothing is deleted when a project leaves: its home and event log sta
 
 ## What you need
 
-- A repository you can read with the GitHub CLI (`gh auth status`), with an initial commit.
-- The factory installed on this Mac, so `crewmill` exists, and for a separate installation a checkout of the factory whose `install.sh` you run (the command finds it).
-- To seat a project's first Lead, use the owner shell and a Paseo session with that project's team label, or let `crewmill --project <id> setup --only lead` start and seat one.
+- A repository you can administer with the GitHub CLI (`gh auth status`), with an initial commit and a CI workflow.
+- A checkout of the factory, whose `scripts/setup.sh` makes an installation; joining one also needs its `crewmill` command.
+- Your own terminal for seating a project's lead: `crewmill setup` and `crewmill seat` refuse to seat one from inside an agent session other than the current lead.
+
+## Give a project an installation of its own
+
+From a checkout of the factory, name the installation and run setup for the repository:
+
+```sh
+FACTORY_INSTALLATION=shop scripts/setup.sh acme/shop
+```
+
+The name is lowercase letters, digits and single hyphens, starting with a letter, 24 characters at most.
+Setup runs as [Getting started](../getting-started.md) describes, for that installation only: its home is `~/.local/share/crewmill-shop`, its commands are `crewmill-shop` and `crewmill-task-shop`, and its launchd jobs are labelled `io.github.crewmill-shop.*`.
+Its `installation` step asks where the project's own checkout goes, which cannot be inside the factory scratch root (`~/.cache/crewmill`) or the installation's home.
+Once it has run, `crewmill-shop setup` runs setup again and `crewmill-shop doctor` checks it.
+
+When the default installation already serves another repository, `scripts/setup.sh` without a name stops at the `installation` step and names both ways on: this one, or joining that installation.
 
 ## Join an installation
+
+Open and merge the repository's onboarding pull request first, as the `project-file` step of setup does for a first project:
+
+```sh
+crewmill setup acme/shop --only project-file
+```
+
+Then join the installation:
 
 ```
 crewmill onboard acme/shop --join default --dry-run     # read the plan first
@@ -47,25 +72,15 @@ The parts run in this order, and a part that is done is left alone, so a command
    `crewmill --project <id> setup --only lead` does both: it initializes a missing seat state, keeps a seated Lead, seats a Lead session that already runs, or starts one through the runtime (`crewmill seat launch lead --model <route>`) and seats it.
    The project's reviewers and builders are seated afterwards, from its own sessions, with `crewmill --project <id> seat assign g5|g6 <session>` and the roster job.
 
+Once the project is registered, apply the repository's labels, ruleset and merge settings and check the rest:
+
+```sh
+crewmill --project shop setup --only github-settings
+crewmill --project shop doctor
+```
+
 Give each project of one installation its own `project.team` in `.factory/project.yml`, or the session cap cannot tell their builders apart; `crewmill project each -- true` says so.
 Set a cap for the new project with `crewmill project cap <id> <n>` when it must not take all the capacity.
-
-## Give a project an installation of its own
-
-```
-crewmill onboard acme/shop --new --name shop --dry-run
-crewmill onboard acme/shop --new --name shop
-crewmill onboard acme/shop --new --name shop --check
-```
-
-The name is lowercase letters, digits and single hyphens, starting with a letter, 24 characters at most.
-The parts are `settings` as above, then:
-
-- `checkout`: a clone of the repository in the factory scratch folder, which the installer uses as the project checkout.
-- `install`: `FACTORY_INSTALLATION=<name> install.sh`, which makes the home, the jobs, `crewmill-<name>` and `crewmill-task-<name>`.
-- `dashboard`: the dashboard installer, with the next free ports from `crewmill installations`.
-
-The separate installation has its own desk: run `crewmill-<name> setup --only lead`, which initializes its seat state and starts and seats its Lead session, or start that session by hand in the Paseo workspace the new `crewmill-<name>` commands use and run `crewmill-<name> seat assign lead <session>` and `crewmill-<name> seat init`.
 
 ## Leave out a part, or check one
 
@@ -87,8 +102,11 @@ Both keep the project's home, log and settings; delete them yourself when you ar
 
 ## When something goes wrong
 
-- A command that stops says which part failed.
-  Fix the cause and run the same command again.
+- A command that stops says which part or step failed and the fix to apply.
+  Fix the cause and run the same command again: setup keeps its answers and resumes, and `scripts/setup.sh` says so while the `crewmill` command does not exist yet.
+- `installation default serves <repo>, not <repo>`: the default installation already serves another repository; join it, or give the project an installation of its own with `FACTORY_INSTALLATION=<name>`.
+- `the checkout cannot be in or above the factory scratch root`: answer the `checkout` question with a folder outside `~/.cache/crewmill` and the installation's home.
+- `installation: not made, since .factory/project.yml is not on <default branch> yet`: merge the onboarding pull request, then run setup again.
 - `cannot read <repo>`: `gh auth status` needs access to that repository.
-- `use the owner shell or current lead session`: seat the project's first Lead from the owner shell, or use `--skip seat` and assign it later.
+- `use the owner shell or current lead session`: run setup, or seat the project's first Lead, from your own terminal rather than an agent session, or use `--skip seat` and assign it later.
 - `no installation named ...`: `crewmill installations` lists the installations of this Mac.
