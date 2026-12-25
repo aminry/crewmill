@@ -5,7 +5,8 @@
 // both refuse a place by these rules. The module reads no product checkout, so
 // `crewmill onboard` can load it for a project that is not set up yet.
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { followed } from './installation-registry.ts';
+import { followed, readInstallations } from './installation-registry.ts';
+import { defaultInstallationHome } from './installations-command.ts';
 
 /** A checkout path as given (`~/` is the user's home) made absolute, or null when it is not absolute. */
 export function checkoutPath(value: unknown, userHome: string): string | null {
@@ -57,6 +58,47 @@ export function refuseCheckout(
   if (path === followed(rules.userHome))
     return 'the checkout cannot be your home folder';
   return undefined;
+}
+
+/**
+ * Every installation home on this Mac: the default installation's and each
+ * registered one's. A registry that cannot be read throws, so a place is never
+ * checked against a list that left one out.
+ */
+export function installationHomes(
+  userHome: string,
+  exists: (path: string) => boolean,
+): string[] {
+  return [
+    defaultInstallationHome({ home: userHome, exists }),
+    ...readInstallations(userHome).installations.map((one) => one.home),
+  ];
+}
+
+/**
+ * The settings that point git at another repository, Git folder or config
+ * than the folder it runs in. `install.sh` finds the program root with
+ * `git -C <checkout> rev-parse --git-common-dir`, which honours them, so they
+ * would make it keep another folder than the one that was checked. Settings
+ * that only reach a remote (GIT_SSH_COMMAND, GIT_ASKPASS) stay.
+ */
+const REPOSITORY_SETTING =
+  /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG|CONFIG_PARAMETERS|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/;
+
+/** The repository settings (REPOSITORY_SETTING) that are set in an environment, sorted. */
+export function repositorySettings(env: NodeJS.ProcessEnv): string[] {
+  return Object.keys(env)
+    .filter((key) => REPOSITORY_SETTING.test(key) && env[key] !== undefined)
+    .sort();
+}
+
+/** An environment without the repository settings, for the installer and the clone. */
+export function withoutRepositorySettings(
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  const next = { ...env };
+  for (const key of repositorySettings(env)) delete next[key];
+  return next;
 }
 
 /** Runs `git` with arguments and returns its exit code and output. */

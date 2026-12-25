@@ -37,8 +37,10 @@ import {
   type CheckoutPlaceRules,
   type GitRead,
   gitReadEnv,
+  installationHomes,
   refuseCheckout,
   refuseProgramRoot,
+  withoutRepositorySettings,
 } from './checkout-place.ts';
 import {
   checkInstallationName,
@@ -510,11 +512,7 @@ function placeRules(home: string, deps: OnboardDeps): CheckoutPlaceRules {
   return {
     userHome: deps.home,
     scratch: deps.scratch,
-    homes: [
-      home,
-      defaultInstallationHome(deps),
-      ...readInstallations(deps.home).installations.map((one) => one.home),
-    ],
+    homes: [home, ...installationHomes(deps.home, deps.exists)],
   };
 }
 
@@ -645,7 +643,9 @@ function newSteps(
         ),
       ),
     );
-  const env = () => scrubbed(deps.env);
+  // The clone and the installers run with no setting that points git at
+  // another repository, so install.sh keeps the checkout that was checked.
+  const env = () => withoutRepositorySettings(scrubbed(deps.env));
   const steps: Step[] = [
     settingsStep(
       repo,

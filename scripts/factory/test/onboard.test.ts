@@ -901,6 +901,64 @@ describe('crewmill onboard --new, where the project’s own checkout goes', () =
     expect(f.calls[0]!.env.FACTORY_PRODUCT_REPO).toBe(checkout);
   });
 
+  test('the clone and the installers run without the settings that point git at another repository', async () => {
+    const home = testTempDir('onboard-installer-env-');
+    const f = fake(home, {
+      GIT_DIR: '/elsewhere/.git',
+      GIT_COMMON_DIR: '/elsewhere/.git',
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'core.worktree',
+      GIT_SSH_COMMAND: 'ssh -i key',
+    });
+    f.state.origin = 'acme/shop';
+    expect(
+      await onboardCommand(
+        [
+          ...NEW,
+          '--checkout',
+          join(home, 'code/shop'),
+          '--yes',
+          '--skip',
+          'settings',
+        ],
+        f.deps,
+      ),
+    ).toBe(0);
+    expect(f.calls.map(({ command }) => command)).toEqual([
+      'gh',
+      'bash',
+      'bash',
+    ]);
+    for (const { env } of f.calls) {
+      for (const key of [
+        'GIT_DIR',
+        'GIT_COMMON_DIR',
+        'GIT_CONFIG_COUNT',
+        'GIT_CONFIG_KEY_0',
+      ])
+        expect(env[key]).toBeUndefined();
+      // What reaches a remote stays, for an SSH origin.
+      expect(env.GIT_SSH_COMMAND).toBe('ssh -i key');
+    }
+  });
+
+  test('what was cloned is checked again by the folder install.sh would keep, just before it runs', async () => {
+    const home = testTempDir('onboard-root-at-install-');
+    const f = fake(home);
+    f.state.origin = 'acme/shop';
+    const checkout = join(home, 'code/shop');
+    // The place is empty at the plan; what is there when the installer would run keeps its Git folder in the scratch root.
+    f.state.commonDirs[checkout] = join(f.deps.scratch, 'shop/.git');
+    expect(
+      await onboardCommand(
+        [...NEW, '--checkout', checkout, '--yes', '--skip', 'settings'],
+        f.deps,
+      ),
+    ).toBe(1);
+    expect(f.err.join('\n')).toContain(`${checkout} is a worktree of`);
+    expect(f.calls.map(({ command }) => command)).toEqual(['gh']);
+  });
+
   test('the checkout is read with none of the caller’s GIT_ settings', async () => {
     const home = testTempDir('onboard-git-env-');
     const f = fake(home, {

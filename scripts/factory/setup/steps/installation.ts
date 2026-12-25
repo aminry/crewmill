@@ -24,9 +24,12 @@ import {
   checkoutPath,
   type GitRead,
   gitReadEnv,
+  installationHomes,
   refuseCheckout as refuseCheckoutPlace,
   refuseProgramRoot,
+  repositorySettings,
 } from '../../checkout-place.ts';
+import { registryFile } from '../../installation-registry.ts';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
@@ -77,6 +80,12 @@ export interface InstallationFacts {
   userHome: string;
   /** The factory scratch root, where the checkout may not go. */
   scratch: string;
+  /** The other installation homes on this Mac (the default's and the registered ones), where it may not go either. */
+  otherHomes: string[];
+  /** Why the installations registry cannot be read, so the other homes are unknown; null when it can. */
+  registryError: string | null;
+  /** The settings in the environment that point git at another repository, which the clone and the installer run without. */
+  gitSettings: string[];
   /** The repository setup works on; null when it cannot be named. */
   repo: string | null;
   defaultBranch: string | null;
@@ -122,7 +131,7 @@ function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
   if (!existsSync(join(path, '.git')))
     return { ...none(path), occupied: existsSync(path) };
   const read = context.run('git', ['-C', path, 'remote', 'get-url', 'origin'], {
-    env: context.env,
+    env: gitReadEnv(context.env),
     timeoutMs: 10_000,
   });
   const origin =
@@ -138,13 +147,22 @@ const same = (a: string | null, b: string | null) =>
 /** Why a path cannot hold the project's checkout, or undefined. */
 const refuseCheckout = (
   value: AnswerValue,
-  facts: Pick<InstallationFacts, 'userHome' | 'scratch' | 'home'>,
-) =>
-  refuseCheckoutPlace(value, {
-    userHome: facts.userHome,
-    scratch: facts.scratch,
-    homes: [facts.home],
-  });
+  facts: Pick<
+    InstallationFacts,
+    'userHome' | 'scratch' | 'home' | 'otherHomes'
+  >,
+) => refuseCheckoutPlace(value, placeRules(facts));
+
+const placeRules = (
+  facts: Pick<
+    InstallationFacts,
+    'userHome' | 'scratch' | 'home' | 'otherHomes'
+  >,
+) => ({
+  userHome: facts.userHome,
+  scratch: facts.scratch,
+  homes: [facts.home, ...facts.otherHomes],
+});
 
 export async function inspectInstallation(
   context: SetupContext,
@@ -196,7 +214,14 @@ export async function inspectInstallation(
     collect.label = agent.label;
     collect.loaded = agent.plistPresent && agent.loaded;
   }
-  const base = { userHome, scratch, home };
+  let otherHomes: string[] = [];
+  let registryError: string | null = null;
+  try {
+    otherHomes = installationHomes(userHome, existsSync);
+  } catch (error) {
+    registryError = (error as Error).message;
+  }
+  const base = { userHome, scratch, home, otherHomes };
   const git: GitRead = (args) =>
     context.run('git', args, {
       env: gitReadEnv(context.env),
@@ -209,12 +234,7 @@ export async function inspectInstallation(
     return facts.present
       ? {
           ...facts,
-          rootRefusal:
-            refuseProgramRoot(path, git, {
-              userHome,
-              scratch,
-              homes: [home],
-            }) ?? null,
+          rootRefusal: refuseProgramRoot(path, git, placeRules(base)) ?? null,
         }
       : facts;
   };
@@ -228,6 +248,9 @@ export async function inspectInstallation(
     home,
     userHome,
     scratch,
+    otherHomes,
+    registryError,
+    gitSettings: repositorySettings(context.env),
     repo,
     defaultBranch: repository?.defaultBranch ?? null,
     projectFile,
@@ -308,6 +331,11 @@ function blocker(
     return {
       line: `installation: not made, since ${facts.projectFileNote}`,
       fix: `merge the onboarding pull request of ${facts.repo} (crewmill setup --only project-file opens it), then run setup again`,
+    };
+  if (facts.registryError)
+    return {
+      line: `installation: the installations of this Mac cannot be read (${facts.registryError}), so the checkout cannot be checked against their homes`,
+      fix: `repair or move away ${registryFile(facts.userHome)}, then run setup again`,
     };
   const checkout = facts.checkout;
   if (checkout?.occupied)
@@ -395,18 +423,42 @@ function planFor(facts: InstallationFacts, answers: Answers): Change[] {
   )
     return [];
   const changes: Change[] = [];
+  // The clone and the installer run without the settings that point git at
+  // another repository, so install.sh keeps the checkout that was checked.
+  const unset = facts.gitSettings.flatMap((key) => ['-u', key]);
   if (!checkout.present)
-    changes.push({
-      kind: 'command',
-      summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
-      command: 'gh',
-      args: ['repo', 'clone', cloneUrl(facts.repo), checkout.path],
-    });
+    changes.push(
+      unset.length
+        ? {
+            kind: 'command',
+            summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
+            command: '/usr/bin/env',
+            args: [
+              ...unset,
+              'gh',
+              'repo',
+              'clone',
+              cloneUrl(facts.repo),
+              checkout.path,
+            ],
+          }
+        : {
+            kind: 'command',
+            summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
+            command: 'gh',
+            args: ['repo', 'clone', cloneUrl(facts.repo), checkout.path],
+          },
+    );
   changes.push({
     kind: 'command',
     summary: `install the factory for ${facts.repo} from ${checkout.path}`,
     command: '/usr/bin/env',
-    args: [`FACTORY_PRODUCT_REPO=${checkout.path}`, 'bash', facts.installer],
+    args: [
+      ...unset,
+      `FACTORY_PRODUCT_REPO=${checkout.path}`,
+      'bash',
+      facts.installer,
+    ],
     detail: installerDetail(facts),
   });
   return changes;
