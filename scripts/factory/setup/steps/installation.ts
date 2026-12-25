@@ -17,9 +17,19 @@
 // half way is finished with `install.sh`, and one that serves another
 // repository stops the step with the two ways on: join it (`crewmill
 // onboard`) or make one of its own (`FACTORY_INSTALLATION`).
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import {
+  checkoutPath,
+  type GitRead,
+  gitReadEnv,
+  installationHomes,
+  refuseCheckout as refuseCheckoutPlace,
+  refuseProgramRoot,
+  repositorySettings,
+} from '../../checkout-place.ts';
+import { registryFile } from '../../installation-registry.ts';
 import { installationName, withName } from '../../installation.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
@@ -55,6 +65,12 @@ export interface CheckoutFacts {
   occupied: boolean;
   /** `owner/name` of its GitHub origin; null when absent or not GitHub. */
   origin: string | null;
+  /**
+   * Why `install.sh` could not keep this checkout: it keeps the folder of its
+   * common Git folder (a linked worktree's main checkout), which the place
+   * rules refuse; null when it can, or when the checkout is not checked.
+   */
+  rootRefusal: string | null;
 }
 
 export interface InstallationFacts {
@@ -64,6 +80,12 @@ export interface InstallationFacts {
   userHome: string;
   /** The factory scratch root, where the checkout may not go. */
   scratch: string;
+  /** The other installation homes on this Mac (the default's and the registered ones), where it may not go either. */
+  otherHomes: string[];
+  /** Why the installations registry cannot be read, so the other homes are unknown; null when it can. */
+  registryError: string | null;
+  /** The settings in the environment that point git at another repository, which the clone and the installer run without. */
+  gitSettings: string[];
   /** The repository setup works on; null when it cannot be named. */
   repo: string | null;
   defaultBranch: string | null;
@@ -102,83 +124,45 @@ const none = (path: string): CheckoutFacts => ({
   present: false,
   occupied: false,
   origin: null,
+  rootRefusal: null,
 });
 
 function checkoutFacts(context: SetupContext, path: string): CheckoutFacts {
   if (!existsSync(join(path, '.git')))
     return { ...none(path), occupied: existsSync(path) };
   const read = context.run('git', ['-C', path, 'remote', 'get-url', 'origin'], {
-    env: context.env,
+    env: gitReadEnv(context.env),
     timeoutMs: 10_000,
   });
   const origin =
     read.code === 0
       ? (GITHUB_ORIGIN.exec(read.stdout.trim())?.[1] ?? null)
       : null;
-  return { path, present: true, occupied: false, origin };
+  return { path, present: true, occupied: false, origin, rootRefusal: null };
 }
 
 const same = (a: string | null, b: string | null) =>
   a !== null && b !== null && a.toLowerCase() === b.toLowerCase();
 
-const inside = (path: string, folder: string) =>
-  path === folder ||
-  path.startsWith(folder.endsWith(sep) ? folder : folder + sep);
-
-/** A `checkout` answer as an absolute path (`~/` is the user's home), or null. */
-export function checkoutPath(
-  value: AnswerValue | undefined,
-  userHome: string,
-): string | null {
-  if (typeof value !== 'string' || value.trim() === '') return null;
-  const text = value.trim();
-  const path =
-    text === '~' || text.startsWith('~/')
-      ? join(userHome, text.slice(1))
-      : text;
-  return isAbsolute(path) ? resolve(path) : null;
-}
-
-/**
- * A path with its links followed: the nearest folder that exists, resolved,
- * and the rest of the path below it, so a link into a refused folder is seen.
- */
-function followed(path: string): string {
-  const rest: string[] = [];
-  let at = path;
-  for (;;) {
-    try {
-      return join(realpathSync(at), ...rest.reverse());
-    } catch {
-      const parent = dirname(at);
-      if (parent === at) return path;
-      rest.push(basename(at));
-      at = parent;
-    }
-  }
-}
-
 /** Why a path cannot hold the project's checkout, or undefined. */
-function refuseCheckout(
+const refuseCheckout = (
   value: AnswerValue,
-  facts: Pick<InstallationFacts, 'userHome' | 'scratch' | 'home'>,
-): string | undefined {
-  const given = checkoutPath(value, facts.userHome);
-  if (given === null) return 'the answer is an absolute path (or one under ~/)';
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(given))
-    return 'the path has a control character';
-  const path = followed(given);
-  const scratch = followed(facts.scratch);
-  if (inside(path, scratch) || inside(scratch, path))
-    return `the checkout cannot be in or above the factory scratch root ${facts.scratch}, whose sweep would refuse it`;
-  const home = facts.home ? followed(facts.home) : '';
-  if (home && (inside(path, home) || inside(home, path)))
-    return `the checkout cannot be in or above the installation home ${facts.home}, whose product checkout each update cleans`;
-  if (path === followed(facts.userHome))
-    return 'the checkout cannot be your home folder';
-  return undefined;
-}
+  facts: Pick<
+    InstallationFacts,
+    'userHome' | 'scratch' | 'home' | 'otherHomes'
+  >,
+) => refuseCheckoutPlace(value, placeRules(facts));
+
+const placeRules = (
+  facts: Pick<
+    InstallationFacts,
+    'userHome' | 'scratch' | 'home' | 'otherHomes'
+  >,
+) => ({
+  userHome: facts.userHome,
+  scratch: facts.scratch,
+  homes: [facts.home, ...facts.otherHomes],
+});
 
 export async function inspectInstallation(
   context: SetupContext,
@@ -230,7 +214,30 @@ export async function inspectInstallation(
     collect.label = agent.label;
     collect.loaded = agent.plistPresent && agent.loaded;
   }
-  const base = { userHome, scratch, home };
+  let otherHomes: string[] = [];
+  let registryError: string | null = null;
+  try {
+    otherHomes = installationHomes(userHome, existsSync);
+  } catch (error) {
+    registryError = (error as Error).message;
+  }
+  const base = { userHome, scratch, home, otherHomes };
+  const git: GitRead = (args) =>
+    context.run('git', args, {
+      env: gitReadEnv(context.env),
+      timeoutMs: 10_000,
+    });
+  // A checkout that is there is also held to the place rules by the folder
+  // install.sh would keep for it.
+  const placed = (path: string): CheckoutFacts => {
+    const facts = checkoutFacts(context, path);
+    return facts.present
+      ? {
+          ...facts,
+          rootRefusal: refuseProgramRoot(path, git, placeRules(base)) ?? null,
+        }
+      : facts;
+  };
   const answered = checkoutPath(context.answers?.[CHECKOUT_QUESTION], userHome);
   const needsCheckout = repo !== null && !product.present;
   const suggestedPath = repo
@@ -241,6 +248,9 @@ export async function inspectInstallation(
     home,
     userHome,
     scratch,
+    otherHomes,
+    registryError,
+    gitSettings: repositorySettings(context.env),
     repo,
     defaultBranch: repository?.defaultBranch ?? null,
     projectFile,
@@ -249,15 +259,12 @@ export async function inspectInstallation(
     product,
     command: { path: command, present: existsSync(command) },
     collect,
-    suggested:
-      needsCheckout && suggestedPath
-        ? checkoutFacts(context, suggestedPath)
-        : null,
+    suggested: needsCheckout && suggestedPath ? placed(suggestedPath) : null,
     checkout:
       needsCheckout &&
       answered !== null &&
       refuseCheckout(answered, base) === undefined
-        ? checkoutFacts(context, answered)
+        ? placed(answered)
         : null,
     installer: join(scripts, 'install.sh'),
   };
@@ -325,11 +332,21 @@ function blocker(
       line: `installation: not made, since ${facts.projectFileNote}`,
       fix: `merge the onboarding pull request of ${facts.repo} (crewmill setup --only project-file opens it), then run setup again`,
     };
+  if (facts.registryError)
+    return {
+      line: `installation: the installations of this Mac cannot be read (${facts.registryError}), so the checkout cannot be checked against their homes`,
+      fix: `repair or move away ${registryFile(facts.userHome)}, then run setup again`,
+    };
   const checkout = facts.checkout;
   if (checkout?.occupied)
     return {
       line: `${checkout.path} is taken by something that is not a Git checkout`,
       fix: `answer ${CHECKOUT_QUESTION} with another folder, or move ${checkout.path} away, then run setup again`,
+    };
+  if (checkout?.rootRefusal)
+    return {
+      line: checkout.rootRefusal,
+      fix: `answer ${CHECKOUT_QUESTION} with a checkout of its own (a clone, not a worktree of one elsewhere), then run setup again`,
     };
   if (checkout?.present && !same(checkout.origin, facts.repo))
     return {
@@ -347,6 +364,7 @@ function questionsFor(facts: InstallationFacts): Question[] {
     suggested &&
     refuseCheckout(suggested.path, facts) === undefined &&
     !suggested.occupied &&
+    !suggested.rootRefusal &&
     (!suggested.present || same(suggested.origin, facts.repo))
       ? suggested
       : null;
@@ -405,18 +423,42 @@ function planFor(facts: InstallationFacts, answers: Answers): Change[] {
   )
     return [];
   const changes: Change[] = [];
+  // The clone and the installer run without the settings that point git at
+  // another repository, so install.sh keeps the checkout that was checked.
+  const unset = facts.gitSettings.flatMap((key) => ['-u', key]);
   if (!checkout.present)
-    changes.push({
-      kind: 'command',
-      summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
-      command: 'gh',
-      args: ['repo', 'clone', cloneUrl(facts.repo), checkout.path],
-    });
+    changes.push(
+      unset.length
+        ? {
+            kind: 'command',
+            summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
+            command: '/usr/bin/env',
+            args: [
+              ...unset,
+              'gh',
+              'repo',
+              'clone',
+              cloneUrl(facts.repo),
+              checkout.path,
+            ],
+          }
+        : {
+            kind: 'command',
+            summary: `clone ${facts.repo}: the project's own checkout, which the factory keeps`,
+            command: 'gh',
+            args: ['repo', 'clone', cloneUrl(facts.repo), checkout.path],
+          },
+    );
   changes.push({
     kind: 'command',
     summary: `install the factory for ${facts.repo} from ${checkout.path}`,
     command: '/usr/bin/env',
-    args: [`FACTORY_PRODUCT_REPO=${checkout.path}`, 'bash', facts.installer],
+    args: [
+      ...unset,
+      `FACTORY_PRODUCT_REPO=${checkout.path}`,
+      'bash',
+      facts.installer,
+    ],
     detail: installerDetail(facts),
   });
   return changes;

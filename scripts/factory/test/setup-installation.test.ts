@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PRODUCT } from '../project.ts';
@@ -12,9 +12,13 @@ import {
   type SetupOptions,
 } from '../setup/engine.ts';
 import { loadSetupState, setupStatePath } from '../setup/state-file.ts';
+import { checkoutPath } from '../checkout-place.ts';
+import {
+  registerInstallation,
+  registryFile,
+} from '../installation-registry.ts';
 import {
   CHECKOUT_QUESTION,
-  checkoutPath,
   createInstallationStep,
 } from '../setup/steps/installation.ts';
 import {
@@ -163,6 +167,11 @@ function world(
         : { code: 113, stdout: '', stderr: 'not loaded' };
     if (command === 'bash' && args[0]?.endsWith('/install.sh'))
       return install(undefined);
+    // `/usr/bin/env -u <setting>... gh ...` clones as `gh` does.
+    const unset = (rest: string[]): string[] =>
+      rest[0] === '-u' ? unset(rest.slice(2)) : rest;
+    if (command === '/usr/bin/env' && unset(args)[0] === 'gh')
+      return gh(unset(args).slice(1));
     if (command === '/usr/bin/env' && args.includes('bash')) {
       const productRepo = args
         .find((arg) => arg.startsWith('FACTORY_PRODUCT_REPO='))
@@ -396,6 +405,122 @@ describe('installation setup step', () => {
       ),
     );
     expect(commands(w)).toEqual([]);
+  });
+
+  test('a worktree whose main checkout is in the scratch root stops the step, since install.sh would keep that one', async () => {
+    const w = world();
+    const main = join(w.scratch, 'onboard', 'widgets');
+    projectFixture(main);
+    fixtureGit(
+      main,
+      'remote',
+      'add',
+      'origin',
+      `https://github.com/${REPO}.git`,
+    );
+    const worktree = join(w.beside, 'widgets-wt');
+    fixtureGit(main, 'worktree', 'add', '-q', '--detach', worktree);
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          answers: { repo: REPO, [CHECKOUT_QUESTION]: worktree },
+        }),
+      ),
+    ).toBe(1);
+    const output = w.out.join('\n');
+    expect(output).toContain(`${worktree} is a worktree of`);
+    expect(output).toContain('factory scratch root');
+    expect(commands(w)).toEqual([]);
+  });
+
+  test('a checkout in another installation’s home, or a worktree of one there, stops the step', async () => {
+    const w = world();
+    const other = join(w.root, 'other-home');
+    mkdirSync(other, { recursive: true });
+    registerInstallation('other', other, w.userHome);
+    const main = join(other, 'widgets');
+    projectFixture(main);
+    fixtureGit(
+      main,
+      'remote',
+      'add',
+      'origin',
+      `https://github.com/${REPO}.git`,
+    );
+    const worktree = join(w.beside, 'widgets-wt');
+    fixtureGit(main, 'worktree', 'add', '-q', '--detach', worktree);
+    for (const answer of [join(other, 'fresh'), worktree]) {
+      w.out.length = 0;
+      expect(
+        await runSetup(
+          w.deps,
+          setupOptions({
+            answers: { repo: REPO, [CHECKOUT_QUESTION]: answer },
+          }),
+        ),
+      ).not.toBe(0);
+      expect(w.out.join('\n')).toContain(`installation home ${other}`);
+    }
+    expect(commands(w)).toEqual([]);
+  });
+
+  test('an installations registry that cannot be read stops the step before anything is made', async () => {
+    const w = world();
+    mkdirSync(dirname(registryFile(w.userHome)), { recursive: true });
+    writeFileSync(registryFile(w.userHome), '{ not json');
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          answers: {
+            repo: REPO,
+            [CHECKOUT_QUESTION]: join(w.beside, 'widgets'),
+          },
+        }),
+      ),
+    ).toBe(1);
+    expect(w.out.join('\n')).toContain(
+      'the installations of this Mac cannot be read',
+    );
+    expect(commands(w)).toEqual([]);
+  });
+
+  test('the clone and the installer run without the settings that point git at another repository', async () => {
+    const w = world();
+    Object.assign(w.deps.env, {
+      GIT_DIR: join(w.scratch, 'other/.git'),
+      GIT_CONFIG_COUNT: '1',
+      GIT_SSH_COMMAND: 'ssh -i key',
+    });
+    const checkout = join(w.beside, 'widgets');
+    expect(
+      await runSetup(
+        w.deps,
+        setupOptions({
+          answers: { repo: REPO, [CHECKOUT_QUESTION]: checkout },
+        }),
+      ),
+    ).toBe(0);
+    const unset = ['-u', 'GIT_CONFIG_COUNT', '-u', 'GIT_DIR'];
+    expect(commands(w)).toEqual([
+      [
+        '/usr/bin/env',
+        ...unset,
+        'gh',
+        'repo',
+        'clone',
+        `https://github.com/${REPO}.git`,
+        checkout,
+      ],
+      [
+        '/usr/bin/env',
+        ...unset,
+        `FACTORY_PRODUCT_REPO=${checkout}`,
+        'bash',
+        join(SCRIPTS_DIR, 'install.sh'),
+      ],
+    ]);
   });
 
   test('until the project file is on the default branch it asks nothing, runs nothing and names the pull request to merge', async () => {
