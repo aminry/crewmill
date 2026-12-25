@@ -2,17 +2,18 @@
 
 A project tells the factory how it wants to be run in one file on its default branch, `.factory/project.yml`.
 This guide walks through what the file declares, the hooks the factory runs, and the checks the project publishes.
-The authoritative list of every field, with what the factory does when one is absent, is [`project.schema.json`](../../scripts/factory/project.schema.json), and [the example project](../../scripts/factory/example-project/.factory/project.yml) carries a complete file.
+The authoritative list of every field is [`project.schema.json`](../../scripts/factory/project.schema.json), [Project file defaults](../reference/project-file-defaults.md) lists what each field the file leaves out defaults to, and [the example project](../../scripts/factory/example-project/.factory/project.yml) carries a complete file.
 
 The project owns one file on its default branch, `.factory/project.yml`, in the format of [`scripts/factory/project.schema.json`](../../scripts/factory/project.schema.json).
 The factory resolves the project checkout's `origin/HEAD`, reads the file from that commit and validates it with the same schema on every start.
-Anything missing or invalid stops the project's commands rather than guessing.
+A field the file leaves out takes its documented default, and a part that serves only some products defaults to none, so a project states only what is its own.
+A missing required field or an invalid one stops the project's commands rather than guessing.
 A field the installed factory version does not know is left out with one warning line per job tick, since the project's default branch can carry a field before the installation runs the version that adds it; checking the file with `project-cli.ts validate` or `crewmill init` rejects one ([landing a new project field](../../docs/notes/maintenance.md#land-a-new-project-field-in-two-steps)).
 
 The file declares:
 
 - **Repository and workflows**: the repository, base branch, labels, the CI workflows, the review-gates check name and the app that publishes it, and the merge queue bot.
-- **Builder seats**: one entry per builder role, with its roster row, key and issue label.
+- **Builder seats**: one entry per builder role, with its number of seats (`slots`), and optionally its roster row, key and issue label, which default from the role.
   A new builder is one entry.
 - **Reviews**: how G5 and G6 verdict comments look, which paths are exempt from G6 (docs, tests, report-only code) and which Markdown files a script reads and so needs G6.
 - **Task rules**: the title prefix, the rules file and area-note index each builder prompt points at, the cap on sessions, wave order, an optional list of waves that can start new sessions, capabilities and the optional verification issue.
@@ -22,7 +23,9 @@ The file declares:
   The factory's code names no job or step of a project's CI; each field is optional, and its description in the schema says what the factory does without it.
 - **Operations hooks**: the project's own commands, below.
 
-Projects without deployments can omit `product.health`, `product.databases`, `product.workflows.staging`, `product.workflows.productionSmoke` and `resetRecipes`.
+Only `version`, `product.repo`, `product.base`, `product.queueChecks` and `builderSeats` are required.
+A project without a runner fleet, deployments, staging resets or a train log leaves out `runner`, `product.health`, `product.databases`, `product.workflows.staging`, `product.workflows.productionSmoke`, `product.workerPackage`, `product.trainLogIssue` and `resetRecipes`, and those parts stay off.
+`preset` (`solo`, `team` or `custom`) picks the review policy a project takes when it sets none ([Presets](../reference/project-file-defaults.md#presets)).
 Declare the health endpoints and deployment workflows the dashboard should check.
 
 ## Project-declared hooks
@@ -122,12 +125,14 @@ A project `acme/shop` with builders `backend` and `frontend` would carry, on its
 
 ```yaml
 version: 1
+preset: team
 product:
   repo: acme/shop
   base: main
+  queueChecks: [CI result]
 builderSeats:
-  - { role: backend, row: Backend, key: backend, label: backend }
-  - { role: frontend, row: Frontend, key: frontend, label: frontend }
+  - { role: backend, slots: 2 }
+  - { role: frontend, slots: 2 }
 ops:
   scheduled:
     - id: landings
@@ -142,4 +147,4 @@ ops:
     release: scripts/ops/release.sh
 ```
 
-The listing is abridged: the schema lists every required field, and the onboarding pull request ([Getting started](../getting-started.md)) adds a complete file.
+Every section it leaves out takes its default ([Project file defaults](../reference/project-file-defaults.md)), and its four seats are `backend-a`, `backend-b`, `frontend-a` and `frontend-b`.

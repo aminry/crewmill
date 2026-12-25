@@ -387,8 +387,9 @@ test.each([
   ],
   [
     'missing property',
-    (yaml: string) => yaml.replace(/^ {2}maxBuilderSessions: .*$/m, ''),
-    'project.task.maxBuilderSessions is required',
+    // The checks a landing needs have no default (project-defaults.ts).
+    (yaml: string) => yaml.replace(/^ {2}queueChecks:\n(?: {4}- .*\n)+/m, ''),
+    'project.product.queueChecks is required',
   ],
   [
     'wrong type',

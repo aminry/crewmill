@@ -1,4 +1,5 @@
 import type { ModelRoute } from './model-routes.ts';
+import type { Preset } from './project-defaults.ts';
 
 /** One builder role. */
 export interface BuilderSeat {
@@ -308,8 +309,14 @@ export interface RoutingSettings {
   builderLastResort: readonly string[];
 }
 
+/**
+ * A project's settings with every default filled in (project-defaults.ts):
+ * what the factory reads, whatever the file left out.
+ */
 export interface ProjectFile {
   version: 1;
+  /** How the project is run; it picks the default review policy. Absent: `custom`. */
+  preset?: Preset;
   queueGate?: {
     waitLimitMinutes?: number;
     maxCapacityWaitMinutes?: number;
@@ -334,7 +341,8 @@ export interface ProjectFile {
     programDir: string;
     checkoutFromProgram: string;
     plansDir: string;
-    inputScript: string;
+    /** The project's input command; absent: none, so no plans and no staging budget. */
+    inputScript?: string;
     teamDoc: string;
     ledger: string;
     releaseLog: string;
@@ -344,7 +352,8 @@ export interface ProjectFile {
       production?: string;
       staging?: string;
     };
-    workerPackage: string;
+    /** The package the staging reset deploys; absent: no staging reset. */
+    workerPackage?: string;
     databases?: {
       production: string;
       search: string;
@@ -416,7 +425,8 @@ export interface ProjectFile {
       variable: string;
       value: string;
     };
-    trainLogIssue: number;
+    /** The issue a Mergify landing logs to; absent: none. */
+    trainLogIssue?: number;
   };
   builderSeats: BuilderSeat[];
   project: {
@@ -453,7 +463,8 @@ export interface ProjectFile {
   factoryJobPrefix: string;
   retiredJobs: string[];
   dashboardName: string;
-  runner: {
+  /** The project's self-hosted CI fleet; absent: none. */
+  runner?: {
     project: string;
     bakeProject: string;
     userdataContext: string;

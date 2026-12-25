@@ -29,6 +29,7 @@ import {
   pathsWithName,
 } from './installation.ts';
 import { loadProjectSnapshot } from './project-file.ts';
+import { NO_RUNNER_FLEET } from './project-defaults.ts';
 export { GITHUB_ACTIONS_APP_ID } from './project-file.ts';
 import { deriveProjectRoles, withSecondSeats } from './project-roles.ts';
 import { compiledReviewPolicy } from './review-policy.ts';
@@ -183,8 +184,14 @@ export const escapeRegExp = (text: string) =>
 // operating settings both leave out is derived (local-settings.ts): the memory
 // folder from the checkout, and an empty Paseo project ID or worktree folder,
 // which the commands that need one resolve from Paseo's own listing.
+// A product-only part the file leaves out is none (project-defaults.ts), read
+// here as an empty value so the exported types stay those of a file that
+// states it: no input command, no reset worker package, no train log issue.
 export const PRODUCT = {
   ...config.product,
+  inputScript: config.product.inputScript ?? '',
+  workerPackage: config.product.workerPackage ?? '',
+  trainLogIssue: config.product.trainLogIssue ?? 0,
   paseoProjectId: config.product.paseoProjectId ?? '',
   paseoWorktrees: config.product.paseoWorktrees ?? '',
   memoryDir:
@@ -388,7 +395,8 @@ export function installationJobPrefix(root: string): string | undefined {
 // The retired agents are the default installation's; a named one never had them.
 export const RETIRED_JOBS = installation ? [] : config.retiredJobs;
 export const DASHBOARD_NAME = config.dashboardName;
-export const RUNNER_CONFIG = config.runner;
+/** The project's runner fleet: no hosts, pool or label when it has none. */
+export const RUNNER_CONFIG = config.runner ?? NO_RUNNER_FLEET;
 export const G6_APPROVAL = config.review.g6Approval;
 export const REVIEW_SESSION_LIMITS = reviewSessionSettings(config.review);
 export const reviewSessionLimit = (reviewer: 'g5' | 'g6') =>
