@@ -14,6 +14,7 @@ import {
 import type { FactoryState, SubjectState } from './fold.ts';
 import { blockFacts, refsOf } from './collectors/github.ts';
 import type { Paths } from './log.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { readRosterWithTasks } from './product.ts';
 import { readOwnerMarkers, withOwnerMarkers } from './pr-owner-markers.ts';
 import {
@@ -303,7 +304,7 @@ export function adoptPull(deps: Deps): number {
     typeof pull.head.ref === 'string' &&
     (deps.factory
       ? pull.base?.ref === FACTORY.base
-      : !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix));
+      : !productQueueEngine().isDraft({ branch: pull.head.ref }));
 
   let message = '';
   /**

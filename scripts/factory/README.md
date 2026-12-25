@@ -248,8 +248,8 @@ So a push's cheap run, whose gate passed with the heavy jobs skipped, sends no g
 A cheap run's red still sends its red notice at once, and the watch reads such a run's jobs once per head and attempt (`unrequested` in `pr-check-notices.json`).
 With `kind: dispatch` naming `draft-checks.yml`, the head's dispatch runs of that workflow count beside its pull request runs.
 Requested checks that only another workflow runs leave the `draft-checks.yml` notice as before.
-When exactly one job of a product draft attempt stopped at the draft-slot guard, the watcher retries it once per head after verifying the PR still uses the base workflow.
-The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft unit tests` or `Draft inputs`.
+When exactly one job of a product draft attempt stopped at a slot guard (`Require a draft slot` or `Require a secret slot`), the watcher retries it once per head after verifying the PR still uses the base workflow.
+The other failures it allows only followed the refused job: `Pre-queue checks` stopped only at `Require the checks of this run`, and `Draft criterion coverage` stopped only at `Check acceptance criteria` after a refused `Draft criterion preflight`, `Draft unit tests` or `Draft inputs`.
 After a refused `Draft inputs`, it also allows `Draft checks` and `Draft bundles` stopped only at `Download the draft inputs`, and `Draft unit tests` stopped at `Download the draft inputs` (with or without `Test the changes and the linked criteria`, which fails reading the missing inputs).
 A job of a called workflow is never taken for a refusal, since the base-workflow check does not cover its code.
 An ordinary failure, a refused retry or a failed second attempt reaches the builder in a red notice.
@@ -743,7 +743,17 @@ It checks at most 5 pull requests a tick, never-checked and longest-unchecked fi
 
 A criterion is named by a `Refs <TASK>.<ACn>` line of a landed pull request, read with the parser of the landing run's `criterion-coverage` check, or by the `pr:check` block older pull requests carry.
 A bare `Refs <TASK>` and a `no-task` pull request name none.
+A pull request with the project's `noTask` label (`no-task` by default) keeps its task references while open so ownership reads work as usual, and never completes a plan task or proves any criterion once landed; the `github` collector writes the landing's `labels` as it leaves or is backfilled so a label change right before merge is kept.
 A task is `done` once its landed pull requests name all its criteria between them.
+
+Correcting a task already marked done only by such a landing: if the landed pull request's record in `events.jsonl` already carries the `noTask` label, folding with the fix leaves the task open and its issue claimable with no log edit.
+Otherwise (for example, `no-task` was added just before merge on an older release, or a landing that covered only part of a task needs to link only the criteria it covered), append one `collector:github` `set` event for `pr:<N>` to `events.jsonl` under `events.lock` (never rewrite the log):
+
+- To keep the landing from completing the task at all, set `fields.labels` to include the project's `noTask` label (preserving its other labels) or drop `task:<ID>` from `fields.refs`, for example `{"v":1,"ts":"<UTC>","by":"collector:github","op":"set","subject":"pr:<N>","fields":{"labels":["no-task"]}}`.
+- To credit only the criteria it actually covered, set `fields.linkCriteria` to only those criterion IDs and omit the `noTask` label from `fields.labels` (and remove that label on GitHub if the landing is still eligible for `github` backfill so a later backfill does not overwrite `linkCriteria`).
+- If `task:<ID>` itself was already set to `state: "done"`, reopen its issue on GitHub (which `history` clears on its next pass) or append a `collector:plan` `set` event with `"state":"next","fields":{"done_at":null,"pr":null,"proved_by":null}` for `task:<ID>`.
+
+The next fold (or `crewmill status`) then shows the task open and its issue claimable again.
 
 `tick.sh` runs `close-tasks --write` after each collect; without `--write` it only prints what it would do.
 It closes the open `type:task` issue of a `done` task, with a fixed comment, only when the criteria are proven as above and the newest green scheduled `CI` run of main, with its visual, accessibility, Lighthouse and full-run coverage jobs passed, holds the landing that completed them.
@@ -1680,6 +1690,7 @@ A session left behind (above) is resumed the same way while the pull request it 
 Its prompt says the session closed without its claim rather than that it reached the eight-hour limit, and it names the factory pull request as `<factory repository>#<n>` with `crewmill-task adopt factory-pr:<n>`.
 Until it is resumed, its issue is no slot's ordinary candidate, so no other slot starts it fresh even when its pull request is the factory's, which the collected state does not show.
 Its stop is dropped, with a `recycle.log` line and no notice, once its pull request closes or another session adopts it, once the lead clears an uncleared pull request's owner marker after the desk was told, or on the tick after the desk is told when recycle had already cleared a first stop's markers (`clearedAt`) and same-slot resume did not start (the issue is then any seat's, as one whose pull request no session owns); while a held or non-adoptable pull request waits or the open pull requests cannot be read, nothing is decided and the desk is not paged.
+When clearing an archived builder's owner markers fails transiently on GitHub (an unreadable open pull request list, a failed fresh GET, or an unconfirmed PATCH), recycle persists a pending clear record in `pending-owner-clears.json` and retries it on later ticks under the same `recordBatch` lock, hold, and live-owner guards until each pull request is cleared, closed, held, or adopted by another session.
 The recorded pull request is the session's own (its marker named the session before cleanup) and names its issue, by a reference or its `<slot>/issue-N-` branch; with none, no stop is recorded, and with several, the resume adopts one while `recycle.log` names the others and reports whether their owner markers were cleared for adoption.
 On the next tick with the slot empty, the job opens a workspace on the stopped session's own worktree and starts a fresh session of the same slot on the same issue, ahead of the slot's ordinary candidates and without the usual 30-minute gap or second sighting.
 The prompt names the saved copy of the handover in the factory home's `task-handovers/` directory, and tells the session to run `crewmill-task adopt pr:<n>` first, which moves the pull request's owner marker and the issue's claim to it, so review verdicts and queue notices reach it.

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import type { FactoryState } from '../fold.ts';
 import { landedPulls, REVERTS_FILE, UnmatchedRevert } from '../proof.ts';
+import { PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
@@ -306,6 +307,39 @@ describe('reverts of queue and hand landings', () => {
           'Revert "Train 300: #11 (#1660)" (#1901)',
         ),
       ),
+    ).toEqual([12]);
+  });
+
+  test('a landed no-task pull request proves no criteria even if it carries blockCriteria', () => {
+    const facts = {
+      subjects: {
+        'pr:11': {
+          id: '11',
+          kind: 'pr',
+          state: 'landed',
+          title: 'Context change',
+          since: '2026-12-01T00:00:00Z',
+          fields: {
+            labels: [PRODUCT.labels.noTask],
+            blockCriteria: ['2b-E1-01.AC1'],
+            linkCriteria: [],
+          },
+        },
+        'pr:12': {
+          id: '12',
+          kind: 'pr',
+          state: 'landed',
+          title: 'Real work',
+          since: '2026-12-01T00:01:00Z',
+          fields: {
+            labels: [],
+            linkCriteria: ['2b-E1-01.AC2'],
+          },
+        },
+      },
+    } as unknown as FactoryState;
+    expect(
+      standing(facts, main('Context change (#11)', 'Real work (#12)')),
     ).toEqual([12]);
   });
 });

@@ -1,4 +1,5 @@
 import type { FactoryState, SubjectState } from './fold.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { FACTORY, PRODUCT, REVIEW_POLICY } from './project.ts';
 import { pendingFoldIns } from './fold-in-hold.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
@@ -241,7 +242,7 @@ export const handoffBranch = (ref: unknown): ref is string =>
   /^[A-Za-z0-9][\w./-]{0,199}$/.test(ref) &&
   !ref.includes('..') &&
   ref !== PRODUCT.base &&
-  !ref.startsWith(PRODUCT.mergeQueue.branchPrefix);
+  !productQueueEngine().isDraft({ branch: ref });
 
 /** Closed and stopped sessions may be adopted; every other listed status holds ownership. */
 export const sessionGone = (status: string) =>

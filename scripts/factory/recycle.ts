@@ -243,6 +243,7 @@ import {
   retryTaskDesk,
   saveDraftWake,
   saveIdle,
+  sweepPendingOwnerClears,
   taskDependencies,
   taskReviewNotice,
   tellTaskDesk,
@@ -7390,6 +7391,31 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   }
   savePendingWakes();
   const book = readTaskCosts(deps.paths.root, deps.out);
+  if (deps.mode === 'on') {
+    const clearedBySession = sweepPendingOwnerClears(
+      deps,
+      state,
+      new Set(listedById.keys()),
+      unread,
+      readPulls,
+    );
+    if (clearedBySession.size) {
+      let bookUpdated = false;
+      for (const [archivedId, cleared] of clearedBySession) {
+        const stop = book.hardStops?.[archivedId];
+        if (
+          stop?.kind === 'left' &&
+          stop.pull &&
+          !stop.clearedAt &&
+          cleared.has(stop.pull)
+        ) {
+          stop.clearedAt = now.toISOString();
+          bookUpdated = true;
+        }
+      }
+      if (bookUpdated) writeCosts(deps, book, now);
+    }
+  }
   const leftPullOpen = leftPullReader(readPulls);
   const hardStops = stopOverdueTasks(
     deps,

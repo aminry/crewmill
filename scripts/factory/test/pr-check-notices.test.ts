@@ -1095,6 +1095,7 @@ const draftUnitTestsWithoutInputs = ({
 function draftSlotRefusal(
   refused = 'Draft checks',
   preQueue: Job | null = preQueueAfterFailedJob(),
+  slotGuard = 'Require a draft slot',
 ) {
   const fixture_ = fixture();
   const [product, factory] = fixture_.events;
@@ -1107,7 +1108,7 @@ function draftSlotRefusal(
         steps: [
           { name: 'Set up job', conclusion: 'success' },
           { name: 'Set up runner', conclusion: 'success' },
-          { name: 'Require a draft slot', conclusion: 'failure' },
+          { name: slotGuard, conclusion: 'failure' },
           {
             name: 'Read the pull request and its linked issues',
             conclusion: 'skipped',
@@ -1127,6 +1128,40 @@ function draftSlotRefusal(
       completed('Factory contract', 'skipped'),
       ...(preQueue ? [preQueue] : []),
     ];
+  } else if (refused === 'Draft criterion preflight') {
+    product!.jobs = [
+      completed('Draft inputs'),
+      {
+        ...completed('Draft criterion preflight', 'failure'),
+        steps: [
+          { name: 'Set up job', conclusion: 'success' },
+          { name: 'Set up runner', conclusion: 'success' },
+          { name: slotGuard, conclusion: 'failure' },
+          {
+            name: 'Check out the base coverage checker',
+            conclusion: 'skipped',
+          },
+          { name: 'Check criterion links and evidence', conclusion: 'skipped' },
+          { name: 'Complete runner', conclusion: 'success' },
+          { name: 'Complete job', conclusion: 'success' },
+        ],
+      },
+      completed('Draft checks', 'skipped'),
+      completed('Draft ops checkout', 'skipped'),
+      completed('Draft unit tests', 'skipped'),
+      completed('Draft bundles', 'skipped'),
+      completed('Draft heavy plan', 'skipped'),
+      completed('Factory contract', 'skipped'),
+      {
+        ...coverageWithoutReports,
+        steps: coverageWithoutReports.steps?.map((step) =>
+          step.name === 'Download the reports'
+            ? { ...step, conclusion: 'skipped' }
+            : step,
+        ),
+      },
+      ...(preQueue ? [preQueue] : []),
+    ];
   } else {
     product!.jobs = [
       completed('Draft inputs'),
@@ -1134,7 +1169,7 @@ function draftSlotRefusal(
         ...completed(refused, 'failure'),
         steps: [
           { name: 'Set up runner', conclusion: 'success' },
-          { name: 'Require a draft slot', conclusion: 'failure' },
+          { name: slotGuard, conclusion: 'failure' },
           { name: 'Checkout', conclusion: 'skipped' },
         ],
       },
@@ -1593,16 +1628,273 @@ test.each([
   expect(notices[0]?.[1]).toContain('Draft checks red');
 });
 
-test('does not retry a factory contract job with a step named like the draft-slot guard', () => {
+test('does not retry a factory contract job with a step named like a slot guard', () => {
+  for (const guard of ['Require a draft slot', 'Require a secret slot']) {
+    const { retries, notices, tick } = draftSlotRefusal(
+      'Factory contract / Factory contract tests',
+      preQueueAfterFailedJob(),
+      guard,
+    );
+    expect(tick()).toBe(true);
+    expect(retries()).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain(
+      'Factory contract / Factory contract tests',
+    );
+  }
+});
+
+test.each([
+  ['Require a secret slot', preQueueAfterFailedJob(), 'failed'],
+  ['Require a draft slot', preQueueAfterFailedJob(), 'failed'],
+  ['Require a secret slot', preQueueAfterFailedJob(), 'succeeded'],
+  [
+    'Require a secret slot',
+    completed('Pre-queue checks', 'skipped'),
+    'skipped',
+  ],
+  ['Require a secret slot', null, 'failed'],
+] satisfies [string, Job | null, 'failed' | 'succeeded' | 'skipped'][])(
+  'retries a refused Draft criterion preflight (%s) once when coverage %s and Pre-queue checks matches the lane',
+  (guard, preQueue, coverageState) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(
+      'Draft criterion preflight',
+      preQueue,
+      guard,
+    );
+    if (coverageState !== 'failed') {
+      product.jobs = product.jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? completed(
+              'Draft criterion coverage',
+              coverageState === 'succeeded' ? 'success' : 'skipped',
+            )
+          : job,
+      );
+    }
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toEqual([]);
+
+    // A later first attempt for the same head cannot spend another retry.
+    product.runId += 1;
+    expect(tick()).toBe(true);
+    expect(retries()).toHaveLength(1);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain('Draft criterion preflight');
+
+    product.attempt = 2;
+    product.conclusion = 'success';
+    product.jobs = incidents[0]!.jobs;
+    expect(tick()).toBe(true);
+    expect(notices[1]).toEqual(greenMessage(product));
+  },
+);
+
+test('retries a refused Draft inputs at Require a secret slot once', () => {
   const { retries, notices, tick } = draftSlotRefusal(
-    'Factory contract / Factory contract tests',
+    'Draft inputs',
+    preQueueAfterFailedJob(),
+    'Require a secret slot',
   );
+  expect(tick()).toBe(true);
+  expect(retries()).toHaveLength(1);
+  expect(notices).toEqual([]);
+});
+
+test.each([
+  [
+    'genuine missing links or evidence on a secret slot',
+    [
+      { name: 'Set up job', conclusion: 'success' },
+      { name: 'Set up runner', conclusion: 'success' },
+      { name: 'Require a secret slot', conclusion: 'success' },
+      { name: 'Check out the base coverage checker', conclusion: 'success' },
+      { name: 'Check criterion links and evidence', conclusion: 'failure' },
+      { name: 'Complete runner', conclusion: 'success' },
+      { name: 'Complete job', conclusion: 'success' },
+    ],
+  ],
+  [
+    'genuine missing links or evidence on a draft slot',
+    [
+      { name: 'Set up job', conclusion: 'success' },
+      { name: 'Set up runner', conclusion: 'success' },
+      { name: 'Require a draft slot', conclusion: 'success' },
+      { name: 'Check out the base coverage checker', conclusion: 'success' },
+      { name: 'Check criterion links and evidence', conclusion: 'failure' },
+      { name: 'Complete runner', conclusion: 'success' },
+      { name: 'Complete job', conclusion: 'success' },
+    ],
+  ],
+  [
+    'a base checkout failure',
+    [
+      { name: 'Set up job', conclusion: 'success' },
+      { name: 'Set up runner', conclusion: 'success' },
+      { name: 'Require a secret slot', conclusion: 'success' },
+      { name: 'Check out the base coverage checker', conclusion: 'failure' },
+      { name: 'Check criterion links and evidence', conclusion: 'skipped' },
+    ],
+  ],
+  [
+    'both the slot guard and the check failing',
+    [
+      { name: 'Set up job', conclusion: 'success' },
+      { name: 'Set up runner', conclusion: 'success' },
+      { name: 'Require a secret slot', conclusion: 'failure' },
+      { name: 'Check criterion links and evidence', conclusion: 'failure' },
+    ],
+  ],
+  ['no steps recorded', undefined],
+] satisfies [string, Job['steps']][])(
+  'reports red without rerunning when Draft criterion preflight failed with %s',
+  (_, steps) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(
+      'Draft criterion preflight',
+      preQueueAfterFailedJob(),
+      'Require a secret slot',
+    );
+    product.jobs = product.jobs.map((job) =>
+      job.name === 'Draft criterion preflight'
+        ? { ...completed('Draft criterion preflight', 'failure'), steps }
+        : job,
+    );
+    expect(tick()).toBe(true);
+    expect(retries()).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain(
+      'Failed in Draft criterion preflight and Draft criterion coverage and Pre-queue checks.',
+    );
+  },
+);
+
+test.each([
+  [
+    'Draft criterion coverage failed at Check out the base coverage checker',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? {
+              ...completed('Draft criterion coverage', 'failure'),
+              steps: [
+                { name: 'Set up runner', conclusion: 'success' },
+                { name: 'Require a draft slot', conclusion: 'success' },
+                {
+                  name: 'Check out the base coverage checker',
+                  conclusion: 'failure',
+                },
+                { name: 'Check acceptance criteria', conclusion: 'skipped' },
+              ],
+            }
+          : job,
+      ),
+  ],
+  [
+    'Draft criterion coverage has no steps',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? completed('Draft criterion coverage', 'failure')
+          : job,
+      ),
+  ],
+  [
+    'Draft criterion coverage was cancelled',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft criterion coverage'
+          ? { ...coverageWithoutReports, conclusion: 'cancelled' }
+          : job,
+      ),
+  ],
+  [
+    'Pre-queue checks stopped at its visual proof',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Pre-queue checks'
+          ? preQueueAfterFailedJob(
+              'Require visual proof on the pull request head',
+            )
+          : job,
+      ),
+  ],
+  [
+    'Pre-queue checks was refused a draft slot too',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Pre-queue checks'
+          ? {
+              ...completed('Pre-queue checks', 'failure'),
+              steps: [
+                { name: 'Set up runner', conclusion: 'success' },
+                { name: 'Require a draft slot', conclusion: 'failure' },
+                {
+                  name: 'Require the checks of this run',
+                  conclusion: 'skipped',
+                },
+              ],
+            }
+          : job,
+      ),
+  ],
+  [
+    'Draft inputs was refused a secret slot too',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft inputs'
+          ? {
+              ...completed('Draft inputs', 'failure'),
+              steps: [
+                { name: 'Set up runner', conclusion: 'success' },
+                { name: 'Require a secret slot', conclusion: 'failure' },
+              ],
+            }
+          : job,
+      ),
+  ],
+  [
+    'Draft checks also failed instead of skipping',
+    (jobs: Job[]) =>
+      jobs.map((job) =>
+        job.name === 'Draft checks' ? draftChecksWithoutInputs() : job,
+      ),
+  ],
+] satisfies [string, (jobs: Job[]) => Job[]][])(
+  'reports red without rerunning after a refused Draft criterion preflight when %s',
+  (_, mutate) => {
+    const { product, retries, notices, tick } = draftSlotRefusal(
+      'Draft criterion preflight',
+      preQueueAfterFailedJob(),
+      'Require a secret slot',
+    );
+    product.jobs = mutate(product.jobs);
+    expect(tick()).toBe(true);
+    expect(retries()).toEqual([]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain('Draft criterion preflight');
+  },
+);
+
+test('reports red without rerunning when Draft criterion preflight genuinely failed beside a refused Draft inputs', () => {
+  const { product, retries, notices, tick } = draftSlotRefusal(
+    'Draft inputs',
+    preQueueAfterFailedJob(),
+    'Require a secret slot',
+  );
+  product.jobs.splice(1, 0, {
+    ...completed('Draft criterion preflight', 'failure'),
+    steps: [
+      { name: 'Set up runner', conclusion: 'success' },
+      { name: 'Require a secret slot', conclusion: 'success' },
+      { name: 'Check criterion links and evidence', conclusion: 'failure' },
+    ],
+  });
   expect(tick()).toBe(true);
   expect(retries()).toEqual([]);
   expect(notices).toHaveLength(1);
-  expect(notices[0]?.[1]).toContain(
-    'Factory contract / Factory contract tests',
-  );
+  expect(notices[0]?.[1]).toContain('Draft inputs');
+  expect(notices[0]?.[1]).toContain('Draft criterion preflight');
 });
 
 test('reports red once if GitHub refuses the retry request', () => {

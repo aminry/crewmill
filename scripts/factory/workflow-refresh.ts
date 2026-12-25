@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { parse } from 'yaml';
 import type { FactoryState } from './fold.ts';
 import { withLock } from './lock.ts';
+import { productQueueEngine } from './merge-queue/index.ts';
 import { gatesApproved } from './review-facts.ts';
 import type { CompiledReviewPolicy } from './review-policy.ts';
 import { hasPendingQueueCommand, queueRequested } from './queue-command.ts';
@@ -94,26 +95,35 @@ function isProductPull(pull: ListedPull) {
     pull.number > 0 &&
     !pull.foreignHead &&
     pull.baseRefName === PRODUCT.base &&
-    !pull.headRefName.startsWith(PRODUCT.mergeQueue.branchPrefix)
+    !productQueueEngine().isDraft({ branch: pull.headRefName })
   );
 }
 
-const queued = (pull: { labels?: { name: string }[] }) =>
-  pull.labels?.some(({ name }) => name === 'queued');
+const queueStatusOf = (pull: { number: number; labels?: { name: string }[] }) =>
+  productQueueEngine().status({
+    repo: PRODUCT.repo,
+    number: pull.number,
+    labels: (pull.labels ?? []).map(({ name }) => name),
+  });
 
 /**
- * Queued, or asked to be: a posted `@mergifyio queue` for this head counts
- * until Mergify dequeues it, since Mergify labels a pull request `queued` only
+ * Queued, or asked to be: a posted queue request for this head counts
+ * until the queue drops it, since Mergify labels a pull request `queued` only
  * once its checks pass, which can take hours (issue 505).
  */
 const held = (
   deps: Deps,
   pull: { number: number; labels?: { name: string }[] },
   head: string,
-) =>
-  queued(pull) ||
-  (!pull.labels?.some(({ name }) => name === 'dequeued') &&
-    queueRequested(deps.root, pull.number, head, deps.now().getTime()));
+) => {
+  const qs = queueStatusOf(pull);
+  return (
+    qs.kind === 'queued' ||
+    qs.kind === 'checking' ||
+    (qs.kind !== 'left' &&
+      queueRequested(deps.root, pull.number, head, deps.now().getTime()))
+  );
+};
 
 const inQueue = (deps: Deps, pull: Pull) => held(deps, pull, pull.head.sha);
 
@@ -125,7 +135,7 @@ function openOnBase(pull: Pull, number: number) {
     !pull.merged_at &&
     pull.head.repo?.full_name === PRODUCT.repo &&
     typeof pull.head.ref === 'string' &&
-    !pull.head.ref.startsWith(PRODUCT.mergeQueue.branchPrefix) &&
+    !productQueueEngine().isDraft({ branch: pull.head.ref }) &&
     SHA.test(pull.head.sha) &&
     pull.base?.ref === PRODUCT.base &&
     pull.base.repo?.full_name === PRODUCT.repo
