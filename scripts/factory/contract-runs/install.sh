@@ -40,7 +40,10 @@ fi
 # launchd starts jobs with a bare PATH: only the tools the job runs.
 path=/usr/bin:/bin:/usr/sbin:/sbin
 # paseo sends the lead the incident for a red run on the base branch.
-for tool in node gh git pnpm paseo; do
+# The agent runtime's commands: `paseo`, or the standalone runtime's provider CLIs.
+runtime_text=$(runtime_tools "$factory_scripts" "$home")
+read -r -a runtime_commands <<<"$runtime_text"
+for tool in node gh git pnpm "${runtime_commands[@]}"; do
   found=$(command -v "$tool") || {
     echo "contract-runs/install.sh: $tool is not on PATH" >&2
     exit 1

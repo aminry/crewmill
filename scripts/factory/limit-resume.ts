@@ -471,12 +471,11 @@ export function resumeLimited(deps: {
   out: (line: string) => void;
 }): void {
   if (existsSync(join(deps.root, 'limit-resume.off'))) return;
-  // The builders' sessions run on either runtime (`tasks`, runtime/index.ts).
+  // The builders' sessions run on either runtime.
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: deps.env.FACTORY_INSTALLATION_HOME || deps.root,
     env: deps.env,
-    job: 'tasks',
   });
   let sessions: Session[];
   try {

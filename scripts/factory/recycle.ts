@@ -1063,6 +1063,8 @@ export function sessionSpec(
         : {}),
     },
     prompt: promptFor(role, program, file, limited, closed, task, wake),
+    // The owner talks to the desk: its turns never wait behind the others'.
+    ...(role === TASK_PROJECT.desk ? { interactive: true } : {}),
   };
 }
 
@@ -1820,13 +1822,12 @@ const runtimeOf = (deps: Deps) =>
   runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths),
-    job: 'tasks',
   });
 
 /**
  * Whether the installation runs its sessions on the standalone runtime: its
- * session list is its own records, so an empty one is the truth, it has no
- * Paseo project, and it runs builders but no standing seat yet (step D6).
+ * session list is its own records, so an empty one is the truth, and it has
+ * no Paseo project.
  */
 const onStandalone = (deps: Deps) => runtimeOf(deps).kind === 'standalone';
 
@@ -2499,21 +2500,6 @@ interface LaunchCapGuard {
 }
 
 /**
- * Why the runtime does not start this role's session, or null: the standalone
- * runtime runs builders and reviews, and the lead and the other standing seats
- * move to it in step D6 of the runtimes plan.
- */
-function standaloneRefusal(deps: Deps, role: string): string | null {
-  return !(BUILDERS as readonly string[]).includes(role) && onStandalone(deps)
-    ? 'the standalone runtime starts builder sessions only, until the standing seats run on it'
-    : null;
-}
-
-/** Why startSession refused a role's new session, for the pass's summary. */
-const refusedWhy = (deps: Deps, role: string): string =>
-  standaloneRefusal(deps, role) ?? 'the launch cap refused its new session';
-
-/**
  * Start one session in a workspace of its own: the workspace first, then the
  * run in it. A workspace with an uncertain launch stays for reconciliation.
  * An unconfirmed builder launch prevents further builder starts this tick. The old
@@ -2537,11 +2523,6 @@ function startSession(
   | 'refused'
   | 'uncertain'
   | null {
-  const unsupported = standaloneRefusal(deps, role);
-  if (unsupported) {
-    deps.out(`REFUSED: ${role}: ${unsupported}`);
-    return 'refused';
-  }
   // The scratch root the session is told of; one that cannot be made is said
   // so and the session starts without it.
   const made = ensureScratchRoot(deps.scratch, {
@@ -6991,7 +6972,7 @@ function recycleDesk(
     );
     if (started === 'deferred') return 'idle';
     if (started === 'refused')
-      return fail(deps, `${role}: ${refusedWhy(deps, role)}`);
+      return fail(deps, `${role}: the launch cap refused its new session`);
     if (!started || typeof started === 'string') return 'failed';
     const next = listing();
     const busy = quiet(
@@ -8196,7 +8177,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     );
     if (started === 'deferred') continue;
     if (started === 'refused')
-      fail(deps, `${role}: ${refusedWhy(deps, role)}`, false);
+      fail(deps, `${role}: the launch cap refused its new session`, false);
     if (!started || typeof started === 'string') {
       deps.out(`FAILED: ${role}: the new session did not start`);
       results.push('failed');

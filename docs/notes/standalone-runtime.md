@@ -49,8 +49,20 @@ These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contra
 - Give the supervisor the installation's own `crewmill` command first on its `PATH`: the installed wrapper sets `FACTORY_HOME` to its own installation, so another installation's wrapper would post for that one.
 - Stop a scratch supervisor by its own pid: other seats run supervisors for their own scratch homes, and `pkill -f supervisor-main.ts` stops theirs too.
 - The factory reads a project's file from its checkout's `origin` default branch, not the working tree: to rehearse on a scratch installation with a project file of its own, make the product's `origin` a local bare clone with the file committed on its default branch.
+
 - A builder ran end to end on a scratch installation set to `standalone`, with the real `claude` CLI and the supervisor run by hand: two recycle ticks five minutes apart started it in a fresh worktree, it claimed its issue with `crewmill-task claim` and opened a draft pull request with `crewmill-task pr-open` whose owner markers named its standalone session, a `crewmill send` reached it as its next turn, and once the issue closed the next pass archived it, released its claim, removed its clean worktree and started the next issue's session at once.
 - The task runner's two ticks must be at least five minutes apart (`AGREE_MIN_MS`) before a fresh builder starts, so a rehearsal waits between them or seeds `recycle-seen.json`.
+
+## The lead and a whole installation on it
+
+- A whole scratch installation ran with no Paseo: `paseo` on its `PATH` was a stub that logged every call, and the log stayed empty.
+  `crewmill seat launch lead --model opus` started and seated the lead; the owner talked to it with `crewmill chat lead` from a terminal and from a pipe; it filed a task issue; two task runner ticks started a builder; `crewmill review` queued G5 and `crewmill reviews` started it; the verdict notice reached the builder, which marked its pull request ready; `crewmill factory-merge --write` landed it; and the next tick archived the builder and released its claim.
+- A review session is not a roster seat, so `crewmill chat` does not follow it; read its turns under `sessions/<id>/turns/`.
+- Run a job by hand from the product checkout, as launchd does: the history collector runs `git log origin/<base>` in its working folder.
+- The review session queue needs `review-sessions.on` in the home: without it, `crewmill review` without `--as` refuses, and with `--as g5` it sends to a roster seat that a fresh installation does not have.
+- A scratch repository owned by an organization needs a `factory` block whose `reviewerLogin` is the login the installation runs with (the block's other required fields too): the default is the repository's owner, so `crewmill verdict` posts its comment and then refuses to record it or tell the builder.
+- The check-result notice reads only a `draft-checks.yml` workflow (issue 204), so with a one-job CI the rehearsal relays the result with `crewmill send`.
+- `crewmill factory-merge --write` paces itself five minutes between writing passes, and its first pass merges `main` into a pull request that is behind, so a landing takes two passes and a CI run.
 
 ## What the code relies on
 

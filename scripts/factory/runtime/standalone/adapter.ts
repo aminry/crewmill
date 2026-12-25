@@ -69,6 +69,41 @@ export interface TurnReading {
   quota?: QuotaReading;
 }
 
+/** What a person following a session sees of a turn's output (`crewmill chat`). */
+export type FeedItem =
+  | { kind: 'text'; text: string }
+  | { kind: 'tool'; name: string; detail?: string };
+
+/**
+ * Reads one turn's output a complete line at a time, in order, into what it
+ * shows as it streams; a fresh reader per turn, since a CLI may spread one
+ * text over several lines.
+ */
+export type FeedReader = (line: string) => FeedItem[];
+
+/** An input's first nonblank string among `keys`: what a tool call is about. */
+export function detailOf(
+  input: unknown,
+  keys: readonly string[],
+): string | undefined {
+  if (!isObject(input)) return undefined;
+  return keys
+    .map((key) => input[key])
+    .find(
+      (value): value is string => typeof value === 'string' && !!value.trim(),
+    );
+}
+
+/** A line as JSON, or null when it is not an object. */
+export function jsonLine(line: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(line);
+    return isObject(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface Availability {
   available: boolean;
   reason?: string;
@@ -111,6 +146,8 @@ export interface ProviderAdapter {
   /** The turn's standard input, from its prompt. */
   turnInput(prompt: string): string;
   readOutput(text: string, entry: SessionEntrySpec): TurnReading;
+  /** A reader of one turn's output for a person following it. */
+  feedReader(): FeedReader;
   /** The environment of a turn, from the supervisor's own and the session's. */
   turnEnv(
     base: NodeJS.ProcessEnv,

@@ -42,6 +42,15 @@ test('agents/install.sh on loads a kept-alive supervisor from the app, and off r
 
   mkdirSync(join(supervisor, '..'), { recursive: true });
   writeFileSync(supervisor, '');
+  // Every session runs the installation's own commands, so they must be there.
+  const commands = join(env.HOME, '.local/bin');
+  const noCommands = bash('on');
+  expect(noCommands.status).toBe(1);
+  expect(noCommands.stderr).toContain(
+    `no ${commands}/crewmill-task; run scripts/factory/install.sh first`,
+  );
+  mkdirSync(commands, { recursive: true });
+  stub(commands, 'crewmill-task', 'exit 0');
   const on = bash('on');
   expect([on.status, on.stderr]).toEqual([0, '']);
   expect(on.stdout).toContain(`the standalone supervisor is on: ${label}`);
@@ -57,13 +66,17 @@ test('agents/install.sh on loads a kept-alive supervisor from the app, and off r
   expect(text).toContain(
     `<key>StandardOutPath</key><string>${home}/agents.log</string>`,
   );
-  // launchd's bare PATH gets the folder claude was found in.
-  expect(text).toMatch(new RegExp(`<key>PATH</key><string>[^<]*${bin}`));
+  // launchd's bare PATH gets the folder claude was found in, after the
+  // installation's own commands.
+  expect(text).toMatch(
+    new RegExp(`<key>PATH</key><string>${commands}:[^<]*${bin}`),
+  );
 
   const off = bash('--uninstall');
   expect(off.status).toBe(0);
   expect(existsSync(plist)).toBe(false);
   expect(readFileSync(log, 'utf8').split('\n').filter(Boolean)).toEqual([
+    `bootout ${domain}/${label}`,
     `bootout ${domain}/${label}`,
     `bootout ${domain}/${label}`,
     `bootstrap ${domain} ${plist}`,

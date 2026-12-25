@@ -290,7 +290,6 @@ const runtimeForIo = (io: Io, paths: Paths | undefined = io.paths) =>
     runtime: io.runtime,
     root: paths ? sharedRoot(paths, io.env) : undefined,
     env: io.env,
-    job: 'tasks',
   });
 
 /** Only a current, top-level task session of the runtime can take builder work. */

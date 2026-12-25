@@ -6,13 +6,16 @@
 // only the role's MCP servers (`--strict-mcp-config --mcp-config <file>`).
 import type { SessionEntrySpec } from '../runtime.ts';
 import {
+  detailOf,
   isObject,
+  jsonLine,
   jsonLines,
   MODEL,
   refuse,
   UUID,
   versionIn,
   withoutNesting,
+  type FeedItem,
   type ProviderAdapter,
   type TurnInput,
   type TurnReading,
@@ -252,6 +255,37 @@ export function readClaudeOutput(text: string): TurnReading {
   return reading;
 }
 
+/** The input keys that say what a Claude Code tool call is about, in order. */
+const TOOL_DETAIL = ['command', 'file_path', 'path', 'pattern', 'url', 'query'];
+
+/**
+ * What one stream-json line shows as it streams: each assistant text block,
+ * and each tool call by its name and main input. Claude Code writes a whole
+ * message per line, so the reader keeps no state.
+ */
+export function claudeFeedItems(line: string): FeedItem[] {
+  const event = jsonLine(line);
+  if (
+    !event ||
+    event.type !== 'assistant' ||
+    !isObject(event.message) ||
+    !Array.isArray(event.message.content)
+  )
+    return [];
+  return event.message.content.flatMap((block: unknown): FeedItem[] => {
+    if (!isObject(block)) return [];
+    if (
+      block.type === 'text' &&
+      typeof block.text === 'string' &&
+      block.text.trim()
+    )
+      return [{ kind: 'text', text: block.text }];
+    if (block.type !== 'tool_use' || typeof block.name !== 'string') return [];
+    const detail = detailOf(block.input, TOOL_DETAIL);
+    return [{ kind: 'tool', name: block.name, ...(detail ? { detail } : {}) }];
+  });
+}
+
 export const claudeAdapter: ProviderAdapter = {
   provider: 'claude',
   command: 'claude',
@@ -264,6 +298,7 @@ export const claudeAdapter: ProviderAdapter = {
   turnArgs: claudeTurnArgs,
   turnInput: (prompt) => prompt,
   readOutput: readClaudeOutput,
+  feedReader: () => claudeFeedItems,
   turnEnv: withoutNesting,
   available(run) {
     const result = run('claude', ['auth', 'status'], { timeoutMs: 30_000 });

@@ -22,6 +22,7 @@ export { ROLE_LABEL, ROLE_NAMES };
 import type { Role, Roster } from './product.ts';
 import {
   callerSessionId,
+  InstallationSettingsError,
   RuntimeError,
   runtimeFor,
   type AgentRuntime,
@@ -144,10 +145,11 @@ export function recipientProblem(
   unloaded?: (id: string) => string | null,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  if (!Array.isArray(agents)) return 'the paseo session list could not be read';
+  if (!Array.isArray(agents))
+    return "the agent runtime's session list could not be read";
   const agent = (agents as Listed[]).find((one) => one?.id === id);
   if (!agent)
-    return `${id.slice(0, 8)} is not listed by paseo (archived, or the roster lags a recycle)`;
+    return `${id.slice(0, 8)} is not listed by the agent runtime (archived, or the roster lags a recycle)`;
   const label = ROLE_LABEL[role];
   if (
     label !== undefined &&
@@ -190,13 +192,16 @@ export function reloadProblem(
   runtime?: AgentRuntime,
 ): string | null {
   let body: SessionDetail | null = null;
+  let kind = runtime?.kind ?? 'paseo';
   try {
-    body = runtimeFor(run, { runtime, job: 'tasks' }).inspect(id);
+    const resolved = runtimeFor(run, { runtime });
+    kind = resolved.kind;
+    body = resolved.inspect(id);
   } catch {
     // Unreadable or failed: refused below.
   }
   if (body?.id !== id || typeof body.archived !== 'boolean')
-    return `${id.slice(0, 8)} is unloaded, and paseo inspect could not show whether it is archived`;
+    return `${id.slice(0, 8)} is unloaded, and ${kind} inspect could not show whether it is archived`;
   if (body.archived)
     return `${id.slice(0, 8)} is archived: a message would revive it`;
   return null;
@@ -288,7 +293,7 @@ export function sendToRole(
   if (message.startsWith('-'))
     return fail(
       2,
-      'the message may not start with "-" (paseo would read a flag)',
+      'the message may not start with "-" (a runtime command line would read a flag)',
     );
   if (!deps.roster)
     return fail(
@@ -318,13 +323,16 @@ export function sendToRole(
     runtime = runtimeFor(deps.run, {
       runtime: deps.runtime,
       env: deps.env,
-      job: 'tasks',
     });
   } catch (error) {
-    // A runtime this job does not run on yet (the standalone runtime, which
-    // runs only reviews so far) is a refusal, not a crash: a verdict that
-    // was posted still says its notice did not go.
-    if (!(error instanceof RuntimeError)) throw error;
+    // A runtime that cannot be made (an installation settings file that does
+    // not read) is a refusal, not a crash: a verdict that was posted still
+    // says its notice did not go.
+    if (
+      !(error instanceof RuntimeError) &&
+      !(error instanceof InstallationSettingsError)
+    )
+      throw error;
     return fail(1, `not sent to ${name}: ${error.message}`);
   }
   let agents: unknown = null;
@@ -381,7 +389,7 @@ export function sendToRole(
   if (!sent.delivered)
     return fail(
       1,
-      `paseo send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
+      `${runtime.kind} send to ${name} failed: ${askerPrefix || context ? 'decision notice was not delivered' : (sent.error ?? '').split('\n')[0]?.slice(0, 160) || 'no message'}`,
     );
   if (role === 'lead') countLeadMessage(deps, message);
   deps.out(

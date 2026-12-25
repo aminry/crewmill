@@ -9,7 +9,10 @@ export const RUNTIME_KINDS = ['paseo', 'standalone'] as const;
 export type RuntimeKind = (typeof RUNTIME_KINDS)[number];
 
 /** Runtimes whose adapter is implemented and safe to select in setup. */
-export const IMPLEMENTED_RUNTIMES: readonly RuntimeKind[] = ['paseo'];
+export const IMPLEMENTED_RUNTIMES: readonly RuntimeKind[] = [
+  'paseo',
+  'standalone',
+];
 
 export const DEFAULT_RUNTIME: RuntimeKind = 'paseo';
 
@@ -232,6 +235,12 @@ export interface SessionSpec {
    * the start returns as soon as the runtime has taken it.
    */
   waitSeconds?: number;
+  /**
+   * The owner talks to this session (the lead): a runtime that caps the turns
+   * running at once starts its turns even when the cap is full, so a reply
+   * never waits behind other sessions' turns. Paseo has no such cap.
+   */
+  interactive?: boolean;
 }
 
 export interface StartedSession {
