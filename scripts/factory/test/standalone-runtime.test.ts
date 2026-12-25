@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { realRunner, type Runner } from '../runner.ts';
@@ -606,7 +606,7 @@ describe('the standalone runtime', () => {
       expect.stringMatching(/^1\.orphaned-\d+$/),
     ]);
     expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
-      'turn 1 took 1 message(s) and was never recorded (the supervisor stopped before its CLI was tracked): back in the inbox\n',
+      'turn 1 took 1 message(s) and was never recorded, and no CLI runs for it: back in the inbox\n',
     );
 
     // One whose CLI wrote output may have seen them: they come back marked
@@ -627,6 +627,87 @@ describe('the standalone runtime', () => {
       outcome: 'completed',
     });
     expect(t.lines).toEqual([]);
+  });
+
+  test('a CLI still running for a turn no record names is adopted as that turn, so no second CLI starts beside it', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    // A supervisor spawned the turn's CLI (its own group, a file in the
+    // session folder on its command line) and stopped before recording it.
+    t.store.claim(id, 1);
+    const cli = spawn(
+      process.execPath,
+      [
+        '-e',
+        'setTimeout(() => {}, 60000)',
+        join(t.store.turnPath(id, 1), 'output.jsonl'),
+      ],
+      { detached: true, stdio: 'ignore' },
+    );
+    try {
+      const supervisor = t.supervisor();
+      await until(supervisor, () => !!t.store.read(id).turn);
+      expect(t.store.read(id)).toMatchObject({
+        turns: 1,
+        status: 'running',
+        turn: { n: 1, pid: cli.pid },
+      });
+      supervisor.tick();
+      expect(t.readCalls()).toEqual([]);
+      expect(t.store.inbox(id)).toEqual([]);
+      expect(readFileSync(t.store.logPath(id), 'utf8')).toContain(
+        `turn 1 was never recorded, but its CLI still runs (pid ${cli.pid}): adopted as turn 1\n`,
+      );
+      // Once it ends with no result, it is a lost turn like any other: its
+      // messages come back once, and the next turn says they may repeat.
+      process.kill(cli.pid!, 'SIGKILL');
+      await until(
+        supervisor,
+        () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+      );
+      expect(t.store.read(id).lastTurn).toMatchObject({
+        n: 2,
+        outcome: 'completed',
+      });
+      expect(t.readCalls().map((call) => call.prompt)).toEqual([
+        `${REDELIVERY_NOTE}\n\nhello`,
+      ]);
+    } finally {
+      if (alive(cli.pid!)) process.kill(cli.pid!, 'SIGKILL');
+    }
+  });
+
+  test('a turn whose record cannot be written after its CLI started is adopted at the next tick, and no second CLI starts', async () => {
+    const t = setup();
+    const id = t.runtime().start({
+      role: 'builder',
+      entry,
+      workspace: t.work,
+      prompt: 'SLOW work',
+    }).id!;
+    const supervisor = t.supervisor();
+    // The write that names the turn fails once (its record lock was busy).
+    vi.spyOn(supervisor.store, 'update').mockImplementationOnce(() => {
+      throw new Error('the record lock is busy');
+    });
+    supervisor.tick();
+    expect(t.lines).toEqual([`session ${id}: the record lock is busy`]);
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(t.store.inbox(id)).toEqual([]);
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    expect(t.readCalls().map((call) => call.prompt)).toEqual(['SLOW work']);
+    expect(t.store.read(id)).toMatchObject({
+      turns: 1,
+      lastTurn: { n: 1, outcome: 'completed' },
+    });
+    expect(readFileSync(t.store.logPath(id), 'utf8')).toMatch(
+      /turn 1 was never recorded, but its CLI still runs \(pid \d+\): adopted as turn 1\n/,
+    );
   });
 
   test('a turn running while the supervisor restarts is picked up and ended by the next one', async () => {

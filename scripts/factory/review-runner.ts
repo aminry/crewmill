@@ -1100,7 +1100,7 @@ export function tickReviews(deps: Deps) {
           ).length;
           const sessions = waitingOnSupervisor.length - queued;
           deps.out(
-            `REVIEW ACTION: the standalone supervisor is not running (${supervisor!.detail}) since ${supervisorDown}: ${sessions} review session(s) wait for a turn and ${queued} queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+            `REVIEW ACTION: the standalone supervisor is not running (${supervisor!.detail}), first found down at ${supervisorDown}: ${sessions} review session(s) wait for a turn and ${queued} queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
           );
         }
       }

@@ -429,7 +429,7 @@ export function reviewQueueLines(
           : wait?.reason === 'accounts'
             ? ' (waiting: no provider account has room)'
             : wait?.reason === 'supervisor'
-              ? ` (waiting: the standalone supervisor is not running, since ${clock(Date.parse(dispatch.supervisorDown!))})`
+              ? ` (waiting: the standalone supervisor is not running, first found down at ${clock(Date.parse(dispatch.supervisorDown!))})`
               : '';
     const places = queued.map((row, index) => {
       const age = Math.max(

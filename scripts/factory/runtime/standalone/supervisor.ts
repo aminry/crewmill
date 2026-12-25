@@ -18,8 +18,9 @@
 //   that restarts finds each running turn by its pid (checked against its
 //   command line, so a reused pid is never taken for it), waits for it, and
 //   reads its output when it ends. A turn that died with the Mac hands its
-//   messages back to the inbox once, and so does a turn whose messages a
-//   supervisor took but stopped before recording, when the next one starts.
+//   messages back to the inbox once. A turn that took messages but that no
+//   record names (a supervisor stopped as it spawned the CLI) is adopted
+//   when its CLI still runs, and its messages go back when none does.
 import { execFileSync, spawn } from 'node:child_process';
 import { closeSync, openSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
@@ -30,6 +31,7 @@ import { settleArchivedWorkspace } from './archive.ts';
 import { UUID, type ProviderAdapter, type TurnReading } from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
 import {
+  DEFAULT_TURN_MINUTES,
   mcpConfigText,
   readRolesFile,
   roleConfig,
@@ -172,6 +174,31 @@ export function signalTurn(pid: number, signal: NodeJS.Signals): number[] {
   return reached;
 }
 
+/**
+ * The process group leaders whose command line holds `marker`, as `ps` lists
+ * them now: a turn's CLI leads its own group (spawned `detached`), and its
+ * command line names a file in its session's folder.
+ */
+export function groupLeadersNaming(marker: string): number[] {
+  let table: string;
+  try {
+    table = execFileSync('ps', ['-A', '-ww', '-o', 'pid=,pgid=,command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    return [];
+  }
+  const found: number[] = [];
+  for (const line of table.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (match && match[1] === match[2] && match[3]!.includes(marker))
+      found.push(Number(match[1]));
+  }
+  return found;
+}
+
 function exists(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -288,6 +315,11 @@ export class Supervisor {
     for (const id of ids) {
       try {
         let record = this.store.read(id);
+        if (!record.turn)
+          record = this.settleUnrecorded(
+            record,
+            roles instanceof Error ? undefined : roles,
+          );
         if (record.turn) record = this.watchTurn(record);
         records.set(id, record);
       } catch (error) {
@@ -352,7 +384,6 @@ export class Supervisor {
       timeoutMs: 15_000,
     });
     try {
-      this.handBackOrphanedClaims();
       while (!options.signal?.aborted && !options.stopWhen?.()) {
         try {
           this.tick();
@@ -377,33 +408,80 @@ export class Supervisor {
   }
 
   /**
-   * Put back in the inbox the messages a supervisor claimed for a turn and
-   * then stopped before recording it (the short span around the CLI's
-   * spawn): run once a supervisor holds the lock, when no other can be
-   * claiming. Left there, they would list the session as `running` with no
-   * turn ever coming. A turn whose CLI wrote output may have seen them, so
-   * they come back marked as redelivered, as a lost turn's do; the turn's
-   * folder moves aside, so the turn that takes them starts in a clean one.
+   * Settle a turn that took messages but that no record names: a supervisor
+   * stopped in the short span around its CLI's spawn, or the record could not
+   * be written after it (`startTurn`). Only a supervisor claims, and within
+   * one tick, so a claim a tick finds is such a turn. Left as it is, the
+   * session would list as `running` with no turn ever coming. A CLI that
+   * still runs for the session (it leads its own group, so it outlives the
+   * supervisor) is adopted as that turn, which `watchTurn` then ends from its
+   * output or stops at its deadline, so a second CLI never runs beside it;
+   * with none, the messages go back to the inbox (`setTurnAside`). A turn
+   * that cannot be settled throws, and the tick starts none for the session.
    */
-  private handBackOrphanedClaims(): void {
-    for (const id of this.store.ids()) {
-      try {
-        const record = this.store.read(id);
-        if (record.turn || record.status === 'archived') continue;
-        const n = record.turns + 1;
-        const folder = this.store.turnPath(id, n);
-        const ran = readText(join(folder, 'output.jsonl')).trim() !== '';
-        const moved = this.store.unclaim(id, n, ran);
-        if (!moved) continue;
-        renameSync(folder, `${folder}.orphaned-${this.now().getTime()}`);
-        this.store.log(
-          id,
-          `turn ${n} took ${moved} message(s) and was never recorded (the supervisor stopped before its CLI was tracked): back in the inbox${ran ? ', marked as redelivered, since its CLI wrote output' : ''}`,
-        );
-      } catch (error) {
-        this.say(`session ${id}: ${(error as Error).message}`);
-      }
+  private settleUnrecorded(
+    record: SessionRecord,
+    roles: RolesFile | undefined,
+  ): SessionRecord {
+    const n = record.turns + 1;
+    if (!this.store.turnMessages(record.id, n).length) return record;
+    const [pid] = groupLeadersNaming(`${this.store.folder(record.id)}/`);
+    if (pid === undefined) {
+      // An archived session's messages reach no turn: they stay where they are.
+      if (record.status === 'archived') return record;
+      this.setTurnAside(
+        record,
+        n,
+        'was never recorded, and no CLI runs for it',
+      );
+      return this.store.read(record.id);
     }
+    this.seen.add(pid);
+    const startedAt = this.now();
+    const minutes = roles
+      ? roleConfig(roles, record.role).turnMinutes
+      : DEFAULT_TURN_MINUTES;
+    const adopted = this.store.update(record.id, (current) =>
+      current.turn
+        ? current
+        : {
+            ...current,
+            turns: n,
+            status: current.status === 'archived' ? 'archived' : 'running',
+            reason: undefined,
+            turn: {
+              n,
+              pid,
+              startedAt: startedAt.toISOString(),
+              deadline: new Date(
+                startedAt.getTime() + minutes * 60_000,
+              ).toISOString(),
+            },
+            lastActivityAt: startedAt.toISOString(),
+          },
+    );
+    this.store.log(
+      record.id,
+      `turn ${n} was never recorded, but its CLI still runs (pid ${pid}): adopted as turn ${n}`,
+    );
+    return adopted;
+  }
+
+  /**
+   * Put back in the inbox the messages turn `n` took, for a turn that no
+   * record names and no CLI runs: in their own places, and marked as
+   * redelivered when its CLI wrote output, since it may have seen them. The
+   * turn's folder moves aside, so the turn that takes them starts in a clean one.
+   */
+  private setTurnAside(record: SessionRecord, n: number, why: string): void {
+    const folder = this.store.turnPath(record.id, n);
+    const ran = readText(join(folder, 'output.jsonl')).trim() !== '';
+    const moved = this.store.unclaim(record.id, n, ran);
+    renameSync(folder, `${folder}.orphaned-${this.now().getTime()}`);
+    this.store.log(
+      record.id,
+      `turn ${n} took ${moved} message(s) and ${why}: back in the inbox${ran ? ', marked as redelivered, since its CLI wrote output' : ''}`,
+    );
   }
 
   /** SIGKILL what SIGTERM reached below a stopped CLI and still runs past the grace period. */
@@ -752,7 +830,9 @@ export class Supervisor {
       );
     }
     this.seen.add(pid);
-    // The record names the turn first, so nothing after this can leave a CLI no record tracks.
+    // The record names the turn first, so nothing after this can leave a CLI
+    // no record tracks; should this write fail, the next tick adopts the CLI
+    // (`settleUnrecorded`), and no turn starts for the session until then.
     this.store.update(record.id, (current) => ({
       ...current,
       turns: n,

@@ -6165,10 +6165,10 @@ describe('reviews on the standalone runtime', () => {
     f.tick({}, 'on', limits);
     expect(statuses()).toEqual(['active', 'queued']);
     expect(supervisorLines()).toEqual([
-      `REVIEW ACTION: the standalone supervisor is not running (no process holds sessions/.supervisor.lock) since ${downSince}: 1 review session(s) wait for a turn and 1 queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
+      `REVIEW ACTION: the standalone supervisor is not running (no process holds sessions/.supervisor.lock), first found down at ${downSince}: 1 review session(s) wait for a turn and 1 queued review(s) wait to start, and none starts until it runs (agents/install.sh on; its log is agents.log)`,
     ]);
     expect(f.status(limits.reviewLimits)).toContain(
-      `  G5 queue (waiting: the standalone supervisor is not running, since ${downSince.slice(11, 19)}Z): 1. ${PRODUCT_REPO.slice(PRODUCT_REPO.indexOf('/') + 1)}#4707 (2 min, full)`,
+      `  G5 queue (waiting: the standalone supervisor is not running, first found down at ${downSince.slice(11, 19)}Z): 1. ${PRODUCT_REPO.slice(PRODUCT_REPO.indexOf('/') + 1)}#4707 (2 min, full)`,
     );
     // The lead's queued-review notice names the reason once it settles.
     expect(reviewQueuedWatch(f.paths, f.now(), 1, true).lines).toEqual([]);
