@@ -107,6 +107,7 @@ function fixture() {
 
   let after: ((command: string, args: string[]) => void) | null = null;
   let broken: 'lsof' | 'worktree list' | null = null;
+  let failing: ((command: string, args: string[]) => boolean) | null = null;
   const run: Runner = (command, args, options) => {
     if (command === 'lsof')
       return broken === 'lsof'
@@ -123,6 +124,8 @@ function fixture() {
       if (broken === 'worktree list' && args.includes('list'))
         return { code: 128, stdout: '', stderr: 'fatal: not a repository' };
     }
+    if (failing?.(command, args))
+      return { code: 1, stdout: '', stderr: 'error: failed by the test' };
     const result = realRunner(command, args, options);
     after?.(command, args);
     return result;
@@ -261,6 +264,10 @@ function fixture() {
     },
     breakEvidence: (what: 'lsof' | 'worktree list' | null) => {
       broken = what;
+    },
+    /** Fail every command `when` picks, as if it had exited 1. */
+    fail: (when: ((command: string, args: string[]) => boolean) | null) => {
+      failing = when;
     },
     at: (ms: number) => {
       nowMs = ms;
@@ -773,5 +780,71 @@ describe('the workspace sweep on the standalone runtime', () => {
     expect(existsSync(elsewhere)).toBe(true);
     expect(f.removes).toEqual([]);
     expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(1);
+  });
+
+  test("a released worktree goes whatever diff format the repository's settings ask for", () => {
+    const f = fixture();
+    const ws = f.worktree('formats');
+    writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
+    f.archived(ws);
+    f.backdate(ws.cwd);
+    git(f.repo, 'config', 'diff.noprefix', 'true');
+    git(f.repo, 'config', 'diff.mnemonicPrefix', 'true');
+    git(f.repo, 'config', 'color.diff', 'always');
+    // A read folder a stopped pass left behind goes with the next pass.
+    mkdirSync(join(f.install, '.workspace-sweep-read-left'));
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.pass()).toBe('dry');
+    expect(existsSync(join(f.install, '.workspace-sweep-read-left'))).toBe(
+      false,
+    );
+    expect(f.pass()).toBe('swept');
+    expect(existsSync(ws.cwd)).toBe(false);
+    const [saved] = readdirSync(join(f.install, KEPT_CHANGES));
+    const patch = readFileSync(
+      join(f.install, KEPT_CHANGES, saved!, 'changes.patch'),
+      'utf8',
+    );
+    expect(patch).toContain('diff --git a/README.md b/README.md');
+    expect(patch).not.toContain('\u001b[');
+  });
+
+  test('a release whose copy cannot be proven ends: the copy goes, the worktree stays, and the lead is told', () => {
+    const f = fixture();
+    const ws = f.worktree('unproven');
+    writeFileSync(join(ws.cwd, 'README.md'), 'edited\n');
+    f.archived(ws);
+    f.backdate(ws.cwd);
+    expect(releaseStandaloneWorktree(f.deps(), ws.id)).toBe(0);
+    expect(f.pass()).toBe('dry');
+    f.fail(
+      (command, args) =>
+        command === 'git' && args.includes('apply') && args.includes('--check'),
+    );
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(
+      `kept worktree "${ws.cwd}" (${ws.id}): its changes could not be saved (the saved patch does not apply to the worktree); the release ends`,
+    );
+    expect(f.removes).toEqual([]);
+    expect(existsSync(ws.cwd)).toBe(true);
+    expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
+    expect(f.told.at(-1)).toContain(
+      `the released changes of "${ws.cwd}" (${ws.id}): the saved patch does not apply to the worktree could not be saved`,
+    );
+    const state = JSON.parse(
+      readFileSync(join(f.install, STANDALONE_SWEEP_STATE), 'utf8'),
+    ) as { released: Record<string, unknown> };
+    expect(state.released).toEqual({});
+    // Not released any more: later passes keep it and save nothing.
+    f.fail(null);
+    f.logs.length = 0;
+    expect(f.pass()).toBe('swept');
+    expect(f.pass()).toBe('swept');
+    expect(f.logs.join('\n')).toContain(
+      `kept workspace ${ws.id} ("${ws.cwd}"): has 1 uncommitted change`,
+    );
+    expect(readdirSync(join(f.install, KEPT_CHANGES))).toEqual([]);
+    expect(existsSync(ws.cwd)).toBe(true);
   });
 });

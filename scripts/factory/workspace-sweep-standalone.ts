@@ -35,6 +35,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -110,7 +111,9 @@ const gitIn = (path: string, ...args: string[]) => [
  * The uncommitted changes as a patch `git apply` takes, written by git itself
  * to `file`, so its bytes are never decoded: git's own diff, never a
  * configured external diff or text conversion, which would run a command of
- * the repository's choosing and write something else.
+ * the repository's choosing and write something else, and in the default
+ * format whatever the user's or the repository's settings say
+ * (`diff.noprefix`, `diff.mnemonicPrefix`, `color.diff`).
  */
 const patchTo = (path: string, file: string) =>
   gitIn(
@@ -118,10 +121,30 @@ const patchTo = (path: string, file: string) =>
     'diff',
     '--no-ext-diff',
     '--no-textconv',
+    '--no-color',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
     '--binary',
     `--output=${file}`,
     'HEAD',
   );
+
+/** Where `dirtyState` reads a patch: a private folder of the installation home, gone after the read. */
+const READ_FOLDER = '.workspace-sweep-read-';
+
+/** Remove read folders a stopped pass left behind (the caller holds the sweep's lock). */
+function clearReadFolders(deps: WorkspaceSweepDeps) {
+  const home = homeOf(deps);
+  let names: string[];
+  try {
+    names = readdirSync(home);
+  } catch {
+    return;
+  }
+  for (const name of names)
+    if (name.startsWith(READ_FOLDER))
+      rmSync(join(home, name), { recursive: true, force: true });
+}
 const WINDOW = '48 h';
 
 interface Release {
@@ -376,7 +399,7 @@ function dirtyState(
   if (!lines.length) return null;
   let folder: string | undefined;
   try {
-    folder = mkdtempSync(join(homeOf(deps), '.workspace-sweep-read-'));
+    folder = mkdtempSync(join(homeOf(deps), READ_FOLDER));
     chmodSync(folder, 0o700);
     const file = join(folder, 'changes.patch');
     const diff = deps.run('git', patchTo(path, file));
@@ -734,6 +757,18 @@ function saveChanges(
   deps: WorkspaceSweepDeps,
   candidate: Candidate,
 ): { folder: string } | { failed: string } {
+  const saved = copyChanges(deps, candidate);
+  // A copy that is not proven is not kept: the worktree still holds the
+  // changes, and a copy left on every failed try would pile up.
+  if ('failed' in saved && saved.folder)
+    rmSync(saved.folder, { recursive: true, force: true });
+  return saved;
+}
+
+function copyChanges(
+  deps: WorkspaceSweepDeps,
+  candidate: Candidate,
+): { folder: string } | { failed: string; folder?: string } {
   const { anchor } = candidate.group;
   const { path, head, dirty } = candidate.worktree!;
   const parent = join(homeOf(deps), KEPT_CHANGES);
@@ -741,16 +776,19 @@ function saveChanges(
   const folder = join(parent, `${anchor.id}-${stamp}`);
   const patch = join(folder, 'changes.patch');
   const copy = (rel: string) => join(folder, 'untracked', ...rel.split('/'));
+  // Only a folder this call made is ever removed.
+  let made = false;
   try {
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     chmodSync(parent, 0o700);
     mkdirSync(folder, { mode: 0o700 });
+    made = true;
     const diff = deps.run('git', patchTo(path, patch));
     if (diff.code !== 0 || diff.signal || !existsSync(patch))
-      return { failed: 'git diff could not be written' };
+      return { folder, failed: 'git diff could not be written' };
     chmodSync(patch, 0o600);
     const untracked = untrackedFiles(deps, path);
-    if (typeof untracked === 'string') return { failed: untracked };
+    if (typeof untracked === 'string') return { folder, failed: untracked };
     for (const rel of untracked) {
       mkdirSync(dirname(copy(rel)), { recursive: true, mode: 0o700 });
       cpSync(join(path, ...rel.split('/')), copy(rel), {
@@ -779,17 +817,18 @@ function saveChanges(
     );
     // The copy is what the owner released, byte for byte.
     const again = dirtyState(deps, path, head);
-    if (typeof again === 'string') return { failed: again };
+    if (typeof again === 'string') return { folder, failed: again };
     if (!again || again.fingerprint !== dirty?.fingerprint)
-      return { failed: 'the changes changed while they were saved' };
+      return { folder, failed: 'the changes changed while they were saved' };
     if (hash(readFileSync(patch)) !== again.patch)
-      return { failed: 'the saved patch is not the changes' };
+      return { folder, failed: 'the saved patch is not the changes' };
     const saved = Object.keys(again.untracked);
     if (
       saved.length !== untracked.length ||
       saved.some((rel) => contentHash(copy(rel)) !== again.untracked[rel])
     )
       return {
+        folder,
         failed: 'a saved untracked file is not the one in the worktree',
       };
     if (statSync(patch).size > 0) {
@@ -798,10 +837,16 @@ function saveChanges(
         gitIn(path, 'apply', '--check', '--reverse', '--binary', patch),
       );
       if (check.code !== 0 || check.signal)
-        return { failed: 'the saved patch does not apply to the worktree' };
+        return {
+          folder,
+          failed: 'the saved patch does not apply to the worktree',
+        };
     }
   } catch (error) {
-    return { failed: (error as Error).message };
+    return {
+      ...(made ? { folder } : {}),
+      failed: (error as Error).message,
+    };
   }
   return { folder };
 }
@@ -832,6 +877,8 @@ interface Tally {
   removed: number;
   archived: number;
   done: Set<string>;
+  /** Releases whose save could not be proven: they end, and the lead is told. */
+  failed: { group: Group; why: string }[];
 }
 
 /** Re-judge a listed group on fresh evidence and settle it: 'refused' stops the pass. */
@@ -874,8 +921,9 @@ function settleGroup(
     const saved = saveChanges(deps, verdict);
     if ('failed' in saved) {
       deps.out(
-        `kept worktree ${JSON.stringify(anchor.cwd)} (${anchor.id}): its changes could not be saved (${saved.failed})`,
+        `kept worktree ${JSON.stringify(anchor.cwd)} (${anchor.id}): its changes could not be saved (${saved.failed}); the release ends`,
       );
+      tally.failed.push({ group: live, why: saved.failed });
       return 'kept';
     }
     deps.out(
@@ -990,6 +1038,7 @@ export function standaloneWorkspaceSweep(
     deps.out(`REFUSED: ${STANDALONE_SWEEP_STATE} could not be read`);
     return 'refused';
   }
+  clearReadFolders(deps);
   const now = deps.now();
   const last = typeof state.lastPass === 'string' ? state.lastPass : '';
   if (last && now.getTime() - Date.parse(last) < PASS_EVERY_MS)
@@ -1104,7 +1153,12 @@ export function standaloneWorkspaceSweep(
   );
   const next = judged.candidates.filter((one) => !due.includes(one));
   for (const one of next) would(one);
-  const tally: Tally = { removed: 0, archived: 0, done: new Set() };
+  const tally: Tally = {
+    removed: 0,
+    archived: 0,
+    done: new Set(),
+    failed: [],
+  };
   let refused = false;
   for (const one of due)
     if (
@@ -1117,12 +1171,27 @@ export function standaloneWorkspaceSweep(
     deps.tell(
       `workspace-sweep: removed ${tally.removed} standalone worktrees, archived ${tally.archived} workspace records${refused ? ' (stopped early; see workspace-sweep.log)' : ' (see workspace-sweep.log)'}`,
     );
+  if (tally.failed.length)
+    deps.tell(
+      `workspace-sweep: the released changes of ${tally.failed
+        .map(
+          ({ group, why }) =>
+            `${JSON.stringify(group.anchor.cwd)} (${group.anchor.id}): ${why}`,
+        )
+        .join(
+          '; ',
+        )} could not be saved, so the worktree stays and its release ends; look at it, then release it again or commit or discard the changes`,
+    );
   if (refused) return 'refused';
   deps.out(
     `swept: removed ${tally.removed} worktrees, archived ${tally.archived} workspace records`,
   );
   const stillReleased = Object.fromEntries(
-    Object.entries(released).filter(([id]) => !tally.done.has(id)),
+    Object.entries(released).filter(
+      ([id]) =>
+        !tally.done.has(id) &&
+        !tally.failed.some(({ group }) => group.key === id),
+    ),
   );
   saveState(deps, {
     reportedDirty,
