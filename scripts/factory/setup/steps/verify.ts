@@ -3,8 +3,10 @@
 // once the owner says yes. The `jobs` step installs the task runner (`recycle`)
 // `dry`, and launchd runs its first pass as it loads it (RunAtLoad), so this
 // step reads that pass rather than making one: launchd's run count and last
-// exit status for the agent, and the end of its log. While the first pass
-// still runs it waits for it, up to a few minutes.
+// exit status for the agent, and what its log says since the agent's property
+// list was written. A pass that gives up (`DOUBT: ... nothing is done this
+// tick`) exits 0, so its last line is judged too. While the first pass still
+// runs it waits for it, up to a few minutes.
 //
 // Switching the task runner on starts paid builder sessions, so it is an
 // approval: the `taskRunner` question has no yes suggestion and is asked on
@@ -48,7 +50,9 @@ export interface VerifyFacts {
   mode: string | null;
   pass: RunnerPass | null;
   log: string;
-  /** The last lines of the task runner's log. */
+  /** When the agent's property list was written: the passes since then are this install's. */
+  since: string | null;
+  /** The last lines the task runner logged since then. */
   logTail: string[];
   scriptsDir: string;
   appPresent: boolean;
@@ -75,16 +79,41 @@ export function parseLaunchctlPrint(text: string): RunnerPass {
   };
 }
 
-function readTail(path: string): string[] {
+/** A pass that did nothing says so on its last line, and still exits 0. */
+const GAVE_UP = /\bDOUBT: .*(?:nothing is done this tick|must be initialized)/;
+
+/**
+ * The last lines of the log written at or after `since`: each pass's lines
+ * start with their time, and a line without one goes with the line before.
+ */
+export function logSince(text: string, since: number): string[] {
+  const kept: string[] = [];
+  let keep = false;
+  for (const line of text
+    .slice(Math.max(0, text.length - LOG_TAIL_BYTES))
+    .split('\n')) {
+    if (line.trim() === '') continue;
+    const at = Date.parse(line.split(' ', 1)[0]!);
+    if (!Number.isNaN(at)) keep = at >= since;
+    if (keep) kept.push(line);
+  }
+  return kept.slice(-LOG_TAIL_LINES);
+}
+
+function modifiedAt(path: string): number | null {
   try {
-    const stat = statSync(path);
-    if (!stat.isFile()) return [];
-    const text = readFileSync(path, 'utf8');
-    return text
-      .slice(Math.max(0, text.length - LOG_TAIL_BYTES))
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .slice(-LOG_TAIL_LINES);
+    return statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function readSince(path: string, since: number | null): string[] {
+  if (since === null) return [];
+  try {
+    if (!statSync(path).isFile()) return [];
+    // A second's slack for the file system's clock granularity.
+    return logSince(readFileSync(path, 'utf8'), since - 1_000);
   } catch {
     return [];
   }
@@ -94,7 +123,8 @@ function readTail(path: string): string[] {
 function passState(facts: VerifyFacts): 'passed' | 'failed' | 'pending' {
   const pass = facts.pass;
   if (!pass || !pass.runs || pass.lastExit === null) return 'pending';
-  return pass.lastExit === 0 ? 'passed' : 'failed';
+  if (pass.lastExit !== 0) return 'failed';
+  return GAVE_UP.test(facts.logTail.at(-1) ?? '') ? 'failed' : 'passed';
 }
 
 async function inspect(
@@ -122,6 +152,7 @@ async function inspect(
       if (printed.code === 0) pass = parseLaunchctlPrint(printed.stdout);
     }
     const log = join(context.home, 'recycle.log');
+    const since = agent.plistPresent ? modifiedAt(agent.plist) : null;
     const found: VerifyFacts = {
       label: agent.label,
       plist: agent.plist,
@@ -130,7 +161,8 @@ async function inspect(
       mode: agent.mode,
       pass,
       log,
-      logTail: context.home ? readTail(log) : [],
+      since: since === null ? null : new Date(since).toISOString(),
+      logTail: context.home ? readSince(log, since) : [],
       scriptsDir: facts.scriptsDir,
       appPresent: facts.appPresent,
       waited,
@@ -163,11 +195,11 @@ function detectionLines(facts: VerifyFacts): string[] {
   ];
   if (facts.loaded) lines.push(passLine(facts));
   if (facts.mode === 'dry' && facts.logTail.length) {
-    lines.push(`last lines of ${facts.log}:`);
+    lines.push(`${facts.log} since ${facts.since}:`);
     lines.push(...facts.logTail.map((line) => `  ${line}`));
   } else if (facts.mode === 'dry' && passState(facts) === 'passed')
     lines.push(
-      `${facts.log}: empty (the dry pass found nothing to start: no open task issue a builder seat can take)`,
+      `${facts.log}: nothing since ${facts.since} (the dry pass found nothing to start: no open task issue a builder seat can take)`,
     );
   return lines;
 }

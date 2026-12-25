@@ -426,7 +426,7 @@ esac`,
     `[5/12] installation: ${createInstallationStep().title}`,
   );
   expect(installation).toBeGreaterThan(0);
-  expect(lines.slice(installation + 1, installation + 7)).toEqual([
+  expect(lines.slice(installation + 1, installation + 8)).toEqual([
     '  detected:',
     `    installation: default (home ${home})`,
     `    app ${join(home, 'app')}: present`,
@@ -434,6 +434,7 @@ esac`,
       /^ {4}product checkout \S+: a checkout of a repository whose GitHub origin cannot be read$/,
     ),
     `    command ${join(home, '.local', 'bin', 'crewmill')}: missing`,
+    '    collect job io.github.crewmill.collect: not loaded',
     '  changes: none',
   ]);
   expect(lines).toContainEqual(expect.stringMatching(/^\[6\/12\] accounts:/));
@@ -449,18 +450,11 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
-  expect(lines).toContain(`[8/12] jobs: ${createJobsStep().title}`);
-  expect(lines).toContainEqual(
-    expect.stringContaining('recycle/install.sh dry'),
-  );
-  expect(lines).toContainEqual(
-    expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
-  );
   // The lead step previews its seat commands; the dry run starts nothing
   // (the stubbed paseo refuses `run` and `workspace create`).
-  const lead = lines.indexOf(`[9/12] lead: ${createLeadStep().title}`);
+  const lead = lines.indexOf(`[8/12] lead: ${createLeadStep().title}`);
   const firstWork = lines.indexOf(
-    `[10/12] first-work: ${createFirstWorkStep().title}`,
+    `[9/12] first-work: ${createFirstWorkStep().title}`,
   );
   expect(lead).toBeGreaterThan(0);
   expect(firstWork).toBeGreaterThan(lead);
@@ -483,9 +477,19 @@ esac`,
   // builder seats' role labels, its waves and its task label.
   const roles =
     'role:backend, role:frontend, role:platform, role:realtime, role:design';
+  // The jobs step follows the lead: the task runner's first pass runs as it
+  // is loaded.
+  const jobs = lines.indexOf(`[10/12] jobs: ${createJobsStep().title}`);
   const state = lines.indexOf(`[11/12] state: ${createStateStep().title}`);
-  expect(state).toBeGreaterThan(firstWork);
-  expect(lines.slice(firstWork + 1, state)).toEqual([
+  expect(jobs).toBeGreaterThan(firstWork);
+  expect(state).toBeGreaterThan(jobs);
+  expect(lines.slice(jobs, state)).toContainEqual(
+    expect.stringContaining('recycle/install.sh dry'),
+  );
+  expect(lines.slice(jobs, state)).toContainEqual(
+    expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
+  );
+  expect(lines.slice(firstWork + 1, jobs)).toEqual([
     '  detected:',
     '    repository: acme/shop',
     `    open task issues: none with a builder role label (${roles})`,
@@ -531,9 +535,9 @@ esac`,
     'installation',
     'accounts',
     'github-settings',
-    'jobs',
     'lead',
     'first-work',
+    'jobs',
     'state',
     'verify',
   ]);

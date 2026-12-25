@@ -4,8 +4,12 @@
 // `install.sh`, which reads the project file from the product's default
 // branch, so it follows `project-file`, and the steps that load the project
 // from the installation's product checkout (`accounts` and after) follow it.
+// launchd runs the task runner's first dry pass as soon as `jobs` loads it,
+// and that pass needs the seated lead and the seat state, so `jobs` follows
+// `lead` (and `first-work`, which lists the issues the pass would start).
 // `state` checks a project that is already set up, so it stays after the
-// steps that set one up, and `verify` ends the run.
+// steps that set one up, and `verify`, which reads that first pass, ends the
+// run.
 import type { SetupStep } from './step.ts';
 import { accountsStep } from './steps/accounts.ts';
 import { firstWorkStep } from './steps/first-work.ts';
@@ -28,9 +32,9 @@ export const SETUP_STEPS: readonly SetupStep[] = [
   installationStep as SetupStep,
   accountsStep as SetupStep,
   githubSettingsStep as SetupStep,
-  jobsStep as SetupStep,
   leadStep as SetupStep,
   firstWorkStep as SetupStep,
+  jobsStep as SetupStep,
   stateStep as SetupStep,
   verifyStep as SetupStep,
 ];
