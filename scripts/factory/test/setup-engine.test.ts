@@ -507,6 +507,8 @@ describe('apply makes only what plan returned', () => {
       const writes: string[][] = [];
       const context: SetupContext = {
         home,
+        userHome: home,
+        uid: 501,
         env: { FACTORY_HOME: home },
         run: (command, args) => {
           writes.push([command, ...args]);
@@ -882,10 +884,12 @@ describe('questions, previews and changes', () => {
       summary: 'install the commands',
       command: 'sh',
       args: ['install.sh', "it's"],
+      detail: ['label: io.example.collect'],
     };
-    expect(previewChange(command, home).heading).toBe(
-      `run sh install.sh 'it'\\''s': install the commands`,
-    );
+    expect(previewChange(command, home)).toEqual({
+      heading: `run sh install.sh 'it'\\''s': install the commands`,
+      detail: ['label: io.example.collect'],
+    });
     await makeChange(command, deps);
     const manual: Change = {
       kind: 'manual',

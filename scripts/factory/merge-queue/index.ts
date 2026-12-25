@@ -1,5 +1,12 @@
 // Merge-queue engine entry point and project factories.
-import { FACTORY, PRODUCT, type Project } from '../project.ts';
+import {
+  FACTORY,
+  PRODUCT,
+  PRODUCT_LANDING_QUEUE,
+  type LandingQueue,
+  type Project,
+} from '../project.ts';
+import type { GitHubLandingQueue } from '../project-types.ts';
 import type { Runner } from '../runner.ts';
 import {
   firstLine,
@@ -99,6 +106,133 @@ export {
   type StatusOptions,
 };
 
+const GITHUB_ENGINE_UNIMPLEMENTED =
+  'the github merge-queue engine is not implemented yet';
+
+/**
+ * Fail-closed placeholder for `landing.queue.engine: github` until step B3
+ * implements the GitHub merge-queue engine. Never silently falls back to
+ * direct merges.
+ */
+function unimplementedGitHubEngine(options: {
+  repo: string;
+  base: string;
+  config: GitHubLandingQueue;
+  requiredChecks: readonly string[];
+}): MergeQueueEngine {
+  const checks = [...options.requiredChecks];
+  const fallback = createNoneEngine({
+    repo: options.repo,
+    base: options.base,
+    mergeMethod: 'squash',
+    requiredChecks: checks,
+  });
+  return {
+    kind: 'github',
+    requiresCurrentBase: false,
+    branchPrefix: options.config.branchPrefix,
+    notices: fallback.notices,
+    admit: () => ({
+      kind: 'failed',
+      error: GITHUB_ENGINE_UNIMPLEMENTED,
+      serverError: false,
+      tries: 0,
+    }),
+    dequeue: () => ({ ok: false, error: GITHUB_ENGINE_UNIMPLEMENTED }),
+    status: () => ({ kind: 'unreadable', error: GITHUB_ENGINE_UNIMPLEMENTED }),
+    isDraft: (ref) => {
+      if ('author' in ref) return false;
+      return (
+        typeof ref.branch === 'string' &&
+        ref.branch.startsWith(options.config.branchPrefix)
+      );
+    },
+    requiredChecks: () => [...checks],
+    freeze: () => ({ ok: false, error: GITHUB_ENGINE_UNIMPLEMENTED }),
+    freezeState: () => ({
+      kind: 'unreadable',
+      reason: GITHUB_ENGINE_UNIMPLEMENTED,
+    }),
+    mode: () => ({
+      kind: 'unreadable',
+      reason: GITHUB_ENGINE_UNIMPLEMENTED,
+    }),
+    setup: {
+      async detect() {
+        return {
+          lines: [
+            `merge queue engine: github (${options.repo}, ${GITHUB_ENGINE_UNIMPLEMENTED})`,
+          ],
+          facts: {
+            engine: 'github',
+            repo: options.repo,
+            base: options.base,
+            branchPrefix: options.config.branchPrefix,
+            implemented: false,
+          },
+        };
+      },
+      plan() {
+        return [];
+      },
+      async test() {
+        return [
+          {
+            name: 'merge queue (github)',
+            ok: false,
+            lines: [GITHUB_ENGINE_UNIMPLEMENTED],
+          },
+        ];
+      },
+    },
+  };
+}
+
+/** Build a merge-queue engine from a resolved `landing.queue` setting. */
+export function queueEngineFromConfig(options: {
+  repo: string;
+  base: string;
+  mergeMethod?: Project['mergeMethod'];
+  requiredChecks: readonly string[];
+  queue: LandingQueue;
+  project?: Project;
+  run?: Runner;
+}): MergeQueueEngine {
+  if (options.queue.engine === 'none') {
+    return createNoneEngine({
+      repo: options.repo,
+      base: options.base,
+      mergeMethod: options.mergeMethod ?? 'squash',
+      requiredChecks: options.requiredChecks,
+      project: options.project,
+      run: options.run,
+    });
+  }
+  if (options.queue.engine === 'github') {
+    return unimplementedGitHubEngine({
+      repo: options.repo,
+      base: options.base,
+      config: options.queue,
+      requiredChecks: options.requiredChecks,
+    });
+  }
+  return createMergifyEngine({
+    repo: options.repo,
+    base: options.base,
+    config: {
+      bot: options.queue.bot,
+      branchPrefix: options.queue.branchPrefix,
+      variable: options.queue.variable,
+      value: options.queue.value,
+      ...(options.queue.freezeVariable !== undefined
+        ? { freezeVariable: options.queue.freezeVariable }
+        : {}),
+    },
+    requiredChecks: options.requiredChecks,
+    run: options.run,
+  });
+}
+
 /** Build a `none` engine for a factory merge project. */
 export function noneEngineForProject(
   project: Project,
@@ -119,17 +253,24 @@ export function configuredQueueEngineForProject(
   project: Project,
   run?: Runner,
 ): MergeQueueEngine | undefined {
-  if (!project.mergeQueue) return undefined;
-  return createMergifyEngine({
+  const queue: LandingQueue | undefined =
+    project.landingQueue ??
+    (project.mergeQueue
+      ? { engine: 'mergify', ...project.mergeQueue }
+      : undefined);
+  if (!queue || queue.engine === 'none') return undefined;
+  return queueEngineFromConfig({
     repo: project.repo,
     base: project.base,
-    config: project.mergeQueue,
+    mergeMethod: project.mergeMethod,
     requiredChecks: project.requiredChecks.map((check) => check.name),
+    queue,
+    project,
     run,
   });
 }
 
-/** Build the active engine for a factory merge project (Mergify when configured, else none). */
+/** Build the active engine for a factory merge project (configured queue engine, else none). */
 export function factoryQueueEngine(
   project: Project = FACTORY,
   run?: Runner,
@@ -140,13 +281,14 @@ export function factoryQueueEngine(
   );
 }
 
-/** Build the product repository's merge-queue engine from `PRODUCT.mergeQueue`. */
+/** Build the product repository's merge-queue engine from `landing.queue` (or legacy `product.mergeQueue`). */
 export function productQueueEngine(run?: Runner): MergeQueueEngine {
-  return createMergifyEngine({
+  return queueEngineFromConfig({
     repo: PRODUCT.repo,
     base: PRODUCT.base,
-    config: PRODUCT.mergeQueue,
+    mergeMethod: 'squash',
     requiredChecks: PRODUCT.queueChecks,
+    queue: PRODUCT_LANDING_QUEUE,
     run,
   });
 }

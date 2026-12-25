@@ -154,7 +154,7 @@ export function previewChange(
     case 'command':
       return {
         heading: `run ${shellLine(change.command, change.args)}${change.requireYes ? ' (runs only with --yes)' : ''}: ${change.summary}`,
-        detail: [],
+        detail: change.detail ? [...change.detail] : [],
       };
     case 'manual':
       return {
@@ -174,7 +174,7 @@ export interface MakeDeps {
   userHome: string;
   /** The launchd domain's user ID. */
   uid: number;
-  /** Environment for commands that apply changes, when supplied. */
+  /** Environment for command changes; defaults to the process environment when omitted. */
   env?: NodeJS.ProcessEnv;
   /** Shows a manual change to the person and resolves once they are done. */
   waitForPerson: (change: Extract<Change, { kind: 'manual' }>) => Promise<void>;

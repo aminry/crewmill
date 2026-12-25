@@ -75,11 +75,14 @@ export interface Project {
   /** The issue repository and its standalone fix directive, capturing the issue number. */
   landing?: { issueRepo: string; fixLine: RegExp };
   /**
+   * @deprecated Use `landing.queue` (`landingQueue`).
    * The repository's merge queue, absent for none. While the repository
    * variable `variable` is `value`, the merge job asks this queue to land an
    * admitted pull request instead of merging it itself.
    */
   mergeQueue?: FactoryMergeQueue;
+  /** The repository's merge-queue engine and settings (`landing.queue`). */
+  landingQueue?: LandingQueue;
 }
 
 /** A factory repository's merge queue (Mergify), as `factory.mergeQueue` names it. */
@@ -93,6 +96,39 @@ export interface FactoryMergeQueue {
   /** Optional repository variable that freezes the queue when non-empty. */
   freezeVariable?: string;
 }
+
+/** Direct merge with no merge queue (`landing.queue.engine: none`). */
+export interface NoneLandingQueue {
+  engine: 'none';
+}
+
+/** GitHub's native merge queue (`landing.queue.engine: github`). */
+export interface GitHubLandingQueue {
+  engine: 'github';
+  /** Branch prefix of GitHub's queue drafts (default `gh-readonly-queue/`). */
+  branchPrefix: string;
+  /** Optional repository variable that freezes admission when non-empty. */
+  freezeVariable?: string;
+}
+
+/** Mergify's merge queue (`landing.queue.engine: mergify`). */
+export interface MergifyLandingQueue {
+  engine: 'mergify';
+  /** Mergify's GitHub login, which acknowledges commands and merges. */
+  bot: string;
+  /** Branch prefix of Mergify's queue drafts. */
+  branchPrefix: string;
+  /** Repository variable that switches the queue on. */
+  variable: string;
+  /** Variable value that switches the queue on. */
+  value: string;
+  /** Optional repository variable that freezes the queue when non-empty. */
+  freezeVariable?: string;
+}
+
+/** The project's merge-queue engine and settings (`landing.queue`). */
+export type LandingQueue =
+  NoneLandingQueue | GitHubLandingQueue | MergifyLandingQueue;
 
 export interface ProjectConfig {
   /** The Paseo `team` label every session of the project carries. */
@@ -317,6 +353,10 @@ export interface ProjectFile {
   version: 1;
   /** How the project is run; it picks the default review policy. Absent: `custom`. */
   preset?: Preset;
+  /** How admitted pull requests land (engine and settings). Absent only on legacy files using `product.mergeQueue` or `factory.mergeQueue`. */
+  landing?: {
+    queue: LandingQueue;
+  };
   queueGate?: {
     waitLimitMinutes?: number;
     maxCapacityWaitMinutes?: number;
@@ -419,7 +459,8 @@ export interface ProjectFile {
       start: string;
       end: string;
     };
-    mergeQueue: {
+    /** @deprecated Use `landing.queue`. */
+    mergeQueue?: {
       bot: string;
       branchPrefix: string;
       variable: string;
@@ -542,6 +583,7 @@ export interface ProjectFile {
     forks?: boolean;
     branchUpdatesInFlight?: number;
     ciSlots?: number;
+    /** @deprecated Use `landing.queue`. */
     mergeQueue?: FactoryMergeQueue;
     landing?: {
       issueRepo: string;

@@ -12,6 +12,17 @@
       "description": "How the project is run, which picks the review policy it takes when it sets none: solo takes G5 on every change but documentation (agent configuration is not documentation), team G5 on every change and G6 too on workflows, settings, manifests and security paths, and custom (the default) adds none.",
       "enum": ["solo", "team", "custom"]
     },
+    "landing": {
+      "description": "How admitted pull requests land: the merge-queue engine (`none`, `github` or `mergify`) and its settings. Applies to `product.repo`, and to `factory.repo` when both name the same repository (a separate factory repository keeps its own project file's settings and defaults to `none` here). Replaces the deprecated `product.mergeQueue` and `factory.mergeQueue` blocks and cannot be combined with them.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "queue": {
+          "$ref": "#/$defs/landingQueue"
+        }
+      },
+      "required": ["queue"]
+    },
     "queueGate": {
       "type": "object",
       "additionalProperties": false,
@@ -449,6 +460,8 @@
           "required": ["start", "end"]
         },
         "mergeQueue": {
+          "deprecated": true,
+          "description": "Deprecated: use `landing.queue`. Kept for one release; cannot be combined with `landing.queue`.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -966,6 +979,8 @@
           "$ref": "#/$defs/positiveInteger"
         },
         "mergeQueue": {
+          "deprecated": true,
+          "description": "Deprecated: use `landing.queue`. Kept for one release; cannot be combined with `landing.queue`.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -1512,6 +1527,70 @@
       "type": "string",
       "minLength": 1,
       "pattern": "^[^\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+    },
+    "landingQueue": {
+      "description": "Merge-queue engine (`none`, `github` or `mergify`) and its settings.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {
+              "const": "none"
+            }
+          },
+          "required": ["engine"]
+        },
+        {
+          "description": "GitHub's native merge queue. Not implemented yet: selecting it fails closed so the merge job stops every pass without merging or queueing until the GitHub engine lands.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {
+              "const": "github"
+            },
+            "branchPrefix": {
+              "description": "Branch prefix of GitHub merge-queue drafts. Default: `gh-readonly-queue/`.",
+              "$ref": "#/$defs/text"
+            },
+            "freezeVariable": {
+              "description": "Optional repository variable that freezes queue admission when non-empty.",
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["engine"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": {
+              "const": "mergify"
+            },
+            "bot": {
+              "description": "Mergify's GitHub login. Default: `mergify[bot]`.",
+              "$ref": "#/$defs/text"
+            },
+            "branchPrefix": {
+              "description": "Branch prefix of Mergify's queue drafts. Default: `mergify/merge-queue/`.",
+              "$ref": "#/$defs/text"
+            },
+            "variable": {
+              "description": "Repository variable that switches Mergify on. Default: `MERGE_QUEUE`.",
+              "$ref": "#/$defs/text"
+            },
+            "value": {
+              "description": "Variable value that switches Mergify on. Default: `mergify`.",
+              "$ref": "#/$defs/text"
+            },
+            "freezeVariable": {
+              "description": "Optional repository variable that freezes the queue when non-empty.",
+              "$ref": "#/$defs/text"
+            }
+          },
+          "required": ["engine"]
+        }
+      ]
     },
     "mainHealthSource": {
       "type": "object",

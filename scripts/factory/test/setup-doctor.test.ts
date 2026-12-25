@@ -1,5 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -14,6 +20,7 @@ import { doctorCommand } from '../setup/cli.ts';
 import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
+import { createJobsStep } from '../setup/steps/jobs.ts';
 import { createStateStep } from '../setup/steps/state.ts';
 import { fixtureGit, projectFixture } from './project-fixture.ts';
 import { folder, scripts, stub } from './product-pin-fixture.ts';
@@ -294,8 +301,9 @@ function git(checkout: string) {
 test('crewmill setup previews through the command line and changes nothing', () => {
   const home = testTempDir('setup-cli-home-');
   const bin = testTempDir('setup-cli-bin-');
+  mkdirSync(join(home, 'app', '.git'), { recursive: true });
   const answers = join(home, 'setup.yml');
-  writeFileSync(answers, 'mergeQueue: none\n');
+  writeFileSync(answers, 'mergeQueue: none\njobs: []\n');
   stub(
     bin,
     'gh',
@@ -373,12 +381,12 @@ esac`,
   const lines = dry.stdout.split('\n');
   expect(lines[0]).toBe('setup --dry-run: previews only, nothing is changed');
   expect(lines).toContainEqual(
-    expect.stringMatching(/^\[1\/5\] prerequisites:/),
+    expect.stringMatching(/^\[1\/6\] prerequisites:/),
   );
-  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/5\] runtime:/));
-  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/5\] accounts:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[2\/6\] runtime:/));
+  expect(lines).toContainEqual(expect.stringMatching(/^\[3\/6\] accounts:/));
   expect(lines).toContain(
-    `[4/5] github-settings: ${createGithubSettingsStep().title}`,
+    `[4/6] github-settings: ${createGithubSettingsStep().title}`,
   );
   expect(lines).toContain(
     '    repository: acme/shop (default branch: main, admin: yes)',
@@ -389,8 +397,15 @@ esac`,
   expect(lines).toContainEqual(
     expect.stringContaining('GitHub POST repos/acme/shop/rulesets:'),
   );
+  expect(lines).toContain(`[5/6] jobs: ${createJobsStep().title}`);
+  expect(lines).toContainEqual(
+    expect.stringContaining('recycle/install.sh dry'),
+  );
+  expect(lines).toContainEqual(
+    expect.stringContaining(join(home, 'Library', 'LaunchAgents')),
+  );
   expect(lines.slice(-7)).toEqual([
-    `[5/5] state: ${createStateStep().title}`,
+    `[6/6] state: ${createStateStep().title}`,
     '  detected:',
     `    project home ${home}: present`,
     `    event log ${join(home, 'events.jsonl')}: missing`,
@@ -409,6 +424,7 @@ esac`,
     'runtime',
     'accounts',
     'github-settings',
+    'jobs',
     'state',
   ]);
   expect(parsedPlan.steps[3]).toMatchObject({
@@ -416,6 +432,10 @@ esac`,
     questions: [],
   });
   expect(parsedPlan.steps[4]).toMatchObject({
+    id: 'jobs',
+    questions: [expect.objectContaining({ id: 'jobs' })],
+  });
+  expect(parsedPlan.steps[5]).toMatchObject({
     id: 'state',
     questions: [],
     changes: [],

@@ -67,6 +67,7 @@ switch (process.argv[2]) {
       // A check of the file itself: a field this app does not know fails it.
       const { product } = loadProjectFile(checkout, candidate, {
         unknownFields: 'reject',
+        warnDeprecations: true,
       });
       process.stdout.write(
         `${product.repo} (${product.base}): valid factory configuration\n`,

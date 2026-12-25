@@ -44,7 +44,7 @@ crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, wri
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
 crewmill dependency-notices
-crewmill doctor                   run every setup step's detect and verify, changing nothing: the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 crewmill fleet-install [off|dry|on]
 crewmill fleet-tick
@@ -932,6 +932,7 @@ A change never holds a secret's value, since its preview prints every field: the
 
 `crewmill doctor` runs every step's `detect` and `verify` and nothing else.
 The `github-settings` step creates the project file's labels, updates the repository's merge method settings, creates or merges the default branch ruleset (required checks, single merge method, no direct push, no force push and no deletion) without removing existing rules, and sets the repository variables; it makes read-only GitHub API calls during `detect` and `verify`, requires admin permission on the product repository (reporting a failed `admin permission` check when run by an account without it), and stops on any ruleset conflict naming the rule to resolve.
+The `jobs` step detects the installation's launchd agents and their switches, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every launchd label and plist path each missing job's installer will load, leaves jobs already installed (or with an existing plist on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the planned verify step switches it `on` (along with `reviews`) after the owner confirms.
 The `state` step holds the checks the doctor made before setup had steps: the product checkout's Git directory and ref, the owner passkeys from `origin/main` (after a `git fetch` of it) replayed against the event log, and the runner exposure of each public repository the installation serves.
 It prints each step's detection and checks, then `<step>: ok` or `<step>: FAILED (<checks>)`, and exits 1 when any check fails.
 

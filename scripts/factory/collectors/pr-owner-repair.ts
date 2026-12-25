@@ -6,6 +6,7 @@ import { readRoster } from '../product.ts';
 import { namesTeam, PRODUCT, TASK_PROJECT } from '../project.ts';
 import { productQueueEngine } from '../merge-queue/index.ts';
 import {
+  type OwnerSession,
   ownerSessions,
   readOwnerMarkers,
   readOwnerPull,
@@ -18,7 +19,7 @@ import { recordBatch } from '../state.ts';
 import { writer } from '../task-runner.ts';
 import type { ListedPull } from './github.ts';
 
-type Sessions = NonNullable<ReturnType<typeof ownerSessions>>;
+type Sessions = readonly OwnerSession[];
 type MarkerProblem =
   'missing markers' | 'invalid markers' | 'repair unconfirmed';
 
@@ -82,11 +83,14 @@ export function repairOwnerMarkers(
   );
   if (!builders.length) return problems;
   const sessions = ownerSessions(context.run);
-  if (!sessions) return problems;
+  const live = sessions.live();
+  if (!live) return problems;
 
   for (const pull of builders) {
     const { owner, role, project, malformed } = readOwnerMarkers(pull.body);
-    const known = sessions.find(({ id }) => id === owner);
+    const known = owner ? sessions.find(owner) : undefined;
+    // An unreadable archive leaves this pull request unjudged.
+    if (known === null) continue;
     // A body from before the project line whose session another project's
     // team carries is that project's (issue 342).
     if (
@@ -96,23 +100,27 @@ export function repairOwnerMarkers(
     )
       continue;
     const linkedIssues = linkedIssuesOf(pull.body);
-    const target = claimant(
-      context,
-      context.state,
-      pull,
-      sessions,
-      linkedIssues,
-    );
-    if (
+    const targetIn = (listed: Sessions) =>
+      claimant(context, context.state, pull, listed, linkedIssues);
+    const liveOwner =
       !malformed &&
       known &&
       known.archivedAt === null &&
       known.labels?.team === TASK_PROJECT.team &&
       role === known.labels.role &&
       !hasParent(known.labels) &&
-      BUILDER_SEATS.some((seat) => seat.role === role) &&
-      (!target || target.id === owner)
-    ) {
+      BUILDER_SEATS.some((seat) => seat.role === role);
+    // A live owner is settled on the live listing (issue 140) unless that
+    // names another claimant, which an archived session sharing the
+    // claimant's id prefix can still rule out.
+    const liveTarget = liveOwner ? targetIn(live) : undefined;
+    const all =
+      liveOwner && (!liveTarget || liveTarget.id === owner)
+        ? undefined
+        : sessions.all();
+    if (all === null) continue;
+    const target = all ? targetIn(all) : liveTarget;
+    if (liveOwner && (!target || target.id === owner)) {
       problems.set(pull.number, null);
       continue;
     }
@@ -162,11 +170,14 @@ export function repairOwnerMarkers(
       (read.body ?? '') === expected &&
       Array.isArray(read.labels) &&
       !heldByLabel(read.labels);
+    // A fresh full listing, read before the event lock that other writers
+    // wait on for only 10 s (issue 140): the repair needs the archive to
+    // confirm the old owner is still an id Paseo never had.
+    const freshSessions = ownerSessions(context.run).all();
     const result = recordBatch(context.paths, (state) => {
       const prior = state.subjects[subject];
       if (prior && !adoptableState(prior))
         return { skip: 'PR is not open builder work' };
-      const freshSessions = ownerSessions(context.run);
       if (
         !freshSessions ||
         claimant(context, state, pull, freshSessions, linkedIssues, new Date())

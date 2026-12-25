@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { jobPrefixWithName } from './installation.ts';
 import {
   checkoutGit,
   defaultBranch,
@@ -54,11 +56,50 @@ export function legacyScratches() {
   return (scratch ??= loadLegacyScratch());
 }
 
-interface LegacyInstallation {
+export interface LegacyInstallation {
   home: string;
   configDir: string;
   jobPrefix: string;
   repo: string;
+}
+
+/**
+ * Whether `legacy` applies to an installation: only on the default
+ * installation when the project uses the default factory home and
+ * `FACTORY_HOME` (or, when unset, `checkout`) points at the legacy home.
+ */
+export function selectLegacyInstallation(params: {
+  legacy: LegacyInstallation | undefined;
+  productRepo: string;
+  configuredHome: string;
+  installation: string | undefined;
+  userHome: string;
+  factoryHome?: string;
+  checkout: string;
+}): LegacyInstallation | undefined {
+  const { legacy } = params;
+  if (!legacy || params.installation || params.configuredHome !== FACTORY_HOME)
+    return undefined;
+  if (legacy.repo === params.productRepo.toLowerCase()) return undefined;
+  const legacyHome = resolve(params.userHome, legacy.home);
+  const matches = params.factoryHome
+    ? resolve(params.factoryHome) === legacyHome
+    : resolve(params.checkout) === resolve(legacyHome, 'product');
+  return matches ? legacy : undefined;
+}
+
+/** Launchd job prefix for an installation, applying legacy and named overrides. */
+export function resolveJobPrefix(
+  configured: string,
+  options: { legacyPrefix?: string; installation?: string } = {},
+): string {
+  const basePrefix =
+    options.legacyPrefix && factoryJobPrefixes().includes(configured)
+      ? options.legacyPrefix
+      : configured;
+  return options.installation
+    ? jobPrefixWithName(basePrefix, options.installation)
+    : basePrefix;
 }
 
 /** Compatibility values belong to the reviewed project, including during bootstrap. */

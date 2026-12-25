@@ -17,7 +17,7 @@
 //   crewmill cost reviews <first UTC day> <last UTC day>
 //   crewmill cost escapes [<first UTC day> [<last UTC day>]]
 //   crewmill dependency-notices
-//   crewmill doctor                   run every setup step's detect and verify, changing nothing: the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
+//   crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 //   crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
 //   crewmill fleet-install [off|dry|on]
 //   crewmill fleet-tick
