@@ -10,9 +10,11 @@
 // live session that already runs as the lead is never started beside.
 //
 // Paseo can give up on a start and make the session minutes later, so a
-// launch records itself (`lead-launch.json`) before `paseo run`, and no new
-// launch starts within the grace recycle gives a late start
-// (LATE_START_GRACE_MS): the late session is then seated, not doubled.
+// launch records itself (`lead-launch.json`) before the runtime's start, and
+// no new launch starts within the grace recycle gives a late start
+// (LATE_START_GRACE_MS): the late session is then seated, not doubled. Once
+// the grace has ended, the next launch archives the workspace of the earlier
+// one when no listed session runs in it.
 import { readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -57,7 +59,7 @@ export const LEAD_LAUNCH_FILE = 'lead-launch.json';
 export interface LeadLaunch {
   at: string;
   workspace: string;
-  /** The session `paseo run` named, when it named one. */
+  /** The session the runtime's start named, when it named one. */
   session?: string;
 }
 
@@ -97,6 +99,33 @@ export function pendingLeadLaunch(root: string, now: Date) {
 
 const forgetLeadLaunch = (root: string) =>
   rmSync(launchPath(root), { force: true });
+
+/**
+ * Forget a launch whose grace has ended, archiving its workspace first when
+ * no listed session runs in it: its start never came, and a new launch opens
+ * a workspace of its own.
+ */
+function retireLeadLaunch(
+  root: string,
+  runtime: AgentRuntime,
+  sessions: readonly RuntimeSession[],
+  out: (line: string) => void,
+) {
+  const stale = readLeadLaunch(root);
+  if (!stale) return;
+  if (!sessions.some((one) => one.workspaceId === stale.workspace))
+    try {
+      runtime.workspace.archive(stale.workspace);
+      out(
+        `archived the workspace ${stale.workspace} of the lead launch at ${stale.at}: no session started in it`,
+      );
+    } catch (error) {
+      out(
+        `the workspace ${stale.workspace} of the lead launch at ${stale.at} was not archived (${firstLine(error)}): archive it by hand`,
+      );
+    }
+  forgetLeadLaunch(root);
+}
 
 /** The lead's role label: the project's desk. */
 export const leadRole = () => TASK_PROJECT.desk;
@@ -259,6 +288,8 @@ export function launchLead(deps: LaunchDeps, route: string): number {
     );
     if ('refused' in made)
       out(`the lead starts without a scratch root: ${made.refused}`);
+    // No launch is within its grace (above): an earlier one is retired.
+    retireLeadLaunch(root, runtime, sessions, out);
     const role = TASK_PROJECT.desk;
     let workspace: string;
     try {
@@ -279,7 +310,7 @@ export function launchLead(deps: LaunchDeps, route: string): number {
     const at = now().toISOString();
     record({ at, workspace });
     const retry = new Date(Date.parse(at) + LEAD_LAUNCH_GRACE_MS).toISOString();
-    let started: string;
+    let started: string | undefined;
     try {
       started = runtime.start({
         role,
@@ -299,6 +330,12 @@ export function launchLead(deps: LaunchDeps, route: string): number {
     } catch (error) {
       out(
         `FAILED: the lead's start in workspace ${workspace} was not confirmed (${firstLine(error)}): it may still start late, so no new launch before ${retry}; once it is listed, crewmill setup --only lead seats it`,
+      );
+      return 1;
+    }
+    if (!started) {
+      out(
+        `FAILED: the lead's start in workspace ${workspace} was not confirmed (the runtime named no session): it may still start late, so no new launch before ${retry}; once it is listed, crewmill setup --only lead seats it`,
       );
       return 1;
     }

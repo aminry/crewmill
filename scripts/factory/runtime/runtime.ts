@@ -1,8 +1,8 @@
 // The agent-runtime interface (docs/plans/easy-setup-and-runtimes.md, section
-// "The agent-runtime interface"). Every factory session read (and, in D2, write)
-// goes through this seam so the backing runtime (Paseo today, standalone later)
-// is isolated in one adapter while roles, caps, routing, launch labels,
-// duplicate checks, cost reports and handovers stay above the interface.
+// "The agent-runtime interface"). Every factory session read and write goes
+// through this seam so the backing runtime (Paseo today, standalone later) is
+// isolated in one adapter while roles, caps, routing, launch labels, duplicate
+// checks, cost reports and handovers stay above the interface.
 
 export const RUNTIME_KINDS = ['paseo', 'standalone'] as const;
 
@@ -17,6 +17,8 @@ export interface RuntimeErrorDetails {
   code?: number;
   stdout?: string;
   stderr?: string;
+  /** The signal that ended the runtime's command, its timeout included. */
+  signal?: string;
   reason?:
     | 'command-failed'
     | 'invalid-json'
@@ -30,6 +32,7 @@ export class RuntimeError extends Error {
   readonly code?: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly signal?: string;
   readonly reason: NonNullable<RuntimeErrorDetails['reason']>;
 
   constructor(message: string, details: RuntimeErrorDetails = {}) {
@@ -38,6 +41,7 @@ export class RuntimeError extends Error {
     this.code = details.code;
     this.stdout = details.stdout ?? '';
     this.stderr = details.stderr ?? '';
+    if (details.signal !== undefined) this.signal = details.signal;
     this.reason = details.reason ?? 'command-failed';
   }
 }
@@ -171,66 +175,132 @@ export interface SessionEntrySpec {
   mode?: string;
 }
 
+/** A local workspace the runtime opens on a folder together with the session. */
+export interface NewLocalWorkspace {
+  folder: string;
+}
+
+/**
+ * What a session starts with, as data: its role, an entry of the reviewed
+ * table, its workspace, labels and environment, and its first prompt. The
+ * runtime turns it into its own call (the Paseo runtime's `paseoRunArgs`).
+ */
 export interface SessionSpec {
   role: string;
   entry: SessionEntrySpec;
-  workspace: string;
+  /** An open workspace's ID, or a new local workspace on a folder. */
+  workspace: string | NewLocalWorkspace;
+  /** Labels in order; the factory reads `team`, `role` and its task labels back. */
   labels?: Record<string, string>;
-  env?: NodeJS.ProcessEnv;
+  /** The session's own environment; an undefined value is left out. */
+  env?: Record<string, string | undefined>;
   prompt: string;
+  /** Defaults to the role. */
   title?: string;
+  /**
+   * Wait up to this many seconds for the session's first turn to end; omitted,
+   * the start returns as soon as the runtime has taken it.
+   */
+  waitSeconds?: number;
 }
 
 export interface StartedSession {
-  id: string;
+  /**
+   * The new session's ID; absent when the runtime took the start without
+   * naming its session, which may still be listed later (a late start).
+   */
+  id?: string;
+  /** The workspace the session runs in, when it is an open one. */
   workspaceId?: string;
 }
 
+/**
+ * How a message joins a session's turn: `queue` waits for the running turn to
+ * end, `steer` joins it, `interrupt` replaces it. Omitted, the runtime's own
+ * default for the sender applies.
+ */
 export type SendBehavior = 'queue' | 'steer' | 'interrupt';
 
 export interface SendOptions {
-  noWait?: boolean;
+  /** Optional timeout in milliseconds for the underlying runtime call. */
+  timeoutMs?: number;
 }
 
+/** Whether a message was handed to the runtime; never waits for the turn. */
 export interface Delivery {
   delivered: boolean;
+  /** What the runtime said when it refused the message. */
   error?: string;
 }
 
-export interface WorkspaceSpec {
-  isolation: 'local' | 'worktree';
-  path?: string;
-  base?: string;
-  branch?: string;
-  project?: string;
-  title?: string;
-}
+/**
+ * A local workspace on a folder, or a worktree the runtime adds from a
+ * checkout on a new branch off a base.
+ */
+export type WorkspaceSpec =
+  | {
+      isolation: 'local';
+      path: string;
+      project?: string;
+      title?: string;
+    }
+  | {
+      isolation: 'worktree';
+      /** The checkout the worktree is added from. */
+      path: string;
+      project?: string;
+      title?: string;
+      /** The new branch. */
+      branch: string;
+      /** The ref the branch starts from. */
+      base: string;
+      /** The worktree folder's name. */
+      slug: string;
+    };
 
 export interface RuntimeWorkspaces {
+  /** Open a workspace: its ID and, when the runtime says, its folder. */
   create(spec: WorkspaceSpec): RuntimeWorkspace;
   list(options?: { timeoutMs?: number }): RuntimeWorkspace[];
+  /** Archive a workspace; the runtime removes a clean worktree with its last one. */
   archive(id: string): void;
 }
 
+/** A runtime write a dry run describes instead of making. */
+export type DescribedOperation =
+  | { kind: 'start'; spec: SessionSpec }
+  | { kind: 'workspace.create'; spec: WorkspaceSpec }
+  | { kind: 'workspace.archive'; id: string };
+
+/**
+ * Every read and write fails with a RuntimeError; `send` and `resume` answer a
+ * Delivery instead, since a refused message is an expected outcome.
+ */
 export interface AgentRuntime {
   readonly kind: RuntimeKind;
+  /** The providers this runtime can start, each available or not with why. */
   providers(): ProviderInfo[];
   start(spec: SessionSpec): StartedSession;
   list(scope?: ListScope): RuntimeSession[];
   send(
     id: string,
     message: string,
-    behavior: SendBehavior,
+    behavior?: SendBehavior,
     options?: SendOptions,
   ): Delivery;
   inspect(id: string): SessionDetail;
   logs(id: string, tail: number, options?: LogsOptions): SessionLogs;
   archive(id: string, options?: { force?: boolean }): void;
-  resume(id: string, prompt?: string): void;
+  /** Resume a session that stopped (at a usage limit) with a prompt queued behind any running turn. */
+  resume(id: string, prompt: string): Delivery;
+  /** Wait up to `timeoutSeconds` for a session's turn to end. */
+  wait(id: string, timeoutSeconds: number): void;
   workspace: RuntimeWorkspaces;
   usage(): AccountUsage[];
   /** Runtime projects (used by Paseo to locate the project ID for a checkout). */
   projects(): RuntimeProject[];
   /** Active runtime schedules/heartbeats (used by Paseo's heartbeat collector). */
   schedules(): RuntimeSchedule[];
+  /** What a write would run, in the runtime's own terms, for a dry run's log. */
+  describe(operation: DescribedOperation): string;
 }

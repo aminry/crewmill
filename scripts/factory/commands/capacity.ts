@@ -14,6 +14,7 @@ export default {
     const { readRoster } = await import('../product.ts');
     const { recordedLimits } = await import('../limit-resume.ts');
     const { capacityLines } = await import('../router.ts');
+    const { readProviders } = await import('../runtime-providers.ts');
     const {
       factorySessions,
       inactiveCapacityRoles,
@@ -116,6 +117,7 @@ export default {
       ),
       readUsageHistory(sharedRoot(paths), now),
       current(paths),
+      readProviders(sharedRoot(paths), now),
     ))
       process.stdout.write(`${line}\n`);
     return 0;
