@@ -786,16 +786,23 @@ export function statusLines(input: StatusInput): string[] {
       // An approved head names the merge job's own reason first, where it
       // lands these pull requests: the collector's blockers read only
       // GitHub's checks, not the contract runs (issue 316).
+      // Pending fold-ins hold the head whatever else passes and need the
+      // lead or a push, so they stay named beside the merge job's reason,
+      // which reads CI and the contract runs before them.
+      const judged =
+        kind === 'approved'
+          ? mergeJobReason(input.factoryMerge, pull.id, pull.sha)
+          : null;
+      const held = foldIns.length ? foldInReason(foldIns) : null;
       const status =
         kind === 'approved'
-          ? (mergeJobReason(input.factoryMerge, pull.id, pull.sha) ??
-            (foldIns.length
-              ? foldInReason(foldIns)
-              : queueReason(
-                  pull.fields.queueBlockers,
-                  'ready for a queue request',
-                  'waiting for queue conditions',
-                )))
+          ? judged || held
+            ? [...new Set([held, judged].filter(Boolean))].join('; ')
+            : queueReason(
+                pull.fields.queueBlockers,
+                'ready for a queue request',
+                'waiting for queue conditions',
+              )
           : kind === 'queued'
             ? draft
               ? queueDraftStatus(draft)
@@ -1235,7 +1242,7 @@ export function unmarkedFactoryLines(
  * it found unmet, such as a gate, Factory CI, the contract runs, a conflict or
  * the hold label. Null when the merge job does not land the product's pull
  * requests (another project's installation), or its last line is about
- * another head or says nothing of this one.
+ * another head or is no refusal (it queued or merged the head).
  */
 export function mergeJobReason(
   factoryMerge: StatusInput['factoryMerge'],
@@ -1251,10 +1258,11 @@ export function mergeJobReason(
     : undefined;
   const prefix = `#${id} at ${sha.slice(0, 8)}: `;
   if (!line?.startsWith(prefix)) return null;
-  const reason = line
-    .slice(prefix.length)
-    .replace(/^not (?:merged|queued), /, '')
-    .trim();
+  // Only a refusal: a line saying it queued or merged the head speaks of a
+  // pull request the collector has not seen leave this list yet.
+  const said = line.slice(prefix.length);
+  if (!/^not (?:merged|queued|updated|judged), /.test(said)) return null;
+  const reason = said.replace(/^not (?:merged|queued|updated), /, '').trim();
   return reason ? clip(reason, 120) : null;
 }
 

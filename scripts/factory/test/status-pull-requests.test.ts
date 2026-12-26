@@ -2,10 +2,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { emptyState } from '../fold.ts';
-import { G6_APPROVAL, PRODUCT } from '../project.ts';
+import { FACTORY, G6_APPROVAL, PRODUCT } from '../project.ts';
 import { compiledReviewPolicy } from '../review-policy.ts';
 import type { ProjectFile, ReviewPolicy } from '../project-types.ts';
 import {
+  mergeJobReason,
   pullKind,
   pullTrouble,
   readFactoryMerge,
@@ -704,6 +705,59 @@ test("an approved head not queued gives the merge job's own reason where it land
       said: { 4131: '#4131 at aaaaaaaa: not merged, it has the hold label' },
     }),
   ).toMatch(/\(missing passing review gate\)$/);
+  // Where the product is the factory's repository, that older file speaks
+  // for it.
+  expect(
+    mergeJobReason(
+      {
+        said: { 4131: '#4131 at aaaaaaaa: not merged, it has the hold label' },
+      },
+      '4131',
+      HEAD,
+      FACTORY.repo,
+    ),
+  ).toBe('it has the hold label');
+  // Only a refusal is a reason: a line that queued or merged the head speaks
+  // of a pull request the collector has not yet seen leave this list.
+  for (const line of [
+    '#4131 at aaaaaaaa: queued (G5 approved, Factory CI result green)',
+    '#4131 at aaaaaaaa: merged (G5 approved, Factory CI result green)',
+  ])
+    expect(approved(said(line))).toMatch(/\(missing passing review gate\)$/);
+  expect(
+    approved(said('#4131 at aaaaaaaa: not judged, could not read pulls/4131')),
+  ).toMatch(/\(not judged, could not read pulls\/4131\)$/);
+
+  // Pending fold-ins hold the head whatever else passes, so they stay named
+  // beside the merge job's reason, which it reads before them (G6 on #343).
+  pull.fields.headReviews = [
+    {
+      head: HEAD,
+      reviewer: 'G5',
+      word: 'APPROVE',
+      at: '2026-12-12T11:19:48Z',
+      id: 7650630295,
+      foldIns: 2,
+    },
+  ];
+  expect(pullKind(pull)).toBe('approved');
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, the contract runs are queued on aaaaaaaa, next in line',
+      ),
+    ),
+  ).toMatch(
+    /\(approved, fold-ins pending: 2 from G5; the contract runs are queued on aaaaaaaa, next in line\)$/,
+  );
+  // Once the merge job reaches them, it names the same, once.
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, approved, fold-ins pending: 2 from G5',
+      ),
+    ),
+  ).toMatch(/\(approved, fold-ins pending: 2 from G5\)$/);
 });
 
 test('an approval that lists fold-in items reads as approved, fold-ins pending until the lead releases the head', () => {
