@@ -82,10 +82,18 @@ pnpm_install_in() {
 # A PATH entry is read as bash searches it (a leading ~, repeated slashes,
 # links), and a found folder no entry names, or a tool the job PATH would run
 # another copy of, stops the installer naming the tool.
-#   path=$(job_path <installer> <tool>...)
+# --first puts a folder before them, such as the installation's own commands,
+# which the job must find before any other copy; a tool it holds another copy
+# of stops the installer too.
+#   path=$(job_path <installer> [--first <folder>] <tool>...)
 job_path() {
   job_path_name=$1
   shift
+  job_path_first=
+  if [ "${1:-}" = --first ]; then
+    job_path_first=$(job_path_trim "$2")
+    shift 2
+  fi
   job_path_tab=$(printf '\t')
   # Each tool's folder, as found and as resolved: "<resolved><TAB><found>".
   job_path_found=
@@ -113,6 +121,16 @@ $job_path_found
 EOF
   done
   job_path_dirs=${job_path_dirs#:}
+  if [ -n "$job_path_first" ]; then
+    job_path_rest=$job_path_dirs:
+    job_path_dirs=$job_path_first
+    while [ -n "$job_path_rest" ]; do
+      job_path_entry=${job_path_rest%%:*}
+      job_path_rest=${job_path_rest#*:}
+      [ -z "$job_path_entry" ] || [ "$job_path_entry" = "$job_path_first" ] ||
+        job_path_dirs="$job_path_dirs:$job_path_entry"
+    done
+  fi
   for job_path_tool in "$@"; do
     job_path_program=$(job_path_program "$job_path_name" "$job_path_tool") || return 1
     job_path_folder=$(job_path_trim "${job_path_program%/*}")
@@ -127,6 +145,10 @@ EOF
     # The same file, however each spells its folder.
     if [ -z "$job_path_runs" ] ||
       [ "$(job_path_folder "${job_path_runs%/*}")" != "$(job_path_folder "$job_path_folder")" ]; then
+      if [ -n "$job_path_first" ] && [ "${job_path_runs%/*}" = "$job_path_first" ]; then
+        echo "$job_path_name: $job_path_first, which the job searches first, has another $job_path_tool than $job_path_program; remove one of them, or put $job_path_first before ${job_path_program%/*} on PATH" >&2
+        return 1
+      fi
       echo "$job_path_name: a job would run $job_path_tool as ${job_path_runs:-nothing}, not $job_path_program" >&2
       return 1
     fi
