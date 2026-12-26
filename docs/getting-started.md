@@ -86,11 +86,18 @@ crewmill chat
 
 Each line you type goes to the lead, and its replies show as they come; Ctrl-D leaves.
 
+Use the arrow keys to choose an option and Space to toggle multiple selections.
+Each step lists its findings and one summary per change.
+Choose Yes at the preview prompt to inspect the full changes.
+Press Enter at the change confirmation to apply them.
+
 ## 5. Switch the task runner on
 
 The task runner starts a fresh builder session for each open task issue a builder seat can take, and `dry` only logs what it would start.
 Once its first dry pass finishes, the `verify` step asks whether to switch it on.
-Switching it on starts paid sessions, so Enter keeps it dry, the question is asked again on every run, and only a yes switches it on.
+In the terminal, Enter switches it on and lets builders start paid sessions on open task issues.
+Choose No to keep it dry.
+An answers file must supply `taskRunner` on each run.
 
 To read the dry pass's log first and switch it on later, run:
 

@@ -1,3 +1,4 @@
+import * as ui from '@clack/prompts';
 // The `crewmill setup` and `crewmill doctor` front ends: the arguments, the
 // answers file, and the terminal's prompts.
 import { spawnSync } from 'node:child_process';
@@ -297,16 +298,81 @@ function questionPrompt(question: Question) {
   return `${lines.join('\n')}\n> `;
 }
 
+function answered<T>(value: T | symbol): T {
+  if (typeof value === 'symbol')
+    throw new Error('Setup cancelled. Run setup again to resume.');
+  return value;
+}
+
+async function wizard(q: Question): Promise<string> {
+  const message = q.prompt;
+  const options = q.options?.map(({ value, label }) => ({ value, label }));
+  const initial = q.suggestion;
+  if (q.secret) return answered(await ui.password({ message }));
+  if (q.kind === 'boolean')
+    return answered(
+      await ui.confirm({
+        message,
+        initialValue: q.id === 'taskRunner' || initial === true,
+      }),
+    )
+      ? 'yes'
+      : 'no';
+  if (options?.length && q.kind === 'choice')
+    return answered(
+      await ui.select({
+        message,
+        options,
+        initialValue: typeof initial === 'string' ? initial : undefined,
+      }),
+    );
+  if (options?.length && q.kind === 'list')
+    return answered(
+      await ui.multiselect({
+        message,
+        options,
+        initialValues: Array.isArray(initial) ? initial : [],
+        required: false,
+      }),
+    ).join(',');
+  return answered(
+    await ui.text({
+      message,
+      placeholder: Array.isArray(initial)
+        ? initial.join(', ')
+        : String(initial ?? ''),
+    }),
+  );
+}
+
 export function realSetupIo(interactive: boolean): SetupIo {
+  const tty = interactive && process.stdin.isTTY && process.stdout.isTTY;
   const out = (line: string) => process.stdout.write(`${line}\n`);
   return {
     out,
     err: (line) => process.stderr.write(`${line}\n`),
     interactive,
+    ...(tty
+      ? {
+          start: (message: string) => {
+            const spin = ui.spinner();
+            spin.start(message);
+            return () => spin.stop(message);
+          },
+        }
+      : {}),
     ask: (question) =>
-      readLine(questionPrompt(question), question.secret === true),
-    confirm: async (question) =>
-      /^y(es)?$/i.test((await readLine(`${question} [y/N] `, false)).trim()),
+      tty
+        ? wizard(question)
+        : readLine(questionPrompt(question), question.secret === true),
+    confirm: async (question, initial = true) =>
+      tty
+        ? answered(
+            await ui.confirm({ message: question, initialValue: initial }),
+          )
+        : /^(y(es)?)?$/i.test(
+            (await readLine(`${question} [Y/n] `, false)).trim(),
+          ),
     waitForPerson: async (change) => {
       if (!interactive)
         throw new Error(
@@ -484,7 +550,9 @@ export async function setupCommand(
   const { repo, ...rest } = parsed;
   const options: Omit<ParsedSetupArgs, 'repo'> = { ...rest };
   delete options.ownerPasskeyFile;
-  const io = realSetupIo(interactive && !parsed.answersFile);
+  const io = realSetupIo(
+    interactive && !parsed.answersFile && !options.dryRun && !options.planJson,
+  );
   let deps: EngineDeps;
   try {
     deps = await depsFor(io);

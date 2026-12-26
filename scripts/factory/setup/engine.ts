@@ -49,7 +49,8 @@ export interface SetupIo {
   interactive: boolean;
   /** Reads one answer as typed (hidden for a secret); '' takes the suggestion. */
   ask: (question: Question) => Promise<string>;
-  confirm: (question: string) => Promise<boolean>;
+  start?: (message: string) => () => void;
+  confirm: (question: string, initial?: boolean) => Promise<boolean>;
   /** Shows a manual change and resolves once the person says it is done. */
   waitForPerson: MakeDeps['waitForPerson'];
   now: () => Date;
@@ -917,7 +918,7 @@ function printing(deps: EngineDeps): EngineDeps {
       // The person sees a printable copy; the engine parses what they type
       // against its own question, so the value taken is unchanged.
       ask: (question) => io.ask(shownQuestion(question)),
-      confirm: (text) => io.confirm(printable(text)),
+      confirm: (text, initial) => io.confirm(printable(text), initial),
       waitForPerson: (change) =>
         io.waitForPerson({
           ...change,
@@ -975,7 +976,12 @@ async function setupRun(
           changesNothing,
         ),
       );
-    let detected = await detect();
+    const stop = io.start?.('Checking ' + step.id);
+    let detected = await detect().finally(stop);
+    if (io.start) {
+      io.out('  Detected');
+      for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    }
     let settled = await answering.settle(step, detected, !changesNothing);
     // A step detects with the answers it has (a path, a repository), so once
     // a person answers one of its questions it detects again before it plans.
@@ -996,15 +1002,26 @@ async function setupRun(
       );
       continue;
     }
-    io.out('  detected:');
-    for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    if (!io.start) {
+      io.out('  detected:');
+      for (const line of indent(detectionLines(detected), '    ')) io.out(line);
+    }
     if (!changes) {
       for (const line of indent(questionLines(settled.open))) io.out(line);
       io.out('  changes: waiting on the answers above');
       continue;
     }
-    for (const line of indent(previewLines(changes, deps.userHome)))
-      io.out(line);
+    if (io.start && changes.length && !options.yes) {
+      for (const change of changes) io.out('  - ' + change.summary);
+    }
+    if (
+      !io.start ||
+      !changes.length ||
+      options.yes ||
+      (await io.confirm('Show full preview?', false))
+    )
+      for (const line of indent(previewLines(changes, deps.userHome)))
+        io.out(line);
     const page =
       approval?.passkey && approval.required
         ? await setupPage(deps, publicAnswers(answering))
@@ -1035,8 +1052,19 @@ async function setupRun(
               : `setup: step ${step.id} has changes to make: run again with --yes to make them, or in a terminal to confirm`,
             2,
           );
-        if (!(await io.confirm(`Make these ${changes.length} changes?`)))
-          throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
+        if (
+          !(await io.confirm(
+            changes.length === 1
+              ? 'Make this change?'
+              : `Make these ${changes.length} changes?`,
+          ))
+        )
+          throw new SetupStop(
+            io.start
+              ? `Setup stopped. The ${step.id} step was not applied. Run scripts/setup.sh again to resume.`
+              : `setup: stopped before ${step.id}'s changes`,
+            1,
+          );
       }
       const approved =
         signed && passkey

@@ -485,6 +485,22 @@ describe('apply makes only what plan returned', () => {
     ]);
   });
 
+  test('Enter skips details and applies a single summarized change', async () => {
+    const home = testTempDir('setup-wizard-');
+    const person = harness([fileStep(join(home, 'settings.txt'), 'x\n')], {
+      home,
+      interactive: true,
+    });
+    const questions: string[] = [];
+    person.deps.io.start = () => () => {};
+    person.deps.io.confirm = async (message, initial = true) => {
+      questions.push(message);
+      return initial;
+    };
+    expect(await runSetup(person.deps, options())).toBe(0);
+    expect(questions).toEqual(['Show full preview?', 'Make this change?']);
+  });
+
   test('asks before making changes, and needs --yes without a person', async () => {
     const home = testTempDir('setup-confirm-');
     const path = join(home, 'settings.txt');
