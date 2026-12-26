@@ -111,9 +111,11 @@ test('a daemon down is not raised before its limit, then once while it stays dow
   const down = `INCIDENT runtime-down runtime:paseo down ${RUNTIME_DOWN_LIMIT_MIN}`;
   expect(t.tick(RUNTIME_DOWN_LIMIT_MIN).lines).toEqual([down]);
   // A lead on the daemon that is down cannot take it: it is tried again,
-  // not lost, with the minutes it has lasted.
+  // not lost, with the minutes it has lasted. The unreadable session list
+  // says so, not that the lead is gone (issue 274).
   expect(t.out).toEqual([
-    `not sent: ${LEAD.slice(0, 8)} is not a listed ${PROJECT.team} lead session (archived, or the brief lags a recycle)`,
+    'not sent: session list unreadable: paseo ls --json failed: Cannot connect to daemon at home /var/lib/paseo: Daemon is not running',
+    `kept for the next tick: ${down}`,
   ]);
   expect(t.tick(RUNTIME_DOWN_LIMIT_MIN + 2).lines).toEqual([
     `INCIDENT runtime-down runtime:paseo down ${RUNTIME_DOWN_LIMIT_MIN + 2}`,
