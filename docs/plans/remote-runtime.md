@@ -244,15 +244,20 @@ Its `crewmill`, `crewmill-task`, `gh` and git's `origin` are relay clients that 
   The remote host cannot open a connection to the installation, and the socket exists only while the installation keeps the connection up.
 - **Which session asks**: each turn gets a random token in its environment (`CREWMILL_RELAY_TOKEN`), which the supervisor records (hashed) with the running turn.
   The relay serves a request only when its token is that of a turn running on the host whose socket it came from, and runs it with that session's `CREWMILL_SESSION_ID`, so a request can never act for a session placed elsewhere or for one whose turn ended.
+  Processes of one user can read each other's environments, so the token does not keep two sessions on the same host apart; that is no weaker than today, where every local session runs as the owner, and a host's `roles` decide which sessions share it.
+- **What a request may carry**: the command's name from a fixed list, its arguments, standard input up to a size limit, and the session's token; the relay takes no environment variable, working folder or path from it.
+  It runs the command without a shell, with the installation's own environment plus the session's ID and role, in the checkout of the project the session's record names, with a time limit and a cap on the requests a session runs at once.
 - **Factory commands**: `crewmill` and `crewmill-task` run on the installation with its own environment, in the project's checkout, with the session's ID and role.
   The relay step lists every factory command a session runs and what each reads from its working folder; a command that reads the session's worktree takes what it needs from the session's record (its branch) or as an explicit argument instead.
 - **`gh`**: API commands run on the installation with the owner's login, in the project's checkout, so `gh` infers the same repository as in the worktree.
   The few `gh` commands that read or write the local repository (`gh pr checkout`) run in the relay client itself, as the git commands they stand for, through the git relay.
   The relay serves an allow-list of `gh` commands and `gh api` methods and paths, built from the factory's own prompts and a recorded rehearsal; it refuses `gh auth token` and every other way to read the login, and any call that would make a credential that lasts (keys, deploy keys, tokens, webhooks, secrets, collaborators), with the reason.
+  `gh api graphql` serves queries, and only the mutations the allow-list names, since one GraphQL call can otherwise write anything the login can.
 - **Git**: the remote clone's `origin` is `crewmill::<project>`, and `git-remote-crewmill` (a git remote helper with the `connect` capability) carries git's own protocol through the relay to a bare relay repository on the installation (`relay/<host>/<project>.git`, borrowing the product checkout's objects as alternates).
   - A fetch first brings the relay repository up to date from GitHub (its branches and the pull request heads, at most once every 30 seconds and one fetch at a time), then serves it.
   - A push lands in the relay repository, whose `pre-receive` hook accepts only an update of the session's own branch (its workspace's branch, or the branch of the pull request its claim names), no delete, no tag and never the base branch, then pushes it to GitHub with the installation's login and `--force-with-lease` on the old value.
     The hook fails the push with GitHub's own answer when GitHub refuses it, so a session sees the same success or error as from a local push.
+    Pushes to one branch run one at a time, so two pushes cannot race between the relay repository and GitHub.
 - **What it records**: one line per request in `relay.log` in the home: the time, the host, the session, the command and its arguments with any `-f`/`--field` value cut, the exit code and the duration, never its output.
 
 ## Credentials
@@ -269,6 +274,16 @@ Its `crewmill`, `crewmill-task`, `gh` and git's `origin` are relay clients that 
 - The installation's key is pinned in the runner user's `authorized_keys` with a forced command (`crewmill-runner ssh-serve`) and only the forwarding the relay needs (`restrict` with the streamlocal forwarding re-enabled), which the first host step checks against the host's OpenSSH version.
 - A compromised remote host can still act for the sessions running there through the relay while the connection is up, as any local session can; it cannot keep a credential, act for another host's sessions, act once the installation drops the connection, or push anything but those sessions' own branches.
 
+### What the installation trusts from a host
+
+A session on a host can change anything its user owns there, the runner's own release and the relay clients included, so the installation treats every answer from a host as untrusted input.
+
+- A `poll` answer is checked against the turns the installation asked about: output for another key, or an offset that does not follow the one it holds, is refused, and each answer has a size limit.
+- Turn output is read as a local CLI's is today (JSON lines, every shown line made printable), so a forged result can misstate the turn's own cost or text, as a local CLI could, and nothing else.
+- A shared file comes back only for a path the session's spec declared as `both`, as a regular file under a size limit, written by the installation to its own path for it; a name, a link or another path in the answer is refused.
+- A `work` answer can only delay an archive (a session that looks busy) or let it go ahead, which the archive's own checks (a clean worktree, pushed work) still guard.
+- The host's answers never choose what the relay runs, which repository it pushes to, or what the installation writes beyond the turn folders and the declared files.
+
 ## State and recovery
 
 The installation's records stay the truth for everything the factory reads; a remote host holds only the running turns' spools, its clones and worktrees, the provider sessions' history and the shared files' copies.
@@ -281,7 +296,7 @@ The installation's records stay the truth for everything the factory reads; a re
 | The remote host restarts | The turn's CLI is gone with no result: its messages go back to the inbox once, marked as possibly repeated, as for a local turn the Mac's restart ended. The worktree and the provider's history are still there, so the next turn resumes on the same host. |
 | The host stays unreachable | Polls fail and the turn stays running for the factory until its deadline and a grace (10 minutes); then the supervisor records it lost (`host-unreachable`), hands its messages back, holds the session with that reason, and the watch tells the lead. |
 | A start's answer is lost | The record says starting on the host, so the next tick starts the same key again, which the daemon answers once. |
-| The host comes back after its sessions were moved | The daemon's turns for sessions the installation no longer places there are refused at the next poll and stopped; their worktrees stay until the workspace sweep there finds them clean and no record names them. |
+| The host comes back after its sessions were moved | The installation tells the daemon to stop any turn of a session it no longer places there, and refuses their output; their worktrees stay until the workspace sweep finds them clean and no record names them. |
 
 - A session's host is set when it starts and never changes: its provider history and its worktree are there.
 - A task whose session was held as `host-unreachable` is restarted by the task runner as a stopped task is today: on the same host once it is back, or on another host (or `local`) after the resume window, from its pushed branch and its saved handover, with a note that commits not pushed may be on the old host.
@@ -304,7 +319,7 @@ A session reads and writes some files outside its worktree, and the factory read
 - Archiving a session removes its worktree on the host with `git worktree remove` when `git status` is clean and no other live session runs in it, as today, and keeps it with the reason otherwise.
 - A replacement or a resumed task opens its local workspace on its predecessor's worktree on the same host; when that host is gone, it gets a fresh worktree from the pushed branch where it is placed.
 - A review's folder (`review-<id>`) is in the host's scratch root, and the review fetches the pull request's head through the git relay.
-- The runner's workspace sweep removes clean worktrees no record names and old scratch folders, on the rules the installation's sweeps use, and reports what it kept.
+- The installation's workspace sweep covers each host through `TurnHost.git`: it removes the host's clean worktrees that no record names and its old scratch folders, on the rules it uses locally, and reports what it kept; the runner holds no records, so it never decides what to remove.
 
 ## Placement
 
@@ -439,6 +454,7 @@ tasks:
     acceptance:
       - The supervisor runs a session placed on a host through the runner over one multiplexed SSH connection per host, with one poll per host per tick.
       - A remote turn's output is appended to the installation's turn folder, so cost, tokens, quota, crewmill chat and the dashboard read it as they read a local turn's.
+      - A poll answer for a key not asked about, an offset that does not follow the one held, or over the size limit is refused, with a test.
       - A dropped connection, a supervisor restart and a lost start answer each lose no turn, and a host unreachable past the turn's deadline and grace holds the session as host-unreachable, each proven against a runner on the same machine.
   - key: command-relay
     title: Relay a remote session's crewmill, crewmill-task and gh calls to the installation
@@ -448,7 +464,8 @@ tasks:
     acceptance:
       - A relay process on the installation serves a forwarded socket per host and runs each request only for a turn running on that host, by its token.
       - crewmill and crewmill-task run on the installation with the session's identity, and the commands that read a session's working folder take what they need from its record or an argument instead.
-      - gh calls outside the allow-list, gh auth token and calls that would make a lasting credential are refused with the reason, each with a test.
+      - gh calls outside the allow-list, gh auth token, GraphQL mutations not listed and calls that would make a lasting credential are refused with the reason, each with a test.
+      - A request's environment, working folder and paths are never used, the command runs without a shell, and a token of an ended turn or of another host's turn is refused, each with a test.
       - Every request writes one line to relay.log without its output.
   - key: git-relay
     title: Fetch and push a remote session's branch through the installation
@@ -457,7 +474,7 @@ tasks:
     depends: [command-relay]
     acceptance:
       - A remote clone's origin is a crewmill remote whose fetches and pushes reach a relay repository on the installation through the relay.
-      - A push lands on GitHub only for the session's own branch, never deletes, tags or the base branch, and fails with GitHub's own answer when GitHub refuses it.
+      - A push lands on GitHub only for the session's own branch, never deletes, tags or the base branch, and fails with GitHub's own answer when GitHub refuses it, each refusal with a test.
       - Fetches bring the relay repository up to date from GitHub at most once every 30 seconds, one at a time.
   - key: shared-files
     title: Mirror the files a remote session shares with the factory
@@ -467,6 +484,7 @@ tasks:
     acceptance:
       - SessionSpec.files declares shared files, and the prompt builders declare the slot handover and a resumed task's saved handover there.
       - An in file goes out before each turn, and a both file the session changed comes back with each poll and is written on the installation atomically.
+      - A host answer that names an undeclared path, a link, a non-regular file or a file over the size limit is refused, with a test.
       - Prompts name the paths a session can open on its host, and every factory writer of a slot handover writes it only between its session's turns.
   - key: remote-workspaces
     title: Add, archive and sweep worktrees on a remote host
@@ -476,7 +494,7 @@ tasks:
     acceptance:
       - A worktree workspace placed on a host is added from that host's clone after a fetch through the git relay, and its record holds the host and folder.
       - Archiving removes a clean worktree on the host as today and keeps a dirty one with the reason.
-      - The runner's sweep removes clean worktrees no record names and old scratch folders, and reports what it kept.
+      - The installation's workspace sweep removes a host's clean worktrees no record names and its old scratch folders, and reports what it kept.
   - key: hosts-setup-step
     title: Install, check and upgrade remote hosts from setup and the doctor
     role: platform
