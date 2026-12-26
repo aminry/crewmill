@@ -724,6 +724,14 @@ test("an approved head not queued gives the merge job's own reason where it land
     '#4131 at aaaaaaaa: merged (G5 approved, Factory CI result green)',
   ])
     expect(approved(said(line))).toMatch(/\(missing passing review gate\)$/);
+  // GitHub refusing a direct merge is a refusal too (G6 on #343).
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: merge refused by GitHub: Head branch was modified',
+      ),
+    ),
+  ).toMatch(/\(merge refused by GitHub: Head branch was modified\)$/);
   expect(
     approved(said('#4131 at aaaaaaaa: not judged, could not read pulls/4131')),
   ).toMatch(/\(not judged, could not read pulls\/4131\)$/);
@@ -755,6 +763,15 @@ test("an approved head not queued gives the merge job's own reason where it land
     approved(
       said(
         '#4131 at aaaaaaaa: not merged, approved, fold-ins pending: 2 from G5',
+      ),
+    ),
+  ).toMatch(/\(approved, fold-ins pending: 2 from G5\)$/);
+  // A pass older than the collector's read names another count: the
+  // collector's alone.
+  expect(
+    approved(
+      said(
+        '#4131 at aaaaaaaa: not merged, approved, fold-ins pending: 1 from G5',
       ),
     ),
   ).toMatch(/\(approved, fold-ins pending: 2 from G5\)$/);

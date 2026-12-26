@@ -797,7 +797,14 @@ export function statusLines(input: StatusInput): string[] {
       const status =
         kind === 'approved'
           ? judged || held
-            ? [...new Set([held, judged].filter(Boolean))].join('; ')
+            ? [
+                held,
+                // The merge job naming fold-ins too: one count, the
+                // collector's, which may be a pass newer.
+                held && judged?.startsWith(FOLD_INS_PENDING) ? null : judged,
+              ]
+                .filter(Boolean)
+                .join('; ')
             : queueReason(
                 pull.fields.queueBlockers,
                 'ready for a queue request',
@@ -1236,6 +1243,9 @@ export function unmarkedFactoryLines(
     );
 }
 
+/** How foldInReason starts, before its counts. */
+const FOLD_INS_PENDING = foldInReason([]).split(':')[0]!;
+
 /**
  * Why the merge job did not land a product pull request's head, in its own
  * words from its last pass (factory-merge.ts): the first landing requirement
@@ -1261,7 +1271,12 @@ export function mergeJobReason(
   // Only a refusal: a line saying it queued or merged the head speaks of a
   // pull request the collector has not seen leave this list yet.
   const said = line.slice(prefix.length);
-  if (!/^not (?:merged|queued|updated|judged), /.test(said)) return null;
+  if (
+    !/^(?:not (?:merged|queued|updated|judged), |merge refused by GitHub)/.test(
+      said,
+    )
+  )
+    return null;
   const reason = said.replace(/^not (?:merged|queued|updated), /, '').trim();
   return reason ? clip(reason, 120) : null;
 }
