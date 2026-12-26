@@ -6,7 +6,8 @@
 // runtime's CREWMILL_SESSION_ID). `ps -E` shows environments, which hold
 // credentials: only that one ID is read from them, and nothing of a command
 // line leaves this module.
-import type { Runner } from './runner.ts';
+import { readFileSync } from 'node:fs';
+import { realRunner, type Runner } from './runner.ts';
 import { SESSION_ID_VARIABLES } from './runtime/runtime.ts';
 
 const SESSION_ID_IN_ENV = new RegExp(
@@ -53,7 +54,10 @@ export function sessionWork(
   self: number = process.pid,
 ): Work | null | 'unread' {
   const plain = run('ps', ['-axww', '-o', 'pid=,ppid=,command=']);
-  const withEnv = run('ps', ['-axEww', '-o', 'pid=,command=']);
+  const linux = process.platform === 'linux' && run === realRunner;
+  const withEnv = linux
+    ? { code: 0, stdout: '' }
+    : run('ps', ['-axEww', '-o', 'pid=,command=']);
   if (plain.code !== 0 || withEnv.code !== 0) return 'unread';
   const processes = new Map<number, { parent: number; args: string }>();
   for (const line of plain.stdout.split('\n')) {
@@ -71,6 +75,28 @@ export function sessionWork(
     const args = processes.get(Number(row[1]))?.args;
     if (args !== undefined && row[2]!.startsWith(`${args} `))
       environments.set(Number(row[1]), row[2]!.slice(args.length));
+  }
+  if (linux) {
+    for (const pid of processes.keys()) {
+      try {
+        const values = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+        environments.set(
+          pid,
+          ' ' +
+            values
+              .filter(
+                (value) =>
+                  value.startsWith('PATH=') ||
+                  SESSION_ID_VARIABLES.some((name) =>
+                    value.startsWith(name + '='),
+                  ),
+              )
+              .join(' '),
+        );
+      } catch {
+        // A process can exit between ps and the read.
+      }
+    }
   }
   if (!/ PATH=/.test(environments.get(self) ?? '')) return 'unread';
   // Every ID the nearest environment with one shows: another value can quote

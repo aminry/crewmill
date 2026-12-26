@@ -1,0 +1,258 @@
+import { createServer, createConnection } from 'node:net';
+import { join, resolve, sep } from 'node:path';
+import {
+  readdirSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  existsSync,
+  rmSync,
+  realpathSync,
+  openSync,
+  readSync,
+  closeSync,
+  statfsSync,
+} from 'node:fs';
+import {
+  createLocalTurnHost,
+  type TurnLaunch,
+  type TurnRef,
+} from './runtime/standalone/turn-host.ts';
+import { STANDALONE_ADAPTERS } from './runtime/standalone/adapters.ts';
+import { writeWhole } from './runtime/standalone/store.ts';
+import { sessionWork } from './session-work.ts';
+import { realRunner } from './runner.ts';
+
+type Key = Pick<TurnRef, 'session' | 'n'>;
+export type Request = { version: number } & (
+  | { op: 'hello' }
+  | { op: 'start'; launch: TurnLaunch }
+  | { op: 'poll'; turn: Key; output: number; stderr: number }
+  | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
+  | { op: 'leaders' | 'work'; session: string }
+  | { op: 'git'; cwd: string; args: string[] }
+  | { op: 'sync'; files: TurnLaunch['files'] }
+);
+
+function chunk(path: string, offset: number) {
+  if (!Number.isSafeInteger(offset) || offset < 0)
+    throw Error('invalid offset');
+  if (!existsSync(path)) return '';
+  const fd = openSync(path, 'r');
+  try {
+    const bytes = Buffer.alloc(65536);
+    return bytes
+      .subarray(0, readSync(fd, bytes, 0, bytes.length, offset))
+      .toString('base64');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function diskUsage(home: string, budgetGb: number, active: string[]) {
+  const candidates: { path: string; mtime: number; size: number }[] = [];
+  function measure(path: string): { size: number; mtime: number } {
+    const stat = lstatSync(path);
+    let size = stat.blocks * 512;
+    let mtime = stat.mtimeMs;
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(path)) {
+        const child = measure(join(path, name));
+        size += child.size;
+        mtime = Math.max(mtime, child.mtime);
+      }
+    }
+    return { size, mtime };
+  }
+  let bytes = measure(home).size;
+  for (const root of ['scratch', 'cache', 'logs']) {
+    const dir = join(home, root);
+    if (!existsSync(dir) || !lstatSync(dir).isDirectory()) continue;
+    for (const name of readdirSync(dir)) {
+      const path = join(dir, name);
+      if (active.some((value) => value.includes(path))) continue;
+      candidates.push({ path, ...measure(path) });
+    }
+  }
+  for (const item of candidates.sort((a, b) => a.mtime - b.mtime)) {
+    if (bytes <= budgetGb * 1e9) break;
+    rmSync(item.path, { recursive: true, force: true });
+    bytes -= item.size;
+  }
+  return { bytes, budgetGb };
+}
+
+export function handler(home: string, stopPct = 95, budgetGb = 50) {
+  const active = new Map<string, string>();
+  function cleanup() {
+    const sessions = join(home, 'sessions');
+    if (existsSync(sessions)) {
+      for (const session of readdirSync(sessions)) {
+        const last = join(folder(session), 'last');
+        if (!existsSync(last)) continue;
+        const n = Number(readFileSync(last, 'utf8'));
+        if (state({ session, n }).running)
+          active.set(
+            session,
+            readFileSync(join(turnPath(session, n), 'launch'), 'utf8'),
+          );
+        else active.delete(session);
+      }
+    }
+    return diskUsage(home, budgetGb, [...active.values()]);
+  }
+
+  const folder = (id: string) => {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw Error('invalid session');
+    return join(home, 'sessions', id);
+  };
+  const turnPath = (id: string, n: number) => {
+    if (!Number.isSafeInteger(n) || n < 0) throw Error('invalid turn');
+    return join(folder(id), 'turns', String(n));
+  };
+  const host = createLocalTurnHost({
+    store: {
+      folder,
+      turnPath,
+      mcpConfigPath: (id) => join(folder(id), 'mcp.json'),
+    },
+    env: process.env,
+    adapters: STANDALONE_ADAPTERS,
+  });
+  function check(path: string) {
+    let at = resolve(path);
+    if (!at.startsWith(home + sep)) throw Error('outside runner home');
+    while (!existsSync(at)) at = resolve(at, '..');
+    if (realpathSync(at) !== at) throw Error('linked path');
+  }
+  function state(key: Key) {
+    const path = join(turnPath(key.session, key.n), 'pid');
+    const pid = Number(readFileSync(path, 'utf8'));
+    const turn = { ...key, pid };
+    const running = pid > 0 && host.poll([turn])[0];
+    if (pid && !running) {
+      host.finish(turn);
+      writeWhole(path, '0');
+    }
+    return { pid, running };
+  }
+  return (r: Request) => {
+    if (r.version !== 1) throw Error('runner requires version 1');
+    const { blocks, bavail } = statfsSync('/');
+    const usedPct = 100 * (1 - bavail / blocks);
+    switch (r.op) {
+      case 'hello':
+        return { home, platform: process.platform, version: 1 };
+      case 'leaders':
+        return host.leaders(r.session);
+      case 'work':
+        return {
+          work: sessionWork(realRunner, r.session),
+          ...cleanup(),
+          usedPct,
+          stopPct,
+        };
+      case 'git':
+        check(r.cwd);
+        return host.git(r.cwd, r.args);
+      case 'sync':
+        for (const file of r.files) {
+          check(file.path);
+          writeWhole(file.path, file.text);
+        }
+        return true;
+      case 'start': {
+        const l = r.launch;
+        const dir = turnPath(l.session, l.n);
+        const last = join(folder(l.session), 'last');
+        const previous = existsSync(last)
+          ? Number(readFileSync(last, 'utf8'))
+          : -1;
+        if (l.n < previous) throw Error('stale turn');
+        if (l.n === previous) return state(l);
+        if (previous >= 0 && state({ session: l.session, n: previous }).running)
+          throw Error('session busy');
+        if (usedPct >= stopPct)
+          return {
+            retryLater: true,
+            error: 'root filesystem reached diskStopPct',
+          };
+        if (l.folder !== dir) throw Error('invalid folder');
+        for (const file of l.files) check(file.path);
+        check(l.stdin);
+        check(dir);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeWhole(
+          join(dir, 'launch'),
+          JSON.stringify({
+            session: l.session,
+            n: l.n,
+            command: l.command,
+            args: l.args,
+            cwd: l.cwd,
+            scratch: l.variables.FACTORY_SCRATCH,
+          }),
+        );
+        writeWhole(join(dir, 'pid'), '0');
+        writeWhole(last, String(l.n));
+        const result = host.start(l);
+        if ('pid' in result) writeWhole(join(dir, 'pid'), String(result.pid));
+        return result;
+      }
+      case 'poll': {
+        const dir = turnPath(r.turn.session, r.turn.n);
+        return {
+          ...state(r.turn),
+          output: chunk(join(dir, 'output.jsonl'), r.output),
+          stderr: chunk(join(dir, 'stderr.log'), r.stderr),
+        };
+      }
+      case 'signal': {
+        const current = state(r.turn);
+        if (current.running && ['SIGTERM', 'SIGKILL'].includes(r.signal))
+          host.signal({ ...r.turn, pid: current.pid }, r.signal);
+        return current;
+      }
+      default:
+        throw Error('unknown operation');
+    }
+  };
+}
+
+export function serve(home: string) {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const socket = join(home, 'runner.sock');
+  const handle = handler(
+    home,
+    Number(process.env.RUNNER_STOP_PCT ?? 95),
+    Number(process.env.RUNNER_BUDGET_GB ?? 50),
+  );
+  const timer = setInterval(() => {
+    try {
+      handle({ version: 1, op: 'work', session: 'maintenance' });
+    } catch {
+      console.error('runner maintenance failed');
+    }
+  }, 180000);
+  timer.unref();
+  rmSync(socket, { force: true });
+  return createServer((client) => {
+    let line = '';
+    client.on('error', () => {});
+    client.setEncoding('utf8').on('data', (data) => {
+      line += data;
+      if (!line.includes('\n') || client.writableEnded) return;
+      try {
+        client.end(JSON.stringify({ result: handle(JSON.parse(line)) }) + '\n');
+      } catch (error) {
+        client.end(JSON.stringify({ error: String(error) }) + '\n');
+      }
+    });
+  }).listen(socket);
+}
+
+export function call(home: string) {
+  const socket = createConnection(join(home, 'runner.sock'));
+  process.stdin.pipe(socket, { end: false });
+  socket.pipe(process.stdout);
+}

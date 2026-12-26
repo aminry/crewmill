@@ -80,6 +80,9 @@ export function renderPlist(job: JobDefinition): string {
     '<plist version="1.0">',
     '<dict>',
     `  <key>Label</key>${string(job.label)}`,
+    ...(job.limits?.nice
+      ? [`  <key>Nice</key><integer>${job.limits.nice}</integer>`]
+      : []),
     '  <key>ProgramArguments</key>',
     program,
     ...(job.workingDirectory === undefined

@@ -10,7 +10,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "crewmill": "bin/crewmill.js"
+    "crewmill": "bin/crewmill.js",
+    "crewmill-runner": "bin/crewmill-runner.ts"
   },
   "files": [
     "bin/",

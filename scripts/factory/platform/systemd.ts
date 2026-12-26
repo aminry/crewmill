@@ -115,6 +115,11 @@ export function renderUnit(job: JobDefinition, exitRecord: string): string {
     `StandardError=append:${path(job.log)}`,
     'Restart=always',
     `RestartSec=${seconds}`,
+    ...(job.limits?.cpuQuotaPct ? [`CPUQuota=${job.limits.cpuQuotaPct}%`] : []),
+    ...(job.limits?.memoryMaxGb
+      ? [`MemoryMax=${job.limits.memoryMaxGb}G`]
+      : []),
+    ...(job.limits?.nice ? [`Nice=${job.limits.nice}`] : []),
     'KillMode=process',
     `ExecStopPost=${record}`,
     '',
