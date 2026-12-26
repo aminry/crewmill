@@ -119,6 +119,8 @@ const TYPECHECK_TIMEOUT_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 
 const SHA = /^[0-9a-f]{40}$/;
+/** A wait as the pulls lane writes it (`toISOString`). */
+const WAIT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 
 /** A project whose suite runs: its place gives the status its name. */
 export interface ContractTarget {
@@ -1023,7 +1025,14 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     state.waiting = Object.fromEntries(
       pulls
         .filter((pull) => SHA.test(pull.headRefOid) && !isQueueDraft(pull))
-        .map(({ headRefOid }) => [headRefOid, since[headRefOid] ?? listed]),
+        .map(({ headRefOid }) => {
+          // Only a time this lane wrote; anything else waits from now.
+          const kept = since[headRefOid];
+          return [
+            headRefOid,
+            typeof kept === 'string' && WAIT_TIME.test(kept) ? kept : listed,
+          ];
+        }),
     );
   }
   const waiting = state.waiting ?? {};

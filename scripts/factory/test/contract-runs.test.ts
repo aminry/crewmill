@@ -67,9 +67,11 @@ import {
 } from '../host-pace.ts';
 import { forkReleaseBody } from '../fork-release.ts';
 import { takeLock } from '../lock.ts';
-import { FACTORY } from '../project.ts';
+import type { SubjectState } from '../fold.ts';
+import { FACTORY, G6_APPROVAL } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { approvedAt } from '../workflow-refresh.ts';
 
 const sha = (digit: string) => digit.repeat(40);
 const HEAD = sha('a');
@@ -539,6 +541,43 @@ describe('which heads run', () => {
         { approved: (number, head) => number === 2 && head === OLD_HEAD },
       ).map((item) => item.subject),
     ).toEqual(['pr:1', 'pr:2']);
+  });
+
+  test("the command's approval reader counts only gates that approved this exact head", () => {
+    /** A collector subject at `at` whose G5 and G6 approved `approved`. */
+    const subject = (at: string, approved: string): SubjectState => ({
+      kind: 'pr',
+      id: 'pr:7',
+      title: null,
+      state: 'review',
+      since: null,
+      updated: '2026-12-23T10:00:00Z',
+      sha: at,
+      role: null,
+      eta: null,
+      eta_by: null,
+      fields: {
+        draft: false,
+        labels: [G6_APPROVAL],
+        reviewGuarded: true,
+        g5Verdict: 'APPROVE',
+        g5Head: approved,
+        g6Head: approved,
+      },
+      links: [],
+      notes: 0,
+    });
+    const state = (one: SubjectState) => ({ subjects: { 'pr:7': one } });
+    // Both gates approved the head the collector holds, which is this one.
+    expect(approvedAt(state(subject(HEAD, HEAD)), 7, HEAD)).toBe(true);
+    // The collector holds this head, approved only at an older one.
+    expect(approvedAt(state(subject(HEAD, OLD_HEAD)), 7, HEAD)).toBe(false);
+    // The collector still holds the older, approved head: a push since then
+    // is not approved.
+    expect(approvedAt(state(subject(OLD_HEAD, OLD_HEAD)), 7, HEAD)).toBe(false);
+    // Another pull request, or none collected.
+    expect(approvedAt(state(subject(HEAD, HEAD)), 8, HEAD)).toBe(false);
+    expect(approvedAt({ subjects: {} }, 7, HEAD)).toBe(false);
   });
 
   test('only documentation and GitHub settings are not affected', () => {
@@ -2657,6 +2696,46 @@ describe('a pass', () => {
     asked.length = 0;
     pass(true, targets, undefined, 'queue');
     expect(asked).toEqual([]);
+  });
+
+  test('a wait the lane did not write in its own form waits from now', () => {
+    switchOn();
+    world.mergedHeadOf = (ref) => sha(/refs\/pull\/(\d+)/.exec(ref)![1]!);
+    const ran: string[] = [];
+    world.onTest = (ref) => {
+      ran.push(ref);
+      return undefined;
+    };
+    world.pulls = [1, 2, 3, 4].map((n) =>
+      pull({ number: n, headRefOid: sha(String(n)) }),
+    );
+    // A number, a numeric string Date.parse reads as long ago, and a real
+    // wait: only 4's counts, so it runs first and the others by number.
+    writeFileSync(
+      join(root, 'contract-runs.json'),
+      JSON.stringify({
+        version: 1,
+        heads: {},
+        waiting: {
+          [sha('1')]: 5,
+          [sha('2')]: '5',
+          [sha('3')]: '2026-12-23',
+          [sha('4')]: '2026-12-23T10:00:00.000Z',
+        },
+      }),
+    );
+    pass();
+    expect(ran).toEqual([
+      'refs/heads/main',
+      'refs/pull/4/merge',
+      'refs/pull/1/merge',
+    ]);
+    expect(readContractState(root).waiting).toEqual({
+      [sha('1')]: '2026-12-23T11:00:00.000Z',
+      [sha('2')]: '2026-12-23T11:00:00.000Z',
+      [sha('3')]: '2026-12-23T11:00:00.000Z',
+      [sha('4')]: '2026-12-23T10:00:00.000Z',
+    });
   });
 
   test('within a class the head listed longest ago runs first, and only open heads keep a wait', () => {
