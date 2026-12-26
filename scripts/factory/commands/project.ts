@@ -9,7 +9,7 @@ export default {
     'crewmill project remove <id>',
     'crewmill project order <id>...',
     'crewmill project enable <id> | disable <id>',
-    'crewmill project cap [<id>] <n>|off',
+    "crewmill project cap [<id>] <n>|off   the installation's cap (builder and review sessions of all projects) or one project's (its builder sessions); warns when a cap is below a project's maxBuilderSessions (plus its review session limits for the installation's)",
     'crewmill project each -- <command>...',
   ],
   installation: true,

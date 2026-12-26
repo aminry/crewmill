@@ -54,7 +54,7 @@
 //   crewmill project remove <id>
 //   crewmill project order <id>...
 //   crewmill project enable <id> | disable <id>
-//   crewmill project cap [<id>] <n>|off
+//   crewmill project cap [<id>] <n>|off   the installation's cap (builder and review sessions of all projects) or one project's (its builder sessions); warns when a cap is below a project's maxBuilderSessions (plus its review session limits for the installation's)
 //   crewmill project each -- <command>...
 //   crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 //   crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
