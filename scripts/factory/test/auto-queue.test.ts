@@ -3,6 +3,12 @@ import { join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { autoQueue, queueGateStatusLine, urgentFirst } from '../auto-queue.ts';
+import {
+  movedSources,
+  observeLandings,
+  RECHECK_FILE,
+  rechecks,
+} from '../base-recheck.ts';
 import { MAIN_RED_LABEL } from '../main-health.ts';
 import { factoryPaths } from '../log.ts';
 import { isLandingBase, PRODUCT } from '../project.ts';
@@ -15,6 +21,7 @@ import type {
 import { readQueueWaits, recordQueueWait } from '../queue-wait.ts';
 import { enqueueReview, withReviews } from '../review-request.ts';
 import type { Runner } from '../runner.ts';
+import { baseHistory, recheckSettings } from './base-recheck-fixture.ts';
 
 const repo = `repos/${PRODUCT.repo}`;
 const owner = '69d7e7e6-eb1b-4e1d-9e5b-5cd78998abb5';
@@ -95,8 +102,10 @@ function fixture(draft = false) {
     /** When GitHub records the pull request's base change, if it changed. */
     baseChangedAt: undefined as string | undefined,
     committed: '2026-12-12T07:00:00Z',
+    /** GitHub refuses label writes. */
+    labelFails: false,
   };
-  const run = vi.fn<Runner>((command, args) => {
+  const run = vi.fn<Runner>((command, args, options) => {
     expect(command).toBe('gh');
     const endpoint = args[1]!;
     if (endpoint === 'rate_limit')
@@ -344,6 +353,16 @@ function fixture(draft = false) {
     }
     if (endpoint.includes('/reactions?'))
       return ok([[{ user: { login: PRODUCT.mergeQueue.bot }, content: '+1' }]]);
+    if (
+      endpoint === '--method' &&
+      args[3]?.startsWith(`${repo}/issues/${number}/labels`)
+    ) {
+      if (world.labelFails) return { code: 1, stdout: '', stderr: 'HTTP 502' };
+      world.writes.push(
+        `label ${args[2]}${args[3].slice(`${repo}/issues/${number}/labels`.length)}${options?.input ? ` ${options.input}` : ''}`,
+      );
+      return ok([]);
+    }
     throw new Error(`unexpected API request: ${args.join(' ')}`);
   });
   const notice = vi.fn(() => true);
@@ -1973,4 +1992,244 @@ test('the most urgent pull requests are queued first, in listed order within a l
       pull(6, PRODUCT.labels.queuePriority!),
     ]).map(({ number }) => number),
   ).toEqual([3, 2, 5, 6, 1, 4]);
+});
+
+describe('a landing that deletes or renames source files', () => {
+  const settings = recheckSettings;
+  const labelled = `label POST {"labels":["${settings.label}"]}`;
+  // The fixture's checks ran at 08:00 and its passes run at 08:06.
+  const landedAt = '2026-12-12T08:02:00Z';
+  const moveCart = [
+    {
+      filename: 'src/basket.ts',
+      status: 'renamed' as const,
+      previous_filename: 'src/cart.ts',
+    },
+  ];
+
+  function recheck() {
+    const made = fixture();
+    const history = baseHistory('2026-12-12T07:00:00Z');
+    const run = history.wrap(made.run);
+    // An earlier pass recorded the base the pull request's checks ran on.
+    observeLandings({
+      root: made.paths.root,
+      run,
+      settings,
+      now: new Date('2026-12-12T07:30:00Z'),
+      out: vi.fn(),
+    });
+    const queue = (now = at, checkRequest = settings) =>
+      made.pass(true, {
+        run,
+        checkRequest,
+        notify: made.notice,
+        now: new Date(now),
+      });
+    const asked = () =>
+      JSON.parse(readFileSync(join(made.paths.root, RECHECK_FILE), 'utf8'))
+        .pulls as Record<string, unknown>;
+    return { ...made, history, run, queue, asked };
+  }
+
+  test.each([
+    ['renames', moveCart],
+    ['deletes', [{ filename: 'src/cart.ts', status: 'removed' as const }]],
+  ])(
+    'one that %s a source file asks the checks again on an approved head checked before it, and holds it until they pass',
+    (_, files) => {
+      const { world, history, queue, out, notice } = recheck();
+      const landed = history.land(landedAt, files);
+      expect(queue()).toBe(true);
+      expect(world.writes).toEqual([labelled]);
+      expect(out).toHaveBeenCalledWith(
+        `auto-queue: #3942 at ${readyHead}: not queued: its checks last passed before ${landed.slice(0, 8)} deleted or renamed source files; asked again`,
+      );
+      // Asked once for the head and landing, and held while nothing new ran.
+      expect(queue()).toBe(true);
+      expect(world.writes).toEqual([labelled]);
+      // The run the request started holds the head while it runs.
+      world.firstRunStarted = world.runStarted;
+      world.runStarted = '2026-12-12T08:06:30Z';
+      world.preQueueChecks = 'in_progress';
+      expect(queue('2026-12-12T08:10:00Z')).toBe(true);
+      expect(world.writes).toEqual([labelled]);
+      // Passed on the new base: queued, and nobody told.
+      world.preQueueChecks = 'success';
+      expect(queue('2026-12-12T08:20:00Z')).toBe(true);
+      expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+      expect(notice).not.toHaveBeenCalled();
+    },
+  );
+
+  test('one that only adds, changes or deletes other files asks nothing', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, [
+      { filename: 'src/cart.ts', status: 'modified' },
+      { filename: 'src/total.ts', status: 'added' },
+      { filename: 'docs/cart.md', status: 'removed' },
+      history.rename('docs/cart.md', 'docs/basket.md'),
+    ]);
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a head whose checks ran on the new base is not asked again', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    world.runStarted = '2026-12-12T08:05:00Z';
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+  });
+
+  test('a head in the queue is left there', () => {
+    const { world, history, queue } = recheck();
+    world.pull.labels = [{ name: 'queued' }];
+    history.land(landedAt, moveCart);
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([]);
+  });
+
+  test('the checks are asked no sooner than GitHub can have the landing in its test merge', () => {
+    const { world, history, queue, out } = recheck();
+    history.land(landedAt, moveCart);
+    expect(queue('2026-12-12T08:03:00Z')).toBe(true);
+    expect(world.writes).toEqual([]);
+    expect(out).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /not queued: .*; asked again once GitHub's test merge has the landing$/,
+      ),
+    );
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a head its checks fail on when asked again is held, and its owner is told once', () => {
+    const { world, history, queue, notice } = recheck();
+    const landed = history.land(landedAt, moveCart);
+    expect(queue()).toBe(true);
+    world.firstRunStarted = world.runStarted;
+    world.runStarted = '2026-12-12T08:06:30Z';
+    world.preQueueChecks = 'failure';
+    expect(queue('2026-12-12T08:20:00Z')).toBe(true);
+    expect(queue('2026-12-12T08:30:00Z')).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      owner,
+      `${PRODUCT.repo}#3942 at ${readyHead} is not queued: its checks failed when asked again after ${landed.slice(0, 8)} deleted or renamed source files on ${PRODUCT.base}, so its queue draft would fail too. Merge ${PRODUCT.base}, fix what moved, and push. https://github.com/${PRODUCT.repo}/actions/runs/48948865705`,
+    );
+  });
+
+  test('an ask GitHub refuses is logged, not recorded, and made again on the next pass', () => {
+    const { world, history, queue, out, asked } = recheck();
+    history.land(landedAt, moveCart);
+    world.labelFails = true;
+    expect(queue()).toBe(true);
+    expect(out).toHaveBeenCalledWith(
+      `base-recheck: #3942 at ${readyHead}: GitHub did not add the ${settings.label} label; will retry`,
+    );
+    expect(world.writes).toEqual([]);
+    expect(asked()).toEqual({});
+    world.labelFails = false;
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a head pushed over forgets the ask, and the new head is judged on its own runs', () => {
+    const { world, history, queue, asked } = recheck();
+    history.land(landedAt, moveCart);
+    expect(queue()).toBe(true);
+    expect(Object.keys(asked())).toEqual(['3942']);
+    const pushed = 'e'.repeat(40);
+    world.pull.head.sha = pushed;
+    world.reviewedHead = pushed;
+    world.runStarted = '2026-12-12T08:10:00Z';
+    expect(queue('2026-12-12T08:20:00Z')).toBe(true);
+    expect(asked()).toEqual({});
+    expect(world.writes).toEqual([labelled, '@mergifyio queue']);
+  });
+
+  test('landings it cannot read hold every head into the base for the pass', () => {
+    const { world, history, queue, out } = recheck();
+    history.land(landedAt, moveCart);
+    history.world.unreadable = true;
+    expect(queue()).toBe(false);
+    expect(out).toHaveBeenCalledWith(
+      `auto-queue: #3942 at ${readyHead}: not queued: could not read the landings on the base for its re-check; will retry`,
+    );
+    expect(world.writes).toEqual([]);
+    // Read on the next pass, the move is not missed.
+    history.world.unreadable = false;
+    expect(queue()).toBe(true);
+    expect(world.writes).toEqual([labelled]);
+  });
+
+  test('a project without source paths, or with a dispatch request, is unchanged', () => {
+    const { world, history, queue } = recheck();
+    history.land(landedAt, moveCart);
+    expect(queue(at, { ...settings, sourcePaths: undefined })).toBe(true);
+    expect(world.writes).toEqual(['@mergifyio queue']);
+    expect(history.world.reads).toBe(0);
+    expect(
+      rechecks({ ...settings, kind: 'dispatch', workflow: 'heavy.yml' }),
+    ).toBe(false);
+  });
+
+  describe('reading the moves', () => {
+    const seen = Date.parse('2026-12-12T09:00:00Z');
+    const settle = 2 * 60_000;
+    const read = (history: ReturnType<typeof baseHistory>, before: string) =>
+      movedSources(
+        history.wrap(() => {
+          throw new Error('unexpected request');
+        }),
+        before,
+        history.head(),
+        (path) => path.startsWith('src/'),
+        seen,
+      );
+
+    test('the newest move counts, from its landing', () => {
+      const history = baseHistory('2026-12-12T07:00:00Z');
+      const first = history.head();
+      history.land('2026-12-12T08:00:00Z', moveCart);
+      const newest = history.land('2026-12-12T08:10:00Z', [
+        { filename: 'src/price.ts', status: 'removed' },
+      ]);
+      history.land('2026-12-12T08:20:00Z', [
+        { filename: 'src/cart.ts', status: 'modified' },
+      ]);
+      expect(read(history, first)).toEqual({
+        commit: newest,
+        at: Date.parse('2026-12-12T08:10:00Z') + settle,
+        paths: ['src/price.ts'],
+      });
+    });
+
+    test('an old base it cannot find, or too many landings, count as moving files when seen', () => {
+      const history = baseHistory('2026-12-12T07:00:00Z');
+      const first = history.head();
+      for (let landing = 0; landing < 31; landing++)
+        history.land('2026-12-12T08:00:00Z', []);
+      const moved = { commit: history.head(), at: seen + settle, paths: [] };
+      expect(read(history, first)).toEqual(moved);
+      expect(read(history, 'a'.repeat(40))).toEqual(moved);
+    });
+
+    test('a landing whose files it cannot read whole counts as moving files', () => {
+      const history = baseHistory('2026-12-12T07:00:00Z');
+      const first = history.head();
+      const unread = history.land('2026-12-12T08:00:00Z', []);
+      history.world.unreadableFiles.add(unread);
+      expect(read(history, first)).toMatchObject({ commit: unread });
+      const huge = history.land(
+        '2026-12-12T08:10:00Z',
+        Array.from({ length: 300 }, (_, index) => ({
+          filename: `docs/${index}.md`,
+          status: 'modified' as const,
+        })),
+      );
+      expect(read(history, unread)).toMatchObject({ commit: huge });
+    });
+  });
 });
