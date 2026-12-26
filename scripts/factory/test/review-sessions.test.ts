@@ -3253,7 +3253,7 @@ test('one-review mode: G5 re-reviews a CHANGES fix once; after a second CHANGES 
   f.controls.selfCheck = () => '';
   expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
   f.controls.selfCheck = (head) => filledSelfCheck(head);
-  const refusal = `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${FACTORY.repo}#42 (at ${NEXT}, https://github.com/${FACTORY.repo}/pull/42#issuecomment-101), and one-review mode (owner, 2026-12-17) gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.`;
+  const refusal = `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${FACTORY.repo}#42 (at ${NEXT}, https://github.com/${FACTORY.repo}/pull/42#issuecomment-101), and one-review mode (owner, 2026-12-17) gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.`;
   expect(refusals()).toEqual([refusal]);
   // With every gate, the self-check covers the gates asked: G6 only.
   f.controls.selfCheck = (head) =>
@@ -3458,7 +3458,7 @@ describe("the lead's grant of an extra round (issue 264)", () => {
     f.controls.session = OWNER;
     expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
     expect(f.warnings.at(-1)).toContain(
-      'the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.',
+      'the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.',
     );
     expect(grant(g5At(THIRD))).toBe(0);
     expect(out).toEqual([

@@ -72,10 +72,10 @@ export const rereviewRefusal = (
 ) => {
   const location = `${spent.head}${spent.id !== undefined ? `, https://github.com/${repo}/pull/${number}#issuecomment-${spent.id}` : ''}`;
   if (reviewer === 'g5' && maxRounds === undefined)
-    return `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${target} (at ${location}), and ${ONE_REVIEW_MODE} gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.`;
+    return `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${target} (at ${location}), and ${ONE_REVIEW_MODE} gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.`;
   const gate = reviewer.toUpperCase();
   const rounds = maxRounds ?? 2;
-  return `crewmill review: ${gate} asked for changes on ${target} (at ${location}), reaching the review policy limit of ${rounds} ${rounds === 1 ? 'round' : 'rounds'}, so ${gate} is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.`;
+  return `crewmill review: ${gate} asked for changes on ${target} (at ${location}), reaching the review policy limit of ${rounds} ${rounds === 1 ? 'round' : 'rounds'}, so ${gate} is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.`;
 };
 
 /**
