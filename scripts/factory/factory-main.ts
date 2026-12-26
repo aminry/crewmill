@@ -37,6 +37,7 @@
 //   crewmill installations register <name> <home> [--dashboard-config <path>]
 //   crewmill installations unregister <name>
 //   crewmill --installation <name> <command>...
+//   crewmill jobs list [--json]  every job the factory can install: its label, installer and arguments, core or optional, and whether it names the product checkout (--json: contract/jobs-list.schema.json, the stable list for a project's contract tests)
 //   crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 //   crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)

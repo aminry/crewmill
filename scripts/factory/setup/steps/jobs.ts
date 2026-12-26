@@ -24,6 +24,12 @@ import { configuredRuntimeKind } from '../../runtime/settings.ts';
 import type { RuntimeKind } from '../../runtime/runtime.ts';
 import { createScheduler, type Scheduler } from '../../platform/index.ts';
 import {
+  OPTIONAL_JOBS,
+  setupJobs,
+  type JobId,
+  type OptionalJobId,
+} from '../../platform/jobs.ts';
+import {
   performAll,
   type Answers,
   type AnswerValue,
@@ -35,152 +41,15 @@ import {
   type SetupStep,
 } from '../step.ts';
 
-export const CORE_JOBS = [
-  'collect',
-  'agents',
-  'watch',
-  'recycle',
-  'reviews',
-  'sweep',
-  'workspace-sweep',
-] as const;
-export type CoreJobId = (typeof CORE_JOBS)[number];
+export {
+  CORE_JOBS,
+  OPTIONAL_JOBS,
+  type CoreJobId,
+  type JobId,
+  type OptionalJobId,
+} from '../../platform/jobs.ts';
 
-export const OPTIONAL_JOBS = ['dashboard', 'cost', 'backup'] as const;
-export type OptionalJobId = (typeof OPTIONAL_JOBS)[number];
-
-export type JobId = CoreJobId | OptionalJobId;
-
-interface AgentSpec {
-  /** Suffix appended to the installation's job prefix. */
-  name: string;
-  /** Mode variable read from the job definition's environment, if any. */
-  modeEnv?: string;
-  /** Pause marker file in the installation home, if any. */
-  offFile?: string;
-}
-
-interface JobSpec {
-  id: JobId;
-  category: 'core' | 'optional';
-  /** Installer path relative to `scripts/factory`, or null when another step/installer owns it. */
-  installer: string | null;
-  /** Arguments passed to the installer when installing a missing job. */
-  installArgs: readonly string[];
-  /** Human description used in the preview heading. */
-  description: string;
-  /** Extra switch note shown in the preview, when the job has a mode switch. */
-  switchNote?: string;
-  /** The agent runtime the job is for, when it runs on one only. */
-  runtime?: RuntimeKind;
-  agents: readonly AgentSpec[];
-}
-
-const JOB_SPECS: readonly JobSpec[] = [
-  {
-    id: 'collect',
-    category: 'core',
-    // Owned by the top-level `install.sh` (the installation step), which also
-    // updates `app`, installs commands and dependencies, and unloads retired
-    // agents; `jobs` detects and verifies `collect` without running it.
-    installer: null,
-    installArgs: [],
-    description: 'collect job',
-    agents: [{ name: 'collect' }],
-  },
-  {
-    // The standalone runtime's supervisor, which runs every session's turns.
-    id: 'agents',
-    category: 'core',
-    installer: 'agents/install.sh',
-    installArgs: ['on'],
-    description: 'install the standalone supervisor',
-    runtime: 'standalone',
-    agents: [{ name: 'agents' }],
-  },
-  {
-    id: 'watch',
-    category: 'core',
-    installer: 'watch/install.sh',
-    installArgs: [],
-    description: 'install watch job',
-    agents: [{ name: 'watch' }],
-  },
-  {
-    id: 'recycle',
-    category: 'core',
-    installer: 'recycle/install.sh',
-    // The task runner always starts dry in `jobs`; only the planned verify step
-    // switches it on after the owner's confirmation.
-    installArgs: ['dry'],
-    description: 'install task runner dry',
-    agents: [{ name: 'recycle', modeEnv: 'FACTORY_RECYCLE' }],
-  },
-  {
-    id: 'reviews',
-    category: 'core',
-    // `recycle/install.sh dry` does not load reviews; `recycle/install.sh on`
-    // in the verify step loads it beside recycle.
-    installer: null,
-    installArgs: [],
-    description: 'review dispatch job',
-    agents: [{ name: 'reviews', modeEnv: 'FACTORY_RECYCLE' }],
-  },
-  {
-    id: 'sweep',
-    category: 'core',
-    installer: 'sweep/install.sh',
-    installArgs: ['on'],
-    description: 'install scratch sweep job',
-    switchNote: 'FACTORY_SWEEP=on (first pass is dry)',
-    agents: [
-      {
-        name: 'sweep',
-        modeEnv: 'FACTORY_SWEEP',
-        offFile: 'scratch-sweep.off',
-      },
-    ],
-  },
-  {
-    id: 'workspace-sweep',
-    category: 'core',
-    installer: 'workspace-sweep/install.sh',
-    installArgs: ['on'],
-    description: 'install workspace sweep job',
-    switchNote: 'FACTORY_WORKSPACE_SWEEP=on (first pass is dry)',
-    agents: [
-      {
-        name: 'workspace-sweep',
-        modeEnv: 'FACTORY_WORKSPACE_SWEEP',
-        offFile: 'workspace-sweep.off',
-      },
-    ],
-  },
-  {
-    id: 'dashboard',
-    category: 'optional',
-    installer: 'dashboard/install.sh',
-    installArgs: [],
-    description: 'install dashboard and truth jobs',
-    agents: [{ name: 'dashboard' }, { name: 'truth' }],
-  },
-  {
-    id: 'cost',
-    category: 'optional',
-    installer: 'cost/install.sh',
-    installArgs: [],
-    description: 'install cost job',
-    agents: [{ name: 'cost' }],
-  },
-  {
-    id: 'backup',
-    category: 'optional',
-    installer: 'backup/install.sh',
-    installArgs: ['on'],
-    description: 'install backup job',
-    agents: [{ name: 'backup', offFile: 'backup.off' }],
-  },
-];
+type JobSpec = ReturnType<typeof setupJobs>[number];
 
 const OPTIONAL_SET = new Set<string>(OPTIONAL_JOBS);
 const PRESET_SET = new Set<string>(PRESETS);
@@ -219,8 +88,7 @@ export interface JobsFacts {
 }
 
 /** The jobs an installation on `runtime` has. */
-const specsFor = (runtime: RuntimeKind) =>
-  JOB_SPECS.filter((spec) => !spec.runtime || spec.runtime === runtime);
+const specsFor = (runtime: RuntimeKind) => setupJobs(runtime);
 
 export interface JobsStepOptions {
   /** Product checkout to read `.factory/project.yml` from; defaults to FACTORY_PRODUCT_DIR, the installation home, or PRODUCT_DIR. */
@@ -536,7 +404,7 @@ export function createJobsStep(
     questions(detected, answers): Question[] {
       const { facts } = detected;
       const allInstallablePresent = specsFor(facts.runtime)
-        .filter((spec) => spec.installer !== null)
+        .filter((spec) => spec.setup.installArgs !== null)
         .every(
           (spec) =>
             hasExistingDefinition(facts.jobs[spec.id]) ||
@@ -569,7 +437,8 @@ export function createJobsStep(
       const changes: Change[] = [];
 
       for (const spec of specsFor(facts.runtime)) {
-        if (spec.installer === null) continue;
+        const installArgs = spec.setup.installArgs;
+        if (installArgs === null) continue;
         if (
           spec.category === 'optional' &&
           !optional.has(spec.id as OptionalJobId)
@@ -604,15 +473,15 @@ export function createJobsStep(
           detail.push(
             `switch: FACTORY_RECYCLE=dry (verify switches it on after owner confirmation, which also loads ${reviewsAgent.label} from ${reviewsAgent.definition})`,
           );
-        } else if (spec.switchNote) {
-          detail.push(`switch: ${spec.switchNote}`);
+        } else if (spec.setup.switchNote) {
+          detail.push(`switch: ${spec.setup.switchNote}`);
         }
 
         changes.push({
           kind: 'command',
-          summary: `${spec.description} (${labels})`,
+          summary: `${spec.setup.description} (${labels})`,
           command: 'bash',
-          args: [join(facts.scriptsDir, spec.installer), ...spec.installArgs],
+          args: [join(facts.scriptsDir, spec.installer), ...installArgs],
           detail,
         });
       }
@@ -764,12 +633,11 @@ export function createJobsStep(
         const anyLoaded = state.agents.some((agent) => agent.loaded);
         const existingMode =
           state.agents.length === 1 ? state.agents[0]!.mode : null;
+        const setupArgs = spec.setup.installArgs ?? [];
         const installerArgs =
-          existingMode && spec.installArgs.length > 0
-            ? [existingMode]
-            : spec.installArgs;
+          existingMode && setupArgs.length > 0 ? [existingMode] : setupArgs;
         const installerCmd = [
-          join(facts.scriptsDir, spec.installer!),
+          join(facts.scriptsDir, spec.installer),
           ...installerArgs,
         ].join(' ');
         let fix: string | undefined;
