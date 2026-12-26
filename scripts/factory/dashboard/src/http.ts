@@ -7,12 +7,15 @@
  *   GET /api/views        every view's HTML as JSON (the 30-second poll)
  *   GET /api/stream       the same, pushed as server-sent events on change
  *   GET /api/state        the raw state.json, as the dashboard read it
+ *   GET /setup            the setup page: the project's setup plan, read-only
+ *   GET /api/setup        that page's view as JSON, while a read is going
+ *   POST /api/setup/refresh   read the setup plan again (same-origin only)
  *   GET /api/push/key     the public key a browser subscribes with
  *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
  *   GET /sw.js, /manifest.webmanifest, /assets/*, /fonts/*   static files
  *
  * Both listeners bind 127.0.0.1; `access.ts` decides who may read, and the
- * two POST routes also need a same-origin request from the page.
+ * push and setup POST routes also need a same-origin request from the page.
  */
 import { createHash } from 'node:crypto';
 import { watch, readFileSync, type FSWatcher } from 'node:fs';
@@ -31,6 +34,12 @@ import { refusalLogger, type AnswerRoutes } from './answers.ts';
 import type { OwnerDevices } from './owner-devices.ts';
 import { readSubscription } from './push.ts';
 import { renderPage, renderSwitcher } from './render.ts';
+import type { SetupPlans } from './setup-plan.ts';
+import {
+  renderSetupPage,
+  renderSetupView,
+  setupState,
+} from './setup-render.ts';
 import { Store } from './store.ts';
 
 /** One project of an installation, as the dashboard serves it. */
@@ -40,6 +49,8 @@ export interface DashboardProject {
   store: Store;
   /** Passkey-authenticated owner answers for this project's asks. */
   answers?: AnswerRoutes;
+  /** The project's setup plan, for the setup page; without it there is no page. */
+  setup?: SetupPlans;
 }
 
 export interface DashboardOptions {
@@ -93,6 +104,10 @@ const STATIC: Record<string, { file: string; type: string }> = {
   },
   '/assets/time.js': {
     file: 'time.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/setup.js': {
+    file: 'setup.js',
     type: 'text/javascript; charset=utf-8',
   },
   '/assets/icon.svg': {
@@ -217,6 +232,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     .update(files.get('/assets/time.js')!.body)
     .update(files.get('/assets/alerts.js')!.body)
     .update(files.get('/assets/passkey.js')!.body)
+    .update(files.get('/assets/setup.js')!.body)
     .digest('hex')
     .slice(0, 12);
 
@@ -266,6 +282,20 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       version: project.store.version,
       ...viewsFor(listener, project),
       ...(several ? { projects: switcher(listener, project) } : {}),
+    });
+  }
+
+  const clockOf = (project: DashboardProject) => ({
+    now: (project.store.options.now ?? Date.now)(),
+    timeZone: project.store.options.timeZone,
+  });
+
+  /** The setup page's view, for its script. */
+  function setupPayload(project: DashboardProject) {
+    const status = project.setup!.status();
+    return JSON.stringify({
+      state: setupState(status),
+      html: renderSetupView(status, clockOf(project)),
     });
   }
 
@@ -385,7 +415,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       Boolean(options.ownerDevices) &&
       (pathname === '/api/passkey/change' ||
         pathname === '/api/passkey/confirm');
-    const post = pushPost || askPost || devicePost;
+    // Reading the setup plan again runs a command, so only the page asks.
+    const setupPost =
+      req.method === 'POST' && pathname === '/api/setup/refresh';
+    const post = pushPost || askPost || devicePost || setupPost;
     if (req.method !== 'GET' && !head && !post) {
       send(
         res,
@@ -447,6 +480,35 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       void receive(listener, path, req, res);
       return;
     }
+    if (setupPost) {
+      req.resume();
+      const noStore = { 'Cache-Control': 'no-store' };
+      if (!project?.setup) {
+        send(res, 404, 'text/plain; charset=utf-8', 'Not found.\n', noStore);
+        return;
+      }
+      if (!exactOrigin(listener, req, options.tailnetOrigin)) {
+        send(
+          res,
+          403,
+          'application/json; charset=utf-8',
+          JSON.stringify({
+            error: 'Only the dashboard’s own page can do this.',
+          }),
+          noStore,
+        );
+        return;
+      }
+      void project.setup.refresh();
+      send(
+        res,
+        202,
+        'application/json; charset=utf-8',
+        setupPayload(project),
+        noStore,
+      );
+      return;
+    }
     const fixed = STATIC[path];
     if (fixed) {
       const file = files.get(path)!;
@@ -469,7 +531,14 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       return;
     }
     const noStore = { 'Cache-Control': 'no-store' };
-    const perProject = ['/', '/api/views', '/api/state', '/api/stream'];
+    const perProject = [
+      '/',
+      '/api/views',
+      '/api/state',
+      '/api/stream',
+      '/setup',
+      '/api/setup',
+    ];
     if (!project && perProject.includes(path)) {
       send(
         res,
@@ -495,6 +564,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             store.version,
             {
               passkey: interactiveFor(listener, project!),
+              setup: Boolean(project!.setup),
               ...(several
                 ? {
                     project: project!.id,
@@ -502,6 +572,52 @@ export function createDashboard(options: DashboardOptions): Dashboard {
                   }
                 : {}),
             },
+          ),
+          noStore,
+          head,
+        );
+        return;
+      case '/setup':
+      case '/api/setup':
+        if (!project!.setup) {
+          send(
+            res,
+            404,
+            'text/plain; charset=utf-8',
+            'Not found.\n',
+            noStore,
+            head,
+          );
+          return;
+        }
+        if (path === '/api/setup') {
+          send(
+            res,
+            200,
+            'application/json; charset=utf-8',
+            setupPayload(project!),
+            noStore,
+            head,
+          );
+          return;
+        }
+        send(
+          res,
+          200,
+          'text/html; charset=utf-8',
+          renderSetupPage(
+            project!.setup.status(),
+            clockOf(project!),
+            assetVersion,
+            several
+              ? {
+                  project: project!.id,
+                  projects: projects.map((one) => ({
+                    id: one.id,
+                    needs: viewsFor(listener, one)?.needs ?? 0,
+                  })),
+                }
+              : {},
           ),
           noStore,
           head,
@@ -820,6 +936,26 @@ export function sameOrigin(listener: Listener, req: IncomingMessage) {
   const scheme = listener === 'tailnet' ? 'https:' : 'http:';
   const hostName = host.trim().toLowerCase().replace(/:\d+$/, '');
   return url.protocol === scheme && url.hostname.toLowerCase() === hostName;
+}
+
+/**
+ * Whether a request comes from this listener's own page, port included: on
+ * this Mac another local server's page shares the host name but not the port,
+ * and on the tailnet the configured origin is the page's when it is set.
+ */
+export function exactOrigin(
+  listener: Listener,
+  req: IncomingMessage,
+  tailnetOrigin?: string,
+) {
+  const origin = req.headers.origin;
+  const host = req.headers.host?.trim().toLowerCase();
+  if (!origin || !host) return false;
+  if (listener === 'tailnet' && tailnetOrigin) return origin === tailnetOrigin;
+  return (
+    origin.toLowerCase() ===
+    `${listener === 'tailnet' ? 'https' : 'http'}://${host}`
+  );
 }
 
 /** Reads a request body, refusing more than `limit` bytes. */

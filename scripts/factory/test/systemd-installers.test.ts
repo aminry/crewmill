@@ -180,6 +180,14 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
   const dashboard = bash('dashboard/install.sh');
   expect([dashboard.status, dashboard.stderr]).toEqual([0, expect.any(String)]);
   expect(asked()).toEqual([...loads('dashboard'), ...loads('truth')]);
+  // The setup page's plan checks the tools the collect job runs, so the
+  // dashboard finds every one of them where the collect job does.
+  const pathOf = (name: string) =>
+    new Set(
+      /PATH=([^"\n]*)/.exec(readFileSync(unit(name), 'utf8'))![1]!.split(':'),
+    );
+  const dashboardPath = pathOf('dashboard');
+  for (const dir of pathOf('collect')) expect(dashboardPath).toContain(dir);
   expect(readFileSync(unit('dashboard'), 'utf8')).toContain('KeepAlive=10');
   expect(readFileSync(unit('truth'), 'utf8')).toContain('Interval=900');
 
