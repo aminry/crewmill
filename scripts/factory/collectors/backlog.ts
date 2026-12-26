@@ -223,10 +223,12 @@ export function endedWhileOpen(fields: Record<string, unknown>): Set<string> {
 }
 
 /**
- * Whether work on an open prerequisite is still under way: a pull request
- * that names it is open (a draft too), or a session holds a live claim on it.
- * A landing that left such work behind is a step of the prerequisite, not its
- * end (one of ten criteria, say, with a draft open for the rest).
+ * Whether work on an open prerequisite is still under way: a pull request of
+ * this repository that names it is open (a draft too), or a session holds a
+ * live claim on it. A landing that left such work behind is a step of the
+ * prerequisite, not its end (one of ten criteria, say, with a draft open for
+ * the rest). A fork's open pull request is not the factory's work, and anyone
+ * can open one naming any issue, so it holds no dependent.
  */
 function workUnderWay(
   state: FactoryState,
@@ -241,6 +243,7 @@ function workUnderWay(
         pr.kind === 'pr' &&
         pr.state !== 'landed' &&
         pr.state !== 'closed' &&
+        pr.fields.foreign_head !== true &&
         namesIssue(pr, issue, plan),
     )
   );

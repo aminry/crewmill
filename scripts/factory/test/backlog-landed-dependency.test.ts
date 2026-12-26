@@ -215,6 +215,18 @@ describe('a dependency wait ends when the prerequisite lands', () => {
     expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
   });
 
+  test("a fork's open pull request naming the prerequisite holds no dependent", () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        open(46, { refs: ['issue:12'], foreign_head: true }),
+      ],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+  });
+
   test('a landing while a session still holds a live claim on the prerequisite ends no wait', () => {
     const w = world(
       [issue(12), issue(20, { body: 'Depends on: #12' })],
