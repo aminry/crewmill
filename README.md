@@ -118,7 +118,7 @@ Without an installation, run a project's suite by hand from a separate clone of 
 
 ```sh
 git clone <the project repository> product
-pnpm --dir product install --frozen-lockfile
+(cd product && pnpm install --frozen-lockfile)
 bash scripts/ci/stage-contract.sh product
 pnpm test:contract && pnpm typecheck:contract
 ```

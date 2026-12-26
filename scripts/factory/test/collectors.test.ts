@@ -393,15 +393,27 @@ describe('this Mac', () => {
       asked.push([command, ...args].join(' '));
       return { code: 0, stdout: '/var/folders/x/T/\n', stderr: '' };
     };
-    expect(heavyRoot({ TMPDIR: '/role/tmp' }, named)).toBe(
+    // A Mac's launchd, on any host.
+    const mac = { TMPDIR: '/role/tmp', FACTORY_SCHEDULER: 'launchd' };
+    expect(heavyRoot(mac, named)).toBe(
       `/var/folders/x/T/${FACTORY_PATHS.heavySlots}`,
     );
     expect(asked).toEqual(['getconf DARWIN_USER_TEMP_DIR']);
     const unknown: Runner = () => ({ code: 2, stdout: '', stderr: '' });
-    expect(heavyRoot({ TMPDIR: '/role/tmp' }, unknown)).toBe(
-      `/tmp/${FACTORY_PATHS.heavySlots}`,
-    );
+    expect(heavyRoot(mac, unknown)).toBe(`/tmp/${FACTORY_PATHS.heavySlots}`);
     expect(heavyRoot({ FACTORY_HEAVY_ROOT: '/pool' }, unknown)).toBe('/pool');
+  });
+
+  test('slots: on Linux the root is in /tmp, and macOS is not asked', () => {
+    const asked: string[] = [];
+    const linux: Runner = (command, args) => {
+      asked.push([command, ...args].join(' '));
+      return { code: 0, stdout: '/var/folders/x/T/\n', stderr: '' };
+    };
+    expect(
+      heavyRoot({ TMPDIR: '/role/tmp', FACTORY_SCHEDULER: 'systemd' }, linux),
+    ).toBe(`/tmp/${FACTORY_PATHS.heavySlots}`);
+    expect(asked).toEqual([]);
   });
 
   test('slots: held by a live pid with its command, free otherwise', () => {

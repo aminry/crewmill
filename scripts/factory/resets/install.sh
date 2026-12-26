@@ -44,16 +44,9 @@ interval=$(FACTORY_PRODUCT_DIR="$product" node --disable-warning=ExperimentalWar
   --experimental-strip-types "$factory_scripts/project-cli.ts" interval staging-resets)
 
 # The scheduler starts jobs with a bare PATH: only the tools the job runs.
-path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in node gh git pnpm; do
-  found=$(command -v "$tool") || {
-    echo "resets/install.sh: $tool is not on PATH" >&2
-    exit 1
-  }
-  path="$(dirname "$found"):$path"
-done
+path=$(job_path resets/install.sh node gh git pnpm)
 # wrangler is installed into the product checkout, once; tick.sh follows the lockfile.
-pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+pnpm_install_in "$product" --frozen-lockfile --prefer-offline
 
 factory_job "$factory_scripts" install "$label" --every "$interval" --log "$home/resets.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \

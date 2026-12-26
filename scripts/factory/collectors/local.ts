@@ -21,6 +21,7 @@ import {
   type AgentRuntime,
   type RuntimeSchedule,
 } from '../runtime/index.ts';
+import { schedulerKind } from '../platform/index.ts';
 import type { Runner } from '../runner.ts';
 import { textProblem } from '../schema.ts';
 import { rosterRoles } from './roster.ts';
@@ -28,10 +29,12 @@ import { rosterRoles } from './roster.ts';
 /**
  * Where scripts/program/heavy.sh keeps its slots: one root for the machine,
  * whatever TMPDIR holds. On macOS the per-user temporary directory, asked for by
- * name; elsewhere /tmp.
+ * name; on Linux /tmp, without asking macOS's name (as jobTempDir does).
  */
 export function heavyRoot(env: NodeJS.ProcessEnv, run: Runner): string {
   if (env.FACTORY_HEAVY_ROOT) return env.FACTORY_HEAVY_ROOT;
+  if (schedulerKind(env) === 'systemd')
+    return join('/tmp', FACTORY_PATHS.heavySlots);
   const result = run('getconf', ['DARWIN_USER_TEMP_DIR']);
   const temp = result.code === 0 ? result.stdout.trim() : '';
   return join(temp || '/tmp', FACTORY_PATHS.heavySlots);

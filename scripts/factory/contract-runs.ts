@@ -1790,12 +1790,7 @@ function runOne(
     note(
       `runs again: it failed on the project's default branch at ${rerun.from}, which moved to ${rerun.to}`,
     );
-  const step = (
-    name: string,
-    command: string,
-    args: string[],
-    options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
-  ) => {
+  const step: SuiteStep = (name, command, args, options) => {
     note(`$ ${name}`);
     // Each step in a process group of its own, killed whole when it ends.
     const result = run(command, args, { ...options, group: true });
@@ -2054,7 +2049,12 @@ export type SuiteStep = (
   name: string,
   command: string,
   args: string[],
-  options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
+  options: {
+    timeoutMs: number;
+    env?: NodeJS.ProcessEnv;
+    /** The folder it runs in: a pnpm step's own, for Corepack (runSuite). */
+    cwd?: string;
+  },
 ) => RunResult;
 
 /** What a suite's run came to, apart from the trees it ran on. */
@@ -2116,13 +2116,16 @@ export function runSuite(
     ).code
   )
     return failed('the contract suite cannot be staged');
+  // Each pnpm step runs inside its checkout, not with --dir from the job's
+  // folder: Corepack runs the pnpm that its working folder's package.json
+  // pins, and anywhere else its latest, which refuses the checkout's pin.
   for (const folder of [factory, product])
     if (
       step(
         `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
         'pnpm',
-        ['--dir', folder, 'install', '--frozen-lockfile'],
-        { timeoutMs: INSTALL_TIMEOUT_MS, env },
+        ['install', '--frozen-lockfile'],
+        { timeoutMs: INSTALL_TIMEOUT_MS, env, cwd: folder },
       ).code
     )
       return failed('the dependencies cannot be installed');
@@ -2132,12 +2135,11 @@ export function runSuite(
     join(dir, 'host-pace'),
     TEST_TIMEOUT_MS + 60_000,
   );
-  const tests = step(
-    'pnpm test:contract',
-    'pnpm',
-    ['--dir', factory, 'test:contract'],
-    { timeoutMs: TEST_TIMEOUT_MS, env },
-  );
+  const tests = step('pnpm test:contract', 'pnpm', ['test:contract'], {
+    timeoutMs: TEST_TIMEOUT_MS,
+    env,
+    cwd: factory,
+  });
   const stretch = worstStretch(stopPace());
   const pace = paceSummary(stretch);
   run.note(pace);
@@ -2150,8 +2152,8 @@ export function runSuite(
   const types = step(
     'pnpm typecheck:contract',
     'pnpm',
-    ['--dir', factory, 'typecheck:contract'],
-    { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
+    ['typecheck:contract'],
+    { timeoutMs: TYPECHECK_TIMEOUT_MS, env, cwd: factory },
   );
   const test = tests.code
     ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
