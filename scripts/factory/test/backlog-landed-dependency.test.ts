@@ -19,6 +19,8 @@ const ok = (data: unknown) => ({
   stderr: '',
 });
 const sha = (index: number) => index.toString(16).padStart(40, '0');
+/** Main's first commit in the fixture: 2026-12-10, after the issues were first seen open. */
+const MAIN_START = Date.parse('2026-12-10T00:00:00Z') / 1000;
 
 interface Fake {
   number: number;
@@ -46,7 +48,22 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
   const paths = factoryPaths({
     FACTORY_HOME: testTempDir('shop-landed-dependency-'),
   });
-  appendLines(paths, seed);
+  // The collector saw each open issue open well before main's landings.
+  appendLines(paths, [
+    ...issues
+      .filter((one) => one.state === 'open')
+      .map((one) =>
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T00:00:00Z',
+          by: 'collector:backlog',
+          op: 'set',
+          subject: `issue:${one.number}`,
+          state: 'open',
+        }),
+      ),
+    ...seed,
+  ]);
   const byNumber = new Map(issues.map((one) => [one.number, one]));
   const shape = (one: Fake) => ({
     number: one.number,
@@ -78,7 +95,7 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
         stdout: log.main
           .map(
             (subject, index) =>
-              `${sha(index + 1)}\t${1_796_000_000 + index * 60}\t${subject}`,
+              `${sha(index + 1)}\t${MAIN_START + index * 60}\t${subject}`,
           )
           .reverse()
           .join('\n'),
@@ -110,7 +127,7 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
     expect(result?.ok).toBe(true);
     return current(paths);
   };
-  return { sync, calls, log, paths };
+  return { sync, calls, log, paths, issues };
 }
 
 const line = (event: Record<string, unknown>) =>
@@ -433,24 +450,74 @@ describe('a dependency wait ends when the prerequisite lands', () => {
     ]);
   });
 
-  test('a plan-task prerequisite left open for its last check ends by its landing', () => {
+  test('a plan-task prerequisite with only some of its criteria landed still waits, with nothing under way', () => {
     const planIssue = issue(15, {
       title: '2b-E1-01 Build the store',
       labels: ['type:task', 'role:platform', 'wave:2b'],
     });
     const w = world(
       [planIssue, issue(20, { body: 'Depends on: #15' })],
-      ['Most of the store (#41)'],
+      ['Part of the store (#41)'],
       [
-        landed(41, 'Most of the store', {
-          refs: ['task:2b-E1-01'],
-          linkCriteria: ['2b-E1-01.AC1', '2b-E1-01.AC2'],
+        line({
+          by: 'collector:plan',
+          op: 'set',
+          subject: 'task:2b-E1-01',
+          state: 'next',
+          fields: { criteria: ['2b-E1-01.AC1', '2b-E1-01.AC2'] },
+        }),
+        landed(41, 'Part of the store', {
+          refs: ['issue:15', 'task:2b-E1-01'],
+          linkCriteria: ['2b-E1-01.AC1'],
         }),
       ],
     );
-    expect(ends(w.sync(), 20)).toEqual([
-      { issue: '15', by: 'landed', pr: '41' },
-    ]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['15']);
+    expect(ends(state, 20)).toBeUndefined();
+  });
+
+  test('a landing from before the prerequisite was reopened does not release a new dependent', () => {
+    const prerequisite = issue(12, {
+      state: 'closed',
+      state_reason: 'completed',
+    });
+    const w = world(
+      [prerequisite, issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    w.sync();
+    // Broken again: reopened, and a new task names it before anyone claims it.
+    Object.assign(prerequisite, { state: 'open', state_reason: 'reopened' });
+    w.issues.push(issue(21, { body: 'Depends on: #12' }));
+    const state = w.sync();
+    expect(waiting(state, 21)).toEqual(['12']);
+    expect(claimable(state)).not.toContain('21');
+    // The dependent its close released keeps its release.
+    expect(waiting(state, 20)).toEqual([]);
+    // Next pass, with the reopening folded, the new dependent still waits.
+    expect(waiting(w.sync(), 21)).toEqual(['12']);
+  });
+
+  test('a pass that cannot read main holds the dependent but keeps that its prerequisite ended', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+    // A revert main cannot match: nothing is judged until it is answered.
+    w.log.main = ['Add the store (#41)', 'Revert "Something unknown" (#43)'];
+    let state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(ends(state, 20)).toBeUndefined();
+    // Answered, while a fix for the prerequisite's later check is open.
+    w.log.main = ['Add the store (#41)'];
+    appendLines(w.paths, [open(45, { refs: ['issue:12'] }, 'draft')]);
+    state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
   });
 
   test('crewmill status says how each dependency ended', () => {

@@ -533,11 +533,14 @@ Within each listed wave and among unlisted waves, the legacy tie-breaks still ap
 Without a configured wave order, those same tie-breaks apply across all waves.
 Set `Depends on: #123, #456` on a standalone line in a non-plan issue's body to wait for every listed issue to end.
 A prerequisite ends when its issue closes as completed, or while it stays open (for a later hosted, staging or week-long check) once its work is on `main`.
-An open prerequisite that is a plan task ends when the plan marks the task done.
-Any open prerequisite also ends when a pull request naming it (its `Refs:` or `Fixes:` lines, its closing lines, its `issue-N` branch or its plan task) has landed on `main`, no revert has taken that landing back, and no work on it is under way: no open pull request names it and no session holds a live claim on it.
-A landing that leaves such work behind is a step of the prerequisite, not its end.
+An open prerequisite that is a plan task ends when the plan marks the task done, which takes landings on `main` that name all of its criteria; a landing that names only some of them (a split's first part) does not end it.
+Any other open prerequisite also ends when a pull request naming it (its `Refs:` or `Fixes:` lines, its closing lines or its `issue-N` branch) has landed on `main` since the issue last became open, no revert has taken that landing back, and no work on it is under way: no open pull request of the repository names it and no session holds a live claim on it.
+A landing that leaves such work behind is a step of the prerequisite, not its end, and a landing from before a reopening fixed what was filed then, not what the reopening says is broken.
+A fork's open pull request holds no dependent, since anyone can open one.
 The backlog collector reads main's history for this once a pass, and only when such a landing exists.
 Once a dependent has seen a prerequisite end, work started on it later (a fix for a failed check, after a reopen too) does not hold that dependent again, while a revert of every landing that names it does.
+A pass that cannot read `main` holds the dependent but keeps that its prerequisite ended, so a fix opened meanwhile does not hold it once `main` reads again.
+The live check before a start and `crewmill-task unbundle` take a landed end from the last collect without reading `main` again, so a revert that lands between a collect and a start holds the dependent from the next pass.
 While a revert on `main` matches no landing (`reverts.txt`, below), no landing ends a prerequisite.
 An unavailable, duplicate or not-planned prerequisite keeps the issue waiting, and `crewmill-task next` reports the remaining prerequisites when there is no available work.
 `crewmill status` lists under `Dependencies ended` every open issue with an ended dependency and how each ended (closed, landed in a pull request, or plan task done), so a lead can tell why a task started while its prerequisite is still open.

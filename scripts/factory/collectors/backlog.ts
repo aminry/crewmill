@@ -230,12 +230,7 @@ export function endedWhileOpen(fields: Record<string, unknown>): Set<string> {
  * the rest). A fork's open pull request is not the factory's work, and anyone
  * can open one naming any issue, so it holds no dependent.
  */
-function workUnderWay(
-  state: FactoryState,
-  issue: string,
-  plan: string | null,
-  now: Date,
-) {
+function workUnderWay(state: FactoryState, issue: string, now: Date) {
   return (
     liveClaim(state.subjects[`issue:${issue}`], now, state) !== null ||
     Object.values(state.subjects).some(
@@ -244,22 +239,35 @@ function workUnderWay(
         pr.state !== 'landed' &&
         pr.state !== 'closed' &&
         pr.fields.foreign_head !== true &&
-        namesIssue(pr, issue, plan),
+        namesIssue(pr, issue, null),
     )
   );
 }
 
+/** What main could not judge: the prerequisite's end turned on main's landings and reverts, and main was unread. */
+export const UNREAD = 'unread';
+
 /**
  * How an open prerequisite has ended for its dependents, or null while it has
- * not. Its plan task done ends it. Otherwise it ends once a pull request that
- * names it (its refs, closing lines or branch, or its plan task) has landed on
- * main, no revert has taken that landing back and no work on it is still
- * under way: a prerequisite often stays open after its code lands, for a
- * later hosted, staging or week-long check. `ended` says this dependent saw it
- * end before (closed or landed): then work started on it since, a fix for a
- * failed check say, is new work on the prerequisite and does not hold the
- * dependent again, while a revert of every landing does. With main unread
- * (`main` returns null) no landing counts.
+ * not. Its plan task done ends a plan-task prerequisite, and nothing else
+ * first does: the plan marks the task done once landings on main name all its
+ * criteria, so one that names only some of them (a split's first part) leaves
+ * the rest to be done. Any other prerequisite ends once a pull request that
+ * names it (its refs, closing lines or branch) has landed on main since it
+ * last became open, no revert has taken that landing back and no work on it
+ * is still under way: a prerequisite often stays open after its code lands,
+ * for a later hosted, staging or week-long check. A landing from before a
+ * reopening fixed what was filed then, not what the reopening says is broken
+ * (claims.ts `landedBy`).
+ *
+ * `ended` says this dependent saw the prerequisite end before (closed,
+ * landed or plan task done). Then any standing landing that names it (its
+ * plan task too) keeps it ended: work started on it since, a fix for a failed
+ * check or a reopening say, is new work on the prerequisite and does not hold
+ * the dependent again, while a revert of every such landing does.
+ *
+ * `UNREAD` says the answer turned on main and main could not be read: the
+ * dependent waits, and the caller keeps what it had seen.
  */
 export function openPrerequisiteEnd(
   state: FactoryState,
@@ -267,11 +275,12 @@ export function openPrerequisiteEnd(
   main: () => MainLog | null,
   now: Date,
   ended = false,
-): DependencyEnd | null {
+): DependencyEnd | null | typeof UNREAD {
   const issue = prerequisite.id;
   const plan = planIdOf(prerequisite);
   if (plan && state.subjects[`task:${plan}`]?.state === 'done')
     return { issue, by: 'plan-task', task: plan };
+  if (plan && !ended) return null;
   const naming = Object.values(state.subjects).filter(
     (pr) =>
       pr.kind === 'pr' &&
@@ -279,15 +288,28 @@ export function openPrerequisiteEnd(
       /^[1-9]\d*$/.test(pr.id) &&
       namesIssue(pr, issue, plan),
   );
-  if (!naming.length || (!ended && workUnderWay(state, issue, plan, now)))
+  if (!naming.length || (!ended && workUnderWay(state, issue, now)))
     return null;
   const log = main();
-  if (!log) return null;
+  if (!log) return UNREAD;
+  // When it last became open: the fold's `since`, or now for one the fold
+  // still holds closed (this pass reads it reopened). One the fold has never
+  // seen has no known time, so every landing counts.
+  const subject = state.subjects[`issue:${issue}`];
+  const opened = ended
+    ? NaN
+    : subject?.state === 'open'
+      ? Date.parse(subject.since ?? '')
+      : subject
+        ? now.getTime()
+        : NaN;
   const standing = naming
     .flatMap((pr) => {
       const number = Number(pr.id);
       const landing = log.landings.get(number);
-      return landing && !log.reverted.has(number)
+      return landing &&
+        !log.reverted.has(number) &&
+        !(Date.parse(landing.at) < opened)
         ? [{ pr: pr.id, at: landing.at, number }]
         : [];
     })
@@ -525,7 +547,7 @@ export function collectBacklog(
   const readOpen = new Map<string, Task>();
   // How each open prerequisite has ended, read once a pass for all its
   // dependents that saw it end before, and once for the rest.
-  const openEnds = new Map<string, DependencyEnd | null>();
+  const openEnds = new Map<string, ReturnType<typeof openPrerequisiteEnd>>();
   const openEnd = (id: string, ended: boolean) => {
     const prerequisite = open.get(`issue:${id}`) ?? readOpen.get(id);
     if (!prerequisite) return null;
@@ -545,12 +567,18 @@ export function collectBacklog(
       // A blocker seen open now waits, whatever an earlier read this pass said.
       if (!completed.has(id) || !done) completed.set(id, done);
     const ends: DependencyEnd[] = [];
-    // The dependencies this issue saw end on an earlier pass.
+    // The dependencies this issue saw end before, and still sees ended or
+    // could not judge this pass (main unread): it does not forget an end a
+    // pass without main could not confirm.
+    const earlier = state.subjects[observation.subject]?.fields;
     const before = new Set(
-      dependencyEnds(
-        state.subjects[observation.subject]?.fields.dependency_ends,
-      ).map(({ issue }) => issue),
+      Array.isArray(earlier?.dependencies_seen_ended)
+        ? earlier.dependencies_seen_ended.filter(
+            (id): id is string => typeof id === 'string',
+          )
+        : [],
     );
+    const seen: string[] = [];
     const waiting = dependencies.filter((id) => {
       // Reuse this pass's open and closed lists. A prerequisite outside
       // those lists gets a single store read shared by all its dependents.
@@ -565,10 +593,18 @@ export function collectBacklog(
       }
       if (completed.get(id)) {
         ends.push({ issue: id, by: 'closed' });
+        seen.push(id);
         return false;
       }
       const end = openEnd(id, before.has(id));
-      if (end) ends.push(end);
+      if (end === UNREAD) {
+        if (before.has(id)) seen.push(id);
+        return true;
+      }
+      if (end) {
+        ends.push(end);
+        seen.push(id);
+      }
       return !end;
     });
     observations.push({
@@ -577,6 +613,7 @@ export function collectBacklog(
         ...observation.fields,
         waiting_for_issues: waiting,
         dependency_ends: ends.length ? ends : null,
+        dependencies_seen_ended: seen.length ? seen : null,
       },
     });
   }

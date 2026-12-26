@@ -222,6 +222,8 @@ export const COLLECTOR_FIELDS = new Set([
   'waiting_for_issues',
   // How each ended dependency of an open issue ended (collectors/backlog.ts).
   'dependency_ends',
+  // The dependencies an open issue saw end, kept through a pass that could not read main.
+  'dependencies_seen_ended',
   'criteria',
   'done_at',
   'target',

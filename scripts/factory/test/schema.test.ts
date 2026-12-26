@@ -373,6 +373,7 @@ test('agents cannot write collector-owned fields such as deferred_label (factory
 
 test('an agent cannot forge an ended dependency, which frees its dependent at a start (issue 253)', () => {
   expect(COLLECTOR_FIELDS.has('dependency_ends')).toBe(true);
+  expect(COLLECTOR_FIELDS.has('dependencies_seen_ended')).toBe(true);
   const state = emptyState();
   const problems = applyEvent(state, {
     v: 1,
@@ -381,10 +382,17 @@ test('an agent cannot forge an ended dependency, which frees its dependent at a 
     op: 'set',
     subject: 'issue:20',
     state: 'open',
-    fields: { dependency_ends: [{ issue: '12', by: 'landed', pr: '41' }] },
+    fields: {
+      dependency_ends: [{ issue: '12', by: 'landed', pr: '41' }],
+      dependencies_seen_ended: ['12'],
+    },
   });
   expect(problems.join('\n')).toMatch(/dependency_ends/);
+  expect(problems.join('\n')).toMatch(/dependencies_seen_ended/);
   expect(state.subjects['issue:20']?.fields.dependency_ends).toBeUndefined();
+  expect(
+    state.subjects['issue:20']?.fields.dependencies_seen_ended,
+  ).toBeUndefined();
 });
 
 test("an agent cannot forge or clear the collector's activity mark (issue 4254, G6)", () => {
