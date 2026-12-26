@@ -60,6 +60,7 @@ import {
 } from './usage.ts';
 import {
   projectionLines,
+  resetErrors,
   projectUsage,
   type AccountProjection,
 } from './usage-projection.ts';
@@ -739,6 +740,7 @@ export function capacityLines(
           : 'free';
     lines.push(`  ${name}: ${capacity}${readings ? ` | ${readings}` : ''}`);
     lines.push(...projectionLines(projections[index]!));
+    lines.push(...resetErrors(history, usage, name, now));
   }
   lines.push('roles:');
   lines.push(

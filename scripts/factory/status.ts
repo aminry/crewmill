@@ -1181,25 +1181,34 @@ export function statusLines(input: StatusInput): string[] {
   }
 
   // Capacity: the accounts on one line, and which entry each role starts on.
+  const forecasts: string[] = [];
   const section = (name: string) => {
     const start = input.capacity.indexOf(`${name}:`);
     if (start < 0) return [];
     const found: [string, string][] = [];
     for (const line of input.capacity.slice(start + 1)) {
       // An account's projection lines sit under it, indented further.
-      if (line.startsWith('    ')) continue;
+      if (line.startsWith('    ')) {
+        const projected = /^ {4}weekly .*?, projected (\S+) at reset/.exec(
+          line,
+        );
+        const previous = found.at(-1);
+        if (name === 'accounts' && previous && line.startsWith('    weekly '))
+          forecasts.push(`${previous[0]} ${projected?.[1] ?? 'unknown'}`);
+        continue;
+      }
       const match = /^ {2}([^:]+): (.*)$/.exec(line);
       if (!match) break;
       found.push([match[1]!, match[2]!]);
     }
     return found;
   };
+  const capacity =
+    section('accounts')
+      .map(([name, text]) => `${name} ${text}`)
+      .join(', ') || 'unknown';
   lines.push(
-    `Capacity: ${
-      section('accounts')
-        .map(([name, text]) => `${name} ${text}`)
-        .join(', ') || 'unknown'
-    }`,
+    `Capacity: ${capacity}${forecasts.length ? ' | Weekly forecast at reset: ' + forecasts.join(', ') : ''}`,
   );
   // Each role's line says where it would start and why (router.ts).
   const entries = new Map<string, string[]>();

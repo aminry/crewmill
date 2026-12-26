@@ -49,6 +49,9 @@ describe('crewmill status', () => {
     expect(text).toContain(
       'Capacity: claude free, codex limited until 2026-12-10T10:00:00Z (seen x, session y)',
     );
+    expect(text).toContain(
+      'Weekly forecast at reset: claude 120%, codex unknown',
+    );
     expect(text).toContain('codex/gpt-6.2-sol: backend-a, backend-b');
     expect(text).toContain('antigravity/gemini-4-neon: reviewer');
     expect(text).toContain('waiting for an account with room: backend-c');

@@ -12,6 +12,7 @@ import { factorySessions, type Routes } from '../capacity.ts';
 import { capacityLines } from '../router.ts';
 import type { Runner } from '../runner.ts';
 import {
+  HISTORY_KEEP_MS,
   collectUsage,
   readUsage,
   readUsageHistory,
@@ -19,7 +20,11 @@ import {
   type HistoryEntry,
   type Reading,
 } from '../usage.ts';
-import { projectUsage, projectionLines } from '../usage-projection.ts';
+import {
+  projectUsage,
+  projectionLines,
+  resetErrors,
+} from '../usage-projection.ts';
 import { PROJECT, REPORT_ONLY_ROLES, REVIEW_ROLES } from '../project.ts';
 
 // The projection is checked against the policy it was written for, not the
@@ -751,4 +756,86 @@ test('an unreadable history file reads as no history', () => {
   const root = testTempDir('shop-usage-history-');
   writeFileSync(join(root, 'usage-history.jsonl'), 'not json\n[1]\n');
   expect(readUsageHistory(root, new Date('2026-12-16T23:10:00Z'))).toEqual([]);
+});
+
+describe('weekly reset replay', () => {
+  const reset = Date.parse(CODEX_RESET);
+  const hour = 3600000;
+  const poll = (
+    hours: number,
+    usedPct: number,
+    overrides: Partial<Reading> = {},
+  ): HistoryEntry => {
+    const at = new Date(reset - hours * hour).toISOString();
+    return {
+      at,
+      sessions: null,
+      readings: [
+        {
+          account: 'codex',
+          window: 'weekly',
+          usedPct,
+          resetsAt: CODEX_RESET,
+          observedAt: at,
+          ...overrides,
+        },
+      ],
+    };
+  };
+  const sample = poll(24, 60);
+  const final = poll(1, 75);
+  const score = (history: HistoryEntry[], at = reset) =>
+    resetErrors(history, [], 'codex', new Date(at));
+  test('isolates the cutoff and final observation', () => {
+    expect(score([sample, final], reset - 1)).toEqual([]);
+    expect(score([sample, final])).toEqual([expect.stringContaining('-5 pp')]);
+    expect(score([sample, poll(12, 72), final])).toEqual(
+      score([sample, final]),
+    );
+    expect(score([sample, final, poll(-1, 95)])).toEqual(
+      score([sample, final]),
+    );
+  });
+  test('reports missing evidence separately', () => {
+    expect(score([final])[0]).toContain(': unknown');
+    expect(score([poll(48, 30), sample])[0]).toContain(': unknown');
+    expect(score([poll(167.9, 1), final])[0]).toContain(': unknown');
+  });
+  test('isolates accounts and windows and groups jitter across interleaved resets', () => {
+    expect(
+      score([
+        sample,
+        final,
+        poll(0.5, 90, { account: 'claude' }),
+        poll(0.2, 95, { window: '5-hour' }),
+      ]),
+    ).toEqual(score([sample, final]));
+    const early = poll(3, 65, {
+      resetsAt: new Date(reset - 2 * hour).toISOString(),
+    });
+    const jitter = poll(4, 62, {
+      resetsAt: new Date(reset - 1000).toISOString(),
+    });
+    expect(score([sample, jitter, early, final])).toEqual([
+      expect.stringContaining(': unknown'),
+      expect.stringContaining('-5 pp'),
+    ]);
+    expect(score([poll(1, 20, { resetsAt: 'invalid' })])).toEqual([]);
+  });
+  test('a trimmed sample cannot bring back an expired score as unknown', () => {
+    const late = reset + HISTORY_KEEP_MS - 60 * hour;
+    expect(score([poll(72, 30), final], late - 20 * hour)).toEqual([]);
+    expect(score([final], late)).toEqual([]);
+  });
+  test('capacity drops the reset before trimming can change its burn basis', () => {
+    const history = [poll(48, 36), poll(47, 37), sample, final];
+    const boundary = reset + HISTORY_KEEP_MS - 54 * hour;
+    const lines = (at: number) =>
+      capacityLines({}, {}, new Date(at), [], undefined, history).filter(
+        (line) => line.includes('forecast error'),
+      );
+    expect(lines(boundary - 1)).toEqual([expect.stringContaining('9 pp')]);
+    expect(lines(boundary)).toEqual([]);
+    expect(lines(reset + 7 * 24 * hour)).toEqual([]);
+  });
 });
