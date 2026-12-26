@@ -20,7 +20,6 @@ import {
 } from './runtime/standalone/session-feed.ts';
 import {
   createSessionStore,
-  type SessionRecord,
   type SessionStore,
 } from './runtime/standalone/store.ts';
 import type { Runner } from './runner.ts';
