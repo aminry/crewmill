@@ -773,11 +773,13 @@ describe('installation settings name the runtime and default to paseo', () => {
     expect(readInstallationSettings(root)).toEqual({
       version: 1,
       runtime: 'paseo',
+      hosts: [],
     });
     expect(configuredRuntimeKind({ root })).toBe('paseo');
     expect(parseInstallationSettings('{"version": 1}')).toEqual({
       version: 1,
       runtime: 'paseo',
+      hosts: [],
     });
   });
 
@@ -787,13 +789,14 @@ describe('installation settings name the runtime and default to paseo', () => {
     const saved = writeInstallationSettings(installRoot, {
       runtime: 'standalone',
     });
-    expect(saved).toEqual({ version: 1, runtime: 'standalone' });
+    expect(saved).toEqual({ version: 1, runtime: 'standalone', hosts: [] });
     const file = installationSettingsPath(installRoot);
     expect(file).toBe(join(installRoot, INSTALLATION_SETTINGS_FILE));
     expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(readInstallationSettings(installRoot)).toEqual({
       version: 1,
       runtime: 'standalone',
+      hosts: [],
     });
     expect(
       configuredRuntimeKind({

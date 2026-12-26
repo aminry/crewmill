@@ -132,6 +132,8 @@ export interface SessionRecord {
   held?: string;
   /** The owner talks to this session: its turns start past the turn cap (SessionSpec.interactive). */
   interactive?: true;
+  /** The host its turns run on (SessionSpec.host); omitted, `local`. */
+  host?: string;
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string;
@@ -170,6 +172,10 @@ function requireId(id: string): string {
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** A host a record may name: `local`, or a name installation-settings.json can list. */
+export const isHostName = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-z][a-z0-9-]{0,39}$/.test(value);
 
 /** Write a file whole: a reader sees the old text or the new, never part of one. */
 export function writeWhole(path: string, text: string) {
@@ -218,7 +224,8 @@ function parseRecord(raw: unknown, id: string): SessionRecord {
     typeof raw.entry.provider !== 'string' ||
     !isRecord(raw.provider) ||
     typeof raw.provider.sessionId !== 'string' ||
-    !(SESSION_STATUSES as readonly unknown[]).includes(raw.status)
+    !(SESSION_STATUSES as readonly unknown[]).includes(raw.status) ||
+    (raw.host !== undefined && !isHostName(raw.host))
   )
     throw new RuntimeError(`session record ${id} is not a readable record`, {
       reason: 'invalid-shape',

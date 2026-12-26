@@ -26,7 +26,7 @@ import { closeSync, openSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { processStart, takeLock } from '../../lock.ts';
 import { realRunner, type Runner } from '../../runner.ts';
-import { SESSION_ID_VARIABLES } from '../runtime.ts';
+import { hostOf, LOCAL_HOST, SESSION_ID_VARIABLES } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import {
   UUID,
@@ -760,6 +760,12 @@ export class Supervisor {
 
   /** Start the session's next turn with every waiting message; false when none started. */
   private startTurn(record: SessionRecord, roles: RolesFile): boolean {
+    // A session placed on another host never runs here (SessionSpec.host).
+    if (hostOf(record) !== LOCAL_HOST)
+      return this.hold(
+        record,
+        `its turns run on host ${hostOf(record)}, and this supervisor runs turns only on ${LOCAL_HOST}`,
+      );
     const adapter = this.adapters[record.entry.provider];
     if (!adapter)
       return this.hold(
