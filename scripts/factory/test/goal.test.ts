@@ -15,6 +15,7 @@ import {
   GOAL_STATUS,
   openGoal,
   parsePullRef,
+  planShape,
   type DesignCheckDeps,
 } from '../goal/goal.ts';
 import { checkPlan, MAX_PLAN } from '../goal/plan.ts';
@@ -417,6 +418,55 @@ describe('crewmill goal check', () => {
     ).toHaveLength(1);
   });
 
+  test('shape rejects missing dependencies and cycles and handles empty input', () => {
+    const [root, page] = checkPlan(PLAN).tasks;
+    expect(planShape([])).toEqual([]);
+    expect(() => planShape([page!])).toThrow('unknown dependency read-model');
+    expect(() => planShape([{ ...root!, depends: ['page'] }, page!])).toThrow(
+      'cycle',
+    );
+  });
+
+  test('a single task needs one seat without a warning', () => {
+    const { world, out, deps } = design();
+    world.files.set(
+      'docs/plans/settings-page.md',
+      PLAN.split('  - key: page')[0] + '```\n',
+    );
+    expect(checkDesignPull(deps, REPO, 7)).toBe(0);
+    expect(world.statuses[0]?.state).toBe('success');
+    expect(out).toContain('Critical path (1 step): read-model');
+    expect(out).toContain('Step 1: width 1, seats: 1 backend');
+    expect(out.join('\n')).not.toContain('Warning:');
+  });
+
+  test('parallel work shares a step across roles before a join', () => {
+    const { world, out, deps } = design();
+    world.files.set(
+      'docs/plans/settings-page.md',
+      PLAN.replace('    depends: [read-model]', '').replace(
+        '\n```\n',
+        [
+          '',
+          '  - key: integrate',
+          '    title: Connect the page to the model',
+          '    role: backend',
+          '    size: M',
+          '    depends: [read-model, page]',
+          '    acceptance: [The page reads settings.]',
+          '```',
+          '',
+        ].join('\n'),
+      ),
+    );
+    expect(checkDesignPull(deps, REPO, 7)).toBe(0);
+    expect(world.statuses[0]?.state).toBe('success');
+    expect(out).toContain('Critical path (2 steps): read-model -> integrate');
+    expect(out).toContain('Step 1: width 2, seats: 1 backend, 1 frontend');
+    expect(out).toContain('Step 2: width 1, seats: 1 backend');
+    expect(out.join('\n')).not.toContain('Warning:');
+  });
+
   test('an invalid block posts failure with its line, linked to that line', () => {
     const { world, out, deps } = design();
     world.files.set(
@@ -432,6 +482,7 @@ describe('crewmill goal check', () => {
         target_url: `https://github.com/${REPO}/blob/${HEAD}/docs/plans/settings-page.md#L16`,
       },
     ]);
+    expect(out.join('\n')).not.toMatch(/Critical path|Warning:/);
     expect(out).toContain(
       'docs/plans/settings-page.md:16: tasks[1].size must be one of S, M, L',
     );

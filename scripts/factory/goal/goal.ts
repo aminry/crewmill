@@ -471,6 +471,8 @@ export function designStatus(
 
 /** Earliest starts on the validated DAG, assuming one step per task and enough seats. */
 export function planShape(tasks: readonly PlanTask[]): string[] {
+  if (!tasks.length) return [];
+  const visiting = new Set<string>();
   const byKey = new Map(tasks.map((task) => [task.key, task]));
   const paths = new Map<string, string[]>();
   function longest(keys: readonly string[]): string[] {
@@ -478,7 +480,13 @@ export function planShape(tasks: readonly PlanTask[]): string[] {
     for (const key of keys) {
       let path = paths.get(key);
       if (!path) {
-        path = [...longest(byKey.get(key)!.depends), key];
+        const task = byKey.get(key);
+        if (!task) throw new Error(`unknown dependency ${key}`);
+        if (visiting.has(key))
+          throw new Error('the tasks depend on each other in a cycle');
+        visiting.add(key);
+        path = [...longest(task.depends), key];
+        visiting.delete(key);
         paths.set(key, path);
       }
       if (path.length > best.length) best = path;
@@ -492,7 +500,7 @@ export function planShape(tasks: readonly PlanTask[]): string[] {
     seats.set(task.role, (seats.get(task.role) ?? 0) + 1);
   }
   const lines = [
-    `Critical path (${critical.length} steps): ${critical.join(' -> ')}`,
+    `Critical path (${critical.length} step${critical.length === 1 ? '' : 's'}): ${critical.join(' -> ')}`,
   ];
   for (const [index, seats] of steps.entries()) {
     const width = [...seats.values()].reduce((sum, count) => sum + count, 0);
@@ -512,6 +520,7 @@ export function planReport(
   check: PlanCheck,
   estimate: PlanEstimate | null,
   samples: number,
+  includeShape = true,
 ): string[] {
   if (check.errors.length)
     return check.errors.map(
@@ -525,7 +534,7 @@ export function planReport(
       (task) =>
         `  ${task.key.padEnd(width)}  ${task.size}  ${task.role.padEnd(roleWidth)}  ${task.title}${task.depends.length ? `  (after ${task.depends.join(', ')})` : ''}`,
     ),
-    ...planShape(check.tasks),
+    ...(includeShape ? planShape(check.tasks) : []),
     ...(estimate ? [estimateLine(estimate, samples)] : []),
   ];
 }
