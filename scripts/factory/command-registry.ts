@@ -88,7 +88,7 @@ export function commandRegistry() {
  * start of the CLI pays for the command it runs, not for all of them. A verb
  * with no module of its name may be another module's alias, and a module that
  * declares aliases must not share one with another module, so both are looked
- * up in the whole registry. A verb that cannot be a command name (`--version`)
+ * up in the whole registry. A verb that cannot be a command name (`--no-such-flag`)
  * loads nothing. A start of a module with one name does not see another module
  * that declares that name as an alias: the module named for the verb runs, and
  * the reference check in Factory CI (`command-reference.ts --check`), which

@@ -91,6 +91,19 @@ test('a verb that names no command loads no command module', () => {
   ).toEqual([]);
 });
 
+test('--version loads only the version command', () => {
+  const { status, loaded } = start(['--version']);
+  expect(status).toBe(0);
+  expect(loaded).toEqual(expect.arrayContaining(['commands/version.ts']));
+  expect(
+    matching(loaded, [
+      /^commands\/(?!version\.ts$)/,
+      ...COLLECTORS,
+      ...OTHER_JOBS,
+    ]),
+  ).toEqual([]);
+});
+
 test('watch --only loads the watch and none of the other jobs or commands', () => {
   const { status, stderr, loaded } = start([
     'watch',
