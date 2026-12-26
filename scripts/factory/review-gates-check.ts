@@ -320,13 +320,13 @@ export function answerLine(
 }
 
 /**
- * `review-gates-check.ts <pr> [<head>]` in the review-gates workflow: prints
- * the check as one JSON line, or exits 1 with why it could not judge. `<head>`
- * is the head of the event that started the run, which must still be the pull
- * request's.
+ * The arguments `<pr> [<head>]`: the pull request's number and the head of the
+ * event that started the run, which must still be the pull request's.
  */
-function main(args: string[], env: NodeJS.ProcessEnv) {
-  const number = Number(args[0]);
+export function checkArgs(args: string[]): {
+  number: number;
+  head: string | undefined;
+} {
   if (
     args.length < 1 ||
     args.length > 2 ||
@@ -336,6 +336,15 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
     throw new Error(
       'usage: review-gates-check.ts <pull request number> [<head commit>]',
     );
+  return { number: Number(args[0]), head: args[1] };
+}
+
+/**
+ * `review-gates-check.ts <pr> [<head>]` in the review-gates workflow: prints
+ * the check as one JSON line, or exits 1 with why it could not judge.
+ */
+function main(args: string[], env: NodeJS.ProcessEnv) {
+  const { number, head } = checkArgs(args);
   const repo = String(env.GITHUB_REPOSITORY ?? FACTORY.repo);
   if (repo.toLowerCase() !== FACTORY.repo.toLowerCase())
     throw new Error(`${repo} is not ${FACTORY.repo}`);
@@ -359,7 +368,7 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
           scratch,
         ),
     },
-    args[1],
+    head,
   );
   const app = String(
     execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {

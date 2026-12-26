@@ -63,11 +63,11 @@ The workflow has `permissions: {}`, and each job asks only for what it needs.
 
 1. `find` has no environment, no secret and no checkout, and its token reads pull requests only; for a comment or a dispatch it passes the number on, validated by pattern.
    `judge` needs `find`, has no environment and no secret, and its token reads contents, pull requests and issues only.
-   It checks out the tip of `main` as fetched when the job starts (`ref: main`, not the run's commit), with `persist-credentials: false`, installs from the lockfile with `--ignore-scripts`, and runs `scripts/factory/review-gates-check.ts <pr>`.
+   It checks out the tip of `main` as fetched when the job starts (`ref: main`, not the run's commit), with `persist-credentials: false`, installs from the lockfile with `--ignore-scripts`, and runs `scripts/factory/review-gates-check.ts <pr> [<head>]`, with the head `find` gave for a `workflow_run`.
    The review policy, the guarded paths and every other input of the judgement come from that `main` tree (`FACTORY_PRODUCT_DIR` is the checkout, and `FACTORY_HOME` an empty folder, so no installation's override applies), never from the pull request's head.
    It never checks out, builds or runs the pull request's code; a fork's head is read through the API only, and since a fork's approval never carries, its objects are never fetched.
    It outputs the head it judged, the `main` commit whose code judged, a conclusion (`success` or `failure`) and a bounded summary.
-2. `publish` needs `judge`, runs in the `review-gates` environment, and its token reads contents only.
+2. `publish` needs `judge`, runs in the `review-gates` environment, and its token reads contents and pull requests only.
    It runs no repository code but one dependency-free script, from a sparse checkout of `main`'s tip with `persist-credentials: false`.
    It validates the outputs (a 40-hex head and commit, a known conclusion, bounded text, the run attempt), reads `main`'s tip again, and refuses to publish when the commit that judged is not that tip.
    It reads the pull request again too (its token reads contents and pull requests), and refuses unless it is still open into `main` at the judged head, so no check lands on a head the pull request has left.

@@ -1,7 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
+import { standIn } from '../../testing/stand-in.ts';
+import { testTempDir } from '../../testing/temp-dir.ts';
 
 // The review-gates workflow holds the review-gates app's key, so its shape is
 // the boundary G6 ruled on (docs/plans/review-gates-check.md): only main's
@@ -237,13 +240,113 @@ describe('the review-gates workflow', () => {
   });
 
   test('lets the newest event of a pull request decide, in each job apart', () => {
+    // An event field would be empty under workflow_run, and put every pull
+    // request's judge in one group.
     expect(judge.concurrency).toMatchObject({
-      group: expect.stringMatching(/^review-gates-judge-/),
+      group: 'review-gates-judge-${{ needs.find.outputs.pr }}',
       'cancel-in-progress': true,
     });
     expect(publish.concurrency).toMatchObject({
       group: 'review-gates-publish-${{ needs.judge.outputs.pr }}',
       'cancel-in-progress': true,
+    });
+  });
+});
+
+describe("find's script", () => {
+  const HEAD = 'a'.repeat(40);
+  const script = find.steps.find(({ id }) => id === 'find')!.run!;
+  // gh answers what its jq filter would leave of GitHub's list, and records
+  // its arguments.
+  const run = (env: Record<string, string>, found = '') => {
+    const dir = testTempDir('review-gates-find-');
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    standIn(
+      join(bin, 'gh'),
+      `#!/bin/sh\nprintf '%s\\n' "$@" >"${dir}/gh-args"\nprintf '%s\\n' "$FOUND"\n`,
+    );
+    const output = join(dir, 'output');
+    const out = spawnSync(
+      '/bin/bash',
+      ['--noprofile', '--norc', '-e', '-c', script],
+      {
+        env: {
+          PATH: `${bin}:/usr/bin:/bin`,
+          GITHUB_OUTPUT: output,
+          GITHUB_REPOSITORY: 'owner/repo',
+          BASE: factory.base,
+          FOUND: found,
+          ...env,
+        },
+        encoding: 'utf8',
+      },
+    );
+    const read = (path: string) => {
+      try {
+        return readFileSync(path, 'utf8');
+      } catch {
+        return null;
+      }
+    };
+    return {
+      status: out.status,
+      stdout: out.stdout,
+      output: read(output),
+      args: read(join(dir, 'gh-args'))?.trim().split('\n') ?? null,
+    };
+  };
+  const workflowRun = {
+    EVENT: 'workflow_run',
+    HEAD_SHA: HEAD,
+    HEAD_REPOSITORY: 'someone/repo',
+    HEAD_OWNER: 'someone',
+    HEAD_BRANCH: 'a branch; $(x)',
+  };
+
+  test("names a workflow_run's one open pull request at the run's head, asking for it by base and head", () => {
+    const out = run(workflowRun, '12');
+    expect(out.status).toBe(0);
+    expect(out.output).toBe(`pr=12\nhead=${HEAD}\n`);
+    expect(out.args).toEqual(
+      expect.arrayContaining([
+        'repos/owner/repo/pulls',
+        'state=open',
+        `base=${factory.base}`,
+        'head=someone:a branch; $(x)',
+      ]),
+    );
+  });
+
+  test('judges nothing when no open pull request is at the head', () => {
+    const out = run(workflowRun, '');
+    expect(out.status).toBe(0);
+    expect(out.stdout).toContain('nothing to judge');
+    expect(out.output).toBeNull();
+  });
+
+  test('fails on more than one pull request, or a head that is no commit id, before reading anything for the latter', () => {
+    expect(run(workflowRun, '12 13')).toMatchObject({
+      status: 1,
+      output: null,
+    });
+    expect(run({ ...workflowRun, HEAD_SHA: 'abc' }, '12')).toMatchObject({
+      status: 1,
+      output: null,
+      args: null,
+    });
+  });
+
+  test("passes a comment's or a dispatch's number on with no head, and reads nothing", () => {
+    for (const EVENT of ['issue_comment', 'workflow_dispatch'])
+      expect(run({ EVENT, NUMBER: '7' })).toMatchObject({
+        status: 0,
+        output: 'pr=7\nhead=\n',
+        args: null,
+      });
+    expect(run({ EVENT: 'workflow_dispatch', NUMBER: '7; x' })).toMatchObject({
+      status: 1,
+      output: null,
     });
   });
 });

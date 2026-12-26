@@ -7,6 +7,7 @@ import { FACTORY, type Project } from '../project.ts';
 import {
   answerLine,
   type Api,
+  checkArgs,
   type CheckDeps,
   type GateCheck,
   ghApi,
@@ -656,5 +657,26 @@ describe('the answer line', () => {
     expect(
       parseJudged(answerLine(answer, { app: tip, judged: tip, attempt: '' })),
     ).toBe('the run attempt is not a number');
+  });
+});
+
+describe('the arguments', () => {
+  const head = 'a'.repeat(40);
+
+  test('are a pull request number and, from a workflow_run, its head', () => {
+    expect(checkArgs(['7'])).toEqual({ number: 7, head: undefined });
+    expect(checkArgs(['7', head])).toEqual({ number: 7, head });
+  });
+
+  test.each([
+    ['nothing', []],
+    ['a number that is no number', ['7x']],
+    ['a head that is no commit id', ['7', 'abc']],
+    ['an upper-case head', ['7', 'A'.repeat(40)]],
+    ['a third argument', ['7', head, head]],
+  ])('refuse %s', (_name, args) => {
+    expect(() => checkArgs(args)).toThrow(
+      'usage: review-gates-check.ts <pull request number> [<head commit>]',
+    );
   });
 });
