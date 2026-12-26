@@ -97,6 +97,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
 crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
@@ -1123,9 +1124,10 @@ To add a step, write its module under `setup/steps/`, put it in its place in `SE
 Every session and workspace read and write goes through `AgentRuntime` (`runtime/runtime.ts`), chosen per installation in `installation-settings.json` in the installation home (`runtime/settings.ts`), defaulting to `paseo` when the file is absent or omits `runtime`.
 The factory's rules stay above it: roles, caps, routing, launch labels, duplicate and late-start checks, the cost report and the handover protocol.
 A start is data, a `SessionSpec` (role, entry, workspace, labels, environment, prompt, and an optional wait), and a workspace is a `WorkspaceSpec` (a local folder, or a worktree on a new branch off a base); the recycle job builds them with `sessionSpec`, `workspaceSpec` and `taskWorkspaceSpec`, the review runner with `reviewSessionSpec`, and `crewmill init` with `onboardingSpec`.
-The Paseo implementation (`runtime/paseo.ts`) is the one module that runs `paseo`: the reads (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`, `provider ls`), the writes (`run`, `send`, `archive`, `wait`, `workspace create` and `workspace archive`; `resume` is a queued `send`), and the setup probe (`probePaseo`), with the argument lists the factory built before.
+The Paseo implementation (`runtime/paseo.ts`) is the one module that runs `paseo`: the reads (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`, `provider ls`, `status`), the writes (`run`, `send`, `archive`, `wait`, `workspace create` and `workspace archive`; `resume` is a queued `send`), and the setup probe (`probePaseo`), with the argument lists the factory built before.
 Its `start` runs `paseo run` as a top-level session (without the caller's `PASEO_AGENT_ID`), with `--json` before the prompt, and answers the session ID, or none when Paseo took the start without naming it (a late start); `send` and `resume` answer a delivery, and every other failed write is a `RuntimeError` with Paseo's code, output and signal.
 `inspect` of a session the runtime does not have fails with reason `not-found` (`sessionNotFound`): Paseo's `AGENT_NOT_FOUND` answer, or the standalone runtime's missing record; a daemon that does not answer (`DAEMON_NOT_RUNNING`, `DAEMON_UNREACHABLE`) or a record that cannot be read is a failed read, not a gone session.
+`startedAt()` answers when the process that runs the sessions' turns last started: on Paseo, the later of `paseo status --json`'s `startedAt` (the daemon's supervisor) and its worker's start as `ps -o lstart=` prints it (`workerPid`, which `paseo daemon restart` restarts alone and which runs every session as its child), and on the standalone runtime the running supervisor's start from its lock; a start the runtime cannot read is a `RuntimeError`.
 A dry run prints the command a write would run through `describe`.
 `test/runtime-parity.test.ts` compares each argument list with a copy of the one the factory built before, for every role, and `test/runtime-boundary.test.ts` fails when a module outside `runtime/paseo.ts` runs `paseo`.
 
@@ -1972,7 +1974,10 @@ A pending heartbeat or other non-PR revival still replaces the session from its 
 Such a session is not archived in that pass, even when the wake or revival does not start, and it is retried on the next tick.
 A session whose only open pull request is a factory one, which only the live list shows, is revived for nothing, neither its activity nor a factory refusal (as before this rule): it is archived, and its task goes on as the left-behind resume above says.
 Drafts it left open get their one quiet wake before it is archived.
-A closed session that still holds its claim (`closed, holding`) is left alone.
+A closed session that still holds its claim (`closed, holding`) is otherwise left alone, with one exception (issue 267).
+When it was last active (Paseo's `updatedAt`) before the runtime's current start (`AgentRuntime.startedAt()`), the start closed it, so the next pass revives it from its handover even with nothing new, unless it waits on a dependency (one registered with `crewmill-task wait`, or named on a `Depends on:` line of its handover or last reply) or changed since the pass first read it, and `recycle.log` says `revived after a daemon restart`.
+It is revived once per session and start, recorded in `recycle-restart-revivals.json` when its successor's launch was taken; a session that closes again after that start is left to the rules above.
+A start the runtime cannot read, or a record that cannot be read, revives none for it.
 
 Its workspace goes with it only when every folder Paseo gives for it (the session list's, inspect's, the workspace list's) is known, under the reviewed roots and not the main checkout; otherwise it stays, and `recycle.log` says why.
 Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once.
@@ -2166,6 +2171,27 @@ Any change to the changes after the release makes it lapse, and the worktree sta
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
 A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
 Ignored files go with a removed worktree, as with every `git worktree remove`.
+
+### Session retention
+
+The runtime keeps every session it ever ran, archived ones included, and the readers that list archived sessions (this sweep, the standalone cost snapshot, owner checks of an archived owner) read that whole history each time.
+After the sweep, each tick of the same job runs `crewmill session-retention` (`session-retention.ts`), once for each enabled project of an installation with several (`workspace-sweep/session-retention.sh`), which hard-deletes that project's old archived sessions, so that history stops growing without bound.
+It is off by default: it deletes nothing unless the job's `FACTORY_SESSION_RETENTION` is `dry` or `on`, which `FACTORY_SESSION_RETENTION=dry workspace-sweep/install.sh on` sets, and `session-retention.off` in the factory home stops it.
+A session is due when it carries the project's team label, is archived and `closed` with no background work, and its archive, creation and last activity are all older than `sessions.retentionDays` (30 days by default, at least 14, set in `.factory/project.yml` or with `crewmill config apply`).
+A session is never due while a roster seat, an open workspace, a row of the live review table (`review-sessions.json`), a seat hand-off (`seat-handoff.json`) or an unfinished subject of the factory state still names it, in this project's home or in that of any other project of the installation: an open pull request's owner marker, an open issue's claim, an open ask.
+A claim names its session by the first 8 characters of its ID, so any such prefix keeps every session whose ID starts with it.
+The collector folds in no factory pull request, so an open factory pull request keeps its owner only through the home of the factory repository's own project, when that project is registered in the same installation; on an installation without it, an open factory pull request's owner marker keeps nothing (issue 291).
+Any of these files, the roster or the runtime's session and workspace lists that cannot be read stops the pass before it deletes anything.
+`dry` logs how many sessions are due and kept, and each session the next pass would delete.
+`on` deletes at most 50 a pass, oldest first: it inspects each one again and keeps it if it is no longer archived or it runs, then deletes it with `paseo delete <id>` (the whole ID, never a prefix) or, on the standalone runtime, by removing its record, inbox, turns and log, which that runtime refuses for a session that is not archived.
+`on` runs only from its job, the owner's shell or the current lead's session, outside any other session, while `dry`, which only reads, runs from anywhere.
+A delete that fails ends the pass there and fails the tick, and the next tick tries again.
+A pass holds `session-retention.lock` in the factory home and logs to `workspace-sweep.log`, and it tells nobody.
+
+What a deletion loses is the runtime's own record of the session: its transcript (Paseo's timeline, or the standalone runtime's turns and log), its labels and its times.
+The factory's own records keep their own copies: the cost snapshots (`cost-snapshots.jsonl`) hold each session's cost, role and tokens as they were read while it ran, the review archive holds its review rows with their costs, and the event log holds its events.
+A provider's own transcript outside the runtime (Claude Code's under `~/.claude/projects`, Codex's rollouts) stays.
+Past the retention, a cost report finds a deleted session's role in the snapshots rather than in the runtime's record, which the 7-day week report never needs, since the retention is at least 14 days.
 
 ## Program folder backup
 

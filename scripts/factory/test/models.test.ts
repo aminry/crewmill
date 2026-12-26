@@ -188,6 +188,45 @@ describe('readLandedPrPaths from local git history', () => {
 });
 
 describe('attribution rules and metrics', () => {
+  test('a revival after a daemon restart is no churn of the model; a closure while holding work is (issue 267)', () => {
+    const churn = (why: string) => {
+      const home = testTempDir('models-restart-');
+      writeJsonl(join(home, 'events.jsonl'), [
+        ev('2026-12-18T00:00:00Z', 'collector:backlog', 'issue:10', {
+          state: 'open',
+          fields: { task_role: 'backend', labels: ['role:backend'] },
+        }),
+        ev('2026-12-18T00:00:00Z', 'collector:recycle', 'agent:backend-a', {
+          op: 'note',
+          note: 'started aaa11111 for issue 10 (model claude-opus-5-5, mode auto)',
+        }),
+        ev('2026-12-18T02:00:00Z', 'collector:recycle', 'agent:backend-a', {
+          op: 'note',
+          note: `recycled aaa11111 to aaa22222: ${why} (mode auto to auto, model claude-opus-5-5 to claude-opus-5-5)`,
+        }),
+        ev('2026-12-18T04:00:00Z', 'collector:recycle', 'agent:backend-a', {
+          op: 'note',
+          note: 'archived aaa22222: its task is finished: landed',
+        }),
+      ]);
+      return analyzeProjectModels({
+        id: 'shop',
+        home,
+        config: exampleConfig(),
+        now: new Date('2026-12-18T12:00:00Z'),
+        prPaths: new Map(),
+      }).byModel.find((row) => row.model === 'claude-opus-5-5')!.churnEvents;
+    };
+    expect(
+      churn(
+        'closed while holding claim since before the runtime daemon started at 2026-12-18T01:30:00.000Z: revived after a daemon restart',
+      ),
+    ).toBe(0);
+    expect(churn('closed while holding claim: revived from its handover')).toBe(
+      1,
+    );
+  });
+
   test('revived sessions inherit issues, mixed issues go to model with most hours, in-flight excluded, and churn/hardstops/reviews/escapes attributed accurately', () => {
     const home = testTempDir('models-home-');
     const config = exampleConfig();

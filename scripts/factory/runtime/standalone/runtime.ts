@@ -463,6 +463,12 @@ export function createStandaloneRuntime(
       settleArchivedWorkspace(sessions, workspaces, id);
     },
 
+    delete(id: string): void {
+      // `session` answers `not-found` for a record that is gone.
+      session(id);
+      sessions.remove(id);
+    },
+
     resume(id: string, prompt: string): Delivery {
       if (!prompt.trim()) refuse('a resume prompt needs text');
       let record: SessionRecord;
@@ -583,6 +589,23 @@ export function createStandaloneRuntime(
         default:
           return { alive: false, detail: `no process holds ${lock}` };
       }
+    },
+
+    startedAt() {
+      // The running supervisor's lock records its start as `ps` printed it
+      // when it took the lock (lock.ts), to the second, in local time. A
+      // restart closes no session here (closed is archived), so nothing the
+      // factory revives for it depends on this; it answers for the interface.
+      const holder = lockHolder(sessions.supervisorLock);
+      const at = holder.state === 'held' ? Date.parse(holder.owner.start) : NaN;
+      if (!Number.isFinite(at) || at > now().getTime())
+        throw new RuntimeError(
+          holder.state === 'held'
+            ? 'the supervisor lock names no start time that can be read'
+            : 'no supervisor runs',
+          { reason: 'invalid-shape' },
+        );
+      return new Date(at);
     },
   };
 }

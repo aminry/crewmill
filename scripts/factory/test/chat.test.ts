@@ -3,7 +3,7 @@
 // reads a turn's output as its CLI writes it; the command sends the owner's
 // lines to the roster's session and shows the reply as it streams, with the
 // real supervisor running a stand-in `claude`.
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import {
   appendFileSync,
   mkdirSync,
@@ -43,8 +43,9 @@ const tool = (name: string, input: Record<string, unknown>) =>
   });
 
 // A stand-in CLI that streams: a first text and a tool call at once, the
-// reply a moment later, then its result.
-const STREAMING_CLAUDE = `#!/usr/bin/env node
+// reply a moment later, then its result. It ends no turn before the file
+// `release` exists, so a test decides when the first turn may end.
+const streamingClaude = (release: string) => `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
@@ -54,10 +55,12 @@ const out = (event) => process.stdout.write(JSON.stringify(event) + '\\n');
 out({ type: 'system', subtype: 'init', session_id: id, mcp_servers: [] });
 out({ type: 'assistant', message: { content: [{ type: 'text', text: 'working on it' }] } });
 out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't', name: 'Bash', input: { command: 'git status' } }] } });
-setTimeout(() => {
+const end = () => {
+  if (!fs.existsSync(${JSON.stringify(release)})) return setTimeout(end, 10);
   out({ type: 'assistant', message: { content: [{ type: 'text', text: 'reply: ' + prompt.trim() }] } });
   out({ type: 'result', subtype: 'success', is_error: false, session_id: id, total_cost_usd: flag('--resume') ? 0.5 : 0.25, result: 'done' });
-}, 700);
+};
+setTimeout(end, 700);
 `;
 
 /** Wait until `done` holds, polling, for up to 10 seconds. */
@@ -295,7 +298,8 @@ describe('crewmill chat', () => {
     const bin = join(t.root, 'bin');
     mkdirSync(bin);
     const claude = join(bin, 'claude');
-    standIn(claude, STREAMING_CLAUDE);
+    const release = join(t.root, 'release');
+    standIn(claude, streamingClaude(release));
     // A `paseo` that fails the test if anything runs it.
     standIn(
       join(bin, 'paseo'),
@@ -312,6 +316,7 @@ describe('crewmill chat', () => {
       intervalMs: 100,
       signal: stop.signal,
     });
+    let chat: ChildProcess | undefined;
     try {
       const cli = resolve(import.meta.dirname, '../factory.ts');
       const child = spawn(
@@ -328,14 +333,25 @@ describe('crewmill chat', () => {
           stdio: ['pipe', 'pipe', 'pipe'],
         },
       );
+      chat = child;
+      // Listened for at once: the chat may end while the test still waits.
+      const closed = new Promise<number | null>((done) =>
+        child.on('close', done),
+      );
       let stdout = '';
       let stderr = '';
       child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
       child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
-      child.stdin.end('hello lead\nwhat is next? \\\nand after that?\n');
-      const code = await new Promise<number | null>((done) =>
-        child.on('close', done),
-      );
+      // The two lines reach the inbox apart, as from a loaded runner, the
+      // second past the stand-in's 700 ms, and the first turn ends only once
+      // both wait there: they join the next turn however long they take.
+      child.stdin.write('hello lead\n');
+      await until(() => t.store.inbox(t.lead).length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      child.stdin.end('what is next? \\\nand after that?\n');
+      await until(() => t.store.inbox(t.lead).length === 2);
+      writeFileSync(release, '');
+      const code = await closed;
       expect([code, stderr]).toEqual([0, '']);
       const shown = stdout.split('\n');
       expect(shown[0]).toBe(
@@ -369,6 +385,9 @@ describe('crewmill chat', () => {
         realRunner('test', ['-e', join(t.root, 'paseo-called')]).code,
       ).toBe(1);
     } finally {
+      // A test that failed first leaves neither the stand-in nor the chat running.
+      writeFileSync(release, '');
+      if (chat?.exitCode === null) chat.kill();
       stop.abort();
       await supervising;
     }
