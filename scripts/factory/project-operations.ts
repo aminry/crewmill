@@ -25,7 +25,16 @@ import type {
   WatchRouteOverride,
 } from './project-types.ts';
 
+export const hostDefaults = {
+  maxCpuLoadPct: 150,
+  maxMemoryUsedPct: 99,
+  minFreeDiskPct: 5,
+};
+
 const taskKeys = [
+  'maxCpuLoadPct',
+  'maxMemoryUsedPct',
+  'minFreeDiskPct',
   'maxBuilderSessions',
   'maxSecondSessions',
   'startsPerTick',
@@ -716,6 +725,7 @@ export function operatingSettings(
   config: ProjectFile,
   overrides: Record<string, unknown> = {},
 ) {
+  const task = { ...hostDefaults, ...config.task };
   return {
     builderSeats: config.builderSeats,
     queueGate: {
@@ -730,7 +740,7 @@ export function operatingSettings(
         key,
         key === 'urgentFastStart'
           ? (config.task.urgentFastStart ?? true)
-          : (config.task[key] ?? null),
+          : (task[key] ?? null),
       ]),
     ),
     modelRoutes: modelRouteOrder(config),
