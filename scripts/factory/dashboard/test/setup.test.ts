@@ -128,6 +128,23 @@ describe('the setup view', () => {
     expect(html).toContain('only with the owner’s recorded yes');
   });
 
+  test('a passkey-only step says a session never makes its changes', () => {
+    const plan = structuredClone(SETUP_PLAN);
+    const step = plan.steps.find((one) => one.id === 'github-settings')!;
+    // As the dashboard reads it: the owner's plan, where no step is required.
+    step.approval = {
+      ...step.approval!,
+      required: false,
+      passkey: 'writes a repository ruleset',
+    };
+    expectPlanSchema(plan);
+    const view = renderSetupView(statusOf(ok(JSON.stringify(plan))), clock);
+    expect(view).toContain(
+      'it writes a repository ruleset, so a session never makes these changes; only the owner’s passkey or their own shell does.',
+    );
+    expect(view).not.toContain('only with the owner’s recorded yes');
+  });
+
   test('shows the plan’s age and who it was read as', () => {
     expect(html).toContain(
       `as the owner, as of <time datetime="${new Date(NOW - 5 * 60_000).toISOString()}" data-rel="ago">5 min ago</time>`,

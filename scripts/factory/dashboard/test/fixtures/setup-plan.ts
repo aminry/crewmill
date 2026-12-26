@@ -73,6 +73,7 @@ export const SETUP_PLAN: SetupPlan = {
         reason: 'starts paid sessions',
         digest: null,
         required: false,
+        passkey: null,
       },
     },
     {
@@ -183,6 +184,7 @@ export const SETUP_PLAN: SetupPlan = {
         reason: 'changes GitHub repository settings',
         digest: '0123456789abcdef',
         required: true,
+        passkey: null,
       },
     },
   ],

@@ -9,6 +9,8 @@ import type { Runner } from '../runner.ts';
 import {
   approvalReason,
   planDigest,
+  NO_DASHBOARD_ORIGIN,
+  planPasskeyReason,
   STALE_PLAN,
   type ApprovalPasskey,
   type GivenApproval,
@@ -74,7 +76,16 @@ export interface EngineDeps {
    * cannot be read.
    */
   ownerPasskeys?: () => Promise<OwnerPasskeys>;
+  /**
+   * The dashboard's setup page for this repository (`setupPageUrl`), or why
+   * there is none to link (no tailnet origin, or a dashboard that does not
+   * serve this repository): read only for a passkey-only step.
+   */
+  setupPage?: (repo: string | undefined) => Promise<SetupPageLink>;
 }
+
+/** The setup page's address, or why the dashboard has none for this repository. */
+export type SetupPageLink = { url: string } | { problem: string };
 
 /** What a passkey yes is checked against. */
 export interface OwnerPasskeys {
@@ -462,6 +473,12 @@ interface PlanApproval {
   digest: string | null;
   /** Whether this caller makes the changes only with the owner's recorded yes. */
   required: boolean;
+  /**
+   * Why only the owner's passkey yes (or their own shell) makes these
+   * changes: a ruleset, a branch protection or a secret. Null when the
+   * owner's recorded words may.
+   */
+  passkey: string | null;
 }
 
 function planApproval(
@@ -469,25 +486,76 @@ function planApproval(
   changes: Change[] | null,
   caller: SetupCaller,
 ): PlanApproval | null {
-  const reason = approvalReason(step, changes);
+  const passkey = planPasskeyReason(changes) ?? null;
+  // A ruleset or a secret needs the owner's yes even from a step that
+  // declares no approval.
+  const reason =
+    approvalReason(step, changes) ??
+    (passkey === null ? undefined : 'changes GitHub repository settings');
   if (reason === undefined) return null;
   const digest = changes?.length ? planDigest(changes) : null;
   return {
     reason,
     digest,
     required: digest !== null && caller.kind !== 'owner',
+    passkey,
   };
 }
 
-function approvalLines(stepId: string, approval: PlanApproval | null) {
+/** Where the owner applies a passkey-only step, as a phrase. */
+async function setupPage(deps: EngineDeps, answers: Answers) {
+  let link: SetupPageLink;
+  try {
+    link = (await deps.setupPage?.(
+      typeof answers.repo === 'string' ? answers.repo : undefined,
+    )) ?? { problem: NO_DASHBOARD_ORIGIN };
+  } catch (error) {
+    link = {
+      problem: `the dashboard settings cannot be read: ${(error as Error).message}`,
+    };
+  }
+  return 'url' in link
+    ? `the dashboard's setup page, ${link.url}`
+    : `the dashboard's setup page (${link.problem})`;
+}
+
+/**
+ * Refuses a passkey-only plan from a session: the owner's words never apply
+ * it, only the owner's passkey yes (recorded before this is reached) or their
+ * own shell.
+ */
+function refusePasskeyOnly(
+  deps: EngineDeps,
+  options: SetupOptions,
+  step: SetupStep,
+  approval: PlanApproval,
+  page: string,
+) {
+  if (deps.caller.kind === 'owner' || !approval.passkey) return;
+  throw new SetupStop(
+    `setup: step ${step.id} ${approval.passkey}, so from a session the owner's words do not make its changes: the owner applies them with their passkey on ${page}, or runs crewmill setup in their own shell${options.approvals?.some((given) => given.step === step.id) ? `; the --approve of ${step.id} was not recorded` : ''}`,
+    2,
+  );
+}
+
+function approvalLines(
+  stepId: string,
+  approval: PlanApproval | null,
+  page: string,
+) {
   if (!approval?.digest) return [];
+  const from = !approval.required
+    ? []
+    : approval.passkey
+      ? [
+          `  it ${approval.passkey}, so from a session only the owner makes these changes, with their passkey on ${page}`,
+        ]
+      : [
+          `  from a session it makes them only with the owner's yes to this preview: --approve ${stepId}=${approval.digest} --owner-words "<the owner's words>"`,
+        ];
   return [
     `approval: this step ${approval.reason}; plan digest ${approval.digest}`,
-    ...(approval.required
-      ? [
-          `  from a session it makes them only with the owner's yes to this preview: --approve ${stepId}=${approval.digest} --owner-words "<the owner's words>"`,
-        ]
-      : []),
+    ...from,
   ];
 }
 
@@ -526,7 +594,9 @@ function planJson(
  * The owner yes that lets this caller make an approval step's planned changes:
  * none for the owner's own shell; for the lead, the `--approve` of exactly this
  * plan, recorded in the setup state with its time and the owner's words before
- * any change is made; a refusal for any other session.
+ * any change is made; a refusal for any other session, and from any session
+ * for a passkey-only plan, which only the owner's passkey yes applies (that
+ * yes is recorded before this is reached, `recordPasskeyApproval`).
  */
 function authorizeApproval(
   deps: EngineDeps,
@@ -534,12 +604,14 @@ function authorizeApproval(
   state: SetupState,
   step: SetupStep,
   approval: PlanApproval,
+  page: string,
   used: Set<string>,
   save: () => void,
 ): OwnerApproval | undefined {
   const { caller } = deps;
   const digest = approval.digest!;
   if (caller.kind === 'owner') return undefined;
+  refusePasskeyOnly(deps, options, step, approval, page);
   if (caller.kind === 'session')
     throw new SetupStop(
       `setup: step ${step.id} ${approval.reason}, so only the owner's shell or the project's lead session makes its changes`,
@@ -933,11 +1005,19 @@ async function setupRun(
     }
     for (const line of indent(previewLines(changes, deps.userHome)))
       io.out(line);
-    for (const line of indent(approvalLines(step.id, approval))) io.out(line);
+    const page =
+      approval?.passkey && approval.required
+        ? await setupPage(deps, publicAnswers(answering))
+        : '';
+    for (const line of indent(approvalLines(step.id, approval, page)))
+      io.out(line);
     if (options.dryRun) continue;
     const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
     if (changes.length > 0) {
+      // Before asking for --yes or a confirmation, which would not help.
+      if (!signed && approval)
+        refusePasskeyOnly(deps, options, step, approval, page);
       if (!options.yes) {
         if (
           changes.some(
@@ -968,6 +1048,7 @@ async function setupRun(
                 state,
                 step,
                 approval,
+                page,
                 usedApprovals,
                 answering.save,
               )
