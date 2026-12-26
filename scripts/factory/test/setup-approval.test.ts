@@ -21,7 +21,8 @@ import {
   passkeyApply,
   withDashboard,
 } from './setup-passkey.ts';
-import { parseSetupArgs } from '../setup/cli.ts';
+import { parseSetupArgs, setupPageProject } from '../setup/cli.ts';
+import type { Registry } from '../projects.ts';
 import {
   runDoctorSteps,
   runSetup,
@@ -801,7 +802,7 @@ describe('passkey-only changes', () => {
   };
   const RULESET_DIGEST = planDigest([RULESET]);
   const REPO = { repo: 'acme/shop' };
-  const PAGE = `${ORIGIN}/setup?repo=acme%2Fshop`;
+  const PAGE = `${ORIGIN}/setup`;
   const EXPIRES = '2026-12-25T10:02:00Z';
   const rulesetStep = (made: { label: boolean }) => settingsStep(made, RULESET);
   const signed = (digest = RULESET_DIGEST) =>
@@ -1080,9 +1081,44 @@ describe('passkey-only changes', () => {
     ]);
   });
 
-  test('the setup page is on the dashboard origin, for the repository', () => {
-    expect(setupPageUrl(ORIGIN, 'Acme/Shop')).toBe(PAGE);
+  test('the setup page is on the dashboard origin, naming the registry project only among several', () => {
     expect(setupPageUrl(ORIGIN, undefined)).toBe(`${ORIGIN}/setup`);
-    expect(setupPageUrl(undefined, 'acme/shop')).toBeUndefined();
+    expect(setupPageUrl(ORIGIN, 'shop')).toBe(`${ORIGIN}/setup?project=shop`);
+    expect(setupPageUrl(undefined, 'shop')).toBeUndefined();
+    const entry = (id: string, repo: string, enabled = true) => ({
+      id,
+      repo,
+      home: id,
+      enabled,
+    });
+    const registry = (...projects: ReturnType<typeof entry>[]): Registry => ({
+      version: 1,
+      projects,
+    });
+    const two = registry(
+      entry('shop', 'acme/shop'),
+      entry('blog', 'acme/blog'),
+    );
+    expect(setupPageProject(two, 'Acme/Shop')).toBe('shop');
+    expect(setupPageProject(two, 'acme/other')).toBeUndefined();
+    expect(setupPageProject(two, undefined)).toBeUndefined();
+    // One enabled project, or no registry: the page takes no query.
+    expect(
+      setupPageProject(
+        registry(entry('shop', 'acme/shop'), entry('blog', 'acme/blog', false)),
+        'acme/shop',
+      ),
+    ).toBeUndefined();
+    expect(
+      setupPageProject(
+        registry(
+          entry('shop', 'acme/shop', false),
+          entry('blog', 'acme/blog'),
+          entry('docs', 'acme/docs'),
+        ),
+        'acme/shop',
+      ),
+    ).toBeUndefined();
+    expect(setupPageProject(null, 'acme/shop')).toBeUndefined();
   });
 });

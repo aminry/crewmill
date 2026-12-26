@@ -10,7 +10,6 @@ import {
   approvalReason,
   planDigest,
   planPasskeyReason,
-  setupPageUrl,
   STALE_PLAN,
   type ApprovalPasskey,
   type GivenApproval,
@@ -77,10 +76,11 @@ export interface EngineDeps {
    */
   ownerPasskeys?: () => Promise<OwnerPasskeys>;
   /**
-   * The dashboard's configured tailnet HTTPS origin, or undefined when it has
-   * none: read only to link its setup page for a passkey-only step.
+   * The dashboard's setup page for this repository (`setupPageUrl`), or
+   * undefined while the dashboard has no tailnet origin: read only to link it
+   * for a passkey-only step.
    */
-  dashboardOrigin?: () => Promise<string | undefined>;
+  setupPage?: (repo: string | undefined) => Promise<string | undefined>;
 }
 
 /** What a passkey yes is checked against. */
@@ -500,17 +500,15 @@ function planApproval(
 
 /** Where the owner applies a passkey-only step, as a phrase. */
 async function setupPage(deps: EngineDeps, answers: Answers) {
-  let origin: string | undefined;
+  let url: string | undefined;
   try {
-    origin = await deps.dashboardOrigin?.();
+    url = await deps.setupPage?.(
+      typeof answers.repo === 'string' ? answers.repo : undefined,
+    );
   } catch {
     // Unreadable dashboard settings: the phrase says to set the origin.
-    origin = undefined;
+    url = undefined;
   }
-  const url = setupPageUrl(
-    origin,
-    typeof answers.repo === 'string' ? answers.repo : undefined,
-  );
   return url
     ? `the dashboard's setup page, ${url}`
     : "the dashboard's setup page (set the dashboard's tailnet origin first: scripts/factory/dashboard/README.md)";

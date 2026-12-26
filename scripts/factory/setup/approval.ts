@@ -214,17 +214,18 @@ export function planPasskeyReason(
 }
 
 /**
- * The dashboard's setup page for a repository, where the owner applies a
- * passkey-only step, or undefined while the dashboard has no tailnet origin.
+ * The dashboard's setup page, where the owner applies a passkey-only step
+ * with their passkey, or undefined while the dashboard has no tailnet origin.
+ * `project` is the registry id, which the page needs only when the
+ * installation serves several projects (as every dashboard page).
  */
 export function setupPageUrl(
   origin: string | undefined,
-  repository: string | undefined,
+  project: string | undefined,
 ): string | undefined {
   if (!origin) return undefined;
-  const url = new URL('/setup', origin);
-  if (repository) url.searchParams.set('repo', repository.toLowerCase());
-  return url.toString();
+  const query = project ? `?project=${encodeURIComponent(project)}` : '';
+  return `${new URL('/setup', origin).toString()}${query}`;
 }
 
 /** Why the owner's words are refused, or undefined. */

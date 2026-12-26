@@ -1854,7 +1854,7 @@ describe('the merge-queue step', () => {
       expect(await runSetup(refused.deps, answering('github', given))).toBe(2);
       expect(gh.writes).toEqual([]);
       expect(refused.err.join('\n')).toContain(
-        `step merge-queue writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${ORIGIN}/setup?repo=acme%2Fshop`,
+        `step merge-queue writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${ORIGIN}/setup`,
       );
       expect(refused.err.join('\n')).not.toContain('--approve merge-queue=');
     }

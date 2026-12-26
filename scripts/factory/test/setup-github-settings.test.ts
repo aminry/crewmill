@@ -672,7 +672,7 @@ describe('github-settings setup step', () => {
       required: true,
       passkey: 'writes a repository ruleset',
     });
-    const page = `${ORIGIN}/setup?repo=${encodeURIComponent(repo.toLowerCase())}`;
+    const page = `${ORIGIN}/setup`;
 
     // Without the owner's yes, and with it, nothing is written or recorded.
     for (const given of [

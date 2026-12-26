@@ -10,8 +10,10 @@ import { parse } from 'yaml';
 import { installationName, withName } from '../installation.ts';
 import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
 import { realRunner } from '../runner.ts';
+import type { Registry } from '../projects.ts';
 import {
   callerFrom,
+  setupPageUrl,
   DIGEST,
   ownerWordsRefusal,
   STEP_ID,
@@ -207,6 +209,39 @@ async function realOwnerPasskeys(env: NodeJS.ProcessEnv) {
   return { keys: loaded.keys, origin: tailnetOrigin };
 }
 
+/**
+ * The registry id the dashboard's pages take in `?project=`: only when the
+ * installation's registry has several enabled projects, one of them this
+ * repository.
+ */
+export function setupPageProject(
+  registry: Registry | null,
+  repo: string | undefined,
+): string | undefined {
+  if (!registry || !repo) return undefined;
+  const enabled = registry.projects.filter((entry) => entry.enabled);
+  if (enabled.length < 2) return undefined;
+  return enabled.find(
+    (entry) => entry.repo.toLowerCase() === repo.toLowerCase(),
+  )?.id;
+}
+
+/** The dashboard's setup page for a repository, from its settings and the registry. */
+async function realSetupPage(env: NodeJS.ProcessEnv, repo: string | undefined) {
+  const { loadConfig } = await import('../dashboard/src/config.ts');
+  const { tailnetOrigin } = loadConfig(env);
+  if (!tailnetOrigin) return undefined;
+  const { installationRoot, readRegistry } = await import('../projects.ts');
+  let registry: Registry | null;
+  try {
+    registry = readRegistry(installationRoot(env));
+  } catch {
+    // An unreadable registry: the bare page, which serves the first project.
+    registry = null;
+  }
+  return setupPageUrl(tailnetOrigin, setupPageProject(registry, repo));
+}
+
 /** Reads one line from the terminal; a secret's is not echoed. */
 async function readLine(prompt: string, hidden: boolean) {
   let muted = false;
@@ -371,10 +406,7 @@ export async function realEngineDeps(
       ? callerFrom(process.env, () => undefined)
       : await setupCaller(process.env),
     ownerPasskeys: () => realOwnerPasskeys(process.env),
-    dashboardOrigin: async () => {
-      const { loadConfig } = await import('../dashboard/src/config.ts');
-      return loadConfig(process.env).tailnetOrigin;
-    },
+    setupPage: (repo) => realSetupPage(process.env, repo),
   };
 }
 
