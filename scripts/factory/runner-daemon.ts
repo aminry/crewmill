@@ -40,6 +40,7 @@ function chunk(path: string, offset: number) {
   if (!Number.isSafeInteger(offset) || offset < 0)
     throw Error('invalid offset');
   if (!existsSync(path)) return '';
+  if (!lstatSync(path).isFile()) throw Error('invalid stream');
   const fd = openSync(path, 'r');
   try {
     const bytes = Buffer.alloc(65536);
@@ -112,12 +113,19 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     if (existsSync(sessions)) {
       for (const session of readdirSync(sessions)) {
         if (!/^[a-zA-Z0-9_-]+$/.test(session)) continue;
-        const last = join(folder(session), 'last');
-        if (existsSync(join(folder(session), 'pending')))
-          return diskUsage(home, budgetGb, [home]);
-        if (!existsSync(last)) continue;
-        const n = Number(readFileSync(last, 'utf8'));
-        if (state({ session, n }).running) active.push(home);
+        try {
+          const last = join(folder(session), 'last');
+          check(last);
+          if (
+            existsSync(join(folder(session), 'pending')) ||
+            !existsSync(last) ||
+            state({ session, n: Number(readFileSync(last, 'utf8')) }).running
+          )
+            active.push(home);
+        } catch {
+          // Unknown ownership must retain scratch without blocking other sessions.
+          active.push(home);
+        }
       }
     }
     return diskUsage(home, budgetGb, active);
@@ -158,6 +166,14 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     if (!existsSync(path)) throw Error('unknown turn');
     let pid = Number(readFileSync(path, 'utf8'));
     if (pid === 0) {
+      const owner = ['pending', 'last'].some((name) => {
+        const record = join(folder(key.session), name);
+        check(record);
+        return (
+          existsSync(record) && readFileSync(record, 'utf8') === String(key.n)
+        );
+      });
+      if (!owner) throw Error('uncommitted turn');
       const leaders = host.leaders(key.session);
       if (leaders.length > 1) throw Error('ambiguous leaders');
       if (leaders.length === 1) {
@@ -209,15 +225,18 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         check(last);
         check(join(folder(l.session), 'pending'));
         const pending = join(folder(l.session), 'pending');
-        if (existsSync(pending)) {
-          const n = Number(readFileSync(pending, 'utf8'));
-          if (state({ session: l.session, n }).running)
-            writeWhole(last, String(n));
-          rmSync(pending);
-        }
-        const previous = existsSync(last)
+        let previous = existsSync(last)
           ? Number(readFileSync(last, 'utf8'))
           : -1;
+        if (existsSync(pending)) {
+          // A crash can hide both the spawn and its exit. Consume the key
+          // even when the leader has already disappeared.
+          const n = Number(readFileSync(pending, 'utf8'));
+          turnPath(l.session, n);
+          previous = Math.max(previous, n);
+          writeWhole(last, String(previous));
+          rmSync(pending);
+        }
         if (l.n < previous) throw Error('stale turn');
         if (l.n === previous) return state(l);
         if (previous >= 0 && state({ session: l.session, n: previous }).running)
@@ -259,16 +278,20 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         );
         writeWhole(join(dir, 'pid'), '0');
         writeWhole(join(folder(l.session), 'pending'), String(l.n));
+        function failedStart() {
+          rmSync(join(dir, 'pid'), { force: true });
+          rmSync(pending, { force: true });
+        }
         const result = (() => {
           try {
             return host.start(l);
           } catch (error) {
-            rmSync(pending, { force: true });
+            failedStart();
             throw error;
           }
         })();
         if ('error' in result) {
-          rmSync(pending, { force: true });
+          failedStart();
           return result;
         }
         writeWhole(last, String(l.n));
@@ -278,6 +301,8 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       }
       case 'poll': {
         const dir = turnPath(r.turn.session, r.turn.n);
+        check(join(dir, 'output.jsonl'));
+        check(join(dir, 'stderr.log'));
         return {
           ...state(r.turn),
           output: chunk(join(dir, 'output.jsonl'), r.output),
@@ -309,13 +334,15 @@ export function privateHome(home: string) {
 
 export function serve(home: string) {
   home = privateHome(home);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
   const socket = join(home, 'runner.sock');
   const handle = handler(
     home,
     Number(process.env.RUNNER_STOP_PCT ?? 95),
     Number(process.env.RUNNER_BUDGET_GB ?? 50),
   );
+  const lock = join(home, 'daemon.lock');
+  const unlock = takeLock(lock, { timeoutMs: 100 });
+  rmSync(socket, { force: true });
   const timer = setInterval(() => {
     try {
       handle({ version: 1, op: 'work', session: 'maintenance' });
@@ -324,9 +351,13 @@ export function serve(home: string) {
     }
   }, 180000);
   timer.unref();
-  const lock = join(home, 'daemon.lock');
-  const unlock = takeLock(lock);
-  rmSync(socket, { force: true });
+  let released = false;
+  function release() {
+    if (released) return;
+    released = true;
+    clearInterval(timer);
+    unlock();
+  }
   return createServer((client) => {
     client.setTimeout(30000, () => client.destroy());
     let line = '';
@@ -349,10 +380,8 @@ export function serve(home: string) {
       }
     });
   })
-    .once('close', () => {
-      clearInterval(timer);
-      unlock();
-    })
+    .once('close', release)
+    .once('error', release)
     .listen(socket, () => chmodSync(socket, 0o600));
 }
 

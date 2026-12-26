@@ -1,3 +1,5 @@
+import { chmodSync, rmSync, appendFileSync } from 'node:fs';
+import { serve, privateHome } from '../runner-daemon.ts';
 import { symlinkSync, statSync, writeFileSync } from 'node:fs';
 import { it, expect } from 'vitest';
 import { mkdirSync, existsSync, realpathSync } from 'node:fs';
@@ -68,9 +70,12 @@ it('adopts a live turn and refuses stale starts', async () => {
     daemon.kill('SIGKILL');
     await once(daemon, 'exit');
     writeFileSync(join(folder, 'pid'), '0');
+    writeFileSync(join(home, 'sessions', 'abc', 'pending'), '2');
+    rmSync(join(home, 'sessions', 'abc', 'last'));
     daemon = boot();
     expect(await start()).toEqual({ pid: first.pid, running: true });
     const again = handler(home, 100);
+    appendFileSync(join(folder, 'output.jsonl'), 'abc');
     const turn = { session: 'abc', n: 2 };
     expect(again({ version: 1, op: 'leaders', session: 'abc' })).toContain(
       first.pid,
@@ -84,6 +89,12 @@ it('adopts a live turn and refuses stale starts', async () => {
     expect(() => again({ ...request, launch: { ...launch, n: 3 } })).toThrow(
       'busy',
     );
+    expect(
+      again({ version: 1, op: 'poll', turn, output: 1, stderr: 0 }),
+    ).toMatchObject({ output: 'YmM=' });
+    expect(() =>
+      again({ version: 1, op: 'signal', turn, signal: 'SIGSTOP' as 'SIGTERM' }),
+    ).toThrow('invalid signal');
     expect(again(request)).toEqual({ pid: first.pid, running: true });
     expect(() => again({ ...request, launch: { ...launch, n: 1 } })).toThrow(
       'stale',
@@ -91,6 +102,10 @@ it('adopts a live turn and refuses stale starts', async () => {
     expect(
       again({ version: 1, op: 'signal', turn, signal: 'SIGTERM' }),
     ).toMatchObject({ running: true });
+    await new Promise((done) => setTimeout(done, 200));
+    expect(
+      again({ version: 1, op: 'poll', turn, output: 3, stderr: 0 }),
+    ).toMatchObject({ running: false });
   } finally {
     daemon.kill();
     if (first.pid) killFixture(first.pid);
@@ -142,3 +157,83 @@ function killFixture(pid: number) {
     if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
   }
 }
+
+it('locks the private home and refuses a linked home', async () => {
+  const home = realpathSync(testTempDir('private-'));
+  chmodSync(home, 0o755);
+  expect(privateHome(home)).toBe(home);
+  expect(statSync(home).mode & 0o777).toBe(0o700);
+  symlinkSync(home, join(home, 'alias'));
+  expect(() => privateHome(join(home, 'alias'))).toThrow();
+  const server = serve(home);
+  try {
+    await once(server, 'listening');
+    expect(() => serve(home)).toThrow();
+  } finally {
+    server.close();
+  }
+});
+
+it('guards launch inputs and consumes an interrupted key after exit', () => {
+  const home = realpathSync(testTempDir('guards-'));
+  const run = handler(home, 100);
+  const session = 'abc';
+  const dir = join(home, 'sessions', session);
+  const folder = join(dir, 'turns', '2');
+  const stdin = join(folder, 'input');
+  const launch = {
+    session,
+    n: 2,
+    folder,
+    stdin,
+    files: [{ path: stdin, text: '' }],
+    command: process.execPath,
+    args: ['-e', 'process.exit()', stdin],
+    cwd: home,
+    variables: {},
+    turnVariables: {},
+    provider: Object.keys(STANDALONE_ADAPTERS)[0]!,
+  };
+  const request = { version: 1, op: 'start', launch } as const;
+  for (const change of [
+    { cwd: '/' },
+    { folder: home },
+    { stdin: join(home, 'other') },
+    { session: '../bad' },
+    { n: -1 },
+    ...['pid', 'launch', 'output.jsonl', 'stderr.log', '../outside'].map(
+      (name) => ({ files: [{ path: join(folder, name), text: '' }] }),
+    ),
+  ]) {
+    expect(() =>
+      run({ ...request, launch: { ...launch, ...change } }),
+    ).toThrow();
+  }
+  expect(handler(home, Number.MIN_VALUE)(request)).toMatchObject({
+    retryLater: true,
+  });
+  expect(() =>
+    run({ ...request, launch: { ...launch, provider: 'missing' } }),
+  ).toThrow();
+  expect(existsSync(join(dir, 'last'))).toBe(false);
+  expect(existsSync(join(folder, 'pid'))).toBe(false);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'pid'), '0');
+  writeFileSync(join(dir, 'pending'), '2');
+  expect(run(request)).toMatchObject({ running: false });
+  expect(() => run({ ...request, launch: { ...launch, n: 1 } })).toThrow(
+    'stale',
+  );
+  symlinkSync(join(home, 'gone'), join(folder, 'output.jsonl'));
+  expect(() =>
+    run({
+      version: 1,
+      op: 'poll',
+      turn: { session, n: 2 },
+      output: 0,
+      stderr: 0,
+    }),
+  ).toThrow();
+  writeFileSync(join(dir, 'last'), 'broken');
+  expect(run({ version: 1, op: 'work', session })).toHaveProperty('work');
+});
