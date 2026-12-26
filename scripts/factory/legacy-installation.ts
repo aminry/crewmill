@@ -3,12 +3,14 @@ import { jobPrefixWithName } from './installation.ts';
 import {
   checkoutGit,
   defaultBranch,
+  type DefaultBranch,
   FACTORY_CONFIG,
   FACTORY_HOME,
   PRODUCT_DIR,
   factoryJobPrefixes,
   installedFactoryRepo,
   refRecovery,
+  settingsBranch,
 } from './project-bootstrap.ts';
 
 interface LegacyScratch {
@@ -20,11 +22,14 @@ interface LegacyScratch {
  * A project can identify its previously marked scratch roots after renames:
  * one, or a list when an earlier rename's root still holds work.
  */
-export function loadLegacyScratch(checkout = PRODUCT_DIR): LegacyScratch[] {
+export function loadLegacyScratch(
+  checkout = PRODUCT_DIR,
+  tip: () => DefaultBranch = () => defaultBranch(checkout),
+): LegacyScratch[] {
   const path = '.factory/legacy-scratch.json';
   let commit: string;
   try {
-    ({ commit } = defaultBranch(checkout));
+    ({ commit } = tip());
   } catch {
     return [];
   }
@@ -53,7 +58,7 @@ export function loadLegacyScratch(checkout = PRODUCT_DIR): LegacyScratch[] {
 let scratch: LegacyScratch[] | undefined;
 
 export function legacyScratches() {
-  return (scratch ??= loadLegacyScratch());
+  return (scratch ??= loadLegacyScratch(PRODUCT_DIR, settingsBranch));
 }
 
 export interface LegacyInstallation {
@@ -102,14 +107,19 @@ export function resolveJobPrefix(
     : basePrefix;
 }
 
-/** Compatibility values belong to the reviewed project, including during bootstrap. */
+/**
+ * Compatibility values belong to the reviewed project, including during
+ * bootstrap: read at the tip of the checkout's default branch, which `tip`
+ * gives when the caller has resolved it for the project file too.
+ */
 export function loadLegacyInstallation(
   checkout: string,
   factoryRepo = installedFactoryRepo(),
+  tip: () => DefaultBranch = () => defaultBranch(checkout),
 ): LegacyInstallation | undefined {
-  let branch: ReturnType<typeof defaultBranch>;
+  let branch: DefaultBranch;
   try {
-    branch = defaultBranch(checkout);
+    branch = tip();
   } catch {
     // Bootstrap also runs before a project checkout exists.
     return undefined;
@@ -182,7 +192,7 @@ let loaded = false;
 
 export function legacyInstallation() {
   if (!loaded) {
-    settings = loadLegacyInstallation(PRODUCT_DIR);
+    settings = loadLegacyInstallation(PRODUCT_DIR, undefined, settingsBranch);
     loaded = true;
   }
   return settings;
