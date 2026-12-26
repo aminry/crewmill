@@ -273,6 +273,27 @@ export function contentHash(path: string): string {
 const homeOf = (deps: WorkspaceSweepDeps) =>
   deps.installationHome ?? sharedRoot(deps.paths);
 
+// The owner may trust this path across workspaces. A sibling process
+// must not be able to redirect a verified backup into a shared or linked root.
+export function privateBackupRoot(deps: WorkspaceSweepDeps): string {
+  const root = join(homeOf(deps), KEPT_CHANGES);
+  try {
+    mkdirSync(root, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const stat = deps.lstat(root);
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== deps.uid ||
+    (stat.mode & 0o022) !== 0 ||
+    realpathSync(root) !== join(realpathSync(dirname(root)), KEPT_CHANGES)
+  )
+    throw new Error('unsafe backup directory');
+  chmodSync(root, 0o700);
+  return root;
+}
+
 const statePath = (deps: WorkspaceSweepDeps) =>
   join(deps.paths.root, STANDALONE_SWEEP_STATE);
 
@@ -817,8 +838,7 @@ function copyChanges(
   // Only a folder this call made is ever removed.
   let made = false;
   try {
-    mkdirSync(parent, { recursive: true, mode: 0o700 });
-    chmodSync(parent, 0o700);
+    privateBackupRoot(deps);
     mkdirSync(folder, { mode: 0o700 });
     made = true;
     const diff = deps.run('git', patchTo(path, patch));
@@ -972,15 +992,21 @@ function settleGroup(
     // A forced removal would also drop ignored files. Check the complete
     // snapshot after the byte-for-byte backup, immediately before git removal.
     if (deps.leftoversOnly) {
-      if (beforeRemove(deps, verdict)) return 'kept';
-      const tree = verdict.worktree!;
-      const final = dirtyState(deps, tree.path, tree.head);
-      if (
-        !final ||
-        typeof final === 'string' ||
-        final.fingerprint !== tree.dirty?.fingerprint
-      )
-        return 'kept';
+      // Before removal the original is intact. A refusal must not strand an
+      // unusable backup or reserve its timestamp for a same-tick retry.
+      let valid = false;
+      try {
+        if (beforeRemove(deps, verdict)) return 'kept';
+        const tree = verdict.worktree!;
+        const final = dirtyState(deps, tree.path, tree.head);
+        valid =
+          !!final &&
+          typeof final !== 'string' &&
+          final.fingerprint === tree.dirty?.fingerprint;
+        if (!valid) return 'kept';
+      } finally {
+        if (!valid) rmSync(saved.folder, { recursive: true, force: true });
+      }
     }
     const res = deps.run('git', [
       '-C',

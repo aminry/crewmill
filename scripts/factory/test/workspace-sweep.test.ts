@@ -2120,6 +2120,34 @@ describe('the quick lane for merged or closed pull requests (issue 4904)', () =>
     return wt;
   }
 
+  test('doctor reads the exact starts of orphan holders and reports other worktrees without stopping them', async () => {
+    const { readOnlyRunner } = await import('../setup/changes.ts');
+    const f = makeFixture();
+    const held = mergedGroup(f, 'doctor-process', 'wks_busy');
+    strayServer(f, held.path);
+    const idle = mergedGroup(f, 'doctor-next', 'wks_next');
+    writeFileSync(join(idle.path, 'notes'), 'untracked');
+    setTreeTimes(idle.path, OLD_TIME);
+    const deps = f.deps();
+    const inspected: string[][] = [];
+    const checks = workspaceChecks({
+      ...deps,
+      run: readOnlyRunner((cmd, args, opts) => {
+        if (cmd === 'ps') inspected.push([...args]);
+        return deps.run(cmd, args, opts);
+      }, 'doctor workspace'),
+    });
+    expect(inspected).toContainEqual(['-o', 'pid=,lstart=', '-p', '7001,7002']);
+    expect(
+      checks.find((one) => one.name.includes('wks_busy'))?.repair,
+    ).toBeUndefined();
+    expect(
+      checks.find((one) => one.name.includes('wks_next'))?.repair,
+    ).toBeDefined();
+    expect(f.killCalls).toHaveLength(0);
+    expect(f.archivedCalls).toHaveLength(0);
+  });
+
   test('doctor reports tracked edits and ignored files without a repair', () => {
     const f = makeFixture();
     const wt = mergedGroup(f, 'doctor-dirty', 'wks_dirty');

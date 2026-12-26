@@ -70,6 +70,7 @@ import type { Runner } from './runner.ts';
 import { rootFault, SHARED } from './scratch.ts';
 import {
   contentHash,
+  privateBackupRoot,
   untrackedFiles,
   worktreeChecks,
   KEPT_CHANGES,
@@ -2347,27 +2348,7 @@ export function workspaceChecks(deps: WorkspaceSweepDeps): Check[] {
             return fresh;
           };
           verify();
-          const root = join(
-            deps.installationHome ?? sharedRoot(deps.paths),
-            KEPT_CHANGES,
-          );
-          // Never create a parent path through a link, or place private bytes
-          // under a directory that another account controls.
-          try {
-            mkdirSync(root, { mode: 0o700 });
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-          }
-          const stat = deps.lstat(root);
-          if (
-            !stat.isDirectory() ||
-            stat.uid !== deps.uid ||
-            (stat.mode & 0o022) !== 0 ||
-            realpathSync(root) !==
-              join(realpathSync(dirname(root)), KEPT_CHANGES)
-          )
-            throw new Error('unsafe backup directory');
-          chmodSync(root, 0o700);
+          const root = privateBackupRoot(deps);
           const folder = mkdtempSync(join(root, 'doctor-'));
           let fresh;
           try {

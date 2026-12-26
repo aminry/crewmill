@@ -5639,7 +5639,11 @@ describe('the capacity router (issue 3403)', () => {
           updatedAt,
           labels: { team: TASK_PROJECT.team, role: 'backend-a' },
         };
-        const scratch = testTempDir('doctor-scratch-');
+        // Keep peer installations outside the two-level checkout used by the example.
+        const program = join(f.program, '.factory', 'program');
+        mkdirSync(program, { recursive: true });
+        const userHome = testTempDir('doctor-user-');
+        const scratch = join(userHome, 'scratch');
         const worktrees = testTempDir('doctor-worktrees-');
         const reviewCwd = join(scratch, `review-${id}`);
         const reviewer = {
@@ -5658,6 +5662,7 @@ describe('the capacity router (issue 3403)', () => {
         let open = true;
         let moved = false;
         let ready = false;
+        mkdirSync(scratch, { mode: 0o700 });
         mkdirSync(reviewCwd, { recursive: true });
         writeFileSync(join(scratch, MARKER), MARKER_TEXT);
 
@@ -5741,17 +5746,17 @@ describe('the capacity router (issue 3403)', () => {
           ...process.env,
           FACTORY_HOME: f.paths.root,
           FACTORY_INSTALLATION_HOME: f.paths.root,
-          FACTORY_PROGRAM_DIR: f.program,
+          FACTORY_PROGRAM_DIR: program,
           FACTORY_SCRATCH: scratch,
           FACTORY_PASEO_WORKTREES: worktrees,
         };
         const deps = {
           env,
-          userHome: f.paths.root,
+          userHome,
           approvedRuntime: () => runtimeFor(run, { root: f.paths.root }),
           run,
           paths: f.paths,
-          program: f.program,
+          program,
           now: f.deps.now,
           runtime: runtimeFor(run, { root: f.paths.root }),
         };
@@ -5794,6 +5799,31 @@ describe('the capacity router (issue 3403)', () => {
             ...deps,
             runtime: { ...deps.runtime, list: () => [changed, ...others] },
           }).some((one) => !!one.repair);
+        const homePeer = {
+          id: LEAD,
+          status: 'running',
+          workspaceId: NEW_WORKSPACE,
+        };
+        const short = join('~', 'scratch', `review-${id}`);
+        expect(has(reviewer, [{ ...homePeer, cwd: short }])).toBe(false);
+        const alias = join(f.paths.root, 'checkout-alias');
+        symlinkSync(reviewCwd, alias);
+        expect(has(reviewer, [{ ...homePeer, cwd: alias }])).toBe(false);
+        const configured = join(worktrees, 'specific-installation');
+        mkdirSync(configured);
+        settings.Cwd = configured;
+        expect(has(builder)).toBe(true);
+        const other = testTempDir('other-installation-');
+        expect(
+          sessionChecks({
+            ...deps,
+            env: { ...deps.env, FACTORY_PASEO_WORKTREES: other },
+          })
+            .filter((one) => one.repair)
+            .map((one) => one.name),
+        ).toEqual([expect.stringContaining(NEW)]);
+        expect(has(builder)).toBe(true);
+        delete settings.Cwd;
         expect(has({ ...builder, host: 'elsewhere' })).toBe(false);
         expect(has({ ...builder, backgroundWork: { count: 1 } })).toBe(false);
         expect(
@@ -5815,8 +5845,13 @@ describe('the capacity router (issue 3403)', () => {
         expect(
           has(reviewer, [{ id: LEAD, status: 'running', cwd: reviewCwd }]),
         ).toBe(false);
-        const note = join(f.program, 'handover', `${builder.labels.role}.md`);
-        const original = readFileSync(note, 'utf8');
+        const note = join(program, 'handover', `${builder.labels.role}.md`);
+        mkdirSync(join(program, 'handover'), { recursive: true });
+        const original = readFileSync(
+          join(f.program, 'handover', `${builder.labels.role}.md`),
+          'utf8',
+        );
+        writeFileSync(note, original);
         writeFileSync(note, 'Depends on: #14\n');
         expect(has(builder)).toBe(false);
         writeFileSync(note, original);
@@ -5880,13 +5915,13 @@ describe('the capacity router (issue 3403)', () => {
         const lines: string[] = [];
         const doctor: import('../setup/engine.ts').EngineDeps = {
           home: f.paths.root,
-          userHome: f.paths.root,
+          userHome,
           uid: process.getuid!(),
           env: {
             ...process.env,
             FACTORY_HOME: f.paths.root,
             FACTORY_INSTALLATION_HOME: f.paths.root,
-            FACTORY_PROGRAM_DIR: f.program,
+            FACTORY_PROGRAM_DIR: program,
             FACTORY_SCRATCH: scratch,
             FACTORY_PASEO_WORKTREES: worktrees,
           },
@@ -5897,7 +5932,7 @@ describe('the capacity router (issue 3403)', () => {
             now: f.deps.now,
             interactive: true,
             out: (line) => lines.push(line),
-            err: (line) => lines.push(line),
+            err: (line) => lines.push('stderr: ' + line),
             confirm: async () => true,
             ask: async () => {
               throw new Error('unexpected question');
@@ -6037,19 +6072,30 @@ describe('the capacity router (issue 3403)', () => {
         mkdirSync(folder, { recursive: true });
         const log = join(folder, 'output.jsonl');
         writeFileSync(log, '{}\n');
+        const { worktreeRoot } =
+          await import('../runtime/standalone/workspaces.ts');
+        const checkout = join(worktreeRoot(root), 'assigned');
+        mkdirSync(checkout, { recursive: true });
+        const probes: string[] = [];
+        const inner = runtimeFor(f.deps.run, { root: f.paths.root });
+        let location = checkout;
         const runtime = {
-          ...runtimeFor(f.deps.run, { root: f.paths.root }),
+          ...inner,
+          inspect: (id: string) => ({ ...inner.inspect(id), cwd: location }),
           kind: 'standalone' as const,
           list: () => [session],
         };
         const checks = () =>
           sessionChecks({
-            run: f.deps.run,
+            run: (cmd, args, options) => {
+              if (cmd === 'paseo') probes.push(args.join(' '));
+              return f.deps.run(cmd, args, options);
+            },
             env: { FACTORY_INSTALLATION_HOME: root },
             userHome: f.paths.root,
             approvedRuntime: () => runtime,
             runtime,
-            program: f.program,
+            program: join(f.program, '.factory', 'program'),
             paths: f.paths,
             now: f.deps.now,
           });
@@ -6057,6 +6103,12 @@ describe('the capacity router (issue 3403)', () => {
         expect(checks()).toHaveLength(0);
         utimesSync(log, new Date(at), new Date(at));
         expect(checks()[0]?.repair?.preview).toContain('nudge');
+        expect(probes.some((call) => call.startsWith('workspace ls'))).toBe(
+          false,
+        );
+        location = testTempDir('foreign-worktrees-');
+        expect(checks(), JSON.stringify(checks())).toHaveLength(0);
+        location = checkout;
         store.update(OLD, (record) => ({
           ...record,
           turn: { ...turn, stopping: { at: NOW, why: 'interrupted' } },

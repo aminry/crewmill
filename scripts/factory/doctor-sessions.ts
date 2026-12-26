@@ -9,9 +9,20 @@ import { defaultScratchRoot } from './scratch.ts';
 import { existsSync, readFileSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { installationRoots, underRoots } from './session-listing.ts';
+import { worktreeRoot } from './runtime/standalone/workspaces.ts';
+import {
+  canonicalPath,
+  fullPath,
+  projectWorktrees,
+  underRoots,
+} from './session-listing.ts';
 import { closedWork, modeRefusal, ROUTES } from './recycle.ts';
-import { isBuilderRole, TASK_PROJECT, REVIEW_ROLES } from './project.ts';
+import {
+  isBuilderRole,
+  TASK_PROJECT,
+  REVIEW_ROLES,
+  PRODUCT,
+} from './project.ts';
 import type { Runner } from './runner.ts';
 import { claimedIssue } from './task-runner.ts';
 import { getReviewPull, readReviews, REVIEW_LABEL } from './review-request.ts';
@@ -60,11 +71,15 @@ function activeWork(deps: SessionDeps, session: RuntimeSession) {
   )
     return;
   if (builder) {
-    const roots = installationRoots(
-      { ...deps.env, FACTORY_PROGRAM_DIR: deps.program },
-      deps.run,
-      deps.userHome,
-    );
+    // Use this pass's installation, home and runtime. The normal listing
+    // cache is process scoped and the owner may be diagnosing another home.
+    const worktrees =
+      deps.runtime.kind === 'standalone'
+        ? worktreeRoot(sharedRoot(deps.paths, deps.env))
+        : (deps.env.FACTORY_PASEO_WORKTREES ??
+          projectWorktrees(deps.run, deps.userHome, undefined, deps.runtime));
+    const roots = [join(deps.program, PRODUCT.checkoutFromProgram)];
+    if (worktrees) roots.push(worktrees);
     if (!underRoots(info.cwd, roots)) return;
     const state = current(deps.paths);
     const work = closedWork(state, role, session.id, deps.now()).filter(
@@ -164,7 +179,10 @@ function diagnosis(
   let activity = updated;
   let turn = '';
   if (!closed && runtime.kind === 'standalone') {
-    const store = createSessionStore({ home: sharedRoot(paths, deps.env) });
+    const store = createSessionStore({
+      home: sharedRoot(paths, deps.env),
+      env: deps.env,
+    });
     const running = store.read(session.id).turn;
     if (!running || running.stopping) return;
     turn = String(running.n);
@@ -193,6 +211,9 @@ function diagnosis(
   if (!closed && !(now - activity >= quietDeadline)) return;
   const work = activeWork(deps, session);
   if (!work) return;
+  const sameFolder = (path: string) =>
+    canonicalPath(fullPath(path, deps.userHome));
+  const checkout = sameFolder(work.cwd);
   // A fresh occupant may have taken the seat or checkout between passes.
   if (
     listing.some(
@@ -200,7 +221,7 @@ function diagnosis(
         peer.id !== session.id &&
         peer.status !== 'closed' &&
         !peer.archivedAt &&
-        (peer.cwd === work.cwd ||
+        ((peer.cwd && sameFolder(peer.cwd) === checkout) ||
           (session.workspaceId && peer.workspaceId === session.workspaceId) ||
           (isBuilderRole(work.role) &&
             peer.labels?.team === TASK_PROJECT.team &&

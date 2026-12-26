@@ -366,6 +366,46 @@ test('doctor saves only untracked leftovers at an exact merged head and rechecks
   expect(checks()[0]?.repair).toBeUndefined();
   git(ws.cwd, 'restore', 'README.md');
   f.backdate(ws.cwd);
+  const backup = join(f.install, KEPT_CHANGES);
+  const elsewhere = join(f.base, 'outside-backup');
+  mkdirSync(elsewhere, { mode: 0o755 });
+  const originalMode = lstatSync(elsewhere).mode;
+  symlinkSync(elsewhere, backup);
+  await expect(checks()[0]!.repair!.apply()).rejects.toThrow();
+  expect(readdirSync(elsewhere)).toEqual([]);
+  expect(lstatSync(elsewhere).mode).toBe(originalMode);
+  rmSync(backup);
+  mkdirSync(backup, { mode: 0o700 });
+  chmodSync(backup, 0o777);
+  await expect(checks()[0]!.repair!.apply()).rejects.toThrow();
+  expect(readdirSync(backup)).toEqual([]);
+  chmodSync(backup, 0o700);
+  const wrongUser = workspaceChecks({
+    ...deps,
+    lstat: (name) => {
+      const info = deps.lstat(name);
+      if (name === backup) info.uid = deps.uid + 1;
+      return info;
+    },
+    run: (cmd, args, options) =>
+      cmd === 'gh'
+        ? {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                number: 42,
+                state: 'closed',
+                head: { sha: head },
+                merged_at: '2026-12-01T18:00:00Z',
+              },
+            ]),
+            stderr: '',
+          }
+        : deps.run(cmd, args, options),
+  })[0]!.repair!;
+  await expect(wrongUser.apply()).rejects.toThrow();
+  expect(readdirSync(backup)).toEqual([]);
+  expect(f.removes).toHaveLength(0);
   const late = checks()[0]!.repair!;
   // After the sweep reads the patch for its verified copy, introduce an
   // ignored change. The final check must keep it along with the untracked file.
@@ -386,6 +426,7 @@ test('doctor saves only untracked leftovers at an exact merged head and rechecks
   await expect(late.apply()).rejects.toThrow();
   f.after(null);
   expect(added).toBe(true);
+  expect(readdirSync(backup)).toEqual([]);
   expect(f.removes).toHaveLength(0);
   expect(readFileSync(join(ignored, 'late.txt'), 'utf8')).toBe('do not remove');
   expect(readFileSync(file, 'utf8')).toBe('keep these bytes');

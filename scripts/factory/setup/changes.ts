@@ -692,9 +692,10 @@ export function readsOnly(command: string, args: readonly string[]) {
     return (
       args.length === 4 &&
       args[0] === '-o' &&
-      args[1] === 'lstart=' &&
       args[2] === '-p' &&
-      /^[1-9]\d*$/.test(args[3]!)
+      ((args[1] === 'lstart=' && /^[1-9]\d*$/.test(args[3]!)) ||
+        (args[1] === 'pid=,lstart=' &&
+          /^[1-9]\d*(?:,[1-9]\d*)*$/.test(args[3]!)))
     );
   switch (command) {
     case 'gh':
