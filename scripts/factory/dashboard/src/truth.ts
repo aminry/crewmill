@@ -916,6 +916,7 @@ export function listFailureExit(
   console.error(error.message);
   const prior = readTruthReport(path);
   return prior &&
+    truthExitCode(prior) === 0 &&
     now - Date.parse(prior.deferredSince ?? prior.at) < DEFERRAL_LIMIT_MS
     ? 0
     : 1;

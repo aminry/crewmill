@@ -1688,6 +1688,14 @@ test('fast concurrent 404 checks repository and preserves the last report', asyn
     ]);
     expect(listFailureExit(failure, path, NOW + 3600000)).toBe(1);
     expect(readFileSync(path, 'utf8')).toBe(original);
+    const mismatch = JSON.stringify({
+      at: new Date(NOW).toISOString(),
+      findings: [{ view: 'home', check: 'open', shown: '1', truth: '2' }],
+    });
+    writeFileSync(path, mismatch);
+    expect(listFailureExit(failure, path, NOW)).toBe(1);
+    expect(readFileSync(path, 'utf8')).toBe(mismatch);
+
     expect(() => listFailureExit(new Error('fatal'), path)).toThrow('fatal');
   } finally {
     log.mockRestore();
