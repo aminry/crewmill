@@ -1655,6 +1655,7 @@ The task runner archives finished sessions (after a factory landing's revert win
 `crewmill send rm` fails with "the RM is retired, send to lead".
 Only the kinds in the `ROUTES` table of `watch-notify.ts` are ever sent; every other line stays for the Haiku watcher, which summarises for the lead.
 A failed send is not recorded, so the next run tries again; a line that disappears is forgotten, so it is sent at once if it returns.
+When the agent runtime's session list cannot be read (a daemon still starting after a host restart), the job logs `session list unreadable: <reason>`, sends nothing to a session that tick and keeps each due line with its last send for the next tick, listing it as undelivered for the lead's watcher; only a recipient missing from a list that was read counts as gone.
 `watch/install.sh --uninstall` removes the job.
 
 Before it sends, the job runs `crewmill nightly`.
