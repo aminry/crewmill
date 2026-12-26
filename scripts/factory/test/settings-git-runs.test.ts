@@ -2,7 +2,13 @@
 // counted through a stand-in `git` on PATH that logs each run and hands it to
 // the real one (issue 292).
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expect, test } from 'vitest';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -174,9 +180,11 @@ test('the default branch is one Git run, and each way it cannot resolve is named
     'Cannot resolve the default-branch ref origin/HEAD in ' + checkout;
   expect(() => defaultBranch(join(checkout, 'missing'))).toThrow(invalid);
   expect(() => defaultBranch(join(checkout, '.factory'))).toThrow(invalid);
-  // A path named like the ref is no reason to refuse it.
-  fixtureGit(checkout, 'checkout', '--quiet', '-b', 'work');
+  // A file in the work tree named like the ref is no reason to refuse it.
+  mkdirSync(join(checkout, 'refs/remotes/origin'), { recursive: true });
+  writeFileSync(join(checkout, 'refs/remotes/origin/HEAD'), '');
   expect(defaultBranch(checkout).commit).toBe(tip);
+  rmSync(join(checkout, 'refs'), { recursive: true });
 
   // origin/HEAD naming a branch outside origin, a plain ref, a branch that is
   // gone, and none at all.
