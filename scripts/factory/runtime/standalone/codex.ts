@@ -186,22 +186,31 @@ export function codexTurnArgs(input: TurnInput): string[] {
 }
 
 /**
- * A turn's usage at list price. Codex counts cached and written input inside
- * `input_tokens` (tokens.ts), and its turn's usage is that turn's own.
+ * A turn's usage at list price on its UTC day. Codex counts cached and written
+ * input inside `input_tokens` (tokens.ts), and its turn's usage is that turn's
+ * own.
  */
-function usagePrice(model: string | undefined, usage: unknown): number {
+function usagePrice(
+  model: string | undefined,
+  usage: unknown,
+  day: string,
+): number {
   if (!model || !isObject(usage)) return 0;
   const all = tokens(usage.input_tokens);
   const read = tokens(usage.cached_input_tokens);
   const write = tokens(usage.cache_write_input_tokens);
   return (
-    standardListPrice(model, {
-      input: Math.max(0, all - read - write),
-      write5m: write,
-      write1h: 0,
-      read,
-      output: tokens(usage.output_tokens),
-    }) ?? 0
+    standardListPrice(
+      model,
+      {
+        input: Math.max(0, all - read - write),
+        write5m: write,
+        write1h: 0,
+        read,
+        output: tokens(usage.output_tokens),
+      },
+      day,
+    ) ?? 0
   );
 }
 
@@ -209,6 +218,7 @@ function usagePrice(model: string | undefined, usage: unknown): number {
 export function readCodexOutput(
   text: string,
   entry: SessionEntrySpec,
+  day: string,
 ): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
   for (const event of jsonLines(text)) {
@@ -227,7 +237,7 @@ export function readCodexOutput(
         reading.texts.push(item.text);
     } else if (event.type === 'turn.completed') {
       reading.turnCostUsd =
-        (reading.turnCostUsd ?? 0) + usagePrice(entry.model, event.usage);
+        (reading.turnCostUsd ?? 0) + usagePrice(entry.model, event.usage, day);
       reading.result = {
         isError: false,
         errors: [],

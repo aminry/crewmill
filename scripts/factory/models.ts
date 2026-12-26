@@ -13,7 +13,7 @@ import { readArchiveSlice, reviewArchiveFiles } from './review-archive.ts';
 import { withSecondSeats } from './project-roles.ts';
 import type { ProjectFile, WorkKindsConfig } from './project-types.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { standardListPrice } from './tokens.ts';
+import { standardListPrice, utcDayOf } from './prices.ts';
 
 /** Normalized model identifier: strips any leading `provider/` prefix. */
 export function normalizeModel(raw: string | null | undefined): string {
@@ -594,22 +594,28 @@ function readSnapshotCosts(
   return { listBySid, paseoBySid };
 }
 
+/** A session's token totals at list price on `day`, the UTC day it ended. */
 function tokenFallbackDollars(
   model: string,
   tokens: TaskCostEntry['tokens'],
+  day: string,
 ): number | null {
   if (!tokens) return null;
   const input = tokens.input ?? 0;
   const cached = tokens.cached ?? 0;
   const output = tokens.output ?? 0;
   if (input === 0 && cached === 0 && output === 0) return null;
-  return standardListPrice(model, {
-    input: Math.max(0, input - cached),
-    write5m: 0,
-    write1h: 0,
-    read: cached,
-    output,
-  });
+  return standardListPrice(
+    model,
+    {
+      input: Math.max(0, input - cached),
+      write5m: 0,
+      write1h: 0,
+      read: cached,
+      output,
+    },
+    day,
+  );
 }
 
 function readLiveAgentSids(home: string): Set<string> {
@@ -1133,7 +1139,12 @@ export function collectProjectModelData(
     ) {
       cost = session.tc.cost;
     } else {
-      const tokCost = tokenFallbackDollars(model, session.tc?.tokens);
+      // A whole session's totals, priced on the UTC day it ended (or started,
+      // with no end that reads as a time); with neither, they have no price.
+      const day = utcDayOf(Date.parse(resolvedEnd ?? '')) ?? utcDayOf(startMs);
+      const tokCost = day
+        ? tokenFallbackDollars(model, session.tc?.tokens, day)
+        : null;
       if (tokCost !== null) {
         cost = tokCost;
       } else {

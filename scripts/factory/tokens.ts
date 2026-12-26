@@ -45,12 +45,19 @@ import {
   harnessSession,
   type ContextDirs,
 } from './context.ts';
-import { listPrice, standardListPrice, type RequestTokens } from './prices.ts';
+import {
+  isUtcDay,
+  listPrice,
+  utcDayOf,
+  standardListPrice,
+  type RequestTokens,
+} from './prices.ts';
 
 export {
   listPrice,
   PRICES,
   standardListPrice,
+  type Card,
   type Price,
   type Rates,
   type RequestTokens,
@@ -116,8 +123,12 @@ type Line = {
   };
 };
 
-/** One request's tokens and list price, from an API usage object; undefined when a count is odd. */
-function requestUsage(model: string, value: object): Usage | undefined {
+/** One request's tokens and list price on its UTC day, from an API usage object; undefined when a count is odd. */
+function requestUsage(
+  model: string,
+  value: object,
+  day: string,
+): Usage | undefined {
   const usage = value as Record<string, unknown>;
   const split = (usage.cache_creation ?? {}) as Record<string, unknown>;
   const input = count(usage.input_tokens);
@@ -138,13 +149,17 @@ function requestUsage(model: string, value: object): Usage | undefined {
     (usage.speed ?? 'standard') === 'standard' &&
     (usage.inference_geo ?? 'global') === 'global';
   const dollars = standard
-    ? listPrice(model, {
-        input,
-        write5m: Math.max(0, write - write1h),
-        write1h: Math.min(write, write1h),
-        read,
-        output,
-      })
+    ? listPrice(
+        model,
+        {
+          input,
+          write5m: Math.max(0, write - write1h),
+          write1h: Math.min(write, write1h),
+          read,
+          output,
+        },
+        day,
+      )
     : null;
   return {
     input,
@@ -213,8 +228,9 @@ function made(
   value: object,
 ): Request | undefined {
   if (typeof timestamp !== 'string' || !DAY.test(timestamp)) return;
-  const usage = requestUsage(model, value);
-  return usage && { key, day: timestamp.slice(0, 10), usage };
+  const day = timestamp.slice(0, 10);
+  const usage = requestUsage(model, value, day);
+  return usage && { key, day, usage };
 }
 
 /** Every line of a file, read `chunk` bytes at a time: a transcript can pass V8's string limit. */
@@ -348,8 +364,12 @@ function claudeFiles(
 // have only `token_count` lines, whose running total is read as differences.
 // Codex counts cached and written input inside `input_tokens`.
 
-/** Codex usage, priced: `input_tokens` holds the cached and written input too. */
-function codexUsage(model: string, value: unknown): Usage | undefined {
+/** Codex usage, priced on its UTC day: `input_tokens` holds the cached and written input too. */
+function codexUsage(
+  model: string,
+  value: unknown,
+  day: string,
+): Usage | undefined {
   if (!value || typeof value !== 'object') return;
   const usage = value as Record<string, unknown>;
   const all = count(usage.input_tokens);
@@ -359,13 +379,11 @@ function codexUsage(model: string, value: unknown): Usage | undefined {
   if (all === null || read === null || write === null || output === null)
     return;
   const input = Math.max(0, all - read - write);
-  const dollars = listPrice(model, {
-    input,
-    write5m: write,
-    write1h: 0,
-    read,
-    output,
-  });
+  const dollars = listPrice(
+    model,
+    { input, write5m: write, write1h: 0, read, output },
+    day,
+  );
   return {
     input,
     cacheWrite: write,
@@ -434,14 +452,11 @@ export function readCodexUsage(
       }
       const timestamp = parsed.timestamp;
       if (typeof timestamp !== 'string' || !DAY.test(timestamp)) continue;
+      const day = timestamp.slice(0, 10);
       if (parsed.type === 'token_usage_record') {
-        const usage = codexUsage(model, payload.usage);
+        const usage = codexUsage(model, payload.usage, day);
         if (usage)
-          records.push({
-            key: keyOf(payload.response_id),
-            day: timestamp.slice(0, 10),
-            usage,
-          });
+          records.push({ key: keyOf(payload.response_id), day, usage });
       } else if (
         parsed.type === 'event_msg' &&
         payload.type === 'token_count' &&
@@ -461,9 +476,9 @@ export function readCodexUsage(
         // A total that went down started again: the new total is the step.
         const fresh = TOTAL_KEYS.some((name) => step[name]! < 0);
         previous = now;
-        const usage = codexUsage(model, fresh ? now : step);
+        const usage = codexUsage(model, fresh ? now : step, day);
         if (usage && usage.input + usage.cacheRead + usage.output > 0)
-          totals.push({ key: undefined, day: timestamp.slice(0, 10), usage });
+          totals.push({ key: undefined, day, usage });
       }
     }
     for (const request of records.length ? records : totals) {
@@ -678,9 +693,8 @@ export function readAntigravityUsage(
         const metadata = row?.metadata;
         if (!(metadata instanceof Uint8Array)) return undefined;
         const seconds = field(nested(wire(metadata), 1), 1)?.varint;
-        return seconds === undefined
-          ? undefined
-          : new Date(seconds * 1000).toISOString().slice(0, 10);
+        // A time with no UTC day (past year 9999) is no time at all.
+        return seconds === undefined ? undefined : utcDayOf(seconds * 1000);
       };
       const calls = (
         db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all() as {
@@ -709,7 +723,7 @@ export function readAntigravityUsage(
           call.model ||
           (call.modelId !== undefined ? names.get(call.modelId) : undefined) ||
           `antigravity-model-${String(call.modelId)}`;
-        const dollars = listPrice(model, call.tokens);
+        const dollars = listPrice(model, call.tokens, day);
         addUsage((byDay[day] ??= emptyUsage()), {
           input: call.tokens.input,
           cacheWrite: call.tokens.write5m,
@@ -811,8 +825,8 @@ function sessionUsageReader(dirs: ContextDirs) {
 // with the CLI's list-price cost of them when it gave one; this prices the
 // rest from the price table.
 
-/** One model's tokens on a day as Usage: the CLI's cost of them, or their list price. */
-function modelUsage(model: string, totals: ModelTotals): Usage {
+/** One model's tokens on a UTC day as Usage: the CLI's cost of them, or their list price that day. */
+function modelUsage(model: string, totals: ModelTotals, day: string): Usage {
   const tokens = {
     input: totals.input,
     write5m: totals.cacheWrite5m,
@@ -821,7 +835,7 @@ function modelUsage(model: string, totals: ModelTotals): Usage {
     output: totals.output,
   };
   // A day's sum of many requests: the standard card, as for a session total.
-  const dollars = totals.costUsd ?? standardListPrice(model, tokens);
+  const dollars = totals.costUsd ?? standardListPrice(model, tokens, day);
   return {
     input: totals.input,
     cacheWrite: totals.cacheWrite5m + totals.cacheWrite1h,
@@ -839,13 +853,14 @@ export function standaloneUsage(
 ): Record<string, Usage> {
   const byDay: Record<string, Usage> = {};
   for (const [day, models] of Object.entries(record.tokens ?? {})) {
-    if (days && !days.includes(day)) continue;
+    // A key that is no UTC date is no day a turn ran on, and has no price.
+    if (!isUtcDay(day) || (days && !days.includes(day))) continue;
     const usage = emptyUsage();
     let read = 0;
     for (const [model, totals] of Object.entries(models ?? {}))
       // Counts the record does not hold whole are left out, not read as zero.
       if (wholeTotals(totals)) {
-        addUsage(usage, modelUsage(model, totals));
+        addUsage(usage, modelUsage(model, totals, day));
         read++;
       }
     if (!read) continue;
