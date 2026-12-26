@@ -7,6 +7,7 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -36,6 +37,7 @@ interface Bin {
   STAGE_FOLDER: string;
   installationCommand(env: NodeJS.ProcessEnv, userHome: string): string | null;
   nodeRefusal(current: string, required: string): string | null;
+  installationName(name: string): boolean;
   packageFiles(root: string): string[];
   dependencyFolders(root: string): Map<string, string>;
   stage(root: string, cacheRoot: string): string;
@@ -354,7 +356,8 @@ esac`,
     const named = crewmill(['--version'], {
       home,
       cwd: work,
-      env: { FACTORY_INSTALLATION: '../crewmill-x' },
+      // Without the name check, this path is the planted file.
+      env: { FACTORY_INSTALLATION: 'x/../../crewmill-x' },
     });
     expect(named.stdout).not.toContain('outside');
     rmSync(command);
@@ -424,20 +427,28 @@ describe('the staged copy', () => {
     );
     const cache = join(realpathSync(testTempDir('package-race-')), 'stages');
     const binUrl = pathToFileURL(join(ROOT, 'bin', 'crewmill.js')).href;
-    // Each run waits for the same moment, then stages.
+    const signals = realpathSync(testTempDir('package-race-signals-'));
+    let round = 0;
+    // Each run says it is ready, and all stage once every one is: however
+    // slowly they start, they overlap.
     const stageAll = async (count: number) => {
-      const at = Date.now() + 1_500;
-      const script = `import { stage } from ${JSON.stringify(binUrl)};
-while (Date.now() < ${at});
+      const go = join(signals, `go-${++round}`);
+      const ready = (index: number) => join(signals, `ready-${round}-${index}`);
+      const script = (
+        index: number,
+      ) => `import { existsSync, writeFileSync } from 'node:fs';
+import { stage } from ${JSON.stringify(binUrl)};
+writeFileSync(${JSON.stringify(ready(index))}, '');
+while (!existsSync(${JSON.stringify(go)}));
 process.stdout.write(stage(${JSON.stringify(packageRoot)}, ${JSON.stringify(cache)}));`;
       const runs = Array.from(
         { length: count },
-        () =>
+        (_, index) =>
           new Promise<{ code: number | null; out: string; err: string }>(
             (done) => {
               const child = spawn(
                 process.execPath,
-                ['--input-type=module', '-e', script],
+                ['--input-type=module', '-e', script(index)],
                 { stdio: ['ignore', 'pipe', 'pipe'] },
               );
               let out = '';
@@ -448,6 +459,16 @@ process.stdout.write(stage(${JSON.stringify(packageRoot)}, ${JSON.stringify(cach
             },
           ),
       );
+      const deadline = Date.now() + 25_000;
+      while (
+        Array.from({ length: count }, (_, index) => ready(index)).some(
+          (file) => !existsSync(file),
+        )
+      ) {
+        if (Date.now() > deadline) throw new Error('the runs did not start');
+        await new Promise((wait) => setTimeout(wait, 20));
+      }
+      writeFileSync(go, '');
       return Promise.all(runs);
     };
     const check = (
@@ -492,6 +513,31 @@ process.stdout.write(stage(${JSON.stringify(packageRoot)}, ${JSON.stringify(cach
     const two = stage(join(other, 'node_modules', 'crewmill'), cache);
     expect(two).not.toBe(one);
     expect(stage(first, cache)).toBe(one);
+  });
+
+  test('a copy with entries of the wrong kind is repaired, and no write goes through a link', async () => {
+    const { stage, packageFiles } = await loadBin();
+    const packageRoot = realpathSync(
+      join(installed, 'node_modules', 'crewmill'),
+    );
+    const cache = join(realpathSync(testTempDir('package-kinds-')), 'stages');
+    const folder = stage(packageRoot, cache);
+    const elsewhere = realpathSync(testTempDir('package-kinds-elsewhere-'));
+    // A link inside the copy, one where a folder belongs, a folder where a
+    // file belongs and a file where a folder belongs.
+    symlinkSync(elsewhere, join(folder, 'scripts', 'planted-link'));
+    rmSync(join(folder, 'scripts', 'program'), { recursive: true });
+    symlinkSync(elsewhere, join(folder, 'scripts', 'program'));
+    rmSync(join(folder, 'scripts', 'factory', 'install.sh'));
+    mkdirSync(join(folder, 'scripts', 'factory', 'install.sh'));
+    rmSync(join(folder, 'scripts', 'factory', 'setup'), { recursive: true });
+    writeFileSync(join(folder, 'scripts', 'factory', 'setup'), '');
+    expect(stage(packageRoot, cache)).toBe(folder);
+    expect(packageFiles(folder)).toEqual(packageFiles(packageRoot));
+    expect(lstatSync(join(folder, 'scripts', 'program')).isDirectory()).toBe(
+      true,
+    );
+    expect(readdirSync(elsewhere)).toEqual([]);
   });
 
   test('is refused where another user could write', async () => {
@@ -573,6 +619,26 @@ process.stdout.write(stage(${JSON.stringify(packageRoot)}, ${JSON.stringify(cach
     expect(
       stagedCommand('/c/s/1', '/c/s', [], {}).env.GIT_CEILING_DIRECTORIES,
     ).toBe('/c/s');
+  });
+
+  test('hands commands only to an installation name install-commands.sh accepts', async () => {
+    const { installationName } = await loadBin();
+    for (const name of ['second', 'a1', 'shop-2', 'a'.repeat(24)])
+      expect(installationName(name)).toBe(true);
+    for (const name of [
+      '',
+      'x/../../crewmill-x',
+      '..',
+      'Second',
+      '2nd',
+      'a-',
+      'a--b',
+      'a'.repeat(25),
+      'default',
+      'task',
+      'task-a',
+    ])
+      expect(installationName(name)).toBe(false);
   });
 
   test('refuses a Node older than the package’s .nvmrc', async () => {

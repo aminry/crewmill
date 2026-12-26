@@ -2,8 +2,9 @@
 // @ts-check
 // The `crewmill` command of the factory's npm package (docs/guides/package.md).
 //
-// The package installs the factory without a clone: `npx crewmill setup
-// <owner/repo>` runs the same setup as scripts/setup.sh does from a checkout.
+// The package installs the factory without a clone: the package's `crewmill
+// setup <owner/repo>` runs the same setup as scripts/setup.sh does from a
+// checkout.
 // It is never an installation's app. The installation step clones the
 // factory's repository into <home>/app (install.sh) and update.sh moves that
 // clone, exactly as for an installation made from a checkout, so once this user
@@ -275,6 +276,8 @@ function materialize(root, cacheRoot, folder, files) {
   );
   mkdirSync(pending, { mode: 0o700 });
   try {
+    mkdirSync(folder, { recursive: true });
+    removeUnwanted(folder, new Set(files));
     files.forEach((file, index) => {
       const from = join(root, file);
       const to = join(folder, file);
@@ -282,14 +285,54 @@ function materialize(root, cacheRoot, folder, files) {
       const written = join(pending, String(index));
       copyFileSync(from, written);
       chmodSync(written, statSync(from).mode & 0o777);
+      clearWay(folder, file);
       mkdirSync(dirname(to), { recursive: true });
       renameSync(written, to);
     });
-    const wanted = new Set(files);
-    for (const file of packageFiles(folder))
-      if (!wanted.has(file)) rmSync(join(folder, file), { force: true });
   } finally {
     rmSync(pending, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Removes from the copy every entry that is neither a folder nor one of the
+ * package's files: files it lacks, and links or other entries of any kind,
+ * which a write must never go through.
+ * @param {string} folder
+ * @param {ReadonlySet<string>} wanted
+ */
+function removeUnwanted(folder, wanted) {
+  const walk = (/** @type {string} */ dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (dir === folder && entry.name === 'node_modules') continue;
+      if (entry.isDirectory()) walk(path);
+      else if (!entry.isFile() || !wanted.has(relative(folder, path)))
+        rmSync(path, { force: true });
+    }
+  };
+  walk(folder);
+}
+
+/**
+ * Clears the way for one of the package's files: removes a folder at its
+ * path, and anything that is not a folder at a folder's place above it.
+ * @param {string} folder
+ * @param {string} file
+ */
+function clearWay(folder, file) {
+  const parts = file.split(sep);
+  for (let depth = 1; depth <= parts.length; depth++) {
+    const path = join(folder, ...parts.slice(0, depth));
+    let entry;
+    try {
+      entry = lstatSync(path);
+    } catch {
+      return;
+    }
+    const last = depth === parts.length;
+    if (last ? !entry.isFile() : !entry.isDirectory())
+      rmSync(path, { recursive: true, force: true });
   }
 }
 
