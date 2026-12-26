@@ -31,13 +31,16 @@ const workflow = parse(workflowText) as {
 
 const BY_VISIBILITY = new Set(['checks', 'contract-projects', 'result']);
 const SLOT_JOBS = new Set(['contract']);
+// Jobs that need a whole machine (systemd's user manager), which a factory
+// slot's container is not, so they run on a hosted image in either repository.
+const HOSTED_JOBS = new Set(['linux-setup']);
 const BY_VISIBILITY_RUNNER =
   "${{ github.event.repository.private && 'crewmill' || 'ubuntu-24.04' }}";
 const SLOT = "${{ github.event.repository.private && 'true' || 'false' }}";
 const CONTRACT_IF =
   "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && vars.FACTORY_CONTRACT_CI != 'off' && vars.FACTORY_CONTRACT_PROJECTS != '[]'";
 
-test.each(Object.keys(workflow.jobs))(
+test.each(Object.keys(workflow.jobs).filter((name) => !HOSTED_JOBS.has(name)))(
   '%s runs on a hosted image only when public, and proves a factory slot fresh first',
   (name) => {
     const job = workflow.jobs[name]!;
@@ -60,6 +63,16 @@ test.each(Object.keys(workflow.jobs))(
       expect(job['runs-on']).toEqual(['crewmill']);
       expect(first?.env).toBeUndefined();
     }
+  },
+);
+
+test.each([...HOSTED_JOBS])(
+  '%s always runs on a hosted image, with no secret',
+  (name) => {
+    const job = workflow.jobs[name]!;
+    expect(job['runs-on']).toBe('ubuntu-24.04');
+    expect(typeof job['timeout-minutes']).toBe('number');
+    expect(JSON.stringify(job)).not.toContain('secrets');
   },
 );
 
@@ -189,12 +202,14 @@ const result = (env: Record<string, string>) =>
 test("a pull request's result needs every listed project's contract suite", () => {
   expect(jobs.result!.needs).toEqual([
     'checks',
+    'linux-setup',
     'contract-projects',
     'contract',
   ]);
   const pull = {
     CONTRACT_REQUIRED: 'true',
     CHECKS: 'success',
+    LINUX_SETUP: 'success',
     PROJECTS: 'success',
     MATRIX: '[{"repo":"example-owner/project","key":"KEY"}]',
     CONTRACT: 'success',
@@ -209,6 +224,8 @@ test("a pull request's result needs every listed project's contract suite", () =
       result({ ...pull, PROJECTS, MATRIX: '', CONTRACT: 'skipped' }),
     ).not.toBe(0);
   expect(result({ ...pull, CHECKS: 'failure' })).not.toBe(0);
+  for (const LINUX_SETUP of ['failure', 'cancelled', 'skipped'])
+    expect(result({ ...pull, LINUX_SETUP })).not.toBe(0);
   // A list of no projects runs no suite.
   expect(result({ ...pull, MATRIX: '[]', CONTRACT: 'skipped' })).toBe(0);
 });
@@ -227,6 +244,7 @@ test('exactly [] skips the contract jobs, and the result then needs the checks a
   const off = {
     CONTRACT_REQUIRED: 'false',
     CHECKS: 'success',
+    LINUX_SETUP: 'success',
     PROJECTS: 'skipped',
     MATRIX: '',
     CONTRACT: 'skipped',
@@ -252,12 +270,16 @@ test("main's result does not wait for a project's suite", () => {
   const push = {
     CONTRACT_REQUIRED: 'false',
     CHECKS: 'success',
+    LINUX_SETUP: 'success',
     PROJECTS: 'skipped',
     MATRIX: '',
     CONTRACT: 'skipped',
   };
   expect(result(push)).toBe(0);
   expect(result({ ...push, CHECKS: 'failure' })).not.toBe(0);
+  // The setup plan on Linux gates main as it gates a pull request.
+  for (const LINUX_SETUP of ['failure', 'cancelled', 'skipped'])
+    expect(result({ ...push, LINUX_SETUP })).not.toBe(0);
 });
 
 test("a fork's pull request, or a repository with the suites off, needs the checks alone", () => {
@@ -268,6 +290,7 @@ test("a fork's pull request, or a repository with the suites off, needs the chec
   const skipped = {
     CONTRACT_REQUIRED: 'false',
     CHECKS: 'success',
+    LINUX_SETUP: 'success',
     PROJECTS: 'skipped',
     MATRIX: '',
     CONTRACT: 'skipped',

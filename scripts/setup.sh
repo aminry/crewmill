@@ -78,7 +78,10 @@ if ((${#missing[@]})); then
 fi
 
 echo "setup.sh: installing the factory's pinned dependencies in $root"
-pnpm --dir "$root" install --frozen-lockfile
+# From the clone, not with --dir: Corepack picks the pnpm version from the
+# package.json of the folder it runs in, and outside the clone it takes its
+# latest, which refuses the clone's pinned packageManager.
+(cd "$root" && pnpm install --frozen-lockfile)
 
 echo 'setup.sh: running crewmill setup from this checkout'
 status=0

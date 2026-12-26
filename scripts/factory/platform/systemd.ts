@@ -265,18 +265,30 @@ export function lingers(deps: SchedulerDeps): boolean | null {
   return linger === undefined ? null : linger === 'yes';
 }
 
+/**
+ * The environment `systemctl --user` runs in. It finds the user's systemd
+ * through XDG_RUNTIME_DIR, which a job's environment, a CI step and some
+ * remote shells do not have, so a missing one is the user's own
+ * `/run/user/<uid>`.
+ */
+export function systemctlEnv(
+  env: NodeJS.ProcessEnv,
+  uid: number,
+): NodeJS.ProcessEnv {
+  return env.XDG_RUNTIME_DIR
+    ? env
+    : { ...env, XDG_RUNTIME_DIR: `/run/user/${uid}` };
+}
+
 export function systemdScheduler(deps: SchedulerDeps): Scheduler {
   const env = deps.env ?? process.env;
   const dir = systemdUnitDir(deps.userHome, env);
   const sleep = deps.sleep ?? sleepSync;
-  // `systemctl --user` finds the user's systemd through XDG_RUNTIME_DIR, which a job's environment may not have.
-  const systemctlEnv: NodeJS.ProcessEnv = env.XDG_RUNTIME_DIR
-    ? env
-    : { ...env, XDG_RUNTIME_DIR: `/run/user/${deps.uid}` };
+  const userEnv = systemctlEnv(env, deps.uid);
   const systemctl = (args: string[]) =>
     deps.run('systemctl', ['--user', ...args], {
       timeoutMs: 30_000,
-      env: systemctlEnv,
+      env: userEnv,
     });
   const unitPath = (label: string) => join(dir, unitName(label));
   const unitText = (label: string) => readDefinition(unitPath(label));
