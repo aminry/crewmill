@@ -891,6 +891,10 @@ Beyond the schema, keys are unique, each `depends` key names another task of the
 A block shown inside another fence (as above) is an example, not the plan.
 A plan over 256 KiB is not read, and a message that quotes the plan writes each control character as a `\u` escape.
 
+Define shared seams first and split a task that blocks many others so independent work can start early.
+The check prints one longest dependency path and each step's width and seat demand by role, assuming each task takes one step and starts as soon as its dependencies finish.
+A fully serial plan gets an advisory warning to check the first dependency for a possible split.
+
 `crewmill goal check <owner/repo>#<pr>` reads the pull request at its head: the goal its body names on a `Refs:` line, and the one plan among its changed `docs/plans/*.md` files that carries a block.
 It posts the `Crewmill goal plan` commit status on that head.
 A plan too large to read counts as a plan and fails, a body may name at most 10 issues on `Refs:` lines, and a pull request whose head moved while it was read gets no status and is checked again.

@@ -168,7 +168,7 @@ function designLines(
   samples: number,
 ): string[] {
   return design.plan && design.check
-    ? planReport(design.plan, design.check, estimate, samples).map(
+    ? planReport(design.plan, design.check, estimate, samples, false).map(
         (line) => `  ${line}`,
       )
     : [];
