@@ -276,7 +276,7 @@ export function openPrerequisiteEnd(
   main: () => MainLog | null,
   now: Date,
   ended = false,
-  outsidePlans: (sha: string) => boolean = () => false,
+  outsidePlans: (sha: string) => boolean | typeof UNREAD = () => false,
 ): DependencyEnd | null | typeof UNREAD {
   const issue = prerequisite.id;
   const plan = planIdOf(prerequisite);
@@ -306,6 +306,7 @@ export function openPrerequisiteEnd(
       : subject || prerequisite.stateReason === 'reopened'
         ? now.getTime()
         : NaN;
+  let unread = false;
   const standing = naming
     .flatMap((pr) => {
       const number = Number(pr.id);
@@ -318,6 +319,7 @@ export function openPrerequisiteEnd(
         return [];
       const branch = pr.fields.branch;
       const ownBranch =
+        pr.fields.foreign_head !== true &&
         typeof branch === 'string' &&
         refsOf('', branch).includes(`issue:${issue}`);
       const closes = namesIssue(
@@ -325,19 +327,28 @@ export function openPrerequisiteEnd(
           ...pr,
           fields: {
             fixedIssues: pr.fields.fixedIssues,
-            closes: pr.fields.closes,
+            closes:
+              !Array.isArray(pr.fields.fixedIssues) &&
+              pr.fields.foreign_head !== true
+                ? pr.fields.closes
+                : undefined,
           },
         },
         issue,
         null,
       );
-      if (!ownBranch && !closes && !outsidePlans(landing.sha)) return [];
+      if (!ownBranch && !closes) {
+        const changed = outsidePlans(landing.sha);
+        if (changed === UNREAD) unread = true;
+        if (changed !== true) return [];
+      }
       return [{ pr: pr.id, at: landing.at, number }];
     })
     .sort((a, b) => a.at.localeCompare(b.at) || a.number - b.number);
   // The latest: the landing that left no work under way.
   const last = standing.at(-1);
-  return last ? { issue, by: 'landed', pr: last.pr } : null;
+  if (!last) return unread ? UNREAD : null;
+  return { issue, by: 'landed', pr: last.pr };
 }
 
 /**
@@ -485,7 +496,7 @@ export function collectBacklog(
   state: FactoryState,
   mainLog?: () => MainLog,
   now = new Date(),
-  outsidePlans?: (sha: string) => boolean,
+  outsidePlans?: (sha: string) => boolean | typeof UNREAD,
 ): Observation[] {
   let main: MainLog | null | undefined;
   const mainOnce = () => {
@@ -689,21 +700,44 @@ export const backlog: Collector = {
   collect({ run, state, paths, now }) {
     const skipped = rateProblem(run);
     if (skipped) return { observations: [], skipped };
-    const changes = new Map<string, boolean>();
+    const changes = new Map<string, boolean | typeof UNREAD>();
+    const plans = new Set(['docs/plans']);
+    const directory = PRODUCT.plansDir.replace(/\/+$/, '');
+    if (
+      directory
+        .split('/')
+        .every(
+          (part) =>
+            part && part !== '.' && part !== '..' && !part.includes('\0'),
+        )
+    )
+      plans.add(directory);
     const outsidePlans = (sha: string) => {
-      if (!/^[0-9a-f]{40}$/.test(sha)) return false;
+      if (!/^[0-9a-f]{40}$/.test(sha)) return UNREAD;
       if (!changes.has(sha)) {
         const diff = run('git', [
           'diff',
-          '--quiet',
+          '--name-only',
+          '-z',
+          '--no-relative',
+          '--no-renames',
           '--no-ext-diff',
+          '--no-textconv',
           `${sha}^1`,
           sha,
           '--',
-          '.',
-          ':(exclude)docs/plans/**',
         ]);
-        changes.set(sha, diff.code === 1);
+        if (diff.code !== 0 || diff.signal) changes.set(sha, UNREAD);
+        else {
+          const paths = diff.stdout.split('\0');
+          changes.set(
+            sha,
+            paths.some(
+              (path) =>
+                path && ![...plans].some((dir) => path.startsWith(`${dir}/`)),
+            ),
+          );
+        }
       }
       return changes.get(sha)!;
     };

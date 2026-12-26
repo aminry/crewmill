@@ -89,11 +89,25 @@ function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
     },
   });
   const calls: string[] = [];
-  const log = { main, plansOnly: false };
+  const log = {
+    main,
+    plansOnly: false,
+    failure: undefined as ReturnType<Runner> | undefined,
+  };
   const run: Runner = (command, args) => {
     if (command === 'git') {
-      if (args[0] === 'diff')
-        return { code: log.plansOnly ? 0 : 1, stdout: '', stderr: '' };
+      if (args[0] === 'diff') {
+        calls.push(args.join(' '));
+        return (
+          log.failure ?? {
+            code: 0,
+            stdout:
+              'docs/plans/a.md\0docs/plans/sub/b.md\0' +
+              (log.plansOnly ? '' : 'src/work.ts\0'),
+            stderr: '',
+          }
+        );
+      }
       calls.push('git log');
       return {
         code: 0,
@@ -193,6 +207,50 @@ describe('a dependency wait ends when the prerequisite lands', () => {
     expect(waiting(state, 21)).toEqual(['13']);
     expect(claimable(state)).not.toContain('20');
     expect(claimable(state)).not.toContain('21');
+    expect(w.calls.filter((call) => call.startsWith('diff '))).toEqual([
+      `diff --name-only -z --no-relative --no-renames --no-ext-diff --no-textconv ${sha(1)}^1 ${sha(1)} --`,
+    ]);
+  });
+
+  test.each([
+    [{ branch: 'backend/issue-12-work' }, true],
+    [{ fixedIssues: [12] }, true],
+    [{ closes: [12] }, true],
+    [{ branch: 'backend/issue-12-work', foreign_head: true }, false],
+    [{ closes: [12], fixedIssues: [] }, false],
+    [{ closes: [12], foreign_head: true }, false],
+  ] as const)(
+    'plan metadata %j releases only with trusted evidence',
+    (fields, releases) => {
+      const w = world(
+        [issue(12), issue(20, { body: 'Depends on: #12' })],
+        ['Plan (#41)'],
+        [landed(41, 'Plan', { refs: ['issue:12'], ...fields })],
+      );
+      w.log.plansOnly = true;
+      expect(waiting(w.sync(), 20)).toEqual(releases ? [] : ['12']);
+      expect(w.calls.some((call) => call.startsWith('diff '))).toBe(!releases);
+    },
+  );
+
+  test.each([
+    { code: 128 },
+    { code: 1, signal: 'SIGTERM' },
+    { code: 1, stderr: 'spawn failed' },
+    { code: 0, signal: 'SIGTERM' },
+  ])('unreadable diff %j holds and remembers a release', (failure) => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Work (#41)'],
+      [landed(41, 'Work', { refs: ['issue:12'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+    w.log.failure = { stdout: 'src/work.ts\0', stderr: '', ...failure };
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(state.subjects['issue:20']?.fields.dependencies_seen_ended).toEqual([
+      '12',
+    ]);
   });
 
   test('a dependent of an open issue whose pull request landed on main is dispatched', () => {
