@@ -99,6 +99,7 @@ describe('a passkey-only step from the lead session to the setup page', () => {
         FACTORY_DASHBOARD_CONFIG: dashboardConfig,
         GH_STUB_STATE: gh,
         PASEO_AGENT_ID: '',
+        CREWMILL_SESSION_ID: '',
         FACTORY_AGENT_ROLE: '',
       };
       const script = join(factory, 'scripts', 'factory', 'factory.ts');

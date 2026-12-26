@@ -11,6 +11,7 @@ import { installationName, withName } from '../installation.ts';
 import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
 import { realRunner } from '../runner.ts';
 import type { Registry } from '../projects.ts';
+import { callerSessionId } from '../runtime/runtime.ts';
 import {
   callerFrom,
   setupPageUrl,
@@ -381,7 +382,7 @@ async function installationHome(env: NodeJS.ProcessEnv) {
 /** The caller, the lead read from the project's roster. */
 async function setupCaller(env: NodeJS.ProcessEnv): Promise<SetupCaller> {
   let lead: string | undefined;
-  if (env.PASEO_AGENT_ID && env.FACTORY_AGENT_ROLE === 'lead')
+  if (callerSessionId(env) && env.FACTORY_AGENT_ROLE === 'lead')
     try {
       const { commandPaths } = await import('../command-registry.ts');
       const { readRoster } = await import('../product.ts');

@@ -16,7 +16,7 @@ export const forkLinkBody = (issue: number) =>
 interface Deps {
   run: Runner;
   project: Pick<Project, 'repo' | 'reviewerLogin' | 'landing'>;
-  /** Whether the caller is the lead or the owner's shell (leadOrOwner). */
+  /** Whether the caller is the lead or the owner's shell (lead-check.ts leadOrOwner). */
   lead: boolean;
   out: (line: string) => void;
   err: (line: string) => void;

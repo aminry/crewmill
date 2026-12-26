@@ -7,7 +7,7 @@ export default {
     "crewmill review <repo>#<pr> [--as g5|g6] [--head <sha>] [--again <reason>] [--extra-round] [--checklist]  (--extra-round: the lead only, a G5 round past one-review mode's one re-review)",
   ],
   async run(rest) {
-    const { leadOrOwner } = await import('../review-cap.ts');
+    const { leadOrOwner } = await import('../lead-check.ts');
     const { callerSessionId } = await import('../runtime/runtime.ts');
     const { readRoster } = await import('../product.ts');
     const { realRunner } = await import('../runner.ts');

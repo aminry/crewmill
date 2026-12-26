@@ -5,8 +5,9 @@
 // which imports only Node's own, so no dependency shares a
 // process with the key. It trusts the judging job's answer only after checking
 // its shape, that it was judged in this same attempt of the run (a re-run of
-// this job alone keeps the judging job's old outputs) and that the commit
-// which judged is still main's tip, then mints
+// this job alone keeps the judging job's old outputs), that the commit
+// which judged is still main's tip and that the judged head is still the open
+// pull request's head into the base, then mints
 // an installation token scoped to this repository and checks write, creates
 // the `Review gates` check run on the judged head, and revokes the token.
 import { createSign } from 'node:crypto';
@@ -100,7 +101,7 @@ export interface PublishInput {
   key: string;
   /** This job's run attempt (GITHUB_RUN_ATTEMPT), which must be the judge's. */
   attempt: string;
-  /** The workflow's own token, which reads contents only. */
+  /** The workflow's own token, which reads contents and pull requests only. */
   token: string;
   api: string;
 }
@@ -160,6 +161,30 @@ export async function publish(
   if (tipSha !== judged.judged)
     throw new Error(
       `${judged.judged.slice(0, 8)} judged, but ${input.base} is at ${tipSha.slice(0, 8)}: not published`,
+    );
+  // A push or a change of base since the judging read has a run of its own,
+  // and a check on a head the pull request has left would say nothing true.
+  const pull = await call(
+    'GET',
+    `/repos/${input.repository}/pulls/${input.pr}`,
+    `Bearer ${input.token}`,
+  );
+  const now = pull.body as {
+    state?: unknown;
+    head?: { sha?: unknown } | null;
+    base?: { ref?: unknown } | null;
+  } | null;
+  if (pull.status !== 200 || typeof now?.head?.sha !== 'string')
+    throw new Error(
+      `could not read pull request ${input.pr} (HTTP ${pull.status})`,
+    );
+  if (
+    now.state !== 'open' ||
+    now.head.sha !== judged.head ||
+    now.base?.ref !== input.base
+  )
+    throw new Error(
+      `pull request ${input.pr} is no longer open at ${judged.head.slice(0, 8)} into ${input.base}: not published`,
     );
   const jwt = `Bearer ${appJwt(input.appId, input.key)}`;
   const installation = await call(

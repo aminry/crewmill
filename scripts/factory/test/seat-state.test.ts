@@ -256,6 +256,37 @@ test('stop intent survives a replacement and a lead starts it explicitly through
   ]);
 });
 
+test("a standalone lead runs crewmill seat as a Paseo one does, and a standalone session is no owner's shell (issue 311)", () => {
+  const t = setup();
+  expect(t.command(['import', t.program])).toBe(0);
+  expect(
+    displayRoster(
+      t.agents,
+      { write: true, path: rosterPath(t.home) },
+      () => {},
+    ),
+  ).toBe(0);
+  const start = ['start', 'g5', '--reason', 'release window open'];
+  for (const env of [
+    { CREWMILL_SESSION_ID: LEAD },
+    { CREWMILL_SESSION_ID: LIVE_REPLACEMENT },
+    { CREWMILL_SESSION_ID: LIVE_REPLACEMENT, FACTORY_AGENT_ROLE: 'lead' },
+    { CREWMILL_SESSION_ID: LEAD, FACTORY_AGENT_ROLE: 'frontend-b' },
+  ]) {
+    expect(t.command(start, env)).toBe(2);
+    expect(t.out.at(-1)).toBe(
+      'crewmill seat: use the owner shell or current lead session',
+    );
+  }
+  expect(readStoppedRoles(t.home)).toEqual(new Set(['g5', 'reviewer']));
+  const lead = { CREWMILL_SESSION_ID: LEAD, FACTORY_AGENT_ROLE: 'lead' };
+  // Launching a lead stays the owner shell's alone.
+  expect(t.command(['launch', 'lead', '--model', 'opus'], lead)).toBe(2);
+  expect(t.out.at(-1)).toBe('crewmill seat launch: use the owner shell');
+  expect(t.command(start, lead)).toBe(0);
+  expect(readStoppedRoles(t.home)).toEqual(new Set());
+});
+
 test('a reviewer assignment requires the matching live role and preserves other routes', () => {
   const t = setup();
   t.command(['import', t.program]);
