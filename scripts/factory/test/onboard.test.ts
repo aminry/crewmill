@@ -543,47 +543,53 @@ describe('crewmill onboard, a checkout that is there already', () => {
     expect(f.calls).toEqual([]);
   });
 
-  test('an installation is not installed until its collect job and dashboard agents are', async () => {
-    const home = testTempDir('onboard-agents-');
-    const f = fake(home);
-    f.state.origin = 'acme/shop';
-    const agents = join(home, 'Library/LaunchAgents');
-    mkdirSync(agents, { recursive: true });
-    mkdirSync(join(home, '.local/share/crewmill-demo/app'), {
-      recursive: true,
-    });
-    mkdirSync(join(home, '.local/bin'), { recursive: true });
-    writeFileSync(join(home, '.local/bin/crewmill-demo'), '');
-    mkdirSync(join(home, '.config/crewmill-demo'), { recursive: true });
-    writeFileSync(join(home, '.config/crewmill-demo/dashboard.json'), '{}');
-    const checkout = join(home, 'code/shop');
-    mkdirSync(join(checkout, '.git'), { recursive: true });
-    const check = async () => {
-      f.out.length = 0;
-      await onboardCommand(
-        [
-          'acme/shop',
-          '--new',
-          '--name',
-          'demo',
-          '--checkout',
-          checkout,
-          '--check',
-        ],
-        f.deps,
-      );
-      return f.out.join('\n');
-    };
-    expect(await check()).toMatch(/missing install/);
-    const prefix = 'io.github.crewmill-demo.';
-    writeFileSync(join(agents, `${prefix}collect.plist`), '');
-    expect(await check()).toMatch(/ok +install/);
-    expect(await check()).toMatch(/missing dashboard/);
-    writeFileSync(join(agents, `${prefix}dashboard.plist`), '');
-    expect(await check()).toMatch(/missing dashboard/);
-    writeFileSync(join(agents, `${prefix}truth.plist`), '');
-    expect(await check()).toMatch(/ok +dashboard/);
-  });
+  test.each([
+    ['launchd', 'Library/LaunchAgents', '.plist'],
+    ['systemd', '.config/systemd/user', '.service'],
+  ])(
+    'an installation is not installed until its collect job and dashboard agents are (%s)',
+    async (scheduler, folder, suffix) => {
+      const home = testTempDir('onboard-agents-');
+      const f = fake(home, { FACTORY_SCHEDULER: scheduler });
+      f.state.origin = 'acme/shop';
+      const agents = join(home, folder);
+      mkdirSync(agents, { recursive: true });
+      mkdirSync(join(home, '.local/share/crewmill-demo/app'), {
+        recursive: true,
+      });
+      mkdirSync(join(home, '.local/bin'), { recursive: true });
+      writeFileSync(join(home, '.local/bin/crewmill-demo'), '');
+      mkdirSync(join(home, '.config/crewmill-demo'), { recursive: true });
+      writeFileSync(join(home, '.config/crewmill-demo/dashboard.json'), '{}');
+      const checkout = join(home, 'code/shop');
+      mkdirSync(join(checkout, '.git'), { recursive: true });
+      const check = async () => {
+        f.out.length = 0;
+        await onboardCommand(
+          [
+            'acme/shop',
+            '--new',
+            '--name',
+            'demo',
+            '--checkout',
+            checkout,
+            '--check',
+          ],
+          f.deps,
+        );
+        return f.out.join('\n');
+      };
+      expect(await check()).toMatch(/missing install/);
+      const prefix = 'io.github.crewmill-demo.';
+      writeFileSync(join(agents, `${prefix}collect${suffix}`), '');
+      expect(await check()).toMatch(/ok +install/);
+      expect(await check()).toMatch(/missing dashboard/);
+      writeFileSync(join(agents, `${prefix}dashboard${suffix}`), '');
+      expect(await check()).toMatch(/missing dashboard/);
+      writeFileSync(join(agents, `${prefix}truth${suffix}`), '');
+      expect(await check()).toMatch(/ok +dashboard/);
+    },
+  );
 
   test('--id that is not the id the repository is listed under is refused', async () => {
     const home = testTempDir('onboard-id-mismatch-');

@@ -33,6 +33,7 @@ export default {
       remindedBatteryHosts,
     } = await import('../hardware-hook.ts');
     const { jobLines, jobRestartHeld } = await import('../watch-jobs.ts');
+    const { localScheduler } = await import('../platform/index.ts');
     const { FLEET_READINESS_ALERT, fleetReadinessLines } =
       await import('../fleet-readiness-watch.ts');
     const { QUEUED_NO_RUNNER_KIND, queuedRunnerWatch } =
@@ -253,8 +254,7 @@ export default {
       jobLines({
         run: realRunner,
         now,
-        uid: process.getuid!(),
-        agents: join(homedir(), 'Library/LaunchAgents'),
+        scheduler: localScheduler(realRunner),
         root: paths.root,
         scope,
       });
@@ -491,7 +491,7 @@ export default {
         jobRestartHeld(
           {
             run: realRunner,
-            uid: process.getuid!(),
+            scheduler: localScheduler(realRunner),
             root: paths.root,
             now,
           },

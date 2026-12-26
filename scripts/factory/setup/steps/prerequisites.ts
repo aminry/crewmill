@@ -1,8 +1,10 @@
 // The `prerequisites` setup step (docs/plans/easy-setup-and-runtimes.md,
-// "The steps"): checks macOS, Git, the Node version in `.nvmrc`, pnpm, Python 3
-// and `gh` with its login and scopes. Every missing or outdated tool is
-// reported with its install command (Homebrew where it applies), and install
-// commands run only when `--yes` is passed.
+// "The steps"): checks the system (macOS, or Linux with systemd's user
+// manager, which runs the jobs there), Git, the Node version in `.nvmrc`,
+// pnpm, Python 3 and `gh` with its login and scopes. Every missing or outdated
+// tool is reported with its install command (Homebrew on macOS; on Linux the
+// system's own package manager), and install commands run only when `--yes`
+// is passed.
 import {
   accessSync,
   constants,
@@ -48,9 +50,13 @@ export interface GhAuthStatus {
 }
 
 export interface PrerequisitesFacts {
-  macos: {
+  /** The system the installation runs on, and what runs its jobs there. */
+  system: {
     ok: boolean;
     platform: string;
+    /** `macOS` or `Linux`; null for a system the factory does not run on. */
+    name: 'macOS' | 'Linux' | null;
+    /** The macOS version, or the version of systemd's user manager. */
     version: string | null;
   };
   brew: {
@@ -267,14 +273,32 @@ function detectAll(
   const requiredScopes = options.requiredScopes ?? REQUIRED_GH_SCOPES;
 
   const isMac = platform === 'darwin';
-  let macVersion: string | null = null;
+  const isLinux = platform === 'linux';
+  let version: string | null = null;
   if (isMac) {
     const sw = context.run('sw_vers', ['-productVersion'], {
       timeoutMs: 10_000,
     });
-    macVersion = sw.code === 0 ? sw.stdout.trim() || null : null;
+    version = sw.code === 0 ? sw.stdout.trim() || null : null;
+  } else if (isLinux) {
+    // The jobs are systemd user units (platform/systemd.ts): the user's own
+    // systemd must answer.
+    const shown = context.run(
+      'systemctl',
+      ['--user', 'show', '--property=Version'],
+      { timeoutMs: 10_000, env: context.env },
+    );
+    version =
+      shown.code === 0
+        ? (/^Version=(.+)$/m.exec(shown.stdout)?.[1]?.trim() ?? null)
+        : null;
   }
-  const macos = { ok: isMac, platform, version: macVersion };
+  const system: PrerequisitesFacts['system'] = {
+    ok: isMac || (isLinux && version !== null),
+    platform,
+    name: isMac ? 'macOS' : isLinux ? 'Linux' : null,
+    version,
+  };
 
   // Point Homebrew's cache at /dev/null so `brew --version` writes nothing under $HOME.
   const brewEnv: NodeJS.ProcessEnv = {
@@ -293,7 +317,15 @@ function detectAll(
     env?: NodeJS.ProcessEnv,
   ): ToolStatus => {
     const probe = versionOf(context.run, name, ['--version'], env);
-    const install = { command: 'brew', args: ['install', brewFormula] };
+    const install = isMac
+      ? { command: 'brew', args: ['install', brewFormula] }
+      : null;
+    // Linux has no one package manager: Debian's and Ubuntu's names, or Node's own for pnpm.
+    const manual = isMac
+      ? undefined
+      : name === 'pnpm'
+        ? 'corepack enable pnpm'
+        : `sudo apt install ${brewFormula} (or your system's package manager)`;
     if (!probe.installed) {
       return {
         name,
@@ -301,19 +333,23 @@ function detectAll(
         installed: false,
         version: null,
         installCommand: install,
-        detail: `missing (install: ${formatInstall(install)})`,
+        ...(manual ? { manualInstruction: manual } : {}),
+        detail: `missing (${install ? `install: ${formatInstall(install)}` : `run: ${manual}`})`,
       };
     }
     const checked = checkVersion ? checkVersion(probe.version) : { ok: true };
     if (!checked.ok) {
-      const upgrade = { command: 'brew', args: ['upgrade', brewFormula] };
+      const upgrade = isMac
+        ? { command: 'brew', args: ['upgrade', brewFormula] }
+        : null;
       return {
         name,
         ok: false,
         installed: true,
         version: probe.version,
         installCommand: upgrade,
-        detail: `${probe.version ?? 'unknown'}${checked.note ? `, ${checked.note}` : ''} (install: ${formatInstall(upgrade)})`,
+        ...(manual ? { manualInstruction: manual } : {}),
+        detail: `${probe.version ?? 'unknown'}${checked.note ? `, ${checked.note}` : ''} (${upgrade ? `install: ${formatInstall(upgrade)}` : `run: ${manual}`})`,
       };
     }
     return {
@@ -337,7 +373,9 @@ function detectAll(
   let nodeManual: string | undefined;
   if (!nodeOk) {
     if (!nodeProbe.installed) {
-      nodeInstall = { command: 'brew', args: ['install', 'node'] };
+      if (isMac) nodeInstall = { command: 'brew', args: ['install', 'node'] };
+      else
+        nodeManual = `install Node ${requiredNode} (from .nvmrc) with your Node version manager or your system's package manager`;
     } else {
       const nodePath =
         options.nodeBinaryPath !== undefined
@@ -373,7 +411,7 @@ function detectAll(
       ? `${nodeProbe.version} (meets .nvmrc ${requiredNode})`
       : nodeProbe.installed
         ? `${nodeProbe.version ?? 'unknown'}, requires >= ${requiredNode} from .nvmrc (${nodeInstall ? `install: ${formatInstall(nodeInstall)}` : `run: ${nodeManual}`})`
-        : `missing, requires >= ${requiredNode} from .nvmrc (install: ${formatInstall(nodeInstall)})`,
+        : `missing, requires >= ${requiredNode} from .nvmrc (${nodeInstall ? `install: ${formatInstall(nodeInstall)}` : `run: ${nodeManual}`})`,
   };
   // Disable Corepack network downloads and pnpm auto-download so probing stays read-only.
   const userHome = context.env.HOME || homedir();
@@ -419,16 +457,18 @@ function detectAll(
   }
 
   const facts: PrerequisitesFacts = {
-    macos,
+    system,
     brew: brewProbe,
     tools: { git, node, pnpm, python3, gh },
     ghAuth,
   };
   const lines = [
-    macos.ok
-      ? `macOS: ${macos.version ?? 'detected'}`
-      : `macOS: unsupported platform ${macos.platform}`,
-    `homebrew: ${brewProbe.installed ? (brewProbe.version ?? 'installed') : 'not installed'}`,
+    systemLine(system),
+    ...(isMac
+      ? [
+          `homebrew: ${brewProbe.installed ? (brewProbe.version ?? 'installed') : 'not installed'}`,
+        ]
+      : []),
     `git: ${git.detail}`,
     `node: ${node.detail}`,
     `pnpm: ${pnpm.detail}`,
@@ -439,13 +479,41 @@ function detectAll(
   return { facts, lines };
 }
 
+function systemLine(system: PrerequisitesFacts['system']): string {
+  if (system.name === 'macOS') return `macOS: ${system.version ?? 'detected'}`;
+  if (system.name === 'Linux')
+    return system.ok
+      ? `Linux: systemd ${system.version} (the jobs run as its user units)`
+      : "Linux: systemd's user manager does not answer (systemctl --user)";
+  return `system: unsupported platform ${system.platform} (the factory runs on macOS, or Linux with systemd)`;
+}
+
+/** What to do about the system, when it is not one the factory runs on. */
+function systemFix(system: PrerequisitesFacts['system']): {
+  summary: string;
+  instructions: string[];
+} {
+  if (system.name === 'Linux')
+    return {
+      summary: "systemd's user manager is required: it runs the jobs",
+      instructions: [
+        'Run setup in a login session of the user the factory runs as, where systemctl --user answers.',
+        'Keep the jobs running after that user logs out with: loginctl enable-linger',
+      ],
+    };
+  return {
+    summary: `macOS, or Linux with systemd, is required (found ${system.platform})`,
+    instructions: ['Run Crewmill setup on macOS, or on Linux with systemd.'],
+  };
+}
+
 export function createPrerequisitesStep(
   options: PrerequisitesStepOptions = {},
 ): SetupStep<PrerequisitesFacts> {
   const requiredScopes = options.requiredScopes ?? REQUIRED_GH_SCOPES;
   return {
     id: 'prerequisites',
-    title: 'macOS, Git, Node, pnpm, Python 3 and the GitHub CLI',
+    title: 'the system, Git, Node, pnpm, Python 3 and the GitHub CLI',
 
     async detect(context) {
       return detectAll(context, options);
@@ -454,19 +522,14 @@ export function createPrerequisitesStep(
     questions: () => [],
 
     plan(detected) {
-      const { macos, brew, tools, ghAuth } = detected.facts;
+      const { system, brew, tools, ghAuth } = detected.facts;
+      const isMac = system.name === 'macOS';
       const changes: Change[] = [];
-      if (!macos.ok) {
-        changes.push({
-          kind: 'manual',
-          summary: `macOS is required (found ${macos.platform})`,
-          instructions: ['Run Crewmill setup on macOS.'],
-        });
-      }
+      if (!system.ok) changes.push({ kind: 'manual', ...systemFix(system) });
       const list = [tools.git, tools.node, tools.pnpm, tools.python3, tools.gh];
       for (const tool of list) {
         if (tool.ok) continue;
-        if (tool.installCommand && macos.ok && brew.installed) {
+        if (tool.installCommand && isMac && brew.installed) {
           changes.push({
             kind: 'command',
             summary: tool.installed
@@ -494,7 +557,7 @@ export function createPrerequisitesStep(
               ? `upgrade ${tool.name}`
               : `install ${tool.name}`,
             instructions: [
-              ...(macos.ok
+              ...(isMac
                 ? ['Install Homebrew from https://brew.sh, then run:']
                 : []),
               `Run: ${formatInstall(tool.installCommand)}`,
@@ -526,16 +589,20 @@ export function createPrerequisitesStep(
 
     async verify(context) {
       const { facts } = detectAll(context, options);
+      const { system } = facts;
       const checks: Check[] = [
         {
-          name: 'macOS',
-          ok: facts.macos.ok,
-          lines: [
-            facts.macos.ok
-              ? `macOS: ${facts.macos.version ?? 'detected'}`
-              : `macOS: unsupported platform ${facts.macos.platform}`,
-          ],
-          ...(facts.macos.ok ? {} : { fix: 'Run Crewmill on macOS.' }),
+          name: system.name ?? 'system',
+          ok: system.ok,
+          lines: [systemLine(system)],
+          ...(system.ok
+            ? {}
+            : {
+                fix:
+                  system.name === 'Linux'
+                    ? 'run setup where systemctl --user answers, and keep the jobs running with loginctl enable-linger'
+                    : 'Run Crewmill on macOS, or on Linux with systemd.',
+              }),
         },
       ];
       for (const tool of [

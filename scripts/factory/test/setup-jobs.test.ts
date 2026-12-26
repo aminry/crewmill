@@ -14,6 +14,7 @@ import {
   type LegacyInstallation,
 } from '../legacy-installation.ts';
 import { realRunner, type RunResult, type Runner } from '../runner.ts';
+import { renderUnit } from '../platform/systemd.ts';
 import { launchdPlistPath } from '../setup/changes.ts';
 import {
   runDoctorSteps,
@@ -173,6 +174,8 @@ function mockWorld(
       env: {
         HOME: userHome,
         FACTORY_HOME: home,
+        // These tests model a Mac's launchd, on any host.
+        FACTORY_SCHEDULER: 'launchd',
         ...options.env,
       },
       run,
@@ -601,7 +604,7 @@ describe('jobs already installed are left alone and task runner stays dry', () =
     expectPlanSchema(plan);
     const { approval } = plan.steps[0];
     expect(approval).toMatchObject({
-      reason: 'installs or switches launchd jobs',
+      reason: "installs or switches the installation's jobs",
       required: true,
     });
     expect(await runSetup(w.deps, setupOptions({ yes: true, answers }))).toBe(
@@ -970,6 +973,7 @@ esac`,
       HOME: userHome,
       FACTORY_HOME: home,
       FACTORY_PRODUCT_DIR: product,
+      FACTORY_SCHEDULER: 'launchd',
       PATH: `${bin}:${process.env.PATH ?? ''}`,
     };
     const out: string[] = [];
@@ -1361,7 +1365,11 @@ describe('jobs validation and crewmill doctor', () => {
       home: legacyHome,
       userHome,
       uid: 501,
-      env: { HOME: userHome, FACTORY_HOME: legacyHome },
+      env: {
+        HOME: userHome,
+        FACTORY_HOME: legacyHome,
+        FACTORY_SCHEDULER: 'launchd',
+      },
       run: () => fail,
       io: {
         out: (line) => out.push(line),
@@ -1390,5 +1398,86 @@ describe('jobs validation and crewmill doctor', () => {
       `plist: ${launchdPlistPath(userHome, 'io.example.old.watch')}`,
     );
     expect(preview).toContain('label: io.example.old.recycle');
+  });
+});
+
+describe('jobs on Linux', () => {
+  test('reads the jobs from systemd user units, previews unit files, and says how to load one', async () => {
+    const root = testTempDir('setup-jobs-systemd-');
+    const home = join(root, 'factory-home');
+    const userHome = join(root, 'user-home');
+    mkdirSync(join(home, 'app', '.git'), { recursive: true });
+    const units = join(userHome, '.config', 'systemd', 'user');
+    mkdirSync(units, { recursive: true });
+    const label = (name: string) => `io.github.crewmill.${name}`;
+    for (const [name, env] of [
+      ['collect', []],
+      ['recycle', [['FACTORY_RECYCLE', 'dry']]],
+      ['watch', []],
+    ] as const)
+      writeFileSync(
+        join(units, `${label(name)}.service`),
+        renderUnit(
+          {
+            label: label(name),
+            command: ['/bin/bash', `${home}/app/scripts/factory/tick.sh`],
+            schedule: { every: 120 },
+            env,
+            log: `${home}/${name}.log`,
+          },
+          join(root, `${name}.exit`),
+        ),
+      );
+    const loaded = new Set([label('collect'), label('recycle')]);
+    const ran: string[] = [];
+    const run: Runner = (command, args) => {
+      ran.push(command);
+      if (command !== 'systemctl' || args[1] !== 'show') return fail;
+      const unit = (args[2] ?? '').replace(/\.service$/, '');
+      return {
+        ...ok,
+        stdout: loaded.has(unit)
+          ? 'LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=7\nNRestarts=0\nExecMainCode=0\nExecMainStatus=0\nExecMainStartTimestampMonotonic=3\n'
+          : `LoadState=${existsSync(join(units, `${unit}.service`)) ? 'loaded' : 'not-found'}\nActiveState=inactive\nSubState=dead\n`,
+      };
+    };
+    const context = {
+      home,
+      userHome,
+      uid: 1000,
+      env: { HOME: userHome, FACTORY_HOME: home, FACTORY_SCHEDULER: 'systemd' },
+      run,
+      perform: async () => {
+        throw new Error('read-only');
+      },
+    };
+    const step = createJobsStep({ scriptsDir: SCRIPTS_DIR });
+    const detected = await step.detect(context);
+    expect(detected.lines).toEqual(
+      expect.arrayContaining([
+        `scheduler: systemd (${units})`,
+        `collect (${label('collect')}): loaded`,
+        `recycle (${label('recycle')}): loaded (FACTORY_RECYCLE=dry)`,
+        `watch (${label('watch')}): unit file present, not loaded`,
+        `sweep (${label('sweep')}): not installed`,
+      ]),
+    );
+    expect(new Set(ran)).toEqual(new Set(['systemctl']));
+    const plan = step.plan(detected, { jobs: [] });
+    expect(plan.map((change) => change.summary)).toContain(
+      `install scratch sweep job (${label('sweep')})`,
+    );
+    expect(
+      plan.flatMap((change) =>
+        'detail' in change ? (change.detail ?? []) : [],
+      ),
+    ).toContain(`unit file: ${join(units, `${label('sweep')}.service`)}`);
+    const watch = (await step.verify(context)).find(
+      (check) => check.name === 'watch',
+    );
+    expect(watch).toMatchObject({
+      ok: false,
+      fix: `load ${label('watch')} with systemctl --user enable --now ${label('watch')}.service (or run ${join(SCRIPTS_DIR, 'watch/install.sh')})`,
+    });
   });
 });

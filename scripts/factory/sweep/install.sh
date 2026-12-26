@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The scratch sweep launchd job (scripts/factory/sweep.ts), separate from
+# The scratch sweep job (scripts/factory/sweep.ts), separate from
 # install.sh. It deletes agent scratch folders in /private/tmp that nothing
 # uses, once a day.
 #
@@ -17,9 +17,7 @@ require_own_home "$factory_scripts"
 load_factory_project "$factory_scripts"
 home=${FACTORY_HOME:-$HOME/$project_home}
 app="$home/app"
-agents="$HOME/Library/LaunchAgents"
 label="${project_jobs}sweep"
-plist="$agents/$label.plist"
 mode=${1:-off}
 [[ $mode == --uninstall ]] && mode=off
 [[ $mode =~ ^(off|dry|on)$ ]] || {
@@ -27,9 +25,8 @@ mode=${1:-off}
   exit 2
 }
 
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 if [[ $mode == off ]]; then
-  rm -f "$plist"
+  factory_job "$factory_scripts" remove "$label"
   echo "the scratch sweep is off: $label removed"
   exit 0
 fi
@@ -48,28 +45,8 @@ for tool in node "${runtime_commands[@]}" git lsof; do
   }
   path="$(dirname "$found"):$path"
 done
-mkdir -p "$agents"
-cat >"$plist" <<EOT
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$app/scripts/factory/sweep/tick.sh</string></array>
-  <key>StartInterval</key><integer>3600</integer>
-  <key>RunAtLoad</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
-    <key>FACTORY_PRODUCT_DIR</key><string>$home/product</string>
-    <key>FACTORY_SWEEP</key><string>$mode</string>
-  </dict>
-  <key>StandardOutPath</key><string>$home/scratch-sweep.log</string>
-  <key>StandardErrorPath</key><string>$home/scratch-sweep.log</string>
-</dict>
-</plist>
-EOT
-launchctl bootstrap "gui/$(id -u)" "$plist"
+factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/scratch-sweep.log" \
+  --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
+  --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_SWEEP=$mode" \
+  -- /bin/bash "$app/scripts/factory/sweep/tick.sh"
 echo "the scratch sweep: $mode ($label, log $home/scratch-sweep.log)"

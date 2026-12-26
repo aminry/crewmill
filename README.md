@@ -28,7 +28,7 @@
 
 ## What it is
 
-Crewmill is a software factory you run on a Mac against your own repository: a crew of AI agents that build, review and land changes the way a good engineering team does.
+Crewmill is a software factory you run on a Mac or a Linux machine against your own repository: a crew of AI agents that build, review and land changes the way a good engineering team does.
 You describe how your project wants to be run in one file, `.factory/project.yml`.
 The factory then picks up the repository's issues, gives each one to a fresh agent session, has the pull request reviewed by the gates your policy requires, lands it through a merge queue, and watches the base branch afterwards.
 
@@ -69,7 +69,7 @@ Read [How the factory works](docs/concepts/overview.md) for the full picture.
 
 ## Quick start
 
-On macOS with Git, Node and pnpm at the pinned versions, [Paseo](https://github.com/getpaseo/paseo) with a Claude or Codex account, and admin access to your repository:
+On macOS, or Linux with systemd, with Git, Node and pnpm at the pinned versions, [Paseo](https://github.com/getpaseo/paseo) with a Claude or Codex account, and admin access to your repository:
 
 ```sh
 git clone https://github.com/aminry/crewmill.git

@@ -352,7 +352,7 @@ test('a named installation and the default one install side by side and share no
     },
   );
   expect(offboarded.status, offboarded.stderr).toBe(0);
-  expect(offboarded.stdout).toContain('removed the launchd agents');
+  expect(offboarded.stdout).toContain('removed the jobs and the wrappers');
   expect(offboarded.stdout).not.toContain('stay reserved');
   expect(readInstallations(home).installations.map((e) => e.name)).toEqual([
     'demo',

@@ -1,21 +1,23 @@
-// Watch loaded factory LaunchAgents on the factory Mac. Scheduled jobs can
-// exit successfully without writing a log (for example, a sweep with no work).
-// A new run with a clean previous exit is progress as much as new log output.
+// Watch the installation's loaded jobs, through the scheduler that runs them
+// (platform/scheduler.ts: launchd on macOS, systemd user units on Linux).
+// Scheduled jobs can exit successfully without writing a log (for example, a
+// sweep with no work). A new run with a clean previous exit is progress as
+// much as new log output.
 import { escapeRegExp, FACTORY_JOB_PREFIX } from './project.ts';
 import {
   chmodSync,
   readFileSync,
-  readdirSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import type { JobState, Scheduler } from './platform/index.ts';
 import type { Runner } from './runner.ts';
 
 const FACTORY_JOB = new RegExp(
-  String.raw`^(${escapeRegExp(FACTORY_JOB_PREFIX)}[a-z0-9-]{1,60})\.plist$`,
+  String.raw`^${escapeRegExp(FACTORY_JOB_PREFIX)}[a-z0-9-]{1,60}$`,
 );
 const WATCH = `${FACTORY_JOB_PREFIX}watch`;
 const MINUTE = 60_000;
@@ -32,10 +34,10 @@ interface Progress {
 }
 
 export interface JobDeps {
+  /** Runs `ps` for a live pass's age. */
   run: Runner;
   now: Date;
-  uid: number;
-  agents: string;
+  scheduler: Scheduler;
   root: string;
   /** The collector watches the watch job, using its own state. */
   scope: 'watch' | 'other' | 'all';
@@ -80,18 +82,6 @@ function elapsedMs(run: Runner, pid: string): number | undefined {
   return Number.isSafeInteger(elapsed) ? elapsed : undefined;
 }
 
-function intervalSeconds(run: Runner, plist: string): number {
-  const interval = run(
-    '/usr/bin/plutil',
-    ['-extract', 'StartInterval', 'raw', plist],
-    {
-      timeoutMs: 2000,
-    },
-  );
-  const seconds = Number(interval.stdout.trim());
-  return interval.code === 0 && Number.isFinite(seconds) ? seconds : 0;
-}
-
 function liveRunCeilingMs(label: string, seconds: number): number {
   return Math.max(
     seconds * 3 * 1000,
@@ -101,9 +91,9 @@ function liveRunCeilingMs(label: string, seconds: number): number {
   );
 }
 
-function exitStatus(stdout: string) {
-  const exit = Number(/^\tlast exit code = (-?\d+)$/m.exec(stdout)?.[1]);
-  const signal = /^\tlast terminating signal = \S/m.test(stdout);
+function exitStatus(state: JobState) {
+  const exit = state.lastExit ?? NaN;
+  const signal = state.signal;
   return {
     exit,
     signal,
@@ -172,14 +162,14 @@ function writeRestartHold(file: string, record: RestartHold): boolean {
 function isFirstTickHeld(
   root: string,
   nowMs: number,
-  stdout: string,
+  state: JobState,
   holdMin: number,
   pid: string | undefined,
   getElapsed: () => number | undefined,
   options: RestartHoldOptions = {},
 ): boolean {
   if (!(holdMin > 0)) return false;
-  const runs = Number(/^\truns = (\d+)$/m.exec(stdout)?.[1]);
+  const runs = state.runs ?? NaN;
   if (!Number.isSafeInteger(runs) || runs < 0) return false;
   const kind = options.kind ?? 'collect';
   const persist = options.persist ?? true;
@@ -238,26 +228,21 @@ function isFirstTickHeld(
   return false;
 }
 
-/** Whether a specific launchd job is within its post-restart grace hold. */
+/** Whether a specific job is within its post-restart grace hold. */
 export function jobRestartHeld(
-  deps: Pick<JobDeps, 'run' | 'uid' | 'root' | 'now'>,
+  deps: Pick<JobDeps, 'run' | 'scheduler' | 'root' | 'now'>,
   label: string,
   holdMin: number,
   options: RestartHoldOptions = {},
 ): boolean {
   if (!(holdMin > 0)) return false;
-  const status = deps.run('launchctl', ['print', `gui/${deps.uid}/${label}`], {
-    timeoutMs: 2000,
-  });
-  if (status.code !== 0 || exitStatus(status.stdout).failedExit) return false;
-  const running = /^\tstate = running$/m.test(status.stdout);
-  const pid = running
-    ? /^\tpid = ([1-9]\d*)$/m.exec(status.stdout)?.[1]
-    : undefined;
+  const read = deps.scheduler.read(label);
+  if (!read.ok || exitStatus(read.state).failedExit) return false;
+  const pid = read.state.running ? read.state.pid : undefined;
   return isFirstTickHeld(
     deps.root,
     deps.now.getTime(),
-    status.stdout,
+    read.state,
     holdMin,
     pid,
     () => (pid ? elapsedMs(deps.run, pid) : undefined),
@@ -269,7 +254,7 @@ export function jobRestartHeld(
  * ordinary ceiling defers collector-stale up to that ceiling, and the first tick
  * after a launchd start holds collector-stale for `restartHoldMin` minutes. */
 export function collectTickCeilingMs(
-  deps: Pick<JobDeps, 'run' | 'uid' | 'agents'> &
+  deps: Pick<JobDeps, 'run' | 'scheduler'> &
     Partial<Pick<JobDeps, 'root' | 'now'>>,
   prefix: string | undefined,
   restartHoldMin = 0,
@@ -277,15 +262,10 @@ export function collectTickCeilingMs(
 ): number | undefined {
   if (!prefix) return undefined;
   const label = `${prefix}collect`;
-  const status = deps.run('launchctl', ['print', `gui/${deps.uid}/${label}`], {
-    timeoutMs: 2000,
-  });
-  if (status.code !== 0 || exitStatus(status.stdout).failedExit)
-    return undefined;
-  const running = /^\tstate = running$/m.test(status.stdout);
-  const pid = running
-    ? /^\tpid = ([1-9]\d*)$/m.exec(status.stdout)?.[1]
-    : undefined;
+  const read = deps.scheduler.read(label);
+  if (!read.ok || exitStatus(read.state).failedExit) return undefined;
+  const running = read.state.running;
+  const pid = running ? read.state.pid : undefined;
   let cachedElapsed: number | undefined | null = null;
   const getElapsed = () => {
     if (cachedElapsed === null)
@@ -299,7 +279,7 @@ export function collectTickCeilingMs(
     isFirstTickHeld(
       deps.root,
       deps.now.getTime(),
-      status.stdout,
+      read.state,
       restartHoldMin,
       pid,
       getElapsed,
@@ -308,10 +288,7 @@ export function collectTickCeilingMs(
   )
     return Infinity;
   if (!running || !pid) return undefined;
-  const seconds = intervalSeconds(
-    deps.run,
-    join(deps.agents, `${label}.plist`),
-  );
+  const seconds = deps.scheduler.interval(label);
   if (!(seconds > 0)) return undefined;
   const elapsed = getElapsed();
   const ceiling = liveRunCeilingMs(label, seconds);
@@ -324,41 +301,29 @@ export function jobLines(deps: JobDeps): string[] {
   const progress: Record<string, Progress> = {};
   const lines: string[] = [];
   const now = deps.now.getTime();
-  let plists: string[];
-  try {
-    plists = readdirSync(deps.agents);
-  } catch {
-    return lines;
-  }
-  for (const plist of plists) {
-    const label = FACTORY_JOB.exec(plist)?.[1];
+  for (const label of deps.scheduler.labels()) {
     if (
-      !label ||
+      !FACTORY_JOB.test(label) ||
       (deps.scope !== 'all' && (label === WATCH) !== (deps.scope === 'watch'))
     )
       continue;
-    const status = deps.run(
-      'launchctl',
-      ['print', `gui/${deps.uid}/${label}`],
-      { timeoutMs: 2000 },
-    );
-    if (status.code !== 0) {
+    const read = deps.scheduler.read(label);
+    if (!read.ok) {
       // An uninstalled/disabled job is not evidence of failure. Keep progress
       // through an unreadable sample so intermittent reads do not reset age.
       if (before[label]) progress[label] = before[label];
       continue;
     }
-    const runs = Number(/^\truns = (\d+)$/m.exec(status.stdout)?.[1]);
+    const runs = read.state.runs ?? NaN;
     if (!Number.isSafeInteger(runs)) continue;
-    const { exit, signal, failedExit } = exitStatus(status.stdout);
+    const { exit, signal, failedExit } = exitStatus(read.state);
     const prior = before[label];
     const subject = `job:${label}`;
     const exitLine = `INCIDENT job-failing ${subject} exit ${signal ? 'signal' : exit}`;
-    const properties = /^\tproperties = (.+)$/m.exec(status.stdout)?.[1];
-    const running = /^\tstate = running$/m.test(status.stdout);
-    const pid = /^\tpid = ([1-9]\d*)$/m.exec(status.stdout)?.[1];
-    if (properties?.split(' | ').includes('keepalive')) {
-      // launchd reports only the latest exit alongside the replacement PID.
+    const running = read.state.running;
+    const pid = read.state.pid;
+    if (read.state.keepAlive) {
+      // The scheduler reports only the latest exit alongside the replacement PID.
       // A clean exit (including a planned release change) is not a crash.
       // A run-count jump can include both, so record only the exit we saw.
       const recentSample =
@@ -394,7 +359,7 @@ export function jobLines(deps: JobDeps): string[] {
       lines.push(exitLine);
       continue;
     }
-    const seconds = intervalSeconds(deps.run, join(deps.agents, plist));
+    const seconds = deps.scheduler.interval(label);
     const staleMin =
       seconds > 0
         ? Math.max(DEFAULT_STALE_MIN, (seconds * 3) / 60)
@@ -420,7 +385,7 @@ export function jobLines(deps: JobDeps): string[] {
     }
     // Long-lived services need no periodic output while running.
     if (!(seconds > 0) && running) continue;
-    const log = /^\tstdout path = (.+\.log)$/m.exec(status.stdout)?.[1];
+    const log = read.state.log?.endsWith('.log') ? read.state.log : undefined;
     const updated = log?.startsWith(`${deps.root}/`) ? mtime(log) : 0;
     const age = Math.floor(
       (now - Math.max(at, updated <= now ? updated : 0)) / MINUTE,
