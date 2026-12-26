@@ -63,22 +63,42 @@ export default {
       commandRole(role) === 'lead' &&
       /^OWNER:\s*\S/.test(message)
     ) {
-      const { randomUUID } = await import('node:crypto');
-      const { run } = await import('../task-main.ts');
-      return run(
-        [
-          'decision',
-          'owner-msg-' + randomUUID(),
-          '--for',
-          'owner',
-          '--question',
-          message,
-          '--summary',
-          'Reply to the message sent to the lead.',
-        ],
-        { paths, env: process.env, out: console.log, err: console.error },
-      );
+      await recordOwnerMessage(paths, message, process.env, console.error);
     }
     return sent.code;
   },
 } satisfies Command;
+
+export async function recordOwnerMessage(
+  paths: import('../log.ts').Paths,
+  message: string,
+  env: NodeJS.ProcessEnv,
+  warn: (line: string) => void,
+) {
+  const { callerSessionId } = await import('../runtime/index.ts');
+  if (!env.FACTORY_AGENT_ROLE || !callerSessionId(env)) return;
+  try {
+    const { MAX_TEXT } = await import('../schema.ts');
+    const { randomUUID } = await import('node:crypto');
+    const { run } = await import('../task-main.ts');
+    const code = run(
+      [
+        'decision',
+        'owner-msg-' + randomUUID(),
+        '--for',
+        'owner',
+        '--question',
+        message.slice(0, MAX_TEXT),
+        '--summary',
+        'Reply to the message sent to the lead.',
+      ],
+      { paths, env, out: console.log, err: () => {} },
+    );
+    if (code === 0) return;
+  } catch {
+    // Delivery already succeeded. A retry would send a second copy.
+  }
+  warn(
+    'Message delivered to the lead, but recording the owner question failed.',
+  );
+}

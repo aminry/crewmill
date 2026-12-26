@@ -1297,3 +1297,64 @@ describe('the read-only phases and the change guards', () => {
     );
   });
 });
+
+test('doctor only reconciles provider requests on a write-enabled probe', async () => {
+  const { runDoctorSteps } = await import('../setup/engine.ts');
+  const { current } = await import('../state.ts');
+  const { factoryPaths } = await import('../log.ts');
+  const { ownerInbox } = await import('../inbox.ts');
+  const cli = {
+    cli: 'codex',
+    installed: true,
+    loggedIn: false,
+    detail: 'not logged in (run `codex login`)',
+  };
+  const h = harness([
+    {
+      ...labelStep({ label: true }),
+      id: 'runtime',
+      detect: async () => ({
+        facts: { clis: [cli] },
+        lines: ['probe completed'],
+      }),
+    },
+  ]);
+  h.deps.inbox = true;
+  const paths = factoryPaths(h.deps.env);
+  const list = () => ownerInbox(current(paths));
+  expect(await runDoctorSteps(h.deps)).toBe(0);
+  expect(existsSync(paths.log)).toBe(false);
+  expect(await runDoctorSteps(h.deps, { fix: true })).toBe(0);
+  expect(list()).toMatchObject([{ kind: 'signin' }]);
+  cli.installed = false;
+  expect(await runDoctorSteps(h.deps, { fix: true })).toBe(0);
+  expect(list()).toEqual([]);
+  h.deps.env.FACTORY_HOME = paths.log;
+  cli.installed = true;
+  expect(await runDoctorSteps(h.deps, { fix: true })).toBe(0);
+  expect(h.err.join()).toContain('owner inbox');
+  expect(h.out.join()).toContain('probe completed');
+});
+
+test('only lead requests approval and inbox faults preserve verified setup', async () => {
+  const { current } = await import('../state.ts');
+  const { factoryPaths } = await import('../log.ts');
+  const { ownerInbox } = await import('../inbox.ts');
+  const home = testTempDir('setup-inbox-');
+  const path = join(home, 'settings');
+  const step = { ...fileStep(path, 'done'), approval: 'Approval required' };
+  const h = harness([step], { home });
+  h.deps.inbox = true;
+  h.deps.caller = { kind: 'session' };
+  const paths = factoryPaths(h.deps.env);
+  expect(await runSetup(h.deps, options({ yes: true }))).toBe(2);
+  expect(ownerInbox(current(paths))).toEqual([]);
+  h.deps.caller = { kind: 'lead', session: 'lead' };
+  expect(await runSetup(h.deps, options({ yes: true }))).toBe(2);
+  expect(ownerInbox(current(paths))).toMatchObject([{ kind: 'setup' }]);
+  h.deps.caller = { kind: 'owner' };
+  h.deps.env.FACTORY_HOME = path;
+  expect(await runSetup(h.deps, options({ yes: true }))).toBe(0);
+  expect(h.err.join()).toContain('owner inbox');
+  expect(loadSetupState(home).completed).toContain('files');
+});

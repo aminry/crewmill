@@ -6,7 +6,7 @@ export default {
     'crewmill inbox [answer <slug> <answer> [<other text>]]  list open owner questions or record a shell answer',
   ],
   async run(rest) {
-    const paths = await commandPaths();
+    const paths = await commandPaths(rest.length > 0);
     const { current } = await import('../state.ts');
     const { ownerInbox } = await import('../inbox.ts');
     const { PRODUCT_REPO } = await import('../project.ts');

@@ -1023,14 +1023,13 @@ async function setupRun(
             blocks: [step.id],
             preview: [
               approval.reason,
-              ...changes.map((change) =>
-                printable(previewChange(change, deps.userHome).heading),
-              ),
+              ...changes.map((change) => printable(change.summary)),
             ],
             command: 'crewmill setup --only ' + step.id,
           }
         : null;
-    if (request && approval?.required) await publish(deps, request, false);
+    if (request && deps.caller.kind === 'lead' && approval?.required)
+      await publish(deps, request, false);
     if (options.dryRun) continue;
     const signed = passkey ? holdsSignedPlan(step, changes, passkey) : false;
     if (signed) usedApprovals.add(step.id);
@@ -1155,16 +1154,26 @@ async function publish(
   request: Parameters<typeof import('../inbox.ts').publishOwnerItem>[1],
   complete: boolean,
 ) {
-  const { factoryPaths } = await import('../log.ts');
-  const { publishOwnerItem } = await import('../inbox.ts');
-  publishOwnerItem(
-    factoryPaths({
-      ...deps.env,
-      FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
-    }),
-    request,
-    complete,
-  );
+  try {
+    const { MAX_TEXT, secretIn } = await import('../schema.ts');
+    const { factoryPaths } = await import('../log.ts');
+    const { publishOwnerItem } = await import('../inbox.ts');
+    publishOwnerItem(
+      factoryPaths({
+        ...deps.env,
+        FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+      }),
+      {
+        ...request,
+        preview: request.preview.map((line) =>
+          secretIn(line) ? '[redacted]' : line.slice(0, MAX_TEXT),
+        ),
+      },
+      complete,
+    );
+  } catch {
+    deps.io.err('Warning: could not update the owner inbox for ' + request.key);
+  }
 }
 
 /** Read non-secret stored answers for `crewmill doctor` without importing log.ts. */
@@ -1209,40 +1218,42 @@ export async function runDoctorSteps(
     io.out(`${step.id}: ${step.title}`);
     // Detect and verify each run even when the other throws, so one broken
     // read hides no other finding.
+    let runtimeFacts: unknown;
     const checks: Check[] = [];
     try {
       const detected = await step.detect(
         readContext(deps, `${step.id} detect`, storedAnswers, true),
       );
-      if (deps.inbox && deps.home && !dryRun && step.id === 'runtime') {
-        const facts =
-          detected.facts as import('./steps/runtime.ts').RuntimeFacts;
-        for (const cli of facts.clis) {
-          if (
-            !cli.installed ||
-            (!cli.loggedIn && !cli.detail.startsWith('not logged in'))
-          )
-            continue;
-          await publish(
-            deps,
-            {
-              kind: 'signin',
-              key: cli.cli,
-              question: 'Sign in to ' + cli.cli + '?',
-              preview: [cli.detail],
-              blocks: [cli.cli],
-              command:
-                (cli.detail.match(/`([^`]+)`/)?.[1] ?? cli.cli) +
-                ' && crewmill doctor',
-            },
-            cli.loggedIn,
-          );
-        }
-      }
+      if (step.id === 'runtime') runtimeFacts = detected.facts;
       io.out('  detected:');
       for (const line of indent(detectionLines(detected), '    ')) io.out(line);
     } catch (error) {
       checks.push(thrown(`${step.id} detect`, error));
+    }
+    if (fix && deps.inbox && deps.home && !dryRun && step.id === 'runtime') {
+      const facts = runtimeFacts as import('./steps/runtime.ts').RuntimeFacts;
+      for (const cli of facts?.clis ?? []) {
+        if (
+          cli.installed &&
+          !cli.loggedIn &&
+          !cli.detail.startsWith('not logged in')
+        )
+          continue;
+        await publish(
+          deps,
+          {
+            kind: 'signin',
+            key: cli.cli,
+            question: 'Sign in to ' + cli.cli + '?',
+            preview: [cli.detail],
+            blocks: [cli.cli],
+            command:
+              (cli.detail.match(/`([^`]+)`/)?.[1] ?? cli.cli) +
+              ' && crewmill doctor --fix',
+          },
+          !cli.installed || cli.loggedIn,
+        );
+      }
     }
     try {
       checks.push(

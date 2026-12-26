@@ -2,7 +2,7 @@ import { publishOwnerItem, ownerInbox } from '../inbox.ts';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Runner } from '../runner.ts';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 import { factoryPaths } from '../log.ts';
 import { current, record, writeSnapshot } from '../state.ts';
 import { slotIssues } from '../task-runner.ts';
@@ -850,4 +850,183 @@ test('resolve accepts --answer other --text on choice asks and refuses invalid o
   task.out.length = 0;
   expect(task('show', 'ask:pkg-split')).toBe(0);
   expect(task.out.join('\n')).toContain('Keep separate until Wave 3 lands');
+});
+
+describe('owner inbox boundaries', () => {
+  test.each([
+    { PASEO_AGENT_ID: 'a' },
+    { CREWMILL_SESSION_ID: 'b' },
+    { FACTORY_AGENT_ROLE: 'lead' },
+  ])('refuses session %j', (env) => {
+    const { paths } = setup();
+    const errors: string[] = [];
+    expect(
+      run(['resolve', 'example', '--answer', 'yes'], {
+        paths,
+        env,
+        ownerShell: true,
+        out: () => {},
+        err: (line) => errors.push(line),
+      }),
+    ).toBe(2);
+    expect(errors.join()).toContain('owner shell');
+  });
+  test('shell cannot create questions', () => {
+    const { paths } = setup();
+    expect(
+      run(['decision', 'example'], {
+        paths,
+        env: {},
+        ownerShell: true,
+        out: () => {},
+        err: () => {},
+      }),
+    ).toBe(2);
+  });
+  test.each(['lead', 'rm', 'owner'])(
+    'refuses protected %s questions',
+    (audience) => {
+      const { paths, task } = setup('lead');
+      expect(
+        task(
+          'decision',
+          'guarded',
+          '--question',
+          'Apply?',
+          '--for',
+          audience,
+          '--summary',
+          'Check the change.',
+          ...(audience === 'owner' ? ['--approval', 'production'] : []),
+        ),
+        task.err.join(),
+      ).toBe(0);
+      if (audience === 'owner')
+        expect(ownerInbox(current(paths))[0]?.command).toContain('send lead');
+      expect(
+        run(['resolve', 'guarded', '--answer', 'yes'], {
+          paths,
+          env: {},
+          ownerShell: true,
+          out: () => {},
+          err: () => {},
+        }),
+      ).toBe(1);
+      expect(current(paths).asks_open).toContain('ask:guarded');
+    },
+  );
+  test.each(['lead:12345678', 'collector:backlog'])(
+    'rejects forged inbox writes from %s',
+    async (by) => {
+      const { eventProblem } = await import('../schema.ts');
+      const { applyEvent, emptyState } = await import('../fold.ts');
+      for (const subject of ['ref:inbox-fake', 'ref:main']) {
+        const event = {
+          by,
+          subject,
+          op: 'note' as const,
+          v: 1,
+          ts: '2026-12-01T14:00:00Z',
+          fields: { inbox: null },
+        };
+        expect(eventProblem(event)).toContain('collector:inbox');
+        const state = emptyState();
+        expect(applyEvent(state, event)).toHaveLength(1);
+        expect(state.subjects).toEqual({});
+      }
+    },
+  );
+  test('delivered owner messages tolerate missing identity and recording failure', async () => {
+    const { recordOwnerMessage } = await import('../commands/send.ts');
+    const { paths } = setup();
+    const warnings: string[] = [];
+    const warn = (line: string) => warnings.push(line);
+    await recordOwnerMessage(paths, 'OWNER: hello', {}, warn);
+    expect(ownerInbox(current(paths))).toEqual([]);
+    const env = {
+      FACTORY_AGENT_ROLE: 'lead',
+      PASEO_AGENT_ID: 'b1b75648-9528-445d-b6e5-d61790acb7e6',
+    };
+    await recordOwnerMessage(paths, 'OWNER: ' + 'a'.repeat(600), env, warn);
+    expect(ownerInbox(current(paths))[0]?.question).toHaveLength(500);
+    await recordOwnerMessage(
+      paths,
+      'OWNER: test',
+      { ...env, FACTORY_AGENT_ROLE: 'unknown!' },
+      warn,
+    );
+    expect(warnings).toHaveLength(1);
+  });
+});
+
+test('inbox command refuses operational requests and forwards choice details', async () => {
+  const { default: inbox } = await import('../commands/inbox.ts');
+  const { paths, task } = setup('lead');
+  vi.stubEnv('FACTORY_HOME', paths.root);
+  for (const name of [
+    'PASEO_AGENT_ID',
+    'CREWMILL_SESSION_ID',
+    'FACTORY_AGENT_ROLE',
+  ])
+    vi.stubEnv(name, undefined);
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    for (const kind of ['setup', 'signin'] as const) {
+      publishOwnerItem(paths, {
+        kind,
+        key: 'test',
+        question: 'Proceed?',
+        command: 'crewmill doctor',
+        blocks: [],
+        preview: [],
+      });
+    }
+    record(paths, () => ({
+      by: 'collector:backlog',
+      op: 'set',
+      subject: 'issue:71',
+      state: 'open',
+    }));
+    record(paths, () => ({
+      by: 'lead:12345678',
+      op: 'set',
+      subject: 'issue:71',
+      fields: { desk_handoff: 'waiting for owner' },
+    }));
+    const items = ownerInbox(current(paths));
+    expect(items.map((item) => item.kind).sort()).toEqual([
+      'hold',
+      'setup',
+      'signin',
+    ]);
+    for (const item of items)
+      expect(await inbox.run(['answer', item.id, 'yes'])).toBe(2);
+    expect(
+      task(
+        'decision',
+        'pick',
+        '--for',
+        'owner',
+        '--summary',
+        'Choose one.',
+        '--question',
+        'Which?',
+        '--option',
+        'a: First',
+        '--option',
+        'b: Second',
+      ),
+      task.err.join(),
+    ).toBe(0);
+    expect(
+      await inbox.run(['answer', 'pick', 'other', 'A third choice']),
+      error.mock.calls.flat().join(),
+    ).toBe(0);
+    expect(current(paths).subjects['ask:pick']?.fields.answer_text).toBe(
+      'A third choice',
+    );
+  } finally {
+    error.mockRestore();
+    vi.unstubAllEnvs();
+  }
 });

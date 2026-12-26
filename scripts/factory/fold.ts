@@ -9,6 +9,7 @@ import {
   type FactoryEvent,
   AGENT_FIELDS,
   COLLECTOR_FIELDS,
+  inboxWriteProblem,
   eventProblem,
   isQueueOutageIncident,
   isResetJob,
@@ -339,6 +340,8 @@ export function applyEvent(
   event: FactoryEvent,
   options: FoldOptions = {},
 ): string[] {
+  const denied = inboxWriteProblem(event);
+  if (denied) return [denied];
   const writer = parseWriter(event.by, true) as Writer;
   const { kind, id } = parseSubject(event.subject) as {
     kind: Kind;

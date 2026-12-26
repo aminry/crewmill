@@ -127,11 +127,19 @@ export function ownerInbox(
         typeof request.question === 'string' &&
         typeof request.command === 'string' &&
         Array.isArray(request.preview) &&
-        Array.isArray(request.blocks)
+        request.preview.every((line) => typeof line === 'string') &&
+        Array.isArray(request.blocks) &&
+        request.blocks.every((block) => typeof block === 'string') &&
+        (request.digest === undefined || typeof request.digest === 'string')
       )
         items.push({
           ...base,
-          ...request,
+          kind: request.kind,
+          question: request.question,
+          command: request.command,
+          preview: request.preview,
+          blocks: request.blocks,
+          digest: request.digest,
           id,
           ageSeconds: Math.max(
             0,
