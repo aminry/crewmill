@@ -139,6 +139,7 @@ It checks out the base commit's checker, never the pull request's own copy.
 `Review gates` is a check that only the factory's review-gates app publishes (`factory.gateCheck` in `.factory/project.yml`), and Mergify's queue rules require it (design: [`docs/plans/review-gates-check.md`](../plans/review-gates-check.md), issue 5).
 The workflow `.github/workflows/review-gates.yml` publishes it, and only from `main`: the app's key is the secret `REVIEW_GATES_APP_KEY` of the `review-gates` environment, whose deployment branches are `main` alone and which administrators may not bypass, so no branch's workflow reaches it.
 The app has checks write and nothing else, no client secret, no device flow and no user authorization, so no user access token of it exists.
+The check is Mergify's alone: the project file refuses `factory.gateCheck` unless the factory repository's queue engine is `mergify`, since no other engine's queue rules require it.
 
 A pull request's new head, a new title, body or base, a comment of the reviewers' login (a verdict, a withdrawal, a fold-in release or a fork link) and a dispatch from the merge job each start a run.
 Its `judge` job holds no secret and reads only: it checks out the tip of `main` (never the pull request's head and never the run's own commit, so a re-run judges with today's code), installs with no package scripts, and runs `scripts/factory/review-gates-check.ts`, which reads the pull request, its comments and its change afresh from the API.
@@ -149,6 +150,8 @@ The queue's own drafts are not judged, and the check is in no `merge_conditions`
 While the queue is on, the merge job posts the queue command only on a head whose latest `Review gates` from the app passed, and dispatches the workflow for a head it would admit whose check is missing or failing, once per head every 15 minutes.
 The first pass that sees a freeze, or the queue switched off, dispatches the workflow for every open pull request whose check passed, so it fails until the queue is open again.
 Each pass with the queue on reads the `review-gates` environment and the rulesets of `main` (four requests), and queues nothing while the environment admits anything but exactly `main`, lets administrators bypass it, or no active ruleset on `main` keeps its pull-request rule and `Factory CI result` with no bypass actor; the lead gets an `INCIDENT` once per change, and the response is to put the setting back and rotate the app's key.
+
+Should the publisher stop working (a lost key, a broken workflow), nothing enters the queue, a revert included; with the queue switched off (`FACTORY_MERGE_QUEUE` unset) the job merges by its own rules and needs no check, so that is the way out while the publisher is fixed.
 
 What the check does not judge stays with the audit above: a hand merge, a forged verdict, the installation's contract runs (`Contract runs` is a commit status in `merge_conditions`), and the at most one pass between a freeze and the refresh of the checks.
 

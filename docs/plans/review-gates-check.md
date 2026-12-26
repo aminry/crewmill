@@ -128,10 +128,11 @@ A forged queue command waits until the check passes and then enters the queue, s
 ## Rollout
 
 1. G6 rules on this design.
-2. One pull request builds the shared judgement, the check script, the publisher, the merge job's reads and dispatch, the per-pass guard read and the `.mergify.yml` lines, with tests on the example project.
+2. One pull request builds, for Mergify's queue engine alone (the project file refuses `factory.gateCheck` with another), the shared judgement, the check script, the publisher, the merge job's reads and dispatch, the per-pass guard read and the `.mergify.yml` lines, with tests on the example project.
 3. The owner, through the lead, makes the app as above, installs it, creates the environment with its policy, sets the secret and the variable, and deletes the key file; the app's ID and slug go into `.factory/project.yml` and `.mergify.yml` before the pull request is asked for its final review.
 4. The pull request lands; Mergify queues it on `main`'s rules, which do not name the check yet.
    The merge job's fallback dispatches the publisher for every open pull request it would admit, which backfills them.
+   Should the publisher fail, nothing enters the queue, a revert included; switching the queue off (`FACTORY_MERGE_QUEUE` unset) lands by the merge job's own rules with no check while it is fixed.
 5. With the lead's OK for the one queue command the rules otherwise forbid: a throwaway pull request with no review gets `@mergifyio queue`, and its Mergify check lists the missing `Review gates` while it stays out of the queue; the record goes on issue 5 and the pull request is closed.
 6. With the lead: a freeze rehearsal of `FACTORY_MERGE_QUEUE_FREEZE` on a queued pull request, recorded on issue 5 (it admits nothing, holds what is queued, turns every existing success to failing within a pass, and its end lifts only the job's own holds).
 
