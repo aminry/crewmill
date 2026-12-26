@@ -1,0 +1,585 @@
+import { describe, expect, test } from 'vitest';
+import { testTempDir } from '../../testing/temp-dir.ts';
+import { candidates } from '../claims.ts';
+import { collect } from '../collect.ts';
+import { backlog } from '../collectors/backlog.ts';
+import { appendLines, factoryPaths } from '../log.ts';
+import { PRODUCT_REPO } from '../project.ts';
+import type { Runner } from '../runner.ts';
+import { current } from '../state.ts';
+import { statusLines } from '../status.ts';
+import { input } from './status-fixture.ts';
+
+const now = new Date('2026-12-14T07:00:00Z');
+const repoUrl = `https://api.github.com/repos/${PRODUCT_REPO}`;
+const endpoint = `repos/${PRODUCT_REPO}/issues`;
+const ok = (data: unknown) => ({
+  code: 0,
+  stdout: JSON.stringify(data),
+  stderr: '',
+});
+const sha = (index: number) => index.toString(16).padStart(40, '0');
+/** Main's first commit in the fixture: 2026-12-10, after the issues were first seen open. */
+const MAIN_START = Date.parse('2026-12-10T00:00:00Z') / 1000;
+
+interface Fake {
+  number: number;
+  state: 'open' | 'closed';
+  state_reason: string | null;
+  body: string;
+  title?: string;
+  labels?: string[];
+  blockedBy?: number[];
+  /** Carries no factory label, so the fold never tracks it. */
+  untracked?: boolean;
+}
+
+const issue = (number: number, extra: Partial<Fake> = {}): Fake => ({
+  number,
+  state: 'open',
+  state_reason: null,
+  body: '',
+  ...extra,
+});
+
+/**
+ * GitHub's issues, main's first-parent log (subjects oldest first) and the
+ * factory state's own pull requests and plan tasks, as event lines.
+ */
+function world(issues: Fake[], main: string[] = [], seed: string[] = []) {
+  const paths = factoryPaths({
+    FACTORY_HOME: testTempDir('shop-landed-dependency-'),
+  });
+  // The collector saw each open issue open well before main's landings.
+  appendLines(paths, [
+    ...issues
+      .filter((one) => one.state === 'open' && !one.untracked)
+      .map((one) =>
+        JSON.stringify({
+          v: 1,
+          ts: '2026-12-01T00:00:00Z',
+          by: 'collector:backlog',
+          op: 'set',
+          subject: `issue:${one.number}`,
+          state: 'open',
+        }),
+      ),
+    ...seed,
+  ]);
+  const byNumber = new Map(issues.map((one) => [one.number, one]));
+  const shape = (one: Fake) => ({
+    number: one.number,
+    id: 10_000 + one.number,
+    title: one.title ?? `Work ${one.number}`,
+    labels: (
+      one.labels ?? (one.untracked ? [] : ['role:platform', 'wave:factory'])
+    ).map((name) => ({
+      name,
+    })),
+    state: one.state,
+    state_reason: one.state_reason,
+    closed_at: null,
+    body: one.body,
+    repository_url: repoUrl,
+    issue_dependencies_summary: {
+      blocked_by: 0,
+      total_blocked_by: one.blockedBy?.length ?? 0,
+      blocking: 0,
+      total_blocking: 0,
+    },
+  });
+  const calls: string[] = [];
+  const log = { main };
+  const run: Runner = (command, args) => {
+    if (command === 'git') {
+      calls.push('git log');
+      return {
+        code: 0,
+        stderr: '',
+        stdout: log.main
+          .map(
+            (subject, index) =>
+              `${sha(index + 1)}\t${MAIN_START + index * 60}\t${subject}`,
+          )
+          .reverse()
+          .join('\n'),
+      };
+    }
+    const path = args[1] ?? '';
+    calls.push(path);
+    if (path === 'rate_limit')
+      return ok({ resources: { core: { limit: 5000, remaining: 5000 } } });
+    if (path.startsWith(`${endpoint}?state=open&`))
+      return ok(issues.filter((one) => one.state === 'open').map(shape));
+    if (path.startsWith(`${endpoint}?state=closed&`))
+      return ok(issues.filter((one) => one.state === 'closed').map(shape));
+    const blocked =
+      /\/issues\/(\d+)\/dependencies\/blocked_by\?per_page=100$/.exec(path);
+    if (blocked)
+      return ok(
+        (byNumber.get(Number(blocked[1]))!.blockedBy ?? []).map((n) =>
+          shape(byNumber.get(n)!),
+        ),
+      );
+    const single = /\/issues\/(\d+)$/.exec(path);
+    if (single && byNumber.has(Number(single[1])))
+      return ok(shape(byNumber.get(Number(single[1]))!));
+    throw new Error(`unexpected: ${command} ${args.join(' ')}`);
+  };
+  const sync = () => {
+    const result = collect([backlog], { paths, run, now: () => now })[0];
+    expect(result?.ok).toBe(true);
+    return current(paths);
+  };
+  return { sync, calls, log, paths, issues };
+}
+
+const line = (event: Record<string, unknown>) =>
+  JSON.stringify({ v: 1, ts: '2026-12-13T12:00:00Z', ...event });
+
+/** A pull request the github collector saw land, with what its body names. */
+const landed = (
+  number: number,
+  title: string,
+  fields: Record<string, unknown>,
+) =>
+  line({
+    by: 'collector:github',
+    op: 'set',
+    subject: `pr:${number}`,
+    state: 'landed',
+    title,
+    fields: { landed_at: '2026-12-13T12:00:00Z', ...fields },
+  });
+
+/** A pull request the github collector sees open, naming what `fields` say. */
+const open = (
+  number: number,
+  fields: Record<string, unknown>,
+  state = 'review',
+) =>
+  line({
+    by: 'collector:github',
+    op: 'set',
+    subject: `pr:${number}`,
+    state,
+    fields,
+  });
+
+const waiting = (state: ReturnType<typeof current>, number: number) =>
+  state.subjects[`issue:${number}`]?.fields.waiting_for_issues;
+const ends = (state: ReturnType<typeof current>, number: number) =>
+  state.subjects[`issue:${number}`]?.fields.dependency_ends;
+const claimable = (state: ReturnType<typeof current>) =>
+  candidates(state, 'platform', now).map(({ id }) => id);
+
+describe('a dependency wait ends when the prerequisite lands', () => {
+  test('a dependent of an open issue whose pull request landed on main is dispatched', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Earlier work (#40)', 'Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    const state = w.sync();
+    expect(state.subjects['issue:12']?.state).toBe('open');
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+    expect(claimable(state)).toContain('20');
+  });
+
+  test('a dependent of an open issue with no landed pull request still waits', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Other work (#41)'],
+      [
+        // Another issue's landing, and an open pull request naming 12.
+        landed(41, 'Other work', { refs: ['issue:13'] }),
+        line({
+          by: 'collector:github',
+          op: 'set',
+          subject: 'pr:42',
+          state: 'ready',
+          fields: { refs: ['issue:12'] },
+        }),
+      ],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(ends(state, 20)).toBeUndefined();
+    expect(claimable(state)).not.toContain('20');
+    // No landing names 12, so main is not read.
+    expect(w.calls).not.toContain('git log');
+  });
+
+  test('a landing with a pull request still open on the prerequisite is a step, not its end', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        open(42, { refs: ['issue:12'] }, 'draft'),
+      ],
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['12']);
+    // No landing judged, so main is not read.
+    expect(w.calls).not.toContain('git log');
+    appendLines(w.paths, [
+      line({
+        by: 'collector:github',
+        op: 'set',
+        subject: 'pr:42',
+        state: 'closed',
+      }),
+    ]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+  });
+
+  test("a fork's open pull request naming the prerequisite holds no dependent", () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        open(46, { refs: ['issue:12'], foreign_head: true }),
+      ],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+  });
+
+  test('a landing while a session still holds a live claim on the prerequisite ends no wait', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        line({
+          by: 'platform:1a2b3c4d',
+          op: 'set',
+          subject: 'issue:12',
+          fields: {
+            claimed_by: 'platform:1a2b3c4d',
+            claim_until: '2026-12-14T09:00:00Z',
+          },
+        }),
+      ],
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['12']);
+  });
+
+  test('work started on the prerequisite after its landing ended the wait does not hold the dependent again', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+    // The later check failed: a fix opens on the prerequisite.
+    appendLines(w.paths, [open(45, { refs: ['issue:12'] }, 'draft')]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+  });
+
+  test('a prerequisite reopened for a fix does not hold the dependent its close released', () => {
+    const prerequisite = issue(12, {
+      state: 'closed',
+      state_reason: 'completed',
+    });
+    const w = world(
+      [prerequisite, issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(ends(w.sync(), 20)).toEqual([{ issue: '12', by: 'closed' }]);
+    Object.assign(prerequisite, { state: 'open', state_reason: 'reopened' });
+    appendLines(w.paths, [open(45, { refs: ['issue:12'] }, 'draft')]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+  });
+
+  test('a pull request merged into another branch ends no wait', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Other work (#40)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+  });
+
+  test('a prerequisite whose only landed pull request is reverted holds its dependents again', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(claimable(w.sync())).toContain('20');
+    w.log.main = ['Add the store (#41)', 'Revert "Add the store" (#43)'];
+    appendLines(w.paths, [
+      landed(43, 'Revert "Add the store"', { refs: ['issue:12'] }),
+    ]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(ends(state, 20)).toBeUndefined();
+    expect(claimable(state)).not.toContain('20');
+  });
+
+  test('one standing landing still ends the wait when another was reverted', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      [
+        'Add the store (#41)',
+        'Revert "Add the store" (#43)',
+        'Store again (#44)',
+      ],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        landed(43, 'Revert "Add the store"', {}),
+        landed(44, 'Store again', { refs: ['issue:12'] }),
+      ],
+    );
+    expect(ends(w.sync(), 20)).toEqual([
+      { issue: '12', by: 'landed', pr: '44' },
+    ]);
+  });
+
+  test('the end names the latest standing landing, the one that left no work under way', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)', 'Finish the store (#44)'],
+      [
+        landed(44, 'Finish the store', { refs: ['issue:12'] }),
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+      ],
+    );
+    expect(ends(w.sync(), 20)).toEqual([
+      { issue: '12', by: 'landed', pr: '44' },
+    ]);
+  });
+
+  test('a revert main cannot match judges no landing, so the dependent waits', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)', 'Revert "Something unknown" (#43)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['12']);
+  });
+
+  test('a closed prerequisite releases as today, without reading main', () => {
+    const w = world([
+      issue(11, { state: 'closed', state_reason: 'completed' }),
+      issue(20, { body: 'Depends on: #11' }),
+    ]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '11', by: 'closed' }]);
+    expect(claimable(state)).toContain('20');
+    expect(w.calls).not.toContain('git log');
+  });
+
+  test('a prerequisite closed as not planned keeps its dependents waiting, landed or not', () => {
+    const w = world(
+      [
+        issue(13, { state: 'closed', state_reason: 'not_planned' }),
+        issue(20, { body: 'Depends on: #13' }),
+      ],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:13'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['13']);
+  });
+
+  test('a GitHub "blocked by" prerequisite ends by its landing too', () => {
+    const w = world(
+      [issue(12), issue(20, { blockedBy: [12] })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { fixedIssues: [12] })],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+  });
+
+  test('main is read once a pass, however many dependents share prerequisites', () => {
+    const w = world(
+      [
+        issue(12),
+        issue(14),
+        issue(20, { body: 'Depends on: #12, #14' }),
+        issue(21, { body: 'Depends on: #12' }),
+      ],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['14']);
+    expect(waiting(state, 21)).toEqual([]);
+    expect(w.calls.filter((call) => call === 'git log')).toHaveLength(1);
+  });
+
+  test('a plan-task prerequisite ends when its plan task is done', () => {
+    const planIssue = issue(15, {
+      title: '2b-E1-01 Build the store',
+      labels: ['type:task', 'role:platform', 'wave:2b'],
+    });
+    const w = world(
+      [planIssue, issue(20, { body: 'Depends on: #15' })],
+      ['Part of the store (#41)'],
+      [
+        // One criterion landed; a draft for the rest names the plan task.
+        landed(41, 'Part of the store', {
+          refs: ['issue:15', 'task:2b-E1-01'],
+          linkCriteria: ['2b-E1-01.AC1'],
+        }),
+        open(42, { refs: ['task:2b-E1-01'] }, 'draft'),
+      ],
+    );
+    expect(waiting(w.sync(), 20)).toEqual(['15']);
+    appendLines(w.paths, [
+      line({
+        by: 'collector:plan',
+        op: 'set',
+        subject: 'task:2b-E1-01',
+        state: 'done',
+      }),
+    ]);
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([
+      { issue: '15', by: 'plan-task', task: '2b-E1-01' },
+    ]);
+  });
+
+  test('a plan-task prerequisite with only some of its criteria landed still waits, with nothing under way', () => {
+    const planIssue = issue(15, {
+      title: '2b-E1-01 Build the store',
+      labels: ['type:task', 'role:platform', 'wave:2b'],
+    });
+    const w = world(
+      [planIssue, issue(20, { body: 'Depends on: #15' })],
+      ['Part of the store (#41)'],
+      [
+        line({
+          by: 'collector:plan',
+          op: 'set',
+          subject: 'task:2b-E1-01',
+          state: 'next',
+          fields: { criteria: ['2b-E1-01.AC1', '2b-E1-01.AC2'] },
+        }),
+        landed(41, 'Part of the store', {
+          refs: ['issue:15', 'task:2b-E1-01'],
+          linkCriteria: ['2b-E1-01.AC1'],
+        }),
+      ],
+    );
+    const state = w.sync();
+    expect(waiting(state, 20)).toEqual(['15']);
+    expect(ends(state, 20)).toBeUndefined();
+  });
+
+  test('a landing from before the prerequisite was reopened does not release a new dependent', () => {
+    const prerequisite = issue(12, {
+      state: 'closed',
+      state_reason: 'completed',
+    });
+    const w = world(
+      [prerequisite, issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    w.sync();
+    // Broken again: reopened, and a new task names it before anyone claims it.
+    Object.assign(prerequisite, { state: 'open', state_reason: 'reopened' });
+    w.issues.push(issue(21, { body: 'Depends on: #12' }));
+    const state = w.sync();
+    expect(waiting(state, 21)).toEqual(['12']);
+    expect(claimable(state)).not.toContain('21');
+    // The dependent its close released keeps its release.
+    expect(waiting(state, 20)).toEqual([]);
+    // Next pass, with the reopening folded, the new dependent still waits.
+    expect(waiting(w.sync(), 21)).toEqual(['12']);
+  });
+
+  test('an untracked prerequisite GitHub says was reopened ends by no landing from before', () => {
+    const w = world(
+      [
+        issue(12, { untracked: true, state_reason: 'reopened' }),
+        issue(13, { untracked: true }),
+        issue(20, { body: 'Depends on: #12' }),
+        issue(21, { body: 'Depends on: #13' }),
+      ],
+      ['Fix the store (#41)', 'Fix the cache (#42)'],
+      [
+        landed(41, 'Fix the store', { refs: ['issue:12'] }),
+        landed(42, 'Fix the cache', { refs: ['issue:13'] }),
+      ],
+    );
+    const state = w.sync();
+    expect(state.subjects['issue:12']).toBeUndefined();
+    expect(waiting(state, 20)).toEqual(['12']);
+    // One never reopened has no known opening, so its landing counts.
+    expect(ends(state, 21)).toEqual([{ issue: '13', by: 'landed', pr: '42' }]);
+  });
+
+  test('a pass that cannot read main holds the dependent but keeps that its prerequisite ended', () => {
+    const w = world(
+      [issue(12), issue(20, { body: 'Depends on: #12' })],
+      ['Add the store (#41)'],
+      [landed(41, 'Add the store', { refs: ['issue:12'] })],
+    );
+    expect(waiting(w.sync(), 20)).toEqual([]);
+    // A revert main cannot match: nothing is judged until it is answered.
+    w.log.main = ['Add the store (#41)', 'Revert "Something unknown" (#43)'];
+    let state = w.sync();
+    expect(waiting(state, 20)).toEqual(['12']);
+    expect(ends(state, 20)).toBeUndefined();
+    // Answered, while a fix for the prerequisite's later check is open.
+    w.log.main = ['Add the store (#41)'];
+    appendLines(w.paths, [open(45, { refs: ['issue:12'] }, 'draft')]);
+    state = w.sync();
+    expect(waiting(state, 20)).toEqual([]);
+    expect(ends(state, 20)).toEqual([{ issue: '12', by: 'landed', pr: '41' }]);
+  });
+
+  test('crewmill status says how each dependency ended', () => {
+    const planIssue = issue(15, {
+      title: '2b-E1-01 Build the store',
+      labels: ['type:task', 'role:platform', 'wave:2b'],
+    });
+    const w = world(
+      [
+        issue(11, { state: 'closed', state_reason: 'completed' }),
+        issue(12),
+        issue(14),
+        planIssue,
+        issue(20, { body: 'Depends on: #11, #12, #15' }),
+        issue(21, { body: 'Depends on: #11, #14' }),
+        issue(22),
+      ],
+      ['Add the store (#41)'],
+      [
+        landed(41, 'Add the store', { refs: ['issue:12'] }),
+        line({
+          by: 'collector:plan',
+          op: 'set',
+          subject: 'task:2b-E1-01',
+          state: 'done',
+        }),
+      ],
+    );
+    const text = statusLines(input({ state: w.sync(), now })).join('\n');
+    expect(text).toContain('Dependencies ended: 2');
+    expect(text).toContain(
+      '#20: #11 closed, #12 landed in PR #41, #15 plan task 2b-E1-01 done (Work 20)',
+    );
+    expect(text).toContain('#21: #11 closed; still waits for #14 (Work 21)');
+    // The issue with a landing or plan end comes first.
+    expect(text.indexOf('#20: #11 closed')).toBeLessThan(
+      text.indexOf('#21: #11 closed'),
+    );
+  });
+});
