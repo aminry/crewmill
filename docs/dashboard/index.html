@@ -1,91 +1,10 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Crewmill | Dashboard preview</title>
-<style>
-:root{color-scheme:light dark;--paper:light-dark(#f6f6f2,#171918);--ink:light-dark(#202924,#eef1ed);--line:light-dark(#d9ddd6,#414742);--accent:light-dark(#135d48,#99e1c0);--card:light-dark(white,#222723)}
-*{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 system-ui}
-header,nav,article,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
-header{padding:16px 5%;background:#123c32;color:white}
-header strong{font-size:22px;margin-right:auto}
-button,select,a{font:inherit;color:inherit;padding:10px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);cursor:pointer}
-select{color:var(--ink)}
-nav{overflow:auto;flex-wrap:nowrap;padding:8px 5%;border-bottom:1px solid var(--line)}
-a{text-decoration:none;white-space:nowrap;border-color:transparent;background:none}
-[aria-current],button{background:var(--accent);color:var(--paper)}
-main{width:min(90%,1080px);margin:32px auto}
-h1{font-size:clamp(32px,5vw,52px);letter-spacing:-.045em;margin:0 0 24px}
-article{background:var(--card);padding:20px;border:1px solid var(--line);border-radius:12px;margin-bottom:12px}
-article div{flex:1 1 230px}
-small{display:block;color:var(--accent);font-weight:650;letter-spacing:.04em}
-details{width:100%}
-summary{cursor:pointer;padding:12px 0}
-section{align-items:start}
-section div{flex:1 1 280px}
-:focus-visible{outline:3px solid #cc7920;outline-offset:2px}
-</style>
-<header><strong>Crewmill</strong>Preview<select aria-label="Project"><option>All projects</option><option>Atlas</option><option>Beacon</option></select></header>
-<nav aria-label="Views"></nav>
-<main><h1></h1><div id="rows"></div><p role="status"></p></main>
-<script>
-const views = ['Inbox','Control room','Agents','Plan','Activity']
-const projects = document.querySelector('select')
-const nav = document.querySelector('nav')
-const statusLine = document.querySelector('[role=status]')
-const tasks = [
-  ['Atlas','Search filters','Iris','Working','4.20'],
-  ['Beacon','Export history','Jun','In review','2.10']
-]
-const answered = new Set()
-nav.innerHTML = views.map((name,i)=>`<a href="#${i+1}">${name}</a>`).join('')
-function render(){
-  const page = views[Number(location.hash.slice(1))-1] || views[0]
-  document.querySelector('h1').textContent = page
-  for(const link of nav.children){
-    link.toggleAttribute('aria-current',link.textContent===page)
-    if(link.hasAttribute('aria-current')) link.setAttribute('aria-current','page')
-  }
-  statusLine.textContent = ''
-  const visible = tasks.filter(task=>!projects.selectedIndex || task[0]===projects.value)
-  const cards = visible.map(([project,title,agent,state,cost])=>{
-    const label = `<small>${project} / ${agent}</small>`
-    switch(page){
-      case 'Inbox':
-        if(answered.has(project)) return ''
-        return `<article><div>${label}<strong>Include archived records in ${title.toLowerCase()}?</strong><br>Default scope covers active records.</div><button data-project="${project}">Include archived</button><button data-project="${project}">Active only</button></article>`
-      case 'Control room':
-        return `<article><div>${label}<strong>${title}</strong><br>Model A · $${cost}</div><details><summary>Task timeline</summary>09:10 Issue opened → 09:18 Assigned → ${state}<p>Latest output · Running scope checks</p></details></article>`
-      case 'Agents':
-        return `<article><div>${label}<strong>${title}</strong><br>Local provider / Model A / Primary account</div>${state} · $${cost}</article>`
-      case 'Plan':
-        return `<article><div>${label}<strong>${title}</strong><p>✓ Define scope → ${state} · Implement → Release</p></div><a href="#2">Open board ↗</a></article>`
-      case 'Activity':
-        return `<article><time>09:18</time><div>${label}${title} entered ${state.toLowerCase()}</div><a href="#3">View agents ↗</a></article>`
-    }
-  })
-  document.querySelector('#rows').innerHTML = page==='Control room'
-    ? '<section>'+['Planning','Working','In review','Landing','Done','Stuck'].map(state=>
-      `<div><h2>${state}</h2>${cards.filter((_,i)=>visible[i][3]===state).join('') || 'No tasks'}</div>`).join('')+'</section>'
-    : cards.join('') || 'All caught up'
-}
-document.addEventListener('click',event=>{
-  const project = event.target.dataset.project
-  if(project){
-    answered.add(project)
-    render()
-    statusLine.textContent = project+' · '+event.target.textContent+' (simulated)'
-    document.querySelector('h1').focus()
-  }
-})
-document.querySelector('h1').tabIndex = -1
-document.addEventListener('keydown',event=>{
-  if(event.target===projects || event.metaKey || event.ctrlKey || event.altKey) return
-  if(/^[1-5]$/.test(event.key)) location.hash=event.key
-})
-projects.onchange=render
-window.onhashchange=render
-render()
-</script>
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Crewmill · Workspace</title
+  ><link rel="stylesheet" href="/style.css" />
+  <div id="app"></div>
+  <script defer src="/app.js"></script>
 </html>
