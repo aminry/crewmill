@@ -33,6 +33,11 @@ import { registryFile } from '../../installation-registry.ts';
 import { installationName, withName } from '../../installation.ts';
 import { schedulerKind, type SchedulerKind } from '../../platform/index.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
+import {
+  FACTORY_ROOT,
+  isFactoryCheckout,
+  ownInstallationText,
+} from '../factory-root.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
 import { resolveProductCheckout } from '../product-checkout.ts';
 import {
@@ -49,9 +54,9 @@ import {
 import { createJobsStep, jobsStep, type JobsStepOptions } from './jobs.ts';
 import { inspectProjectFile } from './project-file.ts';
 
-/** This checkout of the factory: the suggested checkout goes beside it. */
-const APP_ROOT = resolve(import.meta.dirname, '../../../..');
-/** This checkout's `scripts/factory`, which holds `install.sh`. */
+/** The factory setup runs from: a checkout, or the npm package's staged copy. */
+const APP_ROOT = FACTORY_ROOT;
+/** This factory's `scripts/factory`, which holds `install.sh`. */
 const SCRIPTS_DIR = join(APP_ROOT, 'scripts', 'factory');
 
 export const CHECKOUT_QUESTION = 'checkout';
@@ -104,6 +109,10 @@ export interface InstallationFacts {
   collect: { label: string; loaded: boolean };
   /** The suggested place for the project's checkout. */
   suggested: CheckoutFacts | null;
+  /** Why it is suggested there. */
+  suggestedReason: string;
+  /** Whether setup runs from the npm package's copy, not a checkout of the factory. */
+  fromPackage: boolean;
   /** The project's checkout the `checkout` answer names, once it is given. */
   checkout: CheckoutFacts | null;
   installer: string;
@@ -114,8 +123,13 @@ export interface InstallationStepOptions {
   scriptsDir?: string;
   /** The product checkout (tests); defaults to FACTORY_PRODUCT_DIR or `<home>/product`. */
   checkout?: string;
-  /** Where the suggested checkout goes beside; defaults to this factory checkout's folder. */
+  /**
+   * Where the suggested checkout goes beside; defaults to this factory
+   * checkout's folder, or, from the npm package, the folder setup runs in.
+   */
   beside?: string;
+  /** The factory setup runs from (tests); defaults to this one. */
+  factoryRoot?: string;
   jobs?: JobsStepOptions;
 }
 
@@ -243,9 +257,13 @@ export async function inspectInstallation(
   };
   const answered = checkoutPath(context.answers?.[CHECKOUT_QUESTION], userHome);
   const needsCheckout = repo !== null && !product.present;
-  const suggestedPath = repo
-    ? join(options.beside ?? dirname(APP_ROOT), basename(repo))
-    : null;
+  // A clone of the factory sits where its user keeps code; the package's
+  // staged copy sits in a cache, so the folder setup was started in stands in.
+  const fromCheckout = isFactoryCheckout(options.factoryRoot ?? APP_ROOT);
+  const beside =
+    options.beside ??
+    (fromCheckout ? dirname(options.factoryRoot ?? APP_ROOT) : process.cwd());
+  const suggestedPath = repo ? join(beside, basename(repo)) : null;
   return {
     installation,
     home,
@@ -264,6 +282,10 @@ export async function inspectInstallation(
     command: { path: command, present: existsSync(command) },
     collect,
     suggested: needsCheckout && suggestedPath ? placed(suggestedPath) : null,
+    suggestedReason: fromCheckout
+      ? 'beside this checkout of the factory; it is cloned there'
+      : 'in the folder setup runs in; it is cloned there',
+    fromPackage: !fromCheckout,
     checkout:
       needsCheckout &&
       answered !== null &&
@@ -327,7 +349,7 @@ function blocker(
     const name = facts.installation;
     return {
       line: `installation ${name ?? 'default'} serves ${facts.product.origin ?? 'another repository'}, not ${facts.repo}`,
-      fix: `add ${facts.repo} to it with crewmill${name ? `-${name}` : ''} onboard ${facts.repo} --join ${name ?? 'default'}, or give it an installation of its own: FACTORY_INSTALLATION=<name> scripts/setup.sh ${facts.repo}`,
+      fix: `add ${facts.repo} to it with crewmill${name ? `-${name}` : ''} onboard ${facts.repo} --join ${name ?? 'default'}, or give it an installation of its own: ${ownInstallationText(facts.repo, facts.fromPackage)}`,
     };
   }
   if (facts.product.present) return null;
@@ -382,7 +404,7 @@ function questionsFor(facts: InstallationFacts): Question[] {
             suggestion: suggestion.path,
             reason: suggestion.present
               ? `already a checkout of ${facts.repo}`
-              : 'beside this checkout of the factory; it is cloned there',
+              : facts.suggestedReason,
           }
         : {}),
       validate: (value) => refuseCheckout(value, facts),

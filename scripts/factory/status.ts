@@ -1,3 +1,4 @@
+import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
 import {
   observationDeadline,
@@ -13,6 +14,7 @@ import {
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bundleProblems, holdingBundle } from './bundles.ts';
+import { capWarnings, type RegistryCaps } from './cap-warnings.ts';
 import { SEATS } from './builders.ts';
 import {
   ADOPT_REQUEST_MS,
@@ -43,6 +45,7 @@ import {
   OPS_HOOKS,
   PRODUCT,
   REVIEW_POLICY,
+  REVIEW_SESSION_LIMITS,
   TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
@@ -131,6 +134,8 @@ export interface StatusInput {
   reviewSessions?: string;
   /** The waiting reviews and the next dispatch (review-dispatch.ts). */
   reviewQueue?: readonly string[];
+  /** The lead's open and lately spent review round grants (review-grants.ts). */
+  roundGrants?: readonly string[];
   /** The finished workspaces the workspace sweep left waiting, or null before its first report. */
   workspaceSweep?: {
     at: string;
@@ -143,8 +148,10 @@ export interface StatusInput {
   reviewPolicy?: CompiledReviewPolicy;
   /** Override the project's check request in tests. */
   checkRequest?: CheckRequestSettings | null;
-  /** The installation registry's cap on this project's builder sessions (session-caps.ts `projectCapsOf`). */
-  projectCap?: number;
+  /** The installation registry's caps on this project (session-caps.ts `projectCapsOf`). */
+  sessionCaps?: RegistryCaps;
+  /** This project's id in the installation registry (FACTORY_PROJECT_ID). */
+  projectId?: string;
 }
 
 const clip = (text: string, length: number) =>
@@ -159,6 +166,13 @@ function ago(now: Date, iso: string | null | undefined): string {
   const hours = Math.round(minutes / 60);
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
 }
+function dependencyEndText(end: DependencyEnd) {
+  const name = end.issue.includes('#') ? end.issue : `#${end.issue}`;
+  if (end.by === 'landed') return `${name} landed in PR #${end.pr}`;
+  if (end.by === 'plan-task') return `${name} plan task ${end.task} done`;
+  return `${name} closed`;
+}
+
 const strings = (value: unknown): string[] =>
   Array.isArray(value)
     ? value.filter((one): one is string => typeof one === 'string')
@@ -407,11 +421,15 @@ export function statusLines(input: StatusInput): string[] {
   lines.push(
     `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
   );
-  const { projectCap } = input;
-  if (projectCap !== undefined && projectCap < TASK_PROJECT.maxBuilderSessions)
-    lines.push(
-      `Builder session cap: the installation registry holds this project at ${projectCap} sessions, below its maxBuilderSessions ${TASK_PROJECT.maxBuilderSessions}; the lower one binds`,
-    );
+  for (const warning of capWarnings(
+    input.projectId,
+    {
+      maxBuilderSessions: TASK_PROJECT.maxBuilderSessions,
+      reviewSessions: REVIEW_SESSION_LIMITS,
+    },
+    input.sessionCaps ?? {},
+  ))
+    lines.push(`Session cap: ${warning}`);
   const operation = state.subjects[OPERATIONS_SUBJECT];
   if (operation && typeof operation.fields.reason === 'string') {
     const { operator, reason, changed } = operation.fields;
@@ -460,6 +478,7 @@ export function statusLines(input: StatusInput): string[] {
   if (input.reviewSessions)
     lines.push(`Review sessions: ${input.reviewSessions}`);
   lines.push(...(input.reviewQueue ?? []));
+  lines.push(...(input.roundGrants ?? []));
   if (input.taskCosts)
     lines.push(
       ...taskCostLines(input.taskCosts, now),
@@ -512,6 +531,35 @@ export function statusLines(input: StatusInput): string[] {
         ({ issue, problem }) =>
           `#${issue.id}: ${clip(problem.why.replace(/\s+/g, ' '), 150)} (${clip(issue.title ?? '', 50)})`,
       ),
+      8,
+    ),
+  );
+
+  // Every open issue with a dependency that has ended, and how each ended
+  // (closed, landed while its issue stays open, or its plan task done), so a
+  // lead can tell why a task started while its prerequisite is still open.
+  const released = of('issue')
+    .flatMap((issue) => {
+      if (issue.state !== 'open' || issue.fields.backlog === false) return [];
+      const ends = dependencyEnds(issue.fields.dependency_ends);
+      return ends.length ? [{ issue, ends }] : [];
+    })
+    .sort(
+      (a, b) =>
+        Number(b.ends.some(({ by }) => by !== 'closed')) -
+          Number(a.ends.some(({ by }) => by !== 'closed')) ||
+        Number(a.issue.id) - Number(b.issue.id),
+    );
+  lines.push(
+    `Dependencies ended: ${released.length || 'none'}`,
+    capped(
+      released.map(({ issue, ends }) => {
+        const still = strings(issue.fields.waiting_for_issues);
+        const waits = still.length
+          ? `; still waits for ${still.map((id) => (id.includes('#') ? id : `#${id}`)).join(', ')}`
+          : '';
+        return `#${issue.id}: ${clip(ends.map(dependencyEndText).join(', ') + waits, 150)} (${clip(issue.title ?? '', 50)})`;
+      }),
       8,
     ),
   );

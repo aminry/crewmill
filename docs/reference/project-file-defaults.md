@@ -197,6 +197,7 @@ The project is then its own factory repository, as this one is: its seats open t
 | `factory.branchUpdatesInFlight` | `2` |
 | `factory.ciSlots` | No cap beyond `factory.branchUpdatesInFlight`. |
 | `factory.mergeQueue` | Deprecated: use `landing.queue`. Kept for one release with a deprecation warning; cannot be combined with `landing.queue`. |
+| `factory.gateCheck` | None: no review-gates check, and the merge job queues by its own admission alone. Set, it needs Mergify as the factory repository's queue engine, whose queue rules require the check ([the review-gates check](../contributing/landing.md#the-review-gates-check)). |
 | `factory.landing` | None: the merge job closes no issue from a fix line (GitHub's own closing keywords still apply). |
 
 ### `task`

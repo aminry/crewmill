@@ -2900,7 +2900,7 @@ describe('the task runner starts a session', () => {
       expect.arrayContaining([`role=${platform!.role}`, 'task=4101']),
     );
     expect(text(t.out)).toContain(
-      'not started: backend-a: 3 builder sessions run, the cap is 3',
+      'not started: backend-a: 3 builder sessions run, the builder limit is 3 (maxBuilderSessions)',
     );
   });
 
@@ -3355,7 +3355,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t.deps, t.state);
     expect(runs(t.calls)).toEqual([]);
     expect(text(t.out)).toContain(
-      "not started: backend-a: 1 builder sessions run, the cap is 1 (this project's)",
+      "not started: backend-a: 1 builder sessions run, this project's cap is 1 builder sessions (the installation registry's: crewmill project cap)",
     );
   });
 
@@ -3367,7 +3367,9 @@ describe('the session caps of an installation with several projects', () => {
       projectCaps: { project: 9, siblings: [] },
     });
     recycle(t.deps, t.state);
-    expect(text(t.out)).toContain('3 builder sessions run, the cap is 3');
+    expect(text(t.out)).toContain(
+      '3 builder sessions run, the builder limit is 3 (maxBuilderSessions)',
+    );
     expect(text(t.out)).not.toContain("this project's");
   });
 
@@ -3381,7 +3383,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t.deps, t.state);
     expect(runs(t.calls)).toEqual([]);
     expect(text(t.out)).toContain(
-      "not started: backend-a: 3 builder sessions run in all projects (2 in the others), the installation's cap is 3",
+      "not started: backend-a: 3 builder sessions run in all projects (2 in the others), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
   });
 
@@ -3424,7 +3426,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t.deps, t.state);
     expect(runs(t.calls)).toEqual([]);
     expect(text(t.out)).toContain(
-      "not started: backend-a: 3 sessions run in all projects (1 builder, 1 review, 1 review in the others), the installation's cap is 3",
+      "not started: backend-a: 3 sessions run in all projects (1 builder, 1 review, 1 review in the others), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
 
     // Sibling-only review sessions never get labelled as builder sessions and stop unagreed slots at the pre-check.
@@ -3445,7 +3447,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t2.deps, t2.state);
     expect(runs(t2.calls)).toEqual([]);
     expect(text(t2.out)).toContain(
-      "not started: backend-a: 3 sessions run in all projects (1 builder, 0 review, 2 review in the others), the installation's cap is 3",
+      "not started: backend-a: 3 sessions run in all projects (1 builder, 0 review, 2 review in the others), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
     expect(text(t2.out)).not.toContain('only if the next tick agrees');
   });
@@ -3462,7 +3464,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t.deps, t.state);
     expect(runs(t.calls)).toEqual([]);
     expect(text(t.out)).toContain(
-      "not started: backend-a: 2 sessions run in all projects (2 builder, 0 review, reserving 1 for reviews), the installation's cap is 3",
+      "not started: backend-a: 2 sessions run in all projects (2 builder, 0 review, reserving 1 for reviews), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
 
     // 1 builder + 1 active review + 1 queued review under cap 3: builders reserve the slot for the queued review.
@@ -3514,7 +3516,7 @@ describe('the session caps of an installation with several projects', () => {
     recycle(t2.deps, t2.state);
     expect(runs(t2.calls)).toEqual([]);
     expect(text(t2.out)).toContain(
-      "not started: backend-a: 2 sessions run in all projects (1 builder, 1 review, reserving 1 for queued reviews), the installation's cap is 3",
+      "not started: backend-a: 2 sessions run in all projects (1 builder, 1 review, reserving 1 for queued reviews), the installation's cap is 3 builder and review sessions (crewmill project cap)",
     );
   });
 
@@ -3800,6 +3802,25 @@ describe('the task runner starts nothing', () => {
     expect(runs(t.calls)).toEqual([]);
   });
 
+  test('starts an issue whose open blocker the collector found landed', () => {
+    const t = setup({
+      events: [
+        ready(4100, {
+          issue_dependencies: ['3564'],
+          waiting_for_issues: [],
+          dependency_ends: [{ issue: '3564', by: 'landed', pr: '41' }],
+        }),
+      ],
+      liveIssue: {
+        state: 'open',
+        labels: ['role:backend'],
+        blockedBy: [3564],
+      },
+    });
+    expect(recycle(t.deps, t.state)).toBe('done');
+    expect(runs(t.calls)).toHaveLength(1);
+  });
+
   test('defers a start on an unavailable issue read', () => {
     const t = setup({ events: [ready(4100)], issueReadFails: true });
     expect(recycle(t.deps, t.state)).toBe('idle');
@@ -3847,7 +3868,7 @@ describe('the task runner starts nothing', () => {
       t.calls.some((call) => call[1] === 'workspace' && call[2] === 'create'),
     ).toBe(false);
     expect(text(t.out)).toContain(
-      'not started: backend-a: 3 builder sessions run, the cap is 3',
+      'not started: backend-a: 3 builder sessions run, the builder limit is 3 (maxBuilderSessions)',
     );
   });
 
@@ -3875,7 +3896,7 @@ describe('the task runner starts nothing', () => {
     expect(recycle(t.deps, t.state)).toBe('idle');
     expect(runs(t.calls)).toEqual([]);
     expect(text(t.out)).toContain(
-      'not started: backend-a: 3 builder sessions run, the cap is 3',
+      'not started: backend-a: 3 builder sessions run, the builder limit is 3 (maxBuilderSessions)',
     );
   });
 
@@ -4300,7 +4321,7 @@ describe('the task runner starts nothing', () => {
     expect(runs(t.calls)).toHaveLength(1);
     expect(runs(t.calls)[0]).toContain('role=backend-a');
     expect(text(t.out)).toContain(
-      'not started: backend-b: 1 builder sessions run, the cap is 1',
+      'not started: backend-b: 1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
     );
   });
 
@@ -5942,7 +5963,9 @@ describe('the task runner archives a finished session', () => {
       });
       recycle(t.deps, t.state);
       expect(archived(t)).toBe(true);
-      expect(text(t.out)).not.toContain('builder sessions run, the cap is');
+      expect(text(t.out)).not.toContain(
+        'builder sessions run, the builder limit is',
+      );
       expect(runs(t.calls)).toHaveLength(1);
     });
   });
@@ -14097,7 +14120,7 @@ describe('a seat starts its next task while its pull request waits (issue 4838)'
       expect(started(t)).toEqual(ceiling === 1 ? [] : [['role=backend-a']]);
       if (ceiling === 1)
         expect(text(t.out)).toContain(
-          'not started: backend-a: 1 builder sessions run, the cap is 1',
+          'not started: backend-a: 1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
         );
     }
   });
@@ -14292,7 +14315,7 @@ describe('a seat starts its next task while its pull request waits (issue 4838)'
       recycle(t.deps, t.state);
       expect(text(t.out)).toContain(
         gate === 'cap'
-          ? 'not started: backend-a-2: 1 seats run a second session, the most is 1'
+          ? 'not started: backend-a-2: 1 seats run a second session, the most is 1 (maxSecondSessions)'
           : 'not started: backend-a-2: no second session: no account has room to spare',
       );
       expect(started(t)).toEqual([['role=backend-b']]);
@@ -14388,7 +14411,7 @@ describe('a seat starts its next task while its pull request waits (issue 4838)'
     recycle(t.deps, t.state);
     expect(started(t)).toEqual([]);
     expect(text(t.out)).toContain(
-      'not started: backend-a-2: 1 seats run a second session, the most is 1',
+      'not started: backend-a-2: 1 seats run a second session, the most is 1 (maxSecondSessions)',
     );
   });
 

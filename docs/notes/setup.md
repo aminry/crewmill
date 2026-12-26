@@ -41,3 +41,14 @@ Only the project's seated lead (the roster's lead with `FACTORY_AGENT_ROLE=lead`
 - `crewmill doctor`, `--plan --json` and `--dry-run`, which change nothing.
 - Steps that make no change, and steps that are not approval steps (prerequisites, runtime, accounts, project, project file).
 - Any step run from the owner's own shell, where the owner's `--yes` or confirmation is the yes.
+
+## The operator's MCP servers on Paseo
+
+These held for Claude Code 2.1.358, `codex-cli` 0.171.0 and Paseo 0.22.4 on 2026-12-26, read on the factory's Mac with names only.
+
+- A Claude Code session Paseo started loaded the user-scope `mcpServers` of `~/.claude.json`, each enabled plugin's servers (as `plugin:<plugin>:<server>`), the servers of the plugins synced to the signed-in account, and the account's claude.ai connectors.
+- The synced plugins sit in `~/.claude/plugins/synced/<organizationUuid>_<accountUuid>/`, named by `oauthAccount` in `~/.claude.json`, and a plugin's later revision sits beside its first as `<name>~g<n>`.
+  Folders of other accounts sat beside it holding no plugin, so whether they load was not seen; the doctor reads only the signed-in account's.
+- `codex mcp list --json` named exactly the servers the doctor reads from `config.toml` and the enabled plugins' cached `.mcp.json` files, with the `enabled = false` ones listed as disabled.
+  It is not used by the doctor because its output carries each server's transport, environment included, and it reads each server's sign-in state.
+- A plugin's `.mcp.json` comes in both shapes, a `mcpServers` object and the servers themselves, in the same cache.

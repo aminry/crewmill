@@ -1,0 +1,78 @@
+# Set up from the npm package
+
+The factory packs into an npm package whose `crewmill` command runs setup without a clone of this repository.
+This guide is for whoever builds, tries or publishes that package: what it holds, where an installation it makes keeps the factory, and what its command does once one exists.
+
+The package is not published yet: [`package.json`](../../package.json) stays `private`, so `npm publish` refuses it until the owner removes that line.
+Until then, build it from a checkout and run it from the tarball.
+
+## Build and try the tarball
+
+From a checkout of this repository:
+
+```sh
+pnpm pack
+```
+
+This writes `crewmill-<version>.tgz`.
+Run setup's preview from it in any folder outside a checkout, with your repository in place of `OWNER/REPOSITORY`:
+
+```sh
+npx /path/to/crewmill-<version>.tgz setup OWNER/REPOSITORY --dry-run
+```
+
+`npx` installs the tarball into a folder of its own and runs its `crewmill` command, which runs `crewmill setup` exactly as [`scripts/setup.sh`](../../scripts/setup.sh) does from a checkout: the same steps, previews, questions and answers file.
+Drop `--dry-run` to set up for real, as [Getting started](../getting-started.md) describes, with `npx /path/to/crewmill-<version>.tgz setup` wherever it says `scripts/setup.sh`.
+Until the owner publishes the package, no registry name is the factory's: run it only from a tarball you built, never from a name on the registry, since whatever that name serves would run with your login.
+While setup runs from the package, its messages say to run the package's `crewmill setup` again the way you started it, and name no registry package.
+
+The package needs the Node version in [`.nvmrc`](../../.nvmrc) or newer, and refuses to start on an older one.
+Setup's `prerequisites` step checks everything else (pnpm, Python 3, the GitHub CLI and its login).
+
+## What the tarball holds
+
+The `files` list in `package.json` decides it: the `crewmill` command (`bin/crewmill.js`), the factory's `scripts/`, `.nvmrc`, the licence files and the README.
+It leaves out every test, test fixture and test helper (`test/` folders, `*.test.ts`, `scripts/testing/`), the example project, staged contract suites, the dashboard's browser-check tools (`dashboard/check*.ts`, `dashboard/fixture.ts`), `scripts/setup.sh` and the lockfile.
+[`scripts/factory/test/package.test.ts`](../../scripts/factory/test/package.test.ts) packs the repository on every CI run, lists the tarball's files and fails on any of those, on a `.factory` folder, or on a file Git ignores.
+
+## Where an installation keeps the factory
+
+The package is only the way in: an installation never runs the factory from the package.
+
+| Part | Where | Made and moved by |
+| --- | --- | --- |
+| The factory the jobs and commands run | `app/` in the installation's home, a clone of this repository at its default branch | The `installation` step's `install.sh`, then `update.sh` on every collect tick |
+| The repository the clone comes from | The `repository` URL in the package's `package.json` | `install.sh`, through `project-cli.ts factory-origin` |
+| The `crewmill` and `crewmill-task` commands | `~/.local/bin`, wrappers that run `app/` | `install-commands.sh` |
+| The package's own copy, for setup before an installation exists | `~/.cache/crewmill-package/<version>-<digest>` (under `$XDG_CACHE_HOME` when set) | `bin/crewmill.js` |
+
+So an installation made from the package is the same as one made from a clone: its app is a Git clone whose `origin` is this repository, it updates to each release whose CI passed, and `app-previous` keeps the last one for rollback ([Architecture](../concepts/architecture.md)).
+From a clone, `install.sh` clones the app from the clone's own `origin`; from the package, which has no Git folder, it uses the repository its `package.json` names.
+
+## What the package's command does
+
+```mermaid
+flowchart TB
+  run["the package's crewmill"] --> has{"an installation's<br/>~/.local/bin/crewmill?"}
+  has -->|yes| own["runs that command:<br/>the installation's app"]
+  has -->|no| stage["copies the package to<br/>~/.cache/crewmill-package/..."]
+  stage --> setup["runs the copy's factory.ts<br/>(setup, --version, ...)"]
+  setup --> install["setup's installation step:<br/>install.sh clones app/"]
+```
+
+- **With an installation**, it hands every command, its arguments and its exit status to the installation's own `crewmill` (`crewmill-<name>` with `FACTORY_INSTALLATION`, a name install-commands.sh accepts), so an older package does not run its own code against an installation that has its commands.
+  The hand-off goes by the command, as from a checkout: a home whose commands are gone (after `install.sh --uninstall`, or an install that stopped before writing them) gets the package's own setup, which finishes or repairs it.
+  Only a wrapper `install-commands.sh` wrote counts, so a link to the package at that name is not handed the command back.
+- **Without one**, it runs the factory from a copy of the package.
+  Node strips TypeScript types only outside `node_modules`, so the command copies the package's files once into `~/.cache/crewmill-package/<version>-<digest>`, beside links to the package's dependencies, and runs `scripts/factory/factory.ts` from there.
+  The digest covers the package's files and each dependency's name, version and folder, so the same install of a package always gets the same folder, and a setup preview's commands and its approval digest stay the same from run to run, while two installs of one tarball (npx's cache and a global install) get a copy each.
+  A copy whose files no longer match is repaired file by file, each file written beside it and moved in with one rename, and is never removed as a whole, so runs started at the same time, or one already running from it, are not disturbed.
+  The folder is outside the factory's scratch root (`~/.cache/crewmill`), whose sweep deletes folders, and any copy in it can be deleted at any time.
+  Since the copy is code the command runs, it refuses a `crewmill-package` folder that is a link, another user's, or writable by anyone but its user.
+
+`crewmill --version` prints the version in `package.json`; from a checkout or an installation's app it adds the commit, such as `crewmill 0.0.0 (0123456789ab)`.
+
+## Publish it
+
+Publishing is the owner's decision.
+When they make it: remove `"private": true` from `package.json`, set its `version`, check that its `repository` URL is the repository installations should clone, and run `npm publish` from a clean checkout of the commit to release.

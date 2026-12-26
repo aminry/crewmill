@@ -22,6 +22,9 @@
 //   crewmill-task pr-edit <pr:N|factory-pr:N> --body-file <file>
 //   crewmill-task adopt <pr:N|factory-pr:N> [--to <role> | --for <session>]  take over an orphaned PR
 //   crewmill-task request-checks <pr:N>  ask once per review round for the heavy checks on the pushed head (checks.request)
+//   crewmill-task grant-round <owner/repo>#<pr> --head <sha> --gate g5|g6 --reason "..."
+//                    lead only: one extra review round past the gate's limit, which the PR's owner session's
+//                    crewmill review --head <sha> spends (review-grants.ts)
 //   crewmill-task claim <issue>         claim a specific issue that next could hand out
 //   crewmill-task next                  claim the next unblocked backlog issue for your role (4 h, renewed by your writes)
 //   crewmill-task unbundle <bundle> <member>    detach a member from a held bundle
@@ -120,7 +123,11 @@ import {
   holdingBundle,
   openBundleMembers,
 } from './bundles.ts';
-import { issueFacts, issueFactsWithBlockers } from './collectors/backlog.ts';
+import {
+  endedWhileOpen,
+  issueFacts,
+  issueFactsWithBlockers,
+} from './collectors/backlog.ts';
 import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
@@ -139,6 +146,8 @@ import type { CheckRequestSettings } from './project-types.ts';
 import { openPullsRest, type ListedPull } from './collectors/github.ts';
 import { ownerRoleOf } from './send.ts';
 import { hasParent } from './session-caps.ts';
+import { grantRound, GRANT_ROUND_USAGE } from './grant-round.ts';
+import { leadOrOwner } from './review-cap.ts';
 
 export interface Io {
   env: NodeJS.ProcessEnv;
@@ -193,6 +202,8 @@ const VALUED = new Set([
   'body-file',
   'repo',
   'base',
+  'head',
+  'gate',
 ]);
 
 const FLAGS = new Set(['force']);
@@ -741,7 +752,9 @@ function unbundle(
               ? held.waiting_for_issues
               : [],
           );
+          const ended = endedWhileOpen(held);
           const waiting = facts.fields.issue_dependencies.filter((id) => {
+            if (ended.has(id)) return false;
             const done = facts.blockers.completed.get(id);
             return done === undefined
               ? !known.has(id) || waited.has(id)
@@ -814,6 +827,11 @@ export function run(argv: string[], io: Io): number {
       throw new Usage('--why is for decision');
     if (verb !== 'resolve' && parsed.options.has('text'))
       throw new Usage('--text is for resolve');
+    if (
+      verb !== 'grant-round' &&
+      (parsed.options.has('head') || parsed.options.has('gate'))
+    )
+      throw new Usage('--head and --gate are for grant-round');
     if (verb === 'show') {
       const text = format(current(paths), target(first));
       if (!text) {
@@ -936,6 +954,35 @@ export function run(argv: string[], io: Io): number {
         err: io.err,
         settings: io.checkRequest,
       });
+    }
+    if (verb === 'grant-round') {
+      if (
+        !first ||
+        second ||
+        [...parsed.options.keys()].some(
+          (key) => !['head', 'gate', 'reason'].includes(key),
+        )
+      )
+        throw new Usage(GRANT_ROUND_USAGE);
+      return grantRound(
+        {
+          target: first,
+          head: one(parsed, 'head'),
+          gate: one(parsed, 'gate'),
+          reason: one(parsed, 'reason'),
+        },
+        {
+          paths,
+          run: io.runner ?? realRunner,
+          now,
+          by,
+          lead:
+            by.split(':')[0] === 'lead' &&
+            leadOrOwner(io.env, () => readRoster(rosterPath(paths.root))?.lead),
+          out: io.out,
+          err: io.err,
+        },
+      );
     }
     if (verb === 'adopt') {
       const [, kind, pr] =
