@@ -6,6 +6,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['sweep'],
+  job: true,
   usage: [
     'crewmill sweep                    delete unused folders in the scratch root (sweep.ts; FACTORY_SWEEP)',
     'crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp',
