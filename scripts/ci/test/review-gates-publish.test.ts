@@ -69,6 +69,10 @@ function github(
         status: 200,
         body: { object: { sha: MAIN } },
       },
+      'GET /repos/owner/repo/pulls/7': {
+        status: 200,
+        body: { state: 'open', head: { sha: HEAD }, base: { ref: 'main' } },
+      },
       'GET /repos/owner/repo/installation': { status: 200, body: { id: 99 } },
       'POST /app/installations/99/access_tokens': {
         status: 201,
@@ -140,19 +144,21 @@ describe('publish', () => {
     );
     expect(calls.map(({ method, url }) => `${method} ${url}`)).toEqual([
       'GET /repos/owner/repo/git/ref/heads/main',
+      'GET /repos/owner/repo/pulls/7',
       'GET /repos/owner/repo/installation',
       'POST /app/installations/99/access_tokens',
       'POST /repos/owner/repo/check-runs',
       'DELETE /installation/token',
     ]);
     expect(calls[0]!.auth).toBe('Bearer workflow-token');
-    expect(calls[1]!.auth).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
-    expect(calls[2]!.body).toEqual({
+    expect(calls[1]!.auth).toBe('Bearer workflow-token');
+    expect(calls[2]!.auth).toMatch(/^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+    expect(calls[3]!.body).toEqual({
       repositories: ['repo'],
       permissions: { checks: 'write' },
     });
-    expect(calls[3]!.auth).toBe('Bearer scoped-token');
-    expect(calls[3]!.body).toEqual({
+    expect(calls[4]!.auth).toBe('Bearer scoped-token');
+    expect(calls[4]!.body).toEqual({
       name: 'Review gates',
       head_sha: HEAD,
       external_id: '7',
@@ -163,7 +169,42 @@ describe('publish', () => {
         summary: 'G5 approved aaaaaaaa.\nG6 approved aaaaaaaa.',
       },
     });
-    expect(calls[4]!.auth).toBe('Bearer scoped-token');
+    expect(calls[5]!.auth).toBe('Bearer scoped-token');
+  });
+
+  test.each([
+    ['a push since the judging read', { head: { sha: sha('e') } }],
+    ['a change of base', { base: { ref: 'other' } }],
+    ['a closed pull request', { state: 'closed' }],
+  ])(
+    'publishes nothing after %s, before touching the key',
+    async (_name, over) => {
+      const { fetch, calls } = github({
+        'GET /repos/owner/repo/pulls/7': {
+          status: 200,
+          body: {
+            state: 'open',
+            head: { sha: HEAD },
+            base: { ref: 'main' },
+            ...over,
+          },
+        },
+      });
+      await expect(publish(input(), fetch)).rejects.toThrow(
+        'pull request 7 is no longer open at aaaaaaaa into main: not published',
+      );
+      expect(calls).toHaveLength(2);
+    },
+  );
+
+  test('publishes nothing when the pull request cannot be read', async () => {
+    const { fetch, calls } = github({
+      'GET /repos/owner/repo/pulls/7': { status: 404 },
+    });
+    await expect(publish(input(), fetch)).rejects.toThrow(
+      'could not read pull request 7 (HTTP 404)',
+    );
+    expect(calls).toHaveLength(2);
   });
 
   test("refuses an answer judged by a commit that is no longer the base's tip, before touching the key", async () => {

@@ -10,6 +10,7 @@ import { parse } from 'yaml';
 import { installationName, withName } from '../installation.ts';
 import { FACTORY_HOME, PRODUCT_DIR } from '../project-bootstrap.ts';
 import { realRunner } from '../runner.ts';
+import { callerSessionId } from '../runtime/runtime.ts';
 import {
   callerFrom,
   DIGEST,
@@ -19,6 +20,7 @@ import {
   type SetupCaller,
 } from './approval.ts';
 import type { EngineDeps, SetupIo, SetupOptions } from './engine.ts';
+import type { SetupPasskeyProof } from './passkey-approval.ts';
 import {
   isAnswerValue,
   QUESTION_ID,
@@ -28,15 +30,21 @@ import {
 import { SETUP_STEPS } from './steps.ts';
 
 export const SETUP_USAGE =
-  'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> ... --owner-words <words>]';
+  'crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> ... --owner-words <words>] [--only <step> --approve <step>=<digest> --owner-passkey <file>]';
 
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/;
 
 /** The options, or why the arguments are refused. */
+export type ParsedSetupArgs = Omit<SetupOptions, 'answers' | 'ownerPasskey'> & {
+  repo?: string;
+  /** Where the owner's passkey yes is read from (`-` is standard input). */
+  ownerPasskeyFile?: string;
+};
+
 export function parseSetupArgs(
   args: readonly string[],
-): (Omit<SetupOptions, 'answers'> & { repo?: string }) | string {
-  const options: Omit<SetupOptions, 'answers'> & { repo?: string } = {
+): ParsedSetupArgs | string {
+  const options: ParsedSetupArgs = {
     dryRun: false,
     yes: false,
     planJson: false,
@@ -75,6 +83,13 @@ export function parseSetupArgs(
         const problem = ownerWordsRefusal(words);
         if (problem) return problem;
         options.ownerWords = words;
+      } else if (arg === '--owner-passkey') {
+        if (options.ownerPasskeyFile !== undefined)
+          return '--owner-passkey is given twice';
+        const next = args[++i];
+        if (next === undefined || (next.startsWith('--') && next !== '-'))
+          return '--owner-passkey needs a value';
+        options.ownerPasskeyFile = next;
       } else if (arg.startsWith('-'))
         return `unknown option ${arg.slice(0, 30)}`;
       else if (options.repo !== undefined) return 'too many arguments';
@@ -95,7 +110,21 @@ export function parseSetupArgs(
   if (plan && options.yes) return '--plan changes nothing: drop --yes';
   if (plan && options.dryRun)
     return '--plan already changes nothing: drop --dry-run';
-  if (options.approvals && options.ownerWords === undefined)
+  if (options.ownerPasskeyFile !== undefined) {
+    if (options.ownerWords !== undefined)
+      return '--owner-passkey and --owner-words are two answers to one question: give one';
+    if (options.approvals?.length !== 1)
+      return '--owner-passkey goes with one --approve <step>=<digest>, the plan it signed';
+    if (options.only !== options.approvals[0]!.step)
+      return `--owner-passkey applies one step: add --only ${options.approvals[0]!.step}`;
+    if (options.repo === undefined)
+      return '--owner-passkey needs the project it signed: give its owner/repo';
+  }
+  if (
+    options.approvals &&
+    options.ownerWords === undefined &&
+    options.ownerPasskeyFile === undefined
+  )
     return '--approve needs --owner-words: the owner’s yes, as they said it';
   if (options.ownerWords !== undefined && !options.approvals)
     return '--owner-words goes with --approve <step>=<digest>';
@@ -140,6 +169,43 @@ export function loadAnswersFile(path: string): Answers {
       );
   }
   return parsed as Answers;
+}
+
+/** Read the owner's passkey yes: a JSON file, or standard input for `-`. */
+export async function loadOwnerPasskey(
+  path: string,
+): Promise<SetupPasskeyProof> {
+  let text: string;
+  try {
+    text = readFileSync(path === '-' ? 0 : path, 'utf8');
+  } catch (error) {
+    throw new Error(
+      `setup: cannot read the owner passkey ${path === '-' ? 'from standard input' : path}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`,
+      { cause: error },
+    );
+  }
+  const { readSetupPasskeyProof } = await import('./passkey-approval.ts');
+  try {
+    return readSetupPasskeyProof(JSON.parse(text));
+  } catch (error) {
+    throw new Error(`setup: ${(error as Error).message}`, { cause: error });
+  }
+}
+
+/** The owner keys on factory origin/main and the dashboard's origin. */
+async function realOwnerPasskeys(env: NodeJS.ProcessEnv) {
+  const { loadOwnerKeysFromGit } = await import('../passkey.ts');
+  const { loadConfig } = await import('../dashboard/src/config.ts');
+  const { tailnetOrigin } = loadConfig(env);
+  if (!tailnetOrigin)
+    throw new Error(
+      'the dashboard has no tailnet origin (tailnet_host in its settings)',
+    );
+  const loaded = loadOwnerKeysFromGit();
+  if (loaded.error) throw new Error(loaded.error);
+  if (!loaded.keys.length)
+    throw new Error('no owner passkey is registered on factory origin/main');
+  return { keys: loaded.keys, origin: tailnetOrigin };
 }
 
 /** Reads one line from the terminal; a secret's is not echoed. */
@@ -263,7 +329,7 @@ async function installationHome(env: NodeJS.ProcessEnv) {
 /** The caller, the lead read from the project's roster. */
 async function setupCaller(env: NodeJS.ProcessEnv): Promise<SetupCaller> {
   let lead: string | undefined;
-  if (env.PASEO_AGENT_ID && env.FACTORY_AGENT_ROLE === 'lead')
+  if (callerSessionId(env) && env.FACTORY_AGENT_ROLE === 'lead')
     try {
       const { commandPaths } = await import('../command-registry.ts');
       const { readRoster } = await import('../product.ts');
@@ -305,6 +371,7 @@ export async function realEngineDeps(
     caller: forDoctor
       ? callerFrom(process.env, () => undefined)
       : await setupCaller(process.env),
+    ownerPasskeys: () => realOwnerPasskeys(process.env),
   };
 }
 
@@ -351,13 +418,18 @@ export async function setupCommand(
   if (first) return rerun(first);
   const { runSetup } = await import('./engine.ts');
   let answers: Answers;
+  let ownerPasskey: SetupPasskeyProof | undefined;
   try {
     answers = parsed.answersFile ? loadAnswersFile(parsed.answersFile) : {};
+    if (parsed.ownerPasskeyFile !== undefined)
+      ownerPasskey = await loadOwnerPasskey(parsed.ownerPasskeyFile);
   } catch (error) {
     process.stderr.write(`${(error as Error).message}\n`);
     return 2;
   }
-  const { repo, ...options } = parsed;
+  const { repo, ...rest } = parsed;
+  const options: Omit<ParsedSetupArgs, 'repo'> = { ...rest };
+  delete options.ownerPasskeyFile;
   const io = realSetupIo(interactive && !parsed.answersFile);
   let deps: EngineDeps;
   try {
@@ -368,6 +440,7 @@ export async function setupCommand(
   }
   return runSetup(deps, {
     ...options,
+    ...(ownerPasskey ? { ownerPasskey } : {}),
     answers: repo === undefined ? answers : { ...answers, repo },
   });
 }

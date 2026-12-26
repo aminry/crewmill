@@ -4,6 +4,7 @@ import { userInfo } from 'node:os';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { capWarnings } from './cap-warnings.ts';
+import { leadOrOwner } from './lead-check.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, refuseRealFactoryHome, type Paths } from './log.ts';
 import { readRoster } from './product.ts';
@@ -26,6 +27,7 @@ import {
   stageOperations,
 } from './project-operations.ts';
 import type { ProjectFile } from './project-types.ts';
+import { callerSessionId } from './runtime/runtime.ts';
 import { rosterPath, validReason } from './seat-state.ts';
 import { projectCapsOf } from './session-caps.ts';
 import { recordBatch, type Draft } from './state.ts';
@@ -96,8 +98,8 @@ export function configCommand(
         'Usage: crewmill config show | apply --file <patch.json> --reason <reason>',
       );
 
-    const caller = env.PASEO_AGENT_ID;
-    if (!leadOrOwner(env, paths))
+    const caller = callerSessionId(env);
+    if (!leadOrOwner(env, () => readRoster(rosterPath(paths.root))?.lead))
       throw new Error('Use the owner shell or current lead session');
 
     const patch = readPatch(file);
@@ -182,18 +184,4 @@ export function configCommand(
     out('crewmill config: ' + (error as Error).message);
     return 2;
   }
-}
-
-/** Whether the caller is the owner's shell (no agent identity) or the project's current lead session. */
-export function leadOrOwner(
-  env: NodeJS.ProcessEnv,
-  paths: { root: string },
-): boolean {
-  const caller = env.PASEO_AGENT_ID;
-  if (!caller && !env.FACTORY_AGENT_ROLE) return true;
-  return Boolean(
-    caller &&
-    env.FACTORY_AGENT_ROLE === 'lead' &&
-    caller === readRoster(rosterPath(paths.root))?.lead,
-  );
 }

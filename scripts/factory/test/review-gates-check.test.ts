@@ -7,6 +7,7 @@ import { FACTORY, type Project } from '../project.ts';
 import {
   answerLine,
   type Api,
+  checkArgs,
   type CheckDeps,
   type GateCheck,
   ghApi,
@@ -160,6 +161,19 @@ describe('reviewGatesCheck', () => {
       title: 'G5 and G6 approve aaaaaaaa',
       summary: 'G5 approved aaaaaaaa.\nG6 approved aaaaaaaa.',
     });
+  });
+
+  test("judges only while the event's head is still the pull request's head", () => {
+    const world = {
+      comments: by(g5(NUMBER, HEAD), g6(HEAD)),
+      compares: { [HEAD]: ahead([file(BOTH)]) },
+    };
+    expect(reviewGatesCheck(FACTORY, NUMBER, deps(world).deps, OLD)).toEqual({
+      skip: `#${NUMBER} is at aaaaaaaa, not the run's bbbbbbbb`,
+    });
+    expect(
+      judged(reviewGatesCheck(FACTORY, NUMBER, deps(world).deps, HEAD)),
+    ).toMatchObject({ head: HEAD, conclusion: 'success' });
   });
 
   test('fails a head a needed gate has not approved, naming it', () => {
@@ -643,5 +657,26 @@ describe('the answer line', () => {
     expect(
       parseJudged(answerLine(answer, { app: tip, judged: tip, attempt: '' })),
     ).toBe('the run attempt is not a number');
+  });
+});
+
+describe('the arguments', () => {
+  const head = 'a'.repeat(40);
+
+  test('are a pull request number and, from a workflow_run, its head', () => {
+    expect(checkArgs(['7'])).toEqual({ number: 7, head: undefined });
+    expect(checkArgs(['7', head])).toEqual({ number: 7, head });
+  });
+
+  test.each([
+    ['nothing', []],
+    ['a number that is no number', ['7x']],
+    ['a head that is no commit id', ['7', 'abc']],
+    ['an upper-case head', ['7', 'A'.repeat(40)]],
+    ['a third argument', ['7', head, head]],
+  ])('refuse %s', (_name, args) => {
+    expect(() => checkArgs(args)).toThrow(
+      'usage: review-gates-check.ts <pull request number> [<head commit>]',
+    );
   });
 });

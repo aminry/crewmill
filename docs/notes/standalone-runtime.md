@@ -90,3 +90,8 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - The supervisor serves the whole installation and runs with only `FACTORY_HOME`: modules it imports must not load a project file at import time (`log.ts` and `project.ts` do), and a test imports them with no project checkout.
 - The supervisor moves messages between a session's inbox and a turn's folder by rename at any time, while `crewmill` commands in other processes list and read the same folders.
   A reader skips a message file that is gone between the listing and its read (the move took it to the other folder), and a check for waiting work reads the inbox again after the turn's folder, so a message handed back in between is still seen.
+
+## Who a caller is
+
+- Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.
+  A check of `PASEO_AGENT_ID` alone refuses a standalone lead and takes a standalone session with no role for the owner's shell: before issue 311 the check had seven copies, and four of them did that.

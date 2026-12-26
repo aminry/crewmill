@@ -7,7 +7,8 @@
 import { createHash } from 'node:crypto';
 import { partialIssues } from '../closing-keywords.ts';
 import { json, type Runner } from '../runner.ts';
-import { isCurrentLeadSession } from '../send.ts';
+import { leadOrOwner } from '../lead-check.ts';
+import { callerSessionId } from '../runtime/runtime.ts';
 import type { Task, TaskStore } from '../task-store/store.ts';
 import { GOAL_LABEL } from './records.ts';
 import {
@@ -63,8 +64,7 @@ export function goalCallerProblem(
   env: NodeJS.ProcessEnv,
   lead: string | undefined,
 ): string | null {
-  if (!env.PASEO_AGENT_ID && !env.FACTORY_AGENT_ROLE) return null;
-  if (isCurrentLeadSession(env, lead)) return null;
+  if (leadOrOwner(env, () => lead)) return null;
   return "a goal is opened from the owner's shell or by the current lead session; from another session, send the outcome to the lead";
 }
 
@@ -78,8 +78,8 @@ export function goalActor(
   lead: string | undefined,
   verb: 'approve' | 'file',
 ): { actor: 'owner' | 'lead' } | { problem: string } {
-  if (!env.PASEO_AGENT_ID && !env.FACTORY_AGENT_ROLE) return { actor: 'owner' };
-  if (isCurrentLeadSession(env, lead)) return { actor: 'lead' };
+  if (leadOrOwner(env, () => lead))
+    return { actor: callerSessionId(env) ? 'lead' : 'owner' };
   return {
     problem:
       verb === 'approve'

@@ -6,9 +6,11 @@ This page is for contributors: what the factory's own CI runs, how the tests see
 flowchart TB
   subgraph hosted["GitHub-hosted CI (public, no secrets)"]
     tlt["Typecheck, lint and tests<br/>against the example project"]
+    lsp["Setup plan on Linux<br/>from a fresh clone"]
     pt["Public text"]
     fcr["Factory CI result"]
     tlt --> fcr
+    lsp --> fcr
   end
   subgraph inst["The installation (private logs)"]
     cr["crewmill contract-runs"]
@@ -36,6 +38,14 @@ On a slot each job first verifies that its slot started with fresh writable moun
 No job uploads an artifact; `scripts/factory/test/ci-workflow.test.ts` holds all of this.
 Factory CI installs dependencies into a fresh pnpm store for each job and disables Actions cache restoration.
 `Typecheck, lint and tests` stops after 30 minutes, and each `Contract of ...` job after 20.
+
+`Setup plan on Linux` runs a first install's setup plan as a person runs it on Linux (`scripts/ci/linux-setup-plan.ts`), and `Factory CI result` needs it.
+It always runs on a GitHub-hosted `ubuntu-24.04` runner, in a private repository too, since it starts the runner user's own systemd user manager with `loginctl enable-linger`, which a factory slot's container cannot.
+It gets pnpm with `corepack enable pnpm`, as `scripts/setup.sh` tells a Linux user to, clones the checkout's head afresh, and gives the run an empty home folder with no `XDG_RUNTIME_DIR`.
+Then it runs `scripts/setup.sh acme/shop --dry-run` and `crewmill setup --plan --json` from that home folder, once as a first install and once for an installation whose app and product checkout exist, so the `jobs` and `verify` steps plan too.
+A stand-in `gh` serves the example project as `acme/shop`, and every macOS-only command (`launchctl`, `sw_vers`, `security`, `brew`, `getconf DARWIN_*` and others) is a tripwire on the `PATH` that records its call.
+The job fails when the plan runs one of them, when its output names a `~/Library` path, a property list, launchd, `sw_vers` or a Homebrew install, when systemd's user manager does not answer, or when the plan does not name the systemd user units it installs.
+`scripts/factory/test/setup-linux-plan.test.ts` holds the same plan to the same checks on any host, with the system read as Linux.
 
 The project contract suites (`Contract of ...`) always run on the factory slots, because each needs a project's deploy key.
 Their listing fails for a merge-queue draft that holds a fork's pull request, or a member GitHub does not place in this repository, so no `Contract of ...` job runs a fork's code.
@@ -117,7 +127,7 @@ A public factory repository cannot hand its CI a project's deploy key, and anyon
 It works in two lanes, each a process with a lock and a state file of its own, so a queue draft never waits behind a pass of pull requests:
 
 - the queue lane runs the merge queue's drafts, and runs in every tick, so a new draft starts within a minute;
-- the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, with the base branch first until it has a result, so steady pushes cannot hold off its incident.
+- the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, closest to landing first (below).
 
 The two lanes' runs take turns, one suite at a time on the installation (`takeTurn` in `scripts/factory/contract-runs.ts`), since two suites at once on a loaded host took a contract test past its time limit, and a failed run on a queue draft takes it out of the queue.
 A queue run claims the next turn and waits for the run in flight to end, for up to 30 minutes; otherwise its pass ends and a later tick tries again.
@@ -143,7 +153,18 @@ A draft with a failed suite runs none of its other projects' suites, since it ca
 Each lane runs each other enabled project of the installation, in the registry's order, once per head (a suite that failed against a project's default branch also runs again once that branch moves, below):
 
 - in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
-- in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, ready ones first, and against the base branch.
+- in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, and against the base branch.
+
+Each run takes minutes and a pass runs only a few heads, so with many open pull requests the order decides what lands first.
+Each pass runs its heads closest to landing first (`workItems`):
+
+1. the base branch, so steady pushes cannot hold off its incident (once it has a result it runs nothing);
+2. ready pull requests whose required review gates approved the head, by the collector's state (`approvedAt`, as `crewmill status` counts an approval);
+3. ready pull requests awaiting review;
+4. draft pull requests.
+
+Within each of the last three, the head that has waited longest runs first, counted from when a pass first listed it (`waiting` in `contract-runs.json`), then the lowest number.
+When the collector's state cannot be read, no pull request counts as approved, and the ready ones run by their wait alone.
 
 A fork's pull request, whose code would run with the owner's login, runs only once G6 has approved its exact head and the lead has released that head with `crewmill fork-release <repo>#<pr> --head <sha>`, which posts a `fork-released <sha>` comment with the factory's reviewer login.
 Until then, and again after a later `CHANGES` on that head, the head is held: its `Contract runs` status stays pending, nothing of it runs, and the merge job waits on it rather than skipping it.

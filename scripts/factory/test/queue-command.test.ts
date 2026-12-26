@@ -11,6 +11,8 @@ import {
 } from '../queue-command.ts';
 import type { QueueGate } from '../queue-gate.ts';
 import type { Runner } from '../runner.ts';
+import { observeLandings } from '../base-recheck.ts';
+import { baseHistory, recheckSettings } from './base-recheck-fixture.ts';
 
 // PR #3814: the prose command (7630754696) was ignored; the bare command
 // (7632463505) got a Mergify reaction and a queue status linking to it.
@@ -537,4 +539,107 @@ describe('a closing reference to a Part-of issue', () => {
     expect(world.posts).toEqual([]);
     expect(err).toHaveBeenCalled();
   });
+});
+
+describe('a landing that deletes or renames source files', () => {
+  const RUN = 51234567890;
+  // The head's checks ran at 19:00, the move landed at 19:10.
+  function moved() {
+    const made = fixture();
+    const history = baseHistory('2026-12-11T18:00:00Z');
+    const checks = { created: '2026-12-11T19:00:00Z', labels: 0 };
+    const run = history.wrap((command, args, options) => {
+      const endpoint = args.find((arg) => arg.startsWith('repos/')) ?? '';
+      if (endpoint.startsWith(`repos/${PRODUCT.repo}/pulls?state=open&head=`)) {
+        expect(new URLSearchParams(endpoint.split('?')[1]).get('head')).toBe(
+          `${PRODUCT.owner}:builder/issue`,
+        );
+        return ok([world.pull]);
+      }
+      if (endpoint.includes('/actions/workflows/draft-checks.yml/runs?')) {
+        const event = new URLSearchParams(endpoint.split('?')[1]).get('event');
+        const runs =
+          event === 'pull_request'
+            ? [
+                {
+                  id: RUN,
+                  run_attempt: 1,
+                  path: '.github/workflows/draft-checks.yml',
+                  created_at: checks.created,
+                  event: 'pull_request',
+                  head_sha: HEAD,
+                  head_branch: 'builder/issue',
+                  head_repository: { full_name: PRODUCT.repo },
+                  pull_requests: [{ number: PR }],
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ]
+            : [];
+        return ok({ total_count: runs.length, workflow_runs: runs });
+      }
+      if (
+        endpoint.endsWith(`/actions/runs/${RUN}/attempts/1/jobs?per_page=100`)
+      )
+        return ok({
+          total_count: 3,
+          jobs: [
+            'Draft checks',
+            'Draft criterion coverage',
+            'Pre-queue checks',
+          ].map((name) => ({
+            name,
+            status: 'completed',
+            conclusion: 'success',
+          })),
+        });
+      if (endpoint === `${issue}/labels` && args.includes('POST')) {
+        expect(options?.input).toBe(
+          JSON.stringify({ labels: [recheckSettings.label] }),
+        );
+        checks.labels++;
+        return ok([]);
+      }
+      return made.run(command, args);
+    });
+    const { world } = made;
+    observeLandings({
+      root: made.paths.root,
+      run,
+      settings: recheckSettings,
+      now: new Date('2026-12-11T18:30:00Z'),
+      out: vi.fn(),
+    });
+    const landed = history.land('2026-12-11T19:10:00Z', [
+      history.rename('src/cart.ts', 'src/basket.ts'),
+    ]);
+    const command = (verb: 'queue' | 'requeue') =>
+      queueCommand(verb, [String(PR)], {
+        paths: made.paths,
+        run,
+        out: vi.fn(),
+        err: made.err,
+        checkRequest: recheckSettings,
+        now: new Date(AT),
+      });
+    return { ...made, checks, command, landed };
+  }
+
+  test.each(['queue', 'requeue'] as const)(
+    '%s posts nothing for a head whose checks last passed before it, and asks them again once',
+    (verb) => {
+      const { command, world, err, checks, landed } = moved();
+      expect(command(verb)).toBe(1);
+      expect(err).toHaveBeenLastCalledWith(
+        `#${PR} at ${HEAD} is not queued: its checks last passed before ${landed.slice(0, 8)} deleted or renamed source files; asked again. ${verb === 'queue' ? 'The factory queues it once they pass.' : 'Run requeue again once they pass.'}`,
+      );
+      expect(command(verb)).toBe(1);
+      expect(checks.labels).toBe(1);
+      expect(world.posts).toEqual([]);
+      // They passed again on the new base.
+      checks.created = '2026-12-11T19:30:00Z';
+      expect(command(verb)).toBe(0);
+      expect(world.posts).toEqual([`@mergifyio ${verb}`]);
+    },
+  );
 });

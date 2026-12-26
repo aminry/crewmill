@@ -76,7 +76,7 @@ export interface ReleaseDeps {
   project: Project;
   /** G6's reviewer name in `project.reviewers`. */
   g6: string;
-  /** Whether this session is the lead's (review-cap.ts leadOrOwner). */
+  /** Whether the caller is the lead or the owner's shell (lead-check.ts leadOrOwner). */
   lead: boolean;
   out: (line: string) => void;
   err: (line: string) => void;

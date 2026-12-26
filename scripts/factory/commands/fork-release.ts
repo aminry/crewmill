@@ -7,7 +7,7 @@ export default {
     'crewmill fork-release <repo>#<pr> --head <sha>  (the lead only: release a fork head G6 approved for the contract runs on the installation; a later head needs its own release)',
   ],
   async run(rest) {
-    const { leadOrOwner } = await import('../review-cap.ts');
+    const { leadOrOwner } = await import('../lead-check.ts');
     const { readRoster } = await import('../product.ts');
     const { realRunner } = await import('../runner.ts');
     const { FACTORY, G6_NAME } = await import('../project.ts');
