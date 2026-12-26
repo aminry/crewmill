@@ -52,6 +52,7 @@ function setup(
   for (const file of [
     'app-release.py',
     'project-bootstrap.ts',
+    'compile-cache.ts',
     'legacy-installation.ts',
     'installation.ts',
     'project-cli.ts',

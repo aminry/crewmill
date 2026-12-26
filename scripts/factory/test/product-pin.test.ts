@@ -84,6 +84,7 @@ describe('a product inside the app', () => {
       'project-env.sh',
       'project-cli.ts',
       'project-bootstrap.ts',
+      'compile-cache.ts',
       'legacy-installation.ts',
       'installation.ts',
       'project-file.ts',

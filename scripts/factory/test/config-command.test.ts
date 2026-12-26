@@ -497,6 +497,85 @@ describe('crewmill capacity --clear', () => {
   });
 });
 
+describe("the lead checks on the standalone runtime's sessions (issue 311)", () => {
+  const lead = 'c94c1fdd-aa71-4ee9-8287-28db14fcf2a2';
+  const refusal = 'Use the owner shell or current lead session';
+  const forkRefusal =
+    'crewmill fork-link: only the lead or the owner links a fork';
+  // A fork-link from the lead or the owner passes the lead check and stops at
+  // the next one, which reads nothing from GitHub.
+  const forkPassed = 'crewmill fork-link: forks land only in';
+  const callers = {
+    'a standalone lead': {
+      CREWMILL_SESSION_ID: lead,
+      FACTORY_AGENT_ROLE: 'lead',
+    },
+    'a Paseo lead': { PASEO_AGENT_ID: lead, FACTORY_AGENT_ROLE: 'lead' },
+    'the owner shell': {},
+  };
+  const refused = {
+    'a standalone session with no role': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+    },
+    "a standalone session with no role and the lead's ID": {
+      CREWMILL_SESSION_ID: lead,
+    },
+    'a standalone builder': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+      FACTORY_AGENT_ROLE: 'builder-c',
+    },
+    'an unrostered standalone lead': {
+      CREWMILL_SESSION_ID: 'a9311f5f-example',
+      FACTORY_AGENT_ROLE: 'lead',
+    },
+    'a Paseo session with no role': { PASEO_AGENT_ID: 'a9311f5f-example' },
+    'a Paseo builder': {
+      PASEO_AGENT_ID: lead,
+      FACTORY_AGENT_ROLE: 'builder-c',
+    },
+  };
+
+  test.each(Object.entries(callers))(
+    '%s passes config apply, capacity --clear and fork-link',
+    (_who, identity) => {
+      const f = fixture();
+      writeLeadRoster(f.home, lead);
+      const applied = f.apply({ startsPerTick: 2 }, identity);
+      expect(applied.status, applied.stdout + applied.stderr).toBe(0);
+      const audit = JSON.parse(readFileSync(f.log, 'utf8'));
+      expect(audit.fields.operator).toEqual(
+        'PASEO_AGENT_ID' in identity || 'CREWMILL_SESSION_ID' in identity
+          ? 'lead:' + lead
+          : expect.stringMatching(/^shell:/),
+      );
+      const cleared = f.run(['capacity', '--clear', 'claude'], identity);
+      expect(cleared.status, cleared.stdout + cleared.stderr).toBe(0);
+      const linked = f.run(['fork-link', 'other/repo#80', '12'], identity);
+      expect(linked.stderr).toContain(forkPassed);
+      expect(linked.status).toBe(1);
+    },
+  );
+
+  test.each(Object.entries(refused))(
+    '%s is refused by config apply, capacity --clear and fork-link',
+    (_who, identity) => {
+      const f = fixture();
+      writeLeadRoster(f.home, lead);
+      const applied = f.apply({ startsPerTick: 2 }, identity);
+      expect(applied.status).toBe(2);
+      expect(applied.stdout).toContain(refusal);
+      expect(existsSync(f.log)).toBe(false);
+      const cleared = f.run(['capacity', '--clear', 'claude'], identity);
+      expect(cleared.status).toBe(1);
+      expect(cleared.stderr).toContain(refusal);
+      expect(existsSync(join(f.home, 'capacity-cleared.json'))).toBe(false);
+      const linked = f.run(['fork-link', 'other/repo#80', '12'], identity);
+      expect(linked.status).toBe(2);
+      expect(linked.stderr.trim()).toBe(forkRefusal);
+    },
+  );
+});
+
 test('the current lead can apply routing settings and see their defaults and audit', () => {
   const f = fixture();
   const lead = 'c94c1fdd-aa71-4ee9-8287-28db14fcf2a2';

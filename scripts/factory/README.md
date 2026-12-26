@@ -100,7 +100,7 @@ crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle 
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
 crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
-crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words> | --owner-passkey <file>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words; Apply on the dashboard setup page passes a passkey yes to the digest of one step with --only <step> --owner-passkey -
+crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words> | --owner-passkey <file>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words; Apply on the dashboard setup page passes a passkey yes to the digest of one step with --only <step> --owner-passkey -; a plan that writes a ruleset or a branch protection or stores an Actions or environment secret is passkey-only: from a session --owner-words never applies it, only the owner's passkey yes or their own shell does
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
@@ -1048,6 +1048,8 @@ When `task.startWaves` is configured, the `Task start wave hold` line counts ope
 A main-red or train-priority issue is not counted there, since it starts whatever its wave.
 The counts describe the open backlog in those waves, including issues that may already be claimed or blocked for another reason.
 It reads only local state (the folded log the collectors keep current, the merge job's `factory-merge.json`, the capacity and cost files): it makes no GitHub request and sends no message.
+Where the merge job lands the product's own pull requests (a project that is the factory repository), an approved pull request that is not queued shows the merge job's own reason from its last pass for that exact head (`mergeJobReason`): the first requirement it found unmet, such as a gate, `Factory CI result`, the contract runs and their place in the contract order, a conflict or the hold label.
+The collector's blockers read only GitHub's checks, so without that line, for another project, or while the merge job has not yet judged the head, the line names those instead (`missing passing review gate`, `conflict with main` and the like).
 Its first line says how fresh that state is, and names any stale collector.
 Its `refused carries` line names each open pull request whose approval of an earlier head did not carry to its head, with the reason, until that reviewer approves the head itself.
 
@@ -1666,6 +1668,7 @@ The task runner archives finished sessions (after a factory landing's revert win
 `crewmill send rm` fails with "the RM is retired, send to lead".
 Only the kinds in the `ROUTES` table of `watch-notify.ts` are ever sent; every other line stays for the Haiku watcher, which summarises for the lead.
 A failed send is not recorded, so the next run tries again; a line that disappears is forgotten, so it is sent at once if it returns.
+When the agent runtime's session list cannot be read (a daemon still starting after a host restart), the job logs `session list unreadable: <reason>`, sends nothing to a session that tick and keeps each due line with its last send for the next tick, listing it as undelivered for the lead's watcher; only a recipient missing from a list that was read counts as gone.
 `watch/install.sh --uninstall` removes the job.
 
 Before it sends, the job runs `crewmill nightly`.
