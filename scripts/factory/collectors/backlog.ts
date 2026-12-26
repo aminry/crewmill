@@ -15,7 +15,7 @@ import { MAIN_RED_LABEL } from '../main-health.ts';
 import { type MainLog, readMain } from '../proof.ts';
 import type { Runner } from '../runner.ts';
 import {
-  issueBodyDependencies,
+  issueBodyDependencyLines,
   taskStore,
   type Task,
   type TaskBlockers,
@@ -345,6 +345,10 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       ? value
       : null;
   const planId = planIdOf(taskItem);
+  // A plan task's dependencies are its plan's, so its body's lines are not read.
+  const lines = planId
+    ? { ids: [], unread: [] }
+    : issueBodyDependencyLines(taskItem.body);
   const ranks = labels.flatMap((label) => {
     const rank = /^rank:([1-9])$/.exec(label)?.[1];
     return rank ? [Number(rank)] : [];
@@ -378,12 +382,11 @@ export function issueFacts(issue: TaskInput, blockers: string[] = []) {
       epic: value(LABELS.epic),
       plan_id: planId,
       depends_on: task ? dependsOn(taskItem.body) : [],
-      issue_dependencies: [
-        ...new Set([
-          ...(planId ? [] : issueBodyDependencies(taskItem.body)),
-          ...blockers,
-        ]),
-      ],
+      issue_dependencies: [...new Set([...lines.ids, ...blockers])],
+      // A `Depends on:` line that names nothing the dispatcher reads, so the
+      // issue would start without waiting (issue 362): the status report and
+      // the watch's `issue-depends-unread` tell the lead.
+      depends_on_unread: lines.unread.length ? lines.unread.slice(0, 3) : null,
       rank: ranks.length ? Math.min(...ranks) : null,
       blocked_label: labels.includes(LABELS.blocked) || null,
       // Not due yet: it waits for wave 2b, or the lead parked it.
