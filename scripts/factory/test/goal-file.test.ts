@@ -535,8 +535,17 @@ describe('who approves and files', () => {
         'file',
       ),
     ).toEqual({ actor: 'lead' });
-    // A lead session the roster no longer names, and a builder, are refused.
+    expect(
+      goalActor(
+        { CREWMILL_SESSION_ID: 'lead-1', FACTORY_AGENT_ROLE: 'lead' },
+        'lead-1',
+        'file',
+      ),
+    ).toEqual({ actor: 'lead' });
+    // A lead session the roster no longer names, a builder, and a standalone
+    // session with no role (issue 311) are refused.
     for (const env of [
+      { CREWMILL_SESSION_ID: 'lead-1' },
       { PASEO_AGENT_ID: 'old-lead', FACTORY_AGENT_ROLE: 'lead' },
       { PASEO_AGENT_ID: 'b-1', FACTORY_AGENT_ROLE: 'backend-a' },
       { FACTORY_AGENT_ROLE: 'lead' },

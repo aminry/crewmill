@@ -88,3 +88,8 @@ None of this has been checked against a real turn yet, so the adapter lists no k
 - On macOS, `kill(-pgid)` answers EPERM when the group's only member has exited and is not yet reaped; treat it as nothing left to signal.
 - A recorded pid may be another process after a restart, so the supervisor signals a turn only after `ps` shows its command line still holds the session's provider ID, and signals a leftover group only when it saw that CLI alive itself.
 - The supervisor serves the whole installation and runs with only `FACTORY_HOME`: modules it imports must not load a project file at import time (`log.ts` and `project.ts` do), and a test imports them with no project checkout.
+
+## Who a caller is
+
+- Read the caller's session through `callerSessionId` and decide a lead-only command with `leadOrOwner` (`scripts/factory/lead-check.ts`), never from `PASEO_AGENT_ID` alone.
+  A check of `PASEO_AGENT_ID` alone refuses a standalone lead and takes a standalone session with no role for the owner's shell: before issue 311 the check had seven copies, and four of them did that.

@@ -75,8 +75,15 @@ export default {
       return 0;
     }
     if (rest.length === 2 && rest[0] === '--clear') {
-      const { leadOrOwner } = await import('../config-command.ts');
-      if (!leadOrOwner(process.env, paths)) {
+      const { leadOrOwner } = await import('../lead-check.ts');
+      const { readRoster } = await import('../product.ts');
+      const { rosterPath } = await import('../seat-state.ts');
+      if (
+        !leadOrOwner(
+          process.env,
+          () => readRoster(rosterPath(paths.root))?.lead,
+        )
+      ) {
         process.stderr.write(
           'crewmill capacity --clear: Use the owner shell or current lead session\n',
         );

@@ -8,6 +8,7 @@
 // guard is the recorded yes, not a permission: an owner who wants a hard guard
 // runs approval steps from their own shell, which needs no record.
 import { createHash } from 'node:crypto';
+import { callerSessionId } from '../runtime/runtime.ts';
 import type { Change, SetupStep } from './step.ts';
 
 /** Who runs setup: the owner's shell, the project's seated lead, or another session. */
@@ -26,7 +27,7 @@ export function callerFrom(
   env: NodeJS.ProcessEnv,
   rosterLead: () => string | undefined,
 ): SetupCaller {
-  const session = env.PASEO_AGENT_ID || undefined;
+  const session = callerSessionId(env);
   const role = env.FACTORY_AGENT_ROLE || undefined;
   if (!session && !role) return { kind: 'owner' };
   if (session && role === 'lead') {

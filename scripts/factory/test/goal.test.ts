@@ -623,6 +623,17 @@ describe('who opens a goal', () => {
       ),
     ).toBe(refusal);
     expect(goalCallerProblem({ FACTORY_AGENT_ROLE: 'g6' }, LEAD)).toBe(refusal);
+    // The standalone runtime's lead may, and its session with no role is no
+    // owner's shell (issue 311).
+    expect(
+      goalCallerProblem(
+        { CREWMILL_SESSION_ID: LEAD, FACTORY_AGENT_ROLE: 'lead' },
+        LEAD,
+      ),
+    ).toBeNull();
+    expect(goalCallerProblem({ CREWMILL_SESSION_ID: LEAD }, LEAD)).toBe(
+      refusal,
+    );
     expect(
       goalCallerProblem(
         { PASEO_AGENT_ID: LEAD, FACTORY_AGENT_ROLE: 'lead' },
