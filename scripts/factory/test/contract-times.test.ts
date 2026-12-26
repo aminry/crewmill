@@ -300,15 +300,17 @@ describe('the reporter', () => {
       return true;
     }) as typeof process.stdout.write;
     try {
-      for (const [state, duration] of [
-        ['passed', 500],
-        ['passed', 501],
-        ['failed', 1],
+      for (const [name, state, duration, timeout] of [
+        ['half', 'passed', 500, 1000],
+        ['over', 'passed', 501, 1000],
+        ['failure', 'failed', 1, 1000],
+        ['unlimited', 'passed', 501, 0],
+        ['unlimited failure', 'failed', 1, 0],
       ] as const) {
         reporter.onTestCaseResult({
           module: { relativeModuleId: FILE },
-          fullName: state,
-          options: { timeout: 1000 },
+          fullName: name,
+          options: { timeout },
           result: () => ({ state }),
           diagnostic: () => ({ duration }),
           meta: () => ({
@@ -319,11 +321,17 @@ describe('the reporter', () => {
     } finally {
       process.stdout.write = write;
     }
+    expect(parseTestTimes(written.join(''))).toEqual(
+      new Map([
+        [`${FILE} > half`, { ms: 500, timeoutMs: 1000 }],
+        [`${FILE} > over`, { ms: 501, timeoutMs: 1000 }],
+      ]),
+    );
     const children = written.filter((line) =>
       line.startsWith('contract child times: '),
     );
     expect(children).toEqual(
-      ['passed', 'failed'].map(
+      ['over', 'failure', 'unlimited failure'].map(
         (name) =>
           `contract child times: ${JSON.stringify({ file: FILE, name, children: [{ api: 'spawnSync', ms: 1, importMs: 1 }] })}\n`,
       ),

@@ -21,6 +21,8 @@ The children appear in launch order, with the API and elapsed milliseconds from 
 A child still running when the test ends has no `ms` yet.
 A child launched with `spawnSync` can report its import duration by writing a line such as `contract import ms: 123.4` to captured stderr.
 The reporter records the rounded `importMs` and leaves that line in the test's stderr buffer.
+Concurrent tests are excluded because the worker cannot reliably attribute overlapping calls.
+Node's custom promisified exec and execFile bypass the wrappers.
 Only direct children of the test worker are timed.
 To see these diagnostics locally set `FACTORY_TEST_TIMES=1` when running `pnpm test:contract`.
 
