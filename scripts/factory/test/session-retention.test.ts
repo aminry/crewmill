@@ -246,30 +246,71 @@ describe('the session retention pass', () => {
     expect(t.kept(newest)).toBe(true);
   });
 
-  test.each([
-    ['a state file that is not JSON', 'state'],
-    ['a missing state file of its own project', 'missing'],
-    ['a review table that is not a list', 'reviews'],
-    ['no roster', 'roster'],
+  type Setup = ReturnType<typeof setup>;
+  /** With only these workspaces listed, the runtime's sessions as they are. */
+  const listing = (t: Setup, workspaces: { id?: string }[]) => ({
+    ...t.runtime,
+    workspace: { ...t.runtime.workspace, list: () => workspaces },
+  });
+  test.each<[string, (t: Setup) => Partial<SessionRetentionDeps>, RegExp]>([
+    [
+      'a state file that is not JSON',
+      (t) => (writeFileSync(join(t.sibling, 'state.json'), '{'), {}),
+      /could not be read/,
+    ],
+    [
+      'a missing state file of its own project',
+      (t) => ({ homes: [join(t.root, 'nowhere')] }),
+      /state\.json is missing/,
+    ],
+    [
+      'a review table that is not a list',
+      (t) => (writeFileSync(join(t.factory, 'review-sessions.json'), '{}'), {}),
+      /holds no review rows/,
+    ],
+    [
+      'a hand-off file that is not a record',
+      (t) => (writeFileSync(join(t.factory, 'seat-handoff.json'), '[]'), {}),
+      /holds no hand-off record/,
+    ],
+    [
+      'no roster',
+      () => ({ roster: () => null }),
+      /the roster could not be read/,
+    ],
+    [
+      'a session list without the lead',
+      () => ({
+        roster: () => ({ lead: '99999999-9999-4999-8999-999999999999' }),
+      }),
+      /does not hold the lead/,
+    ],
+    [
+      'an empty workspace list',
+      (t) => ({ runtime: listing(t, []) }),
+      /the workspace list is empty/,
+    ],
+    [
+      'a workspace without an ID',
+      (t) => ({ runtime: listing(t, [{}]) }),
+      /the workspace list has an unreadable entry/,
+    ],
+    [
+      'a retention under the 14-day floor',
+      () => ({ days: 13 }),
+      /not a whole number of days from 14/,
+    ],
   ])(
     'unreadable evidence (%s) stops the pass before it deletes anything',
-    (_, kind) => {
+    (_, prepare, reason) => {
       const t = setup();
       const old = t.session();
-      if (kind === 'state') writeFileSync(join(t.sibling, 'state.json'), '{');
-      if (kind === 'reviews')
-        writeFileSync(join(t.factory, 'review-sessions.json'), '{}');
-      const result = sessionRetention(
-        t.deps(
-          kind === 'roster'
-            ? { roster: () => null }
-            : kind === 'missing'
-              ? { homes: [join(t.root, 'nowhere')] }
-              : {},
-        ),
-      );
-      expect(result.refused).toBeTruthy();
-      expect(result.deleted).toEqual([]);
+      const result = sessionRetention(t.deps(prepare(t)));
+      expect(result).toEqual({
+        refused: expect.stringMatching(reason),
+        due: [],
+        deleted: [],
+      });
       expect(t.kept(old)).toBe(true);
     },
   );
@@ -561,6 +602,40 @@ describe("the workspace-sweep job's retention step", () => {
     expect(calls(t.log)).toEqual([]);
   });
 
+  test('on from a role with no session ID is refused, deleting nothing', () => {
+    const t = single();
+    expect(t.step('on', { FACTORY_AGENT_ROLE: 'backend-a' })).toMatchObject({
+      status: 2,
+      stderr: expect.stringContaining(
+        'session-retention on runs from its job, the owner shell or the current lead session',
+      ),
+    });
+    expect(calls(t.log)).toEqual([]);
+  });
+
+  test("on from the current lead's session deletes", () => {
+    const t = single();
+    const on = t.step('on', {
+      PASEO_AGENT_ID: lead,
+      FACTORY_AGENT_ROLE: 'lead',
+    });
+    expect([on.status, on.stderr]).toEqual([0, '']);
+    expect(t.deletes()).toEqual([`delete ${due} --json`]);
+  });
+
+  test('a project registry that cannot be read stops the pass', () => {
+    const t = single();
+    writeFileSync(join(t.home, 'projects.json'), '{');
+    // A project's own run, as the fan-out starts it: the factory refuses the
+    // registry before the pass, and nothing is listed or deleted.
+    const dry = t.step('dry', { FACTORY_PROJECT_ID: 'shop' });
+    expect(dry.status).not.toBe(0);
+    expect(dry.stdout + dry.stderr).toMatch(
+      /projects\.json is not valid JSON|the project registry could not be read/,
+    );
+    expect(calls(t.log)).toEqual([]);
+  });
+
   test('on deletes it by its whole ID, unless session-retention.off is in the factory home', () => {
     const t = single();
     writeFileSync(join(t.home, 'session-retention.off'), '');
@@ -613,5 +688,53 @@ describe("the workspace-sweep job's retention step", () => {
       `would delete ${due.replace(/^5/, '6')} (backend-a, archived 2026-01-01)`,
     );
     expect(calls(log).filter((line) => line.startsWith('ls'))).toHaveLength(2);
+  });
+});
+
+describe('the workspace-sweep tick', () => {
+  const tick = join(import.meta.dirname, '../workspace-sweep/tick.sh');
+
+  test.each([
+    ['the sweep passes and the retention step fails', 0, 1, 1],
+    ['the sweep fails and the retention step passes', 3, 0, 3],
+    ['both fail: the sweep’s status', 3, 1, 3],
+    ['both pass', 0, 0, 0],
+  ])('%s', (_, sweep, retention, status) => {
+    const root = realpathSync(testTempDir('session-retention-tick-'));
+    const home = join(root, 'home');
+    mkdirSync(home);
+    const checkout = projectFixture(join(home, 'product'));
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    // The two factory commands answer with the case's statuses; every other
+    // node run (loading the project) is the real one.
+    standIn(
+      join(bin, 'node'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        `  *"factory.ts workspace-sweep"*) echo sweep; exit ${sweep} ;;`,
+        `  *"factory.ts session-retention"*) echo retention; exit ${retention} ;;`,
+        'esac',
+        `exec '${process.execPath}' "$@"`,
+      ].join('\n'),
+    );
+    const result = spawnSync('bash', [tick], {
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: {
+        PATH: `${bin}:${process.env.PATH}`,
+        HOME: process.env.HOME,
+        TMPDIR: process.env.TMPDIR,
+        VITEST: '1',
+        FACTORY_HOME: home,
+        FACTORY_PRODUCT_DIR: checkout,
+        FACTORY_SESSION_RETENTION: 'dry',
+      },
+    });
+    expect([result.status, result.stdout]).toEqual([
+      status,
+      'sweep\nretention\n',
+    ]);
   });
 });

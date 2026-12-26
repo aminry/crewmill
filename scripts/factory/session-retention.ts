@@ -14,6 +14,9 @@
 //   an open issue's claim, an open ask), of this project or of any other
 //   project of the installation. A claim names a session by the first 8
 //   characters of its ID, so any such prefix keeps every session it starts.
+//   The collector folds in no factory pull request, so an open one keeps its
+//   owner only through the home of the factory repository's own project,
+//   when that project is registered in the same installation (issue 291).
 // - Unreadable evidence stops the whole pass before it deletes anything.
 // - `dry` lists the sessions a pass would delete; `on` deletes at most
 //   SESSION_RETENTION_BATCH of them per pass, oldest first, after inspecting
@@ -26,6 +29,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Roster } from './product.ts';
+import { MIN_SESSION_RETENTION_DAYS } from './project-operations.ts';
 import {
   RuntimeError,
   sessionNotFound,
@@ -195,9 +199,9 @@ export function sessionRetention(
     );
     return { refused: reason, due: [], deleted: [] };
   };
-  if (!Number.isInteger(deps.days) || deps.days < 1)
+  if (!Number.isInteger(deps.days) || deps.days < MIN_SESSION_RETENTION_DAYS)
     return refuse(
-      `the retention of ${deps.days} days is not a whole number of days`,
+      `the retention of ${deps.days} days is not a whole number of days from ${MIN_SESSION_RETENTION_DAYS}`,
     );
 
   const roster = deps.roster();
