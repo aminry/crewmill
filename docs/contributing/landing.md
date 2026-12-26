@@ -149,12 +149,13 @@ The queue's own drafts are not judged, and the check is in no `merge_conditions`
 
 While the queue is on, the merge job posts the queue command only on a head whose latest `Review gates` from the app passed, and dispatches the workflow for a head it would admit whose check is missing or failing, once per head every 15 minutes.
 It dispatches it the same way for a head it refuses on gates, fold-ins or the fork rules whose check still passed, since a run that should have turned it red published nothing (its `judge` failed, or `main` moved before `publish`).
+A refusal for a verdict every change needs is kept for 30 minutes while the pull request does not change, so on that path the job asks again after 30 minutes or the next update rather than 15.
 The first pass that sees a freeze, or the queue switched off, dispatches the workflow for every open pull request whose check passed, so it fails until the queue is open again.
 Each pass with the queue on reads the `review-gates` environment and the rulesets of `main` (four requests), and queues nothing while the environment admits anything but exactly `main`, lets administrators bypass it, or no active ruleset that includes `main` and does not exclude it keeps its pull-request rule and `Factory CI result` with no bypass actor; the lead gets an `INCIDENT` once per change, and the response is to put the setting back and rotate the app's key.
 
 Should the publisher stop working (a lost key, a broken workflow), nothing enters the queue, a revert included; with the queue switched off (`FACTORY_MERGE_QUEUE` unset) the job merges by its own rules and needs no check, so that is the way out while the publisher is fixed.
 
-What the check does not judge stays with the audit above: a hand merge, a forged verdict, the installation's contract runs (`Contract runs` is a commit status in `merge_conditions`), and the at most one pass between a freeze and the refresh of the checks.
+What the check does not judge stays with the audit above: a hand merge, a forged verdict, the installation's contract runs (`Contract runs` is a commit status in `merge_conditions`), the at most one pass between a freeze and the refresh of the checks, and a stale success on a head whose `Factory CI result` is not passing: the job reads CI before the gates and asks the publisher again only from the gates' refusals, so a success that a failed run left standing lasts there until CI passes on that head (Mergify requires CI too, so this matters only when a re-run turns CI green while a forged queue command waits).
 
 ## GitHub's merge queue
 

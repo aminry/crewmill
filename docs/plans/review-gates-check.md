@@ -164,4 +164,5 @@ Batching and parallel checks sized to CI capacity stay as they are: the conditio
 
 1. `publish` refuses an answer judged in another attempt of the run, so a re-run of `publish` alone publishes nothing: "The publisher".
 2. The merge job asks the publisher again for a refused head whose check still passed: "The publisher".
-3. The guard skips a ruleset that excludes the base, so an excluded `main` is not counted as guarded.
+3. The guard skips a ruleset whose `exclude` holds anything but plain refs of other branches (a name of the base, or an fnmatch pattern that may match it), so an excluded `main` is not counted as guarded.
+4. A refused head whose CI does not pass is not asked again, since the job reads CI before the gates; the landing doc lists it with the residuals.

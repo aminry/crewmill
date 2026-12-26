@@ -2623,6 +2623,8 @@ export function factoryMerge(deps: MergeDeps): {
    */
   const staleGate = (number: number, head: string) => {
     if (!gate || !queueOn || frozen || gateGuard || !merges) return;
+    // Read the check only when a dispatch is due.
+    if (!gateDispatchDue(gateDispatches[number], head, now)) return;
     try {
       if (gateRunProblem(gate, gateRun(head), head) !== null) return;
     } catch (error) {
@@ -2632,10 +2634,7 @@ export function factoryMerge(deps: MergeDeps): {
       );
       return;
     }
-    if (
-      gateDispatchDue(gateDispatches[number], head, now) &&
-      dispatchGate(number, head)
-    )
+    if (dispatchGate(number, head))
       say(
         `#${number}: ${gate.name} passed on ${short(head)}, which is refused: asked ${gate.workflow} to judge it again`,
       );

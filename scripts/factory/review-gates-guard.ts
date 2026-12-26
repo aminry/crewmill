@@ -81,15 +81,23 @@ export function guardProblem(
         };
       }[];
     }>(`rulesets/${String(listed.id)}`);
-    // A ruleset covers the base only when it includes it and excludes it by
-    // none of the same names.
+    // A ruleset covers the base when it names it in `include` (a pattern there
+    // is not counted) and its `exclude` holds only plain refs of other
+    // branches: an fnmatch pattern there (`refs/heads/*`) may match the base.
     const names = ['~DEFAULT_BRANCH', '~ALL', `refs/heads/${base}`];
-    const namesBase = (list: unknown) =>
-      (Array.isArray(list) ? list : []).some((ref) =>
-        names.includes(String(ref)),
-      );
     const refs = ruleset.conditions?.ref_name;
-    if (!namesBase(refs?.include) || namesBase(refs?.exclude)) continue;
+    const include = Array.isArray(refs?.include) ? refs.include : [];
+    const exclude = Array.isArray(refs?.exclude) ? refs.exclude : [];
+    if (!include.some((ref) => names.includes(String(ref)))) continue;
+    if (
+      !exclude.every((ref) => {
+        const name = String(ref);
+        return (
+          /^refs\/heads\/[^*?[\]\\{}!]+$/.test(name) && !names.includes(name)
+        );
+      })
+    )
+      continue;
     const rules = Array.isArray(ruleset.rules) ? ruleset.rules : [];
     const guards =
       Array.isArray(ruleset.bypass_actors) &&

@@ -5212,12 +5212,13 @@ describe('the merge queue (issue 352)', () => {
       environment: 'review-gates',
     };
     const gated: Project = { ...project, gateCheck: GATE };
-    const gatePass = (now = NOW) =>
+    const gatePass = (now = NOW, on: Project = gated) =>
       factoryMerge({
         paths,
         run,
         write: true,
-        project: gated,
+        project: on,
+        factoryRepo: FACTORY_REPO,
         scratch: join(paths.root, 'scratch'),
         contractTargets: () => CONTRACT_TARGETS,
         notify: (owner, message) => {
@@ -5470,7 +5471,15 @@ describe('the merge queue (issue 352)', () => {
         },
         'no active ruleset on',
       ],
-      ...['~DEFAULT_BRANCH', '~ALL', `refs/heads/${FACTORY.base}`].map(
+      ...[
+        '~DEFAULT_BRANCH',
+        '~ALL',
+        `refs/heads/${FACTORY.base}`,
+        // GitHub takes fnmatch patterns in `exclude`, which may match the base.
+        'refs/heads/*',
+        'refs/heads/**',
+        `refs/heads/${FACTORY.base.slice(0, 2)}*`,
+      ].map(
         (excluded) =>
           [
             `the base excluded as ${excluded}`,
@@ -5504,6 +5513,53 @@ describe('the merge queue (issue 352)', () => {
       expect(posted()).toEqual([]);
       expect(lines.join('\n')).toContain(reason);
       expect(desk).toHaveLength(1);
+    });
+
+    test("a ruleset that excludes only another branch's plain ref still guards the base", () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      (
+        world.rulesetDetails![1] as {
+          conditions: { ref_name: { exclude?: string[] } };
+        }
+      ).conditions.ref_name.exclude = ['refs/heads/release'];
+      gatePass();
+      expect(posted()).toEqual(['@mergifyio queue']);
+      expect(desk).toEqual([]);
+    });
+
+    test('a refused head with a passing check is not asked again while the guard reports a problem', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `g6-changes ${HEAD}`,
+      });
+      world.environment = {
+        ...(world.environment as object),
+        can_admins_bypass: true,
+      };
+      gatePass();
+      expect(posted()).toEqual([]);
+      expect(world.dispatched).toBeUndefined();
+    });
+
+    test('a fork refused on the fork rules with a passing check asks the publisher again', () => {
+      const pull = ready(80);
+      pull.head = {
+        ...pull.head!,
+        repo: { full_name: 'someone/crewmill-fork' },
+      };
+      pull.base = { ...pull.base!, repo: { private: false } };
+      pull.body = 'A change.';
+      pull.title = 'Fixes #12';
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      const { lines } = gatePass(NOW, { ...gated, forks: true });
+      expect(posted()).toEqual([]);
+      expect(lines.join('\n')).toContain(
+        'not merged, its title names an issue or pull request',
+      );
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
     });
 
     test('an unreadable guard queues nothing that pass, with no incident', () => {
