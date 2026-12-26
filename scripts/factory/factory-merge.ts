@@ -2538,8 +2538,18 @@ export function factoryMerge(deps: MergeDeps): {
     if (!Array.isArray(runs)) throw new Unreadable('check runs: not a list');
     return latestGateRun(gate!, runs, head);
   };
-  /** Asks the publisher to judge `number` again; whether GitHub took it. */
-  const dispatchGate = (number: number, head: string): boolean => {
+  /**
+   * Asks the publisher to judge `number` again; whether GitHub took it. A
+   * freeze's or a switch-off's `refresh` does not count toward the head's 15
+   * minutes: nothing reads them while the queue is not open, and the first
+   * open pass asks again at once for each check the refresh turned to failing,
+   * so the freeze's end re-admits its heads without waiting.
+   */
+  const dispatchGate = (
+    number: number,
+    head: string,
+    refresh = false,
+  ): boolean => {
     const asked = run(
       'gh',
       gateDispatchArgs(repo, project.base, gate!, number),
@@ -2551,7 +2561,8 @@ export function factoryMerge(deps: MergeDeps): {
       );
       return false;
     }
-    gateDispatches[number] = { head, at: now.toISOString() };
+    if (refresh) delete gateDispatches[number];
+    else gateDispatches[number] = { head, at: now.toISOString() };
     save();
     return true;
   };
@@ -2603,7 +2614,7 @@ export function factoryMerge(deps: MergeDeps): {
           all = false;
           continue;
         }
-        if (dispatchGate(number, head))
+        if (dispatchGate(number, head, true))
           say(
             `#${number}: asked ${gate.workflow} to judge it again, the queue is ${queueState}`,
           );
