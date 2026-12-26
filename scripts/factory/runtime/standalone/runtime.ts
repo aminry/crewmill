@@ -9,6 +9,8 @@ import { isAbsolute, join } from 'node:path';
 import { lockHolder } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import {
+  hostOf,
+  LOCAL_HOST,
   RuntimeError,
   type AgentRuntime,
   type DescribedOperation,
@@ -25,6 +27,11 @@ import {
   type SessionSpec,
   type StartedSession,
 } from '../runtime.ts';
+import {
+  INSTALLATION_SETTINGS_FILE,
+  listedHost,
+  readInstallationSettings,
+} from '../settings.ts';
 import { settleArchivedWorkspace, workspaceUsers } from './archive.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { STANDALONE_ADAPTERS } from './adapters.ts';
@@ -94,6 +101,7 @@ function sessionView(
     createdAt: record.createdAt,
     updatedAt: record.lastActivityAt,
     archivedAt: record.archivedAt ?? null,
+    ...(record.host ? { host: record.host } : {}),
   };
 }
 
@@ -176,8 +184,37 @@ export function createStandaloneRuntime(
     return { cwd: realpathSync(workspace) };
   };
 
+  /**
+   * A spec's host: `local`, or one installation-settings.json lists, where
+   * this runtime cannot run turns or open workspaces until it has a turn host
+   * for it (docs/plans/remote-runtime.md, "The turn-host seam"), so it is
+   * refused rather than run on this host.
+   */
+  const checkHost = (
+    spec: { host?: string },
+    what: 'sessions' | 'workspaces',
+  ) => {
+    const host = hostOf(spec);
+    if (host === LOCAL_HOST) return;
+    let listed: boolean;
+    try {
+      listed = !!listedHost(readInstallationSettings(options.home), host);
+    } catch (error) {
+      return refuse(`host ${host}: ${(error as Error).message}`);
+    }
+    if (!listed)
+      refuse(
+        `no host ${JSON.stringify(host)} is listed in ${INSTALLATION_SETTINGS_FILE}`,
+      );
+    throw new RuntimeError(
+      `the standalone runtime cannot run ${what} on host ${host} yet: it runs them only on this installation's host (${LOCAL_HOST})`,
+      { reason: 'not-implemented' },
+    );
+  };
+
   /** Everything `start` refuses, checked before it writes anything (a dry run's `describe` too). */
   const checkStart = (spec: SessionSpec) => {
+    checkHost(spec, 'sessions');
     const adapter = adapters[spec.entry.provider];
     if (!adapter)
       throw new RuntimeError(
@@ -497,6 +534,7 @@ export function createStandaloneRuntime(
         }
         case 'workspace.create': {
           const { spec } = operation;
+          checkHost(spec, 'workspaces');
           return spec.isolation === 'local'
             ? `standalone workspace: local on ${spec.path}`
             : `git worktree add -b ${spec.branch} -- <home>/worktrees/${spec.slug} ${spec.base} (in the repository of ${spec.path})`;
@@ -508,6 +546,7 @@ export function createStandaloneRuntime(
 
     workspace: {
       create(spec) {
+        checkHost(spec, 'workspaces');
         return workspaces.view(workspaces.create(spec));
       },
       list() {

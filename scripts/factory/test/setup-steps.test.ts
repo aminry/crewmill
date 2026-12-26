@@ -177,6 +177,7 @@ describe('read-only allowlist and installation settings', () => {
     expect(readInstallationSettings(home)).toEqual({
       version: 1,
       runtime: 'paseo',
+      hosts: [],
     });
     writeFileSync(
       installationSettingsPath(home),
@@ -186,6 +187,7 @@ describe('read-only allowlist and installation settings', () => {
     expect(readInstallationSettings(home)).toEqual({
       version: 1,
       runtime: 'standalone',
+      hosts: [],
     });
     expect(() => parseInstallationSettings('not json')).toThrow(
       /not valid JSON/,
@@ -1185,6 +1187,72 @@ describe('runtime step', () => {
         suggestion: 'standalone',
       }),
     ]);
+  });
+
+  test('with remote hosts listed, offers only the standalone runtime and keeps the hosts', async () => {
+    const userHome = testTempDir('setup-hosts-rt-home-');
+    writeFileSync(join(userHome, '.claude.json'), '{}\n', { mode: 0o600 });
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const harness = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude', 'codex'],
+        claude: 'logged-in',
+      }),
+      { userHome },
+    );
+    const text = `${JSON.stringify({
+      version: 1,
+      runtime: 'standalone',
+      hosts: [
+        {
+          name: 'build-1',
+          ssh: 'build-1',
+          maxTurns: 2,
+          roles: ['review'],
+          providers: ['claude'],
+        },
+      ],
+    })}\n`;
+    writeFileSync(installationSettingsPath(harness.home), text, {
+      mode: 0o600,
+    });
+    // The recorded runtime stands, so nothing is asked or changed.
+    expect(await runSetup(harness.deps, options({ planJson: true }))).toBe(0);
+    const plan = JSON.parse(harness.out.join('\n'));
+    expect(plan.steps[0].questions).toEqual([]);
+    expect(JSON.stringify(plan.steps[0])).toContain(
+      'paseo: not offered, since a remote host is listed and only the standalone runtime runs sessions there',
+    );
+    expect(plan.steps[0].changes).toEqual([]);
+    // Paseo is refused as an answer, and the file stays as it was.
+    const refused = makeHarness(
+      [step],
+      runtimeRunner({
+        paseoInstalled: true,
+        paseoRunning: true,
+        paseoProviders: ['claude'],
+        claude: 'logged-in',
+      }),
+      { home: harness.home, userHome },
+    );
+    expect(
+      await runSetup(
+        refused.deps,
+        options({ yes: true, answers: { runtime: 'paseo' } }),
+      ),
+    ).toBe(2);
+    expect(refused.err[0]).toContain(
+      'the answer is one of standalone, not "paseo"',
+    );
+    expect(readFileSync(installationSettingsPath(harness.home), 'utf8')).toBe(
+      text,
+    );
   });
 
   test('fails verify when no runtime is usable', async () => {
