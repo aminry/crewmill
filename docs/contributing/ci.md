@@ -117,7 +117,7 @@ A public factory repository cannot hand its CI a project's deploy key, and anyon
 It works in two lanes, each a process with a lock and a state file of its own, so a queue draft never waits behind a pass of pull requests:
 
 - the queue lane runs the merge queue's drafts, and runs in every tick, so a new draft starts within a minute;
-- the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, with the base branch first until it has a result, so steady pushes cannot hold off its incident.
+- the pulls lane runs pull requests and the base branch, started apart at most every 5 minutes, for at most 3 heads and 20 minutes of new starts a pass, closest to landing first (below).
 
 The two lanes' runs take turns, one suite at a time on the installation (`takeTurn` in `scripts/factory/contract-runs.ts`), since two suites at once on a loaded host took a contract test past its time limit, and a failed run on a queue draft takes it out of the queue.
 A queue run claims the next turn and waits for the run in flight to end, for up to 30 minutes; otherwise its pass ends and a later tick tries again.
@@ -143,7 +143,18 @@ A draft with a failed suite runs none of its other projects' suites, since it ca
 Each lane runs each other enabled project of the installation, in the registry's order, once per head (a suite that failed against a project's default branch also runs again once that branch moves, below):
 
 - in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
-- in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, ready ones first, and against the base branch.
+- in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, and against the base branch.
+
+Each run takes minutes and a pass runs only a few heads, so with many open pull requests the order decides what lands first.
+Each pass runs its heads closest to landing first (`workItems`):
+
+1. the base branch, so steady pushes cannot hold off its incident (once it has a result it runs nothing);
+2. ready pull requests whose required review gates approved the head, by the collector's state (`approvedAt`, as `crewmill status` counts an approval);
+3. ready pull requests awaiting review;
+4. draft pull requests.
+
+Within each of the last three, the head that has waited longest runs first, counted from when a pass first listed it (`waiting` in `contract-runs.json`), then the lowest number.
+When the collector's state cannot be read, no pull request counts as approved, and the ready ones run by their wait alone.
 
 A fork's pull request, whose code would run with the owner's login, runs only once G6 has approved its exact head and the lead has released that head with `crewmill fork-release <repo>#<pr> --head <sha>`, which posts a `fork-released <sha>` comment with the factory's reviewer login.
 Until then, and again after a later `CHANGES` on that head, the head is held: its `Contract runs` status stays pending, nothing of it runs, and the merge job waits on it rather than skipping it.

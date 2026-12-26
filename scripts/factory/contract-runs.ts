@@ -9,7 +9,8 @@
 //
 //   - for each open pull request of the factory from a branch of its own
 //     repository (never a fork's: its code would run as the owner) and for the
-//     factory's base branch, at most once per head;
+//     factory's base branch, at most once per head, closest to landing
+//     first (workItems);
 //   - against each other enabled project of the installation, in the
 //     registry's order, numbered `Contract: project <n>`, at the project's
 //     default branch or the merge ref a `Contract pair:` line names;
@@ -200,6 +201,11 @@ export interface ContractState {
   forks?: Record<string, ForkHoldRecord>;
   /** Open fork pull requests past FORK_TRACK_LIMIT at the last pass, for `crewmill status`. */
   untrackedForks?: number;
+  /**
+   * The pulls lane's open pull request heads, each with when a pass first
+   * listed it: within a class the longest wait runs first (workItems).
+   */
+  waiting?: Record<string, string>;
 }
 
 /**
@@ -681,13 +687,38 @@ export const isQueueDraft = (pull: OpenPull) =>
   pull.author.is_bot === true;
 
 /**
- * The heads to run, most urgent first: the merge queue's drafts in queue
- * order, then ready pull requests and draft pull requests, each most recently
- * updated first, and the base branch last. Mergify opens a draft for each
- * place in the queue in turn, so the lowest number is the front one: its
- * check timeout comes first, the drafts behind it hold its pull requests, and
- * they cannot land before it. contractRuns moves the base branch to the front
- * of a pulls pass until it has a complete result. A fork's pull request, and a
+ * How close a head is to landing, from 0 (closest): a merge-queue draft, which
+ * holds the queue, the base branch, a ready pull request whose required gates
+ * approved its head, a ready one awaiting review, then a draft.
+ */
+export type WorkClass = 0 | 1 | 2 | 3 | 4;
+
+/** What orders the pull requests within workItems beyond GitHub's list. */
+export interface WorkOrder {
+  /**
+   * Whether every review gate the pull request needs approved this exact
+   * head, by the collector's state; none is approved without it.
+   */
+  approved?: (number: number, head: string) => boolean;
+  /**
+   * When the head started waiting (ms), the lane's `waiting` record; a head
+   * it does not know waits from now, behind every known one.
+   */
+  waitingSince?: (head: string) => number | undefined;
+}
+
+/**
+ * The heads to run, closest to landing first (WorkClass): the merge queue's
+ * drafts in queue order, the base branch, ready pull requests whose required
+ * gates approved the head, ready ones awaiting review, then draft pull
+ * requests, each of the last three longest wait first, then lowest number.
+ * Each pass runs only a few heads and every run takes minutes, so with many
+ * open pull requests this order decides what lands first. Mergify opens a
+ * draft for each place in the queue in turn, so the lowest number is the
+ * front one: its check timeout comes first, the drafts behind it hold its pull
+ * requests, and they cannot land before it. The base branch comes before any
+ * pull request, so steady pushes cannot hold off a red base's incident, and
+ * once it has a result it runs nothing. A fork's pull request, and a
  * queue draft holding one, is held unless `forkHolds` clears its head (null):
  * G6 approved it and the lead released it (fork-release.ts). Mergify's other
  * branches are left out.
@@ -697,6 +728,7 @@ export function workItems(
   base: string,
   baseHead: string | null,
   forkHolds: ReadonlyMap<number, string | null> = new Map(),
+  order: WorkOrder = {},
 ): WorkItem[] {
   const forkHold = (pull: OpenPull) =>
     pull.isCrossRepository !== false
@@ -711,12 +743,26 @@ export function workItems(
         QUEUE_BRANCH.test(pull.headRefName)),
   );
   const queued = isQueueDraft;
+  const classOf = new Map<OpenPull, WorkClass>(
+    own.map((pull) => [
+      pull,
+      queued(pull)
+        ? 0
+        : pull.isDraft
+          ? 4
+          : order.approved?.(pull.number, pull.headRefOid)
+            ? 2
+            : 3,
+    ]),
+  );
+  const since = (pull: OpenPull) =>
+    queued(pull)
+      ? 0
+      : (order.waitingSince?.(pull.headRefOid) ?? Number.MAX_SAFE_INTEGER);
   own.sort(
     (a, b) =>
-      Number(queued(b)) - Number(queued(a)) ||
-      (queued(a) && queued(b) ? a.number - b.number : 0) ||
-      Number(a.isDraft) - Number(b.isDraft) ||
-      Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+      classOf.get(a)! - classOf.get(b)! ||
+      since(a) - since(b) ||
       a.number - b.number,
   );
   const items: WorkItem[] = own.map((pull) =>
@@ -765,7 +811,7 @@ export function workItems(
         },
   );
   if (baseHead && SHA.test(baseHead))
-    items.push({
+    items.splice(items.filter((item) => item.kind === 'queue').length, 0, {
       subject: base,
       head: baseHead,
       ref: `refs/heads/${base}`,
@@ -836,6 +882,12 @@ export interface ContractRunDeps {
   turnWaitMs?: number;
   /** Measures the host's pace while the tests run; startPace by default. */
   pace?: StartPace;
+  /**
+   * Whether every review gate a pull request needs approved this exact head,
+   * by the collector's state, so an approved, ready one runs before those
+   * awaiting review (workItems); none is approved without it.
+   */
+  approved?: (number: number, head: string) => boolean;
 }
 
 /** One pass; false when something could not be read, a queue draft's member included. */
@@ -962,10 +1014,27 @@ export function contractRuns(deps: ContractRunDeps): boolean {
       `contract-runs: ${FORK_READS_PER_PASS} fork reads this pass; ${forksUnread} more stay held until a later one`,
     );
   state.forks = forks;
-  if (lane === 'pulls') state.untrackedForks = untracked;
-  const items = workItems(pulls, deps.base, baseHead, forkHolds).filter(
-    (item) => (item.kind === 'queue') === (lane === 'queue'),
-  );
+  if (lane === 'pulls') {
+    state.untrackedForks = untracked;
+    // Each open head waits from when a pass first listed it; a closed one,
+    // or an older head of a pull request, is dropped.
+    const listed = new Date(started).toISOString();
+    const since = state.waiting ?? {};
+    state.waiting = Object.fromEntries(
+      pulls
+        .filter((pull) => SHA.test(pull.headRefOid) && !isQueueDraft(pull))
+        .map(({ headRefOid }) => [headRefOid, since[headRefOid] ?? listed]),
+    );
+  }
+  const waiting = state.waiting ?? {};
+  const items = workItems(pulls, deps.base, baseHead, forkHolds, {
+    // The queue lane runs only queue drafts, which need no approval read.
+    ...(deps.approved && lane === 'pulls' ? { approved: deps.approved } : {}),
+    waitingSince: (head) => {
+      const at = Date.parse(waiting[head] ?? '');
+      return Number.isFinite(at) ? at : undefined;
+    },
+  }).filter((item) => (item.kind === 'queue') === (lane === 'queue'));
   // Drafts GitHub could not tell all members of this pass: no status, no run.
   const unread = new Set<string>();
   for (const item of items)
@@ -1011,17 +1080,6 @@ export function contractRuns(deps: ContractRunDeps): boolean {
             `member #${member.number} is not in the open list and is a fork's or may be`,
         )[0];
     }
-  // The base branch goes first until it has a result for every target, so
-  // steady pushes to pull requests cannot hold off a red base's incident.
-  const baseAt = items.findIndex((item) => item.kind === 'base');
-  if (baseAt > 0) {
-    const record = state.heads[items[baseAt]!.head];
-    const complete =
-      record &&
-      samePlan(record, contractPlan('', deps.targets)) &&
-      recordComplete(record);
-    if (!complete) items.unshift(...items.splice(baseAt, 1));
-  }
   const save = () => {
     if (writes) writeContractState(root, state, lane);
   };
