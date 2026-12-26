@@ -1,6 +1,6 @@
 // Shared read-only probes for agent runtimes and provider CLIs, used by the
 // `runtime` and `accounts` setup steps. Never reads or logs credential values.
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ANTIGRAVITY_CLAUDE,
@@ -12,6 +12,7 @@ import { probePaseo, type PaseoDetection } from '../runtime/paseo.ts';
 import { knownVersion } from '../runtime/standalone/adapter.ts';
 import { hasAntigravityLogin } from '../runtime/standalone/antigravity.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
+import { hasGeminiLogin } from '../runtime/standalone/gemini.ts';
 
 export { probePaseo, type PaseoDetection };
 
@@ -20,14 +21,15 @@ export type ProviderCli = (typeof PROVIDER_CLIS)[number];
 
 /**
  * The standalone runtime's provider each CLI runs, or null for one it has no
- * adapter for yet: Antigravity's `agy` runs the factory's Gemini entries, and
- * the Gemini CLI (`gemini`) has no adapter.
+ * adapter for yet: Antigravity's `agy` runs the factory's `antigravity`
+ * entries (its Gemini and Claude models), and Google's Gemini CLI (`gemini`)
+ * runs the `gemini` ones.
  */
 export const CLI_PROVIDER: Record<ProviderCli, string | null> = {
   claude: 'claude',
   codex: 'codex',
   agy: 'antigravity',
-  gemini: null,
+  gemini: 'gemini',
 };
 
 export interface ProviderCliDetection {
@@ -79,15 +81,6 @@ function parseJson(text: string): unknown {
     return JSON.parse(text);
   } catch {
     return null;
-  }
-}
-
-function nonEmptyFile(path: string): boolean {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size > 2;
-  } catch {
-    return false;
   }
 }
 
@@ -224,24 +217,18 @@ function detectProviderCli(
       };
     }
     case 'gemini': {
-      const hasEnvKey = Boolean(
-        env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim(),
-      );
-      const hasCreds =
-        userHome !== '' &&
-        (nonEmptyFile(join(userHome, '.gemini', 'oauth_creds.json')) ||
-          nonEmptyFile(join(userHome, '.gemini', 'google_accounts.json')));
-      const loggedIn = hasEnvKey || hasCreds;
+      const login = hasGeminiLogin(env, userHome);
       return {
         cli,
         installed: true,
         version,
-        loggedIn,
-        detail: loggedIn
-          ? hasEnvKey
+        loggedIn: login !== null,
+        detail:
+          login === 'api-key'
             ? 'logged in (API key)'
-            : 'logged in'
-          : 'not logged in (run `gemini` to sign in or set GEMINI_API_KEY)',
+            : login
+              ? 'logged in'
+              : 'not logged in (run `gemini` to sign in or set GEMINI_API_KEY)',
       };
     }
   }
@@ -296,8 +283,8 @@ export function paseoAccountsFor(providers: readonly string[]): string[] {
 
 /**
  * Crewmill quota accounts available through logged-in standalone CLIs: a CLI
- * with no adapter (`gemini`) or one its adapter refuses gives none, and `agy`
- * gives both Antigravity pools.
+ * with no adapter or one its adapter refuses gives none, `agy` gives both
+ * Antigravity pools, and `gemini` the Gemini CLI's own account.
  */
 export function standaloneAccountsFor(
   clis: readonly ProviderCliDetection[],
