@@ -48,7 +48,7 @@ import {
   worstStretch,
   type StartPace,
 } from './host-pace.ts';
-import type { Runner } from './runner.ts';
+import type { Runner, RunResult } from './runner.ts';
 import { LockBusyError, takeLock, withLock, type LockOptions } from './lock.ts';
 import { forkHold, readComments } from './fork-release.ts';
 import type { Project } from './project-types.ts';
@@ -1722,78 +1722,15 @@ function runOne(
     const ran = { factory: merge, project: projectSha };
 
     // Build and test with nothing of the job's own environment.
-    const env = deps.buildEnv(dir);
-    for (const folder of ['home', 'tmp'])
-      mkdirSync(join(dir, folder), { recursive: true });
-    const failed = (reason: string): Outcome =>
-      finishLog({ state: 'failed', reason, ...ran });
-    if (
-      step(
-        'stage the contract suite',
-        'bash',
-        [
-          '-c',
-          'cd "$1" && ln -s ../product product && bash scripts/ci/stage-contract.sh product',
-          'stage',
-          factory,
-        ],
-        { timeoutMs: FETCH_TIMEOUT_MS, env },
-      ).code
-    )
-      return failed('the contract suite cannot be staged');
-    for (const folder of [factory, product])
-      if (
-        step(
-          `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
-          'pnpm',
-          ['--dir', folder, 'install', '--frozen-lockfile'],
-          { timeoutMs: INSTALL_TIMEOUT_MS, env },
-        ).code
-      )
-        return failed('the dependencies cannot be installed');
-    // The tests bound chains of real processes by the clock: what the host
-    // gave them decides whether a failure is the change's.
-    const stopPace = (deps.pace ?? startPace)(
-      join(dir, 'host-pace'),
-      TEST_TIMEOUT_MS + 60_000,
-    );
-    const tests = step(
-      'pnpm test:contract',
-      'pnpm',
-      ['--dir', factory, 'test:contract'],
-      { timeoutMs: TEST_TIMEOUT_MS, env },
-    );
-    const stretch = worstStretch(stopPace());
-    const pace = paceSummary(stretch);
-    note(pace);
-    const types = step(
-      'pnpm typecheck:contract',
-      'pnpm',
-      ['--dir', factory, 'typecheck:contract'],
-      { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
-    );
-    const test = tests.code
-      ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
-      : undefined;
-    const failedTest = test ? { test } : {};
-    // A suite that does not typecheck fails wherever it runs.
-    if (tests.code && starved(stretch) && !types.code)
-      return finishLog({
-        state: 'failed',
-        reason: 'the contract tests failed while the host starved them',
-        starved: pace,
-        ...ran,
-        ...failedTest,
-      });
-    if (tests.code)
-      return finishLog({
-        state: 'failed',
-        reason: 'the contract tests failed',
-        ...ran,
-        ...failedTest,
-      });
-    if (types.code) return failed('the contract suite does not typecheck');
-    return finishLog({ state: 'passed', ...ran });
+    const suite = runSuite(step, {
+      dir,
+      factory,
+      product,
+      env: deps.buildEnv(dir),
+      note,
+      pace: deps.pace,
+    });
+    return finishLog({ ...suite, ...ran });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1811,6 +1748,124 @@ function runOne(
     chmodSync(file, 0o600);
     return outcome.state === 'waiting' ? outcome : { ...outcome, log: logName };
   }
+}
+
+/**
+ * Runs one command of a contract run and notes it in the run's log: the
+ * command's name, its output and its exit.
+ */
+export type SuiteStep = (
+  name: string,
+  command: string,
+  args: string[],
+  options: { timeoutMs: number; env?: NodeJS.ProcessEnv },
+) => RunResult;
+
+/** What a suite's run came to, apart from the trees it ran on. */
+export type SuiteOutcome =
+  | { state: 'passed' }
+  | {
+      state: 'failed';
+      reason: string;
+      /** The first failing test, as firstFailingTest names it. */
+      test?: string;
+      /** The tests failed while the host starved them: its pace line. */
+      starved?: string;
+    };
+
+/**
+ * Stages a project's suite into a factory checkout and runs it: the staging,
+ * both installs, `pnpm test:contract` under the host pace sampler and
+ * `pnpm typecheck:contract`. `factory` and `product` are checkouts in `dir`,
+ * which gets the `home` and `tmp` folders `env` names (contractBuildEnv).
+ * Both `crewmill contract-runs` (runOne) and `crewmill contract local`
+ * (contract-local.ts) run a suite this way, so a builder's run is the
+ * installation's.
+ */
+export function runSuite(
+  step: SuiteStep,
+  run: {
+    dir: string;
+    factory: string;
+    product: string;
+    env: NodeJS.ProcessEnv;
+    /** Adds a line to the run's log. */
+    note: (line: string) => void;
+    pace?: StartPace;
+  },
+): SuiteOutcome {
+  const { dir, factory, product, env } = run;
+  for (const folder of ['home', 'tmp'])
+    mkdirSync(join(dir, folder), { recursive: true });
+  const failed = (reason: string): SuiteOutcome => ({
+    state: 'failed',
+    reason,
+  });
+  if (
+    step(
+      'stage the contract suite',
+      'bash',
+      [
+        '-c',
+        'cd "$1" && ln -s ../product product && bash scripts/ci/stage-contract.sh product',
+        'stage',
+        factory,
+      ],
+      { timeoutMs: FETCH_TIMEOUT_MS, env },
+    ).code
+  )
+    return failed('the contract suite cannot be staged');
+  for (const folder of [factory, product])
+    if (
+      step(
+        `pnpm install in ${folder === factory ? 'factory' : 'product'}`,
+        'pnpm',
+        ['--dir', folder, 'install', '--frozen-lockfile'],
+        { timeoutMs: INSTALL_TIMEOUT_MS, env },
+      ).code
+    )
+      return failed('the dependencies cannot be installed');
+  // The tests bound chains of real processes by the clock: what the host
+  // gave them decides whether a failure is the change's.
+  const stopPace = (run.pace ?? startPace)(
+    join(dir, 'host-pace'),
+    TEST_TIMEOUT_MS + 60_000,
+  );
+  const tests = step(
+    'pnpm test:contract',
+    'pnpm',
+    ['--dir', factory, 'test:contract'],
+    { timeoutMs: TEST_TIMEOUT_MS, env },
+  );
+  const stretch = worstStretch(stopPace());
+  const pace = paceSummary(stretch);
+  run.note(pace);
+  const types = step(
+    'pnpm typecheck:contract',
+    'pnpm',
+    ['--dir', factory, 'typecheck:contract'],
+    { timeoutMs: TYPECHECK_TIMEOUT_MS, env },
+  );
+  const test = tests.code
+    ? firstFailingTest(`${tests.stdout}\n${tests.stderr}`)
+    : undefined;
+  const failedTest = test ? { test } : {};
+  // A suite that does not typecheck fails wherever it runs.
+  if (tests.code && starved(stretch) && !types.code)
+    return {
+      state: 'failed',
+      reason: 'the contract tests failed while the host starved them',
+      starved: pace,
+      ...failedTest,
+    };
+  if (tests.code)
+    return {
+      state: 'failed',
+      reason: 'the contract tests failed',
+      ...failedTest,
+    };
+  if (types.code) return failed('the contract suite does not typecheck');
+  return { state: 'passed' };
 }
 
 /** A contract test file, as Vitest names it from the repository's root. */
