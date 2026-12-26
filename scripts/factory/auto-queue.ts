@@ -10,8 +10,22 @@ import type { Paths } from './log.ts';
 import { baseChangedAfterEvidence } from './base-change.ts';
 import { labelUrgency } from './revert-lane.ts';
 import { issueComments, queueSince } from './mergify-landed.ts';
-import { greenPreQueueChecksSince } from './pr-check-notices.ts';
-import { isLandingBase, ownerOf, PRODUCT, PROJECT_CONFIG } from './project.ts';
+import { preQueueChecks } from './pr-check-notices.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import {
+  CHECK_REQUEST,
+  isLandingBase,
+  ownerOf,
+  PRODUCT,
+  PROJECT_CONFIG,
+} from './project.ts';
+import {
+  observeLandings,
+  pruneRechecks,
+  recheckHold,
+  rechecks,
+  type RecheckDeps,
+} from './base-recheck.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import { queueMaxCapacityWaitMinutes } from './project-operations.ts';
 import {
@@ -118,6 +132,8 @@ interface Deps {
   gate?: QueueGate;
   /** Tells the pull request's owning session; false when it was not delivered. */
   notify?: (owner: string | null, message: string) => boolean;
+  /** The project's requested checks; `CHECK_REQUEST` when absent. */
+  checkRequest?: CheckRequestSettings | null;
 }
 
 /**
@@ -541,6 +557,45 @@ export function autoQueue(deps: Deps): boolean {
     const pulls = openPullsRest(run);
     const open = new Set(pulls.map(({ number }) => String(number)));
     let ok = true;
+    // A landing that moved source files sends approved heads checked before
+    // it back to their checks (base-recheck.ts).
+    const settings =
+      deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+    const recheck: RecheckDeps | undefined = rechecks(settings)
+      ? {
+          root: paths.root,
+          // Its label request sends a body.
+          run: (command, args, options) =>
+            deps.run(command, args, { timeoutMs: 15_000, ...options }),
+          settings,
+          now,
+          write,
+          out,
+        }
+      : undefined;
+    // Unread, a landing that moved files may be missed: nothing into the
+    // base is queued this pass.
+    let landingsUnread = false;
+    if (recheck && write)
+      try {
+        observeLandings({
+          root: paths.root,
+          run: recheck.run,
+          settings: recheck.settings!,
+          now,
+          out,
+        });
+        pruneRechecks(
+          paths.root,
+          new Map(pulls.map(({ number, headRefOid }) => [number, headRefOid])),
+        );
+      } catch {
+        ok = false;
+        landingsUnread = true;
+        out(
+          'auto-queue: could not read the landings on the base for re-checks',
+        );
+      }
     // The tick waits for every call: a slow or hung hook must not hold the
     // passes after this one, while quick answers starve no pull request.
     let gateMs = 0;
@@ -846,13 +901,31 @@ export function autoQueue(deps: Deps): boolean {
         }
         continue;
       }
+      const recheckOf = () => ({
+        ...recheck!,
+        tell: (message: string) =>
+          deps.notify?.(ownerOf(candidate.body) ?? null, message) === true,
+      });
+      const recheckPull = {
+        number,
+        head,
+        branch: candidate.headRefName,
+        base: candidate.baseRefName ?? '',
+        labels: candidate.labels,
+      };
       try {
-        const checkedSince = greenPreQueueChecksSince(
+        const checked = preQueueChecks(
           run,
           candidate,
           (branchCounts.get(candidate.headRefName) ?? 0) > 1,
         );
-        if (checkedSince === null) continue;
+        if (checked?.result !== 'green') {
+          // A head whose checks failed when asked again: its owner is told.
+          if (recheck && checked)
+            recheckHold(recheckOf(), recheckPull, checked);
+          continue;
+        }
+        const checkedSince = checked.since;
         const comments = issueComments(run, number);
         if (!comments) throw new Error('could not read comments');
         const trusted = comments.filter(
@@ -943,6 +1016,17 @@ export function autoQueue(deps: Deps): boolean {
           continue;
         }
 
+        // Last, since asking the checks again costs a run.
+        const held =
+          landingsUnread && recheckPull.base === PRODUCT.base
+            ? 'could not read the landings on the base for its re-check; will retry'
+            : recheck
+              ? recheckHold(recheckOf(), recheckPull, checked)
+              : null;
+        if (held) {
+          out(`auto-queue: #${number} at ${head}: not queued: ${held}`);
+          continue;
+        }
         if (!write) {
           out(
             `auto-queue: #${number} at ${head}: would ${queueGate ? 'run the queue gate, then ' : ''}${pull.draft ? 'mark ready and ' : ''}request queue entry`,

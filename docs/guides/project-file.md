@@ -90,6 +90,9 @@ checks:
     checks: [Heavy suite] # the check runs a request starts
     alsoRequired: [Draft checks] # cheap-stage checks that must still run on the requested head
     graceSeconds: 120 # how long those may take to appear (default 120)
+    sourcePaths: # optional: the source files a landing can move under an approved head
+      - source: '^(?:apps|packages)/'
+        flags: ''
 ```
 
 The session that owns the pull request (its builder, or a lead on its own pull request) runs `crewmill-task request-checks pr:<N>` once per review round, after its local checks, with everything committed and pushed.
@@ -108,6 +111,19 @@ Until the head has a request and every check in `checks` passed, no review is qu
 A green ready head with no request is its owner's next step, not a wait on CI: `crewmill status` shows `checks not requested`, and the owner is nudged once per head after the hand-off wait for a CHANGES verdict (30 minutes, 15 for a priority pull request); a draft is not nudged while its builder works.
 A requested head an `alsoRequired` or requested check never ran on past the grace is a stall: `crewmill status` shows `required checks missing on head` and the owner is told once.
 Neither notice goes to the lead, and one whose owner is not live waits until it is.
+
+### Check again after a landing moves source files
+
+A requested check runs on GitHub's test merge with the base of its day, so a later landing that deletes or renames a file the pull request imports leaves it green and approved, and its queue draft fails on the moved import, with the drafts batched with it.
+A project with `kind: label` that lists its source files in `checks.request.sourcePaths` (regular expressions on repository paths) has the factory check such heads again before they queue.
+The loader refuses `sourcePaths` with `kind: dispatch`, since a dispatch run tests the branch head, not its merge with the base.
+The automatic queue pass reads the base branch's landings on GitHub on every pass, so it sees a landing without waiting for the installation to fetch it.
+When a landing on the base deletes a file that matches, or renames one away from such a path, it asks the requested checks again on each approved head whose `Pre-queue checks` last passed in a run created before that landing (by the landing commit's time, which a squash merge sets to the merge time, plus two minutes for GitHub to build the new test merge), the same way `crewmill-task request-checks` asks, once per head and landing.
+A pass that cannot read the landings queues nothing into the base, so a move is never missed.
+It holds the head out of the queue until they pass again, and `crewmill queue` and `crewmill requeue` refuse it until then.
+A head whose checks then fail stays out, and its owner is told once, or the lead when no live session owns it.
+A pull request already in the queue is not taken out, and a landing that only adds or changes files asks nothing.
+Without `sourcePaths`, nothing is asked again.
 
 ## The review-gate check
 
