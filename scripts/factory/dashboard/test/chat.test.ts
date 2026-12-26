@@ -19,7 +19,7 @@ import {
 } from '../../runtime/standalone/store.ts';
 import { projectFixture } from '../../test/project-fixture.ts';
 import { writeFixture } from '../fixture.ts';
-import { Chat, chatText } from '../src/chat.ts';
+import { Chat, chatText, type ChatOptions } from '../src/chat.ts';
 import { renderChatLog, type ChatRoutes } from '../src/chat-view.ts';
 import { createDashboard, type Dashboard } from '../src/http.ts';
 import { Store } from '../src/store.ts';
@@ -115,9 +115,14 @@ function ranTurn(
 
 const key = makeKey();
 
-function chatFor(t: Installation, clock = { now: NOW }) {
+function chatFor(
+  t: Installation,
+  clock = { now: NOW },
+  send?: ChatOptions['send'],
+) {
   const logged: string[] = [];
   const chat = new Chat({
+    ...(send ? { send } : {}),
     paths: factoryPaths(t.env),
     env: t.env,
     run: realRunner,
@@ -578,6 +583,34 @@ describe('sending from the chat page', () => {
       ).status,
     ).toBe(409);
     expect(inbox(t)).toEqual([]);
+  });
+
+  test('the send gets the roster read that named the signed session, and only the signed role', async () => {
+    const t = installation();
+    const rosters: unknown[] = [];
+    const { chat } = chatFor(t, { now: NOW }, (deps) => {
+      rosters.push(deps.roster);
+      return { code: 0 };
+    });
+    const ports = await serve(t, chat);
+    const { sent } = await sendSigned(ports.tailnet, 'lead', 'hello');
+    expect(sent.status, sent.text).toBe(200);
+    expect(rosters).toEqual([expect.objectContaining({ lead: t.lead })]);
+    // A signature for the lead does not send to the platform seat.
+    const issued = (
+      await postTailnet(ports.tailnet, '/api/chat/challenge', {
+        role: 'lead',
+        text: 'hello',
+      })
+    ).json() as { nonce: string; challenge: string };
+    const other = await postTailnet(ports.tailnet, '/api/chat/send', {
+      role: 'platform',
+      text: 'hello',
+      nonce: issued.nonce,
+      assertion: makeAssertion(key, issued.challenge),
+    });
+    expect(other.status).toBe(400);
+    expect(rosters).toHaveLength(1);
   });
 
   test('a message is plain text of a bounded size', () => {

@@ -288,8 +288,12 @@ export class Chat {
     };
   }
 
-  /** The session a message to `name` would reach now, or why none. */
-  private recipient(name: string): { id: string } | ApiResult {
+  /**
+   * The session a message to `name` would reach now, with the roster read
+   * that names it, or why none. A send is given that same roster, so the
+   * session checked is the session sent to.
+   */
+  private recipient(name: string): { id: string; roster: Roster } | ApiResult {
     try {
       if (this.runtime() !== 'standalone')
         return refused(
@@ -301,10 +305,11 @@ export class Chat {
     }
     const role = commandRole(name);
     if (!role || !chatRoleName(role)) return refused(400, 'Unknown role.');
-    const id = this.roster()?.[role];
-    if (!id || !this.sessions().exists(id))
+    const roster = this.roster();
+    const id = roster?.[role];
+    if (!roster || !id || !this.sessions().exists(id))
       return refused(409, `The roster names no standalone ${name} session.`);
-    return { id };
+    return { id, roster };
   }
 
   /** POST /api/chat/challenge: a one-use challenge for this text to the role's session. */
@@ -430,7 +435,7 @@ export class Chat {
     const result = send(
       {
         run: this.options.run,
-        roster: this.roster(),
+        roster: recipient.roster,
         env: this.options.env,
         out: (line) => notes.push(line.replace(/^crewmill send: /, '')),
       },
