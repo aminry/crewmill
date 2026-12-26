@@ -107,6 +107,9 @@ const ICONS: Record<ViewName, string> = {
   log: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v5l3 2"/><circle cx="12" cy="12" r="8"/></svg>',
 };
 
+const CHAT_ICON =
+  '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5.5h14v10H10l-4 3.5v-3.5H5z"/><path d="M8.5 9.5h7M8.5 12.5h4.5"/></svg>';
+
 const BELL =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z"/><path d="M10 20a2 2 0 0 0 4 0"/></svg>';
 
@@ -162,7 +165,12 @@ export function renderFresh(model: Model | null) {
   return `<span class="fresh${late ? ' late' : ''}"><span class="live" aria-hidden="true"></span><span class="conn">Live</span><span class="long"> · ${esc(behind)}</span></span>`;
 }
 
-function nav(className: string, current: ViewName, needs: number) {
+function nav(
+  className: string,
+  current: ViewName,
+  needs: number,
+  chat: boolean,
+) {
   return `<nav class="${className}" aria-label="Sections">${VIEWS.map(
     ({ id, label }) =>
       `<a href="#${id}" data-view="${id}"${id === current ? ' aria-current="page"' : ''}>${ICONS[id]}<span>${label}</span>${
@@ -170,7 +178,9 @@ function nav(className: string, current: ViewName, needs: number) {
           ? `<span class="count" aria-label="${plural(needs, 'ask')}">${needs}</span>`
           : ''
       }</a>`,
-  ).join('')}</nav>`;
+  ).join(
+    '',
+  )}${chat ? `<a href="#chat" data-view="chat">${CHAT_ICON}<span>Chat</span></a>` : ''}</nav>`;
 }
 
 // -------------------------------------------------------------- the brief
@@ -1162,6 +1172,8 @@ export interface RenderOptions {
   project?: string;
   /** The project switcher's HTML (`renderSwitcher`), when the installation has several. */
   switcher?: string;
+  /** The chat view's frame (`renderChatShell`), when the project has a chat page. */
+  chat?: string;
 }
 
 /**
@@ -1239,6 +1251,7 @@ export function renderPage(
 ) {
   const v = esc(assetVersion);
   const passkey = Boolean(options.passkey);
+  const chat = options.chat !== undefined;
   const passkeyScript = passkey
     ? `\n<script type="module" src="/assets/passkey.js?v=${v}"></script>`
     : '';
@@ -1284,14 +1297,14 @@ export function renderPage(
 <link rel="preload" href="/fonts/inter-tight.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/assets/dashboard.css?v=${v}">
 <script type="module" src="/assets/client.js?v=${v}"></script>
-<script type="module" src="/assets/alerts.js?v=${v}"></script>${passkeyScript}
+<script type="module" src="/assets/alerts.js?v=${v}"></script>${options.chat === undefined ? '' : `\n<script type="module" src="/assets/chat.js?v=${v}"></script>`}${passkeyScript}
 </head>
 <body data-view="brief" data-version="${version}"${options.project === undefined ? '' : ` data-project="${esc(options.project)}"`}>
-<header class="topbar">${wordmark}${options.switcher === undefined ? '' : `<nav class="projects" id="projects" aria-label="Projects">${options.switcher}</nav>`}${nav('top-tabs', 'brief', views.needs)}<span id="fresh">${views.fresh}</span>${passkeyControl}<button type="button" class="alerts" id="alerts" hidden aria-pressed="false">${BELL}<span class="label">Alerts</span></button><div id="alerts-hint" class="alerts-hint" popover>To get alerts on this iPhone, tap Share, then Add to Home Screen, and open the dashboard from there.</div></header>
+<header class="topbar">${wordmark}${options.switcher === undefined ? '' : `<nav class="projects" id="projects" aria-label="Projects">${options.switcher}</nav>`}${nav('top-tabs', 'brief', views.needs, chat)}<span id="fresh">${views.fresh}</span>${passkeyControl}<button type="button" class="alerts" id="alerts" hidden aria-pressed="false">${BELL}<span class="label">Alerts</span></button><div id="alerts-hint" class="alerts-hint" popover>To get alerts on this iPhone, tap Share, then Add to Home Screen, and open the dashboard from there.</div></header>
 <main>
-${VIEWS.map(({ id, label }) => `<div class="view" id="view-${id}" data-view="${id}" aria-label="${label}">${views[id]}</div>`).join('\n')}
+${VIEWS.map(({ id, label }) => `<div class="view" id="view-${id}" data-view="${id}" aria-label="${label}">${views[id]}</div>`).join('\n')}${chat ? `\n<div class="view" id="view-chat" data-view="chat" aria-label="Chat">${options.chat}</div>` : ''}
 </main>
-${nav('tabs', 'brief', views.needs)}
+${nav('tabs', 'brief', views.needs, chat)}
 </body>
 </html>
 `;

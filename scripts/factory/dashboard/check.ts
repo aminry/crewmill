@@ -33,6 +33,7 @@ import { Alerts } from './src/alerts.ts';
 import { createDashboard } from './src/http.ts';
 import { Store } from './src/store.ts';
 import { VIEWS } from './src/render.ts';
+import { fixtureChat } from './test/fixtures/chat.ts';
 import { NOW } from './test/fixtures/tonight.ts';
 import { VARIANTS, type Variant } from './test/fixtures/variants.ts';
 import { chromium } from '@playwright/test';
@@ -53,7 +54,7 @@ const SIZES = [
 ] as const;
 // Boxes whose children must stay inside them, and that must not clip text.
 const BOXES =
-  '.sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale';
+  '.sheet, .ask, .row, .ticket, .chip, .option, .incident, .ev, .wave, .epic, .prod, .lane .label, .station h3, .block > .head, .topbar, .fresh, .alerts, .tabs a, .top-tabs a, .projects .project, .lede, .gate-note, .stale, .chat-log, .chat-msg, .chat-actions';
 
 /** The name of the check's installation with several projects, besides the fixture variants. */
 const SEVERAL = 'projects';
@@ -82,7 +83,7 @@ try {
       ...(several
         ? {
             projects: [
-              { id: 'shop', store },
+              { id: 'shop', store, chat: fixtureChat() },
               { id: 'blog', store: storeAt(join(dir, 'blog'), 'alpha') },
               {
                 id: 'a-longer-project-name',
@@ -90,7 +91,7 @@ try {
               },
             ],
           }
-        : { store }),
+        : { projects: [{ id: '', store, chat: fixtureChat() }] }),
       access: { localPort: 0 },
       publicDir: join(here, 'public'),
       // What this installation's owner sees: its project's heading font.
@@ -148,7 +149,7 @@ try {
               `NO BELL ${where('top bar')}: the alerts button stayed hidden`,
             ),
           );
-        for (const { id } of VIEWS) {
+        for (const id of [...VIEWS.map((one) => one.id), 'chat']) {
           view = id;
           await page.evaluate((target) => {
             location.hash = target;
@@ -157,6 +158,12 @@ try {
             (target) => document.body.dataset.view === target,
             id,
           );
+          if (id === 'chat')
+            await page
+              .waitForSelector('#chat-log .chat-list', { timeout: 5000 })
+              .catch(() =>
+                report(`NO CHAT ${where(id)}: the conversation did not load`),
+              );
           await page.waitForTimeout(150);
           const overflow = await page.evaluate(
             () => document.documentElement.scrollWidth - innerWidth,

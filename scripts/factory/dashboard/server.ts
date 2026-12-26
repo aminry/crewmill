@@ -21,6 +21,7 @@ import { loadConfig } from './src/config.ts';
 import { projectDisplayFont } from './src/display-font.ts';
 import { Alerts } from './src/alerts.ts';
 import { ProjectAnswers } from './src/project-answers.ts';
+import { ProjectChat } from './src/project-chat.ts';
 import { createDashboard, type DashboardProject } from './src/http.ts';
 import { OwnerDevices } from './src/owner-devices.ts';
 import { Store } from './src/store.ts';
@@ -107,14 +108,18 @@ const alerts = config.tailnetHost
     })
   : undefined;
 
-const answerProcesses: ProjectAnswers[] = [];
+const projectProcesses: (ProjectAnswers | ProjectChat)[] = [];
 const projects: DashboardProject[] = homes.map(
   ({ id, home, repo, repository, env }) => {
     const paths = factoryPaths({ FACTORY_HOME: home });
     const answers = config.tailnetOrigin
       ? new ProjectAnswers(config.tailnetOrigin, repository, env)
       : undefined;
-    if (answers) answerProcesses.push(answers);
+    if (answers) projectProcesses.push(answers);
+    // The chat page reads every project's standalone sessions; only the
+    // tailnet page, with a passkey, sends.
+    const chat = new ProjectChat(repository, env, config.tailnetOrigin);
+    projectProcesses.push(chat);
     return {
       id,
       store: new Store({
@@ -128,6 +133,7 @@ const projects: DashboardProject[] = homes.map(
         truthPath: join(home, 'truth-latest.json'),
       }),
       answers,
+      chat,
     };
   },
 );
@@ -168,7 +174,7 @@ const dashboard = createDashboard({
 });
 
 function shutdown() {
-  for (const answers of answerProcesses) answers.close();
+  for (const child of projectProcesses) child.close();
   void dashboard.close().then(() => process.exit(0));
 }
 
