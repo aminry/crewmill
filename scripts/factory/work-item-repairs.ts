@@ -1,5 +1,16 @@
-import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import fs from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  writeFileSync,
+  mkdtempSync,
+  rmSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { adoptableState } from './claims.ts';
+import { latestLeadHandoff } from './desk-issues.ts';
+import { issueFacts } from './collectors/backlog.ts';
+import { refuseRealFactoryHome } from './log.ts';
 import { PRODUCT } from './project.ts';
 import { isBuilderRole } from './builders.ts';
 import { issueDecisions } from './issue-decisions.ts';
@@ -19,11 +30,11 @@ export function normalizeDependencies(body: string) {
     .map((line) => {
       if (!issueBodyDependencyLines(line).unread.length) return line;
       const list = line.replace(
-        /^\s*(?:>\s*)*(?:[-*+]\s+)?(?:\*\*|__)?Depends on(?::(?:\*\*|__)?|(?:\*\*|__):)\s*/i,
+        /^\s*(?:>\s*)*(?:(?:[-*+]|\d{1,3}[.)])\s+)?(?:\*\*|__)?Depends on(?::(?:\*\*|__)?|(?:\*\*|__):)\s*/i,
         '',
       );
       if (
-        !/^(?:issue[: ]+|#)?[1-9]\d*(?:(?:\s*,\s*|\s+)(?:issue[: ]+|#)?[1-9]\d*)*\s*$/i.test(
+        !/^(?:issue[: ]+#?|#)?[1-9]\d*(?:(?:\s*,\s*|\s+)(?:issue[: ]+#?|#)?[1-9]\d*)*\s*$/i.test(
           list,
         )
       )
@@ -43,13 +54,40 @@ export function workItemChecks(
   paths: Paths,
   store: TaskStore,
   write: () => TaskStore,
+  inspect: (id: string) => {
+    id?: string;
+    archived?: boolean;
+    createdAt?: string;
+    cwd?: string;
+  },
 ) {
   const checks: Check[] = [];
   const state = current(paths);
   const decisions = issueDecisions(state);
   const path = taskCostsPath(paths.root);
   const costs = () => parseCostBook(JSON.parse(readFileSync(path, 'utf8')));
-  const book = existsSync(path) ? costs() : null;
+  function failure(name: string, error: unknown) {
+    checks.push({
+      name,
+      ok: false,
+      lines: [],
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  let book = null;
+  try {
+    if (existsSync(path)) {
+      book = costs();
+      if (!book) throw new Error('invalid cost book');
+    }
+  } catch (error) {
+    failure('task costs', error);
+  }
+  function read(source: TaskStore, id: string) {
+    const task = source.get(id);
+    if (!task) throw new Error('cannot read issue:' + id);
+    return task;
+  }
   function propose(name: string, preview: string, apply: () => void) {
     checks.push({
       name,
@@ -65,177 +103,241 @@ export function workItemChecks(
     });
   }
   for (const [key, item] of Object.entries(state.subjects)) {
-    const { fields, id } = item;
-    if (item.kind === 'issue' && item.state === 'open') {
-      const reason = fields.desk_handoff;
-      const refs =
-        typeof reason === 'string'
-          ? [...reason.matchAll(/(?:#|issue[: ]+)([1-9]\d*)/gi)].map(
-              (m) => m[1],
-            )
-          : [];
-      if (
-        typeof reason === 'string' &&
-        refs.length &&
-        !refs.includes(id) &&
-        !/\bowner\b/i.test(reason)
-      ) {
-        propose(
-          key + ' mismatched handoff',
-          key + ' desk_handoff ' + JSON.stringify(reason) + ' -> null',
-          () => {
-            const result = record(paths, (s) =>
-              s.subjects[key]?.state === 'open' &&
-              s.subjects[key]?.fields.desk_handoff === reason
-                ? {
-                    by: 'collector:recycle',
-                    op: 'set',
-                    subject: key,
-                    fields: { desk_handoff: null },
-                    note: 'Released mismatched handoff: ' + reason,
-                  }
-                : { refuse: 'handoff changed' },
-            );
-            if (!result.written) throw new Error('handoff changed');
-          },
-        );
-      }
-      if (!fields.depends_on_unread && !fields.blocked_label) continue;
-      const task = store.get(id);
-      if (task?.state !== 'open' || !task.body) continue;
-      const body = task.body;
-      const normalized = normalizeDependencies(body);
-      if (normalized !== body) {
-        const changes = body
-          .split(/\r?\n/)
-          .filter((line) => normalizeDependencies(line) !== line)
-          .map(
-            (line) =>
-              JSON.stringify(line) +
-              ' -> ' +
-              JSON.stringify(normalizeDependencies(line)),
+    try {
+      const { fields, id } = item;
+      if (item.kind === 'issue' && item.state === 'open') {
+        const reason = fields.desk_handoff;
+        const refs =
+          typeof reason === 'string'
+            ? [...reason.matchAll(/(?:#|issue[: ]+)([1-9]\d*)/gi)].map(
+                (m) => m[1],
+              )
+            : [];
+        if (
+          typeof reason === 'string' &&
+          refs.length &&
+          !refs.includes(id) &&
+          !/\bowner\b/i.test(reason)
+        ) {
+          propose(
+            key + ' mismatched handoff',
+            key + ' desk_handoff ' + JSON.stringify(reason) + ' -> null',
+            () => {
+              const result = record(paths, (s) =>
+                s.subjects[key]?.state === 'open' &&
+                s.subjects[key]?.fields.desk_handoff === reason
+                  ? {
+                      by: 'collector:doctor',
+                      op: 'set',
+                      subject: key,
+                      fields: { desk_handoff: null },
+                      note: reason,
+                    }
+                  : { refuse: 'handoff changed' },
+              );
+              if (!result.written) throw new Error(result.reason);
+            },
           );
-        propose(
-          key + ' dependency syntax',
-          key + ' ' + changes.join(', '),
-          () => {
-            const fresh = write();
-            const latest = fresh.get(id);
-            if (latest?.state !== 'open' || latest.body !== body)
-              throw new Error('issue changed');
-            fresh.update(id, { body: normalized });
-          },
-        );
-        continue;
+        }
+        if (!fields.depends_on_unread && !fields.blocked_label) continue;
+        const eligible = (now: typeof state) => {
+          const target = now.subjects[key];
+          return (
+            target?.state === 'open' &&
+            !target.fields.plan_id &&
+            target.fields.backlog !== false
+          );
+        };
+        if (!eligible(state)) continue;
+        const task = read(store, id);
+        if (
+          task.state !== 'open' ||
+          !task.body ||
+          issueFacts(task).fields?.plan_id ||
+          issueFacts(task).fields?.backlog === false
+        )
+          continue;
+        const body = task.body;
+        const normalized = normalizeDependencies(body);
+        if (normalized !== body) {
+          const changes = body
+            .split(/\r?\n/)
+            .filter((line) => normalizeDependencies(line) !== line)
+            .map(
+              (line) =>
+                JSON.stringify(line) +
+                ' -> ' +
+                JSON.stringify(normalizeDependencies(line)),
+            );
+          propose(
+            key + ' dependency syntax',
+            key + ' ' + changes.join(', ').slice(0, 120),
+            () => {
+              const fresh = write();
+              const latest = read(fresh, id);
+              if (
+                !eligible(current(paths)) ||
+                latest.state !== 'open' ||
+                latest.body !== body ||
+                issueFacts(latest).fields?.plan_id ||
+                issueFacts(latest).fields?.backlog === false
+              )
+                throw new Error('issue changed');
+              fresh.update(id, { body: normalized });
+            },
+          );
+          continue;
+        }
+        const deps = issueBodyDependencyLines(body);
+        if (
+          !fields.blocked_label ||
+          fields.desk_label_owned ||
+          reason ||
+          decisions.has(id) ||
+          deps.unread.length ||
+          !deps.ids.length ||
+          fields.plan_id
+        )
+          continue;
+        const ready = (source: TaskStore) => {
+          const latest = read(source, id);
+          if (
+            latest?.state !== 'open' ||
+            latest.body !== body ||
+            !latest.labels.includes(PRODUCT.labels.blocked) ||
+            latest.commentCount === undefined ||
+            issueFacts(latest).fields?.plan_id ||
+            issueFacts(latest).fields?.backlog === false ||
+            latestLeadHandoff(
+              () => {
+                throw new Error('unexpected runner');
+              },
+              id,
+              latest.commentCount,
+              source,
+            )
+          )
+            return false;
+          const blockers = source.blockers(latest);
+          return (
+            blockers.ids.every((n) => blockers.completed.get(n) === true) &&
+            deps.ids.every((n) => {
+              const dep = read(source, n);
+              return dep?.state === 'closed' && dep.stateReason === 'completed';
+            })
+          );
+        };
+        if (ready(store))
+          propose(
+            key + ' completed dependencies',
+            key + ' remove blocked after ' + deps.ids.join(', '),
+            () => {
+              const fresh = write();
+              const now = current(paths);
+              if (
+                !eligible(now) ||
+                !now.subjects[key]?.fields.blocked_label ||
+                now.subjects[key]?.fields.desk_label_owned ||
+                now.subjects[key]?.fields.desk_handoff ||
+                issueDecisions(now).has(id) ||
+                !ready(fresh)
+              )
+                throw new Error('block changed');
+              fresh.update(id, { removeLabels: [PRODUCT.labels.blocked] });
+            },
+          );
       }
-      const deps = issueBodyDependencyLines(body);
       if (
-        !fields.blocked_label ||
-        reason ||
-        decisions.has(id) ||
-        deps.unread.length ||
-        !deps.ids.length ||
-        fields.plan_id
+        item.kind !== 'pr' ||
+        !adoptableState(item) ||
+        !book ||
+        fields.foreign_head !== false
       )
         continue;
-      const ready = (source: TaskStore) => {
-        const latest = source.get(id);
+      const owner = fields.owner;
+      if (
+        typeof owner !== 'string' ||
+        !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(owner) ||
+        book.hardStops?.[owner]
+      )
+        continue;
+      const archived = book.finished[owner];
+      const issues = fields.fixedIssues ?? fields.closes;
+      if (
+        !archived?.issue ||
+        state.subjects['issue:' + archived.issue]?.state !== 'open' ||
+        Date.now() - Date.parse(archived.at) > 24 * 60 * 60 * 1000 ||
+        !isBuilderRole(archived.slot) ||
+        fields.owner_role !== archived.slot ||
+        !Array.isArray(issues) ||
+        issues.length !== 1 ||
+        String(issues[0]) !== archived.issue
+      )
+        continue;
+      const archivedStart = () => {
+        const old = inspect(owner);
         if (
-          latest?.state !== 'open' ||
-          latest.body !== body ||
-          !latest.labels.includes(PRODUCT.labels.blocked)
+          old.id !== owner ||
+          old.archived !== true ||
+          typeof old.cwd !== 'string' ||
+          !old.cwd ||
+          !old.createdAt ||
+          !Number.isFinite(Date.parse(old.createdAt))
         )
-          return false;
-        const blockers = source.blockers(latest);
-        return (
-          blockers.ids.every((n) => blockers.completed.get(n) === true) &&
-          deps.ids.every((n) => {
-            const dep = source.get(n);
-            return dep?.state === 'closed' && dep.stateReason === 'completed';
-          })
-        );
+          return null;
+        return old.createdAt;
       };
-      if (ready(store))
-        propose(
-          key + ' completed dependencies',
-          key + ' remove blocked after ' + deps.ids.join(', '),
-          () => {
-            const fresh = write();
+      const startedAt = archivedStart();
+      if (!startedAt) continue;
+      const stop = {
+        slot: archived.slot,
+        issue: archived.issue,
+        kind: 'left' as const,
+        pull: key,
+        startedAt,
+        checkedAt: new Date().toISOString(),
+        archivedAt: archived.at,
+      };
+      propose(
+        key + ' archived owner',
+        'task-costs.json hardStops[' +
+          owner +
+          '] absent -> ' +
+          JSON.stringify(stop),
+        () =>
+          withLock(join(paths.root, 'recycle.lock'), () => {
+            refuseRealFactoryHome(path);
+            const latest = costs();
             const now = current(paths);
+            const pull = now.subjects[key];
             if (
-              now.subjects[key]?.fields.desk_handoff ||
-              issueDecisions(now).has(id) ||
-              !ready(fresh)
+              now.subjects['issue:' + stop.issue]?.state !== 'open' ||
+              archivedStart() !== startedAt ||
+              !latest ||
+              latest.hardStops?.[owner] ||
+              JSON.stringify(latest.finished[owner]) !==
+                JSON.stringify(archived) ||
+              pull?.state !== item.state ||
+              JSON.stringify(pull.fields) !== JSON.stringify(fields)
             )
-              throw new Error('block changed');
-            fresh.update(id, { removeLabels: [PRODUCT.labels.blocked] });
-          },
-        );
+              throw new Error('recovery target changed');
+            (latest.hardStops ??= {})[owner] = stop;
+            const dir = mkdtempSync(path + '.doctor.');
+            try {
+              const temp = join(dir, 'book');
+              writeFileSync(temp, JSON.stringify(latest) + '\n', {
+                flag: 'wx',
+                mode: 0o600,
+              });
+              fs.renameSync(temp, path);
+            } finally {
+              rmSync(dir, { recursive: true, force: true });
+            }
+          }),
+      );
+    } catch (error) {
+      failure(key, error);
     }
-    if (
-      item.kind !== 'pr' ||
-      ['closed', 'landed', 'merged'].includes(item.state ?? '') ||
-      !book
-    )
-      continue;
-    const owner = fields.owner;
-    if (
-      typeof owner !== 'string' ||
-      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(owner) ||
-      book.hardStops?.[owner]
-    )
-      continue;
-    const archived = book.finished[owner];
-    if (
-      !archived?.issue ||
-      state.subjects['issue:' + archived.issue]?.state !== 'open' ||
-      Date.now() - Date.parse(archived.at) > 24 * 60 * 60 * 1000 ||
-      !isBuilderRole(archived.slot) ||
-      fields.owner_role !== archived.slot ||
-      !Array.isArray(fields.fixedIssues) ||
-      fields.fixedIssues.length !== 1 ||
-      String(fields.fixedIssues[0]) !== archived.issue
-    )
-      continue;
-    const stop = {
-      slot: archived.slot,
-      issue: archived.issue,
-      kind: 'left' as const,
-      pull: key,
-      startedAt: new Date(
-        Date.parse(archived.at) - (archived.elapsedMs ?? 0),
-      ).toISOString(),
-      checkedAt: new Date().toISOString(),
-      archivedAt: archived.at,
-    };
-    propose(
-      key + ' archived owner',
-      'task-costs.json hardStops[' +
-        owner +
-        '] absent -> ' +
-        JSON.stringify(stop),
-      () =>
-        withLock(join(paths.root, 'recycle.lock'), () => {
-          const latest = costs();
-          const pull = current(paths).subjects[key];
-          if (
-            !latest ||
-            latest.hardStops?.[owner] ||
-            JSON.stringify(latest.finished[owner]) !==
-              JSON.stringify(archived) ||
-            pull?.state !== item.state ||
-            JSON.stringify(pull.fields) !== JSON.stringify(fields)
-          )
-            throw new Error('recovery target changed');
-          (latest.hardStops ??= {})[owner] = stop;
-          const temp = path + '.doctor.' + process.pid;
-          writeFileSync(temp, JSON.stringify(latest) + '\n', {
-            flag: 'wx',
-            mode: 0o600,
-          });
-          renameSync(temp, path);
-        }),
-    );
   }
   return checks;
 }

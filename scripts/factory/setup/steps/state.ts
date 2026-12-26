@@ -55,7 +55,10 @@ export function createStateStep(
       try {
         // log.ts reads the project's settings, which may refuse to load.
         const { factoryPaths } = await import('../../log.ts');
-        paths = factoryPaths(context.env);
+        paths = factoryPaths({
+          ...context.env,
+          FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+        });
         lines.push(
           `project home ${paths.root}: ${present(existsSync(paths.root))}`,
           `event log ${paths.log}: ${present(existsSync(paths.log))}`,
@@ -94,7 +97,10 @@ export function createStateStep(
         const { runDoctor } = await import('../../doctor.ts');
         const { factoryPaths } = await import('../../log.ts');
         const report = runDoctor({
-          paths: factoryPaths(context.env),
+          paths: factoryPaths({
+            ...context.env,
+            FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+          }),
           ...(options.loadKeys ? { loadKeys: options.loadKeys } : {}),
         });
         return { name: 'event log', ok: report.ok, lines: report.lines };
@@ -115,12 +121,27 @@ export function createStateStep(
           const { workItemChecks } = await import('../../work-item-repairs.ts');
           const { factoryPaths } = await import('../../log.ts');
           const { taskStore } = await import('../../task-store/index.ts');
-          const { realRunner } = await import('../../runner.ts');
+          const env = {
+            ...context.env,
+            FACTORY_HOME: context.env.FACTORY_HOME || context.home,
+          };
+          const paths = factoryPaths(env);
+          const { runtimeFor } = await import('../../runtime/index.ts');
+          const { sharedRoot } = await import('../../log.ts');
+          const runtime = runtimeFor(context.run, {
+            root: sharedRoot(paths, env),
+            env,
+          });
           checks.push(
             ...workItemChecks(
-              factoryPaths(context.env),
+              paths,
               taskStore(context.run),
-              () => taskStore(realRunner),
+              () => {
+                if (!context.repairRunner)
+                  throw new Error('missing doctor runner');
+                return taskStore(context.repairRunner);
+              },
+              (id) => runtime.inspect(id),
             ),
           );
         } catch (error) {

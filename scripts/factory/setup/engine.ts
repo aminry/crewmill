@@ -1184,9 +1184,18 @@ export async function runDoctorSteps(
     }
     try {
       checks.push(
-        ...(await step.verify(
-          readContext(deps, `${step.id} verify`, storedAnswers, true),
-        )),
+        ...(await step.verify({
+          ...readContext(deps, `${step.id} verify`, storedAnswers, true),
+          repairRunner: (command, args, options) =>
+            deps.run(command, args, {
+              ...options,
+              env: {
+                ...deps.env,
+                ...options?.env,
+                FACTORY_HOME: deps.env.FACTORY_HOME || deps.home,
+              },
+            }),
+        })),
       );
     } catch (error) {
       checks.push(thrown(`${step.id} verify`, error));
