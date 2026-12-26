@@ -3,6 +3,11 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 import type { Command } from '../command-registry.ts';
 
+/** How often a suite tries for the installation's contract turn. */
+const TURN_RETRY_MS = 2_000;
+/** How long a suite waits for the turn before it is reported not run. */
+const TURN_WAIT_MS = 60 * 60_000;
+
 const USAGE =
   'usage: crewmill contract local [--project <id>] [--ref <factory ref>]\n';
 
@@ -49,7 +54,10 @@ export default {
       return 2;
     }
     const { FACTORY } = await import('../project.ts');
-    const { contractBuildEnv } = await import('../contract-runs.ts');
+    const { contractBuildEnv, takeTurn } = await import('../contract-runs.ts');
+    const { enabledProjects, installationRoot, projectHome, readRegistry } =
+      await import('../projects.ts');
+    const { existsSync } = await import('node:fs');
     const { contractLocal } = await import('../contract-local.ts');
     const { installationTargets } = await import('../contract-targets.ts');
     const { realRunner } = await import('../runner.ts');
@@ -86,6 +94,17 @@ export default {
       err(`contract local: the scratch root is refused: ${checked.refused}`);
       return 1;
     }
+    // The installation's contract runs take turns in the factory project's
+    // home (contract-runs.ts): a suite here takes the same turn.
+    const root = installationRoot();
+    const registry = readRegistry(root);
+    const factoryEntry = registry
+      ? enabledProjects(registry).find(
+          ({ repo }) => repo.toLowerCase() === FACTORY.repo.toLowerCase(),
+        )
+      : undefined;
+    const turnHome = factoryEntry ? projectHome(root, factoryEntry) : null;
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
     return contractLocal({
       run: realRunner,
       scratch: checked.root,
@@ -96,6 +115,18 @@ export default {
       err,
       buildEnv: (dir) => contractBuildEnv(dir, checked.root),
       gitEnv: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: '0' },
+      ...(turnHome && existsSync(turnHome)
+        ? {
+            turn: {
+              take: () => takeTurn(turnHome, 'pulls'),
+              retryMs: TURN_RETRY_MS,
+              maxWaitMs: TURN_WAIT_MS,
+              sleep: (ms: number) => void Atomics.wait(sleeper, 0, 0, ms),
+            },
+          }
+        : {}),
+      now: () => Date.now(),
+      uid: process.getuid!(),
     });
   },
 } satisfies Command;

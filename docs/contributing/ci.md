@@ -72,7 +72,7 @@ pnpm test:contract && pnpm typecheck:contract
 
 On an installation, `crewmill contract local [--project <id>] [--ref <factory ref>]`, run in a factory checkout, does all of this for every other enabled project, or the one named, from fresh clones in the scratch root ([Working on the factory](../../README.md#working-on-the-factory)).
 It reads the project list and each project checkout's origin as `crewmill contract-runs` does, and runs each suite with the same steps (`runSuite` in `scripts/factory/contract-runs.ts`), so a builder sees a break before review instead of on the installation's run after approval.
-It posts no status and keeps a failed suite's clones, with their path in its line, to look into.
+It takes the same turn for each suite (`takeTurn`), on the pulls lane's terms but waiting for it, posts no status and keeps a failed suite's clones, with their path in its line, to look into.
 The loader resolves the project checkout's `origin/HEAD` and reads the config from that commit, including when the checkout is detached.
 Run `git -C product remote set-head origin --auto` to repair a clone with a missing or stale default-branch pointer.
 Project CI runs the contract suite against its own candidate tree and the factory's main branch.
@@ -124,6 +124,7 @@ A queue run claims the next turn and waits for the run in flight to end, for up 
 So a run of a pull request in flight holds a draft for as long as it takes: a hung one could outlast the merge queue's 60-minute check timeout (`checks_timeout` in `.mergify.yml`), though measured runs take 2 to 5 minutes.
 A pulls run starts only while no queue run waits or runs, and never waits itself: its pass stops, and the next pass goes on.
 So a queue draft waits for at most the one run in flight, and the turn's locks live in the factory home, so a scratch installation takes turns only with itself.
+A builder's `crewmill contract local` takes the same turn for each of its suites on the pulls lane's terms, except that it waits for the turn rather than stopping.
 
 While `pnpm test:contract` runs, a sampler (`scripts/factory/host-pace.ts`) measures every 3 seconds how much longer than its CPU time the host takes to run 300 ms of busy work, and the run's log gets a `host pace:` line naming the slowest stretch of at least 10 seconds.
 A contract test bounds a chain of real processes by the clock, while the installation's host also runs every session's own work: in bursts the load average smooths over, a test's children there ran five to twenty times slower than on a quiet host, past their test's bound (issue 148).

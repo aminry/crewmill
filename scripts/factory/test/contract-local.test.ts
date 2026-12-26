@@ -3,7 +3,7 @@
 // contract suite of its own. The factory checkout is a fixture with the real
 // staging script and a stand-in for Vitest, and a stand-in pnpm runs its
 // package scripts, so nothing reaches the network.
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -12,11 +12,14 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { LOCAL_RUN_PREFIX } from '../contract-local.ts';
+import { QUEUE_NEXT_LOCK, TURN_LOCK } from '../contract-runs.ts';
+import { takeLock } from '../lock.ts';
 import { gitEnvironment } from '../project-bootstrap.ts';
 import { MARKER, MARKER_TEXT } from '../scratch.ts';
 import { exampleProjectCheckout } from '../../testing/example-project.ts';
@@ -194,32 +197,32 @@ function world(): World {
   return { base, factory, project, installation, scratch, home, tmp, bin };
 }
 
+const cliArgs = (args: string[]) => [
+  '--experimental-strip-types',
+  '--disable-warning=ExperimentalWarning',
+  cli,
+  'contract',
+  'local',
+  ...args,
+];
+
+const cliEnv = (w: World): NodeJS.ProcessEnv => ({
+  PATH: `${w.bin}:${process.env.PATH}`,
+  HOME: w.home,
+  TMPDIR: w.tmp,
+  VITEST: '1',
+  FACTORY_HOME: w.installation,
+  FACTORY_PRODUCT_DIR: join(w.installation, 'projects/crewmill/product'),
+  FACTORY_SCRATCH: w.scratch,
+});
+
 function contractLocal(w: World, ...args: string[]) {
-  const result = spawnSync(
-    process.execPath,
-    [
-      '--experimental-strip-types',
-      '--disable-warning=ExperimentalWarning',
-      cli,
-      'contract',
-      'local',
-      ...args,
-    ],
-    {
-      cwd: w.factory,
-      encoding: 'utf8',
-      timeout: 60_000,
-      env: {
-        PATH: `${w.bin}:${process.env.PATH}`,
-        HOME: w.home,
-        TMPDIR: w.tmp,
-        VITEST: '1',
-        FACTORY_HOME: w.installation,
-        FACTORY_PRODUCT_DIR: join(w.installation, 'projects/crewmill/product'),
-        FACTORY_SCRATCH: w.scratch,
-      },
-    },
-  );
+  const result = spawnSync(process.execPath, cliArgs(args), {
+    cwd: w.factory,
+    encoding: 'utf8',
+    timeout: 60_000,
+    env: cliEnv(w),
+  });
   return {
     code: result.status,
     stdout: result.stdout,
@@ -228,20 +231,27 @@ function contractLocal(w: World, ...args: string[]) {
   };
 }
 
+/** The factory project's home, where the installation's contract runs take turns. */
+const turnHome = (w: World) => join(w.installation, 'projects/crewmill');
+
 const runFolders = (scratch: string) =>
   readdirSync(scratch)
     .filter((name) => name.startsWith(LOCAL_RUN_PREFIX))
     .map((name) => join(scratch, name));
 
-/** Every path under `root` but `skip`, with what a write would change. */
-function tree(root: string, skip: string) {
+/**
+ * Every path under `root` but `skip`, with what a write would change. A
+ * folder in `entriesOnly` is compared by its entries alone: a lock made and
+ * removed in it changes its own time and nothing else.
+ */
+function tree(root: string, skip: string, entriesOnly: string[] = []) {
   const seen = new Map<string, string>();
   const walk = (path: string) => {
     if (path === skip) return;
     const found = lstatSync(path);
     seen.set(
       relative(root, path) || '.',
-      `${found.mode} ${found.isDirectory() ? '' : found.size} ${found.mtimeMs}`,
+      `${found.mode} ${found.isDirectory() ? '' : found.size} ${entriesOnly.includes(path) ? '' : found.mtimeMs}`,
     );
     if (found.isDirectory())
       for (const name of readdirSync(path)) walk(join(path, name));
@@ -258,7 +268,9 @@ const breakTheSuite = (w: World) => {
   commitAll(w.project, 'A contract test the factory fails');
 };
 
-describe('crewmill contract local', () => {
+// Each test chains real processes (the CLI, Git, Node, the stand-ins), so it
+// gets room past the suite's default on a busy host.
+describe('crewmill contract local', { timeout: 90_000 }, () => {
   test('a passing suite prints a pass line with its log and leaves no clone', () => {
     const w = world();
     const factorySha = git(w.factory, 'rev-parse', 'HEAD');
@@ -312,18 +324,101 @@ describe('crewmill contract local', () => {
     );
   });
 
-  test('writes nothing outside the scratch root', () => {
+  test('writes nothing outside the scratch root but the turn, which it gives back', () => {
     const w = world();
     // A failed run keeps the most: both runs, side by side.
-    const before = tree(w.base, w.scratch);
+    const snapshot = () => tree(w.base, w.scratch, [turnHome(w)]);
+    const before = snapshot();
     expect(contractLocal(w).code).toBe(0);
-    const passed = tree(w.base, w.scratch);
-    expect(passed).toEqual(before);
+    expect(snapshot()).toEqual(before);
     breakTheSuite(w);
-    const broken = tree(w.base, w.scratch);
+    const broken = snapshot();
     expect(contractLocal(w).code).toBe(1);
-    expect(tree(w.base, w.scratch)).toEqual(broken);
+    expect(snapshot()).toEqual(broken);
     expect(runFolders(w.scratch)).toHaveLength(2);
+  });
+
+  test.each([
+    ['runs a suite', TURN_LOCK],
+    ['claimed the next turn for a queue draft', QUEUE_NEXT_LOCK],
+  ])(
+    'waits, running no suite, while the installation %s',
+    async (_, lock) => {
+      const w = world();
+      const release = takeLock(join(turnHome(w), lock));
+      let released = false;
+      try {
+        const child = spawn(process.execPath, cliArgs([]), {
+          cwd: w.factory,
+          env: cliEnv(w),
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        child.stdout.on('data', (chunk: Buffer) => (stdout += chunk));
+        const exited = new Promise<number | null>((done) =>
+          child.on('exit', (code) => done(code)),
+        );
+        const waiting =
+          "contract local: waiting for the installation's contract run to end (one suite at a time on this host)";
+        const deadline = Date.now() + 30_000;
+        while (!stdout.includes(waiting) && Date.now() < deadline)
+          await new Promise((done) => setTimeout(done, 100));
+        expect(stdout).toContain(waiting);
+        // Held a while: no clone and no log while the turn is taken.
+        await new Promise((done) => setTimeout(done, 3_000));
+        const [folder] = runFolders(w.scratch);
+        expect(readdirSync(folder!)).toEqual([]);
+        release();
+        released = true;
+        expect(await exited).toBe(0);
+        expect(stdout).toContain('Contract: project 1 (shop): passed, log ');
+        // The turn is given back.
+        expect(existsSync(join(turnHome(w), TURN_LOCK))).toBe(false);
+      } finally {
+        if (!released) release();
+      }
+    },
+    90_000,
+  );
+
+  test("removes its own earlier run folders unchanged for a day, and a clone failure keeps the run's folder", () => {
+    const w = world();
+    const old = join(w.scratch, `${LOCAL_RUN_PREFIX}old`);
+    const recent = join(w.scratch, `${LOCAL_RUN_PREFIX}recent`);
+    const other = join(w.scratch, 'other-old');
+    for (const folder of [old, recent, other]) {
+      mkdirSync(join(folder, 'p1/factory'), { recursive: true });
+      writeFileSync(join(folder, 'p1/factory/package.json'), '{}');
+    }
+    const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+    for (const folder of [old, other])
+      for (const path of [
+        join(folder, 'p1/factory/package.json'),
+        join(folder, 'p1/factory'),
+        join(folder, 'p1'),
+        folder,
+      ])
+        utimesSync(path, twoDaysAgo, twoDaysAgo);
+    // The project's origin is gone: its clone fails.
+    git(
+      join(w.installation, 'projects/shop/product'),
+      'remote',
+      'set-url',
+      'origin',
+      join(w.base, 'gone'),
+    );
+    const ran = contractLocal(w);
+    expect(ran.code).toBe(1);
+    expect(ran.lines[0]).toBe(
+      'contract local: removed 1 earlier run folder unchanged for a day',
+    );
+    expect(existsSync(old)).toBe(false);
+    expect(existsSync(recent)).toBe(true);
+    expect(existsSync(other)).toBe(true);
+    const folder = runFolders(w.scratch).find((one) => one !== recent)!;
+    expect(ran.lines.at(-1)).toBe(
+      `Contract: project 1 (shop): failed, the project cannot be cloned; clones kept in ${join(folder, 'p1')}, log ${join(folder, 'p1.log')}`,
+    );
   });
 
   test('--ref tests another factory commit, and --project names the project', () => {
@@ -338,8 +433,9 @@ describe('crewmill contract local', () => {
       }),
     );
     commitAll(w.factory, 'A factory commit that breaks every suite');
-    // Uncommitted changes are not in the run, and it says so.
-    writeFileSync(join(w.factory, 'vitest-stand-in.mjs'), 'process.exit(0);\n');
+    // Uncommitted changes, a new file among them, are not in the run, and
+    // it says so.
+    writeFileSync(join(w.factory, 'a-new-file.ts'), 'export {};\n');
 
     const head = contractLocal(w);
     expect(head.code).toBe(1);
@@ -352,6 +448,8 @@ describe('crewmill contract local', () => {
 
     const earlier = contractLocal(w, '--project', 'shop', '--ref', 'HEAD~1');
     expect(earlier.code).toBe(0);
+    // Another commit than the checkout's has nothing to do with its changes.
+    expect(earlier.stdout).not.toContain('uncommitted');
     expect(earlier.lines).toContain(
       `contract local: factory ${good} in ${runFolders(w.scratch).find((folder) => !existsSync(join(folder, 'p1')))}`,
     );

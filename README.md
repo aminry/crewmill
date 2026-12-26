@@ -111,8 +111,9 @@ crewmill contract local [--project <id>] [--ref <factory ref>]
 ```
 
 It clones the factory at the commit (by default the checkout's `HEAD`, so commit the change first) and each enabled project at its default branch into a folder of its own in the scratch root, stages, installs and runs each suite and its typecheck as the installation's contract runs do, and prints one line per project with its log.
-It writes nothing outside the scratch root and posts nothing.
+Each suite waits for the installation's contract turn, so one suite runs at a time on the host and none goes ahead of a merge-queue draft's; the turn's lock in the factory project's home is the only thing it writes outside the scratch root, and it posts nothing.
 A suite that passes leaves only its log; one that fails keeps its clones and prints their path, and the command exits non-zero.
+A later run removes the command's earlier run folders that nothing changed for a day, since the scratch sweep keeps a folder that holds a checkout.
 Without an installation, run a project's suite by hand from a separate clone of the factory, with the project checked out as `product/`:
 
 ```sh
