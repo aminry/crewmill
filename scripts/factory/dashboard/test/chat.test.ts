@@ -585,18 +585,61 @@ describe('sending from the chat page', () => {
     expect(inbox(t)).toEqual([]);
   });
 
-  test('the send gets the roster read that named the signed session, and only the signed role', async () => {
+  test('the send gets the roster read that named the signed session, not a later one', () => {
     const t = installation();
-    const rosters: unknown[] = [];
+    const sentWith: unknown[] = [];
+    // Each read of the roster after the one that checks the send names
+    // another lead, as a seat rotation between two reads would.
+    let reads = 0;
+    const checked = 2;
+    const chat = new Chat({
+      paths: factoryPaths(t.env),
+      env: t.env,
+      run: realRunner,
+      repository: 'acme/shop',
+      origin: ORIGIN,
+      loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
+      logRefusal: () => undefined,
+      now: () => NOW,
+      readRoster: () => {
+        reads += 1;
+        return {
+          lead:
+            reads <= checked ? t.lead : '99999999-9999-4999-8999-999999999999',
+          platform: t.builder,
+        };
+      },
+      send: (deps) => {
+        sentWith.push(deps.roster);
+        return { code: 0 };
+      },
+    });
+    const issued = chat.issueChallenge({ role: 'lead', text: 'hello' });
+    expect(issued.status).toBe(200);
+    const { nonce, challenge } = issued.body as {
+      nonce: string;
+      challenge: string;
+    };
+    const sent = chat.submit({
+      role: 'lead',
+      text: 'hello',
+      nonce,
+      assertion: makeAssertion(key, challenge),
+    });
+    expect(sent.status, JSON.stringify(sent.body)).toBe(200);
+    // One read for the challenge, one for the check the send is given.
+    expect(reads).toBe(checked);
+    expect(sentWith).toEqual([{ lead: t.lead, platform: t.builder }]);
+  });
+
+  test('a signature for one role does not send to another', async () => {
+    const t = installation();
+    const sentWith: unknown[] = [];
     const { chat } = chatFor(t, { now: NOW }, (deps) => {
-      rosters.push(deps.roster);
+      sentWith.push(deps.roster);
       return { code: 0 };
     });
     const ports = await serve(t, chat);
-    const { sent } = await sendSigned(ports.tailnet, 'lead', 'hello');
-    expect(sent.status, sent.text).toBe(200);
-    expect(rosters).toEqual([expect.objectContaining({ lead: t.lead })]);
-    // A signature for the lead does not send to the platform seat.
     const issued = (
       await postTailnet(ports.tailnet, '/api/chat/challenge', {
         role: 'lead',
@@ -610,7 +653,7 @@ describe('sending from the chat page', () => {
       assertion: makeAssertion(key, issued.challenge),
     });
     expect(other.status).toBe(400);
-    expect(rosters).toHaveLength(1);
+    expect(sentWith).toEqual([]);
   });
 
   test('a message is plain text of a bounded size', () => {

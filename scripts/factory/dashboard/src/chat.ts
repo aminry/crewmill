@@ -114,6 +114,8 @@ export interface ChatOptions {
   /** The send path; `sendToRole` unless a test gives another. */
   send?: (deps: SendDeps, name: string, message: string) => { code: number };
   logRefusal?: (line: string) => void;
+  /** Reads the project's roster; the roster file in its home unless a test gives another. */
+  readRoster?: () => Roster | null;
   now?: () => number;
 }
 
@@ -177,7 +179,9 @@ export class Chat {
   }
 
   private roster(): Roster | null {
-    return readRoster(rosterPath(this.options.paths.root));
+    return this.options.readRoster
+      ? this.options.readRoster()
+      : readRoster(rosterPath(this.options.paths.root));
   }
 
   private runtime(): string {
