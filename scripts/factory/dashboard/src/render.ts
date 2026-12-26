@@ -677,6 +677,11 @@ function incidentList(incidents: IncidentView[], clock: Clock) {
     .join('')}</ul>`;
 }
 
+/** The last operating settings change: why, who, and the settings it left, inset like the other side cards. */
+function settingsCard(settings: NonNullable<Model['operatingSettings']>) {
+  return `<div class="sheet settings"><p>${esc(settings.reason)} <span class="muted by">· ${esc(settings.operator)}</span></p><details><summary>Settings after change</summary><pre>${esc(settings.changes)}</pre></details></div>`;
+}
+
 function renderBrief(
   model: Model,
   clock: Clock,
@@ -699,7 +704,7 @@ ${section('next', 'Landing next', 'Times are yours', staleNote(model, 'landing')
 <aside class="side">
 ${model.environments.production || model.environments.staging ? section('prod', model.environments.production ? 'In production' : 'Staging', '', staleNote(model, 'production') + productionCard(model, clock)) : ''}
 ${section('plan-brief', 'The plan', '', staleNote(model, 'plan') + (waves.length ? `<div class="sheet waves">${waves.map((wave) => waveSummary(wave, clock)).join('')}</div>` : '<div class="sheet waves"><p class="empty">No plan data yet.</p></div>'))}
-${operatingSettings ? section('operating-settings', 'Operating settings', at(operatingSettings.at, clock), `<div class="sheet"><p>${esc(operatingSettings.reason)} · ${esc(operatingSettings.operator)}</p><details><summary>Settings after change</summary><pre>${esc(operatingSettings.changes)}</pre></details></div>`) : ''}
+${operatingSettings ? section('operating-settings', 'Operating settings', at(operatingSettings.at, clock), settingsCard(operatingSettings)) : ''}
 ${section('incidents-brief', 'Incidents', 'last day', incidentList(model.incidents, clock))}
 </aside>
 </div>`;

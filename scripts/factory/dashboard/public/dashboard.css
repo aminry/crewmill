@@ -1008,6 +1008,37 @@ body[data-view='chat'] main {
   padding: 10px 18px;
 }
 
+/* Operating settings: the last change's reason and operator, inset and sized
+   like the other side cards, with the settings it left folded below. */
+.settings {
+  padding: 16px 18px;
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+/* The operator wraps to the next line whole, not as a dangling separator. */
+.settings .by {
+  display: inline-block;
+  max-width: 100%;
+}
+.settings details {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.settings summary {
+  cursor: pointer;
+}
+.settings pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--paper) 75%, var(--surface));
+  color: var(--ink);
+  font: 400 12.5px/1.45 var(--font-mono);
+  white-space: pre-wrap;
+}
+
 /* -------------------------------------------------------- the landing */
 
 .landing,
@@ -1796,6 +1827,7 @@ body[data-view='chat'] main {
   .ask,
   .prod,
   .waves,
+  .settings,
   .empty-asks,
   .epics {
     padding-inline: 14px;
