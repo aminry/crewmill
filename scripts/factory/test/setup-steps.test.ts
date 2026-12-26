@@ -642,6 +642,72 @@ describe('prerequisites step', () => {
       'FAILED Linux: run setup where systemctl --user answers, and keep the jobs running with loginctl enable-linger',
     );
   });
+
+  test("asks Corepack for the factory checkout's pnpm, from its cache on Linux", async () => {
+    // Corepack runs the pnpm that the package.json of the folder it runs in
+    // pins, and elsewhere wants its latest, which it may not download here: a
+    // setup run from the home folder found no pnpm (issue 270).
+    const factoryRoot = testTempDir('setup-factory-root-');
+    const userHome = testTempDir('setup-corepack-home-');
+    const cache = join(userHome, 'xdg-cache');
+    mkdirSync(join(cache, 'node', 'corepack'), { recursive: true });
+    mkdirSync(join(userHome, 'Library', 'Caches', 'node', 'corepack'), {
+      recursive: true,
+    });
+    const probes: { cwd?: string; env?: NodeJS.ProcessEnv }[] = [];
+    const tools = toolRunner({ systemd: '255.4-1ubuntu8' });
+    const run: Runner = (command, args, runOptions) => {
+      if (command === 'pnpm')
+        probes.push({ cwd: runOptions?.cwd, env: runOptions?.env });
+      return tools(command, args, runOptions);
+    };
+    const step = createPrerequisitesStep({
+      platform: 'linux',
+      nvmrcPath: nvmrcDir(),
+      factoryRoot,
+    });
+    const probe = async (env: NodeJS.ProcessEnv) => {
+      probes.length = 0;
+      const h = makeHarness([step], run, { userHome, env });
+      expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+      expect(probes).toHaveLength(1);
+      expect(probes[0]!.cwd).toBe(factoryRoot);
+      return probes[0]!.env!;
+    };
+    // Its cache under XDG_CACHE_HOME counts, so the probe reads it.
+    expect(
+      (await probe({ HOME: userHome, XDG_CACHE_HOME: cache })).COREPACK_HOME,
+    ).toBeUndefined();
+    // macOS's ~/Library holds no cache of a Linux host's Corepack: with no
+    // other cache the probe gets none, and downloads nothing.
+    expect(
+      (await probe({ HOME: userHome, XDG_CACHE_HOME: join(userHome, 'none') }))
+        .COREPACK_HOME,
+    ).toBe('/dev/null');
+  });
+
+  test("finds systemd's user manager without XDG_RUNTIME_DIR, as the jobs do", async () => {
+    const step = createPrerequisitesStep({
+      platform: 'linux',
+      nvmrcPath: nvmrcDir(),
+    });
+    const seen: (NodeJS.ProcessEnv | undefined)[] = [];
+    const tools = toolRunner({ systemd: '255.4-1ubuntu8' });
+    const run: Runner = (command, args, runOptions) => {
+      if (command === 'systemctl') seen.push(runOptions?.env);
+      return tools(command, args, runOptions);
+    };
+    const h = makeHarness([step], run, { env: { PATH: '/usr/bin' } });
+    h.deps.uid = 1000;
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    expect(seen.map((env) => env?.XDG_RUNTIME_DIR)).toEqual(['/run/user/1000']);
+    const given = makeHarness([step], run, {
+      env: { XDG_RUNTIME_DIR: '/run/user/2000' },
+    });
+    seen.length = 0;
+    expect(await runSetup(given.deps, options({ planJson: true }))).toBe(0);
+    expect(seen.map((env) => env?.XDG_RUNTIME_DIR)).toEqual(['/run/user/2000']);
+  });
 });
 
 describe('runtime step', () => {

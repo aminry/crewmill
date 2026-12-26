@@ -1039,7 +1039,7 @@ After its changes the step detects afresh and must plan nothing more, then `veri
 A step that waits during `apply` (for a queue to empty, or a pull request's checks) prints what it waits for through `context.progress`.
 
 The registered steps run in this order:
-`prerequisites` checks the system (macOS, or Linux whose systemd user manager answers), Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`prerequisites` checks the system (macOS, or Linux whose systemd user manager answers, found at `/run/user/<uid>` when XDG_RUNTIME_DIR is unset), Git, the Node version in `.nvmrc`, pnpm (asked from the factory checkout, whose `package.json` pins the version Corepack runs), Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
 `runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
@@ -1054,7 +1054,8 @@ The registered steps run in this order:
 `verify` reads the task runner's first dry pass and switches the task runner on after a yes.
 The order follows what each step needs: `install.sh` reads the project file from the default branch, so `installation` follows `project-file`; `accounts` and the later steps load the project from the installation's product checkout, so they follow `installation`; and launchd starts the task runner's first pass as `jobs` loads it, so `jobs` follows `lead` and `first-work`, whose seat state and issues that pass reads.
 
-A first install runs from a clone of the factory (`scripts/setup.sh`, which checks Git, Node and pnpm, installs the pinned dependencies and runs `factory.ts setup`), where no product checkout exists yet.
+A first install runs from a clone of the factory (`scripts/setup.sh`, which checks Git, Node and pnpm, installs the pinned dependencies from inside the clone and runs `factory.ts setup`), where no product checkout exists yet.
+Factory CI's `Setup plan on Linux` job runs that first install's plan on Ubuntu with a real systemd, and fails on any macOS-only command or path it reaches ([Factory CI](../../docs/contributing/ci.md#what-ci-runs)).
 The project settings are named once, when the process starts (`project-bootstrap.ts`), so `crewmill setup` and `crewmill doctor` with no `FACTORY_PRODUCT_DIR` and no product checkout run themselves again with `FACTORY_HOME` (the default home, or `~/.local/share/crewmill-<name>` for `FACTORY_INSTALLATION=<name>`) and `FACTORY_PRODUCT_DIR=<home>/product`, as the installed commands set them (`firstInstallEnv` in `setup/cli.ts`).
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.

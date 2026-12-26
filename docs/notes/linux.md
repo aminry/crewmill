@@ -24,6 +24,21 @@ These held for systemd 255 on Ubuntu 24.04 (a Lima VM) on 2026-12-25.
 - `StandardOutput=append:<file>` appends both streams to the job's log as launchd's `StandardOutPath` does.
 - `systemctl --user` needs `XDG_RUNTIME_DIR`; the scheduler sets `/run/user/<uid>` when a job's environment has none.
 
+## Check the setup plan on Linux from a person's shell
+
+Factory CI's `Setup plan on Linux` job (`scripts/ci/linux-setup-plan.ts`) runs setup from a fresh clone, an empty home folder and that home as the working folder, as a person on a new machine does.
+Its first runs on Ubuntu 24.04 found three faults that the Mac and the tests had never shown (issue 270).
+
+- A probe of `systemctl --user` needs XDG_RUNTIME_DIR as the scheduler does.
+  A CI step, a job and some remote shells have none, and the prerequisites step then said systemd's user manager did not answer while it ran.
+  Build the environment with `systemctlEnv` (`platform/systemd.ts`).
+- Corepack runs the pnpm that the `package.json` of its working folder pins, and anywhere else wants its latest.
+  Outside the clone its latest refused the pinned version, so `setup.sh` failed to install and the probe found no pnpm.
+  So `setup.sh` installs from inside the clone rather than with `pnpm --dir`, and the prerequisites step asks for pnpm's version from the factory checkout (the runner's `cwd`).
+- A path under `~/Library` belongs to macOS alone: Corepack's cache on Linux is under `XDG_CACHE_HOME` (or `~/.cache`).
+
+When a change touches what setup runs or prints, run the driver on Linux before asking for a review (`node scripts/ci/linux-setup-plan.ts` in a Lima VM), since the Mac never runs that path.
+
 ## Keep what a job started alive
 
 The default `KillMode=control-group` stops every process in the unit's group when its main process exits, which would stop what a pass started to outlive it (a contract run's own process, a session a supervisor started).

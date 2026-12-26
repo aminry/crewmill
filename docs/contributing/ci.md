@@ -6,9 +6,11 @@ This page is for contributors: what the factory's own CI runs, how the tests see
 flowchart TB
   subgraph hosted["GitHub-hosted CI (public, no secrets)"]
     tlt["Typecheck, lint and tests<br/>against the example project"]
+    lsp["Setup plan on Linux<br/>from a fresh clone"]
     pt["Public text"]
     fcr["Factory CI result"]
     tlt --> fcr
+    lsp --> fcr
   end
   subgraph inst["The installation (private logs)"]
     cr["crewmill contract-runs"]
@@ -36,6 +38,14 @@ On a slot each job first verifies that its slot started with fresh writable moun
 No job uploads an artifact; `scripts/factory/test/ci-workflow.test.ts` holds all of this.
 Factory CI installs dependencies into a fresh pnpm store for each job and disables Actions cache restoration.
 `Typecheck, lint and tests` stops after 30 minutes, and each `Contract of ...` job after 20.
+
+`Setup plan on Linux` runs a first install's setup plan as a person runs it on Linux (`scripts/ci/linux-setup-plan.ts`), and `Factory CI result` needs it.
+It always runs on a GitHub-hosted `ubuntu-24.04` runner, in a private repository too, since it starts the runner user's own systemd user manager with `loginctl enable-linger`, which a factory slot's container cannot.
+It gets pnpm with `corepack enable pnpm`, as `scripts/setup.sh` tells a Linux user to, clones the checkout's head afresh, and gives the run an empty home folder with no `XDG_RUNTIME_DIR`.
+Then it runs `scripts/setup.sh acme/shop --dry-run` and `crewmill setup --plan --json` from that home folder, once as a first install and once for an installation whose app and product checkout exist, so the `jobs` and `verify` steps plan too.
+A stand-in `gh` serves the example project as `acme/shop`, and every macOS-only command (`launchctl`, `sw_vers`, `security`, `brew`, `getconf DARWIN_*` and others) is a tripwire on the `PATH` that records its call.
+The job fails when the plan runs one of them, when its output names a `~/Library` path, a property list, launchd, `sw_vers` or a Homebrew install, when systemd's user manager does not answer, or when the plan does not name the systemd user units it installs.
+`scripts/factory/test/setup-linux-plan.test.ts` holds the same plan to the same checks on any host, with the system read as Linux.
 
 The project contract suites (`Contract of ...`) always run on the factory slots, because each needs a project's deploy key.
 Their listing fails for a merge-queue draft that holds a fork's pull request, or a member GitHub does not place in this repository, so no `Contract of ...` job runs a fork's code.
