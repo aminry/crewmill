@@ -8,6 +8,7 @@ import {
 import process from 'node:process';
 import { readQueueRuns } from './queue-runs.ts';
 import { contractForksLine } from './contract-runs.ts';
+import { contractTimesLines } from './contract-times.ts';
 import { mergeFreezeSeen } from './merge-freeze.ts';
 import { queueGateStatusLine } from './auto-queue.ts';
 import { mainSafetyLine } from './main-safety.ts';
@@ -104,6 +105,7 @@ export function reportStatus(
       : undefined,
     mainSafety: mainSafetyLine(paths.root),
     contractForks: contractForksLine(paths.root),
+    contractTimes: contractTimesLines(paths.root),
     mainHealth: MAIN_HEALTH ? mainHealthLine(paths.root, now) : undefined,
     quarantine: MAIN_HEALTH?.quarantineFile
       ? quarantineLines(paths.root, now)
