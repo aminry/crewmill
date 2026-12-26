@@ -2,6 +2,7 @@
 // every registered project (and in total), or for one project with `--project`.
 //
 //   crewmill models [--project <id>] [--since <YYYY-MM-DD|ISO>] [--until <YYYY-MM-DD|ISO>] [--json]
+import { routingReport } from './routing-stats.ts';
 import { join, resolve } from 'node:path';
 import {
   buildMultiProjectModelReport,
@@ -186,6 +187,7 @@ function parseModelsArgs(
 export function modelsCommand(
   args: readonly string[],
   deps: ModelsCommandDeps = realModelsDeps(),
+  routing = false,
 ): number {
   const parsed = parseModelsArgs(args);
   if (!parsed.ok) {
@@ -242,6 +244,10 @@ export function modelsCommand(
     throw error;
   }
 
+  if (routing) {
+    deps.out(routingReport(targets));
+    return 0;
+  }
   const datasets: ProjectModelDataset[] = [];
   for (const target of targets) {
     let config: ProjectFile;

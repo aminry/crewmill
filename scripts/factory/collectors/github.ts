@@ -113,6 +113,7 @@ const REPO = PRODUCT.repo;
 // Read paths only for an overdue head whose labels do not already name G6.
 const MAX_FILE_PAGES = 30; // GitHub returns at most 3,000 changed files.
 interface ReviewPaths {
+  routingPaths?: string[];
   guarded: boolean | null;
   gates?: ReviewGate[] | null;
   incomplete?: true;
@@ -178,6 +179,7 @@ function reviewPaths(
   let guarded = false;
   let hookFailed = false;
   let fileCount = 0;
+  const routingPaths = new Set<string>();
   let changes: number | null = 0;
   const seenGates = new Set<ReviewGate>();
   const useFloor = useGuardedFloor(policy);
@@ -195,6 +197,7 @@ function reviewPaths(
       const names = files.flatMap(({ filename, previous_filename }) =>
         previous_filename ? [filename, previous_filename] : [filename],
       );
+      for (const name of names) routingPaths.add(name.split('/')[0]!);
       fileCount += files.length;
       if (policy.hasExplicitPolicy) {
         if (!measure && fileCount >= REVIEW_GATE_FILE_LIMIT)
@@ -284,6 +287,7 @@ function reviewPaths(
           return {
             guarded: gates.includes('g6'),
             gates,
+            routingPaths: [...routingPaths].sort(),
             ...(measure ? { changes } : {}),
             ...(fileCount >= REVIEW_GATE_FILE_LIMIT
               ? { gateFileLimit: true }
@@ -293,6 +297,7 @@ function reviewPaths(
         }
         return {
           guarded,
+          routingPaths: [...routingPaths].sort(),
           ...(measure ? { changes } : {}),
           ...(fileCount >= REVIEW_GATE_FILE_LIMIT
             ? { gateFileLimit: true }
@@ -1574,6 +1579,7 @@ function collectGithub(
                   : context.now.toISOString(),
             }
           : {}),
+        routingPaths: observed.reviewPaths?.routingPaths ?? null,
         reviewGuarded: reviewFields.reviewGuarded,
         reviewGates: reviewFields.reviewGates,
         bundle_pr_problem: bundleProblem,

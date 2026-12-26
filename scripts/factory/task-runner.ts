@@ -952,6 +952,17 @@ export function slotPrompt(options: SlotPrompt): string {
 
 /** What a finished task session cost, kept for the median. */
 export interface TaskCost {
+  routing?: {
+    account: string | null;
+    effort: string | null;
+    startedAt: string;
+    role: string;
+    size: string;
+    paths: string[];
+    landedAt: string | null;
+    rounds: { g5: number; g6: number };
+    ciFailures: number;
+  };
   slot: string;
   issue: string | null;
   /** The provider and model Paseo lists for the session (`claude`, `claude-sonnet-5-5`), or null. */
