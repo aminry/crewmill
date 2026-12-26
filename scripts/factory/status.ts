@@ -1,3 +1,4 @@
+import { dependencyEnds, type DependencyEnd } from './collectors/backlog.ts';
 import { perClosedIssueLines } from './task-metrics.ts';
 import {
   observationDeadline,
@@ -157,6 +158,13 @@ function ago(now: Date, iso: string | null | undefined): string {
   const hours = Math.round(minutes / 60);
   return hours < 48 ? `${hours} h ago` : `${Math.round(hours / 24)} d ago`;
 }
+function dependencyEndText(end: DependencyEnd) {
+  const name = end.issue.includes('#') ? end.issue : `#${end.issue}`;
+  if (end.by === 'landed') return `${name} landed in PR #${end.pr}`;
+  if (end.by === 'plan-task') return `${name} plan task ${end.task} done`;
+  return `${name} closed`;
+}
+
 const strings = (value: unknown): string[] =>
   Array.isArray(value)
     ? value.filter((one): one is string => typeof one === 'string')
@@ -510,6 +518,35 @@ export function statusLines(input: StatusInput): string[] {
         ({ issue, problem }) =>
           `#${issue.id}: ${clip(problem.why.replace(/\s+/g, ' '), 150)} (${clip(issue.title ?? '', 50)})`,
       ),
+      8,
+    ),
+  );
+
+  // Every open issue with a dependency that has ended, and how each ended
+  // (closed, landed while its issue stays open, or its plan task done), so a
+  // lead can tell why a task started while its prerequisite is still open.
+  const released = of('issue')
+    .flatMap((issue) => {
+      if (issue.state !== 'open' || issue.fields.backlog === false) return [];
+      const ends = dependencyEnds(issue.fields.dependency_ends);
+      return ends.length ? [{ issue, ends }] : [];
+    })
+    .sort(
+      (a, b) =>
+        Number(b.ends.some(({ by }) => by !== 'closed')) -
+          Number(a.ends.some(({ by }) => by !== 'closed')) ||
+        Number(a.issue.id) - Number(b.issue.id),
+    );
+  lines.push(
+    `Dependencies ended: ${released.length || 'none'}`,
+    capped(
+      released.map(({ issue, ends }) => {
+        const still = strings(issue.fields.waiting_for_issues);
+        const waits = still.length
+          ? `; still waits for ${still.map((id) => (id.includes('#') ? id : `#${id}`)).join(', ')}`
+          : '';
+        return `#${issue.id}: ${clip(ends.map(dependencyEndText).join(', ') + waits, 150)} (${clip(issue.title ?? '', 50)})`;
+      }),
       8,
     ),
   );

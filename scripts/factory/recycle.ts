@@ -43,7 +43,10 @@ import { dirname, join } from 'node:path';
 import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
-import { issueFactsWithBlockers } from './collectors/backlog.ts';
+import {
+  endedWhileOpen,
+  issueFactsWithBlockers,
+} from './collectors/backlog.ts';
 import {
   BUNDLE_LABEL,
   bundleMembers,
@@ -5243,10 +5246,15 @@ function stillSlotHead(
     return false;
   }
   const { subject, fields } = live;
-  // A blocker GitHub reports open now (added or reopened since the last collect)
-  // holds the issue, whether or not the collector already knew its number.
-  if ([...live.blockers.completed.values()].some((done) => !done)) return false;
   const previous = state.subjects[subject];
+  // A blocker GitHub reports open now (added or reopened since the last collect)
+  // holds the issue, whether or not the collector already knew its number,
+  // unless the collector found it ended while open (its pull request landed).
+  const ended = endedWhileOpen(previous?.fields ?? {});
+  if (
+    [...live.blockers.completed].some(([id, done]) => !done && !ended.has(id))
+  )
+    return false;
   if (
     !previous ||
     (previous.fields.issue_parent ?? null) !== fields.issue_parent

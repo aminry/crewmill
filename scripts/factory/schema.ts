@@ -220,6 +220,8 @@ export const COLLECTOR_FIELDS = new Set([
   'depends_on',
   'issue_dependencies',
   'waiting_for_issues',
+  // How each ended dependency of an open issue ended (collectors/backlog.ts).
+  'dependency_ends',
   'criteria',
   'done_at',
   'target',
