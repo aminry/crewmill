@@ -292,11 +292,62 @@ test('a doctor step may not change anything, nor write to GitHub', async () => {
   expect(calls).toEqual([]);
 });
 
-test('crewmill doctor takes no arguments', async () => {
+test('doctor previews before approval, refuses owner repairs in sessions and logs applied changes', async () => {
+  const home = testTempDir('doctor-repair-');
+  const { deps, out } = doctorDeps([], home, exposureRunner([]));
+  const access = ['lead-safe', 'owner-only'] as const;
+  const done = new Set<string>();
+  deps.steps = [
+    {
+      ...createStateStep(),
+      detect: async () => ({ facts: {}, lines: [] }),
+      verify: async () =>
+        access.map((name) => ({
+          name,
+          ok: done.has(name),
+          lines: [],
+          repair: {
+            access: name,
+            preview: 'restore ' + name,
+            apply: async () => {
+              done.add(name);
+              writeFileSync(join(home, name), 'done');
+            },
+          },
+        })),
+    },
+  ];
+  deps.io.interactive = true;
+  deps.io.confirm = async () => true;
+  const before = snapshot(home);
+  expect(await doctorCommand(['--fix', '--dry-run'], async () => deps)).toBe(1);
+  expect(snapshot(home)).toEqual(before);
+  expect(out.join(' ')).toContain('restore owner-only');
+  deps.caller = { kind: 'lead', session: 'test' };
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect([...done], out.join(' ')).toEqual(['lead-safe']);
+  expect(out.join(' ')).toContain('refused');
+  deps.caller = { kind: 'owner' };
+  deps.io.confirm = async () => false;
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect(done.size).toBe(1);
+  deps.io.confirm = async () => true;
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(0);
+  expect(
+    readFileSync(factoryPaths(deps.env).log, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line).fields.check),
+  ).toEqual(access);
+});
+
+test('crewmill doctor rejects unknown arguments', async () => {
   const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   try {
-    expect(await doctorCommand(['--fix'])).toBe(2);
-    expect(err).toHaveBeenCalledWith('usage: crewmill doctor\n');
+    expect(await doctorCommand(['--unknown'])).toBe(2);
+    expect(err).toHaveBeenCalledWith(
+      'usage: crewmill doctor [--fix] [--dry-run]\n',
+    );
   } finally {
     err.mockRestore();
   }

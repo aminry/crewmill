@@ -507,13 +507,18 @@ export async function doctorCommand(
   rerun: Rerun = realRerun,
   place: CommandPlace = thisPlace(),
 ): Promise<number> {
-  if (args.length > 0) {
-    process.stderr.write('usage: crewmill doctor\n');
+  const fix = args.includes('--fix');
+  const dryRun = args.includes('--dry-run');
+  if (args.length !== Number(fix) + Number(dryRun)) {
+    process.stderr.write('usage: crewmill doctor [--fix] [--dry-run]\n');
     return 2;
   }
   const first = firstInstallEnvOrStop(place);
   if (typeof first === 'number') return first;
   if (first) return rerun(first);
   const { runDoctorSteps } = await import('./engine.ts');
-  return runDoctorSteps(await depsFor(realSetupIo(false)));
+  return runDoctorSteps(
+    await depsFor(realSetupIo(Boolean(process.stdin.isTTY))),
+    { fix, dryRun },
+  );
 }
