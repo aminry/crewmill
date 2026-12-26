@@ -515,7 +515,8 @@ A task is an issue's finished builder sessions together (a resumed task has two)
 Its pull requests are those whose owner marker names one of its sessions, else those that close its issue, else (when it has none) those that name it, and each pull request counts for one task only.
 A review round is the gate's verdict number on the pull request (`r1` is the first); a round the lead allowed with `--extra-round` is marked `extra`.
 A missing record (a builder session whose cost was never read, a review session with no cost, such as a Codex one, or no claim by the task's sessions in the log) is listed under Incomplete and left out of the dollars, so the task shows what is known; the median is of complete tasks only.
-The task runner's record keeps only the newest 100 finished sessions and those of the last seven days, so once it has pruned, a window that starts before its oldest session says it is only partly covered, from when.
+The task runner's record keeps only the newest 100 finished sessions and those of the last seven days, so once it has pruned, a window that starts before its oldest session says it is not fully covered and from when tasks may be missing.
+A cost record that does not read is said at the top of the report, so it never looks like a quiet window.
 A task whose issue the log shows claimed, before its first known session and the record's oldest, by a session the record no longer holds is marked incomplete too: that is a pruned earlier session of the task (a claim from before a pull request of the issue landed is an earlier attempt's and is not counted).
 
 ### Builder model outcomes

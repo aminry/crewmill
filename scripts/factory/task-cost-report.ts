@@ -573,19 +573,26 @@ const claimToLanding = (task: TaskRow) =>
       ? 'unknown'
       : 'not landed';
 
-/** The report `crewmill cost tasks` prints. */
-export function renderTaskCosts(result: TaskCosts): string {
+/**
+ * The report `crewmill cost tasks` prints. `problems` are records that could
+ * not be read, said first, so an unreadable record never reads as a quiet window.
+ */
+export function renderTaskCosts(
+  result: TaskCosts,
+  problems: readonly string[] = [],
+): string {
   const { tasks } = result;
   const lines = [
     `# Task cost, the ${plural(result.days, 'day')} to ${minute(result.until)} UTC`,
     '',
+    ...problems.flatMap((problem) => [`Not read: ${problem}.`, '']),
   ];
   if (
     result.coveredFrom &&
     Date.parse(result.coveredFrom) > Date.parse(result.from)
   )
     lines.push(
-      `Only partly covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from ${minute(result.coveredFrom)} UTC, so tasks that finished from ${minute(result.from)} UTC until then are missing from this report and its totals.`,
+      `Not fully covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from ${minute(result.coveredFrom)} UTC, so tasks that finished from ${minute(result.from)} UTC until then may be missing from this report and its totals.`,
       '',
     );
   if (!tasks.length) {
@@ -654,7 +661,12 @@ export function taskCostReport(
   now: Date,
   days: number,
 ): string {
-  const book = readTaskCosts(paths.root);
+  const problems: string[] = [];
+  const book = readTaskCosts(paths.root, (line) =>
+    problems.push(
+      `${line}, so no builder session is known and the tasks below (if any) are not all there is`,
+    ),
+  );
   const claims = claimsFromLog(readTail(paths, 0).lines);
   // A review is asked after its task's claim and retired after that, so the
   // archive is read from the earliest claim or session start of the window's tasks.
@@ -674,5 +686,6 @@ export function taskCostReport(
   });
   return renderTaskCosts(
     taskCosts({ book, reviews, state, claims, now, days }),
+    problems,
   );
 }

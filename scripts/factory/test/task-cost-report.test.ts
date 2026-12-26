@@ -333,7 +333,7 @@ describe('crewmill cost tasks', () => {
       ]),
     );
 
-  test('a window that starts before the oldest session the record keeps says it is only partly covered', () => {
+  test('a window that starts before the oldest session the record keeps says it is not fully covered', () => {
     const run = (count: number, days: number) =>
       renderTaskCosts(
         taskCosts({
@@ -345,12 +345,12 @@ describe('crewmill cost tasks', () => {
           days,
         }),
       );
-    const partly = `Only partly covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from 2026-12-10 12:00 UTC, so tasks that finished from 2026-11-20 12:00 UTC until then are missing from this report and its totals.`;
+    const partly = `Not fully covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from 2026-12-10 12:00 UTC, so tasks that finished from 2026-11-20 12:00 UTC until then may be missing from this report and its totals.`;
     expect(run(COST_KEEP, 30)).toContain(partly);
     // A window inside what the record holds is covered.
-    expect(run(COST_KEEP, 7)).not.toContain('Only partly covered');
+    expect(run(COST_KEEP, 7)).not.toContain('Not fully covered');
     // Under COST_KEEP sessions the record has pruned none.
-    expect(run(COST_KEEP - 1, 30)).not.toContain('Only partly covered');
+    expect(run(COST_KEEP - 1, 30)).not.toContain('Not fully covered');
   });
 
   test('a task whose earlier session the record has pruned is marked incomplete', () => {
@@ -521,6 +521,26 @@ describe('crewmill cost tasks from an installation home', () => {
       '1 finished task cost $6.00 known: $4.00 in builder sessions and $2.00 in review, of which $0.50 in review rounds beyond the first (8.3% of all cost, 25.0% of review cost).',
     );
     expect(text).toContain('| #101 | $6.00 | $4.00 | $1.50 | $0.50 | 2h 30m |');
+  });
+
+  test('a cost record that does not read is said, not reported as a quiet window', () => {
+    const now = new Date();
+    const paths = home(now);
+    for (const body of [
+      '{not json',
+      JSON.stringify({ finished: { x: 1 }, told: {} }),
+    ]) {
+      writeFileSync(join(paths.root, 'task-costs.json'), body);
+      const text = taskCostReport(paths, emptyState(), now, 7);
+      expect(text).toContain(
+        'Not read: task-costs.json is not a cost record: it is read as empty, and the next write replaces it, so no builder session is known and the tasks below (if any) are not all there is.',
+      );
+      expect(text).toContain('No task finished since ');
+    }
+    // A record that reads says nothing of the kind.
+    expect(taskCostReport(home(now), emptyState(), now, 7)).not.toContain(
+      'Not read:',
+    );
   });
 
   test('the command prints the report, and refuses a bad window', () => {
