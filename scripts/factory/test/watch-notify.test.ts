@@ -516,6 +516,22 @@ test('an unreadable session list keeps the last send of a line that is not due y
   expect(t.sends).toHaveLength(2);
 });
 
+test('the unreadable reason is one bounded printable line', () => {
+  const t = setup(0, {
+    code: 1,
+    stdout: '',
+    stderr: `daemon \u001b[31mstarting\u0007 ${'x'.repeat(300)}\nsecond line`,
+  });
+  t.send([GREEN], 0);
+  const [first] = t.out;
+  expect(first).toMatch(/^not sent: session list unreadable: paseo ls /);
+  expect(first).not.toContain('second line');
+  expect(first).not.toMatch(/[^\x20-\x7e]/);
+  expect(first!.length).toBeLessThanOrEqual(
+    'not sent: session list unreadable: '.length + 120,
+  );
+});
+
 test('a line that needs no session is logged as before while the session list is unreadable', () => {
   const t = setup(0, DAEMON_STARTING);
   const idle = 'ACTION factory-idle factory:slots idle 30';

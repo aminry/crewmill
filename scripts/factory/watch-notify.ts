@@ -236,8 +236,13 @@ function listedSessions(run: Runner, runtime?: AgentRuntime): Listing {
   try {
     sessions = runtimeFor(run, { runtime }).list();
   } catch (error) {
+    // One bounded printable line: the log is read by the lead's watcher.
     const text = error instanceof Error ? error.message : String(error);
-    return { unreadable: text.split('\n')[0]!.slice(0, 120) || 'no message' };
+    const line = text
+      .split('\n')[0]!
+      .replace(/[^\x20-\x7e]/g, '?')
+      .slice(0, 120);
+    return { unreadable: line || 'no message' };
   }
   return Array.isArray(sessions)
     ? { sessions }
