@@ -267,9 +267,10 @@ describe("find's script", () => {
       `#!/bin/sh\nprintf '%s\\n' "$@" >"${dir}/gh-args"\nprintf '%s\\n' "$FOUND"\n`,
     );
     const output = join(dir, 'output');
+    // As Actions runs a bash step: bash --noprofile --norc -eo pipefail.
     const out = spawnSync(
       '/bin/bash',
-      ['--noprofile', '--norc', '-e', '-c', script],
+      ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script],
       {
         env: {
           PATH: `${bin}:/usr/bin:/bin`,
