@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The hourly cost-snapshot launchd job (step 6). It only reads Paseo and the
+# The hourly cost-snapshot job (step 6). It only reads Paseo and the
 # Claude Code transcripts, and writes files under the factory home
 # (cost-snapshots.jsonl, cost/<day>.md).
 #
@@ -13,12 +13,9 @@ require_own_home "$factory_scripts"
 load_factory_project "$factory_scripts"
 home=${FACTORY_HOME:-$HOME/$project_home}
 app="$home/app"
-agents="$HOME/Library/LaunchAgents"
 label="${project_jobs}cost"
-plist="$agents/$label.plist"
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 if [[ ${1:-} == --uninstall ]]; then
-  rm -f "$plist"
+  factory_job "$factory_scripts" remove "$label"
   echo "cost snapshots removed: $label"
   exit 0
 fi
@@ -37,27 +34,8 @@ for tool in node "${runtime_commands[@]}"; do
   }
   path="$(dirname "$found"):$path"
 done
-mkdir -p "$agents"
-cat >"$plist" <<EOT
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$app/scripts/factory/cost/tick.sh</string></array>
-  <key>StartInterval</key><integer>3600</integer>
-  <key>RunAtLoad</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
-    <key>FACTORY_PRODUCT_DIR</key><string>$home/product</string>
-  </dict>
-  <key>StandardOutPath</key><string>$home/cost.log</string>
-  <key>StandardErrorPath</key><string>$home/cost.log</string>
-</dict>
-</plist>
-EOT
-launchctl bootstrap "gui/$(id -u)" "$plist"
+factory_job "$factory_scripts" install "$label" --every 3600 --log "$home/cost.log" \
+  --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
+  --env "FACTORY_PRODUCT_DIR=$home/product" \
+  -- /bin/bash "$app/scripts/factory/cost/tick.sh"
 echo "cost snapshots: $label every hour (log $home/cost.log); report: crewmill cost week"

@@ -170,6 +170,8 @@ export function install(productSource?: string) {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: join(root, 'home'),
     FACTORY_HOME: join(root, 'factory'),
+    // The stand-ins are a Mac's launchd, on any host.
+    FACTORY_SCHEDULER: 'launchd',
     FACTORY_TEST_INSTALL_TRACE: join(root, 'install.trace'),
     FACTORY_TEST_FACTORY_MODULES: join(scripts, '../node_modules'),
     ...BASE_GIT_ENV,

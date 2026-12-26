@@ -7,7 +7,7 @@ The design is "Lead-led setup" in [the setup plan](../plans/easy-setup-and-runti
 ## Why approvals exist
 
 Every session runs with the owner's login, so the factory cannot stop a session from changing what the owner's account can change.
-A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step.
+A step whose changes touch GitHub repository settings, install or switch the installation's jobs, or start paid sessions is an approval step.
 From a session, setup makes such a step's changes only against a recorded owner yes to that step's exact plan, and the setup state keeps the owner's words and the time.
 The guard is that record, not a permission: an owner who wants a hard guard runs approval steps from their own shell, which needs no record.
 Only the project's seated lead (the roster's lead with `FACTORY_AGENT_ROLE=lead`) records a yes; any other session is refused an approval step outright.

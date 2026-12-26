@@ -135,7 +135,8 @@ function world(
     userHome,
     uid: 501,
     caller: { kind: 'owner' },
-    env: { HOME: userHome, FACTORY_HOME: home },
+    // These tests model a Mac's launchd, on any host.
+    env: { HOME: userHome, FACTORY_HOME: home, FACTORY_SCHEDULER: 'launchd' },
     run,
     io: {
       out: (line) => out.push(line),
@@ -425,10 +426,10 @@ describe('verify setup step', () => {
     expect(switchedOn(w)).toBe(false);
     const text = w.out.join('\n');
     expect(text).toContain(
-      'passes: unknown (launchctl print did not answer: Input/output error)',
+      'passes: unknown (launchd did not answer: Input/output error)',
     );
     expect(text).toContain(
-      `check the agent with launchctl print gui/<uid>/${LABEL}`,
+      `check the job with launchctl print gui/501/${LABEL}`,
     );
   });
 
