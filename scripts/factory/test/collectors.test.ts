@@ -936,7 +936,9 @@ describe('live sessions', () => {
     const ROSTERED = '37ef5542-77b1-4679-adf9-d2c736527a03';
     const SECOND = 'b1c94814-1111-4222-8333-444444444444';
     const OTHER_TEAM = 'c3d7be5d-1111-4222-8333-444444444444';
+    const lead = '12345678-1111-4222-8333-444444444444';
     let listed = [
+      session(lead, 'lead', 'idle', '~/wt/lead'),
       session(ROSTERED, 'platform', 'closed', '~/wt/platform'),
       session(SECOND, 'backend-a-2', 'closed', '~/wt/a2'),
       session(OTHER_TEAM, 'backend-d', 'closed', '~/wt/d', 'other-team'),
@@ -950,6 +952,10 @@ describe('live sessions', () => {
     pass([paseo], run);
     const first = '2026-12-01T14:01:00.000Z';
     let state = current(paths);
+    expect(state.subjects['agent:lead'].fields.listed_sessions).toEqual([lead]);
+    expect(state.subjects['agent:platform'].fields.listed_sessions).toEqual([
+      ROSTERED,
+    ]);
     expect(state.subjects['agent:platform'].fields.closed_sessions).toEqual([
       { id: ROSTERED, since: first },
     ]);
@@ -967,6 +973,9 @@ describe('live sessions', () => {
     listed = [session(ROSTERED, 'platform', 'idle', '~/wt/platform')];
     pass([paseo], run);
     state = current(paths);
+    expect(
+      state.subjects['agent:backend-a-2'].fields.listed_sessions,
+    ).toBeUndefined();
     expect(
       state.subjects['agent:backend-a-2'].fields.closed_sessions,
     ).toBeUndefined();

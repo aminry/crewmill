@@ -32,6 +32,7 @@ import {
   unownedClaimable,
   unreadDependsOn,
   seatProblemText,
+  dispatchState,
 } from './claims.ts';
 import { overdueOwnerSummary } from './decision-context.ts';
 import { deskHoldReasons, issueDecisions } from './issue-decisions.ts';
@@ -507,8 +508,18 @@ export function statusLines(input: StatusInput): string[] {
   lines.push(
     `Open bugs and flakes without a builder label: ${unlabelledDefects.map((id) => `#${id}`).join(', ') || 'none'}`,
   );
+  const dispatch = dispatchState(
+    state,
+    new Set(
+      of('agent').flatMap(({ fields }) =>
+        Array.isArray(fields.listed_sessions)
+          ? fields.listed_sessions.map(String)
+          : [],
+      ),
+    ),
+  );
   // An issue the task runner can never start, whatever the builders' load.
-  const noSeat = seatProblems(state, now).sort(
+  const noSeat = seatProblems(dispatch, now).sort(
     (a, b) => Number(a.issue.id) - Number(b.issue.id),
   );
   lines.push(
@@ -525,8 +536,8 @@ export function statusLines(input: StatusInput): string[] {
   // Every other open issue dispatch skips for a lasting cause, with the
   // cause dispatch itself names (issue 131): nothing starts it until someone
   // acts, and a held one is in its hold's own list.
-  const context = priorityContext(state, now);
-  const never = neverStarts(state, now, context);
+  const context = priorityContext(dispatch, now);
+  const never = neverStarts(dispatch, now, context);
   lines.push(
     `Dispatch never starts: ${never.length || 'none'}`,
     capped(
@@ -591,15 +602,15 @@ export function statusLines(input: StatusInput): string[] {
         issue.state === 'open' &&
         issue.fields.backlog !== false &&
         priorityIssue(issue.fields) &&
-        priorityClaimProblem(state, issue, now) !== 'known',
+        priorityClaimProblem(dispatch, issue, now) !== 'known',
     )
     .sort((a, b) => Number(a.id) - Number(b.id));
   lines.push(
     `Urgent issues no session works on: ${urgent.length || 'none'}`,
     capped(
       urgent.map((issue) => {
-        const problem = priorityStartProblem(state, issue, now, context);
-        const asked = adoptRequest(state, issue, now);
+        const problem = priorityStartProblem(dispatch, issue, now, context);
+        const asked = adoptRequest(dispatch, issue, now);
         const until = Date.parse(
           String(
             (issue.fields.adopt_request as { at?: unknown } | undefined)?.at,
@@ -609,7 +620,7 @@ export function statusLines(input: StatusInput): string[] {
           ? problem.why
           : context.noSeat.has(issue.id)
             ? 'no seat can start it (above)'
-            : `a builder seat can take it; it waits for a free start under the session caps${hasUnownedPull(state, issue) ? ', and adopts its open PR' : ''}`;
+            : `a builder seat can take it; it waits for a free start under the session caps${hasUnownedPull(dispatch, issue) ? ', and adopts its open PR' : ''}`;
         // The request is the lead's ask; the task runner honours it only on a
         // pass its slot can start (recycle.ts), so it is not a reservation.
         const why = asked

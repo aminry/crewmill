@@ -95,6 +95,7 @@ import {
 import type { NoticeSettings } from './project-types.ts';
 export { NOTICE_ROLES, STANDING };
 import {
+  dispatchState,
   adoptableState,
   adoptRequest,
   CLAIM_TTL_MS,
@@ -5772,6 +5773,7 @@ function runTasks(
   };
   let lastListing = listed.filter((agent) => !archived.has(agent.id));
   const empty: string[] = [];
+  state = dispatchState(state, new Set(listed.map(({ id }) => id)));
   const pending = new Map<BuilderRole, ReturnType<typeof slotIssues>>();
   // A task whose session was stopped at its hard stop with its pull request
   // open goes on first in its slot, from the saved handover.
@@ -6296,9 +6298,11 @@ function runTasks(
           const members = openBundleMembers(live, issue);
           if (
             !found ||
-            !slotIssues(live, slot, deps.now()).some(
-              ({ id }) => id === issue,
-            ) ||
+            !slotIssues(
+              dispatchState(live, new Set(fresh.map(({ id }) => id))),
+              slot,
+              deps.now(),
+            ).some(({ id }) => id === issue) ||
             members.length !== checked.bundle.members.length ||
             !checked.bundle.members.every(({ number }) =>
               members.some(({ id }) => id === String(number)),

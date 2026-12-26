@@ -374,6 +374,32 @@ export function unownedPull(pr: SubjectState): boolean {
   );
 }
 
+/** A dispatch-only snapshot. GitHub and Paseo recheck ownership before launch and claim. */
+export function dispatchState(
+  state: FactoryState,
+  present: ReadonlySet<string>,
+): FactoryState {
+  const subjects = { ...state.subjects };
+  const urgent = Object.values(subjects).filter(
+    (item) =>
+      item.kind === 'issue' &&
+      item.state === 'open' &&
+      priorityIssue(item.fields),
+  );
+  for (const [key, pull] of Object.entries(subjects)) {
+    const owner = pull.fields.owner;
+    if (
+      typeof owner === 'string' &&
+      !present.has(owner) &&
+      adoptableShape(pull) &&
+      urgent.some((issue) => namesIssue(pull, issue.id, issue.fields.plan_id))
+    ) {
+      subjects[key] = { ...pull, fields: { ...pull.fields, owner: null } };
+    }
+  }
+  return { ...state, subjects };
+}
+
 /** Whether a branch (or head ref) names a builder seat: `backend-b/issue-4321-x`. */
 export const builderBranch = (branch: unknown): boolean =>
   typeof branch === 'string' &&
