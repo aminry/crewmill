@@ -30,6 +30,7 @@ import {
   priorityIssue,
   seatProblems,
   unownedClaimable,
+  unreadDependsOn,
   seatProblemText,
 } from './claims.ts';
 import { overdueOwnerSummary } from './decision-context.ts';
@@ -536,6 +537,22 @@ export function statusLines(input: StatusInput): string[] {
       8,
     ),
   );
+
+  // Every open issue with a `Depends on:` line dispatch does not read (issue
+  // 362): it starts without waiting for what the line names. Said only when
+  // there is one, to keep the report's line budget for its lists.
+  const unread = unreadDependsOn(state);
+  if (unread.length)
+    lines.push(
+      `Unread Depends on lines: ${unread.length} (write Depends on: #N or Depends on: issue N, comma separated, on a line of its own)`,
+      capped(
+        unread.map(
+          ({ issue, lines: said }) =>
+            `#${issue.id}: ${clip(said.map((line) => `"${line.replace(/\s+/g, ' ')}"`).join(', '), 120)} names nothing dispatch reads, so it starts without waiting (${clip(issue.title ?? '', 50)})`,
+        ),
+        8,
+      ),
+    );
 
   // Every open issue with a dependency that has ended, and how each ended
   // (closed, landed while its issue stays open, or its plan task done), so a

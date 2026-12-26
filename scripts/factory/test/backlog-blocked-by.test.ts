@@ -6,7 +6,9 @@ import { backlog } from '../collectors/backlog.ts';
 import { factoryPaths } from '../log.ts';
 import { PRODUCT_REPO } from '../project.ts';
 import type { Runner } from '../runner.ts';
+import { watchLines } from '../resets/watch.ts';
 import { current } from '../state.ts';
+import { statusLines } from '../status.ts';
 
 const now = new Date('2026-12-14T07:00:00Z');
 const repoUrl = `https://api.github.com/repos/${PRODUCT_REPO}`;
@@ -295,5 +297,86 @@ describe('GitHub "blocked by" issue dependencies', () => {
       respond: () => [{ number: 11, state: 'open', repository_url: repoUrl }],
     });
     expect(waiting(w.sync().state, 30)).toEqual(['11']);
+  });
+});
+
+// A chain filed with `Depends on: issue N` lines read as no dependencies, so
+// builders started tasks before their prerequisites (issue 362).
+describe('Depends on lines through the backlog collector', () => {
+  const report = (state: ReturnType<typeof current>) =>
+    statusLines({
+      state,
+      now,
+      watch: [],
+      capacity: [],
+      cost: null,
+      costAt: null,
+      factoryMerge: null,
+    });
+  // The line is left out when there is none, for the report's line budget.
+  const listsUnread = (state: ReturnType<typeof current>) =>
+    report(state).some((line) => line.startsWith('Unread Depends on lines'));
+
+  test('an issue whose line names issue N waits for that issue as one naming #N does', () => {
+    const w = world([
+      ...blockers,
+      issue(31, { body: '## Goal\nDepends on: issue 12, issue 11\n' }),
+      issue(32, { body: 'Depends on: #12, issue #11' }),
+    ]);
+    const { state } = w.sync();
+    for (const number of [31, 32]) {
+      expect(
+        state.subjects[`issue:${number}`]?.fields.issue_dependencies,
+      ).toEqual(['12', '11']);
+      expect(waiting(state, number)).toEqual(['12']);
+      expect(state.subjects[`issue:${number}`]?.fields).not.toHaveProperty(
+        'depends_on_unread',
+      );
+    }
+    const offered = candidates(state, 'platform', now).map(({ id }) => id);
+    expect(offered).not.toContain('31');
+    expect(offered).not.toContain('32');
+    expect(listsUnread(state)).toBe(false);
+  });
+
+  test('an issue whose line names nothing read is told to the lead once and listed in status', () => {
+    const unread = issue(33, {
+      body: '## Goal\n- Depends on: #12, PR #456\n',
+    });
+    const w = world([...blockers, unread, issue(34)]);
+    const { state } = w.sync();
+    expect(state.subjects['issue:33']?.fields.depends_on_unread).toEqual([
+      '- Depends on: #12, PR #456',
+    ]);
+    // It waits for nothing, which is why the lead hears of it.
+    expect(waiting(state, 33)).toEqual([]);
+    expect(
+      watchLines(state, now).filter((line) =>
+        line.startsWith('ACTION issue-depends-unread '),
+      ),
+    ).toEqual(['ACTION issue-depends-unread issue:33 unread 0']);
+    const lines = report(state);
+    const at = lines.findIndex((line) =>
+      line.startsWith('Unread Depends on lines: '),
+    );
+    expect(lines[at]).toBe(
+      'Unread Depends on lines: 1 (write Depends on: #N or Depends on: issue N, comma separated, on a line of its own)',
+    );
+    expect(lines[at + 1]).toBe(
+      '  #33: "- Depends on: #12, PR #456" names nothing dispatch reads, so it starts without waiting (Work 33)',
+    );
+    // Fixed on the issue, the next pass clears it from both.
+    unread.body = '## Goal\nDepends on: #12\n';
+    const after = w.sync().state;
+    expect(after.subjects['issue:33']?.fields).not.toHaveProperty(
+      'depends_on_unread',
+    );
+    expect(waiting(after, 33)).toEqual(['12']);
+    expect(
+      watchLines(after, now).some((line) =>
+        line.startsWith('ACTION issue-depends-unread '),
+      ),
+    ).toBe(false);
+    expect(listsUnread(after)).toBe(false);
   });
 });

@@ -3,6 +3,8 @@
 // this seam so the backing store (GitHub Issues today) is isolated in one
 // module while the public text guard and label rules stay above the interface.
 
+import { printable } from '../printable.ts';
+
 export type TaskState = 'open' | 'closed';
 
 export type TaskStateReason =
@@ -244,16 +246,62 @@ export class TaskAttachError extends TaskStoreWriteError {
   }
 }
 
-/** Standalone `Depends on: #N, #M` lines on a task body, retaining their stated order. */
+/** One issue a `Depends on:` line names: `#N`, `issue N` or `issue #N`. */
+const DEPENDENCY = String.raw`(?:#|issue[ \t]+#?)([1-9]\d*)`;
+/** A line that holds `Depends on:` and a comma list of dependencies, nothing else. */
+const READ_LINE = new RegExp(
+  String.raw`^Depends on:[ \t]*(${DEPENDENCY}(?:[ \t]*,[ \t]*${DEPENDENCY})*)[ \t]*$`,
+  'i',
+);
+/** A line that says it depends on nothing. */
+const NONE_LINE = /^Depends on:[ \t]*none[ \t]*$/i;
+/**
+ * A line a reader takes for a `Depends on:` line: also one indented, in a
+ * list or a quote, or with the words in bold, which `READ_LINE` does not read.
+ */
+const DEPENDS_ON_LINE =
+  /^[ \t]*(?:>[ \t]*)*(?:(?:[-*+]|\d{1,3}[.)])[ \t]+)?(?:\*\*|__)?Depends on(?::(?:\*\*|__)?|(?:\*\*|__):)/i;
+/** Longest an unread line is kept, so a pasted paragraph stays a line. */
+const UNREAD_LINE_MAX = 120;
+
+/**
+ * What a task body's `Depends on:` lines say: the issue IDs the lines it reads
+ * name, in their stated order without repeats, and each line that looks like
+ * one but names nothing it reads (`unread`: trimmed, each character a
+ * terminal acts on escaped by `printable`, and clipped), so a dependency a
+ * reader sees is never dropped without a word (issue 362). A line is read
+ * only whole: `Depends on:` at its start and nothing after the
+ * comma list, so `Depends on: #12, PR #456` names nothing; `Depends on: none`
+ * is no dependency and no unread line.
+ */
+export function issueBodyDependencyLines(body: string | null | undefined): {
+  ids: string[];
+  unread: string[];
+} {
+  const ids = new Set<string>();
+  const unread: string[] = [];
+  for (const line of (body ?? '').split(/\r?\n/)) {
+    if (!DEPENDS_ON_LINE.test(line)) continue;
+    const listed = READ_LINE.exec(line)?.[1];
+    if (listed)
+      for (const [, id] of listed.matchAll(new RegExp(DEPENDENCY, 'gi')))
+        ids.add(id!);
+    else if (!NONE_LINE.test(line)) {
+      // An issue's author writes the line, and the status report shows it.
+      const text = printable(line.trim());
+      unread.push(
+        text.length > UNREAD_LINE_MAX
+          ? `${text.slice(0, UNREAD_LINE_MAX - 3)}...`
+          : text,
+      );
+    }
+  }
+  return { ids: [...ids], unread };
+}
+
+/** The issue IDs a task body's `Depends on:` lines name (`issueBodyDependencyLines`). */
 export function issueBodyDependencies(
   body: string | null | undefined,
 ): string[] {
-  const lines = (body ?? '').matchAll(
-    /^Depends on:[ \t]*(#[1-9]\d*(?:[ \t]*,[ \t]*#[1-9]\d*)*)[ \t]*\r?$/gim,
-  );
-  return [
-    ...new Set(
-      Array.from(lines).flatMap((line) => line[1]!.match(/\d+/g) ?? []),
-    ),
-  ];
+  return issueBodyDependencyLines(body).ids;
 }

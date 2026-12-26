@@ -338,6 +338,7 @@ test('only the kinds in the table are ever sent', () => {
     'rm-recycle-due': 'log',
     'ask-open': 'lead',
     'issue-never-starts': 'lead',
+    'issue-depends-unread': 'lead',
     'contract-test-slow': 'lead',
     'issue-no-seat': 'lead',
     'job-failing': 'lead',
@@ -1854,6 +1855,33 @@ test('an issue dispatch never starts goes to the lead once for each issue and ca
     t.send(['ACTION issue-never-starts issue:4111 no-role 0'], 24 * 60 + 6),
   ).toEqual(['ACTION issue-never-starts issue:4111 no-role 0']);
   expect(t.sends).toHaveLength(3);
+});
+
+test('an issue with an unread Depends on line goes to the lead once for each issue, with how to write it', () => {
+  const t = setup();
+  const line = 'ACTION issue-depends-unread issue:4120 unread 0';
+  expect(t.send([line], 0)).toEqual([line]);
+  expect(t.sends).toEqual([
+    [
+      'send',
+      LEAD,
+      expect.stringContaining(
+        'WATCH: ACTION issue-depends-unread issue:4120 unread 0 | its Depends on line names nothing dispatch reads, so it starts without waiting: write Depends on: #N or Depends on: issue N',
+      ),
+      '--behavior',
+      'queue',
+      '--no-wait',
+    ],
+  ]);
+  // Still there later, or gone and back: not sent again.
+  expect(t.send([line], 2)).toEqual([]);
+  expect(t.send([], 24 * 60)).toEqual([]);
+  expect(t.send([line], 24 * 60 + 2)).toEqual([]);
+  // Another issue is news.
+  expect(
+    t.send(['ACTION issue-depends-unread issue:4121 unread 0'], 24 * 60 + 4),
+  ).toEqual(['ACTION issue-depends-unread issue:4121 unread 0']);
+  expect(t.sends).toHaveLength(2);
 });
 
 test('an issue that needs a capability no slot has is told with its own hint', () => {

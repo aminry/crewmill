@@ -219,6 +219,8 @@ export const COLLECTOR_FIELDS = new Set([
   'epic_title',
   'depends_on',
   'issue_dependencies',
+  // The `Depends on:` lines of an issue that name nothing dispatch reads (collectors/backlog.ts).
+  'depends_on_unread',
   'waiting_for_issues',
   // How each ended dependency of an open issue ended (collectors/backlog.ts).
   'dependency_ends',
