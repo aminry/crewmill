@@ -844,7 +844,48 @@ test('resetting routingPolicy fields to null restores project.yml routingPolicy 
   });
 });
 
+test('promotion retains file and operating bounds, with individual resets', () => {
+  const yaml = customRoutingPolicyYaml().replace(
+    '  routingPolicy:\n',
+    '  routingPolicy:\n    outcomes:\n      mode: dry\n      explorationPct: 12\n      providers:\n        claude:\n          floorPct: 15\n',
+  );
+  const f = fixture(process.env, yaml);
+  const apply = (outcomes: Record<string, unknown>) => {
+    const result = f.apply({ routingPolicy: { outcomes } });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    return JSON.parse(f.run(['config', 'show']).stdout).routingPolicy.outcomes;
+  };
+  apply({ explorationPct: 20 });
+  expect(apply({ mode: 'on' })).toEqual({
+    mode: 'on',
+    explorationPct: 20,
+    providers: { claude: { floorPct: 15 } },
+  });
+  expect(apply({ explorationPct: null })).toEqual({
+    mode: 'on',
+    explorationPct: 12,
+    providers: { claude: { floorPct: 15 } },
+  });
+});
+
 test.each([
+  [{ outcomes: { providers: { typo: {} } } }, 'unknown provider'],
+  [
+    { outcomes: { providers: { 'antigravity-claude': {} } } },
+    'unknown provider',
+  ],
+  [
+    { outcomes: { providers: { codex: { floorPct: 60, ceilingPct: 40 } } } },
+    'floorPct exceeds ceilingPct',
+  ],
+  [
+    {
+      outcomes: {
+        providers: { claude: { floorPct: 60 }, codex: { floorPct: 50 } },
+      },
+    },
+    'floors exceed 100',
+  ],
   [{ preferred: ['unknown-account'] }, 'unknown account'],
   [{ reserved: { 'unknown-account': ['reviewer'] } }, 'unknown account'],
   [{ builderLastResort: ['unknown-account'] }, 'unknown account'],

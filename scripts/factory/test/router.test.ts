@@ -1432,6 +1432,78 @@ describe('builder outcomes', () => {
     ).toBeNull();
   });
 
+  test('a positive ceiling admits whole starts, including the default entry', () => {
+    const fallback = { ...route, candidates: [] };
+    const providers = {
+      [first.provider]: { ceilingPct: 70 },
+      [other.provider]: { ceilingPct: 70 },
+    };
+    expect(outcomeRoute(fallback, [], '410', kind, NOW, on).entry).toEqual(
+      first,
+    );
+    expect(outcomeRoute(fallback, [], '410', kind, NOW).reason).toContain(
+      'paths',
+    );
+    expect(
+      outcomeRoute(route, [], '410', kind, NOW, { ...on, providers }).entry,
+    ).toEqual(first);
+    expect(
+      outcomeRoute(route, [task(first, 1)], '410', kind, NOW, {
+        ...on,
+        providers,
+      }).entry,
+    ).toEqual(other);
+    expect(
+      outcomeRoute(fallback, [], '410', kind, NOW, {
+        ...on,
+        providers: { [first.provider]: { ceilingPct: 0 } },
+      }).entry,
+    ).toBeNull();
+  });
+
+  test('the only provider within its ceiling can project over target', () => {
+    const projected = {
+      ...route,
+      candidates: route.candidates.map((c) => ({
+        ...c,
+        over: c.entry.provider === other.provider,
+      })),
+    };
+    const held = {
+      account: route.account,
+      since: new Date(NOW.getTime() - 10000).toISOString(),
+    };
+    const result = outcomeRoute(
+      projected,
+      history,
+      '410',
+      kind,
+      NOW,
+      { ...on, providers: { [first.provider]: { ceilingPct: 0 } } },
+      held,
+    );
+    expect(result).toMatchObject({
+      entry: other,
+      switchedFrom: route.account,
+      since: NOW.toISOString(),
+    });
+    expect(
+      outcomeRoute(route, history, '410', kind, NOW, on, {
+        ...held,
+        account: other.provider,
+      }),
+    ).toMatchObject({ entry: other, switchedFrom: null, since: held.since });
+  });
+
+  test('a limited route is reported in dry mode and deferred when active', () => {
+    const limited = { ...route, room: false };
+    expect(outcomeRoute(limited, history, '410', kind, NOW).entry).toEqual(
+      first,
+    );
+    expect(
+      outcomeRoute(limited, history, '410', kind, NOW, on).entry,
+    ).toBeNull();
+  });
   test('floor and ceiling precede both scoring and exploration', () => {
     for (const explorationPct of [1, 100]) {
       for (const providers of [

@@ -6481,7 +6481,9 @@ function startEntry(
   {
     builder,
     second = false,
+    logRoute = true,
   }: {
+    logRoute?: boolean;
     builder?: { issue: string; state: FactoryState; book: CostBook };
     second?: boolean;
   } = {},
@@ -6532,7 +6534,8 @@ function startEntry(
     }
     route = recommendation;
   }
-  deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
+  if (logRoute)
+    deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
   return route;
 }
 
@@ -8277,7 +8280,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     const why = verdict.why;
     deps.out(`due: ${role} (${agent.id.slice(0, 8)}): ${why}`);
     let route =
-      stuck?.route ?? startEntry(deps, role, router, now, inactiveRoles);
+      stuck?.route ??
+      startEntry(deps, role, router, now, inactiveRoles, { logRoute: false });
     if (!route) continue;
     // A slot's successor continues the same task: the claim it takes over, or
     // the issue its predecessor was started for.
@@ -8301,8 +8305,9 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
         },
       );
       if (comparison.entry) route = comparison;
-      deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
     }
+    if (!stuck || (slot && taskIssue))
+      deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
     const { entry } = route;
     const otherRole =
       slot && taskIssue ? otherRolePullOf(state, taskIssue, role) : undefined;

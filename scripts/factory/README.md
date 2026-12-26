@@ -2363,11 +2363,13 @@ Use `mode: on` (the JSON string `"on"`) to apply recommendations to new tasks.
 The default exploration share is 10 percent and the allowed range is 1 to 100.
 Exploration picks the least sampled eligible model, with a stable draw for each issue so retries agree.
 
-The router considers the first reviewed model per eligible account, applying the builder's limit, last-resort and target rules first.
-It checks the projected provider share after one more task against ceilings, then gives the largest floor shortfall priority.
+The router considers the first reviewed model per eligible account, applying the builder's hard limits and last-resort rules first.
+It checks projected provider shares against ceilings before preferring accounts within quota target and then gives the largest floor shortfall priority.
 Shares count archived tasks with routing data and a known provider across this project's cost book, including tasks with missing prices.
-If no candidate fits the ceilings, dry mode logs the fallback and active mode waits for room.
-Allow at least one provider to take the first task at 100 percent when starting with empty history.
+Concurrent starts can see the same history until they archive.
+A zero ceiling excludes the provider.
+When no eligible provider has room even after rounding its allowance up to a whole session, dry mode logs the fallback and active mode waits.
+If whole tasks cannot meet positive ceilings, the smallest excess wins until the next archive permits a closer split.
 Among eligible models the score is landed sessions divided by total measured dollars including abandoned attempts, skipping zero, missing or partial prices.
 It matches role and size and, when a linked pull request or earlier attempt supplies paths, requires a shared top-level path.
 New issues without paths use role and size alone.

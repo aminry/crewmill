@@ -79,6 +79,15 @@ The `routingPolicy` object accepts these operating settings:
 
 `crewmill config show` also prints `routingTarget` with the effective `targetPct` and its `source` (`operating.routingPolicy.targetPct`, `project.usage.routingPolicy.targetPct`, or `project.usage.weeklyPct`).
 
+Builder routing also accepts `routingPolicy.outcomes`.
+Use `{"routingPolicy":{"outcomes":{"mode":"dry","explorationPct":10,"providers":{"claude":{"floorPct":20,"ceilingPct":70}}}}}` to compare recommendations with the deployed route.
+The keys are reviewed provider names, so both Antigravity pools share `antigravity`.
+Each floor must fit its ceiling and all floors together must fit 100 percent.
+Applying `{"routingPolicy":{"outcomes":{"mode":"on"}}}` keeps the existing exploration share and provider map.
+Set an outcomes field to `null` to restore its project default.
+Supplying a new `providers` map replaces the entire map.
+See [builder outcome routing](../../scripts/factory/README.md#builder-outcome-routing) for the scoring and whole-task rounding rules.
+
 Apply only the fields you need, such as `{"routingPolicy":{"targetPct":80}}`.
 When supplied, the `reserved` map replaces the entire previous map.
 An account reserved for a gate stays reserved while that gate is enabled.
