@@ -354,6 +354,7 @@ esac`,
     'paseo',
     `case "$*" in
   "--version") echo '0.19.2' ;;
+  "provider models claude --json") echo '[{"id":"claude-opus-5-5"}]' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "usage ls --refresh --json"|"usage ls --json") echo '[]' ;;
   "ls --json --background --global") echo '[]' ;;
@@ -595,7 +596,12 @@ esac`,
     questions: [
       expect.objectContaining({
         id: 'lead.model',
-        options: [{ value: 'opus', label: 'opus: claude/claude-opus-5-5' }],
+        options: [
+          {
+            value: 'opus',
+            label: 'claude/claude-opus-5-5 (account claude) - preset: opus',
+          },
+        ],
         suggestion: 'opus',
         open: true,
       }),

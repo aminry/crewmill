@@ -179,7 +179,7 @@ const GIT_REF = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]{1,200}$/;
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,127}$/;
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,31}$/;
-const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
+export const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
 /** A workspace ID `paseo workspace create --json` returns. */
 export const PASEO_WORKSPACE_ID = /^wks_[0-9a-f]+$/;
 /** A session ID `paseo run --json` returns. */
@@ -639,6 +639,15 @@ export function parsePaseoUsageReports(value: unknown): AccountUsage[] {
 }
 
 const PROVIDER_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+export function paseoCatalog(run: Runner, provider: string): unknown[] {
+  if (!PROVIDER_NAME.test(provider)) return [];
+  const result = run('paseo', ['provider', 'models', provider, '--json'], {
+    timeoutMs: 15000,
+  });
+  if (result.code !== 0) return [];
+  const rows: unknown = JSON.parse(result.stdout);
+  return Array.isArray(rows) ? rows : [];
+}
 
 /**
  * Normalize `paseo provider ls --json` to the providers Paseo can start: a
