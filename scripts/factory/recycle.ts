@@ -4446,26 +4446,30 @@ function reconcileTaskSession(
       if (deps.mode === 'dry') return stays(`would request help: ${note}`);
       if (book.told['help:' + agent.id]) return stays(note);
       // A recovery message must never reload a closed session.
-      const freshOwner =
+      if (
         !sentAt &&
         trusted &&
         tree !== 'unknown' &&
         again.status === 'idle' &&
         slotSessions(fresh, slot).length === 1 &&
         slotSessions(fresh, slot)[0] === again
-          ? inspect(deps, agent.id)
-          : undefined;
-      if (
-        freshOwner &&
-        freshOwner.Id === agent.id &&
-        !freshOwner.Archived &&
-        freshOwner.UpdatedAt === inspected.UpdatedAt &&
-        samePath(fullPath(freshOwner.Cwd), cwd) &&
-        runtimeOf(deps).send(agent.id, note).delivered
       ) {
-        book.told[key] = now.toISOString();
-        writeCosts(deps, book, now);
-        return stays(`woke session: ${note}`);
+        const freshOwner = inspect(deps, agent.id);
+        if (
+          !freshOwner ||
+          freshOwner.Id !== agent.id ||
+          freshOwner.Archived ||
+          freshOwner.UpdatedAt !== inspected.UpdatedAt
+        )
+          return stays('the session changed before the save request');
+        if (
+          samePath(fullPath(freshOwner.Cwd), cwd) &&
+          runtimeOf(deps).send(agent.id, note).delivered
+        ) {
+          book.told[key] = now.toISOString();
+          writeCosts(deps, book, now);
+          return stays(`woke session: ${note}`);
+        }
       }
       if (
         (!sentAt || now.getTime() - Date.parse(sentAt) >= IDLE_WAKE_MS) &&

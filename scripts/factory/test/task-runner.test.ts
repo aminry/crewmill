@@ -5507,7 +5507,7 @@ describe('the task runner archives a finished session', () => {
         };
       if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
         const row = JSON.parse(result.stdout) as Inspected;
-        if (kind === 'changed' && ++inspections > 1) row.UpdatedAt = NOW;
+        if (kind === 'changed' && ++inspections === 2) row.UpdatedAt = NOW;
         if (
           kind === 'foreign gitdir' ||
           (kind === 'moved' && ++inspections > 1)
@@ -5532,6 +5532,11 @@ describe('the task runner archives a finished session', () => {
       expect(t.sends(LEAD)).toHaveLength(1);
       expect(t.sends(LEAD)[0]?.[3]).toContain('BLOCKED:');
       expect(attempts).toBe(1);
+    } else if (kind === 'changed') {
+      expect(t.sends(LEAD)).toHaveLength(0);
+      t.pass();
+      expect(attempts).toBe(1);
+      expect(t.sends(LEAD)).toHaveLength(0);
     } else if (kind === 'dry') expect(t.sends(LEAD)).toHaveLength(0);
     else if (kind !== 'shortened' && kind !== 'peer')
       expect(t.sends(LEAD)).toHaveLength(1);
