@@ -111,19 +111,27 @@ export function antigravityTurnArgs(input: TurnInput): string[] {
 export const antigravityTurnInput = (prompt: string) =>
   `${JSON.stringify({ event: 'user', message: { role: 'user', content: prompt } })}\n`;
 
-/** A turn's (or a step's) usage at list price; `input_tokens` holds the cache reads. */
-function usagePrice(model: string | undefined, usage: unknown): number {
+/** A turn's (or a step's) usage at list price on its UTC day; `input_tokens` holds the cache reads. */
+function usagePrice(
+  model: string | undefined,
+  usage: unknown,
+  day: string,
+): number {
   if (!model || !isObject(usage)) return 0;
   const read = tokens(usage.cache_read_tokens);
   return (
-    standardListPrice(model, {
-      input: Math.max(0, tokens(usage.input_tokens) - read),
-      write5m: 0,
-      write1h: 0,
-      read,
-      // Output counts the thinking (total = input + output).
-      output: tokens(usage.output_tokens),
-    }) ?? 0
+    standardListPrice(
+      model,
+      {
+        input: Math.max(0, tokens(usage.input_tokens) - read),
+        write5m: 0,
+        write1h: 0,
+        read,
+        // Output counts the thinking (total = input + output).
+        output: tokens(usage.output_tokens),
+      },
+      day,
+    ) ?? 0
   );
 }
 
@@ -131,6 +139,7 @@ function usagePrice(model: string | undefined, usage: unknown): number {
 export function readAntigravityOutput(
   text: string,
   entry: SessionEntrySpec,
+  day: string,
 ): TurnReading {
   const reading: TurnReading = { sawInit: false, texts: [] };
   // Each agent response's text, by step, until the step is done.
@@ -158,7 +167,7 @@ export function readAntigravityOutput(
         }
       }
       if (step.state === 'DONE' && isObject(step.usage))
-        stepsCost = (stepsCost ?? 0) + usagePrice(entry.model, step.usage);
+        stepsCost = (stepsCost ?? 0) + usagePrice(entry.model, step.usage, day);
     } else if (event.event === 'result' && isObject(event.result)) {
       const result = event.result;
       const failed = result.status !== 'SUCCESS';
@@ -176,7 +185,7 @@ export function readAntigravityOutput(
             : [],
       };
       if (isObject(result.usage))
-        reading.turnCostUsd = usagePrice(entry.model, result.usage);
+        reading.turnCostUsd = usagePrice(entry.model, result.usage, day);
     }
   }
   // A response cut off by a signal still said what it said.

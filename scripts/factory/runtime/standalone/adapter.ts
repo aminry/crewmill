@@ -151,7 +151,11 @@ export interface ProviderAdapter {
   turnVariables?(input: TurnInput): Record<string, string>;
   /** The turn's standard input, from its prompt. */
   turnInput(prompt: string): string;
-  readOutput(text: string, entry: SessionEntrySpec): TurnReading;
+  /**
+   * Read a turn's output; `day` is the UTC day (`YYYY-MM-DD`) the turn ended,
+   * which prices its tokens and keeps them in the session record.
+   */
+  readOutput(text: string, entry: SessionEntrySpec, day: string): TurnReading;
   /** A reader of one turn's output for a person following it. */
   feedReader(): FeedReader;
   /** The environment of a turn, from the supervisor's own and the session's. */

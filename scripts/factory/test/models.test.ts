@@ -940,3 +940,75 @@ describe('crewmill models command (multi-project and single-project)', () => {
     expect(text).toContain('## Total (all projects)');
   });
 });
+
+describe('the token fallback across a price change', () => {
+  test('prices a session’s token totals on the UTC day it ended', () => {
+    const home = testTempDir('models-dated-');
+    const sessions = [
+      // Gemini 3.6 Flash, wholly on 2026-12-31.
+      [
+        'c1111111',
+        'gemini-3.6-flash',
+        '2026-12-31T20:00:00Z',
+        '2026-12-31T23:30:00Z',
+      ],
+      // Gemini 3.8 Flash, started on 2026-12-31 and ended on 2027-01-01.
+      [
+        'c2222222',
+        'gemini-3.8-flash',
+        '2026-12-31T22:00:00Z',
+        '2027-01-01T00:30:00Z',
+      ],
+    ] as const;
+    writeJsonl(
+      join(home, 'events.jsonl'),
+      sessions.flatMap(([sid, model, start, end], index) => [
+        ev(start, 'collector:recycle', 'agent:platform', {
+          op: 'note',
+          note: `started ${sid} for issue ${String(30 + index)} (model ${model}, mode auto)`,
+        }),
+        ev(end, 'collector:recycle', 'agent:platform', {
+          op: 'note',
+          note: `archived ${sid}: its task is finished`,
+        }),
+      ]),
+    );
+    writeFileSync(
+      join(home, 'task-costs.json'),
+      JSON.stringify({
+        finished: Object.fromEntries(
+          sessions.map(([sid, model, start, end], index) => [
+            `${sid}-0000-0000-0000-000000000000`,
+            {
+              slot: 'platform',
+              issue: String(30 + index),
+              model,
+              cost: null,
+              elapsedMs: Date.parse(end) - Date.parse(start),
+              // 1M uncached input, 1M cached and 1M output.
+              tokens: {
+                input: 2_000_000,
+                cached: 1_000_000,
+                output: 1_000_000,
+              },
+              at: end,
+            },
+          ]),
+        ),
+      }),
+    );
+    const report = analyzeProjectModels({
+      id: 'shop',
+      home,
+      config: exampleConfig(),
+      now: new Date('2027-01-02T00:00:00Z'),
+      prPaths: new Map(),
+    });
+    const dollars = (model: string) =>
+      report.byModel.find((row) => row.model === model)?.builderDollars;
+    // $0.75 in, $0.075 cached and $3.75 out per million through 2026-12-31,
+    // and twice that from 2027-01-01.
+    expect(dollars('gemini-3.6-flash')).toBeCloseTo(0.75 + 0.075 + 3.75, 6);
+    expect(dollars('gemini-3.8-flash')).toBeCloseTo(1.5 + 0.15 + 7.5, 6);
+  });
+});
