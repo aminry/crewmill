@@ -91,6 +91,6 @@ node --disable-warning=ExperimentalWarning --experimental-strip-types \
 # step has made it; until then this script is the way back in.
 command=crewmill${FACTORY_INSTALLATION:+-$FACTORY_INSTALLATION}
 if ((status)) && ! command -v "$command" >/dev/null 2>&1 && [[ ! -x $HOME/.local/bin/$command ]]; then
-  echo "setup.sh: $command does not exist yet: run scripts/setup.sh again with the same arguments to resume" >&2
+  echo "setup.sh: the current step was not applied; run scripts/setup.sh again with the same arguments to resume" >&2
 fi
 exit "$status"

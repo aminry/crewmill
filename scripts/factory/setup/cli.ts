@@ -1,3 +1,4 @@
+import * as ui from '@clack/prompts';
 // The `crewmill setup` and `crewmill doctor` front ends: the arguments, the
 // answers file, and the terminal's prompts.
 import { spawnSync } from 'node:child_process';
@@ -297,16 +298,120 @@ function questionPrompt(question: Question) {
   return `${lines.join('\n')}\n> `;
 }
 
-export function realSetupIo(interactive: boolean): SetupIo {
+function accepted<T>(answer: T): Exclude<T, symbol> {
+  if (typeof answer === 'symbol')
+    throw new Error('Setup cancelled. Run setup again to resume.');
+  return answer as Exclude<T, symbol>;
+}
+
+export async function terminalAnswer(question: Question): Promise<string> {
+  const { prompt, kind, options, suggestion } = question;
+  if (question.secret)
+    return accepted(await ui.password({ message: prompt, mask: '' }));
+  const message =
+    question.id === 'taskRunner'
+      ? 'Enable the task runner? This lets paid builder sessions start on open task issues and enables review jobs.'
+      : question.reason
+        ? prompt + ' (' + question.reason + ')'
+        : prompt;
+  if (kind === 'boolean') {
+    const initialValue = question.id === 'taskRunner' || suggestion === true;
+    return accepted(await ui.confirm({ message, initialValue })) ? 'yes' : 'no';
+  }
+  const available =
+    question.listChoices?.map((value) => ({ value, label: value })) ?? options;
+  if (available?.length) {
+    const choices = available.map(({ value, label }) => ({
+      value,
+      label: label === value ? label : value + ' - ' + label,
+    }));
+    if (kind === 'choice')
+      return accepted(
+        await ui.select({
+          message,
+          options: choices,
+          initialValue: typeof suggestion === 'string' ? suggestion : undefined,
+        }),
+      );
+    if (kind === 'list')
+      return accepted(
+        await ui.multiselect({
+          message,
+          options: choices,
+          initialValues: Array.isArray(suggestion) ? suggestion : [],
+          required: true,
+        }),
+      ).join(',');
+  }
+  const fallback = Array.isArray(suggestion)
+    ? suggestion.join(', ')
+    : typeof suggestion === 'string'
+      ? suggestion
+      : undefined;
+  const answer = accepted(
+    await ui.text({
+      message,
+      defaultValue: fallback,
+      placeholder: fallback,
+    }),
+  );
+  // Let the engine take the original list: a check name can contain commas.
+  return Array.isArray(suggestion) && answer === fallback ? '' : answer;
+}
+
+export function realSetupIo(
+  interactive: boolean,
+  styled = interactive && !!process.stdin.isTTY && !!process.stdout.isTTY,
+): SetupIo {
   const out = (line: string) => process.stdout.write(`${line}\n`);
   return {
     out,
     err: (line) => process.stderr.write(`${line}\n`),
     interactive,
-    ask: (question) =>
-      readLine(questionPrompt(question), question.secret === true),
-    confirm: async (question) =>
-      /^y(es)?$/i.test((await readLine(`${question} [y/N] `, false)).trim()),
+    ...(styled
+      ? {
+          async detecting<T>(detect: () => Promise<T>) {
+            // Keep stdin and process signals under Node's control during probes.
+            const frames = ['|', '/', '-', '\\'];
+            let frame = 0;
+            const timer = setInterval(() => {
+              process.stdout.write(
+                '\r' +
+                  frames[frame++ % frames.length] +
+                  ' Checking installation',
+              );
+            }, 100);
+            try {
+              const result = await detect();
+              out('\r\x1b[2KDetection complete');
+              return result;
+            } catch (error) {
+              out('\r\x1b[2KDetection failed');
+              throw error;
+            } finally {
+              clearInterval(timer);
+            }
+          },
+          showDetails: async () =>
+            accepted(
+              await ui.confirm({
+                message: 'Show full change details?',
+                initialValue: false,
+              }),
+            ),
+        }
+      : {}),
+    ask: styled
+      ? terminalAnswer
+      : (question) =>
+          readLine(questionPrompt(question), question.secret === true),
+    confirm: styled
+      ? async (message) =>
+          accepted(await ui.confirm({ message, initialValue: true }))
+      : async (question) =>
+          /^y(es)?$/i.test(
+            (await readLine(`${question} [y/N] `, false)).trim(),
+          ),
     waitForPerson: async (change) => {
       if (!interactive)
         throw new Error(
@@ -484,7 +589,16 @@ export async function setupCommand(
   const { repo, ...rest } = parsed;
   const options: Omit<ParsedSetupArgs, 'repo'> = { ...rest };
   delete options.ownerPasskeyFile;
-  const io = realSetupIo(interactive && !parsed.answersFile);
+  const io = realSetupIo(
+    interactive && !parsed.answersFile,
+    interactive &&
+      !!process.stdin.isTTY &&
+      !!process.stdout.isTTY &&
+      !parsed.answersFile &&
+      !parsed.dryRun &&
+      !parsed.planJson &&
+      !parsed.yes,
+  );
   let deps: EngineDeps;
   try {
     deps = await depsFor(io);

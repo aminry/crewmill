@@ -1297,3 +1297,97 @@ describe('the read-only phases and the change guards', () => {
     );
   });
 });
+
+test.each([true, false])(
+  'terminal summaries and account choices are printable, details=%s',
+  async (details) => {
+    const home = testTempDir('setup-details-');
+    const step = fileStep(join(home, 'sample.txt'), 'full body\n');
+    const h = harness(
+      [
+        {
+          ...step,
+          questions: () => [
+            {
+              id: 'accounts',
+              kind: 'list',
+              prompt: 'Accounts',
+              listChoices: ['a\rb'],
+            },
+          ],
+          plan: () => [
+            {
+              kind: 'file',
+              path: join(home, 'sample.txt'),
+              content: 'full body\n',
+              summary: 'write\nfile',
+            },
+          ],
+        },
+      ],
+      { home, interactive: true, confirm: false },
+    );
+    h.deps.io.ask = async (question) => {
+      h.asked.push(...(question.listChoices ?? []));
+      return 'a';
+    };
+    h.deps.io.showDetails = async () => details;
+    expect(await runSetup(h.deps, options())).toBe(1);
+    expect(h.asked).toEqual(['a\\u000db']);
+    expect(h.out).toContain('  - write\\u000afile');
+    expect(h.out.join('\n').includes('+full body')).toBe(details);
+  },
+);
+
+test('command enables styled prompts only on two terminals without scripting flags', async () => {
+  const root = testTempDir('setup-gating-');
+  const file = join(root, 'answers.yml');
+  writeFileSync(file, '{}');
+  const place = {
+    env: { FACTORY_PRODUCT_DIR: root },
+    userHome: root,
+    productDir: root,
+  };
+  const original = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  const input = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  try {
+    Object.defineProperty(process.stdin, 'isTTY', {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(process.stdout, 'isTTY', {
+      configurable: true,
+      value: true,
+    });
+    const check = async (args: string[], styled: boolean) => {
+      let observed: boolean | undefined;
+      const h = harness([]);
+      await setupCommand(
+        ['acme/shop', ...args],
+        async (io) => {
+          observed = !!io.showDetails;
+          return h.deps;
+        },
+        true,
+        undefined,
+        place,
+      );
+      expect(observed, args.join(' ')).toBe(styled);
+    };
+    await check([], true);
+    await check(['--answers', file], false);
+    await check(['--yes'], false);
+    await check(['--dry-run'], false);
+    await check(['--plan', '--json'], false);
+    Object.defineProperty(process.stdout, 'isTTY', {
+      configurable: true,
+      value: false,
+    });
+    await check([], false);
+  } finally {
+    if (original) Object.defineProperty(process.stdout, 'isTTY', original);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+    if (input) Object.defineProperty(process.stdin, 'isTTY', input);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+  }
+});

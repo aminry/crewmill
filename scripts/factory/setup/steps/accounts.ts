@@ -714,6 +714,7 @@ export function createAccountsStep(
             id: 'providers.builders',
             prompt: `Which provider accounts should serve builders? (${accounts.join(', ')}; unlisted accounts stay available to all roles)`,
             kind: 'list',
+            listChoices: accounts,
             suggestion: builderDefaults.length
               ? builderDefaults
               : [...accounts],
@@ -724,6 +725,7 @@ export function createAccountsStep(
             id: 'providers.reviewers',
             prompt: `Which provider accounts should serve reviewers? (${accounts.join(', ')}; must include a routeable non-codex account for G6; unlisted accounts stay available to all roles)`,
             kind: 'list',
+            listChoices: accounts,
             suggestion: reviewerDefaults.length
               ? reviewerDefaults
               : reviewCapableAccounts(accounts),
