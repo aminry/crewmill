@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
@@ -14,7 +14,7 @@ import {
   taskCosts,
   type Claim,
 } from '../task-cost-report.ts';
-import type { TaskCost } from '../task-runner.ts';
+import { COST_KEEP, type TaskCost } from '../task-runner.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 
 const NOW = new Date('2026-12-20T12:00:00.000Z');
@@ -324,6 +324,104 @@ describe('crewmill cost tasks', () => {
     ]);
   });
 
+  /** `count` other finished sessions, the oldest `oldestHours` before now: a record that has pruned. */
+  const fullRecord = (count: number, oldestHours: number) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, '0')}`,
+        finished(String(900 + i), 1, oldestHours - i * 0.01),
+      ]),
+    );
+
+  test('a window that starts before the oldest session the record keeps says it is only partly covered', () => {
+    const run = (count: number, days: number) =>
+      renderTaskCosts(
+        taskCosts({
+          book: { finished: fullRecord(count, 24 * 10) },
+          reviews: [],
+          state: emptyState(),
+          claims: [],
+          now: NOW,
+          days,
+        }),
+      );
+    const partly = `Only partly covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from 2026-12-10 12:00 UTC, so tasks that finished from 2026-11-20 12:00 UTC until then are missing from this report and its totals.`;
+    expect(run(COST_KEEP, 30)).toContain(partly);
+    // A window inside what the record holds is covered.
+    expect(run(COST_KEEP, 7)).not.toContain('Only partly covered');
+    // Under COST_KEEP sessions the record has pruned none.
+    expect(run(COST_KEEP - 1, 30)).not.toContain('Only partly covered');
+  });
+
+  test('a task whose earlier session the record has pruned is marked incomplete', () => {
+    const pruned = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const claimOf = (session: string, hours: number): Claim => ({
+      issue: '106',
+      by: `backend-a:${id8(session)}`,
+      at: at(hours),
+    });
+    const run = (state = emptyState(), claims = [claimOf(pruned, 24 * 12)]) =>
+      taskCosts({
+        book: {
+          finished: {
+            ...fullRecord(COST_KEEP, 24 * 10),
+            [SESSION.a2]: finished('106', 2, 1, { elapsedMs: 2 * HOUR }),
+          },
+        },
+        reviews: [],
+        state,
+        claims: [...claims, claimOf(SESSION.a2, 3)],
+        now: NOW,
+        days: 7,
+      }).tasks.find((task) => task.issue === '106')!;
+    const task = run();
+    expect(task.builder).toBe(2);
+    expect(task.missing).toEqual([
+      `an earlier claim by session ${id8(pruned)} at ${at(24 * 12)
+        .slice(0, 16)
+        .replace(
+          'T',
+          ' ',
+        )} has no builder cost: the cost record keeps only the newest ${COST_KEEP} finished sessions and those of the last 7 days`,
+    ]);
+    // A claim from before a pull request of the issue landed is an earlier attempt's.
+    expect(
+      run(stateWith(pullEvent(30, { closes: [106] }, 24 * 11))).missing,
+    ).toEqual([]);
+    // A claim after the record's oldest session is no pruned session's.
+    expect(run(emptyState(), [claimOf(pruned, 24 * 6)]).missing).toEqual([]);
+  });
+
+  test('unpriced requests mark a task incomplete, and a short owner marker two tasks share assigns nothing', () => {
+    const twinA = 'abcdef01-1111-4111-8111-111111111111';
+    const twinB = 'abcdef01-2222-4222-8222-222222222222';
+    const result = taskCosts({
+      book: {
+        finished: {
+          [twinA]: finished('107', 3, 2, {
+            provider: 'codex',
+            unpricedRequests: 4,
+          }),
+          [twinB]: finished('108', 1, 2),
+        },
+      },
+      reviews: [review(40, 'g6', 1, 9, 3)],
+      state: stateWith(pullEvent(40, { owner: 'abcdef01' }, 1)),
+      claims: [],
+      now: NOW,
+      days: 1,
+    });
+    const a = result.tasks.find((task) => task.issue === '107')!;
+    const b = result.tasks.find((task) => task.issue === '108')!;
+    expect(a.builder).toBe(3);
+    expect(a.missing).toContain(
+      `builder session ${id8(twinA)} has 4 unpriced requests`,
+    );
+    expect(a.pulls).toEqual([]);
+    expect(b.pulls).toEqual([]);
+    expect(a.total + b.total).toBe(4);
+  });
+
   test('claims are read from the log lines that set one', () => {
     expect(
       claimsFromLog(
@@ -442,6 +540,14 @@ describe('crewmill cost tasks from an installation home', () => {
           },
         },
       );
+    const files = () =>
+      Object.fromEntries(
+        readdirSync(paths.root).map((name) => [
+          name,
+          readFileSync(join(paths.root, name), 'utf8'),
+        ]),
+      );
+    const before = files();
     const printed = run('--days', '2');
     expect(printed.stderr).toBe('');
     expect(printed.status).toBe(0);
@@ -455,5 +561,7 @@ describe('crewmill cost tasks from an installation home', () => {
       expect(refused.stdout).toBe('');
       expect(refused.stderr).toContain('Usage: crewmill cost tasks [--days N]');
     }
+    // It reads the records and writes nothing: the home is as it was.
+    expect(files()).toEqual(before);
   });
 });

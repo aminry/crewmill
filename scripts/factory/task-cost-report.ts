@@ -24,6 +24,7 @@ import { readTail, type Paths } from './log.ts';
 import { PRODUCT_REPO } from './project.ts';
 import { readAllReviews, type ReviewRequest } from './review-request.ts';
 import {
+  COST_KEEP,
   elapsedTime,
   medianOfSorted,
   readTaskCosts,
@@ -98,11 +99,29 @@ export interface TaskCosts {
   tasks: TaskRow[];
   /** Issues with a finished session in the window that a live session still claims. */
   inProgress: string[];
+  /**
+   * The oldest finished session the cost record still holds, once it has
+   * pruned (it keeps the newest `COST_KEEP` and those of the last seven
+   * days): every session finished since is in it, none before. Null while it
+   * holds fewer, so has pruned none.
+   */
+  coveredFrom: string | null;
 }
 
+/** Since when the cost record holds every finished session, or null when it has pruned none. */
+export function coveredFrom(book: Pick<CostBook, 'finished'>): string | null {
+  const times = Object.values(book.finished)
+    .map((one) => one.at)
+    .filter(isTime)
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  return times.length >= COST_KEEP ? times[0]! : null;
+}
+
+const minute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')}`;
 const short = (id: string) => id.replace(/-/g, '').slice(0, 8).toLowerCase();
-const isTime = (value: unknown): value is string =>
-  typeof value === 'string' && Number.isFinite(Date.parse(value));
+function isTime(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
 
 /** The claims in the event log's lines: every `claimed_at` set on an issue. */
 export function claimsFromLog(lines: readonly { text: string }[]): Claim[] {
@@ -430,6 +449,39 @@ export function taskCosts(inputs: {
     if (claimed) group.start = Math.min(group.start, Date.parse(claimed));
   }
   const pulls = assignPulls(groups, state);
+  const covered = coveredFrom(book);
+  const recorded = new Set(Object.keys(book.finished).map(short));
+  const products = [...productPulls(state).values()];
+  /**
+   * A claim of the issue, before the task's first known session and before
+   * the record's oldest session, by a session the record does not hold: a
+   * session of the task the record has pruned. A claim from before a pull
+   * request of the issue landed is an earlier attempt's, not this task's.
+   */
+  const prunedClaim = (issue: string, start: number, oldest: string) => {
+    let attempt = -Infinity;
+    for (const pull of products) {
+      const at = landedAt(pull);
+      if (
+        at &&
+        Date.parse(at) < start &&
+        namesIssue(
+          pull,
+          issue,
+          state.subjects[`issue:${issue}`]?.fields.plan_id,
+        )
+      )
+        attempt = Math.max(attempt, Date.parse(at));
+    }
+    return claims.find(
+      (claim) =>
+        claim.issue === issue &&
+        !recorded.has(claim.by.split(':')[1] ?? '') &&
+        Date.parse(claim.at) < start &&
+        Date.parse(claim.at) < Date.parse(oldest) &&
+        Date.parse(claim.at) > attempt,
+    );
+  };
   const tasks: TaskRow[] = [];
   const inProgress: string[] = [];
   for (const [key, group] of groups) {
@@ -450,16 +502,23 @@ export function taskCosts(inputs: {
       inProgress.push(group.issue);
       continue;
     }
-    tasks.push(
-      taskRow(
-        group.issue,
-        group.costs,
-        pulls.get(key) ?? [],
-        state,
-        reviews,
-        claims,
-      ),
+    const row = taskRow(
+      group.issue,
+      group.costs,
+      pulls.get(key) ?? [],
+      state,
+      reviews,
+      claims,
     );
+    const pruned =
+      covered && group.issue
+        ? prunedClaim(group.issue, group.start, covered)
+        : undefined;
+    if (pruned)
+      row.missing.push(
+        `an earlier claim by session ${pruned.by.split(':')[1]} at ${minute(pruned.at)} has no builder cost: the cost record keeps only the newest ${COST_KEEP} finished sessions and those of the last 7 days`,
+      );
+    tasks.push(row);
   }
   tasks.sort(
     (a, b) =>
@@ -471,6 +530,7 @@ export function taskCosts(inputs: {
     days,
     tasks,
     inProgress: inProgress.sort((a, b) => Number(a) - Number(b)),
+    coveredFrom: covered,
   };
 }
 
@@ -478,7 +538,6 @@ const money = (n: number) => `$${n.toFixed(2)}`;
 const percent = (part: number, whole: number) =>
   whole > 0 ? `${((part / whole) * 100).toFixed(1)}%` : '-';
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-const minute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')}`;
 
 const taskName = (task: TaskRow) =>
   task.issue ? `#${task.issue}` : `session ${short(task.sessions[0]!)}`;
@@ -521,6 +580,14 @@ export function renderTaskCosts(result: TaskCosts): string {
     `# Task cost, the ${plural(result.days, 'day')} to ${minute(result.until)} UTC`,
     '',
   ];
+  if (
+    result.coveredFrom &&
+    Date.parse(result.coveredFrom) > Date.parse(result.from)
+  )
+    lines.push(
+      `Only partly covered: the cost record keeps the newest ${COST_KEEP} finished sessions and those of the last 7 days, and its oldest is from ${minute(result.coveredFrom)} UTC, so tasks that finished from ${minute(result.from)} UTC until then are missing from this report and its totals.`,
+      '',
+    );
   if (!tasks.length) {
     lines.push(
       `No task finished since ${minute(result.from)} UTC.${result.inProgress.length ? ` ${plural(result.inProgress.length, 'issue')} with a finished session ${result.inProgress.length === 1 ? 'is' : 'are'} still claimed: ${result.inProgress.map((issue) => `#${issue}`).join(', ')}.` : ''}`,
