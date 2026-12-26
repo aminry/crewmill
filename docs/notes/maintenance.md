@@ -43,6 +43,14 @@ To time such a case under load, run it on the Mac as it is and record the load a
 When a test repeatedly inspects a project's log, keep one child process under that project's environment and run the real readers on each request.
 In issue #343, restarting Node for every inspection reloaded the same project configuration through Git and multiplied startup latency, while the event log and committed owner keys still needed to be read anew each time.
 
+## Keep a start of the CLI to its own command's modules
+
+When a module of one command or job needs a helper from another job's module, move the helper to a module of its own rather than import that job.
+Jobs, hooks and contract tests start the CLI many times, and every module a start loads adds to each of those starts, several times over on a busy host.
+In issue 255 the registry loaded all 57 command modules for every verb, and the watch loaded the recycle job, the collectors and the status report through four small helpers, about 440 modules for `watch --only`.
+`test/cli-start.test.ts` records what a start loads through a `--import` hook, so a new import of another job's module fails it.
+To see where a start's time goes, run it with `node --cpu-prof`: at a load near 30 on the factory Mac, Git runs for the project settings and Ajv's compile of the project schema took more of a start than module loading did.
+
 ## Take turns for whole suites rather than raise a time limit
 
 When two jobs of one installation can run the same whole test suite at once, make them take turns rather than lengthen a test's time limit.

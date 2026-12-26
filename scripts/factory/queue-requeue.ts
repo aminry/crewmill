@@ -16,7 +16,7 @@ import {
   mayHaveHitItsLimit,
   ROLL_UPS,
 } from './ci-jobs.ts';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import type { FactoryState } from './fold.ts';
 import { jobLog } from './job-log.ts';
 import { ensureRoot, type Paths } from './log.ts';

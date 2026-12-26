@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Collector } from './collect.ts';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import { ensureRoot } from './log.ts';
 import { validId } from './main-safety-github.ts';
 import { productQueueEngine } from './merge-queue/index.ts';

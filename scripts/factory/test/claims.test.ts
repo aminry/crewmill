@@ -5,7 +5,7 @@ import { describe, expect, test, vi } from 'vitest';
 import { collect } from '../collect.ts';
 import { backlog, issueFacts, openIssues } from '../collectors/backlog.ts';
 import { activeHour } from '../collectors/local.ts';
-import { refsOf } from '../collectors/github.ts';
+import { refsOf } from '../pr-description.ts';
 import {
   CLAIM_TTL_MS,
   TASK_LABEL,

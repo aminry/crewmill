@@ -45,7 +45,7 @@ import {
   sessionVerdicts,
   spentRereview,
 } from './review-cap.ts';
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import { earlierVerdicts, type Findings } from './review-findings.ts';
 import { g5Needed, g6Needed, labelsNeedG6 } from './review-facts.ts';
 import { readStoredTier, type StoredTier } from './review-tier.ts';

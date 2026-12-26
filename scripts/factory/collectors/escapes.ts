@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { causedByOf, ESCAPE_FIRST_DAY } from '../escapes.ts';
 import { taskStore, type Task } from '../task-store/index.ts';
-import { rateProblem } from './github.ts';
+import { rateProblem } from '../github-reads.ts';
 
 /** One page is 100 issues; a pass reads at most this many, and the next carries on. */
 export const ESCAPE_PAGES_PER_PASS = 10;

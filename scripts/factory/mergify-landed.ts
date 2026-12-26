@@ -38,7 +38,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
 import type { Paths } from './log.ts';
 import type { Roster } from './product.ts';

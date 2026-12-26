@@ -4,7 +4,7 @@ import {
   issueCommentsRest,
   openPullsRest,
   rateProblem,
-} from './collectors/github.ts';
+} from './github-reads.ts';
 import {
   FLEET_WATCHDOG_STATE,
   pendingFleetWatchdogRuns,

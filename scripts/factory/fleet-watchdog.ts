@@ -3,7 +3,7 @@
 // can fall back to factory slots (issue 410). Enforces at most one watchdog
 // re-run per workflow run in persisted local state.
 import { lstatSync, readFileSync } from 'node:fs';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import { isId } from './release-ci.ts';
 import type { Runner } from './runner.ts';
 import { writePrivate } from './seat-state.ts';

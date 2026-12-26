@@ -1,12 +1,13 @@
 // The collectors that read this Mac: the heavy slots and the Paseo agents.
-import { FACTORY_PATHS, PROJECT, seatOf } from '../project.ts';
+import { FACTORY_PATHS, noticeRole, PROJECT, seatOf } from '../project.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Collector, Observation } from '../collect.ts';
 import { limitOf } from '../limit-resume.ts';
 import { processAlive } from '../lock.ts';
-import { BUILDERS, canonicalPath, fullPath, noticeRole } from '../recycle.ts';
+import { BUILDERS } from '../builders.ts';
+import { canonicalPath, fullPath } from '../session-listing.ts';
 import {
   readReviews,
   REVIEW_LABEL,

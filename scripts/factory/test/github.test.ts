@@ -7,16 +7,18 @@ import { collect } from '../collect.ts';
 import { writeRefreshState } from '../workflow-refresh-state.ts';
 import { FORK_SECURITY_STATUS } from '../collectors/fork-security.ts';
 import {
-  batchRollups,
-  blockFacts,
   ciOf,
   github,
   githubCollector,
-  issueCommentsRest,
-  openPullsRest,
   revertsOf,
   trainMembers,
 } from '../collectors/github.ts';
+import {
+  batchRollups,
+  issueCommentsRest,
+  openPullsRest,
+} from '../github-reads.ts';
+import { blockFacts } from '../pr-description.ts';
 import { Store } from '../dashboard/src/store.ts';
 import { compare, openPulls } from '../dashboard/src/truth.ts';
 import { factoryPaths, type Paths } from '../log.ts';

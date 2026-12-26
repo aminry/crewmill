@@ -5,7 +5,7 @@ import {
   openPullsRest,
   rateProblem,
   type ListedPull,
-} from './collectors/github.ts';
+} from './github-reads.ts';
 import type { Paths } from './log.ts';
 import { baseChangedAfterEvidence } from './base-change.ts';
 import { labelUrgency } from './revert-lane.ts';

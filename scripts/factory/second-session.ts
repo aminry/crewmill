@@ -5,7 +5,7 @@
 // about each of its pull requests. A product pull request's facts are the
 // collected state's; a factory one's are read from GitHub, which the state
 // does not hold. Anything unread or unclear counts as work to do.
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import { latestCheck, type CheckRun } from './factory-merge.ts';
 import {
   configuredQueueEngineForProject,

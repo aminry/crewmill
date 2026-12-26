@@ -136,7 +136,7 @@ import { isHeldPull } from './task-idle.ts';
 import { builderPull } from './task-pr.ts';
 import { requestChecks } from './check-request.ts';
 import type { CheckRequestSettings } from './project-types.ts';
-import { openPullsRest, type ListedPull } from './collectors/github.ts';
+import { openPullsRest, type ListedPull } from './github-reads.ts';
 import { ownerRoleOf } from './send.ts';
 import { hasParent } from './session-caps.ts';
 

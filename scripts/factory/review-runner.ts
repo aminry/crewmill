@@ -14,7 +14,7 @@ import {
   type Entry,
   type Routes,
 } from './capacity.ts';
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import type { SeenLimit } from './limit-resume.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { STEP_LIMIT, untimedSteps, type PassSteps } from './pass-watchdog.ts';

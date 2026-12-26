@@ -6,58 +6,98 @@ import { commandPaths, type Command } from '../command-registry.ts';
 /** How long the scheduled tick's collect waits for another holder of the collect lock. */
 const TICK_LOCK_WAIT_MS = 90_000;
 
+/** Every collector, in pass order, each module loaded only for a pass that runs it. */
+const COLLECTORS: readonly {
+  name: string;
+  load: () => Promise<Collector>;
+}[] = [
+  {
+    name: 'github',
+    load: async () => (await import('../collectors/github.ts')).github,
+  },
+  // Shadow review tiers of the pull requests github observed on earlier passes.
+  {
+    name: 'review-tier',
+    load: async () => (await import('../collectors/review-tier.ts')).reviewTier,
+  },
+  {
+    name: 'actions',
+    load: async () => (await import('../collectors/actions.ts')).actions,
+  },
+  {
+    name: 'queue-runs',
+    load: async () => (await import('../queue-runs.ts')).queueRuns,
+  },
+  {
+    name: 'deploys',
+    load: async () => (await import('../collectors/deploys.ts')).deploys,
+  },
+  {
+    name: 'paseo',
+    load: async () => (await import('../collectors/local.ts')).paseo,
+  },
+  {
+    name: 'slots',
+    load: async () => (await import('../collectors/local.ts')).slots,
+  },
+  {
+    name: 'plan',
+    load: async () => (await import('../collectors/plan.ts')).plan,
+  },
+  // After plan: in one pass the plan seeds `next`, then history's `done` lands.
+  {
+    name: 'history',
+    load: async () => (await import('../collectors/history.ts')).history,
+  },
+  {
+    name: 'backlog',
+    load: async () => (await import('../collectors/backlog.ts')).backlog,
+  },
+  {
+    name: 'desk-issues',
+    load: async () => (await import('../desk-issues.ts')).deskIssues,
+  },
+  {
+    name: 'escapes',
+    load: async () => (await import('../collectors/escapes.ts')).escapes,
+  },
+];
+
+async function loadCollectors(names: readonly string[]) {
+  const collectors: Collector[] = [];
+  for (const { name, load } of COLLECTORS) {
+    if (!names.includes(name)) continue;
+    const collector = await load();
+    if (collector.name !== name)
+      throw new Error(`factory: collector ${name} is named ${collector.name}`);
+    collectors.push(collector);
+  }
+  return collectors;
+}
+
 export default {
   names: ['collect'],
   usage: [
     'crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]',
   ],
   async run(rest) {
-    const { collect } = await import('../collect.ts');
-    const { collectParallel } = await import('../collect-parallel.ts');
-    const { tickAccountingEnabled, tickProfileEnabled } =
-      await import('../tick-metrics.ts');
-    const { actions } = await import('../collectors/actions.ts');
-    const { queueRuns } = await import('../queue-runs.ts');
-    const { backlog } = await import('../collectors/backlog.ts');
-    const { deskIssues } = await import('../desk-issues.ts');
-    const { deploys } = await import('../collectors/deploys.ts');
-    const { github } = await import('../collectors/github.ts');
-    const { reviewTier } = await import('../collectors/review-tier.ts');
-    const { paseo, slots } = await import('../collectors/local.ts');
-    const { history } = await import('../collectors/history.ts');
-    const { plan } = await import('../collectors/plan.ts');
-    const { withAsyncLock } = await import('../lock.ts');
-    const { realRunner } = await import('../runner.ts');
-    const { escapes } = await import('../collectors/escapes.ts');
-
     const paths = await commandPaths();
-    const COLLECTORS: Collector[] = [
-      github,
-      // Shadow review tiers of the pull requests github observed on earlier passes.
-      reviewTier,
-      actions,
-      queueRuns,
-      deploys,
-      paseo,
-      slots,
-      plan,
-      // After plan: in one pass the plan seeds `next`, then history's `done` lands.
-      history,
-      backlog,
-      deskIssues,
-      escapes,
-    ];
-    let chosen = COLLECTORS;
+    const names = COLLECTORS.map(({ name }) => name);
+    let chosen = names;
     if (rest[0] === '--only' && rest[1]) {
-      const names = new Set(rest[1].split(','));
-      chosen = COLLECTORS.filter((collector) => names.has(collector.name));
-      if (chosen.length !== names.size) {
-        process.stderr.write(
-          `factory: collectors are ${COLLECTORS.map((c) => c.name).join(', ')}\n`,
-        );
+      const only = new Set(rest[1].split(','));
+      chosen = names.filter((name) => only.has(name));
+      if (chosen.length !== only.size) {
+        process.stderr.write(`factory: collectors are ${names.join(', ')}\n`);
         return 2;
       }
     }
+    const { collect } = await import('../collect.ts');
+    const { tickAccountingEnabled, tickProfileEnabled } =
+      await import('../tick-metrics.ts');
+    const { withAsyncLock } = await import('../lock.ts');
+    const { realRunner } = await import('../runner.ts');
+    const collectors = await loadCollectors(chosen);
     // An interactive run that finds another collecting exits at once, so slow
     // GitHub calls never stack up. The scheduled tick has already reserved
     // its paced start, so it waits briefly for a short holder (the truth job's
@@ -74,8 +114,10 @@ export default {
             forceHeartbeat: tickAccountingEnabled,
           };
           const reports = scheduled
-            ? await collectParallel(chosen, options)
-            : collect(chosen, options);
+            ? await (
+                await import('../collect-parallel.ts')
+              ).collectParallel(collectors, options)
+            : collect(collectors, options);
           for (const report of reports) {
             process.stdout.write(
               `${new Date().toISOString()} ${report.name}: ${report.ok ? 'ok' : `NOT OK (${report.error})`}, ${report.events} events, ${report.calls} calls\n`,

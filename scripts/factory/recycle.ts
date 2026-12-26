@@ -34,7 +34,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   renameSync,
   writeFileSync,
 } from 'node:fs';
@@ -84,6 +83,7 @@ import {
   FACTORY,
   NOTICE_ROLES,
   NOTICE_SETTINGS,
+  noticeRole,
   PRODUCT,
   REPORT_ONLY_ROLES,
   STANDING,
@@ -141,7 +141,7 @@ import {
   type SessionSpec,
   type WorkspaceSpec,
 } from './runtime/index.ts';
-import { fullPath, underRoots } from './session-listing.ts';
+import { canonicalPath, fullPath, underRoots } from './session-listing.ts';
 import { LockBusyError, withLock, type LockOptions } from './lock.ts';
 import { readRoster, type Roster } from './product.ts';
 import { assignRoster, KEY, modelText, ROW } from './roster.ts';
@@ -289,10 +289,6 @@ export { DEFAULTS };
  * is never told.
  */
 export const CONTEXT_NOTICE = 300_000;
-
-/** The factory role of a Paseo role label that gets the notice, or undefined (own keys only: a label is Paseo data). */
-export const noticeRole = (label: string): string | undefined =>
-  Object.hasOwn(NOTICE_ROLES, label) ? NOTICE_ROLES[label] : undefined;
 
 /** Claims use the factory role alias exported as FACTORY_AGENT_ROLE. */
 const claimWriter = (role: string, id: string) =>
@@ -892,15 +888,6 @@ export function promptFor(
 
 /** Real paths, so `..` and a symlink cannot walk out of a root (G6). */
 export { fullPath };
-
-/** A directory by its real path (one worktree has one, whatever its spelling); a path that cannot be resolved stands for itself. */
-export function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
 
 /** The same directory, by its spelling or by its real path (a symlinked spelling of one worktree). */
 export function samePath(a: string, b: string): boolean {

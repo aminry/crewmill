@@ -3,7 +3,7 @@ import {
   FORK_SECURITY_STATUS,
   reportForkSecurity,
 } from '../collectors/fork-security.ts';
-import { openPullsRest } from '../collectors/github.ts';
+import { openPullsRest } from '../github-reads.ts';
 import { PRODUCT } from '../project.ts';
 import type { RunResult, Runner } from '../runner.ts';
 

@@ -31,17 +31,21 @@ const KNOWN_ID = 'project-known-fields';
 function ajv(strictTypes: boolean) {
   const { default: Ajv2020 } =
     require('ajv/dist/2020.js') as typeof import('ajv/dist/2020.js');
-  return new Ajv2020({ ownProperties: true, strictTypes }).addFormat(
-    'regex',
-    (source: string) => {
-      try {
-        new RegExp(source);
-        return true;
-      } catch {
-        return false;
-      }
-    },
-  );
+  // Every command compiles the schema once as it starts. Ajv's optimizing
+  // passes about double that compile and only shorten the generated code,
+  // which checks one small file per process.
+  return new Ajv2020({
+    ownProperties: true,
+    strictTypes,
+    code: { optimize: false },
+  }).addFormat('regex', (source: string) => {
+    try {
+      new RegExp(source);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** The schema as written, which rejects a field it does not know. */
