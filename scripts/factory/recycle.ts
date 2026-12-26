@@ -6311,9 +6311,11 @@ function runTasks(
           const members = openBundleMembers(live, issue);
           if (
             !found ||
-            !slotIssues(live, slot, deps.now()).some(
-              ({ id }) => id === issue,
-            ) ||
+            !slotIssues(
+              dispatchState(live, new Set(fresh.map(({ id }) => id))),
+              slot,
+              deps.now(),
+            ).some(({ id }) => id === issue) ||
             members.length !== checked.bundle.members.length ||
             !checked.bundle.members.every(({ number }) =>
               members.some(({ id }) => id === String(number)),

@@ -351,6 +351,29 @@ export const paseo: Collector = {
         subject: `agent:${role}`,
         fields: { closed_sessions: list },
       });
+    // Roster rows disappear on archive, while their last agent fields survive.
+    const listed = new Map<string, string[]>();
+    for (const [id, agent] of agents) {
+      const role = roster.get(id) ?? agent.labels?.role;
+      if (
+        !role ||
+        (!roster.has(id) && agent.labels?.team !== PROJECT.team) ||
+        !UUID.test(id) ||
+        !BUILDERS.includes(role as (typeof BUILDERS)[number])
+      )
+        continue;
+      listed.set(role, [...(listed.get(role) ?? []), id]);
+    }
+    for (const role of new Set([...agentRoles, ...listed.keys()])) {
+      if (
+        listed.has(role) ||
+        state.subjects[`agent:${role}`]?.fields.listed_sessions
+      )
+        observations.push({
+          subject: `agent:${role}`,
+          fields: { listed_sessions: listed.get(role)?.sort() ?? null },
+        });
+    }
     // Reviewers can have live sessions after their standing roster row is gone.
     for (const role of ['g5', 'g6'] as const) {
       const subject = `agent:${role}`;

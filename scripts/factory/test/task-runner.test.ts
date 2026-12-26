@@ -3056,11 +3056,20 @@ describe('an open pull request that closes another session’s issue (issue 47)'
   const dispatch = (
     owner: Owner,
     line: string,
-    { collected = false, ...shape }: Shape & { collected?: boolean } = {},
+    {
+      collected = false,
+      urgent = false,
+      referenced = urgent,
+      ...shape
+    }: Shape & {
+      collected?: boolean;
+      urgent?: boolean;
+      referenced?: boolean;
+    } = {},
   ) => {
     const t = setup({
       events: [
-        ready(4099, { main_red: true }),
+        ready(4099, { main_red: urgent }),
         ready(4100),
         ...(collected
           ? [
@@ -3069,7 +3078,7 @@ describe('an open pull request that closes another session’s issue (issue 47)'
                 state: 'draft',
                 by: 'collector:github',
                 fields: {
-                  refs: ['issue:4098'],
+                  refs: referenced ? ['issue:4099'] : ['issue:4098'],
                   closes: [4099],
                   branch: BRANCH,
                   owner: owners[owner].owner || null,
@@ -3139,8 +3148,27 @@ describe('an open pull request that closes another session’s issue (issue 47)'
     },
   );
 
+  test('a non-urgent collected pull keeps its reservation', () => {
+    expect(
+      startedOn(
+        dispatch('gone', 'Closes #4099', { collected: true, referenced: true }),
+      ),
+    ).toEqual(['task=4100']);
+  });
+
+  test('a listed owner keeps the urgent pull', () => {
+    expect(
+      startedOn(
+        dispatch('live', 'Closes #4099', { collected: true, urgent: true }),
+      ),
+    ).toEqual(['task=4100']);
+  });
+
   test('an urgent collected pull with an archived owner goes to a fresh seat for adoption', () => {
-    const t = dispatch('gone', 'Closes #4099', { collected: true });
+    const t = dispatch('gone', 'Closes #4099', {
+      collected: true,
+      urgent: true,
+    });
     expect(startedOn(t)).toEqual(['task=4099']);
     expect(runs(t.calls)[0]!.join(' ')).toContain('crewmill-task adopt pr:300');
   });

@@ -528,7 +528,13 @@ export function statusLines(input: StatusInput): string[] {
   // acts, and a held one is in its hold's own list.
   const dispatch = dispatchState(
     state,
-    new Set(of('agent').map(({ fields }) => String(fields.agent))),
+    new Set(
+      of('agent').flatMap(({ fields }) =>
+        Array.isArray(fields.listed_sessions)
+          ? fields.listed_sessions.map(String)
+          : [],
+      ),
+    ),
   );
   const context = priorityContext(dispatch, now);
   const never = neverStarts(dispatch, now, context);
@@ -604,7 +610,7 @@ export function statusLines(input: StatusInput): string[] {
     capped(
       urgent.map((issue) => {
         const problem = priorityStartProblem(dispatch, issue, now, context);
-        const asked = adoptRequest(state, issue, now);
+        const asked = adoptRequest(dispatch, issue, now);
         const until = Date.parse(
           String(
             (issue.fields.adopt_request as { at?: unknown } | undefined)?.at,

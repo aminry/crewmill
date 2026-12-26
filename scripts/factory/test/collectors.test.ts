@@ -950,6 +950,9 @@ describe('live sessions', () => {
     pass([paseo], run);
     const first = '2026-12-01T14:01:00.000Z';
     let state = current(paths);
+    expect(state.subjects['agent:platform'].fields.listed_sessions).toEqual([
+      ROSTERED,
+    ]);
     expect(state.subjects['agent:platform'].fields.closed_sessions).toEqual([
       { id: ROSTERED, since: first },
     ]);
@@ -967,6 +970,9 @@ describe('live sessions', () => {
     listed = [session(ROSTERED, 'platform', 'idle', '~/wt/platform')];
     pass([paseo], run);
     state = current(paths);
+    expect(
+      state.subjects['agent:backend-a-2'].fields.listed_sessions,
+    ).toBeUndefined();
     expect(
       state.subjects['agent:backend-a-2'].fields.closed_sessions,
     ).toBeUndefined();
