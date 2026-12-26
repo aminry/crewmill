@@ -4,4 +4,7 @@ node_modules/
 # A project's contract suite, staged here for a run (scripts/factory/contract/README.md).
 /scripts/factory/contract/*
 !/scripts/factory/contract/README.md
+# The factory's own schemas for what a project's contract tests read; staging
+# copies and removes only `*.ts` (scripts/ci/stage-contract.sh), so they stay.
+!/scripts/factory/contract/*.schema.json
 /.superpowers/

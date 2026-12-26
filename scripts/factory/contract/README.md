@@ -53,7 +53,7 @@ For example:
 - `label` is the job's launchd label or systemd unit name, with `{prefix}` standing for the installation's job prefix (`factoryJobPrefix`, with a named installation's name added).
 - `category` is `core` for the jobs every installation runs and `optional` for the ones an installation chooses.
 - `installer` is the path from the factory checkout's root; run it with `install` to install the job switched fully on, and with `remove` to remove it.
-  The top-level `scripts/factory/install.sh` installs the collect job and the app every other installer needs, so run it first.
+  The top-level `scripts/factory/install.sh` installs the collect job and the app every other installer needs, so run it first; its `remove` also takes out the project's retired jobs and the `crewmill` command wrappers, so run that last.
 - `product` says whether the job's environment names the product checkout beside the app (`FACTORY_PRODUCT_DIR`).
 - `runtime` names the agent runtime a job is for alone (`paseo` or `standalone`), or is `null`.
 - `setup` says whether `crewmill setup` detects and verifies the job; the lead installs the others by hand.

@@ -226,4 +226,11 @@ test('each listed installer installs and removes exactly its listed jobs, naming
     run(installer, ...off);
     expect([relative, plists()]).toEqual([relative, before]);
   }
+  // Last, the top-level installer's own remove arguments take out its jobs
+  // and the command wrappers, leaving no job behind.
+  const wrapper = join(env.HOME, '.local/bin/crewmill');
+  expect(existsSync(wrapper)).toBe(true);
+  run('scripts/factory/install.sh', ...collect[0]!.remove);
+  expect(plists()).toEqual([]);
+  expect(existsSync(wrapper)).toBe(false);
 });

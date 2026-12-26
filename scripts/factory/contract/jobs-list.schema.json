@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "crewmill jobs list --json",
+  "description": "Version 1 of what crewmill jobs list --json prints: every scheduler job the factory can install, from the same table the setup step reads, and every factory installer that hands its job to a project's own hook. A project's contract tests enumerate the factory's jobs from it; searching the installers' text is not supported.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "jobs", "hooks"],
+  "properties": {
+    "version": {
+      "description": "The version of this output; a change that would break a reader raises it.",
+      "const": 1
+    },
+    "jobs": {
+      "description": "One entry per scheduler job, in the order the table lists them; an installer that installs two jobs has an entry for each.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/job" }
+    },
+    "hooks": {
+      "description": "The factory's installers that run a project's scheduled operation to install the job, whose label the project chooses.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/hook" }
+    }
+  },
+  "$defs": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "installer": {
+      "description": "The installer's path from the factory repository's root.",
+      "type": "string",
+      "pattern": "^scripts/factory/([a-z][a-z0-9-]*/)?install\\.sh$"
+    },
+    "arguments": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^-{0,2}[a-z][a-z-]*$" }
+    },
+    "job": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "label",
+        "group",
+        "category",
+        "installer",
+        "install",
+        "remove",
+        "product",
+        "runtime",
+        "setup"
+      ],
+      "properties": {
+        "name": {
+          "description": "The job's name after the installation's job prefix; unique in the list.",
+          "$ref": "#/$defs/name"
+        },
+        "label": {
+          "description": "The job's label (launchd's label, systemd's unit name without .service), with {prefix} standing for the installation's job prefix.",
+          "type": "string",
+          "pattern": "^\\{prefix\\}[a-z][a-z0-9-]*$"
+        },
+        "group": {
+          "description": "The jobs one installer puts in and takes out together share a group; it is the setup step's job name for those it handles.",
+          "$ref": "#/$defs/name"
+        },
+        "category": {
+          "description": "core jobs every installation runs; optional jobs an installation chooses.",
+          "enum": ["core", "optional"]
+        },
+        "installer": { "$ref": "#/$defs/installer" },
+        "install": {
+          "description": "The arguments that install the job switched fully on.",
+          "$ref": "#/$defs/arguments"
+        },
+        "remove": {
+          "description": "The arguments that remove the job.",
+          "$ref": "#/$defs/arguments"
+        },
+        "product": {
+          "description": "Whether the job's environment names the product checkout beside the app (FACTORY_PRODUCT_DIR).",
+          "type": "boolean"
+        },
+        "runtime": {
+          "description": "The agent runtime the job is for, or null when it runs on every runtime.",
+          "enum": [null, "paseo", "standalone"]
+        },
+        "setup": {
+          "description": "Whether crewmill setup detects and verifies the job; the lead installs the others by hand.",
+          "type": "boolean"
+        }
+      }
+    },
+    "hook": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["installer", "hook", "install", "remove"],
+      "properties": {
+        "installer": { "$ref": "#/$defs/installer" },
+        "hook": {
+          "description": "The id of the project's scheduled operation that installs the job.",
+          "$ref": "#/$defs/name"
+        },
+        "install": {
+          "description": "The arguments that install the job switched fully on.",
+          "$ref": "#/$defs/arguments"
+        },
+        "remove": {
+          "description": "The arguments that remove the job.",
+          "$ref": "#/$defs/arguments"
+        }
+      }
+    }
+  }
+}
