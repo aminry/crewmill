@@ -108,6 +108,7 @@ crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <st
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
 crewmill staging-reset [--dry]    (the launchd resets job; FACTORY_RESETS=off|dry|on)
+crewmill stats routing [--project <id>]  archived routing outcomes by model and task kind
 crewmill status                   how things are going, for the owner's desk: claims, pull requests, landings, red items, incidents, capacity, cost (reads local state only, sends nothing)
 crewmill sweep                    delete unused folders in the scratch root (sweep.ts; FACTORY_SWEEP)
 crewmill sweep legacy-list        read-only count, size and groups of the old agent folders in /private/tmp
