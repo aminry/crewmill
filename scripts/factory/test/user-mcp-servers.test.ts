@@ -381,6 +381,7 @@ test('a control character in a plugin ID, path or server name reaches no line as
   );
   const [line] = warnings(home, ['codex']);
   expect(line).toBeDefined();
+  // eslint-disable-next-line no-control-regex
   expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
   expect(line).toContain('"bell\\u0007name"');
   expect(line).toContain(
