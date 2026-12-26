@@ -1039,7 +1039,7 @@ A step that waits during `apply` (for a queue to empty, or a pull request's chec
 
 The registered steps run in this order:
 `prerequisites` checks the system (macOS, or Linux whose systemd user manager answers), Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
-`runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
+`runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), records `runtime` in `installation-settings.json` in the installation home, and, when Paseo runs the sessions, warns which of the operator's own MCP servers they would load ("Paseo and the operator's MCP servers" below);
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
 `installation` makes the installation with `install.sh` once the project file is on the default branch;
@@ -1134,6 +1134,31 @@ Routing skips an entry the runtime cannot start.
 When the recycle job (or the review runner) first routes a role in a pass, it reads the runtime's providers (`providers()`; Paseo's `provider ls`) and keeps the reading in `runtime-providers.json` in the installation home (`runtime-providers.ts`).
 An entry whose provider the runtime lists as unavailable, or does not list, is a hard rule for the router, with the reason (for example `the paseo runtime cannot start claude: Paseo reports it unavailable`) in the route line, the `route:` event, `crewmill capacity` and the status report's capacity section.
 A reading that cannot be taken stands in from the kept one for 30 minutes, and then, or with an empty one, nothing is skipped: the start itself still fails if the runtime refuses it.
+
+### Paseo and the operator's MCP servers
+
+A session Paseo starts runs its provider CLI with the operator's own configuration, so it loads every MCP server that configuration names, with the operator's credentials: every builder and reviewer can act on the operator's other accounts and spend their quotas.
+The standalone runtime does not: a Claude Code turn runs with `--strict-mcp-config` and a Codex turn with `--ignore-user-config`, so a turn gets only its role's servers.
+When Paseo runs the sessions (`runtime` is `paseo`, or not recorded while Paseo is usable), the `runtime` step's verify, and so `crewmill doctor`, prints one `warning:` line for each provider Paseo lists as available whose sessions would load such servers, naming each server by its source; it does not fail the step (`setup/user-mcp-servers.ts`).
+It reads server names only, never a server's command, arguments, headers, environment or tokens, and a file it cannot read or parse is reported as unknown, not as one that names no server.
+
+| Provider    | What it reads                                                                                                                                                                                                                                                                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code | `mcpServers` in `~/.claude.json` (user scope); the servers of each plugin `enabledPlugins` in `~/.claude/settings.json` turns on, at its user-scope `installPath` in `~/.claude/plugins/installed_plugins.json`; and those of the plugins synced to the signed-in account (`~/.claude/plugins/synced/<organization>_<account>/`). `CLAUDE_CONFIG_DIR` moves all of them. |
+| Codex       | `mcp_servers` in `$CODEX_HOME/config.toml` (default `~/.codex`), less those with `enabled = false`, and the servers of each `[plugins."<name>@<marketplace>"]` not set `enabled = false`, from every cached version under `$CODEX_HOME/plugins/cache/<marketplace>/<name>/`.                                                                                             |
+
+- A plugin's servers are its `.mcp.json` (a `mcpServers` object, or the servers themselves) and what its manifest (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) names under `mcpServers`: an object, a path to such a file, or a list of either.
+- An enabled plugin whose files are not installed where the configuration says is reported as unknown, since its servers cannot be read.
+- The CLI's configuration is found as Paseo's own settings for the provider set it (the `HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in `agents.providers.<provider>.env` of `config.json` in the daemon's home, which `paseo status --json` names), else as the doctor's own environment does.
+  The daemon's environment may differ from the doctor's, so a variable set only in the doctor's shell may not reach Paseo's sessions.
+- Claude Code also loads the claude.ai connectors of the signed-in account, which no local file lists, and the doctor reads no Antigravity or other provider here: the `agy` line above it reports Antigravity's own servers.
+
+To run without them, use one of these:
+
+- Run on the standalone runtime (answer `standalone` to the `runtime` step, or record it in `installation-settings.json`).
+- Remove the servers from the operator's configuration (`claude mcp remove --scope user <name>`, `claude plugin disable <plugin>`, `codex mcp remove <name>`, or `enabled = false` in `config.toml`).
+- Give the Paseo provider an environment that points its CLI at a configuration folder with no user servers, signed in on its own: `CLAUDE_CONFIG_DIR` for Claude Code or `CODEX_HOME` for Codex in `agents.providers.<provider>.env` of Paseo's `config.json`; the doctor then reads that folder.
+  Paseo's settings schema takes an `env` for a provider entry, but this was not rehearsed on a running daemon, so check the warning is gone and a session's own server list after the change.
 
 ### The standalone runtime (`runtime/standalone/`)
 
