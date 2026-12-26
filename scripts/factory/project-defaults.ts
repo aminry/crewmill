@@ -543,6 +543,9 @@ export function withProjectDefaults(file: ProjectFileInput): ProjectFile {
     },
     task: {
       startsPerTick: builderSeats.length,
+      maxCpuLoadPct: 150,
+      maxMemoryUsedPct: 99,
+      minFreeDiskPct: 5,
       maxBuilderSessions: builderSeats.length,
       desk: 'lead',
       costSamples: 5,

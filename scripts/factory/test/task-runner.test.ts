@@ -1,3 +1,4 @@
+import { hostReadings } from '../host-readings.ts';
 // The task runner (Shop issue 3501): each builder slot runs at most one
 // session, which works one task. The recycle job starts a fresh session for an
 // empty slot beside a ready issue, and archives a slot's session once its task
@@ -832,6 +833,24 @@ describe('starts follow project account capacity', () => {
         );
     },
   );
+
+  test('host pressure admits one builder and falling load restores the configured ceiling', () => {
+    const load = vi.mocked(hostReadings);
+    load.mockReturnValue({ cpu: 200, memory: 50, free: 50 });
+    const run = () => {
+      const t = setup({ events: backlog, maxBuilderSessions: 3 });
+      t.deps.routes = ROUTES;
+      weeklyBudget(t.home, 43.2, 43.2);
+      recycle(t.deps, t.state);
+      return t;
+    };
+    const held = run();
+    expect(runs(held.calls)).toHaveLength(1);
+    expect(text(held.out)).toContain('CPU load');
+    load.mockReturnValue({ cpu: 0, memory: 50, free: 50 });
+    expect(runs(run().calls)).toHaveLength(3);
+    load.mockReset();
+  });
 
   test('live builders launched on the preceding tick debit their account so the next tick balances onto another account', () => {
     reserveGemini();

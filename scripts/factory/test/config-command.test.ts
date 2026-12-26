@@ -259,6 +259,9 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   );
   const patch = {
     addBuilderSeats: extraSeats,
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: before.maxBuilderSessions + 2,
     startsPerTick: 2,
     waveOrder: ['maintenance', 'launch'],
@@ -274,6 +277,9 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const after = JSON.parse(f.run(['config', 'show']).stdout);
   expect(after.builderSeats).toEqual([...before.builderSeats, ...extraSeats]);
   expect(after).toMatchObject({
+    maxCpuLoadPct: 100000,
+    maxMemoryUsedPct: 100,
+    minFreeDiskPct: 100,
     maxBuilderSessions: patch.maxBuilderSessions,
     startsPerTick: patch.startsPerTick,
     waveOrder: patch.waveOrder,
@@ -286,6 +292,7 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   expect(status.stdout).toContain(
     `Builder sessions: at most ${patch.maxBuilderSessions}`,
   );
+  expect(status.stdout).toContain('Additional builder starts wait: free disk');
   expect(status.stdout).toContain('builder-c, builder-d');
   expect(status.stdout).toContain('Rehearse builder capacity');
 

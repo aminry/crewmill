@@ -26,6 +26,9 @@ import type {
 } from './project-types.ts';
 
 const taskKeys = [
+  'maxCpuLoadPct',
+  'maxMemoryUsedPct',
+  'minFreeDiskPct',
   'maxBuilderSessions',
   'maxSecondSessions',
   'startsPerTick',

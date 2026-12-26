@@ -29,6 +29,7 @@ import {
   type InstallationCounts,
   type ProjectCaps,
 } from './session-caps.ts';
+import { hostHold } from './host-pressure.ts';
 import { freshStartHolds } from './task-runner.ts';
 
 /** The caps a builder start counts against. */
@@ -145,7 +146,8 @@ export function roomRefusal(
       ? `${count} builder sessions run, this project's cap is ${project} builder sessions (the installation registry's: crewmill project cap)`
       : `${taken} builder sessions run, the builder limit is ${maxBuilders} (maxBuilderSessions)`;
   }
-  if (!caps.installation) return null;
+  const pressure = count ? hostHold() : null;
+  if (pressure || !caps.installation) return pressure;
   const used = usage();
   const ownBuilders = Math.max(count, used.ownBuilders);
   const others = used.siblingBuilders + used.siblingReviews;
