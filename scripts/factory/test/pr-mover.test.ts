@@ -1097,7 +1097,7 @@ describe('build step 3: a fix goes to a seat with a deadline', () => {
     expect(t.pass()).toEqual([line, unrouted('no-room')]);
     expect(t.out).toContainEqual(
       expect.stringMatching(
-        /^pr-mover: no idle builder seat can be started for the g5 fix .*: 1 builder sessions run, the cap is 1$/,
+        /^pr-mover: no idle builder seat can be started for the g5 fix .*: 1 builder sessions run, the builder limit is 1 \(maxBuilderSessions\)$/,
       ),
     );
     // Still full: tried again on every pass, with no second lead line.
@@ -2940,12 +2940,12 @@ if (args[0] === 'ls') {
     [
       "the project's cap",
       { env: { FACTORY_PROJECT_MAX_SESSIONS: '1' } },
-      "1 builder sessions run, the cap is 1 (this project's)",
+      "1 builder sessions run, this project's cap is 1 builder sessions (the installation registry's: crewmill project cap)",
     ],
     [
       "the installation's cap with its review reserve",
       { env: { FACTORY_INSTALLATION_MAX_SESSIONS: '2' } },
-      "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2",
+      "1 sessions run in all projects (1 builder, 0 review, reserving 1 for reviews), the installation's cap is 2 builder and review sessions (crewmill project cap)",
     ],
     [
       'fresh starts paused',

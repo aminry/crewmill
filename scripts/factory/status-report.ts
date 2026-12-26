@@ -75,7 +75,8 @@ export function reportStatus(
   return statusLines({
     state,
     now,
-    projectCap: projectCapsOf(process.env).project,
+    sessionCaps: projectCapsOf(process.env),
+    projectId: process.env.FACTORY_PROJECT_ID,
     collectSchedule: readCollectSchedule(paths.root),
     watch: stateWatchLines(paths, state, now),
     capacity: capacityLines(
