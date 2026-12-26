@@ -41,6 +41,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
+import { routingFacts, routingSession } from './routing-stats.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import {
   endedWhileOpen,
@@ -4751,6 +4752,23 @@ function saveFinishedTask(
   const bundled =
     issue !== null && state.subjects[`issue:${issue}`]?.fields.bundle === true;
   book.finished[id] = {
+    routing: {
+      ...routingSession(
+        provider ? accountOf(provider, model) : null,
+        inspected.Thinking,
+        inspected.CreatedAt,
+        now.getTime(),
+      ),
+      ...routingFacts(
+        deps.paths,
+        state,
+        issue,
+        id,
+        slot,
+        created,
+        now.getTime(),
+      ),
+    },
     slot,
     issue,
     ...(bundled

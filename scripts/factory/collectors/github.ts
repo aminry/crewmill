@@ -113,6 +113,7 @@ const REPO = PRODUCT.repo;
 // Read paths only for an overdue head whose labels do not already name G6.
 const MAX_FILE_PAGES = 30; // GitHub returns at most 3,000 changed files.
 interface ReviewPaths {
+  routingPaths?: string[];
   guarded: boolean | null;
   gates?: ReviewGate[] | null;
   incomplete?: true;
@@ -165,6 +166,15 @@ function observedReviewFields(
   };
 }
 
+export function collectRoutingPaths(paths: Set<string>, names: string[]) {
+  for (const name of names) {
+    if (paths.size >= 100) break;
+    const part = name.split('/')[0];
+    if (part && part.length <= 120 && !textProblem('fields.routingPaths', part))
+      paths.add(part);
+  }
+}
+
 function reviewPaths(
   run: Runner,
   number: number,
@@ -178,6 +188,7 @@ function reviewPaths(
   let guarded = false;
   let hookFailed = false;
   let fileCount = 0;
+  const routingPaths = new Set<string>();
   let changes: number | null = 0;
   const seenGates = new Set<ReviewGate>();
   const useFloor = useGuardedFloor(policy);
@@ -195,10 +206,12 @@ function reviewPaths(
       const names = files.flatMap(({ filename, previous_filename }) =>
         previous_filename ? [filename, previous_filename] : [filename],
       );
+      collectRoutingPaths(routingPaths, names);
       fileCount += files.length;
       if (policy.hasExplicitPolicy) {
         if (!measure && fileCount >= REVIEW_GATE_FILE_LIMIT)
           return {
+            routingPaths: [...routingPaths].sort(),
             guarded: maxGates.includes('g6'),
             gates: maxGates,
             gateFileLimit: true,
@@ -256,6 +269,7 @@ function reviewPaths(
         if (!measure && hitMax) {
           const gates = GATE_ORDER.filter((gate) => seenGates.has(gate));
           return {
+            routingPaths: [...routingPaths].sort(),
             guarded: gates.includes('g6'),
             gates,
             ...(hookFailed ? { hookFailed: true } : {}),
@@ -284,6 +298,7 @@ function reviewPaths(
           return {
             guarded: gates.includes('g6'),
             gates,
+            routingPaths: [...routingPaths].sort(),
             ...(measure ? { changes } : {}),
             ...(fileCount >= REVIEW_GATE_FILE_LIMIT
               ? { gateFileLimit: true }
@@ -293,6 +308,7 @@ function reviewPaths(
         }
         return {
           guarded,
+          routingPaths: [...routingPaths].sort(),
           ...(measure ? { changes } : {}),
           ...(fileCount >= REVIEW_GATE_FILE_LIMIT
             ? { gateFileLimit: true }
@@ -305,6 +321,7 @@ function reviewPaths(
   }
   if (policy.hasExplicitPolicy)
     return {
+      routingPaths: [...routingPaths].sort(),
       guarded: guarded || null,
       gates: null,
       incomplete: true,
@@ -312,6 +329,7 @@ function reviewPaths(
       ...(fileCount >= REVIEW_GATE_FILE_LIMIT ? { gateFileLimit: true } : {}),
     };
   return {
+    routingPaths: [...routingPaths].sort(),
     guarded: guarded || null,
     ...(measure ? { changes: null } : {}),
     ...(fileCount >= REVIEW_GATE_FILE_LIMIT ? { gateFileLimit: true } : {}),
@@ -486,7 +504,7 @@ interface Cache {
 const REFS_RULE = 5;
 /** Bump when `trainCiOf` changes: cached trains' checks are read again once. */
 const CI_RULE = 3;
-const REVIEW_PATHS_RULE = 3;
+const REVIEW_PATHS_RULE = 4;
 /** Answers about cancelled jobs that are kept. */
 const LIMITS_KEPT = 500;
 
@@ -1574,6 +1592,7 @@ function collectGithub(
                   : context.now.toISOString(),
             }
           : {}),
+        routingPaths: observed.reviewPaths?.routingPaths ?? null,
         reviewGuarded: reviewFields.reviewGuarded,
         reviewGates: reviewFields.reviewGates,
         bundle_pr_problem: bundleProblem,
