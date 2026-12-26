@@ -103,18 +103,25 @@ export interface Skipped {
 /**
  * The check for pull request `number` at the head GitHub gives now. Throws
  * Unreadable when GitHub does not answer a read, so that no check is published
- * from a partial reading.
+ * from a partial reading. With `expected`, the head of the event that started
+ * the run (a workflow_run of Public text), it judges nothing unless that is
+ * still the pull request's head: a later push has its own run.
  */
 export function reviewGatesCheck(
   project: Project,
   number: number,
   { api, cleanMerge, closingIssues, queue }: CheckDeps,
+  expected?: string,
 ): GateCheck | Skipped {
   // A fork's body is read without its owner-marker lines, and marked if it had any.
   const pull = asRead(project, api<Pull>(`pulls/${number}`));
   const head = String(pull.head?.sha ?? '');
   if (pull.number !== number || !SHA.test(head))
     throw new Unreadable(`pulls/${number}: no head`);
+  if (expected !== undefined && expected !== head)
+    return {
+      skip: `#${number} is at ${short(head)}, not the run's ${short(expected)}`,
+    };
   // The queue's drafts carry no verdicts, and Mergify reads no gate check there.
   const engine = project.landingQueue;
   const prefix =
@@ -313,33 +320,47 @@ export function answerLine(
 }
 
 /**
- * `review-gates-check.ts <pr>` in the review-gates workflow: prints the check
- * as one JSON line, or exits 1 with why it could not judge.
+ * `review-gates-check.ts <pr> [<head>]` in the review-gates workflow: prints
+ * the check as one JSON line, or exits 1 with why it could not judge. `<head>`
+ * is the head of the event that started the run, which must still be the pull
+ * request's.
  */
 function main(args: string[], env: NodeJS.ProcessEnv) {
   const number = Number(args[0]);
-  if (args.length !== 1 || !/^[1-9]\d{0,8}$/.test(args[0] ?? ''))
-    throw new Error('usage: review-gates-check.ts <pull request number>');
+  if (
+    args.length < 1 ||
+    args.length > 2 ||
+    !/^[1-9]\d{0,8}$/.test(args[0] ?? '') ||
+    (args.length === 2 && !SHA.test(args[1] ?? ''))
+  )
+    throw new Error(
+      'usage: review-gates-check.ts <pull request number> [<head commit>]',
+    );
   const repo = String(env.GITHUB_REPOSITORY ?? FACTORY.repo);
   if (repo.toLowerCase() !== FACTORY.repo.toLowerCase())
     throw new Error(`${repo} is not ${FACTORY.repo}`);
   const scratch = env.FACTORY_SCRATCH || defaultScratchRoot();
-  const check = reviewGatesCheck(FACTORY, number, {
-    api: ghApi(realRunner, FACTORY.repo),
-    closingIssues: (pr, head) =>
-      readClosingIssues(realRunner, FACTORY.repo, pr, head),
-    queue: queueSwitches(FACTORY, env),
-    cleanMerge: (approved, head, base, earlierBase) =>
-      cleanMergeRefusal(
-        realRunner,
-        FACTORY.repo,
-        approved,
-        head,
-        base,
-        earlierBase,
-        scratch,
-      ),
-  });
+  const check = reviewGatesCheck(
+    FACTORY,
+    number,
+    {
+      api: ghApi(realRunner, FACTORY.repo),
+      closingIssues: (pr, head) =>
+        readClosingIssues(realRunner, FACTORY.repo, pr, head),
+      queue: queueSwitches(FACTORY, env),
+      cleanMerge: (approved, head, base, earlierBase) =>
+        cleanMergeRefusal(
+          realRunner,
+          FACTORY.repo,
+          approved,
+          head,
+          base,
+          earlierBase,
+          scratch,
+        ),
+    },
+    args[1],
+  );
   const app = String(
     execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
       cwd: FACTORY_ROOT,

@@ -162,6 +162,19 @@ describe('reviewGatesCheck', () => {
     });
   });
 
+  test("judges only while the event's head is still the pull request's head", () => {
+    const world = {
+      comments: by(g5(NUMBER, HEAD), g6(HEAD)),
+      compares: { [HEAD]: ahead([file(BOTH)]) },
+    };
+    expect(reviewGatesCheck(FACTORY, NUMBER, deps(world).deps, OLD)).toEqual({
+      skip: `#${NUMBER} is at aaaaaaaa, not the run's bbbbbbbb`,
+    });
+    expect(
+      judged(reviewGatesCheck(FACTORY, NUMBER, deps(world).deps, HEAD)),
+    ).toMatchObject({ head: HEAD, conclusion: 'success' });
+  });
+
   test('fails a head a needed gate has not approved, naming it', () => {
     const result = check({
       comments: by(g5(NUMBER, HEAD)),
