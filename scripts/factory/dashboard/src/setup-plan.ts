@@ -47,6 +47,8 @@ export interface PlanApproval {
   reason: string;
   digest: string | null;
   required: boolean;
+  /** Why only the owner's passkey or their own shell applies the plan, or null. */
+  passkey: string | null;
 }
 
 export interface PlanStep {

@@ -22,18 +22,22 @@ const SEAT = {
   PASEO_AGENT_CWD: '/seat/checkout',
   PASEO_WORKSPACE_ID: 'seat-workspace',
   PASEO_HOME: '/seat/paseo',
+  // What the standalone runtime's supervisor gives a session it starts.
+  CREWMILL_SESSION_ID: 'ses-0123456789ab',
+  CREWMILL_RUNTIME: 'standalone',
 };
 
 const PROBE = 'the test starts without any setting of the session that ran it';
 
 describe('a test run started from a factory seat', () => {
-  test("drops every factory and Paseo setting but the run's own", () => {
+  test("drops every factory, Paseo and standalone runtime setting but the run's own", () => {
     const env: NodeJS.ProcessEnv = {
       ...SEAT,
       // One the factory does not know yet goes too.
       FACTORY_SOMETHING_NEW: '1',
       FACTORY_PRODUCT_DIR: '/run/example-project',
       FACTORY_CONTRACT: '1',
+      CREWMILL_CLI_CONTRACT: 'claude',
       PATH: '/usr/bin',
       HOME: '/run/home',
       TMPDIR: '/run/tmp',
@@ -45,6 +49,7 @@ describe('a test run started from a factory seat', () => {
     expect(env).toEqual({
       FACTORY_PRODUCT_DIR: '/run/example-project',
       FACTORY_CONTRACT: '1',
+      CREWMILL_CLI_CONTRACT: 'claude',
       PATH: '/usr/bin',
       HOME: '/run/home',
       TMPDIR: '/run/tmp',
@@ -59,8 +64,11 @@ describe('a test run started from a factory seat', () => {
   test(PROBE, () => {
     const left = Object.keys(process.env).filter(
       (key) =>
-        (key.startsWith('FACTORY_') || key.startsWith('PASEO_')) &&
-        key !== 'FACTORY_CONTRACT',
+        ['FACTORY_', 'PASEO_', 'CREWMILL_'].some((prefix) =>
+          key.startsWith(prefix),
+        ) &&
+        key !== 'FACTORY_CONTRACT' &&
+        key !== 'CREWMILL_CLI_CONTRACT',
     );
     expect(left.sort()).toEqual(['FACTORY_PRODUCT_DIR']);
   });
