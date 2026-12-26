@@ -74,6 +74,7 @@ It has seats `platform-a` and `platform-b` (rows `Platform A` and `Platform B`, 
 | `ops` | See below. |
 | `queueGate` | `waitLimitMinutes` 15 and `maxCapacityWaitMinutes` 120 ([Landing](../concepts/landing.md#the-queue-gate)). |
 | `mainSafety` | `dueMinutes` 30, `dueLandings` 5 and `revert` on, over the factory's own suite roots ([main safety net](../../scripts/factory/README.md)). |
+| `sessions` | `retentionDays` 30: the days an archived session is kept before the opt-in session retention pass may delete it ([Session retention](../../scripts/factory/README.md#session-retention)). |
 | `notices` | Every lead-notice reduction on: `releaseRunnerWaitMin` 30, `collectorStaleRestartHoldMin` 15, `taskDigestMinutes` 60, `reviewQueuedMin` 60 and `runnerPoolWaitMin` 30, with no per-label limits. |
 | `resetRecipes` | None: no staging reset. |
 | `mainHealth` | None: a red main stops no task starts. |

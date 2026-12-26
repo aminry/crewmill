@@ -96,6 +96,7 @@ crewmill roster [--write]         show the private roster and stop intent; --wri
 crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 crewmill seat <action>           maintain private seat assignments, intent and migration
 crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
 crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 crewmill slots                    show the live shared heavy slots
 crewmill snapshot
@@ -2169,6 +2170,27 @@ Any change to the changes after the release makes it lapse, and the worktree sta
 Nothing removes `kept-changes/`: what is in it is the owner's to keep or delete.
 A read of the changes uses a private `.workspace-sweep-read-*` folder in the installation home, removed after the read; a later pass removes one a stopped pass left behind once it is an hour old.
 Ignored files go with a removed worktree, as with every `git worktree remove`.
+
+### Session retention
+
+The runtime keeps every session it ever ran, archived ones included, and the readers that list archived sessions (this sweep, the standalone cost snapshot, owner checks of an archived owner) read that whole history each time.
+After the sweep, each tick of the same job runs `crewmill session-retention` (`session-retention.ts`), once for each enabled project of an installation with several (`workspace-sweep/session-retention.sh`), which hard-deletes that project's old archived sessions, so that history stops growing without bound.
+It is off by default: it deletes nothing unless the job's `FACTORY_SESSION_RETENTION` is `dry` or `on`, which `FACTORY_SESSION_RETENTION=dry workspace-sweep/install.sh on` sets, and `session-retention.off` in the factory home stops it.
+A session is due when it carries the project's team label, is archived and `closed` with no background work, and its archive, creation and last activity are all older than `sessions.retentionDays` (30 days by default, at least 14, set in `.factory/project.yml` or with `crewmill config apply`).
+A session is never due while a roster seat, an open workspace, a row of the live review table (`review-sessions.json`), a seat hand-off (`seat-handoff.json`) or an unfinished subject of the factory state still names it, in this project's home or in that of any other project of the installation: an open pull request's owner marker, an open issue's claim, an open ask.
+A claim names its session by the first 8 characters of its ID, so any such prefix keeps every session whose ID starts with it.
+The collector folds in no factory pull request, so an open factory pull request keeps its owner only through the home of the factory repository's own project, when that project is registered in the same installation; on an installation without it, an open factory pull request's owner marker keeps nothing (issue 291).
+Any of these files, the roster or the runtime's session and workspace lists that cannot be read stops the pass before it deletes anything.
+`dry` logs how many sessions are due and kept, and each session the next pass would delete.
+`on` deletes at most 50 a pass, oldest first: it inspects each one again and keeps it if it is no longer archived or it runs, then deletes it with `paseo delete <id>` (the whole ID, never a prefix) or, on the standalone runtime, by removing its record, inbox, turns and log, which that runtime refuses for a session that is not archived.
+`on` runs only from its job, the owner's shell or the current lead's session, outside any other session, while `dry`, which only reads, runs from anywhere.
+A delete that fails ends the pass there and fails the tick, and the next tick tries again.
+A pass holds `session-retention.lock` in the factory home and logs to `workspace-sweep.log`, and it tells nobody.
+
+What a deletion loses is the runtime's own record of the session: its transcript (Paseo's timeline, or the standalone runtime's turns and log), its labels and its times.
+The factory's own records keep their own copies: the cost snapshots (`cost-snapshots.jsonl`) hold each session's cost, role and tokens as they were read while it ran, the review archive holds its review rows with their costs, and the event log holds its events.
+A provider's own transcript outside the runtime (Claude Code's under `~/.claude/projects`, Codex's rollouts) stays.
+Past the retention, a cost report finds a deleted session's role in the snapshots rather than in the runtime's record, which the 7-day week report never needs, since the retention is at least 14 days.
 
 ## Program folder backup
 

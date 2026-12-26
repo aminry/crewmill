@@ -47,6 +47,8 @@ Set an individual `queueGate` field to `null` to restore its default, or set `"q
 The patch also accepts `"mainSafety": { "dueMinutes": 30, "dueLandings": 5, "revert": true }` to override the post-merge main safety-net cadence and automatic revert switch for the selected project.
 Set an individual `mainSafety` field to `null` to restore its default, or set `"mainSafety": null` to restore all main safety-net defaults.
 A project can also supply defaults under `mainSafety` in `.factory/project.yml`.
+The patch also accepts `"sessions": { "retentionDays": 60 }`, the days an archived session of the project's team is kept before the opt-in session retention pass may delete it (an integer from 14 to 3650, default 30; see [Session retention](../../scripts/factory/README.md#session-retention)).
+Set `"sessions": null` to restore the default, which a project can also supply under `sessions` in `.factory/project.yml`.
 The patch also accepts `"reviewSessions"` to override the per-role review session limit (default 6 per role), with `"maxPerRole"` for the shared limit and optional `"g5"` and `"g6"` overrides (each an integer from 1 to 99, for example `{"reviewSessions":{"g5":10,"g6":8}}`).
 A per-role limit (`g5` or `g6`) takes precedence over `maxPerRole`, whether it comes from `.factory/project.yml` or `crewmill config apply`.
 Set an individual `reviewSessions` field to `null` to restore its default, or set `"reviewSessions": null` to restore all review session defaults.
