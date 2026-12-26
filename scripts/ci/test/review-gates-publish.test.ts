@@ -26,6 +26,7 @@ const answer = (over: Record<string, unknown> = {}) =>
     title: 'G5 and G6 approve aaaaaaaa',
     summary: 'G5 approved aaaaaaaa.\nG6 approved aaaaaaaa.',
     judged: MAIN,
+    attempt: '1',
     ...over,
   });
 
@@ -37,6 +38,7 @@ const input = (over: Partial<PublishInput> = {}): PublishInput => ({
   name: 'Review gates',
   appId: '12345',
   key: privateKey,
+  attempt: '1',
   token: 'workflow-token',
   api: 'https://api.example',
   ...over,
@@ -101,6 +103,8 @@ describe('parseJudged', () => {
     ['a two-line title', answer({ title: 'a\nb' }), 'title'],
     ['an empty title', answer({ title: '' }), 'title'],
     ['a long summary', answer({ summary: 'x'.repeat(4001) }), 'summary'],
+    ['no run attempt', answer({ attempt: undefined }), 'the fields'],
+    ['a run attempt that is no number', answer({ attempt: '' }), 'attempt'],
   ])('refuses %s', (_name, text, reason) => {
     expect(parseJudged(text)).toContain(reason);
   });
@@ -189,6 +193,13 @@ describe('publish', () => {
     ['a malformed app ID', { appId: '0' }, 'app ID'],
     ['a strange check name', { name: 'a\nb' }, 'plain name'],
     ['a missing key', { key: '' }, 'no private key'],
+    // A re-run of the publishing job alone keeps the judge's old outputs.
+    [
+      'an answer judged in an earlier attempt of the run',
+      { attempt: '2' },
+      'judged in attempt 1 of the run, but this is attempt 2: not published',
+    ],
+    ['no attempt of its own', { attempt: '' }, 'but this is attempt ?'],
   ])('refuses %s before any request', async (_name, over, reason) => {
     const { fetch, calls } = github();
     await expect(publish(input(over), fetch)).rejects.toThrow(reason);

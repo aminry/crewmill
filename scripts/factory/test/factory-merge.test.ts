@@ -5320,6 +5320,49 @@ describe('the merge queue (issue 352)', () => {
       expect(posted()).toEqual(['@mergifyio queue']);
     });
 
+    test('a refused head whose check still passed asks the publisher again, once per head every 15 minutes', () => {
+      const pull = ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      // The withdrawal's run published nothing, so the success stands.
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `g6-changes ${HEAD}`,
+      });
+      const { lines } = gatePass();
+      expect(posted()).toEqual([]);
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      expect(lines.join('\n')).toContain(
+        `#80: Review gates passed on ${HEAD.slice(0, 8)}, which is refused: asked review-gates.yml to judge it again`,
+      );
+      pull.updated_at = later(5);
+      gatePass(later(6));
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      pull.updated_at = later(15);
+      gatePass(later(16));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      // Once the publisher's run says failure, nothing more is asked.
+      world.runs[HEAD]!.push(gateRun(HEAD, 'failure', 8));
+      pull.updated_at = later(31);
+      gatePass(later(32));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
+      expect(posted()).toEqual([]);
+    });
+
+    test('a pending fold-in with a passing check asks the publisher again', () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      world.comments[80]!.push({
+        user: { login: REVIEWER },
+        body: `${g6(HEAD)}\n\n**APPROVE**\n\n## Findings\n\n1. [new] [fold-in] scripts/factory/x.ts:12 rename the helper\n`,
+      });
+      const { lines } = gatePass();
+      expect(lines.join('\n')).toContain(
+        `#80 at ${HEAD.slice(0, 8)}: not merged, approved, fold-ins pending: 1 from G6`,
+      );
+      expect(posted()).toEqual([]);
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+    });
+
     test('a check of the same name from GitHub Actions or another app does not count', () => {
       ready(80);
       world.runs[HEAD]!.push(
@@ -5356,7 +5399,7 @@ describe('the merge queue (issue 352)', () => {
       expect(posted()).toEqual(['@mergifyio queue']);
     });
 
-    test.each([
+    test.each<[string, () => void, string]>([
       [
         'branches beyond the base',
         () => {
@@ -5427,6 +5470,20 @@ describe('the merge queue (issue 352)', () => {
         },
         'no active ruleset on',
       ],
+      ...['~DEFAULT_BRANCH', '~ALL', `refs/heads/${FACTORY.base}`].map(
+        (excluded) =>
+          [
+            `the base excluded as ${excluded}`,
+            () => {
+              (
+                world.rulesetDetails![1] as {
+                  conditions: { ref_name: { exclude?: string[] } };
+                }
+              ).conditions.ref_name.exclude = [excluded];
+            },
+            'no active ruleset on',
+          ] as [string, () => void, string],
+      ),
       [
         "the ruleset's pull-request rule dropped",
         () => {

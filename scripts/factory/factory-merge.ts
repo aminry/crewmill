@@ -2613,6 +2613,34 @@ export function factoryMerge(deps: MergeDeps): {
     }
   }
 
+  /**
+   * A head the job refuses on its gates, fold-ins or fork rules whose app
+   * check still passed: the run that should have turned it red published
+   * nothing (its judge failed, main moved before it published, or a review
+   * policy change needs a gate the check never judged). The publisher is asked
+   * again for it, at most every 15 minutes a head. A frozen or switched-off
+   * queue is the refresh's above.
+   */
+  const staleGate = (number: number, head: string) => {
+    if (!gate || !queueOn || frozen || gateGuard || !merges) return;
+    try {
+      if (gateRunProblem(gate, gateRun(head), head) !== null) return;
+    } catch (error) {
+      failed = true;
+      say(
+        `#${number}: could not read ${gate.name} (${(error as Error).message}), will retry`,
+      );
+      return;
+    }
+    if (
+      gateDispatchDue(gateDispatches[number], head, now) &&
+      dispatchGate(number, head)
+    )
+      say(
+        `#${number}: ${gate.name} passed on ${short(head)}, which is refused: asked ${gate.workflow} to judge it again`,
+      );
+  };
+
   let judged = 0;
   for (const pull of pulls) {
     const number = Number(pull.number);
@@ -2854,6 +2882,7 @@ export function factoryMerge(deps: MergeDeps): {
         };
         if (inQueue) unadmit(pull, number, head, at, verdict);
         else tell(number, `${at}: not merged, ${verdict}`);
+        staleGate(number, head);
         continue;
       }
       if (!inQueue) {
@@ -2887,6 +2916,7 @@ export function factoryMerge(deps: MergeDeps): {
       if (closes) {
         if (inQueue) unadmit(pull, number, head, at, closes);
         else tell(number, `${at}: not merged, ${closes}`);
+        staleGate(number, head);
         continue;
       }
       const needs = (reviewer: Reviewer) =>
@@ -3018,6 +3048,7 @@ export function factoryMerge(deps: MergeDeps): {
             foldInNotice(number, head, foldIns),
             ownerOf(pull.body) ?? null,
           );
+        staleGate(number, head);
         continue;
       }
       const base = change.base_commit?.sha;
@@ -3054,6 +3085,7 @@ export function factoryMerge(deps: MergeDeps): {
         });
         continue;
       }
+      if (refused.length) staleGate(number, head);
       if (inQueue && refused.length) {
         unadmit(
           pull,

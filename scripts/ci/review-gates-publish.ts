@@ -4,7 +4,9 @@
 // tip and imports nothing but Node's own modules and the entry-point helper,
 // which imports only Node's own, so no dependency shares a
 // process with the key. It trusts the judging job's answer only after checking
-// its shape and that the commit which judged is still main's tip, then mints
+// its shape, that it was judged in this same attempt of the run (a re-run of
+// this job alone keeps the judging job's old outputs) and that the commit
+// which judged is still main's tip, then mints
 // an installation token scoped to this repository and checks write, creates
 // the `Review gates` check run on the judged head, and revokes the token.
 import { createSign } from 'node:crypto';
@@ -15,6 +17,7 @@ const SHA = /^[0-9a-f]{40}$/;
 const NUMBER = /^[1-9]\d{0,8}$/;
 const REPOSITORY = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const APP_ID = /^[1-9]\d{0,9}$/;
+const ATTEMPT = /^[1-9]\d{0,5}$/;
 /** GitHub caps a check run's title and summary well above these. */
 const TITLE_LIMIT = 200;
 const SUMMARY_LIMIT = 4000;
@@ -26,6 +29,8 @@ export interface Judged {
   title: string;
   summary: string;
   judged: string;
+  /** The run attempt that judged (GITHUB_RUN_ATTEMPT). */
+  attempt: string;
 }
 
 /** The judging job's answer, or why it is refused. */
@@ -40,9 +45,9 @@ export function parseJudged(text: string): Judged | string {
     return 'the answer is not an object';
   const answer = value as Record<string, unknown>;
   const keys = Object.keys(answer).sort().join(',');
-  if (keys !== 'conclusion,head,judged,summary,title')
+  if (keys !== 'attempt,conclusion,head,judged,summary,title')
     return `the answer has the fields ${keys}`;
-  const { head, conclusion, title, summary, judged } = answer;
+  const { head, conclusion, title, summary, judged, attempt } = answer;
   if (typeof head !== 'string' || !SHA.test(head))
     return 'the head is not a commit id';
   if (typeof judged !== 'string' || !SHA.test(judged))
@@ -58,7 +63,9 @@ export function parseJudged(text: string): Judged | string {
     return 'the title is not one bounded line';
   if (typeof summary !== 'string' || summary.length > SUMMARY_LIMIT)
     return 'the summary is not bounded text';
-  return { head, conclusion, title, summary, judged };
+  if (typeof attempt !== 'string' || !ATTEMPT.test(attempt))
+    return 'the run attempt is not a number';
+  return { head, conclusion, title, summary, judged, attempt };
 }
 
 const base64url = (data: string | Buffer) =>
@@ -91,6 +98,8 @@ export interface PublishInput {
   name: string;
   appId: string;
   key: string;
+  /** This job's run attempt (GITHUB_RUN_ATTEMPT), which must be the judge's. */
+  attempt: string;
   /** The workflow's own token, which reads contents only. */
   token: string;
   api: string;
@@ -112,6 +121,12 @@ export async function publish(
   if (!/^[A-Za-z][A-Za-z0-9 ._-]{0,99}$/.test(input.name))
     throw new Error('the check name is not a plain name');
   if (!input.key.includes('PRIVATE KEY')) throw new Error('no private key');
+  // A re-run of this job alone, up to 30 days later and still at main, would
+  // publish an old judgement of pull request state that has changed since.
+  if (judged.attempt !== input.attempt)
+    throw new Error(
+      `judged in attempt ${judged.attempt} of the run, but this is attempt ${input.attempt || '?'}: not published`,
+    );
   const call = async (
     method: string,
     path: string,
@@ -208,6 +223,7 @@ if (isEntryPoint(import.meta.url)) {
       name: env.CHECK_NAME ?? '',
       appId: env.APP_ID ?? '',
       key: env.APP_KEY ?? '',
+      attempt: env.GITHUB_RUN_ATTEMPT ?? '',
       token: env.GITHUB_TOKEN ?? '',
       api: env.GITHUB_API_URL ?? 'https://api.github.com',
     },

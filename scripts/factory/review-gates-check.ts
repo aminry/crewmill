@@ -294,6 +294,25 @@ export function queueSwitches(
 }
 
 /**
+ * The answer the publishing job reads, as one JSON line: the check with the
+ * commit whose project file judged and the run attempt. Throws when the code
+ * that ran is not that commit, since the review-gates workflow checks out
+ * main's tip and its publishing job refuses any other commit; it also refuses
+ * an answer of another attempt of the run, so a re-run of it alone cannot
+ * publish this judgement again later.
+ */
+export function answerLine(
+  check: GateCheck | Skipped,
+  { app, judged, attempt }: { app: string; judged: string; attempt: string },
+): string {
+  if (app !== judged)
+    throw new Error(
+      `the code at ${short(app)} is not the project file's commit ${short(judged)}`,
+    );
+  return JSON.stringify({ ...check, judged, attempt });
+}
+
+/**
  * `review-gates-check.ts <pr>` in the review-gates workflow: prints the check
  * as one JSON line, or exits 1 with why it could not judge.
  */
@@ -321,20 +340,19 @@ function main(args: string[], env: NodeJS.ProcessEnv) {
         scratch,
       ),
   });
-  // The commit whose code and project file judged: the review-gates workflow
-  // checks out main's tip and its publishing job refuses any other commit.
-  const judged = defaultBranch(PRODUCT_DIR).commit;
   const app = String(
     execFileSync('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
       cwd: FACTORY_ROOT,
       encoding: 'utf8',
     }),
   ).trim();
-  if (app !== judged)
-    throw new Error(
-      `the code at ${short(app)} is not the project file's commit ${short(judged)}`,
-    );
-  process.stdout.write(`${JSON.stringify({ ...check, judged })}\n`);
+  process.stdout.write(
+    `${answerLine(check, {
+      app,
+      judged: defaultBranch(PRODUCT_DIR).commit,
+      attempt: String(env.GITHUB_RUN_ATTEMPT ?? ''),
+    })}\n`,
+  );
 }
 
 if (isEntryPoint(import.meta.url)) {

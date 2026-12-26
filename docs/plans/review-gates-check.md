@@ -63,10 +63,12 @@ The workflow has `permissions: {}`, and each job asks only for what it needs.
    It outputs the head it judged, the `main` commit whose code judged, a conclusion (`success` or `failure`) and a bounded summary.
 2. `publish` needs `judge`, runs in the `review-gates` environment, and its token reads contents only.
    It runs no repository code but one dependency-free script, from a sparse checkout of `main`'s tip with `persist-credentials: false`.
-   It validates the outputs (a 40-hex head and commit, a known conclusion, bounded text), reads `main`'s tip again, and refuses to publish when the commit that judged is not that tip.
+   It validates the outputs (a 40-hex head and commit, a known conclusion, bounded text, the run attempt), reads `main`'s tip again, and refuses to publish when the commit that judged is not that tip.
+   It also refuses an answer judged in another attempt of the run: a re-run of `publish` alone keeps `judge`'s outputs from the earlier attempt, so without that it would publish an old judgement of pull-request state that has changed since.
    It then mints the installation token from the key with Node's own crypto (no third-party action holds the key) and creates the check run `Review gates` on the judged head.
 
-So a re-run of an earlier run judges with `main`'s current code and policy, and only its workflow file is the earlier one; a dispatch or a re-run can only make the check say again what `main`'s rules say now.
+So a re-run of a whole earlier run judges afresh with `main`'s current code and policy, and only its workflow file is the earlier one; a re-run of `publish` alone publishes nothing; a dispatch or a re-run can only make the check say again what `main`'s rules say now.
+A run that should turn a success into a failure but publishes nothing (`judge` fails, `main` moves before `publish`, or a policy change needs a gate the check never judged) leaves the success standing, so the merge job asks the publisher again for every head it refuses on gates, fold-ins or the fork rules whose check still passed, at most every 15 minutes a head.
 Keeping the key out of `judge` means no dependency, and nothing it leaves running on the runner, shares a job with the key.
 The check is exactly as trustworthy as the merge job's own run of the same code and dependencies: `publish` trusts `judge`'s conclusion, so code that runs in `judge` decides the check, and that code is `main`'s, landed through the gates.
 
@@ -157,3 +159,9 @@ Batching and parallel checks sized to CI capacity stay as they are: the conditio
 2. The environment refuses administrators' bypass, and the per-pass read checks it: "The identity", "Where it is required".
 3. (Optional, taken) The check fails while the queue is off, which removes the fresh-review residual: "What the check says", "Where it is required".
 4. (Optional, taken) How `judge` runs the clean-merge proof, and that it fails closed: "What it does not close"; the build proves it on a real carried approval.
+
+## Changes from round 3 (the build)
+
+1. `publish` refuses an answer judged in another attempt of the run, so a re-run of `publish` alone publishes nothing: "The publisher".
+2. The merge job asks the publisher again for a refused head whose check still passed: "The publisher".
+3. The guard skips a ruleset that excludes the base, so an excluded `main` is not counted as guarded.

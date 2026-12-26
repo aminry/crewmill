@@ -5,6 +5,7 @@ import type { ClosingIssue, Comparison, Pull } from '../factory-merge.ts';
 import { RELEASE_TEXT, releaseComment } from '../fold-in-hold.ts';
 import { FACTORY, type Project } from '../project.ts';
 import {
+  answerLine,
   type Api,
   type CheckDeps,
   type GateCheck,
@@ -14,6 +15,7 @@ import {
   type Skipped,
   Unreadable,
 } from '../review-gates-check.ts';
+import { parseJudged } from '../../ci/review-gates-publish.ts';
 import type { Runner } from '../runner.ts';
 
 // The review-gates check judges with the merge job's own judgeGates, so these
@@ -617,4 +619,29 @@ test('the real #71 carries both approvals to its merge of main', () => {
       queue: { on: true, frozen: false },
     }),
   ).toMatchObject({ head: real.head, conclusion: 'success' });
+});
+
+describe('the answer line', () => {
+  const answer: GateCheck = {
+    head: 'a'.repeat(40),
+    conclusion: 'success',
+    title: 'G6 approves aaaaaaaa',
+    summary: 'G6 approved aaaaaaaa.',
+  };
+  const tip = 'c'.repeat(40);
+
+  test("refuses to answer when the code that judged is not the project file's commit", () => {
+    expect(() =>
+      answerLine(answer, { app: 'd'.repeat(40), judged: tip, attempt: '1' }),
+    ).toThrow("the code at dddddddd is not the project file's commit cccccccc");
+  });
+
+  test('is the answer the publishing job takes, with the commit and the run attempt', () => {
+    const line = answerLine(answer, { app: tip, judged: tip, attempt: '3' });
+    expect(parseJudged(line)).toEqual({ ...answer, judged: tip, attempt: '3' });
+    // Run outside a workflow there is no attempt, which the publisher refuses.
+    expect(
+      parseJudged(answerLine(answer, { app: tip, judged: tip, attempt: '' })),
+    ).toBe('the run attempt is not a number');
+  });
 });

@@ -68,7 +68,9 @@ export function guardProblem(
     if (!Number.isSafeInteger(listed.id)) continue;
     const ruleset = api<{
       bypass_actors?: unknown[];
-      conditions?: { ref_name?: { include?: unknown[] } } | null;
+      conditions?: {
+        ref_name?: { include?: unknown[]; exclude?: unknown[] };
+      } | null;
       rules?: {
         type?: unknown;
         parameters?: {
@@ -79,13 +81,15 @@ export function guardProblem(
         };
       }[];
     }>(`rulesets/${String(listed.id)}`);
-    const include = ruleset.conditions?.ref_name?.include ?? [];
-    if (
-      !include.some((ref) =>
-        ['~DEFAULT_BRANCH', '~ALL', `refs/heads/${base}`].includes(String(ref)),
-      )
-    )
-      continue;
+    // A ruleset covers the base only when it includes it and excludes it by
+    // none of the same names.
+    const names = ['~DEFAULT_BRANCH', '~ALL', `refs/heads/${base}`];
+    const namesBase = (list: unknown) =>
+      (Array.isArray(list) ? list : []).some((ref) =>
+        names.includes(String(ref)),
+      );
+    const refs = ruleset.conditions?.ref_name;
+    if (!namesBase(refs?.include) || namesBase(refs?.exclude)) continue;
     const rules = Array.isArray(ruleset.rules) ? ruleset.rules : [];
     const guards =
       Array.isArray(ruleset.bypass_actors) &&
