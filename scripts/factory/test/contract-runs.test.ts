@@ -34,6 +34,7 @@ import {
   contractTick,
   PULL_HEADS_PER_PASS,
   pairRefs,
+  projectRerun,
   QUEUE_CHECKS_TIMEOUT_MS,
   QUEUE_NEXT_LOCK,
   QUEUE_TIMEOUT_MARGIN_MS,
@@ -149,6 +150,10 @@ interface World {
   /** `git cat-file commit` of a queue draft's commits, by SHA. */
   draftCommits?: Record<string, string>;
   projectUnreadable?: boolean;
+  /** The commit the project's default branch is at, PROJECT by default. */
+  projectAt?: string;
+  /** The commit a run's fetch of that branch gets, in place of `projectAt`. */
+  projectFetched?: string;
   baseUnlisted?: boolean;
   mergedHeadOf?: (ref: string) => string;
   /** A pull request's comments: G6's verdicts and the lead's fork releases. */
@@ -270,7 +275,9 @@ const run: Runner = (command, args, options) => {
     if (args.includes('ls-remote') && world.projectUnreadable)
       return { code: 128, stdout: '', stderr: 'unreachable' };
     if (args.includes('ls-remote'))
-      return ok(`ref: refs/heads/trunk\tHEAD\n${PROJECT}\tHEAD\n`);
+      return ok(
+        `ref: refs/heads/trunk\tHEAD\n${world.projectAt ?? PROJECT}\tHEAD\n`,
+      );
     if (
       args.includes('fetch') &&
       args.includes(`https://github.com/${REPO}.git`)
@@ -293,7 +300,7 @@ const run: Runner = (command, args, options) => {
         : ok(raw);
     }
     if (args.at(-1) === 'HEAD' && args.includes('rev-parse'))
-      return ok(`${PROJECT}\n`);
+      return ok(`${world.projectFetched ?? world.projectAt ?? PROJECT}\n`);
     return ok();
   }
   if (command === 'bash') return ok('Staged 2 contract files.');
@@ -2605,6 +2612,207 @@ describe('a pass', () => {
     expect(statuses().map((call) => call.args.join(' '))).toContain(
       `api -X POST repos/${REPO}/statuses/${HEAD} -f state=failure -f context=Contract: project 1 -f description=failed: Contract pair line`,
     );
+  });
+});
+
+describe("a failed suite and the project's default branch", () => {
+  const MOVED = sha('e');
+  const AGAIN = sha('9');
+  const result = (head: string, lane: Lane = 'pulls') =>
+    readContractState(root, lane).heads[head]!.results['Contract: project 1'];
+  const symrefReads = () =>
+    world.calls.filter(
+      (call) =>
+        call.command === 'git' &&
+        call.args.join(' ') === `ls-remote --symref -- ${targets[0]!.url} HEAD`,
+    );
+
+  test("runs a failed head again once the project's branch moves, and its status follows the new run", () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.baseUnlisted = true;
+    world.testCode = 1;
+    pass();
+    expect(result(HEAD)).toMatchObject({ state: 'failed', project: PROJECT });
+    // The project lands the change its contract test needed.
+    world.projectAt = MOVED;
+    world.testCode = 0;
+    world.calls = [];
+    const { lines } = pass();
+    expect(testRuns()).toHaveLength(1);
+    expect(lines).toContain(
+      `contract-runs: pr:7 at aaaaaaaa: Contract: project 1 runs again, it failed on the project's default branch at dddddddd, which is now at eeeeeeee`,
+    );
+    expect(statuses().map((call) => call.args.join(' '))).toEqual([
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=pending -f context=Contract: project 1 -f description=running`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
+    ]);
+    expect(result(HEAD)).toMatchObject({ state: 'passed', project: MOVED });
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    // The run's log names the project commit it ran on and why it ran again.
+    const log = readFileSync(
+      join(root, CONTRACT_RUNS_LOGS, result(HEAD)!.log!),
+      'utf8',
+    );
+    expect(log).toContain(
+      `runs again: it failed on the project's default branch at ${PROJECT}, which moved to ${MOVED}`,
+    );
+    expect(log).toContain(`project: trunk at ${MOVED}`);
+  });
+
+  test('does not run a failed head again while the branch has not moved, and reads the branch only for a failure it could rerun', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.baseUnlisted = true;
+    pass();
+    // A passed head never reads the branch.
+    world.calls = [];
+    pass();
+    expect(symrefReads()).toEqual([]);
+    world.pulls = [pull({ headRefOid: OLD_HEAD })];
+    world.mergedHead = OLD_HEAD;
+    world.testCode = 1;
+    pass();
+    expect(testRuns()).toHaveLength(1);
+    world.calls = [];
+    const { lines } = pass();
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    expect(symrefReads()).toHaveLength(1);
+    expect(lines).toEqual([]);
+    expect(result(OLD_HEAD)).toMatchObject({ state: 'failed' });
+  });
+
+  test('runs a failed head again at most once per project commit, and the base branch too', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.testCode = 1;
+    const told: string[] = [];
+    pass(true, targets, (message) => told.push(message) > 0);
+    expect(testRuns()).toHaveLength(2);
+    world.projectAt = MOVED;
+    world.calls = [];
+    pass(true, targets, (message) => told.push(message) > 0);
+    // Both still fail on the moved branch, and the lead heard once of main.
+    expect(testRuns()).toHaveLength(2);
+    expect(result(HEAD)).toMatchObject({ state: 'failed', project: MOVED });
+    expect(result(MAIN)).toMatchObject({ state: 'failed', project: MOVED });
+    expect(told).toHaveLength(1);
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+    // A run whose fetch got another commit than the branch read showed is
+    // not run again for the commit the read showed.
+    world.projectAt = AGAIN;
+    world.projectFetched = sha('5');
+    world.calls = [];
+    pass();
+    expect(testRuns()).toHaveLength(2);
+    expect(result(HEAD)).toMatchObject({ project: sha('5') });
+    expect(
+      readContractState(root).heads[HEAD]!.projectReruns?.[
+        'Contract: project 1'
+      ],
+    ).toMatchObject({ from: MOVED, to: AGAIN });
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+  });
+
+  test("a pass that cannot read the project's branch keeps the failure as it is", () => {
+    switchOn();
+    // The pull request and the base branch.
+    world.pulls = [pull()];
+    world.testCode = 1;
+    pass(true, targets, () => true);
+    expect(testRuns()).toHaveLength(2);
+    world.projectUnreadable = true;
+    world.calls = [];
+    const { lines } = pass(true, targets, () => true);
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    // Read once for the pass, however many heads failed.
+    expect(symrefReads()).toHaveLength(1);
+    expect(lines).toEqual([
+      "contract-runs: Contract: project 1: cannot read the project's default branch, so no suite that failed against it runs again this pass",
+    ]);
+    expect(contractProblem(readContractState(root), HEAD)).toEqual({
+      problem: 'Contract: project 1 failed on aaaaaaaa',
+      awaiting: false,
+    });
+  });
+
+  test('a suite paired with a project pull request does not run again when the branch moves', () => {
+    switchOn();
+    world.pulls = [pull({ body: 'Contract pair: project-1#12' })];
+    world.baseUnlisted = true;
+    world.testCode = 1;
+    pass();
+    expect(result(HEAD)).toMatchObject({ state: 'failed' });
+    world.projectAt = MOVED;
+    world.calls = [];
+    pass();
+    expect(testRuns()).toEqual([]);
+    expect(symrefReads()).toEqual([]);
+  });
+
+  test('a failed queue draft, which has left the queue, does not run again when the branch moves', () => {
+    switchOn();
+    world.pulls = [
+      pull({
+        number: 12,
+        headRefOid: sha('2'),
+        headRefName: 'mergify/merge-queue/a',
+        isDraft: true,
+        author: BOT,
+        title: DRAFT_TITLE(7),
+      }),
+      pull(),
+    ];
+    world.headOf = () => sha('2');
+    world.testCode = 1;
+    pass(true, targets, undefined, 'queue');
+    expect(result(sha('2'), 'queue')).toMatchObject({
+      state: 'failed',
+      project: PROJECT,
+    });
+    world.projectAt = MOVED;
+    world.calls = [];
+    pass(true, targets, undefined, 'queue');
+    expect(testRuns()).toEqual([]);
+    expect(symrefReads()).toEqual([]);
+  });
+});
+
+describe('projectRerun', () => {
+  const failed = {
+    state: 'failed' as const,
+    at: '2026-12-23T10:00:00Z',
+    project: PROJECT,
+  };
+  test('names the moved commit only for an unpaired failure with a recorded project commit', () => {
+    let reads = 0;
+    const at = (head: string | null) => () => {
+      reads += 1;
+      return head;
+    };
+    expect(projectRerun(failed, '', at(sha('e')))).toBe(sha('e'));
+    expect(projectRerun(failed, '', at(PROJECT))).toBeNull();
+    expect(projectRerun(failed, '', at(null))).toBeNull();
+    expect(projectRerun(failed, '', at('not a sha'))).toBeNull();
+    expect(projectRerun(failed, '', at(sha('e')), { to: sha('e') })).toBeNull();
+    expect(reads).toBe(5);
+    expect(projectRerun(failed, 'refs/pull/12/merge', at(sha('e')))).toBeNull();
+    expect(
+      projectRerun({ ...failed, state: 'passed' }, '', at(sha('e'))),
+    ).toBeNull();
+    expect(projectRerun(undefined, '', at(sha('e')))).toBeNull();
+    expect(
+      projectRerun({ ...failed, project: undefined }, '', at(sha('e'))),
+    ).toBeNull();
+    // None of those needed the branch.
+    expect(reads).toBe(5);
   });
 });
 

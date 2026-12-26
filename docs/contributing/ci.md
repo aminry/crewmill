@@ -136,7 +136,7 @@ When no rerun fits, the suite is judged failed on its last starved run, with the
 A first run always runs, since there is nothing yet to judge.
 A draft with a failed suite runs none of its other projects' suites, since it cannot land: they would only hold back its `Contract runs` failure, maybe past its timeout, and take the turn from the drafts behind it.
 
-Each lane runs each other enabled project of the installation, in the registry's order, once per head:
+Each lane runs each other enabled project of the installation, in the registry's order, once per head (a suite that failed against a project's default branch also runs again once that branch moves, below):
 
 - in the queue lane, against each of the merge queue's draft pull requests (a draft from Mergify's bot on a `mergify/merge-queue/` branch: `isQueueDraft` in `scripts/ci/contract-projects.ts` for Factory CI and `workItems` in `scripts/factory/contract-runs.ts` here, kept in step), at the draft's own head, which already holds main and the rest of its batch, with the `Contract pair:` lines of every pull request it holds;
 - in the pulls lane, against each open factory pull request from a branch of the factory repository, at its merge ref, ready ones first, and against the base branch.
@@ -163,6 +163,15 @@ A paired pull request is held to the same checks wherever it is named: open, fro
 A queue draft's member that merged while the draft is still open keeps its pair lines for the runs planned while it was open, so a finished draft does not run again against a project whose side has not landed yet; for a draft first seen after the member merged, it is on main and pairs nothing.
 When GitHub cannot say what became of a member (a rate limit, the network, an answer that is no pull request), that draft gets no run and no status in that pass, the other heads run, and the pass exits non-zero as a failed list does, so a lasting failure shows as a failing job; one GitHub does not know fails the draft.
 Land the project's side right after the factory pull request, as above: until then the project's own contract check runs against a factory without the change.
+
+Each result records the factory merge tree and the project commit it ran on, and the run's log names both.
+A suite that failed on a pull request or the base branch against the project's default branch runs again once that branch is at another commit than the one the run used (`projectRerun` in `scripts/factory/contract-runs.ts`).
+So a project that lands the change a factory head's contract test needed on its default branch, rather than as a paired pull request, gets that head a new run without a push to it, and its statuses follow the new run.
+It runs again at most once for each commit the branch is at, even when the run's own fetch found the branch moved once more.
+The job's output names the commit the suite failed on and the one the branch is now at, and so does the new run's log.
+A pass reads each project's branch at most once, with `git ls-remote`, and only for such a failure; a pass that cannot read it runs nothing again.
+A suite paired with a project pull request does not run again this way, and neither does a queue draft's, since a failed draft has left the queue.
+A base branch that fails again tells the lead nothing more, since its incident goes once per commit of the factory, and a pull request's owner already heard of its head.
 
 Each project gets a commit status `Contract: project <n>`, its place in the registry, with one word: running, passed, failed or not affected.
 No status carries a project's name, its output or a link.
