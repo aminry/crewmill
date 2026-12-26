@@ -67,6 +67,7 @@ export const PASEO_LEAD_STUB = `state="$PASEO_STUB_STATE"
 printf '%s\\0' "$@" >> "$state/calls"; printf '\\036' >> "$state/calls"
 case "$1 $2" in
   "--version ") echo '0.19.2' ;;
+  "provider models") echo '[{"id":"claude-opus-5-5"}]' ;;
   "status --json") echo '{"pid":4242,"daemonVersion":"0.19.2","localDaemon":"running","providers":[{"provider":"claude","available":true,"error":null}]}' ;;
   "ls --json") if [ -f "$state/listing" ]; then cat "$state/listing"; else echo '[]'; fi ;;
   "workspace create") echo '{"workspaceId":"wks_0a1b","cwd":"'"$6"'"}' ;;

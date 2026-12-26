@@ -17,6 +17,7 @@
 // the grace has ended, the next launch archives the workspace of the earlier
 // one when no listed session runs in it.
 import { readFileSync, rmSync } from 'node:fs';
+import { liveModels, liveEntry } from './setup/lead-models.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { accountExclusion } from './capacity.ts';
@@ -205,22 +206,39 @@ const firstLine = (error: unknown) =>
   ((error as Error).message ?? String(error)).split('\n')[0]!.slice(0, 200);
 
 /** Start and seat the project's first lead on a route of the desk's table: the exit status. */
-export function launchLead(deps: LaunchDeps, route: string): number {
+export function launchLead(
+  deps: LaunchDeps,
+  route: string,
+  setupModel = false,
+): number {
   const { out } = deps;
   const routes = leadRoutes();
-  if (!(routes as string[]).includes(route)) {
+  if (!setupModel && !(routes as string[]).includes(route)) {
     out(
       `crewmill seat launch: the lead starts on one of its reviewed routes: ${routes.join(', ')}`,
     );
     return 2;
   }
-  const entry = MODEL_ENTRIES[route as ModelRoute];
+  const entry = setupModel
+    ? liveEntry(route)
+    : MODEL_ENTRIES[route as ModelRoute];
   const root = deps.paths.root;
   const runtime = runtimeFor(deps.run, {
     runtime: deps.runtime,
     root: sharedRoot(deps.paths, deps.env),
     env: deps.env,
   });
+  if (setupModel) {
+    try {
+      if (!liveModels(runtime.kind, deps.run, deps.env).has(route)) {
+        out('REFUSED: the runtime no longer lists this lead model');
+        return 2;
+      }
+    } catch {
+      out('REFUSED: the runtime model catalog could not be checked');
+      return 2;
+    }
+  }
   const listing = () =>
     runtime.list({ lateStarts: projectScope() }) as RuntimeSession[];
   const now = deps.now ?? (() => new Date());
@@ -324,7 +342,12 @@ export function launchLead(deps: LaunchDeps, route: string): number {
         entry,
         workspace,
         title: `${TASK_PROJECT.name} lead`,
-        labels: { team: TASK_PROJECT.team, role, phase: '2' },
+        labels: {
+          team: TASK_PROJECT.team,
+          role,
+          launchPath: setupModel ? 'setup' : 'reviewed',
+          phase: '2',
+        },
         env: {
           FACTORY_AGENT_ROLE: role,
           ...('root' in made ? { FACTORY_SCRATCH: made.root } : {}),

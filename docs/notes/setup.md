@@ -69,3 +69,12 @@ These held for Claude Code 2.1.358, `codex-cli` 0.171.0 and Paseo 0.22.4 on 2026
 - `codex mcp list --json` named exactly the servers the doctor reads from `config.toml` and the enabled plugins' cached `.mcp.json` files, with the `enabled = false` ones listed as disabled.
   It is not used by the doctor because its output carries each server's transport, environment included, and it reads each server's sign-in state.
 - A plugin's `.mcp.json` comes in both shapes, a `mcpServers` object and the servers themselves, in the same cache.
+
+## Choosing the first lead model
+
+Setup asks each enabled Paseo provider for its models, or reads the signed-in standalone CLI catalogs with `codex debug models` and `agy models`.
+The standalone Claude and Gemini CLIs have no read-only model list, so setup shows only their reviewed lead routes, if any.
+Setup suggests the first eligible model in catalog order on the selected account, falling back to the first eligible account.
+The preset labels identify reviewed route names that answers files can still use.
+For another model use the displayed `provider/model` value.
+The owner shell checks the live list again before starting that session and records the launch path in its labels.

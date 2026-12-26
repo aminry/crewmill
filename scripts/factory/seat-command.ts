@@ -84,7 +84,7 @@ export function seatCommand(
     }
     if (
       name !== 'lead' ||
-      third !== '--model' ||
+      (third !== '--model' && third !== '--setup-model') ||
       !reason ||
       args.length !== 4
     ) {
@@ -95,6 +95,7 @@ export function seatCommand(
     return launchLead(
       { paths, env, run, out, runtime, now: () => now },
       reason,
+      third === '--setup-model',
     );
   }
   const role = name && commandRole(name);

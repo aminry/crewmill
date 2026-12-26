@@ -557,6 +557,14 @@ function loginctlReads(args: readonly string[]) {
 }
 
 function paseoReads(args: readonly string[]) {
+  if (
+    args.length === 4 &&
+    args[0] === 'provider' &&
+    args[1] === 'models' &&
+    /^[a-z][a-z0-9-]*$/.test(args[2]!) &&
+    args[3] === '--json'
+  )
+    return true;
   if (args.length === 1 && ['--version', '-v', '-V'].includes(args[0]!))
     return true;
   if (args.length === 2 && args[0] === 'status' && args[1] === '--json')
@@ -650,8 +658,11 @@ export function readsOnly(command: string, args: readonly string[]) {
     case 'claude':
       return claudeReads(args);
     case 'codex':
+      if (args.length === 2 && args[0] === 'debug' && args[1] === 'models')
+        return true;
       return codexReads(args);
     case 'agy':
+      if (args.length === 1 && args[0] === 'models') return true;
       return agyReads(args);
     case 'brew':
       return brewReads(args);

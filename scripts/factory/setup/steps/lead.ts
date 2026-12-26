@@ -10,7 +10,7 @@
 // the one Paseo project whose folder is the project's checkout (or the project
 // file's `product.paseoProjectId`): a fresh checkout is in none, so the step
 // registers it (`paseo project create`) before it starts the lead.
-import { homedir } from 'node:os';
+import { liveModels, liveEntry } from '../lead-models.ts';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RuntimeSession } from '../../runtime/runtime.ts';
@@ -64,6 +64,7 @@ export interface LeadFacts {
   routes: LeadRoute[];
   /** Why the runtime's accounts could not be read, or null. */
   accountsError: string | null;
+  withoutCatalog: string[];
   /** A launch that may still start late, and when its grace ends. */
   pendingLaunch: {
     at: string;
@@ -118,6 +119,7 @@ async function detectLead(
     unseated: [],
     routes: [],
     accountsError: null,
+    withoutCatalog: [],
     pendingLaunch: null,
     paseoProject: null,
   };
@@ -132,7 +134,6 @@ async function detectLead(
       routes: await import('../../model-routes.ts'),
       capacity: await import('../../capacity.ts'),
       runtime: await import('../../runtime/index.ts'),
-      probes: await import('../probes.ts'),
       project: await import('../../project.ts'),
       settings: await import('../../local-settings.ts'),
     };
@@ -151,7 +152,6 @@ async function detectLead(
     routes,
     capacity,
     runtime,
-    probes,
     project,
     settings,
   } = modules;
@@ -260,19 +260,30 @@ async function detectLead(
     facts.unseated.length === 0 &&
     !facts.pendingLaunch
   ) {
-    let accounts: string[] = [];
+    let models = new Set<string>();
     try {
-      const probe = probes.probeRuntimes(
+      models = liveModels(
+        agents.kind,
         context.run,
         context.env,
-        options.userHome ?? context.env.HOME ?? homedir(),
+        options.userHome ?? context.userHome,
+        facts.withoutCatalog,
       );
-      accounts = probes.paseoAccountsFor(probe.paseo.providers);
-    } catch (error) {
-      facts.accountsError = (error as Error).message;
+    } catch {
+      facts.accountsError = 'runtime account probe failed';
+      facts.withoutCatalog = [];
     }
-    facts.routes = launch.leadRoutes().map((route) => {
+    const reviewed = new Map<string, string>();
+    for (const route of launch.leadRoutes()) {
       const entry = routes.MODEL_ENTRIES[route];
+      if (facts.withoutCatalog.includes(entry.provider))
+        models.add(entry.provider + '/' + entry.model);
+      reviewed.set(`${entry.provider}/${entry.model}`, route);
+    }
+    const choices = new Set([...reviewed.keys(), ...models]);
+    facts.routes = [...choices].map((id) => {
+      const route = reviewed.get(id) ?? id;
+      const entry = liveEntry(id);
       const account = routes.accountOf(entry.provider, entry.model);
       const excluded = (options.exclusion ?? capacity.accountExclusion)(
         account,
@@ -284,9 +295,10 @@ async function detectLead(
         entry: `${entry.provider}/${entry.model}`,
         account,
         excluded,
-        available: accounts.includes(account) && !excluded,
+        available: models.has(id) && !excluded,
       };
     });
+
     lines.push(
       `lead routes: ${
         facts.routes
@@ -296,6 +308,10 @@ async function detectLead(
           )
           .join(', ') || 'none'
       }`,
+    );
+    const order = [...models];
+    facts.routes.sort(
+      (a, b) => order.indexOf(a.entry) - order.indexOf(b.entry),
     );
     if (facts.accountsError)
       lines.push(`provider accounts: unreadable (${facts.accountsError})`);
@@ -390,18 +406,24 @@ export function createLeadStep(
       return [
         {
           id: 'lead.model',
-          prompt: 'Which route should the lead session start on?',
+          prompt:
+            'Which model should the lead session start on?' +
+            (facts.withoutCatalog.length
+              ? ' Only reviewed lead routes are available for ' +
+                facts.withoutCatalog.join(', ') +
+                ' because those CLIs have no read-only model list.'
+              : ''),
           kind: 'choice',
           options: available.map((one) => ({
             value: one.route,
-            label: `${one.route}: ${one.entry}`,
+            label: `${one.entry} (account ${one.account})${one.route === one.entry ? '' : ' - preset: ' + one.route}`,
           })),
           suggestion: suggestedRoute(available, answers)!,
           reason:
             typeof answers['providers.lead'] === 'string' &&
             available.some((one) => one.account === answers['providers.lead'])
               ? 'the account the accounts step chose for the lead'
-              : 'the first of the lead’s reviewed routes the runtime has an account for',
+              : 'the strongest available model by provider catalog order',
         },
       ];
     },
@@ -458,7 +480,12 @@ export function createLeadStep(
           seatChange(
             cli,
             `start the lead session on ${route.entry} and seat it`,
-            ['launch', 'lead', '--model', route.route],
+            [
+              'launch',
+              'lead',
+              route.route === route.entry ? '--setup-model' : '--model',
+              route.route,
+            ],
             [
               'starts a paid session through the runtime, in a local workspace on the product checkout',
               `labels: team and role=lead; writes the Lead row of ${facts.root}/roster.md`,
