@@ -931,15 +931,8 @@ interface State {
   pendingNotices: Record<string, Record<string, PendingQueueNotice>>;
   /** Rollout floor for closed-PR audit when upgrading from a state file without `alerts`/`landedQueue`. */
   auditSince: Record<string, string>;
-  /**
-   * The last head each pull request's review-gates check was asked for, by
-   * repository and PR, with the queue state when a freeze's or a switch-off's
-   * refresh asked for it.
-   */
-  gateDispatches: Record<
-    string,
-    Record<string, { head: string; at: string; refresh?: string }>
-  >;
+  /** The last head each pull request's review-gates check was asked for, by repository and PR. */
+  gateDispatches: Record<string, Record<string, { head: string; at: string }>>;
   /** The queue state the review-gates checks were last refreshed for, by repository. */
   gateRefresh: Record<string, string>;
 }
@@ -2546,13 +2539,16 @@ export function factoryMerge(deps: MergeDeps): {
     return latestGateRun(gate!, runs, head);
   };
   /**
-   * Asks the publisher to judge `number` again; whether GitHub took it.
-   * `refresh` names the queue state of a freeze's or a switch-off's refresh.
+   * Asks the publisher to judge `number` again; whether GitHub took it. A
+   * freeze's or a switch-off's `refresh` does not count toward the head's 15
+   * minutes: nothing reads them while the queue is not open, and the first
+   * open pass asks again at once for each check the refresh turned to failing,
+   * so the freeze's end re-admits its heads without waiting.
    */
   const dispatchGate = (
     number: number,
     head: string,
-    refresh?: string,
+    refresh = false,
   ): boolean => {
     const asked = run(
       'gh',
@@ -2565,11 +2561,8 @@ export function factoryMerge(deps: MergeDeps): {
       );
       return false;
     }
-    gateDispatches[number] = {
-      head,
-      at: now.toISOString(),
-      ...(refresh && { refresh }),
-    };
+    if (refresh) delete gateDispatches[number];
+    else gateDispatches[number] = { head, at: now.toISOString() };
     save();
     return true;
   };
@@ -2604,11 +2597,6 @@ export function factoryMerge(deps: MergeDeps): {
     const refreshed = state.gateRefresh[repo];
     if (queueState === 'open') {
       if (refreshed !== 'open' && keeps) {
-        // The refresh's own dispatches do not count toward a head's 15
-        // minutes: each check it turned to failing is asked for again on the
-        // first open pass, so the freeze's end re-admits its heads at once.
-        for (const [number, last] of Object.entries(gateDispatches))
-          if (last.refresh) delete gateDispatches[number];
         state.gateRefresh[repo] = 'open';
         save();
       }
@@ -2626,7 +2614,7 @@ export function factoryMerge(deps: MergeDeps): {
           all = false;
           continue;
         }
-        if (dispatchGate(number, head, queueState))
+        if (dispatchGate(number, head, true))
           say(
             `#${number}: asked ${gate.workflow} to judge it again, the queue is ${queueState}`,
           );

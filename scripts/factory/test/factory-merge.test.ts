@@ -5677,7 +5677,14 @@ describe('the merge queue (issue 352)', () => {
       expect(dispatches()).toEqual(['inputs[pr]=80']);
     });
 
-    test("a freeze's end asks again at once for each check its refresh turned to failing, and then every 15 minutes", () => {
+    test("a freeze's end asks again at once for each check its refresh turned to failing, and keeps every other head's 15 minutes", () => {
+      // #81's check already fails, and the job asked again for it before the
+      // freeze: an ordinary dispatch, whose 15 minutes the freeze keeps.
+      ready(81, OLD);
+      world.runs[OLD]!.push(gateRun(OLD, 'failure'));
+      gatePass(later(-6));
+      expect(dispatches()).toEqual(['inputs[pr]=81']);
+      world.dispatched = [];
       ready(80);
       world.runs[HEAD]!.push(gateRun(HEAD));
       world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: rehearsal';
@@ -5689,16 +5696,45 @@ describe('the merge queue (issue 352)', () => {
       const { lines } = gatePass(later(6));
       expect(posted()).toEqual([]);
       expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
-      expect(lines.join('\n')).toContain('asked review-gates.yml to judge it');
-      // An ordinary dispatch keeps its 15 minutes.
+      expect(lines.join('\n')).toMatch(
+        /#80 at \w+: not queued, Review gates is failure on \w+; asked review-gates\.yml to judge it/,
+      );
+      // #81's budget from before the freeze ran out at 9 minutes; #80's
+      // dispatch at the freeze's end keeps its own 15 minutes.
       gatePass(later(12));
-      expect(dispatches()).toHaveLength(2);
+      expect(dispatches()).toEqual([
+        'inputs[pr]=80',
+        'inputs[pr]=80',
+        'inputs[pr]=81',
+      ]);
       gatePass(later(24));
-      expect(dispatches()).toHaveLength(3);
+      expect(dispatches()).toEqual([
+        'inputs[pr]=80',
+        'inputs[pr]=80',
+        'inputs[pr]=81',
+        'inputs[pr]=80',
+      ]);
       // The check passes again, and the head is queued.
       world.runs[HEAD]!.push(gateRun(HEAD, 'success', 9));
       gatePass(later(30));
       expect(posted()).toEqual(['@mergifyio queue']);
+    });
+
+    test("a refresh that fails for one pull request still leaves the others no pacing at the freeze's end", () => {
+      ready(80);
+      world.runs[HEAD]!.push(gateRun(HEAD));
+      ready(81, OLD);
+      world.runs[OLD]!.push(gateRun(OLD));
+      world.variables!.FACTORY_MERGE_QUEUE_FREEZE = 'lead: rehearsal';
+      // #81's check cannot be read, so the refresh is not complete.
+      world.failing = (path) => path.startsWith(`commits/${OLD}/check-runs`);
+      expect(gatePass().failed).toBe(true);
+      expect(dispatches()).toEqual(['inputs[pr]=80']);
+      world.failing = undefined;
+      world.runs[HEAD]!.push(gateRun(HEAD, 'failure', 8));
+      delete world.variables!.FACTORY_MERGE_QUEUE_FREEZE;
+      gatePass(later(6));
+      expect(dispatches()).toEqual(['inputs[pr]=80', 'inputs[pr]=80']);
     });
 
     test('a refresh GitHub refuses is tried again on the next pass', () => {
