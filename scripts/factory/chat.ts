@@ -20,7 +20,6 @@ import {
 } from './runtime/standalone/session-feed.ts';
 import {
   createSessionStore,
-  type SessionRecord,
   type SessionStore,
 } from './runtime/standalone/store.ts';
 import type { Runner } from './runner.ts';
@@ -124,20 +123,6 @@ export function createChatFeed(options: ChatFeedOptions) {
 export function historyEntries(entries: ChatEntry[], count: number) {
   const kept = entries.filter((entry) => entry.kind !== 'tool');
   return count > 0 ? kept.slice(-count) : [];
-}
-
-/**
- * Whether the session has nothing in hand: no turn running, nothing in its
- * inbox, and nothing claimed for a turn not recorded yet.
- */
-export function settled(store: SessionStore, record: SessionRecord): boolean {
-  return (
-    record.status === 'archived' ||
-    !!record.held ||
-    (!record.turn &&
-      !store.waiting(record.id) &&
-      !store.turnMessages(record.id, record.turns + 1).length)
-  );
 }
 
 export interface ChatDeps {
@@ -309,7 +294,7 @@ export async function runChat(deps: ChatDeps): Promise<number> {
                 : `${deps.role} is archived; send again once the roster names its successor`,
             );
             finish(1);
-          } else if (settled(store, current) && !sent.length) {
+          } else if (store.settled(current) && !sent.length) {
             show(feed.poll());
             finish(undelivered || current.status === 'failed' ? 1 : 0);
           }
