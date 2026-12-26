@@ -4049,6 +4049,7 @@ describe('the task runner starts nothing', () => {
       });
       recycle(t.deps, t.state);
       expect(runs(t.calls)).toEqual([]);
+      expect(text(t.out).includes('outcomes dry issue 4100:')).toBe(attempted);
       expect(text(t.out).includes('route: backend-a:')).toBe(attempted);
     },
   );

@@ -41,7 +41,8 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { defaultContextDirs, type ContextDirs } from './context.ts';
 import { factoryLandingFor, factoryRefusalPrompts } from './factory-merge.ts';
-import { routingFacts, routingSession } from './routing-stats.ts';
+import { outcomeRoute } from './outcome-routing.ts';
+import { routingFacts, routingSession, routingLabel } from './routing-stats.ts';
 import type { FactoryState, SubjectState } from './fold.ts';
 import {
   endedWhileOpen,
@@ -107,6 +108,7 @@ import {
   openPullOf,
   resumableIssue,
   otherRolePullOf,
+  namesIssue,
   unownedPullsOf,
   TASK_LABEL as ISSUE_ROLE_LABEL,
 } from './claims.ts';
@@ -6108,7 +6110,7 @@ function runTasks(
       continue;
     }
     const route = startEntry(deps, slot, router, deps.now(), inactiveRoles, {
-      builder: true,
+      builder: { issue, state, book },
       second: pick.second,
     });
     if (!route) continue;
@@ -6476,9 +6478,15 @@ function startEntry(
   router: Router,
   now: Date,
   inactiveRoles: ReadonlySet<string>,
-  { builder = false, second = false } = {},
+  {
+    builder,
+    second = false,
+  }: {
+    builder?: { issue: string; state: FactoryState; book: CostBook };
+    second?: boolean;
+  } = {},
 ): (Route & { entry: Entry }) | null {
-  const route = builder
+  let route = builder
     ? router.builderRoute(
         role,
         second ? router.policy.secondSessionMarginPct : 0,
@@ -6494,7 +6502,7 @@ function startEntry(
     const fallback = firstEntry(role, deps.routes);
     const account = accountOf(fallback.provider, fallback.model);
     if (accountExclusion(account, role, now, inactiveRoles)) return null;
-    return {
+    route = {
       entry: fallback,
       account,
       room: true,
@@ -6508,8 +6516,66 @@ function startEntry(
     deps.out(`not started: ${role}: ${route.reason}`);
     return null;
   }
+  if (builder) {
+    const recommendation = builderOutcome(
+      route,
+      router,
+      role,
+      builder.issue,
+      builder.state,
+      builder.book,
+      now,
+    );
+    if (!recommendation.entry) {
+      deps.out(`not started: ${role}: ${recommendation.reason}`);
+      return null;
+    }
+    route = recommendation;
+  }
   deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
   return route;
+}
+
+function builderOutcome(
+  route: Route & { entry: Entry },
+  router: Router,
+  role: string,
+  issue: string,
+  state: FactoryState,
+  book: CostBook,
+  now: Date,
+  policy = router.policy.outcomes,
+) {
+  const fields = state.subjects[`issue:${issue}`]?.fields;
+  const history = Object.values(book.finished);
+  const paths = new Set<string>();
+  for (const pull of Object.values(state.subjects)) {
+    if (
+      pull.kind !== 'pr' ||
+      pull.fields.foreign_head ||
+      !namesIssue(pull, issue, fields?.plan_id)
+    )
+      continue;
+    const parts = pull.fields.routingPaths;
+    if (Array.isArray(parts))
+      for (const part of parts) if (typeof part === 'string') paths.add(part);
+  }
+  for (const task of history)
+    if (task.issue === issue && task.routing)
+      for (const part of task.routing.paths) paths.add(part);
+  return outcomeRoute(
+    route,
+    history,
+    issue,
+    {
+      role: routingLabel(fields?.task_role) ?? role,
+      size: routingLabel(fields?.size) ?? 'unknown',
+      paths: [...paths],
+    },
+    now,
+    policy,
+    router.choice(role),
+  );
 }
 
 /** Count a start the router routed, and write its `route:` event. */
@@ -8210,15 +8276,34 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     }
     const why = verdict.why;
     deps.out(`due: ${role} (${agent.id.slice(0, 8)}): ${why}`);
-    const route =
+    let route =
       stuck?.route ?? startEntry(deps, role, router, now, inactiveRoles);
     if (!route) continue;
-    const { entry } = route;
     // A slot's successor continues the same task: the claim it takes over, or
     // the issue its predecessor was started for.
     const taskIssue = verdict.claim
       ? verdict.claim.slice('issue:'.length)
       : issue;
+    // A replacement already promised a particular account for a limit or
+    // handover. Report the comparison without redirecting that transfer.
+    if (slot && taskIssue) {
+      const comparison = builderOutcome(
+        route,
+        router,
+        role,
+        taskIssue,
+        state,
+        book,
+        now,
+        {
+          ...router.policy.outcomes,
+          mode: 'dry',
+        },
+      );
+      if (comparison.entry) route = comparison;
+      deps.out(`route: ${role}: ${providerText(route.entry)}: ${route.reason}`);
+    }
+    const { entry } = route;
     const otherRole =
       slot && taskIssue ? otherRolePullOf(state, taskIssue, role) : undefined;
     const task: SlotTask | undefined = slot

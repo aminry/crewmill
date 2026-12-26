@@ -230,6 +230,11 @@ const extraSeats = [
 ];
 
 const customRoutingPolicy = {
+  outcomes: {
+    mode: 'dry',
+    explorationPct: 15,
+    providers: { codex: { floorPct: 15, ceilingPct: 75 } },
+  },
   targetPct: 80,
   secondSessionMarginPct: 5,
   preferred: ['codex'],
