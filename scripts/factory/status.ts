@@ -133,6 +133,8 @@ export interface StatusInput {
   reviewSessions?: string;
   /** The waiting reviews and the next dispatch (review-dispatch.ts). */
   reviewQueue?: readonly string[];
+  /** The lead's open and lately spent review round grants (review-grants.ts). */
+  roundGrants?: readonly string[];
   /** The finished workspaces the workspace sweep left waiting, or null before its first report. */
   workspaceSweep?: {
     at: string;
@@ -468,6 +470,7 @@ export function statusLines(input: StatusInput): string[] {
   if (input.reviewSessions)
     lines.push(`Review sessions: ${input.reviewSessions}`);
   lines.push(...(input.reviewQueue ?? []));
+  lines.push(...(input.roundGrants ?? []));
   if (input.taskCosts)
     lines.push(
       ...taskCostLines(input.taskCosts, now),
