@@ -59,6 +59,7 @@
         "questions",
         "changes",
         "previews",
+        "digest",
         "approval"
       ],
       "properties": {
@@ -119,6 +120,17 @@
               "items": {
                 "$ref": "#/$defs/preview"
               }
+            }
+          ]
+        },
+        "digest": {
+          "description": "The digest of these changes, which --approve <step>=<digest> names to hold a run to exactly them (the dashboard's Apply signs it); null while a question is open or when there is nothing to change.",
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/digest"
             }
           ]
         },
