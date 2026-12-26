@@ -33,6 +33,7 @@ interface Job {
   environment?: unknown;
   permissions?: Record<string, string>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean };
+  defaults?: { run?: { shell?: string } };
   steps: Step[];
 }
 const workflow = parse(workflowText) as {
@@ -259,20 +260,42 @@ describe("find's script", () => {
   const HEAD = 'a'.repeat(40);
   const findStep = find.steps.find(({ id }) => id === 'find')!;
   const script = findStep.run!;
-  // The flags Actions runs a Linux run step with: `shell: bash` (the step's
-  // own, else the workflow's default) is bash --noprofile --norc -eo pipefail,
-  // and no shell at all is bash -e.
-  const runnerFlags = (step: Step) =>
-    (step.shell ?? workflow.defaults?.run?.shell) === 'bash'
-      ? ['--noprofile', '--norc', '-eo', 'pipefail']
-      : ['-e'];
+  // The flags Actions runs a Linux run step with. Its shell is the step's
+  // own, else its job's default, else the workflow's: `bash` runs bash
+  // --noprofile --norc -eo pipefail, and no shell at all runs bash -e. Any
+  // other shell is not bash, so this script cannot stand for it.
+  const runnerFlags = (job: Job, step: Step) => {
+    const shell =
+      step.shell ?? job.defaults?.run?.shell ?? workflow.defaults?.run?.shell;
+    if (shell === 'bash') return ['--noprofile', '--norc', '-eo', 'pipefail'];
+    if (shell === undefined) return ['-e'];
+    throw new Error(`the step runs ${shell}, not bash`);
+  };
+
+  test("maps a step's shell as Actions does: its own, its job's, then the workflow's", () => {
+    const step = { run: 'true' };
+    expect(runnerFlags({ steps: [] }, { ...step, shell: 'bash' })).toContain(
+      'pipefail',
+    );
+    expect(() =>
+      runnerFlags({ steps: [], defaults: { run: { shell: 'sh' } } }, step),
+    ).toThrow('the step runs sh, not bash');
+    expect(
+      runnerFlags(
+        { steps: [], defaults: { run: { shell: 'sh' } } },
+        { ...step, shell: 'bash' },
+      ),
+    ).toContain('pipefail');
+  });
 
   test('runs every step as bash -eo pipefail, so no failed stage of a pipeline passes', () => {
     expect(workflow.defaults).toEqual({ run: { shell: 'bash' } });
-    for (const job of jobs)
+    for (const job of jobs) {
+      expect(job.defaults).toBeUndefined();
       for (const step of job.steps)
         if (step.run) expect(step.shell, step.name ?? step.run).toBeUndefined();
-    expect(runnerFlags(findStep)).toEqual([
+    }
+    expect(runnerFlags(find, findStep)).toEqual([
       '--noprofile',
       '--norc',
       '-eo',
@@ -292,7 +315,7 @@ describe("find's script", () => {
     const output = join(dir, 'output');
     const out = spawnSync(
       '/bin/bash',
-      [...runnerFlags(findStep), '-c', script],
+      [...runnerFlags(find, findStep), '-c', script],
       {
         env: {
           PATH: `${bin}:/usr/bin:/bin`,
