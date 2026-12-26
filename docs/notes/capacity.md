@@ -7,6 +7,13 @@ The owner adopted CursorBench as the evidence for model and effort choices, afte
 Keep the routing table as the source for the current provider order and use a handover when changing the provider of an active seat.
 After a provider limit, check the active seat and account before applying capacity assumptions from an older handover.
 
+## Record an announced price change as a dated card
+
+When a provider announces a model's new list price, add it to the model's `later` cards in `scripts/factory/prices.ts` with the UTC date it takes effect, ahead of that date.
+Every reader prices a request on the UTC day it ran (a turn of the standalone runtime on the day it ended, and a session's token totals on the day it ended), so earlier requests keep the price they ran at.
+Editing a model's rates in place on the day instead reprices every earlier request read after the edit, in session records, the cost report and capacity.
+See: `scripts/factory/prices.ts`.
+
 ## Check session and weekly limits
 
 During a capacity audit, read the provider usage and reset times before starting or changing seats.
