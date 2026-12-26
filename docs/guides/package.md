@@ -85,7 +85,8 @@ Only after owner approval, configure the following repository settings before pu
 - Set `NPM_PACKAGE_NAME` (default `crewmill`) and configure npm trusted publishing for this repository and `release.yml` on GitHub-hosted runners.
   Use a public source repository for provenance.
 - Prepare an initialized tap with a writable default branch and set `HOMEBREW_TAP` (default `<repository owner>/homebrew-crewmill`).
-  Supply `TAP_TOKEN` with contents write access limited to that tap.
+  Create a protected `release` environment with required owner review and deployment restricted to reviewed release tags.
+  Bind the npm trusted publisher to that environment and supply `TAP_TOKEN` as an environment secret with contents write access limited to that tap.
 - Set `PUBLISH_RELEASE` to `true` to enable both writes.
   A manual run always rehearses.
-  If the tap update fails after publication, recover the formula from the run log and verify its checksum against the published archive before committing it to the tap.
+  If the tap update fails after publication, use Re-run failed jobs to retry only the tap update.

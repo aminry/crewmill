@@ -3,12 +3,13 @@
 set -euo pipefail
 out=${1:?output directory}
 name=${PACKAGE_NAME:-crewmill}
-version=$(node -p 'require("./package.json").version')
-[[ $name =~ ^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$ ]] || exit 1
-[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
-[[ ${GITHUB_REF_NAME:-v$version} == "v$version" ]] || exit 1
+version=$(git show HEAD:package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version')
+[[ $name =~ ^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$ ]] || { echo "invalid package name" >&2; exit 1; }
+[[ $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && $version != 0.0.0 ]] || { echo "invalid release version" >&2; exit 1; }
+[[ ${GITHUB_REF_NAME:-v$version} == "v$version" ]] || { echo "tag mismatch" >&2; exit 1; }
 
-mkdir -p "$out/source"
+mkdir "$out"
+mkdir "$out/source"
 git archive HEAD | tar -x -C "$out/source"
 cd "$out"
 (
@@ -19,7 +20,8 @@ cd "$out"
 )
 archive="${name#@}"
 archive="${archive//\//-}-$version.tgz"
-sha=$(shasum -a 256 "$archive" | cut -d' ' -f1)
+mv "$archive" release.tgz
+sha=$(shasum -a 256 release.tgz | cut -d' ' -f1)
 cat > crewmill.rb <<RUBY
 class Crewmill < Formula
   desc "Run agent sessions to build, review and land GitHub issues"

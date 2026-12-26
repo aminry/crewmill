@@ -12,21 +12,25 @@ concurrency: crewmill-release
 jobs:
   package:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && !github.event.release.prerelease
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      formula: ${{ steps.build.outputs.formula }}
     permissions:
       contents: read
       actions: read
-      id-token: write
     env:
       PACKAGE_NAME: ${{ vars.NPM_PACKAGE_NAME || 'crewmill' }}
-      TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-crewmill', github.repository_owner) }}
     steps:
       - name: Require successful main push CI for the exact commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" \
-            --jq '.workflow_runs[].head_sha' | grep -Fx "$GITHUB_SHA"
+            | jq -r '.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and
+              .event == "push" and .head_branch == "main" and .path == ".github/workflows/ci.yml" and
+              .head_repository.full_name == env.GITHUB_REPOSITORY) | .head_sha' | grep -Fx "$GITHUB_SHA"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
@@ -35,26 +39,73 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-      - name: Preview publication and run the packaged wizard
+      - id: build
+        name: Build the release
         run: |
           bash scripts/ci/release/build.sh "$RUNNER_TEMP/dist"
           cd "$RUNNER_TEMP/dist"
-          npm publish --dry-run --access public ./*.tgz
-          npm install --prefix "$RUNNER_TEMP/install" --global --ignore-scripts ./*.tgz
+          echo "digest=$(sha256sum release.tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "formula=$(base64 -w0 crewmill.rb)" >> "$GITHUB_OUTPUT"
+      - name: Preview publication and run the packaged wizard
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          npm publish --dry-run --access public ./release.tgz
+          npm install --prefix "$RUNNER_TEMP/install" --global --ignore-scripts ./release.tgz
           HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/install/bin/crewmill" setup OWNER/REPOSITORY --dry-run > preview
           grep -F prerequisites preview
           cat crewmill.rb
-      - name: Publish the tested archive
-        if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
-        run: npm publish --access public --provenance "$RUNNER_TEMP"/dist/*.tgz
-      - name: Update the existing tap
-        if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/dist/release.tgz
+
+  publish:
+    needs: package
+    if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - env:
+          DIGEST: ${{ needs.package.outputs.digest }}
         run: |
+          echo "$DIGEST  release.tgz" | sha256sum --check --strict
+          npm publish --ignore-scripts --access public --provenance ./release.tgz
+
+  tap:
+    needs: [package, publish]
+    if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
+    environment: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          DIGEST: ${{ needs.package.outputs.digest }}
+          FORMULA: ${{ needs.package.outputs.formula }}
+          TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-crewmill', github.repository_owner) }}
+        run: |
+          [[ $TAP =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+$ && ${TAP#*/} != . && ${TAP#*/} != .. ]] || exit 1
+          [[ $DIGEST =~ ^[a-f0-9]{64}$ ]] || exit 1
+          base64 -d <<< "$FORMULA" | grep -Fx "  sha256 \"$DIGEST\""
           path="repos/$TAP/contents/Formula/crewmill.rb"
-          sha=$(gh api "repos/$TAP/git/trees/HEAD?recursive=1" --jq '.tree[] | select(.path=="Formula/crewmill.rb") | .sha')
           args=()
-          if [[ -n "$sha" ]]; then args+=(-f "sha=$sha"); fi
-          gh api --method PUT "$path" "${args[@]}" -f "message=Release $GITHUB_REF_NAME" \
-            -f "content=$(base64 -w0 "$RUNNER_TEMP/dist/crewmill.rb")"
+          if entry=$(gh api "$path" 2> error); then
+            sha=$(jq -er 'select(.type == "file") | .sha | select(test("^[a-f0-9]{40}$"))' <<< "$entry")
+            args+=(-f "sha=$sha")
+          else
+            grep -F '(HTTP 404)' error || exit 1
+          fi
+          gh api --method PUT "$path" "${args[@]}" -f "message=Release $GITHUB_REF_NAME" -f "content=$FORMULA"
