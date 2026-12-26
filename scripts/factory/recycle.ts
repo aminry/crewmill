@@ -1260,17 +1260,15 @@ function readRestartRevivals(
       startedAt?: unknown;
       sessions?: unknown;
     } | null;
-    if (
-      !body ||
-      typeof body !== 'object' ||
-      typeof body.startedAt !== 'string' ||
-      !Array.isArray(body.sessions) ||
-      !body.sessions.every((id) => typeof id === 'string' && SESSION.test(id))
-    )
+    if (!body || typeof body !== 'object' || typeof body.startedAt !== 'string')
       return undefined;
-    return body.startedAt === startedAt
+    // A record of another start says nothing of this one: the next revival
+    // replaces it.
+    if (body.startedAt !== startedAt) return new Set();
+    return Array.isArray(body.sessions) &&
+      body.sessions.every((id) => typeof id === 'string' && SESSION.test(id))
       ? new Set(body.sessions as string[])
-      : new Set();
+      : undefined;
   } catch {
     return undefined;
   }
@@ -7470,7 +7468,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
    * for that start yet. Once revived, it is left to the other rules.
    */
   const restartRevivalFor = (id: string, lastActive: number) => {
-    if (!Number.isFinite(lastActive)) return undefined;
+    if (!SESSION.test(id) || !Number.isFinite(lastActive)) return undefined;
     const start = readDaemonStart();
     return start?.revived && lastActive < start.ms && !start.revived.has(id)
       ? start
@@ -7480,7 +7478,15 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     const start = daemonStart;
     if (!start?.revived || start.revived.has(id)) return;
     start.revived.add(id);
-    writeRestartRevivals(deps, start.at, start.revived);
+    // The successor is already launched: a record that cannot be written
+    // must not stop the pass before the old session is archived.
+    try {
+      writeRestartRevivals(deps, start.at, start.revived);
+    } catch (error) {
+      deps.out(
+        `recycle-restart-revivals.json could not be written: ${(error as Error).message.split('\n')[0]}`,
+      );
+    }
   };
   const wokenSessions = new Set<string>();
   const pendingWakes = readPendingWakes(deps, now);

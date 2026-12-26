@@ -5720,7 +5720,7 @@ describe('the capacity router (issue 3403)', () => {
           join(again.paths.root, 'recycle-restart-revivals.json'),
           JSON.stringify({
             startedAt: '2026-11-30T10:00:00.000Z',
-            sessions: [OLD],
+            sessions: [OLD, 'not a session'],
           }),
         );
         expect(recycle(again.deps, again.state)).toBe('done');
@@ -5752,18 +5752,26 @@ describe('the capacity router (issue 3403)', () => {
         },
       );
 
-      test('a record of revivals that cannot be read revives none, and says so', () => {
-        const t = claimant();
-        writeFileSync(
-          join(t.paths.root, 'recycle-restart-revivals.json'),
-          'not json',
-        );
-        expect(recycle(t.deps, t.state)).toBe('idle');
-        expect(mutating(t.calls)).toEqual([]);
-        expect(t.out).toContain(
-          'recycle-restart-revivals.json cannot be read: no session is revived after a daemon restart',
-        );
-      });
+      test.each([
+        'not json',
+        JSON.stringify([OLD]),
+        JSON.stringify({ sessions: [] }),
+        JSON.stringify({ startedAt: STARTED, sessions: ['not a session'] }),
+      ])(
+        'a record of revivals that cannot be read revives none, and says so: %s',
+        (record) => {
+          const t = claimant();
+          writeFileSync(
+            join(t.paths.root, 'recycle-restart-revivals.json'),
+            record,
+          );
+          expect(recycle(t.deps, t.state)).toBe('idle');
+          expect(mutating(t.calls)).toEqual([]);
+          expect(t.out).toContain(
+            'recycle-restart-revivals.json cannot be read: no session is revived after a daemon restart',
+          );
+        },
+      );
 
       test('a claimant waiting on a declared dependency is left for the dependency wake', () => {
         const t = claimant({
