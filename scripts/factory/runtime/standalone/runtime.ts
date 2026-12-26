@@ -463,6 +463,12 @@ export function createStandaloneRuntime(
       settleArchivedWorkspace(sessions, workspaces, id);
     },
 
+    delete(id: string): void {
+      // `session` answers `not-found` for a record that is gone.
+      session(id);
+      sessions.remove(id);
+    },
+
     resume(id: string, prompt: string): Delivery {
       if (!prompt.trim()) refuse('a resume prompt needs text');
       let record: SessionRecord;

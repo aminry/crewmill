@@ -157,6 +157,9 @@ function makeStubRuntime(
     archive(id, options) {
       calls.push({ method: 'archive', args: [id, options ?? {}] });
     },
+    delete(id) {
+      calls.push({ method: 'delete', args: [id] });
+    },
     resume(id, prompt) {
       calls.push({ method: 'resume', args: [id, prompt] });
       return { delivered: true };
