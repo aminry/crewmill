@@ -161,3 +161,33 @@ test('a found folder that no PATH entry names stops the installer, naming the to
     `test-installer: gh is in ${at.elsewhere}, which no PATH entry names as written; put that folder on PATH`,
   );
 });
+
+test('--first puts a folder before the tools’ folders, once, and refuses a copy of a tool in it', () => {
+  // The installation's own commands, also the folder gh was found in.
+  const at = folders({ commands: ['crewmill-task', 'gh'], tools: ['git'] });
+  const first = jobPath(`${at.tools}:${at.commands}:/usr/bin:/bin`, [
+    '--first',
+    `${at.commands}/`,
+    'gh',
+    'git',
+  ]);
+  expect([first.status, first.stderr]).toEqual([0, '']);
+  expect(first.stdout.trim()).toBe(
+    `${at.commands}:${at.tools}:/usr/bin:/bin:/usr/sbin:/sbin`,
+  );
+  // A git in the commands folder would run in the job before the one found.
+  const shadow = folders({
+    commands: ['crewmill-task', 'git'],
+    tools: ['git'],
+  });
+  const refused = jobPath(`${shadow.tools}:/usr/bin:/bin`, [
+    '--first',
+    shadow.commands!,
+    'git',
+  ]);
+  expect(refused.status).toBe(1);
+  expect(refused.stdout).toBe('');
+  expect(refused.stderr.trim()).toBe(
+    `test-installer: ${shadow.commands}, which the job searches first, has another git than ${shadow.tools}/git; remove one of them, or put ${shadow.commands} before ${shadow.tools} on PATH`,
+  );
+});
