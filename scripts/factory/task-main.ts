@@ -123,7 +123,11 @@ import {
   holdingBundle,
   openBundleMembers,
 } from './bundles.ts';
-import { issueFacts, issueFactsWithBlockers } from './collectors/backlog.ts';
+import {
+  endedWhileOpen,
+  issueFacts,
+  issueFactsWithBlockers,
+} from './collectors/backlog.ts';
 import { taskStore } from './task-store/index.ts';
 import { withLock } from './lock.ts';
 import { join } from 'node:path';
@@ -748,7 +752,9 @@ function unbundle(
               ? held.waiting_for_issues
               : [],
           );
+          const ended = endedWhileOpen(held);
           const waiting = facts.fields.issue_dependencies.filter((id) => {
+            if (ended.has(id)) return false;
             const done = facts.blockers.completed.get(id);
             return done === undefined
               ? !known.has(id) || waited.has(id)

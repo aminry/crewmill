@@ -555,8 +555,20 @@ Within an urgency group, use one `rank:1` through `rank:9` label to set the orde
 If the project declares `task.waveOrder`, listed waves come next in that order, with unlisted waves after them.
 Within each listed wave and among unlisted waves, the legacy tie-breaks still apply: the slot's own label for ordinary work, flaky, bug, numeric wave order, size and issue number.
 Without a configured wave order, those same tie-breaks apply across all waves.
-Set `Depends on: #123, #456` on a standalone line in a non-plan issue's body to wait for every listed issue to close as completed.
-An open, unavailable, duplicate or not-planned prerequisite keeps the issue waiting, and `crewmill-task next` reports the remaining prerequisites when there is no available work.
+Set `Depends on: #123, #456` on a standalone line in a non-plan issue's body to wait for every listed issue to end.
+A prerequisite ends when its issue closes as completed, or while it stays open (for a later hosted, staging or week-long check) once its work is on `main`.
+An open prerequisite that is a plan task ends when the plan marks the task done, which takes landings on `main` that name all of its criteria; a landing that names only some of them (a split's first part) does not end it.
+Any other open prerequisite also ends when a pull request naming it (its `Refs:` or `Fixes:` lines, its closing lines or its `issue-N` branch) has landed on `main` since the issue last became open, no revert has taken that landing back, and no work on it is under way: no open pull request of the repository names it and no session holds a live claim on it.
+A landing that leaves such work behind is a step of the prerequisite, not its end, and a landing from before a reopening fixed what was filed then, not what the reopening says is broken.
+The issue last became open when the factory first saw it open (or saw it reopened), so a prerequisite first tracked after its pull request landed (labelled later, or in a project registered since) does not end by that landing and waits until it closes; one the factory does not track ends by any landing unless GitHub says it was reopened.
+A fork's open pull request holds no dependent, since anyone can open one.
+The backlog collector reads main's history for this once a pass, and only when such a landing exists.
+Once a dependent has seen a prerequisite end, work started on it later (a fix for a failed check, after a reopen too) does not hold that dependent again, while a revert of every landing that names it does.
+A pass that cannot read `main` holds the dependent but keeps that its prerequisite ended, so a fix opened meanwhile does not hold it once `main` reads again.
+The live check before a start and `crewmill-task unbundle` take a landed end from the last collect without reading `main` again, so a revert that lands between a collect and a start holds the dependent from the next pass.
+While a revert on `main` matches no landing (`reverts.txt`, below), no landing ends a prerequisite.
+An unavailable, duplicate or not-planned prerequisite keeps the issue waiting, and `crewmill-task next` reports the remaining prerequisites when there is no available work.
+`crewmill status` lists under `Dependencies ended` every open issue with an ended dependency and how each ended (closed, landed in a pull request, or plan task done), so a lead can tell why a task started while its prerequisite is still open.
 GitHub's own "blocked by" issue dependencies count the same way: the backlog collector merges them with the `Depends on:` line, reading an issue's blockers only when GitHub's summary counts one, and takes each blocker's closure from that read (a blocker in another repository waits as `owner/repo#N`).
 A failed, short, truncated or malformed blocker read fails the collector pass rather than offering the issue as free; the live check before a start and `crewmill-task unbundle` read them too.
 Use `crewmill-task claim <issue>` to take a specific issue.
@@ -902,7 +914,7 @@ Only the owner's shell or the current lead session runs it.
 - It refuses a goal with no approval, and a design whose head is no longer the one the newest approval names.
 - Each task becomes one issue under the goal (a GitHub sub-issue), with the task's title, its acceptance criteria, the labels `role:<role>` and `size:<size>`, the block's `wave` (else the first of `task.startWaves`, else of `task.waveOrder`) and its `epic`, each with the project's label prefixes.
   It notes a wave that `task.startWaves` does not list, since no builder starts on such an issue.
-- Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those is closed as completed.
+- Tasks are filed after the tasks they depend on, so each issue's `Depends on: #N, #M` line names real issues, and the dispatcher holds it until each of those has ended (closed as completed, or its work landed on `main`).
 - Each issue's body starts with a `crewmill-goal-task` marker naming the goal and the task key.
   Only an issue the factory's login opened, with the marker on its first line, counts as a filed task: anyone may open an issue that carries a marker, and such an issue is never put under the goal, recorded or closed.
   A run reads every issue changed since the goal's first approval and files only the tasks no issue carries a marker for, so a second run files nothing, a create whose answer was lost is found, and an issue that was filed but not put under the goal is put under it.
