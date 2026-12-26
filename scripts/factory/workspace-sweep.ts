@@ -54,6 +54,7 @@ import { sharedRoot, type Paths } from './log.ts';
 import { ROW } from './roster.ts';
 import {
   RuntimeError,
+  runtimeDaemonDown,
   runtimeFor,
   type AgentRuntime,
   type RuntimeSession,
@@ -467,6 +468,8 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   try {
     rawWorkspaces = runtime.workspace.list();
   } catch (error) {
+    // A daemon that is not running skips the tick (factory-main.ts).
+    if (runtimeDaemonDown(error)) throw error;
     if (error instanceof RuntimeError && error.reason === 'unreadable-entry')
       return 'the workspace list had an unreadable entry';
     return 'the workspace list could not be read';
@@ -489,7 +492,8 @@ function gather(deps: WorkspaceSweepDeps): Evidence | string {
   let rawAgents: RuntimeSession[];
   try {
     rawAgents = runtime.list({ global: true, includeArchived: true });
-  } catch {
+  } catch (error) {
+    if (runtimeDaemonDown(error)) throw error;
     return 'the session list could not be read';
   }
   if (!rawAgents.length) return 'the session list could not be read';
