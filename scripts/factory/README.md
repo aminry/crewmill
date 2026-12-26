@@ -1291,6 +1291,7 @@ On an installation set to `standalone`, the lead and the other standing seats ru
   Every line it shows is printable, as setup's output is (`printable.ts`): a model's text and the messages it quotes cannot reach the terminal as escape sequences.
   From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line and waits until the session settles, ending at once when the session is held or archived (naming the lines no turn took), and exits 1 when a line was refused or not taken, the session is held or archived, or its last turn failed.
   On a Paseo installation it refuses and points at the Paseo app.
+- The dashboard's Chat view shows the same conversation in a browser ([Chat](dashboard/README.md#chat)); both read a session through `runtime/standalone/session-feed.ts`.
 - `crewmill workspace-sweep` runs a pass of its own over the runtime's records, which cleans up the worktrees and records archiving kept ([Workspace sweep](#on-the-standalone-runtime)).
 
 #### Cost and usage on the standalone runtime

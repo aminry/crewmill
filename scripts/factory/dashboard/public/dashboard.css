@@ -335,7 +335,8 @@ body[data-conn='down'] .fresh .live {
   inset: auto 0 0 0;
   z-index: 6;
   display: none;
-  grid-template-columns: repeat(4, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--line);
   background: var(--surface);
@@ -375,7 +376,8 @@ main {
 body[data-view='brief'] #view-brief,
 body[data-view='landing'] #view-landing,
 body[data-view='plan'] #view-plan,
-body[data-view='log'] #view-log {
+body[data-view='log'] #view-log,
+body[data-view='chat'] #view-chat {
   display: block;
 }
 body[data-view='brief'] main,
@@ -385,6 +387,9 @@ body[data-view='log'] main {
 body[data-view='landing'] main,
 body[data-view='plan'] main {
   max-width: 1376px;
+}
+body[data-view='chat'] main {
+  max-width: 960px;
 }
 
 .block > .head {
@@ -2063,4 +2068,180 @@ body[data-view='plan'] main {
 }
 .passkey-popover [hidden] {
   display: none;
+}
+
+/* ------------------------------------------------------------ the chat */
+
+/* A standalone session's conversation, newest last: the owner's messages on
+   the right in the highlighter, other messages to the session on the left on
+   paper, and the session's own words as plain text. */
+.chat-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.chat-pick[hidden],
+.chat-form[hidden] {
+  display: none;
+}
+.chat-pick select {
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 600 13.5px/1.2 var(--font-ui);
+}
+.chat-log {
+  min-height: 240px;
+  max-height: 64vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.chat-list {
+  display: grid;
+  gap: 10px;
+}
+.chat-msg {
+  min-width: 0;
+  max-width: min(88%, 720px);
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.chat-msg.own {
+  justify-self: end;
+  border-color: color-mix(in srgb, var(--highlight) 70%, var(--line));
+  background: color-mix(in srgb, var(--highlight) 24%, var(--surface));
+}
+.chat-msg.in {
+  justify-self: start;
+  background: var(--paper);
+}
+.chat-msg.reply {
+  justify-self: stretch;
+  max-width: none;
+  padding: 2px 0;
+  border: 0;
+}
+.chat-who {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font: 600 12px/1.3 var(--font-ui);
+}
+.chat-text {
+  font-size: 14.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-turn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+  color: var(--muted);
+  font: 600 11.5px/1 var(--font-ui);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.chat-turn::before,
+.chat-turn::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.chat-tool {
+  min-width: 0;
+  color: var(--muted);
+  font: 400 12.5px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.chat-tool::before {
+  content: '· ';
+}
+.chat-tool + .chat-tool {
+  margin-top: -6px;
+}
+.chat-ended,
+.chat-state,
+.chat-working {
+  color: var(--muted);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.chat-ended.wrong,
+.chat-state.wrong {
+  color: var(--pen);
+}
+.chat-empty {
+  padding: 24px 0;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+.chat-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.chat-label {
+  color: var(--muted);
+  font: 600 12.5px/1.2 var(--font-ui);
+}
+.chat-input {
+  width: 100%;
+  min-height: 76px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 400 14.5px/1.45 var(--font-ui);
+  resize: vertical;
+}
+.chat-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.chat-actions .ask-status {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.chat-actions .option-btn {
+  flex: none;
+  width: auto;
+  padding: 8px 14px;
+  border: 1px solid var(--ink);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--surface);
+  font: 600 13.5px/1.3 var(--font-ui);
+  white-space: nowrap;
+}
+.chat-actions .option-btn:hover:not(:disabled) {
+  background: var(--ink);
+  opacity: 0.9;
+}
+.chat-note {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+@media (max-width: 720px) {
+  .chat-log {
+    max-height: max(240px, calc(100dvh - 340px));
+    padding: 12px;
+  }
+  .chat-msg {
+    max-width: 94%;
+  }
 }
