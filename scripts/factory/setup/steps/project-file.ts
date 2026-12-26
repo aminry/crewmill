@@ -12,6 +12,7 @@
 // The `custom` preset, for a product with a fleet, staging or resets, stays the
 // agent-assisted onboarding (`crewmill init`): the step asks a person to run it.
 import { stringify } from 'yaml';
+import { firstSetupCommand } from '../factory-root.ts';
 import {
   GITHUB_ACTIONS_APP_ID,
   PRESETS,
@@ -335,7 +336,7 @@ export function onboardingBody(
     '',
     '## Next',
     '',
-    'Review the files and merge this pull request, then run setup again (`scripts/setup.sh` on a first install, else `crewmill setup`): its next steps install the factory for this repository and apply the labels, the default branch ruleset and the merge settings the project file names.',
+    `Review the files and merge this pull request, then run setup again (\`${firstSetupCommand()}\` on a first install, else \`crewmill setup\`): its next steps install the factory for this repository and apply the labels, the default branch ruleset and the merge settings the project file names.`,
     '',
   ].join('\n');
 }
