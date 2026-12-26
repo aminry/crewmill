@@ -78,8 +78,9 @@ export default {
     const checked = ensureScratchRoot(scratch, {
       uid: process.getuid!(),
       home: homedir(),
+      // The factory code that runs: the checkout under test may be a clone
+      // in the scratch root, since nothing here deletes outside its run.
       repo: resolve(import.meta.dirname, '../../..'),
-      protectedRepos: [checkout],
     });
     if ('refused' in checked) {
       err(`contract local: the scratch root is refused: ${checked.refused}`);

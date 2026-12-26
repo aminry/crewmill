@@ -258,7 +258,7 @@ const breakTheSuite = (w: World) => {
 };
 
 describe('crewmill contract local', () => {
-  test("a passing suite prints a pass line with its log and leaves no clone", () => {
+  test('a passing suite prints a pass line with its log and leaves no clone', () => {
     const w = world();
     const factorySha = git(w.factory, 'rev-parse', 'HEAD');
     const ran = contractLocal(w);
@@ -278,9 +278,7 @@ describe('crewmill contract local', () => {
     expect(text).toContain(
       ' ✓ scripts/factory/contract/settings.test.ts > the project file names its repository',
     );
-    expect(text).toContain(
-      `project at ${git(w.project, 'rev-parse', 'HEAD')}`,
-    );
+    expect(text).toContain(`project at ${git(w.project, 'rev-parse', 'HEAD')}`);
     expect(text.trimEnd().split('\n').at(-1)).toBe('result: passed');
   });
 

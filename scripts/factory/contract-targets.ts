@@ -64,9 +64,7 @@ export function contractTargets(
   factoryRepo: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ContractTarget[] {
-  return installationTargets(run, factoryRepo, env).map(
-    ({ target }) => target,
-  );
+  return installationTargets(run, factoryRepo, env).map(({ target }) => target);
 }
 
 /** The installation's targets with their ids (`crewmill contract local`). */

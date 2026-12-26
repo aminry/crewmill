@@ -165,15 +165,7 @@ function runProject(
   // A fresh clone has the default branch checked out and `origin/HEAD` set,
   // which is what the factory reads the project's settings from.
   if (
-    git([
-      'clone',
-      '--quiet',
-      '--depth=1',
-      '--no-tags',
-      '--',
-      url,
-      product,
-    ]).code
+    git(['clone', '--quiet', '--depth=1', '--no-tags', '--', url, product]).code
   )
     return { state: 'failed', reason: 'the project cannot be cloned' };
   const head = git(['-C', product, 'rev-parse', 'HEAD']).stdout.trim();

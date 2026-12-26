@@ -104,7 +104,16 @@ The factory reads it from the reviewed default branch, validates it on every sta
 The factory is TypeScript run directly by Node, with its tests running against a bundled example project, so no real project is needed to develop it.
 [Contributing](CONTRIBUTING.md) covers the setup, the checks and how a change lands, and [Factory CI and the contract suites](docs/contributing/ci.md) covers what CI runs and how each project's contract suite guards a factory change.
 
-When a change alters what the factory reads from a project, also run that project's contract suite from a separate clone of the factory, with the project checked out as `product/`:
+When a change alters what the factory reads from a project, also run the installation's other projects' contract suites against it, from the factory checkout that holds the change:
+
+```sh
+crewmill contract local [--project <id>] [--ref <factory ref>]
+```
+
+It clones the factory at the commit (by default the checkout's `HEAD`, so commit the change first) and each enabled project at its default branch into a folder of its own in the scratch root, stages, installs and runs each suite and its typecheck as the installation's contract runs do, and prints one line per project with its log.
+It writes nothing outside the scratch root and posts nothing.
+A suite that passes leaves only its log; one that fails keeps its clones and prints their path, and the command exits non-zero.
+Without an installation, run a project's suite by hand from a separate clone of the factory, with the project checked out as `product/`:
 
 ```sh
 git clone <the project repository> product
