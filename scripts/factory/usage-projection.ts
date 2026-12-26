@@ -10,7 +10,12 @@
 // value the history cannot support is null (unknown), never zero.
 import { seatOf, USAGE_POLICY } from './project.ts';
 import { routingSettings } from './project-operations.ts';
-import type { HistoryEntry, Reading, UsageReadings } from './usage.ts';
+import {
+  HISTORY_KEEP_MS,
+  type HistoryEntry,
+  type Reading,
+  type UsageReadings,
+} from './usage.ts';
 
 const HOUR = 60 * 60_000;
 const WEEK = 7 * 24 * HOUR;
@@ -334,6 +339,61 @@ const known = (value: number | null, text: (value: number) => string) =>
   value === null ? 'unknown' : text(value);
 const burnText = (value: number | null) =>
   known(value, (rate) => `${Number(rate.toFixed(2))}%/h`);
+
+/** Replay the last forecast before the final day without using later readings. */
+export function resetErrors(
+  history: readonly HistoryEntry[],
+  current: UsageReadings,
+  account: string,
+  now: Date,
+): string[] {
+  const readings = weeklyReadings(history, current, account, now).filter(
+    (one) =>
+      Number.isFinite(Date.parse(one.resetsAt)) &&
+      Number.isFinite(Date.parse(one.observedAt)) &&
+      Number.isFinite(one.usedPct),
+  );
+  const retainedFrom = now.getTime() - HISTORY_KEEP_MS;
+  const lines: string[] = [];
+  for (let end = 0; end < readings.length; end++) {
+    const final = readings[end]!;
+    const reset = Date.parse(final.resetsAt);
+    if (
+      reset > now.getTime() ||
+      reset - 48 * HOUR <= retainedFrom ||
+      readings.slice(end + 1).some((one) => sameWindow(one, final.resetsAt))
+    )
+      continue;
+    const cutoff = reset - 24 * HOUR;
+    const sample = readings
+      .slice(0, end)
+      .reverse()
+      .find(
+        (one) =>
+          sameWindow(one, final.resetsAt) &&
+          Date.parse(one.observedAt) <= cutoff,
+      );
+    // Allow six hours for the interpolation point before the 24-hour burn span.
+    if (
+      reset - WEEK <= retainedFrom &&
+      (!sample || Date.parse(sample.observedAt) - 30 * HOUR <= retainedFrom)
+    )
+      continue;
+    const forecast = sample
+      ? projectUsage([], readings.slice(0, end), new Date(sample.observedAt), [
+          { account, roles: [], paced: true },
+        ])[0]?.projectedPct
+      : null;
+    const error =
+      forecast == null || Date.parse(final.observedAt) <= cutoff
+        ? 'unknown'
+        : Number((forecast - final.usedPct).toFixed(2)) + ' pp';
+    lines.push(
+      `    reset ${final.resetsAt} forecast error (forecast minus last observed use at ${final.observedAt}): ${error}`,
+    );
+  }
+  return lines;
+}
 
 /** The lines `crewmill capacity` prints under an account. */
 export function projectionLines(
