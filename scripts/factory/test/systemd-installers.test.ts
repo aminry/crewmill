@@ -132,6 +132,38 @@ test('every job installer writes, loads and removes a systemd user unit', () => 
     );
   }
 
+  // The session retention pass runs in the workspace-sweep job's ticks: off
+  // unless the installer is given its mode, and only a known one.
+  expect(readFileSync(unit('workspace-sweep'), 'utf8')).not.toContain(
+    'FACTORY_SESSION_RETENTION',
+  );
+  const retention = (mode: string) =>
+    spawnSync(
+      'bash',
+      [join(factory, 'scripts/factory/workspace-sweep/install.sh'), 'dry'],
+      {
+        env: {
+          ...systemd,
+          FACTORY_PRODUCT_DIR: product,
+          FACTORY_SESSION_RETENTION: mode,
+        },
+        encoding: 'utf8',
+        timeout: 60_000,
+      },
+    );
+  expect(retention('dry').status).toBe(0);
+  expect(asked()).toEqual(loads('workspace-sweep'));
+  expect(readFileSync(unit('workspace-sweep'), 'utf8')).toContain(
+    'Environment="FACTORY_SESSION_RETENTION=dry"',
+  );
+  expect(retention('yes')).toMatchObject({
+    status: 2,
+    stderr: expect.stringContaining(
+      'FACTORY_SESSION_RETENTION is off, dry or on',
+    ),
+  });
+  expect(asked()).toEqual([]);
+
   // The kept-alive jobs: the supervisor and the dashboard run from their folders.
   const supervisor = join(
     home,

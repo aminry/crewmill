@@ -359,6 +359,30 @@ export function createSessionStore(options: SessionStoreOptions) {
       );
     },
 
+    /**
+     * Delete an archived session whose turn has ended, under its record's
+     * lock: its folder (inbox, turns, MCP file), its log and, last, its
+     * record, so a removal cut short leaves a record that the next one
+     * finishes. Refuses any other session.
+     */
+    remove(id: string): void {
+      withLock(
+        lockPath(id),
+        () => {
+          const record = store.read(id);
+          if (record.status !== 'archived' || record.turn)
+            throw new RuntimeError(
+              `session ${id} is ${record.turn ? `running turn ${record.turn.n}` : record.status}; only an archived session whose turn has ended is deleted`,
+              { reason: 'invalid-shape' },
+            );
+          rmSync(folder(id), { recursive: true, force: true });
+          rmSync(store.logPath(id), { force: true });
+          rmSync(recordPath(id));
+        },
+        { timeoutMs: 10_000 },
+      );
+    },
+
     /** Add one line to the session's log. */
     log(id: string, line: string) {
       ensureRoot();

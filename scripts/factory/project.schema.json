@@ -74,6 +74,19 @@
         }
       }
     },
+    "sessions": {
+      "description": "The factory's own sessions of the project's team.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retentionDays": {
+          "description": "Days an archived session is kept before the opt-in retention pass (FACTORY_SESSION_RETENTION) may delete it; 30 when absent.",
+          "type": "integer",
+          "minimum": 14,
+          "maximum": 3650
+        }
+      }
+    },
     "notices": {
       "description": "Lead-notice reduction settings, enabled by default for every project.",
       "type": "object",

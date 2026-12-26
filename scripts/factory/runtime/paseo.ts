@@ -334,6 +334,17 @@ export const paseoArchiveArgs = (
   ...(force ? ['--force'] : []),
 ];
 
+/**
+ * Exact `paseo` argument list that hard-deletes a session. Paseo takes an ID
+ * prefix here, so only a whole session ID is passed: a prefix could name
+ * another session.
+ */
+export const paseoDeleteArgs = (id: string): string[] => [
+  'delete',
+  requireValue(id, 'session id', PASEO_SESSION_ID),
+  '--json',
+];
+
 /** Exact `paseo` argument list that archives a workspace. */
 export const paseoWorkspaceArchiveArgs = (id: string): string[] => [
   'workspace',
@@ -1093,6 +1104,19 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     archive(id: string, options: { force?: boolean } = {}): void {
       const args = paseoArchiveArgs(id, options);
       ran(args, run('paseo', args));
+    },
+
+    delete(id: string): void {
+      const args = paseoDeleteArgs(id);
+      const result = run('paseo', args);
+      if (paseoError(result)?.code === 'AGENT_NOT_FOUND')
+        throw new RuntimeError(`paseo has no session ${id}`, {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'not-found',
+        });
+      ran(args, result);
     },
 
     resume(id: string, prompt: string): Delivery {
