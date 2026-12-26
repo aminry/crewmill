@@ -3060,7 +3060,7 @@ describe('an open pull request that closes another session’s issue (issue 47)'
   ) => {
     const t = setup({
       events: [
-        ready(4099),
+        ready(4099, { main_red: true }),
         ready(4100),
         ...(collected
           ? [
@@ -3138,6 +3138,12 @@ describe('an open pull request that closes another session’s issue (issue 47)'
       );
     },
   );
+
+  test('an urgent collected pull with an archived owner goes to a fresh seat for adoption', () => {
+    const t = dispatch('gone', 'Closes #4099', { collected: true });
+    expect(startedOn(t)).toEqual(['task=4099']);
+    expect(runs(t.calls)[0]!.join(' ')).toContain('crewmill-task adopt pr:300');
+  });
 
   test.each(['gone', 'none'] as const)(
     'one whose owner is %s is adopted by a fresh session on the issue',
