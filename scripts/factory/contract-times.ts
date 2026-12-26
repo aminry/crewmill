@@ -14,7 +14,13 @@
 // file's path and a bounded name of printable characters are kept, and the
 // watch's line names only the file: `crewmill status` shows the name.
 import { createHash } from 'node:crypto';
-import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 
 export const CONTRACT_TIMES = 'contract-test-times.json';
@@ -64,9 +70,12 @@ export interface TestTime {
 /**
  * The tests a run's log or output reports, by `<file> > <name>`, from the
  * reporter's complete lines; null when the log cannot be read: no such line,
- * one that is not the reporter's shape, or more than TESTS_MAX tests. A test
- * with no limit (a timeout of 0) is left out. A name reported twice keeps its
- * longest run.
+ * one that is not the reporter's shape, or more than TESTS_MAX tests. Only a
+ * test that passed counts: one that failed or timed out is the run's red
+ * result, which its owner already hears of, and a head that hangs its tests
+ * would otherwise use up each test's one alert (`once`) for the head's fault.
+ * A test with no limit (a timeout of 0) is left out. A name reported twice
+ * keeps its longest run.
  */
 export function parseTestTimes(log: string): Map<string, TestTime> | null {
   const times = new Map<string, TestTime>();
@@ -83,7 +92,10 @@ export function parseTestTimes(log: string): Map<string, TestTime> | null {
       return null;
     }
     if (!value || typeof value !== 'object') return null;
-    const { file, name, ms, timeoutMs } = value as Record<string, unknown>;
+    const { file, name, ms, timeoutMs, state } = value as Record<
+      string,
+      unknown
+    >;
     if (
       typeof file !== 'string' ||
       !contractTestFile(file) ||
@@ -94,15 +106,17 @@ export function parseTestTimes(log: string): Map<string, TestTime> | null {
       ms < 0 ||
       typeof timeoutMs !== 'number' ||
       !Number.isSafeInteger(timeoutMs) ||
-      timeoutMs < 0
+      timeoutMs < 0 ||
+      (state !== 'passed' && state !== 'failed')
     )
       return null;
-    if (timeoutMs === 0) continue;
+    if (timeoutMs === 0 || state !== 'passed') continue;
     const id = `${file} > ${shownTestName(name)}`;
     const known = times.get(id);
     if (!known || ms > known.ms)
       times.set(id, { ms: Math.round(ms), timeoutMs });
   }
+  // A run whose every test failed still had readable lines: nothing to keep.
   return seen ? times : null;
 }
 
@@ -155,16 +169,22 @@ export function readTestTimes(root: string): TimesState {
 
 /**
  * Keeps one run's test times for a project, dropping its oldest past
- * RUNS_KEPT and any test none of the kept runs reported. The caller holds the
- * contract turn (takeTurn), so no other run writes meanwhile.
+ * RUNS_KEPT, any test none of the kept runs reported, and, given `current`
+ * (the installation's targets now), every project not among them, whose
+ * `Contract: project <n>` place another project may hold by now. The caller
+ * holds the contract turn (takeTurn), so no other run writes meanwhile.
  */
 export function recordTestTimes(
   root: string,
   project: { repo: string; context: string },
   run: TimesRun,
   times: ReadonlyMap<string, TestTime>,
+  current?: readonly string[],
 ) {
   const state = readTestTimes(root);
+  if (current)
+    for (const repo of Object.keys(state.projects))
+      if (!current.includes(repo)) delete state.projects[repo];
   const kept = state.projects[project.repo];
   const entry: ProjectTimes =
     kept &&
@@ -208,9 +228,15 @@ export function recordTestTimes(
   state.projects[project.repo] = entry;
   const file = join(root, CONTRACT_TIMES);
   const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
-  chmodSync(temp, 0o600);
-  renameSync(temp, file);
+  try {
+    writeFileSync(temp, JSON.stringify(state), { mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, file);
+  } catch (error) {
+    // A full disk leaves no half-written file behind in the factory home.
+    rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 /** A test whose slowest kept run used over a share of its limit. */

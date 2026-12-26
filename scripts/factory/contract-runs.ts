@@ -1772,7 +1772,10 @@ function runOne(
     const stretch = worstStretch(stopPace());
     const pace = paceSummary(stretch);
     note(pace);
-    keepTestTimes(tests.stdout);
+    // A starved run measures the host, not its tests, and runs again.
+    if (starved(stretch))
+      note('test times: not kept, the host starved the run');
+    else keepTestTimes(tests.stdout);
     const types = step(
       'pnpm typecheck:contract',
       'pnpm',
@@ -1828,6 +1831,7 @@ function runOne(
         { repo: target.repo, context: target.context },
         { at: deps.now().toISOString(), head: item.head, log: logName },
         times,
+        deps.targets.map(({ repo }) => repo),
       );
     } catch (error) {
       deps.out(

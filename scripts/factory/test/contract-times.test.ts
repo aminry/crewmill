@@ -1,4 +1,10 @@
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
@@ -70,11 +76,7 @@ describe('reading a run log', () => {
           `${FILE} > the watch > routes a declared alert`,
           { ms: 19_830, timeoutMs: 30_000 },
         ],
-        // A test that timed out counts as long as it ran.
-        [
-          'scripts/factory/contract/cutover.test.ts > moves the same home and job settings',
-          { ms: 30_012, timeoutMs: 30_000 },
-        ],
+        // A test that timed out is left out: its run is red.
         // Its own limit, and its name on one line with single spaces; a test
         // with no limit is left out.
         [
@@ -93,6 +95,13 @@ describe('reading a run log', () => {
     expect(parseTestTimes(line({ ms: 'slow' }))).toBeNull();
     expect(parseTestTimes(line({ ms: -1 }))).toBeNull();
     expect(parseTestTimes(line({ timeoutMs: 1.5 }))).toBeNull();
+    expect(parseTestTimes(line({ state: 'skipped' }))).toBeNull();
+    expect(parseTestTimes(line({ state: undefined }))).toBeNull();
+    // More lines than one suite could have.
+    expect(parseTestTimes(line({}).repeat(5001))).toBeNull();
+    expect(parseTestTimes(line({}).repeat(5000))!.size).toBe(1);
+    // Readable, with no test that passed: nothing to keep, but no skip.
+    expect(parseTestTimes(line({ state: 'failed' }))).toEqual(new Map());
     expect(parseTestTimes(line({ name: ' ' }))).toBeNull();
     expect(
       parseTestTimes(line({ file: 'scripts/factory/test/watch.test.ts' })),
@@ -192,6 +201,34 @@ describe('the record', () => {
     });
   });
 
+  test('a project not among the current ones is dropped, and the others are kept', () => {
+    const root = testTempDir('contract-times-');
+    const second = { repo: 'owner/second', context: 'Contract: project 2' };
+    record(root, [times({ one: 1 })]);
+    record(root, [times({ two: 2 })], second);
+    expect(Object.keys(readTestTimes(root).projects).sort()).toEqual([
+      'owner/example',
+      'owner/second',
+    ]);
+    recordTestTimes(
+      root,
+      second,
+      { at: '2026-12-25T11:00:00Z', head: 'e'.repeat(40), log: 'x.log' },
+      times({ two: 3 }),
+      ['owner/second'],
+    );
+    expect(Object.keys(readTestTimes(root).projects)).toEqual(['owner/second']);
+  });
+
+  test('a write that fails leaves no temp file and throws', () => {
+    const root = testTempDir('contract-times-');
+    mkdirSync(join(root, CONTRACT_TIMES, 'x'), { recursive: true });
+    expect(() => record(root, [times({ one: 1 })])).toThrow();
+    expect(readdirSync(root).filter((name) => name !== CONTRACT_TIMES)).toEqual(
+      [],
+    );
+  });
+
   test('an unreadable record starts again', () => {
     const root = testTempDir('contract-times-');
     writeFileSync(join(root, CONTRACT_TIMES), '{"version":2}');
@@ -222,11 +259,15 @@ describe('what the lead is shown', () => {
       `Contract: project 1: ${FILE} > close: slowest 25 s, median 14 s of its 30 s limit (83%) in 3 of 4 runs`,
       `Contract: project 1: ${FILE} > creeping: slowest 19.5 s, median 10.5 s of its 30 s limit (65%) in 4 of 4 runs`,
     ]);
-    // At 60% exactly, or with nothing kept, nothing is listed.
+    // At 60% exactly, or with nothing kept, nothing is listed; at 80%
+    // exactly, nothing is alerted.
     const root = testTempDir('contract-times-');
     expect(contractTimesLines(root)).toEqual([]);
     record(root, [times({ edge: 18_000 })]);
     expect(contractTimesLines(root)).toEqual([]);
+    record(root, [times({ edge: 24_000 })]);
+    expect(contractTimesLines(root)).toHaveLength(2);
+    expect(contractTimeAlerts(root)).toEqual([]);
   });
 
   test(`the watch has one line per test over ${ALERT_SHARE * 100}%, naming only its file, with a subject that stays the test's`, () => {
@@ -280,11 +321,16 @@ describe('the reporter', () => {
       process.stdout.write = write;
     }
     expect(written).toHaveLength(2);
+    expect(JSON.parse(written[1]!.slice(TEST_TIME_PREFIX.length))).toEqual({
+      file: FILE,
+      name: 'times out',
+      ms: 5_001,
+      timeoutMs: 5_000,
+      state: 'failed',
+    });
+    // The failed one is read and left out.
     expect(parseTestTimes(written.join(''))).toEqual(
-      new Map([
-        [`${FILE} > suite > passes`, { ms: 13, timeoutMs: 30_000 }],
-        [`${FILE} > times out`, { ms: 5_001, timeoutMs: 5_000 }],
-      ]),
+      new Map([[`${FILE} > suite > passes`, { ms: 13, timeoutMs: 30_000 }]]),
     );
   });
 });

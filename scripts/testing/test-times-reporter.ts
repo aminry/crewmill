@@ -7,6 +7,9 @@
 // which `crewmill contract-runs` sets for its runs (contractBuildEnv), so a
 // project's own CI output stays as it was. Each line is written as its test
 // ends, so a run killed at its step's timeout still keeps the tests it ran.
+// Vitest's duration includes the test's beforeEach and afterEach hooks, which
+// hookTimeout bounds apart, so a test with heavy hooks reads somewhat closer
+// to its limit than its body alone runs.
 import type { Reporter, TestCase } from 'vitest/node';
 import { TEST_TIME_PREFIX } from '../factory/contract-times.ts';
 
