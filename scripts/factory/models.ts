@@ -13,7 +13,7 @@ import { readArchiveSlice, reviewArchiveFiles } from './review-archive.ts';
 import { withSecondSeats } from './project-roles.ts';
 import type { ProjectFile, WorkKindsConfig } from './project-types.ts';
 import { realRunner, type Runner } from './runner.ts';
-import { standardListPrice } from './tokens.ts';
+import { standardListPrice, utcDayOf } from './prices.ts';
 
 /** Normalized model identifier: strips any leading `provider/` prefix. */
 export function normalizeModel(raw: string | null | undefined): string {
@@ -1140,12 +1140,11 @@ export function collectProjectModelData(
       cost = session.tc.cost;
     } else {
       // A whole session's totals, priced on the UTC day it ended (or started,
-      // with no end that reads as a time).
-      const endMs = Date.parse(resolvedEnd ?? '');
-      const day = new Date(Number.isFinite(endMs) ? endMs : startMs)
-        .toISOString()
-        .slice(0, 10);
-      const tokCost = tokenFallbackDollars(model, session.tc?.tokens, day);
+      // with no end that reads as a time); with neither, they have no price.
+      const day = utcDayOf(Date.parse(resolvedEnd ?? '')) ?? utcDayOf(startMs);
+      const tokCost = day
+        ? tokenFallbackDollars(model, session.tc?.tokens, day)
+        : null;
       if (tokCost !== null) {
         cost = tokCost;
       } else {

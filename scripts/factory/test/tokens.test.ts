@@ -20,6 +20,7 @@ import {
   taskUsageReader,
   type Usage,
 } from '../tokens.ts';
+import { utcDayOf } from '../prices.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
 
@@ -757,8 +758,13 @@ describe('[Shop#3501] Antigravity sessions', () => {
     a.conversation(
       CASCADE,
       CASCADE,
-      ['2026-12-31T23:59:59Z', '2027-01-01T00:00:00Z'],
-      [0, 1].map((step) => ({
+      // A step past year 9999 has no day: its call is on the one before it.
+      [
+        '2026-12-31T23:59:59Z',
+        '2027-01-01T00:00:00Z',
+        '+010000-01-01T00:00:00Z',
+      ],
+      [0, 1, 2].map((step) => ({
         request: `r${String(step)}`,
         step,
         id: 1,
@@ -770,8 +776,9 @@ describe('[Shop#3501] Antigravity sessions', () => {
       [join(a.conversations, `${CASCADE}.db`)],
       null,
     );
+    expect(Object.keys(usage).sort()).toEqual(['2026-12-31', '2027-01-01']);
     expect(usage['2026-12-31']?.dollars).toBeCloseTo(FLASH_2026, 6);
-    expect(usage['2027-01-01']?.dollars).toBeCloseTo(FLASH_2027, 6);
+    expect(usage['2027-01-01']?.dollars).toBeCloseTo(2 * FLASH_2027, 6);
   });
 
   test('a session whose own conversation is gone is not readable, whatever its subagents left', () => {
@@ -1024,6 +1031,14 @@ describe('dated list prices', () => {
         previous = card.from;
       }
     }
+  });
+
+  test('a time has a UTC day only within years 0000 to 9999', () => {
+    expect(utcDayOf(Date.parse('2027-01-01T00:00:00Z'))).toBe('2027-01-01');
+    expect(utcDayOf(Date.parse('2026-12-31T23:59:59.999Z'))).toBe('2026-12-31');
+    expect(utcDayOf(Date.parse('+010000-01-01T00:00:00Z'))).toBeUndefined();
+    expect(utcDayOf(Number.NaN)).toBeUndefined();
+    expect(utcDayOf(9e15)).toBeUndefined();
   });
 
   test('a day that is not a UTC date is refused, not priced on some card', () => {

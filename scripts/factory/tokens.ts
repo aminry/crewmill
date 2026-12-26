@@ -48,6 +48,7 @@ import {
 import {
   isUtcDay,
   listPrice,
+  utcDayOf,
   standardListPrice,
   type RequestTokens,
 } from './prices.ts';
@@ -692,9 +693,8 @@ export function readAntigravityUsage(
         const metadata = row?.metadata;
         if (!(metadata instanceof Uint8Array)) return undefined;
         const seconds = field(nested(wire(metadata), 1), 1)?.varint;
-        return seconds === undefined
-          ? undefined
-          : new Date(seconds * 1000).toISOString().slice(0, 10);
+        // A time with no UTC day (past year 9999) is no time at all.
+        return seconds === undefined ? undefined : utcDayOf(seconds * 1000);
       };
       const calls = (
         db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx').all() as {

@@ -207,6 +207,13 @@ export const PRICES: Record<string, Price> = {
 /** Whether `day` is a UTC date as the price table dates its cards (`YYYY-MM-DD`). */
 export const isUtcDay = (day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day);
 
+/** The UTC day of a time in milliseconds, or undefined for one with no such day (not a time, or past year 9999). */
+export function utcDayOf(ms: number): string | undefined {
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return undefined;
+  const day = new Date(ms).toISOString().slice(0, 10);
+  return isUtcDay(day) ? day : undefined;
+}
+
 /**
  * The card of a model as a harness names it, on a UTC day: Antigravity names a
  * Claude model with its effort (`claude-opus-5-5-high`), which is priced as
