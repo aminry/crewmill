@@ -402,6 +402,10 @@ describe('crewmill goal check', () => {
       'docs/plans/settings-page.md: 2 tasks in the crewmill-tasks block on line 5',
       '  read-model  M  backend   Read the settings through one module',
       '  page        S  frontend  Show the settings on one page  (after read-model)',
+      'Critical path (2 steps): read-model -> page',
+      'Step 1: width 1, seats: 1 backend',
+      'Step 2: width 1, seats: 1 frontend',
+      'Warning: serial plan. Check whether page needs all of read-model or can start once its interface is defined.',
       '2 tasks, estimated $13.00 (2 x median $6.50 over 20 tasks)',
       `posted ${GOAL_STATUS} on cccccccc: success, goal #41: 2 tasks, estimated $13.00 (2 x median $6.50 over 20 tasks)`,
     ]);
