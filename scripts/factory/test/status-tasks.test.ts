@@ -232,6 +232,29 @@ test('status names why each urgent issue no session works on has not started, an
   expect(statusLines(input({ state: emptyState() }))).toContain(
     'Urgent issues no session works on: none',
   );
+  const pull = state.subjects['pr:4334']!;
+  pull.fields.owner = 'live-owner';
+  expect(statusLines(input({ state })).join('\n')).toContain(lines[at + 1]);
+  state.subjects['agent:backend-b'] = subject(
+    'agent:backend-b',
+    'gone',
+    {},
+    { agent: 'live-owner' },
+  )[1];
+  expect(statusLines(input({ state })).join('\n')).toContain(lines[at + 1]);
+  const seat = state.subjects['agent:backend-b']!;
+  seat.state = 'running';
+  seat.fields.listed_sessions = ['live-owner'];
+  expect(statusLines(input({ state })).join('\n')).not.toContain(
+    '#4321: a builder seat can take it',
+  );
+  delete seat.fields.listed_sessions;
+  const issue = state.subjects['issue:4321']!;
+  issue.fields.task_role = 'unserved';
+  const blocked = statusLines(input({ state }));
+  expect(blocked).toContain('No seat can start: 1');
+  expect(blocked.join('\n')).toContain('#4321: no seat can start it (above)');
+  issue.fields.task_role = 'backend';
   // A standing lead request names the one slot that may start it.
   state.subjects['issue:4321']!.fields.adopt_request = {
     pr: 4334,
