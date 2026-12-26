@@ -26,7 +26,7 @@ These held for systemd 255 on Ubuntu 24.04 (a Lima VM) on 2026-12-25.
 
 ## Check the setup plan on Linux from a person's shell
 
-Factory CI's `Setup plan on Linux` job (`scripts/ci/linux-setup-plan.ts`) runs setup from a fresh clone, an empty home folder and that home as the working folder, as a person on a new machine does.
+The first step of Factory CI's `Setup on Linux` job (`scripts/ci/linux-setup-plan.ts`) runs setup from a fresh clone, an empty home folder and that home as the working folder, as a person on a new machine does.
 Its first runs on Ubuntu 24.04 found three faults that the Mac and the tests had never shown (issue 270).
 
 - A probe of `systemctl --user` needs XDG_RUNTIME_DIR as the scheduler does.
@@ -46,6 +46,12 @@ A job starts in `/` (systemd's `WorkingDirectory=/`, launchd's default) and an i
 So a script installs with `pnpm_install_in <folder>` (`scripts/factory/project-env.sh`), which runs `pnpm install` in a subshell inside the folder, and TypeScript gives the runner a `cwd` (`runSuite` in `contract-runs.ts`).
 `scripts/factory/test/pnpm-working-folder.test.ts` fails on any factory script or workflow that points pnpm at another folder (`--dir`, `-C`, `--prefix`), and the fixtures' pnpm stand-ins refuse those options too.
 A Mac with Homebrew's pnpm never shows this, since that pnpm switches to the pinned version itself.
+
+## Give a job the programs its installer found
+
+An installer checks each tool a job runs with `command -v` and gives the job a `PATH` of their folders.
+Prepending each folder in turn let a later tool's folder shadow an earlier one: on a hosted Ubuntu runner `/usr/bin`, which holds git and curl, came ahead of the folder of the `gh` found first, so the collect job ran the system's `gh` (found by `Setup on Linux`, issue 315).
+`job_path` (`scripts/factory/project-env.sh`) lists each tool's folder once, in the installing shell's `PATH` order, so every tool resolves in the job to the very program the installer found; `scripts/factory/test/job-path.test.ts` holds it.
 
 ## Check a real install on Linux
 

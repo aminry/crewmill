@@ -1,6 +1,6 @@
-// The Linux setup job (ci.yml, "Setup plan on Linux"): a first install's setup
-// plan, run as a person runs it on a Linux machine with systemd, from a fresh
-// clone of this checkout, and held to what Linux has.
+// The first step of the Linux setup job (ci.yml, "Setup on Linux"): a first
+// install's setup plan, run as a person runs it on a Linux machine with
+// systemd, from a fresh clone of this checkout, and held to what Linux has.
 //
 //   node scripts/ci/linux-setup-plan.ts
 //

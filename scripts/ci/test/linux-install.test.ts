@@ -2,7 +2,7 @@
 // git reaches `git@github.com:<owner>/<repo>.git` in bare repositories of a
 // local folder, and nothing else.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
@@ -81,6 +81,16 @@ test('it serves no other host, no other command and no missing repository', () =
     255,
   );
   expect(run('git@github.com', 'cat /etc/passwd').status).toBe(255);
+  // Only git's program on one repository of the folder: nothing after it runs.
+  const marker = join(root, 'ran');
+  for (const command of [
+    `git-upload-pack ''; touch ${marker}; '`,
+    `git-upload-pack 'acme/shop.git'; touch ${marker}`,
+    "git-upload-pack '../github/acme/shop.git'",
+    `git-upload-pack '${root}'`,
+  ])
+    expect(run('git@github.com', command).status).toBe(255);
+  expect(existsSync(marker)).toBe(false);
   expect(run('-G', 'git@github.com').status).toBe(0);
   expect(
     git(root, 'clone', '--quiet', 'git@github.com:acme/other.git', 'other')

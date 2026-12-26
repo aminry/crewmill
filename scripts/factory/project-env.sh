@@ -74,6 +74,44 @@ pnpm_install_in() {
   (cd -- "$1" && shift && pnpm install "$@")
 }
 
+# The PATH a job gets from its installer: the folder of each tool as this
+# shell finds it, each once, in this shell's PATH order, then the system
+# folders. So every tool resolves in the job to the very program found here:
+# a later tool's folder (git's /usr/bin) can never shadow an earlier one's
+# copy (a newer gh in a user folder), as prepending each folder in turn did.
+#   path=$(job_path <installer> <tool>...)
+job_path() {
+  job_path_name=$1
+  shift
+  job_path_found=
+  for job_path_tool in "$@"; do
+    job_path_program=$(command -v -- "$job_path_tool") || {
+      echo "$job_path_name: $job_path_tool is not on PATH" >&2
+      return 1
+    }
+    case $job_path_program in
+      /*) ;;
+      *)
+        echo "$job_path_name: $job_path_tool is not a program on PATH ($job_path_program)" >&2
+        return 1
+        ;;
+    esac
+    job_path_found="$job_path_found:$(dirname -- "$job_path_program")"
+  done
+  job_path_found="$job_path_found:"
+  job_path_dirs=
+  job_path_rest=$PATH:
+  while [ -n "$job_path_rest" ]; do
+    job_path_entry=${job_path_rest%%:*}
+    job_path_rest=${job_path_rest#*:}
+    [ "$job_path_entry" = / ] || job_path_entry=${job_path_entry%/}
+    case $job_path_found in *":$job_path_entry:"*) ;; *) continue ;; esac
+    case ":$job_path_dirs:" in *":$job_path_entry:"*) continue ;; esac
+    job_path_dirs="$job_path_dirs:$job_path_entry"
+  done
+  printf '%s\n' "${job_path_dirs#:}:/usr/bin:/bin:/usr/sbin:/sbin"
+}
+
 ensure_factory_dependencies() {
   if [ -f "$1/pnpm-lock.yaml" ] && { [ ! -f "$1/node_modules/.modules.yaml" ] || [ "$1/pnpm-lock.yaml" -nt "$1/node_modules/.modules.yaml" ]; }; then
     CI=true pnpm_install_in "$1" --ignore-workspace --prod --frozen-lockfile --ignore-scripts --prefer-offline

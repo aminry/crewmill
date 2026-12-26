@@ -75,11 +75,19 @@ while [ $# -gt 1 ]; do
 done
 [ "$host" = git@github.com ] || { echo "github ssh stand-in: no host $host" >&2; exit 255; }
 for command; do :; done
-case "$command" in
-  "git-upload-pack '"*|"git-receive-pack '"*|"git-upload-archive '"*) ;;
+# git's remote command: its program, then the repository in single quotes.
+program=\${command%% *}
+repository=\${command#"$program "}
+case "$program" in
+  git-upload-pack|git-receive-pack|git-upload-archive) ;;
   *) echo "github ssh stand-in: not a git command: $command" >&2; exit 255 ;;
 esac
-cd '${github}' && exec sh -c "$command"
+repository=\${repository#"'"}
+repository=\${repository%"'"}
+case "$repository" in
+  *..*|/*|*[!A-Za-z0-9._/-]*|'') echo "github ssh stand-in: not a repository: $command" >&2; exit 255 ;;
+esac
+cd '${github}' && exec "$program" "$repository"
 `;
 }
 
@@ -384,29 +392,29 @@ function outside(keep: boolean): number {
   const user = `crewmill-${Math.random().toString(36).slice(2, 8)}`;
   // Readable by the new user, which cannot read the caller's checkout.
   const shared = mkdtempSync(join(tmpdir(), 'linux-install-'));
-  chmodSync(shared, 0o755);
-  const factory = join(shared, 'factory.git');
-  // The factory's repository: this checkout's HEAD as main, as one commit
-  // with no parent. A checkout (CI's) can be shallow, and a local clone of a
-  // shallow repository (update.sh's release candidate) lacks what it fetched.
-  const head = git(source, 'rev-parse', 'HEAD');
-  const tree = join(shared, 'factory-tree');
-  mkdirSync(tree);
-  execFileSync('sh', [
-    '-c',
-    'git -C "$1" archive HEAD | tar -x -C "$2"',
-    'sh',
-    source,
-    tree,
-  ]);
-  git(tree, 'init', '--quiet', '--initial-branch=main');
-  git(tree, 'add', '-A');
-  git(tree, 'commit', '--quiet', '-m', `This checkout's HEAD, ${head}`);
-  git(shared, 'clone', '--quiet', '--bare', tree, factory);
-  rmSync(tree, { recursive: true });
   // Only a user this run made is ever removed: a name that is taken is refused.
   let created = false;
   try {
+    chmodSync(shared, 0o755);
+    const factory = join(shared, 'factory.git');
+    // The factory's repository: this checkout's HEAD as main, as one commit
+    // with no parent. A checkout (CI's) can be shallow, and a local clone of a
+    // shallow repository (update.sh's release candidate) lacks what it fetched.
+    const head = git(source, 'rev-parse', 'HEAD');
+    const tree = join(shared, 'factory-tree');
+    mkdirSync(tree);
+    execFileSync('sh', [
+      '-c',
+      'git -C "$1" archive HEAD | tar -x -C "$2"',
+      'sh',
+      source,
+      tree,
+    ]);
+    git(tree, 'init', '--quiet', '--initial-branch=main');
+    git(tree, 'add', '-A');
+    git(tree, 'commit', '--quiet', '-m', `This checkout's HEAD, ${head}`);
+    git(shared, 'clone', '--quiet', '--bare', tree, factory);
+    rmSync(tree, { recursive: true });
     const made = sudo('useradd', '--create-home', '--shell', '/bin/bash', user);
     if (made.status !== 0) {
       console.error(`linux-install: useradd ${user}: ${made.stderr.trim()}`);
@@ -467,6 +475,23 @@ function outside(keep: boolean): number {
       ).stdout.startsWith('Version=');
       if (!ready) sleep(1_000);
     }
+    // A hosted runner's /etc/environment gives every user manager the runner
+    // user's XDG_CONFIG_HOME, which a new machine's user does not have.
+    spawnSync(
+      'sudo',
+      [
+        '-n',
+        '-u',
+        user,
+        'env',
+        `XDG_RUNTIME_DIR=/run/user/${uid}`,
+        'systemctl',
+        '--user',
+        'unset-environment',
+        'XDG_CONFIG_HOME',
+      ],
+      { encoding: 'utf8' },
+    );
     if (!ready) {
       console.error(
         `linux-install: ${user}'s systemd user manager did not start`,
