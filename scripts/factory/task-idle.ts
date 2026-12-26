@@ -1,3 +1,4 @@
+import { stamp } from './schema.ts';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -102,49 +103,53 @@ interface TaskEffects {
   out: (line: string) => void;
 }
 
-export function renewAfterWake(
+export function saveIdle(
   deps: TaskEffects,
   slot: string,
   entry: IdleRecord,
+  renew = false,
 ) {
-  const holder = writer(slot, entry.session);
-  const subject = `issue:${entry.issue}`;
-  const until = deps.now().getTime() + CLAIM_TTL_MS;
-  record(
-    deps.paths,
-    (state) => {
-      const issue = state.subjects[subject];
-      if (
-        issue?.fields.claimed_by !== holder ||
-        issue.fields.claimed_at !== entry.claimedAt ||
-        claimUntil(issue) >= until
-      )
-        return { skip: 'claim changed or already renewed' };
-      return {
-        by: 'collector:recycle',
-        op: 'set',
-        subject,
-        fields: {
-          claimed_by: holder,
-          claim_until: new Date(until).toISOString(),
-        },
-      };
-    },
-    { now: deps.now },
-  );
-}
-
-export function saveIdle(deps: TaskEffects, slot: string, value: IdleRecord) {
-  return record(
-    deps.paths,
-    () => ({
-      by: 'collector:recycle',
-      op: 'set',
-      subject: `agent:${slot}`,
-      fields: { task_idle: value },
-    }),
-    { now: deps.now },
-  ).written;
+  try {
+    const result = recordBatch(
+      deps.paths,
+      (state) => {
+        const drafts: Draft[] = [
+          {
+            by: 'collector:recycle',
+            op: 'set',
+            subject: `agent:${slot}`,
+            fields: { task_idle: entry },
+          },
+        ];
+        const subject = `issue:${entry.issue}`;
+        const issue = state.subjects[subject];
+        const holder = writer(slot, entry.session);
+        const until = deps.now().getTime() + CLAIM_TTL_MS;
+        if (
+          renew &&
+          issue?.state === 'open' &&
+          issue.fields.claimed_by === holder &&
+          issue.fields.claimed_at === entry.claimedAt &&
+          claimUntil(issue) < until
+        )
+          drafts.push({
+            by: 'collector:recycle',
+            op: 'set',
+            subject,
+            fields: { claimed_by: holder, claim_until: stamp(new Date(until)) },
+          });
+        return { drafts };
+      },
+      { now: deps.now },
+    );
+    if (!result.written)
+      deps.out(`${slot}: idle write refused: ${result.reason}`);
+    return result.written;
+  } catch (error) {
+    if (!(error instanceof LockBusyError)) throw error;
+    deps.out(`${slot}: idle write lock busy`);
+    return false;
+  }
 }
 
 export function currentHandover(

@@ -25,7 +25,8 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { homedir } from 'node:os';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { BUILDER_SEATS, BUILDERS, SEATS } from '../builders.ts';
 import {
@@ -68,6 +69,7 @@ import {
   PENDING_OWNER_CLEARS,
   readPendingOwnerClears,
   releaseTaskClaim,
+  saveIdle,
 } from '../task-idle.ts';
 import {
   costNote,
@@ -5421,6 +5423,183 @@ describe('the task runner archives a finished session', () => {
     );
   });
 
+  function expiredCase(options: Options = {}) {
+    const t = setup({
+      events: [
+        {
+          ...ready(4099, { claimed_by: OLD_WRITER }),
+          claimUntil: '2026-12-10T09:00:00Z',
+        },
+      ],
+      sessions: [idle()],
+      cooldowns: only,
+      ...options,
+    });
+    const cwd = join(t.program, 'wt-old');
+    const sends = (id: string) =>
+      t.calls.filter((call) => call[1] === 'send' && call[2] === id);
+    const pass = () => recycle(t.deps, t.state);
+    return { ...t, cwd, sends, pass };
+  }
+
+  test.each([
+    'outside',
+    'checkout',
+    'mismatch',
+    'nonrepo',
+    'subdir',
+    'foreign gitdir',
+    'closed',
+    'peer',
+    'changed',
+    'moved',
+    'failed',
+    'dry',
+    'timeout',
+    'shortened',
+  ])('save request respects %s', (kind) => {
+    const t = expiredCase({
+      folder: kind === 'outside' || kind === 'checkout' ? kind : 'own',
+      sessions: [
+        idle({ status: kind === 'closed' ? 'closed' : 'idle' }),
+        ...(kind === 'peer' ? [idle({ id: NEW, status: 'running' })] : []),
+      ],
+      mode: kind === 'dry' ? 'dry' : 'on',
+    });
+    const cwd = t.cwd;
+    if (kind !== 'nonrepo')
+      execFileSync('git', ['init', '-q'], {
+        cwd: kind === 'subdir' ? t.program : cwd,
+      });
+    if (kind === 'foreign gitdir') {
+      const elsewhere = testTempDir('foreign-git-');
+      execFileSync(
+        'git',
+        ['init', '-q', '--separate-git-dir', join(elsewhere, 'git')],
+        { cwd: t.newTree },
+      );
+      writeFileSync(join(t.newTree, 'file'), 'work');
+    }
+    writeFileSync(join(cwd, 'work'), 'work');
+    let inspections = 0;
+    let attempts = 0;
+    const run = t.deps.run;
+    t.deps.run = (command, args, opts) => {
+      if (command === 'paseo' && args[0] === 'send' && args[1] === OLD) {
+        attempts++;
+        if (kind === 'failed')
+          return { code: 1, stdout: '', stderr: 'offline' };
+      }
+      const result = run(command, args, opts);
+      if (command === 'paseo' && args[0] === 'ls' && kind === 'foreign gitdir')
+        return { ...result, stdout: result.stdout.replaceAll(cwd, t.newTree) };
+      if (
+        command === 'paseo' &&
+        args[0] === 'ls' &&
+        (kind === 'shortened' || kind === 'mismatch')
+      )
+        return {
+          ...result,
+          stdout: result.stdout.replaceAll(
+            cwd,
+            kind === 'shortened' ? '~/' + relative(homedir(), cwd) : t.newTree,
+          ),
+        };
+      if (command === 'paseo' && args[0] === 'inspect' && args[1] === OLD) {
+        const row = JSON.parse(result.stdout) as Inspected;
+        if (kind === 'changed' && ++inspections > 1) row.UpdatedAt = NOW;
+        if (
+          kind === 'foreign gitdir' ||
+          (kind === 'moved' && ++inspections > 1)
+        )
+          row.Cwd = t.newTree;
+        return { ...result, stdout: JSON.stringify(row) };
+      }
+      return result;
+    };
+    t.pass();
+    expect(archives(t.calls)).toEqual([]);
+    expect(attempts).toBe(
+      ['shortened', 'failed', 'timeout'].includes(kind) ? 1 : 0,
+    );
+    if (kind === 'timeout' || kind === 'failed') {
+      t.pass();
+      expect(attempts).toBe(1);
+      expect(t.sends(LEAD)).toHaveLength(kind === 'failed' ? 1 : 0);
+      t.deps.now = () => new Date('2026-12-10T10:30:00Z');
+      t.pass();
+      t.pass();
+      expect(t.sends(LEAD)).toHaveLength(1);
+      expect(t.sends(LEAD)[0]?.[3]).toContain('BLOCKED:');
+      expect(attempts).toBe(1);
+    } else if (kind === 'dry') expect(t.sends(LEAD)).toHaveLength(0);
+    else if (kind !== 'shortened' && kind !== 'peer')
+      expect(t.sends(LEAD)).toHaveLength(1);
+  });
+
+  test('recovery ignores inherited Git overrides and disables repository fsmonitor and optional index writes', () => {
+    const t = expiredCase();
+    const cwd = t.cwd;
+    execFileSync('git', ['init', '-q'], { cwd });
+    const hook = join(cwd, 'monitor');
+    writeFileSync(hook, '#!/bin/sh\ntouch invoked\n', { mode: 0o755 });
+    execFileSync('git', ['config', 'core.fsmonitor', hook], { cwd });
+    execFileSync('git', ['add', 'monitor'], { cwd });
+    rmSync(join(cwd, 'invoked'), { force: true });
+    const index = join(cwd, '.git', 'index');
+    const before = readFileSync(index);
+    vi.stubEnv('GIT_DIR', join(t.program, 'wrong'));
+    vi.stubEnv('GIT_CONFIG_PARAMETERS', 'invalid');
+    try {
+      t.pass();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(t.sends(OLD)).toHaveLength(1);
+    expect(existsSync(join(cwd, 'invoked'))).toBe(false);
+    expect(readFileSync(index)).toEqual(before);
+    expect(existsSync(index + '.lock')).toBe(false);
+  });
+
+  test.each(['reassigned', 'new attempt', 'later', 'closed'])(
+    'wake under lock preserves %s claim',
+    (kind) => {
+      const t = setup({
+        events: [
+          {
+            ...ready(4099, {
+              claimed_by:
+                kind === 'reassigned' ? 'backend-b:1234abcd' : OLD_WRITER,
+            }),
+            state: kind === 'closed' ? 'closed' : 'open',
+            claimUntil:
+              kind === 'later'
+                ? '2026-12-10T16:00:00Z'
+                : '2026-12-10T11:00:00Z',
+          },
+        ],
+      });
+      appendLines(t.deps.paths, t.lines);
+      const before = current(t.deps.paths).subjects['issue:4099']!;
+      expect(
+        saveIdle(
+          t.deps,
+          'backend-a',
+          {
+            session: OLD,
+            issue: '4099',
+            claimedAt:
+              kind === 'new attempt' ? NOW : String(before.fields.claimed_at),
+          },
+          true,
+        ),
+      ).toBe(true);
+      const after = current(t.deps.paths).subjects['issue:4099']!;
+      expect(after.fields.claim_until).toBe(before.fields.claim_until);
+      expect(after.fields.claimed_by).toBe(before.fields.claimed_by);
+    },
+  );
+
   test.each(['dirty', 'unpushed', 'reassigned'])(
     'a stale collector after a wake protects %s work',
     (kind) => {
@@ -5439,7 +5618,7 @@ describe('the task runner archives a finished session', () => {
       });
       const cwd = join(t.program, 'wt-old');
       execFileSync('git', ['init', '-q'], { cwd });
-      execFileSync('git', ['checkout', '-qb', 'backend-a/issue-4099-test'], {
+      execFileSync('git', ['checkout', '-qb', 'backend-a/issue-4099'], {
         cwd,
       });
       writeFileSync(join(cwd, 'work'), 'saved locally');

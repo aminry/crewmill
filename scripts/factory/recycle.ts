@@ -1,3 +1,4 @@
+import { gitEnvironment } from './project-bootstrap.ts';
 import { execFileSync } from 'node:child_process';
 import { DEFAULTS, MODEL_ENTRIES, modelRoutes } from './model-routes.ts';
 import { PROJECT_CONFIG } from './project.ts';
@@ -252,7 +253,6 @@ import {
   pullHeldByDecision,
   recentMessages,
   releaseTaskClaim,
-  renewAfterWake,
   replyMarker,
   retryTaskDesk,
   saveDraftWake,
@@ -4380,40 +4380,89 @@ function reconcileTaskSession(
     !verdict.leftPull &&
     issue !== null
   ) {
+    const cwd = canonicalPath(fullPath(inspected.Cwd));
+    const trusted =
+      underRoots(cwd, deps.roots) &&
+      !samePath(cwd, deps.checkout) &&
+      (!again.cwd || samePath(fullPath(again.cwd), cwd));
     let protect = task?.fields.claimed_by === writer(slot, agent.id);
     tree = 'unknown';
     try {
-      if (
-        !underRoots(inspected.Cwd, deps.roots) ||
-        samePath(inspected.Cwd, deps.checkout) ||
-        (again.cwd && !samePath(again.cwd, inspected.Cwd))
-      )
-        throw new Error('unverified task checkout');
+      if (!trusted) throw new Error('unverified task checkout');
+      const env = {
+        ...gitEnvironment(),
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_ATTR_NOSYSTEM: '1',
+        GIT_TERMINAL_PROMPT: '0',
+        GIT_NO_LAZY_FETCH: '1',
+      };
       const git = (...args: string[]) =>
-        execFileSync('git', ['-C', inspected.Cwd, ...args], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          timeout: 5000,
-        }).trim();
-      // Another claimant can overwrite the old holder before this tick.
-      protect ||= git('branch', '--show-current').startsWith(
-        `${slot}/issue-${issue}-`,
-      );
-      if (git('rev-parse', '--show-prefix') === '')
-        tree = git('status', '--porcelain', '--untracked-files=normal')
-          ? 'dirty'
-          : git('rev-list', '-1', 'HEAD', '--not', '--remotes')
-            ? 'unpushed'
-            : 'clean and pushed';
+        execFileSync(
+          'git',
+          [
+            '--no-optional-locks',
+            '--no-replace-objects',
+            '-c',
+            'core.fsmonitor=false',
+            '-c',
+            'core.hooksPath=/dev/null',
+            '-C',
+            cwd,
+            ...args,
+          ],
+          {
+            env,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 5000,
+          },
+        ).trim();
+      const dir = canonicalPath(git('rev-parse', '--absolute-git-dir'));
+      if (
+        !underRoots(dir, deps.roots) ||
+        !samePath(git('rev-parse', '--show-toplevel'), cwd)
+      )
+        throw new Error('unverified git directory');
+      const branch = git('branch', '--show-current');
+      const base = `${slot}/issue-${issue}`;
+      protect ||= branch === base || branch.startsWith(base + '-');
+      tree = git('status', '--porcelain', '--untracked-files=normal')
+        ? 'dirty'
+        : git('rev-list', '-1', 'HEAD', '--not', '--remotes')
+          ? 'unpushed'
+          : 'clean and pushed';
     } catch {
       // An unreadable checkout needs the same protection as local work.
     }
-    if (protect && tree !== 'clean and pushed') {
+    if (
+      (protect ||
+        (tree === 'unknown' && typeof task?.fields.claimed_by === 'string')) &&
+      tree !== 'clean and pushed'
+    ) {
       const note = `${slot} (${short}) on issue ${issue}: no live claim, worktree ${tree}. Save and push your work, then hand back the issue. If another session claimed it, coordinate with the lead.`;
       const key = `save:${agent.id}`;
       const sentAt = book.told[key];
       if (deps.mode === 'dry') return stays(`would request help: ${note}`);
-      if (!sentAt && runtimeOf(deps).send(agent.id, note).delivered) {
+      if (book.told['help:' + agent.id]) return stays(note);
+      // A recovery message must never reload a closed session.
+      const freshOwner =
+        !sentAt &&
+        trusted &&
+        tree !== 'unknown' &&
+        again.status === 'idle' &&
+        slotSessions(fresh, slot).length === 1 &&
+        slotSessions(fresh, slot)[0] === again
+          ? inspect(deps, agent.id)
+          : undefined;
+      if (
+        freshOwner &&
+        freshOwner.Id === agent.id &&
+        !freshOwner.Archived &&
+        freshOwner.UpdatedAt === inspected.UpdatedAt &&
+        samePath(fullPath(freshOwner.Cwd), cwd) &&
+        runtimeOf(deps).send(agent.id, note).delivered
+      ) {
         book.told[key] = now.toISOString();
         writeCosts(deps, book, now);
         return stays(`woke session: ${note}`);
@@ -4515,7 +4564,6 @@ function reconcileTaskSession(
           `${slot}: the ${action.kind} message could not be sent to ${short}`,
         );
       if (action.kind === 'wake') {
-        renewAfterWake(deps, slot, entry);
         entry.wake = {
           at: deps.now().getTime(),
           idleSince: Math.max(
@@ -4527,7 +4575,7 @@ function reconcileTaskSession(
           messageHash: textHash(message),
         };
       } else entry.dependencies = action.dependencies;
-      if (!saveIdle(deps, slot, entry))
+      if (!saveIdle(deps, slot, entry, action.kind === 'wake'))
         return fail(deps, `${slot}: its idle record could not be written`);
       deps.out(`woke ${slot} (${short}) on issue ${entry.issue}`);
       return null;
