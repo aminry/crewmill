@@ -90,6 +90,8 @@ export default {
     } = await import('../watch-notify.ts');
     const { declaredAlertLines } = await import('../declared-alerts.ts');
     const { backupCheckoutLines } = await import('../backup.ts');
+    const { SLOW_KIND, contractTimeAlerts } =
+      await import('../contract-times.ts');
     const { defaultScratchRoot, scratchRootLines } =
       await import('../scratch.ts');
     const { sendBehavior } = await import('../send.ts');
@@ -266,6 +268,8 @@ export default {
         ...(wanted('queue-draft-no-ci') ? queueAlerts() : []),
         ...(wanted('scratch-root-refused') ? scratch() : []),
         ...(wanted('backup-checkout-skipped') ? backupCheckouts() : []),
+        // Only the factory's own project home keeps contract test times.
+        ...(wanted(SLOW_KIND) ? contractTimeAlerts(paths.root) : []),
         ...(wanted('job-failing') ? launchJobs(jobs) : []),
       ];
     };

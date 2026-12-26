@@ -100,6 +100,9 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // or wave label, a landing that left it open, a dependency that can no
   // longer end): once for each issue and cause.
   'issue-never-starts': { to: 'lead', everyMin: Infinity, once: true },
+  // A contract test whose slowest of the installation's last contract runs
+  // used over 80% of its time limit (contract-times.ts): once for each test.
+  'contract-test-slow': { to: 'lead', everyMin: Infinity, once: true },
   'job-failing': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
