@@ -93,6 +93,8 @@ export interface SessionRetentionResult {
   due: string[];
   /** The sessions this pass deleted (none when dry). */
   deleted: string[];
+  /** Why the pass stopped partway, when an inspect or a delete failed. */
+  failed?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -313,9 +315,8 @@ export function sessionRetention(
       deps.runtime.delete(one.id);
     } catch (error) {
       if (!sessionNotFound(error)) {
-        deps.out(
-          `session-retention on: stopped at ${what}: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        result.failed = `${what}: ${error instanceof Error ? error.message : String(error)}`;
+        deps.out(`session-retention on: stopped at ${result.failed}`);
         break;
       }
       deps.out(`session-retention on: ${what} was already gone`);

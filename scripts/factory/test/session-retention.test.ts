@@ -298,7 +298,10 @@ describe('the session retention pass on Paseo', () => {
     stderr: '',
   });
 
-  function paseo(answers: { inspect: Record<string, unknown> }) {
+  function paseo(answers: {
+    inspect: Record<string, unknown>;
+    deleteFails?: boolean;
+  }) {
     const calls: string[][] = [];
     const run: Runner = (command, args) => {
       expect(command).toBe('paseo');
@@ -307,6 +310,8 @@ describe('the session retention pass on Paseo', () => {
       if (args[0] === 'workspace')
         return ok([{ workspaceId: 'wks_1', cwd: '/x' }]);
       if (args[0] === 'inspect') return ok(answers.inspect[args[1]!]);
+      if (args[0] === 'delete' && answers.deleteFails)
+        return { code: 1, stdout: '', stderr: 'the daemon went away\n' };
       if (args[0] === 'delete' && args[1] === old) return ok({});
       return {
         code: 1,
@@ -352,6 +357,42 @@ describe('the session retention pass on Paseo', () => {
     expect(lines).toContain(
       `session-retention on: kept ${resumed} (backend-b, archived 2026-10-01): it is no longer archived, or it runs`,
     );
+  });
+
+  test('a delete that fails stops the pass, which says why', () => {
+    const factory = testTempDir('session-retention-paseo-');
+    writeFileSync(
+      join(factory, 'state.json'),
+      JSON.stringify({ subjects: {} }),
+    );
+    const { runtime, calls } = paseo({
+      inspect: {
+        [old]: { Id: old, Status: 'closed', Archived: true },
+        [resumed]: { Id: resumed, Status: 'closed', Archived: true },
+      },
+      deleteFails: true,
+    });
+    const lines: string[] = [];
+    const result = sessionRetention({
+      mode: 'on',
+      runtime,
+      team: TEAM,
+      days: 30,
+      homes: [factory],
+      roster: () => ({ lead }),
+      now: () => NOW,
+      out: (line) => lines.push(line),
+    });
+    expect(result).toMatchObject({
+      due: [old, resumed],
+      deleted: [],
+      failed: expect.stringContaining('daemon went away'),
+    });
+    // The first failure ends the pass: the second session is not tried.
+    expect(calls.filter((args) => args[0] === 'delete')).toEqual([
+      ['delete', old, '--json'],
+    ]);
+    expect(lines.at(-1)).toMatch(/^session-retention on: stopped at /);
   });
 
   test('a delete Paseo answers with no such session is not-found, and a prefix is never passed', () => {
@@ -468,8 +509,12 @@ describe("the workspace-sweep job's retention step", () => {
       home,
       deletes,
       log,
-      step: (mode?: string) =>
-        run(mode ? { ...env, FACTORY_SESSION_RETENTION: mode } : env),
+      step: (mode?: string, caller: NodeJS.ProcessEnv = {}) =>
+        run({
+          ...env,
+          ...caller,
+          ...(mode ? { FACTORY_SESSION_RETENTION: mode } : {}),
+        }),
     };
   };
 
@@ -499,6 +544,21 @@ describe("the workspace-sweep job's retention step", () => {
       `session-retention dry: would delete ${due} (backend-a, archived 2026-01-01)`,
     );
     expect(t.deletes()).toEqual([]);
+  });
+
+  test('on from a builder session is refused, deleting nothing', () => {
+    const t = single();
+    const builder = t.step('on', {
+      PASEO_AGENT_ID: '77777777-7777-4777-8777-777777777777',
+      FACTORY_AGENT_ROLE: 'backend-a',
+    });
+    expect(builder).toMatchObject({
+      status: 2,
+      stderr: expect.stringContaining(
+        'session-retention on runs from its job, the owner shell or the current lead session',
+      ),
+    });
+    expect(calls(t.log)).toEqual([]);
   });
 
   test('on deletes it by its whole ID, unless session-retention.off is in the factory home', () => {

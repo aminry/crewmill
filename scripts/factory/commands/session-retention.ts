@@ -41,6 +41,25 @@ export default {
     const { runtimeFor } = await import('../runtime/index.ts');
     const { installationRoot, projectHome, readRegistry } =
       await import('../projects.ts');
+    const { callerSessionId } = await import('../runtime/index.ts');
+
+    // Deleting runs from the job or the owner's shell, outside any session, or
+    // from the current lead's session; a dry pass only reads.
+    const caller = callerSessionId(process.env);
+    if (
+      mode === 'on' &&
+      (caller || process.env.FACTORY_AGENT_ROLE) &&
+      !(
+        caller &&
+        process.env.FACTORY_AGENT_ROLE === 'lead' &&
+        caller === readRoster()?.lead
+      )
+    ) {
+      process.stderr.write(
+        'factory: session-retention on runs from its job, the owner shell or the current lead session; use dry to see what it would delete\n',
+      );
+      return 2;
+    }
 
     // Every project of the installation may name this project's sessions (a
     // seat's pull request or claim in another project's repository).
@@ -75,7 +94,7 @@ export default {
           }),
         { timeoutMs: 1_000 },
       );
-      return result.refused ? 1 : 0;
+      return result.refused || result.failed ? 1 : 0;
     } catch (error) {
       if (!(error instanceof LockBusyError)) throw error;
       out('session-retention: another pass is running; skipped');

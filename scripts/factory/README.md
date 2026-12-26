@@ -2178,6 +2178,8 @@ A claim names its session by the first 8 characters of its ID, so any such prefi
 Any of these files, the roster or the runtime's session and workspace lists that cannot be read stops the pass before it deletes anything.
 `dry` logs how many sessions are due and kept, and each session the next pass would delete.
 `on` deletes at most 50 a pass, oldest first: it inspects each one again and keeps it if it is no longer archived or it runs, then deletes it with `paseo delete <id>` (the whole ID, never a prefix) or, on the standalone runtime, by removing its record, inbox, turns and log, which that runtime refuses for a session that is not archived.
+`on` runs only from its job, the owner's shell or the current lead's session, outside any other session, while `dry`, which only reads, runs from anywhere.
+A delete that fails ends the pass there and fails the tick, and the next tick tries again.
 A pass holds `session-retention.lock` in the factory home and logs to `workspace-sweep.log`, and it tells nobody.
 
 What a deletion loses is the runtime's own record of the session: its transcript (Paseo's timeline, or the standalone runtime's turns and log), its labels and its times.
