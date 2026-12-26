@@ -1100,7 +1100,7 @@ The registered steps run in this order:
 The order follows what each step needs: `install.sh` reads the project file from the default branch, so `installation` follows `project-file`; `accounts` and the later steps load the project from the installation's product checkout, so they follow `installation`; and launchd starts the task runner's first pass as `jobs` loads it, so `jobs` follows `lead` and `first-work`, whose seat state and issues that pass reads.
 
 A first install runs from a clone of the factory (`scripts/setup.sh`, which checks Git, Node and pnpm, installs the pinned dependencies from inside the clone and runs `factory.ts setup`), where no product checkout exists yet.
-Factory CI's `Setup plan on Linux` job runs that first install's plan on Ubuntu with a real systemd, and fails on any macOS-only command or path it reaches ([Factory CI](../../docs/contributing/ci.md#what-ci-runs)).
+Factory CI's `Setup on Linux` job runs that first install's plan on Ubuntu with a real systemd, and fails on any macOS-only command or path it reaches; then a new user applies the `installation` step from their home folder with Corepack's pnpm, and the collect job installs the next release ([Factory CI](../../docs/contributing/ci.md#what-ci-runs)).
 The project settings are named once, when the process starts (`project-bootstrap.ts`), so `crewmill setup` and `crewmill doctor` with no `FACTORY_PRODUCT_DIR` and no product checkout run themselves again with `FACTORY_HOME` (the default home, or `~/.local/share/crewmill-<name>` for `FACTORY_INSTALLATION=<name>`) and `FACTORY_PRODUCT_DIR=<home>/product`, as the installed commands set them (`firstInstallEnv` in `setup/cli.ts`).
 
 `crewmill setup` runs each step in turn and stops at the first failure with the fix to apply.
@@ -1396,7 +1396,7 @@ origin=$(git -C "$product" config --local --get remote.origin.url)
 git clone --no-local -- "$origin" "$factory_home/product-isolated" &&
   git -C "$factory_home/product-isolated" config --local crewmill.programRoot "$program_root" &&
   git -C "$factory_home/product-isolated" checkout --detach origin/HEAD &&
-  pnpm --dir "$factory_home/product-isolated" install --frozen-lockfile --prefer-offline
+  (cd "$factory_home/product-isolated" && pnpm install --frozen-lockfile --prefer-offline)
 ```
 
 Verify that the replacement's absolute Git common directory is its own `.git`, and that its detached HEAD resolves to `origin/HEAD`.

@@ -152,6 +152,14 @@ function pinTemplate() {
   return cachedTemplate;
 }
 
+/**
+ * The fixture's pnpm: an install links the factory's packages into the folder
+ * it runs in. Like Corepack, which runs the pnpm the working folder pins, it
+ * refuses to be pointed at another folder (`--dir`, `-C`, `--prefix`).
+ */
+export const PNPM_STAND_IN = `case "$1" in --dir|--dir=*|-C|--prefix|--prefix=*) echo "pnpm stand-in: $1 runs the working folder's pnpm on another folder; run it from inside that folder" >&2; exit 64 ;; esac
+test "$1" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" node_modules 2>/dev/null || true`;
+
 /** A factory home installed by the real installers; the system tools are stand-ins. */
 export function install(productSource?: string) {
   const template = pinTemplate();
@@ -161,11 +169,7 @@ export function install(productSource?: string) {
   stub(bin, 'gh', 'echo success');
   stub(bin, 'launchctl', 'test "$1" != print');
   stub(bin, 'getconf', `echo ${root}/tmp/`);
-  stub(
-    bin,
-    'pnpm',
-    'test "$3" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" "$2/node_modules" 2>/dev/null || true',
-  );
+  stub(bin, 'pnpm', PNPM_STAND_IN);
   const env = {
     PATH: `${bin}:${process.env.PATH}`,
     HOME: join(root, 'home'),

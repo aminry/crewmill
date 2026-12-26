@@ -76,6 +76,23 @@ test.each([...HOSTED_JOBS])(
   },
 );
 
+test('Setup on Linux runs the plan and then the install, with Corepack’s pnpm and a running user manager', () => {
+  const steps = (
+    workflow.jobs['linux-setup']!.steps as { name?: string; run?: string }[]
+  ).map((step) => step.run ?? step.name ?? '');
+  const at = (text: string) => steps.findIndex((step) => step.includes(text));
+  const corepack = at('corepack enable pnpm');
+  const linger = at('loginctl enable-linger');
+  const plan = at('node scripts/ci/linux-setup-plan.ts');
+  const install = at('node scripts/ci/linux-install.ts');
+  expect([corepack, linger, plan, install].every((index) => index >= 0)).toBe(
+    true,
+  );
+  expect(corepack).toBeLessThan(plan);
+  expect(linger).toBeLessThan(plan);
+  expect(plan).toBeLessThan(install);
+});
+
 describe('the slot freshness step', () => {
   const step = (
     workflow.jobs.checks!.steps as { name?: string; run?: string }[]
@@ -277,7 +294,7 @@ test("main's result does not wait for a project's suite", () => {
   };
   expect(result(push)).toBe(0);
   expect(result({ ...push, CHECKS: 'failure' })).not.toBe(0);
-  // The setup plan on Linux gates main as it gates a pull request.
+  // Setup on Linux gates main as it gates a pull request.
   for (const LINUX_SETUP of ['failure', 'cancelled', 'skipped'])
     expect(result({ ...push, LINUX_SETUP })).not.toBe(0);
 });

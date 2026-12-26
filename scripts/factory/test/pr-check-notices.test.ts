@@ -792,7 +792,7 @@ test('red lists known failed jobs and a successful retry gets one green note', (
   expect(notices[1]).toEqual(greenMessage(factory));
 });
 
-test("red names a failed setup plan on Linux by its job's name in ci.yml", () => {
+test("red names a failed setup on Linux by its job's name in ci.yml", () => {
   const workflow = parse(
     readFileSync(
       join(import.meta.dirname, '../../../.github/workflows/ci.yml'),
