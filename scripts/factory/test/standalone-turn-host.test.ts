@@ -323,8 +323,8 @@ describe('the turn-host seam', () => {
     }
   });
 
-  test('the supervisor watches, stops and ends a turn, and removes a worktree, only through its host', () => {
-    const t = setup();
+  /** A repository, a runtime that runs real git, and a session in a worktree of it. */
+  function inWorktree(t: ReturnType<typeof setup>, placeWorkspace: boolean) {
     const repo = join(t.root, 'repo');
     mkdirSync(repo);
     const git = (...args: string[]) =>
@@ -366,12 +366,29 @@ describe('the turn-host seam', () => {
       base: 'main',
       slug: 'task-seam',
     });
+    // Placed on the recording host by its record, as the session is (`onHost`).
+    if (placeWorkspace) {
+      const record = join(t.home, 'workspaces', `${workspace.id}.json`);
+      writeFileSync(
+        record,
+        JSON.stringify({
+          ...JSON.parse(readFileSync(record, 'utf8')),
+          host: HOST,
+        }),
+      );
+    }
     const id = runtime.start({
       role: 'builder',
       entry: { provider: 'claude' },
       workspace: workspace.id!,
       prompt: 'hello',
     }).id!;
+    return { git, runtime, workspace, id };
+  }
+
+  test('the supervisor watches, stops and ends a turn, and removes a worktree, only through its host', () => {
+    const t = setup();
+    const { git, runtime, id } = inWorktree(t, true);
     const remote = recordingHost();
     let now = new Date('2026-12-26T12:00:00Z');
     const supervisor = new Supervisor({
@@ -413,6 +430,33 @@ describe('the turn-host seam', () => {
       'worktree',
     ]);
     expect(git('worktree', 'list').stdout).not.toContain('task-seam');
+  });
+
+  test('a worktree on another host than the supervisor’s is kept with the reason, and gets no git call', () => {
+    const t = setup();
+    // The session is on the recording host, its worktree on the local one.
+    const { git, runtime, workspace, id } = inWorktree(t, false);
+    const remote = recordingHost();
+    const supervisor = new Supervisor({
+      home: t.home,
+      env: t.env,
+      host: remote.host,
+      say: () => {},
+    });
+    supervisor.tick();
+    expect(t.store.read(id).turn).toMatchObject({ n: 1 });
+    runtime.archive(id, { force: true });
+    remote.state.alive = false;
+    supervisor.tick();
+    expect(t.store.read(id)).toMatchObject({
+      status: 'archived',
+      workspaceKept: {
+        reason: `the workspace's folder is on host local, where this runtime cannot archive it`,
+      },
+    });
+    expect(remote.gits).toEqual([]);
+    expect(git('worktree', 'list').stdout).toContain('task-seam');
+    expect(workspace.cwd).toBe(join(t.home, 'worktrees', 'task-seam'));
   });
 
   test('a turn no record names is adopted from the host’s own process listing, and polled there from then on', () => {

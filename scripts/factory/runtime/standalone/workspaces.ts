@@ -69,11 +69,17 @@ export type WorkspaceStoreOptions = {
   home: string;
   env?: NodeJS.ProcessEnv;
   now?: () => Date;
-} & (
-  | { run: Runner }
-  /** Runs git in a folder: the supervisor's turn host (turn-host.ts). */
-  | { git: (cwd: string, args: readonly string[]) => RunResult }
-);
+} &
+  /** Runs git on this installation's own host. */
+  (
+    | { run: Runner }
+    | {
+        /** Runs git in a folder on `host`: the supervisor's turn host (turn-host.ts). */
+        git: (cwd: string, args: readonly string[]) => RunResult;
+        /** The host that git runs on, whose workspaces alone this store can archive. */
+        host: string;
+      }
+  );
 
 export type WorkspaceStore = ReturnType<typeof createWorkspaceStore>;
 
@@ -89,6 +95,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
     return join(records, `${id}.json`);
   };
 
+  const gitHost = 'git' in options ? options.host : LOCAL_HOST;
   const runGit =
     'git' in options
       ? options.git
@@ -223,8 +230,8 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions) {
       const record = store.read(id);
       if (record.archivedAt)
         return { removed: record.isolation === 'worktree' };
-      if (hostOf(record) !== LOCAL_HOST)
-        // Its folder is on another host, which no git here can reach.
+      if (hostOf(record) !== gitHost)
+        // Its folder is on another host, which this store's git cannot reach.
         return {
           removed: false,
           reason: `the workspace's folder is on host ${hostOf(record)}, where this runtime cannot archive it`,

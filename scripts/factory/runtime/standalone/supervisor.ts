@@ -199,6 +199,7 @@ export class Supervisor {
     this.workspaces = createWorkspaceStore({
       home: options.home,
       git: (cwd, args) => this.host.git(cwd, args),
+      host: this.host.name,
       env,
       now: this.now,
     });
