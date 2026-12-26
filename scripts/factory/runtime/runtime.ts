@@ -375,4 +375,11 @@ export interface AgentRuntime {
    * a process of its own (Paseo's daemon, whose absence fails `list`) has none.
    */
   supervisor?(): SupervisorHealth;
+  /**
+   * When the runtime's process that runs the sessions' turns last started:
+   * Paseo's daemon worker (its sessions run as its children, so its start
+   * closed every session loaded before it), or the standalone supervisor. A
+   * RuntimeError when the runtime cannot say.
+   */
+  startedAt?(): Date;
 }

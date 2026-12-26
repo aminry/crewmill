@@ -526,6 +526,38 @@ describe('the standalone runtime', () => {
     expect(t.lines).toEqual([]);
   });
 
+  test("the runtime's start is the running supervisor's, from its lock, and a RuntimeError when none runs (issue 267)", async () => {
+    const t = setup();
+    const runtime = t.runtime();
+    expect(() => runtime.startedAt!()).toThrow('no supervisor runs');
+    const controller = new AbortController();
+    const running = t
+      .supervisor()
+      .run({ intervalMs: 50, signal: controller.signal });
+    // This process runs the supervisor: its start, to the second.
+    const own = Date.parse(
+      spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+        encoding: 'utf8',
+      }).stdout.trim(),
+    );
+    expect(Number.isFinite(own)).toBe(true);
+    expect(runtime.startedAt!().getTime()).toBe(own);
+    controller.abort();
+    await running;
+    expect(() => runtime.startedAt!()).toThrow(RuntimeError);
+
+    // A lock whose owner runs but names a start that is no time.
+    const lock = join(t.home, 'sessions', '.supervisor.lock');
+    mkdirSync(lock);
+    writeFileSync(
+      join(lock, 'owner'),
+      JSON.stringify({ pid: process.pid, start: '' }),
+    );
+    expect(() => runtime.startedAt!()).toThrow(
+      'the supervisor lock names no start time that can be read',
+    );
+  });
+
   test('the runtime reads from its lock whether a supervisor runs: held while one runs, not once it stops, its holder is gone or reused, or the lock names none', async () => {
     const t = setup();
     const runtime = t.runtime();
