@@ -5789,6 +5789,101 @@ describe('the capacity router (issue 3403)', () => {
         expect(t.out.join('\n')).not.toContain('daemon restart');
       });
 
+      test('a launch Paseo took without naming its session counts as the one revival', () => {
+        const t = claimant();
+        const run = t.deps.run;
+        // The launch may have started, but Paseo's answer names no session.
+        t.deps.run = (command, args, options) =>
+          command === 'paseo' && args[0] === 'run'
+            ? (run(command, args, options),
+              { code: 0, stdout: '{}', stderr: '' })
+            : run(command, args, options);
+        recycle(t.deps, t.state);
+        expect(t.out).toContain(REVIVED);
+        expect(t.out.join('\n')).toContain('launch unconfirmed');
+        expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+        expect(revivals(t.paths)).toEqual({
+          startedAt: STARTED,
+          sessions: [OLD],
+        });
+        // Its first successor may run: the next pass does not launch another
+        // for the restart.
+        t.deps.now = () => new Date('2026-12-01T21:05:00Z');
+        nextPass(t);
+        expect(t.out.join('\n')).not.toContain(
+          'revived after a daemon restart',
+        );
+        expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+      });
+
+      test('a record that cannot be written is said, and the pass still archives the old session', () => {
+        const t = claimant();
+        const record = join(t.paths.root, 'recycle-restart-revivals.json');
+        const run = t.deps.run;
+        // After the record was read, a folder that is not empty takes its
+        // name, so the write's rename onto it fails.
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'run') {
+            mkdirSync(record);
+            writeFileSync(join(record, 'keep'), '');
+          }
+          return run(command, args, options);
+        };
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out).toContain(REVIVED);
+        expect(
+          t.out.some((line) =>
+            line.startsWith(
+              'recycle-restart-revivals.json could not be written: ',
+            ),
+          ),
+        ).toBe(true);
+        expect(mutating(t.calls).map((call) => call.slice(1, 3))).toEqual([
+          ['run', expect.any(String)],
+          ['archive', OLD],
+        ]);
+      });
+
+      test('a claimant whose handover names a dependency on a Depends on line is left for its wake', () => {
+        const t = claimant({
+          handover: 'Working on issue 2656.\nDepends on: #2700\n',
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).not.toContain('daemon restart');
+      });
+
+      test('a claimant that changed since the pass first read it is not revived', () => {
+        const t = claimant();
+        const run = t.deps.run;
+        let read = false;
+        let relisted = false;
+        // Woken after the pass first read it, it ran a turn and closed again
+        // before the listing the launch checks.
+        t.deps.run = (command, args, options) => {
+          const result = run(command, args, options);
+          if (command !== 'paseo') return result;
+          if (args[0] === 'ls' && !args.includes('--global') && read)
+            relisted = true;
+          if (args[0] !== 'inspect' || args[1] !== OLD) return result;
+          read = true;
+          return relisted
+            ? {
+                ...result,
+                stdout: JSON.stringify({
+                  ...(JSON.parse(result.stdout) as object),
+                  UpdatedAt: '2026-12-01T20:29:00Z',
+                }),
+              }
+            : result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.out).toContain(
+          'not due: backend-a (3c7d9fd3): the closed session changed',
+        );
+        expect(mutating(t.calls)).toEqual([]);
+      });
+
       test('a dry pass says it would revive it and records nothing', () => {
         const t = claimant({ mode_: 'dry' });
         expect(recycle(t.deps, t.state)).toBe('dry');

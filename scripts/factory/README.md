@@ -1973,7 +1973,7 @@ Such a session is not archived in that pass, even when the wake or revival does 
 A session whose only open pull request is a factory one, which only the live list shows, is revived for nothing, neither its activity nor a factory refusal (as before this rule): it is archived, and its task goes on as the left-behind resume above says.
 Drafts it left open get their one quiet wake before it is archived.
 A closed session that still holds its claim (`closed, holding`) is otherwise left alone, with one exception (issue 267).
-When it was last active (Paseo's `updatedAt`) before the runtime's current start (`AgentRuntime.startedAt()`), the start closed it, so the next pass revives it from its handover even with nothing new, unless its issue waits on a declared dependency, and `recycle.log` says `revived after a daemon restart`.
+When it was last active (Paseo's `updatedAt`) before the runtime's current start (`AgentRuntime.startedAt()`), the start closed it, so the next pass revives it from its handover even with nothing new, unless it waits on a dependency (one registered with `crewmill-task wait`, or named on a `Depends on:` line of its handover or last reply) or changed since the pass first read it, and `recycle.log` says `revived after a daemon restart`.
 It is revived once per session and start, recorded in `recycle-restart-revivals.json` when its successor's launch was taken; a session that closes again after that start is left to the rules above.
 A start the runtime cannot read, or a record that cannot be read, revives none for it.
 

@@ -7768,15 +7768,26 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
           // A claimant last active before the runtime's daemon started was
           // closed by that start, not by its own choice: it is revived once
           // from its handover now, with nothing new to wait for (issue 267).
-          // One waiting on a declared dependency is woken when it ends.
+          // One waiting on a dependency, registered or named on a
+          // `Depends on:` line, is woken when it ends, as the quiet path
+          // below leaves it.
           if (
             !wake.length &&
             openClaim &&
             !dependencyWait(
               issue === null ? undefined : state.subjects[`issue:${issue}`],
             )
-          )
+          ) {
             restartRevival = restartRevivalFor(agent.id, updated);
+            if (
+              restartRevival &&
+              taskDependencies(
+                currentHandover(deps.program, role, 0),
+                recentMessages(deps.run, agent.id, runtimeOf(deps)) ?? [],
+              ).some((key) => key !== `issue:${issue}`)
+            )
+              restartRevival = undefined;
+          }
 
           if (!wake.length && !restartRevival) {
             const claim =
@@ -8150,7 +8161,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       );
       continue;
     }
-    if (quietRetry || failedWake) {
+    if (quietRetry || failedWake || restartRevival) {
       const latest = inspect(deps, agent.id);
       if (latest?.UpdatedAt !== inspected.UpdatedAt) {
         deps.out(
