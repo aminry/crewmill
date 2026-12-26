@@ -715,6 +715,8 @@ describe('runtime step', () => {
     paseoInstalled?: boolean;
     paseoRunning?: boolean;
     paseoProviders?: string[];
+    /** The daemon's home `paseo status --json` names. */
+    paseoHome?: string;
     claude?: 'missing' | 'logged-out' | 'logged-in';
     codex?: 'missing' | 'logged-out' | 'logged-in';
     codexVersion?: string;
@@ -740,6 +742,7 @@ describe('runtime step', () => {
               daemonVersion: '0.19.2',
               localDaemon: 'running',
               connectedDaemon: 'reachable',
+              ...(spec.paseoHome ? { home: spec.paseoHome } : {}),
               providers: (spec.paseoProviders ?? ['claude', 'codex']).map(
                 (provider) => ({ provider, available: true, error: null }),
               ),
@@ -937,6 +940,78 @@ describe('runtime step', () => {
       'codex: version not read, so not known to the standalone codex adapter',
     );
     expect(unread.text).toContain('CREWMILL_CLI_CONTRACT=codex pnpm exec');
+  });
+
+  test('the doctor warns, without failing, which of the operator’s MCP servers Paseo sessions would load', async () => {
+    const userHome = testTempDir('setup-paseo-servers-home-');
+    writeFileSync(
+      join(userHome, '.claude.json'),
+      JSON.stringify({
+        mcpServers: {
+          'operator-tool': { command: 'x', env: { KEY: 'do-not-print-this' } },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const step = createRuntimeStep({
+      userHome,
+      implementedRuntimes: ['paseo', 'standalone'],
+    });
+    const doctor = async (runtime: string | null, paseoHome?: string) => {
+      const harness = makeHarness(
+        [step],
+        runtimeRunner({
+          paseoInstalled: true,
+          paseoRunning: true,
+          paseoProviders: ['claude', 'codex'],
+          ...(paseoHome ? { paseoHome } : {}),
+          claude: 'logged-in',
+        }),
+        { userHome },
+      );
+      if (runtime)
+        writeFileSync(
+          installationSettingsPath(harness.home),
+          `${JSON.stringify({ version: 1, runtime })}\n`,
+          { mode: 0o600 },
+        );
+      return {
+        code: await runDoctorSteps(harness.deps),
+        text: harness.out.join('\n'),
+      };
+    };
+    const warning =
+      "    warning: claude: Claude Code sessions Paseo starts would load the operator's own MCP servers into every turn, with the operator's credentials (~/.claude.json: operator-tool); run on the standalone runtime";
+
+    for (const runtime of ['paseo', null]) {
+      const paseo = await doctor(runtime);
+      expect(paseo.code).toBe(0);
+      expect(paseo.text).toContain(warning);
+      expect(paseo.text).toContain('runtime: ok');
+      expect(paseo.text).not.toContain('do-not-print-this');
+      // Codex has no configuration in this home, so it gets no line.
+      expect(paseo.text).not.toContain('warning: codex');
+    }
+
+    // The standalone runtime keeps a turn to its role's servers: no warning.
+    const standalone = await doctor('standalone');
+    expect(standalone.text).not.toContain('warning: claude');
+
+    // Paseo's own settings, in the home its status names, can point Claude
+    // Code at a configuration with no servers.
+    const paseoHome = testTempDir('setup-paseo-servers-paseo-');
+    const clean = testTempDir('setup-paseo-servers-clean-');
+    writeFileSync(
+      join(paseoHome, 'config.json'),
+      JSON.stringify({
+        agents: {
+          providers: { claude: { env: { CLAUDE_CONFIG_DIR: clean } } },
+        },
+      }),
+    );
+    const moved = await doctor('paseo', paseoHome);
+    expect(moved.code).toBe(0);
+    expect(moved.text).not.toContain('warning: claude');
   });
 
   test('does not offer or record a runtime left out of implementedRuntimes even when provider CLIs are logged in', async () => {

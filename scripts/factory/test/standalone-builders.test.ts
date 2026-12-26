@@ -357,7 +357,7 @@ describe('the task runner on the standalone runtime', () => {
     expect(recycle(t.deps, t.state)).not.toBe('failed');
     expect(slotSessions(t.runtime, 'backend-a')).toEqual([]);
     expect(text(t.out)).toContain(
-      'not started: backend-a: 1 builder sessions run, the cap is 1',
+      'not started: backend-a: 1 builder sessions run, the builder limit is 1 (maxBuilderSessions)',
     );
   });
 

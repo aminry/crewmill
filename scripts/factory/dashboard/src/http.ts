@@ -1,6 +1,8 @@
 /**
- * The dashboard's HTTP server. It answers nothing on the owner's behalf: the
- * only writes are a device turning phone alerts on or off.
+ * The dashboard's HTTP server. It does nothing on the owner's behalf without
+ * the owner's passkey: the writes are a device turning phone alerts on or
+ * off, and on the tailnet listener the owner's passkey-confirmed answers,
+ * device changes and chat messages.
  *
  *   GET /                 the page, rendered from the latest snapshot
  *                         (with several projects, `?project=<id>` picks one)
@@ -12,6 +14,9 @@
  *   POST /api/setup/refresh   read the setup plan again (same-origin only)
  *   GET /api/push/key     the public key a browser subscribes with
  *   POST /api/push/subscribe, /api/push/unsubscribe   phone alerts on or off
+ *   GET /api/chat?role=   the conversation with a standalone session's role
+ *   POST /api/chat/challenge, /api/chat/send   the owner's message to it,
+ *                         confirmed with a passkey (tailnet listener only)
  *   GET /sw.js, /manifest.webmanifest, /assets/*, /fonts/*   static files
  *
  * Both listeners bind 127.0.0.1; `access.ts` decides who may read, and the
@@ -30,7 +35,13 @@ import { deskLimit } from '../../desk-limit.ts';
 import { DASHBOARD_NAME } from '../../project.ts';
 import { canRead, type AccessConfig, type Listener } from './access.ts';
 import type { Alerts } from './alerts.ts';
-import { refusalLogger, type AnswerRoutes } from './answers.ts';
+import { refusalLogger, type AnswerRoutes, type ApiResult } from './answers.ts';
+import {
+  CHAT_BODY_LIMIT,
+  renderChatLog,
+  renderChatShell,
+  type ChatRoutes,
+} from './chat-view.ts';
 import type { OwnerDevices } from './owner-devices.ts';
 import { readSubscription } from './push.ts';
 import { renderPage, renderSwitcher } from './render.ts';
@@ -49,6 +60,8 @@ export interface DashboardProject {
   store: Store;
   /** Passkey-authenticated owner answers for this project's asks. */
   answers?: AnswerRoutes;
+  /** The chat page over the project's standalone sessions. */
+  chat?: ChatRoutes;
   /** The project's setup plan, for the setup page; without it there is no page. */
   setup?: SetupPlans;
 }
@@ -100,6 +113,10 @@ const STATIC: Record<string, { file: string; type: string }> = {
   },
   '/assets/passkey.js': {
     file: 'passkey.js',
+    type: 'text/javascript; charset=utf-8',
+  },
+  '/assets/chat.js': {
+    file: 'chat.js',
     type: 'text/javascript; charset=utf-8',
   },
   '/assets/time.js': {
@@ -232,6 +249,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     .update(files.get('/assets/time.js')!.body)
     .update(files.get('/assets/alerts.js')!.body)
     .update(files.get('/assets/passkey.js')!.body)
+    .update(files.get('/assets/chat.js')!.body)
     .update(files.get('/assets/setup.js')!.body)
     .digest('hex')
     .slice(0, 12);
@@ -391,10 +409,12 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     const head = req.method === 'HEAD';
     let pathname: string;
     let requested: string | null;
+    let requestedRole: string | null;
     try {
       const url = new URL(req.url ?? '/', 'http://dashboard.example');
       pathname = url.pathname;
       requested = url.searchParams.get('project');
+      requestedRole = url.searchParams.get('role');
     } catch {
       send(res, 400, 'text/plain; charset=utf-8', 'Bad request.\n');
       return;
@@ -415,10 +435,15 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       Boolean(options.ownerDevices) &&
       (pathname === '/api/passkey/change' ||
         pathname === '/api/passkey/confirm');
+    const chatPost =
+      req.method === 'POST' &&
+      listener === 'tailnet' &&
+      CHAT_POST_ROUTES.has(pathname) &&
+      projects.some(({ chat }) => chat?.origin);
     // Reading the setup plan again runs a command, so only the page asks.
     const setupPost =
       req.method === 'POST' && pathname === '/api/setup/refresh';
-    const post = pushPost || askPost || devicePost || setupPost;
+    const post = pushPost || askPost || devicePost || chatPost || setupPost;
     if (req.method !== 'GET' && !head && !post) {
       send(
         res,
@@ -473,7 +498,32 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         );
         return;
       }
-      void receivePasskey(path, req, res, askPost ? target.answers : undefined);
+      void receivePasskey(
+        path,
+        req,
+        res,
+        askPost ? answerTarget(target.answers!) : deviceTarget(),
+      );
+      return;
+    }
+    if (chatPost) {
+      const chat = project?.chat;
+      if (!project || !chat?.origin) {
+        req.resume();
+        send(
+          res,
+          project ? 405 : 404,
+          'text/plain; charset=utf-8',
+          project
+            ? 'This project has no chat to send to.\n'
+            : 'No such project.\n',
+          project
+            ? { Allow: 'GET, HEAD', 'Cache-Control': 'no-store' }
+            : { 'Cache-Control': 'no-store' },
+        );
+        return;
+      }
+      void receivePasskey(path, req, res, chatTarget(chat, chat.origin));
       return;
     }
     if (pushPost) {
@@ -536,6 +586,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       '/api/views',
       '/api/state',
       '/api/stream',
+      '/api/chat',
       '/setup',
       '/api/setup',
     ];
@@ -564,6 +615,16 @@ export function createDashboard(options: DashboardOptions): Dashboard {
             store.version,
             {
               passkey: interactiveFor(listener, project!),
+              ...(project!.chat
+                ? {
+                    chat: renderChatShell({
+                      passkey:
+                        listener === 'tailnet' && Boolean(project!.chat.origin),
+                      tailnetOrigin: project!.chat.origin,
+                      ...(several ? { project: project!.id } : {}),
+                    }),
+                  }
+                : {}),
               setup: Boolean(project!.setup),
               ...(several
                 ? {
@@ -676,6 +737,27 @@ export function createDashboard(options: DashboardOptions): Dashboard {
         res.on('error', drop);
         return;
       }
+      case '/api/chat':
+        if (project!.chat) {
+          void serveChat(
+            listener,
+            project!,
+            project!.chat,
+            requestedRole ?? '',
+            res,
+            head,
+          );
+          return;
+        }
+        send(
+          res,
+          404,
+          'text/plain; charset=utf-8',
+          'Not found.\n',
+          noStore,
+          head,
+        );
+        return;
       case '/api/passkey/config':
         if (listener === 'tailnet' && options.ownerDevices) {
           const result = options.ownerDevices.config();
@@ -773,17 +855,71 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     return json(201, { ok: true });
   }
 
+  /** What a passkey write route checks its request against, and answers it with. */
+  interface PasskeyTarget {
+    /** The configured tailnet origin the request's Origin must be. */
+    origin: string;
+    refuse: (route: string, status: number, reason: string) => void;
+    /** The largest body the route reads. */
+    limit: number;
+    answer: (path: string, body: unknown) => Promise<ApiResult>;
+    /** What the owner reads when the route's process could not answer. */
+    unavailable: string;
+    /** The refusal log's reason for that. */
+    failure: string;
+  }
+
+  const answerTarget = (answers: AnswerRoutes): PasskeyTarget => ({
+    origin: answers.origin,
+    refuse: answers.recordRefusal.bind(answers),
+    limit: BODY_LIMIT,
+    unavailable:
+      'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
+    failure: 'owner passkey state could not be verified',
+    answer: async (path, body) => {
+      if (path === '/api/ask/challenge') return answers.issueChallenge(body);
+      const result = await answers.submitAnswer(body);
+      if (result.status === 200) refresh();
+      return result;
+    },
+  });
+
+  const deviceTarget = (): PasskeyTarget => {
+    const devices = options.ownerDevices!;
+    return {
+      origin: devices.origin,
+      refuse: deviceRefusal,
+      limit: BODY_LIMIT,
+      unavailable:
+        'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
+      failure: 'owner passkey state could not be verified',
+      answer: async (path, body) =>
+        path === '/api/passkey/change'
+          ? devices.issue(body)
+          : devices.submit(body),
+    };
+  };
+
+  const chatTarget = (chat: ChatRoutes, origin: string): PasskeyTarget => ({
+    origin,
+    refuse: chat.recordRefusal.bind(chat),
+    limit: CHAT_BODY_LIMIT,
+    unavailable: 'The project could not take the message. Try again.',
+    failure: 'the project chat process could not answer',
+    answer: (path, body) =>
+      path === '/api/chat/challenge'
+        ? chat.issueChallenge(body)
+        : chat.submit(body),
+  });
+
   /** Passkey writes require the tailnet listener, configured Origin and bounded JSON. */
   async function receivePasskey(
     path: string,
     req: IncomingMessage,
     res: ServerResponse,
-    answers?: AnswerRoutes,
+    target: PasskeyTarget,
   ) {
-    const origin = answers?.origin ?? options.ownerDevices!.origin;
-    const refuse = answers
-      ? answers.recordRefusal.bind(answers)
-      : deviceRefusal;
+    const { origin, refuse } = target;
     const json = (status: number, value: unknown) =>
       send(
         res,
@@ -807,7 +943,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
     }
     let body: unknown;
     try {
-      body = JSON.parse((await readBody(req, BODY_LIMIT)).toString('utf8'));
+      body = JSON.parse((await readBody(req, target.limit)).toString('utf8'));
     } catch (error) {
       if ((error as Error).message === 'too large') {
         refuse(path, 413, 'body too large');
@@ -817,32 +953,53 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       return json(400, { error: 'Not JSON.' });
     }
     try {
-      switch (path) {
-        case '/api/ask/challenge': {
-          const result = await answers!.issueChallenge(body);
-          return json(result.status, result.body);
-        }
-        case '/api/ask/answer': {
-          const result = await answers!.submitAnswer(body);
-          if (result.status === 200) refresh();
-          return json(result.status, result.body);
-        }
-        case '/api/passkey/change': {
-          const result = options.ownerDevices!.issue(body);
-          return json(result.status, result.body);
-        }
-        case '/api/passkey/confirm': {
-          const result = await options.ownerDevices!.submit(body);
-          return json(result.status, result.body);
-        }
-      }
+      const result = await target.answer(path, body);
+      return json(result.status, result.body);
     } catch {
-      refuse(path, 503, 'owner passkey state could not be verified');
-      return json(503, {
-        error:
-          'Owner passkey state could not be verified. Check the `crewmill doctor` report.',
+      refuse(path, 503, target.failure);
+      return json(503, { error: target.unavailable });
+    }
+  }
+
+  /** The conversation with a role, as the chat page's log shows it. */
+  async function serveChat(
+    listener: Listener,
+    project: DashboardProject,
+    chat: ChatRoutes,
+    role: string,
+    res: ServerResponse,
+    head: boolean,
+  ) {
+    const noStore = { 'Cache-Control': 'no-store' };
+    let body: string;
+    let status = 200;
+    try {
+      const view = await chat.view(role.slice(0, 64));
+      const store = project.store;
+      const clock = {
+        now: (store.options.now ?? Date.now)(),
+        timeZone: store.options.timeZone,
+      };
+      body = JSON.stringify({
+        version: view.version,
+        role: view.role,
+        roles: view.roles,
+        // A message goes only where the tailnet page can confirm it.
+        sendable:
+          listener === 'tailnet' &&
+          Boolean(chat.origin) &&
+          view.runtime === 'standalone' &&
+          Boolean(view.session) &&
+          view.session?.status !== 'archived',
+        html: renderChatLog(view, clock),
+      });
+    } catch {
+      status = 503;
+      body = JSON.stringify({
+        error: 'The project’s conversation could not be read. Try again.',
       });
     }
+    send(res, status, 'application/json; charset=utf-8', body, noStore, head);
   }
 
   async function listen(ports: { local: number; tailnet: number }) {
@@ -917,6 +1074,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
 
 const POST_ROUTES = new Set(['/api/push/subscribe', '/api/push/unsubscribe']);
 const ASK_POST_ROUTES = new Set(['/api/ask/challenge', '/api/ask/answer']);
+const CHAT_POST_ROUTES = new Set(['/api/chat/challenge', '/api/chat/send']);
 
 /**
  * Whether a request comes from the dashboard's own page: its Origin names the

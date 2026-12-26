@@ -1,0 +1,135 @@
+# The review-gates check (issue 5, docs/plans/review-gates-check.md). Every
+# session runs with the owner's login, so any of them could post a merge queue
+# command; Mergify's queue rules (.mergify.yml) require this `Review gates`
+# check of the review-gates app, which only this workflow publishes, and only
+# from main: the app's key is a secret of the `review-gates` environment, whose
+# deployment branches are main alone and which administrators may not bypass.
+# No branch's workflow reaches it: a pull_request run's ref is its merge ref,
+# and a push or dispatch on a branch runs at that branch.
+#
+# `judge` holds no secret and runs main's tip (not the run's commit, so a re-run
+# of an old run judges with today's code and policy): the merge job's own
+# judgement (review-gates-check.ts) of the pull request it reads afresh from
+# the API. It never checks out or runs the pull request's code. `publish`
+# holds the key, runs one dependency-free script from main's tip, and refuses
+# an answer judged by any commit but main's tip.
+name: Review gates
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # A verdict, its withdrawal, a fold-in release or a fork link: all are
+  # comments of the reviewers' login (factory.reviewerLogin), which the judge's
+  # condition names, so nobody else's comment starts a run.
+  issue_comment:
+    types: [created, edited, deleted]
+  # The merge job's fallback for a head with no current check, and a refresh
+  # after a freeze or a queue switch; it trusts nothing but the number.
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request to judge
+        required: true
+        type: string
+permissions: {}
+jobs:
+  judge:
+    name: Judge review gates
+    # The queue's own drafts carry no verdicts and are not judged.
+    if: >-
+      github.ref == 'refs/heads/main' && (
+        (github.event_name == 'pull_request_target' &&
+          !startsWith(github.event.pull_request.head.ref, 'mergify/merge-queue/')) ||
+        (github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          github.event.comment.user.login == 'aminry') ||
+        github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    # The newest event of a pull request decides.
+    concurrency:
+      group: review-gates-judge-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      cancel-in-progress: true
+    outputs:
+      check: ${{ steps.judge.outputs.check }}
+      pr: ${{ steps.judge.outputs.pr }}
+      publish: ${{ steps.judge.outputs.publish }}
+    steps:
+      # Main's tip as fetched now, never the pull request's head.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+      # The factory reads its own project file at the default branch's commit.
+      - run: git remote set-head origin main
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Judge the pull request's review gates
+        id: judge
+        env:
+          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+          # The committed project file of this checkout, with no installation's
+          # override (an empty factory home).
+          FACTORY_PRODUCT_DIR: ${{ github.workspace }}
+          FACTORY_HOME: ${{ runner.temp }}/factory-home
+          FACTORY_SCRATCH: ${{ runner.temp }}/scratch
+          FACTORY_MERGE_QUEUE: ${{ vars.FACTORY_MERGE_QUEUE }}
+          FACTORY_MERGE_QUEUE_FREEZE: ${{ vars.FACTORY_MERGE_QUEUE_FREEZE }}
+        run: |
+          if [[ ! $PR =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::Not a pull request number."
+            exit 1
+          fi
+          check=$(node scripts/factory/review-gates-check.ts "$PR")
+          printf '%s\n' "$check"
+          publish=true
+          if [[ $check == '{"skip":'* ]]; then publish=false; fi
+          {
+            printf 'check=%s\n' "$check"
+            printf 'pr=%s\n' "$PR"
+            printf 'publish=%s\n' "$publish"
+          } >>"$GITHUB_OUTPUT"
+  publish:
+    name: Publish review gates
+    needs: judge
+    if: needs.judge.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: review-gates
+    permissions:
+      contents: read
+    concurrency:
+      group: review-gates-publish-${{ needs.judge.outputs.pr }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            .nvmrc
+            scripts/ci/review-gates-publish.ts
+            scripts/factory/entry-point.ts
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Publish the check
+        env:
+          ANSWER: ${{ needs.judge.outputs.check }}
+          PR: ${{ needs.judge.outputs.pr }}
+          BASE: main
+          CHECK_NAME: Review gates
+          APP_ID: ${{ vars.REVIEW_GATES_APP_ID }}
+          APP_KEY: ${{ secrets.REVIEW_GATES_APP_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/review-gates-publish.ts

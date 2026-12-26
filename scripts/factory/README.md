@@ -40,10 +40,12 @@ crewmill close-tasks [--write]    close the issues of proven tasks (dry by defau
 crewmill collect [--only github,review-tier,actions,queue-runs,deploys,paseo,slots,plan,history,backlog,desk-issues,escapes]
 crewmill config show|apply       read or update project operating settings
 crewmill contract-runs [--write] [--lane queue|pulls]  run each other project's contract suite on the factory's merge-queue drafts, pull requests and base branch, and post a pass or fail status per project (runs only with --write and contract-runs.on in the factory home; contract-runs/tick.sh passes --write, which starts a pulls pass apart when one is due and runs the queue lane)
+crewmill contract local [--project <id>] [--ref <factory ref>]  run each other enabled project's contract suite, or one, against a factory commit (default: this checkout's HEAD) from fresh clones in the scratch root, printing a line per project with its log; posts nothing, and keeps a failed suite's clones
 crewmill cost rounds <first> <last>        CHANGES rate, verdicts per pull request and new/repeat/miss findings, beside the days before one-round reviews
 crewmill cost [tick|week|day <YYYY-MM-DD>]  the daily cost report: snapshot, write yesterday's; or print the last 7 days, or one day (dollars, and tokens by billing class)
 crewmill cost reviews <first UTC day> <last UTC day>
 crewmill cost escapes [<first UTC day> [<last UTC day>]]
+crewmill cost tasks [--days N]          per task finished in the last N days (default 7): builder cost, review cost by gate and round, claim to landing; the median and the top tasks
 crewmill dependency-notices
 crewmill doctor                   run every setup step's detect and verify, changing nothing: GitHub settings, launchd jobs, the product checkout, the registered owner passkey fingerprints from origin/main and the unverified owner resolves in events.jsonl, and an alert when a public repository it serves has a self-hosted runner or runs outside contributors' workflows unapproved
 crewmill factory-merge [--write]  merge this repository's approved, green pull requests (merges only with --write and factory-merge.on in the factory home; the tick passes --write)
@@ -82,7 +84,7 @@ crewmill project add <id> <owner/repo> [--home <path>] [--max-sessions <n>] [--d
 crewmill project remove <id>
 crewmill project order <id>...
 crewmill project enable <id> | disable <id>
-crewmill project cap [<id>] <n>|off
+crewmill project cap [<id>] <n>|off   the installation's cap (builder and review sessions of all projects) or one project's (its builder sessions); warns when a cap is below a project's maxBuilderSessions (plus its review session limits for the installation's)
 crewmill project each -- <command>...
 crewmill queue <pr> [--reason <text>]  (post a standalone Mergify command)
 crewmill recycle [--dry]          replace a handed-over standing seat; run the builder slots' tasks (FACTORY_RECYCLE=off|dry|on)
@@ -297,6 +299,7 @@ crewmill review 'example-org/shop#123' --checklist
 crewmill review 'example-org/shop#123' --head <full-head-sha>
 crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --again 'visual proof added: <run link>'
 crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --extra-round
+crewmill-task grant-round 'example-org/shop#123' --head <full-head-sha> --gate g5 --reason 'one more round for the parser fix'
 ```
 
 Use the same commands with the factory repository for its pull requests.
@@ -312,6 +315,12 @@ The count is the latest final verdicts for that gate on the pull request, from i
 The lead, or the owner's shell, lets one more request through with `--extra-round` on `--as <gate>` (recorded on its row when the round would have been refused); it allows nothing after it: a CHANGES on that round is refused again, a round that never ran (the head moved first) needs the lead again, and an approval ends the run.
 A session of that round lost before it tried a verdict is asked again with the lost notice's own command on the same head: the new request keeps the allowance, as a lost re-review keeps its reason.
 A round whose verdict post was tried but not confirmed goes back to the lead, since its CHANGES may stand on GitHub.
+Instead of asking the round itself, the lead can grant it to the pull request's owner session with `crewmill-task grant-round '<owner/repo>#<pr>' --head <sha> --gate g5|g6 --reason '<why>'` (`review-grants.ts`).
+A grant names one gate at the exact current head, and the pull request must name an owner session on a branch of its own repository.
+The owner session's next `crewmill review --head <sha>` that meets that gate's limit, with or without `--as`, then makes the row as the extra round, with its self-check checked as for any request, and spends the grant; a request refused before its row is made (a missing self-check, the head's checks) spends nothing.
+A grant for another head or gate does not apply, another session's request is refused with a line saying whose grant it is, and once spent the next round past the limit is refused as before.
+The row records the grant (`grant`: its ID, the lead's writer and the reason), the review queue lines in `crewmill status` mark it `round granted by lead:<id>`, and `crewmill status` lists open grants and those spent in the last day under `Review round grants:`.
+An unspent grant lapses after 7 days; the lead's own `--extra-round` still works and spends no grant.
 The watch's overdue queueing asks no gate absent from `review.policy.default` (except G6 when labels or `review.policy.guardedPathsFloor` can require it) and no round past a gate's cap, from the session records alone.
 When a multi-gate request hits one gate's cap, any other owed gate is still asked, and the command exits 1 for the refused gate.
 The factory merge job's fresh reviews of an approved head after a base change are not builder rounds and are not capped.
@@ -506,6 +515,19 @@ A landed pull request has escaped when any of three records names it, and it cou
 A pull request counts in the week it landed, so each week's rate is that cohort's and the latest weeks are still collecting escapes.
 The tier is the highest one the review tier collector recorded as `reviewTier`; pull requests that landed before it ran show as "No tier recorded".
 The denominator is the landed product pull requests as `crewmill cost reviews` counts them.
+
+### Cost per finished task
+
+`crewmill cost tasks [--days N]` (default 7, at most 90) splits each task that finished in the last N days into its builder sessions, its review sessions by gate and round, and the time from its claim to its landing.
+It prints the known total, the share of cost in review rounds beyond the first, the median task, the top 5 tasks by cost, and every task with its pull requests' review rounds.
+It reads only existing records and collects nothing: the task runner's `task-costs.json`, the review store and its archive, the folded state and the claims in `events.jsonl`.
+A task is an issue's finished builder sessions together (a resumed task has two), counted in the window by when the last one finished; an issue a live session still claims is left out and named.
+Its pull requests are those whose owner marker names one of its sessions, else those that close its issue, else (when it has none) those that name it, and each pull request counts for one task only.
+A review round is the gate's verdict number on the pull request (`r1` is the first); a round the lead allowed with `--extra-round` is marked `extra`.
+A missing record (a builder session whose cost was never read, a review session with no cost, such as a Codex one, or no claim by the task's sessions in the log) is listed under Incomplete and left out of the dollars, so the task shows what is known; the median is of complete tasks only.
+The task runner's record keeps only the newest 100 finished sessions and those of the last seven days, so once it has pruned, a window that starts before its oldest session says it is not fully covered and from when tasks may be missing.
+A cost record that does not read is said at the top of the report, so it never looks like a quiet window.
+A task whose issue the log shows claimed, before its first known session and the record's oldest, by a session the record no longer holds is marked incomplete too: that is a pruned earlier session of the task (a claim from before a pull request of the issue landed is an earlier attempt's and is not counted).
 
 ### Builder model outcomes
 
@@ -1040,7 +1062,7 @@ A step that waits during `apply` (for a queue to empty, or a pull request's chec
 
 The registered steps run in this order:
 `prerequisites` checks the system (macOS, or Linux whose systemd user manager answers, found at `/run/user/<uid>` when XDG_RUNTIME_DIR is unset), Git, the Node version in `.nvmrc`, pnpm (asked from the factory checkout, whose `package.json` pins the version Corepack runs), Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
-`runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
+`runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), records `runtime` in `installation-settings.json` in the installation home, and, when Paseo runs the sessions, warns which of the operator's own MCP servers they would load ("Paseo and the operator's MCP servers" below);
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
 `installation` makes the installation with `install.sh` once the project file is on the default branch;
@@ -1147,6 +1169,34 @@ The watch tells the lead once the daemon stays down (`runtime-down`, `watch-runt
 After 15 minutes down it raises `INCIDENT runtime-down runtime:paseo down <minutes>`, which a lead on that runtime cannot take while it is down, so a tick that finds it back after such an outage raises `INCIDENT runtime-down runtime:paseo back <minutes it was down>` for 30 minutes; each is sent once.
 A listing that fails for another reason changes nothing and keeps the send marks, and the lead's `crewmill watch --all` reads the record without writing it.
 
+### Paseo and the operator's MCP servers
+
+A session Paseo starts runs its provider CLI with the operator's own configuration, so it loads every MCP server that configuration names, with the operator's credentials: every builder and reviewer can act on the operator's other accounts and spend their quotas.
+The standalone runtime does not: a Claude Code turn runs with `--strict-mcp-config` and a Codex turn with `--ignore-user-config`, so a turn gets only its role's servers.
+When Paseo runs the sessions (`runtime` is `paseo`, or not recorded while Paseo is usable), the `runtime` step's verify, and so `crewmill doctor`, prints one `warning:` line for each provider Paseo lists as available whose sessions would load such servers, naming each server by its source; it does not fail the step (`setup/user-mcp-servers.ts`).
+It reads server names only, never a server's command, arguments, headers, environment or tokens, and a file it cannot read or parse is reported as unknown, not as one that names no server.
+
+| Provider    | What it reads                                                                                                                                                                                                                                                                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude Code | `mcpServers` in `~/.claude.json` (user scope); the servers of each plugin `enabledPlugins` in `~/.claude/settings.json` turns on, at its user-scope `installPath` in `~/.claude/plugins/installed_plugins.json`; and those of the plugins synced to the signed-in account (`~/.claude/plugins/synced/<organization>_<account>/`). `CLAUDE_CONFIG_DIR` moves all of them. |
+| Codex       | `mcp_servers` in `$CODEX_HOME/config.toml` (default `~/.codex`), less those with `enabled = false`, and the servers of each `[plugins."<name>@<marketplace>"]` not set `enabled = false`, from every cached version under `$CODEX_HOME/plugins/cache/<marketplace>/<name>/`.                                                                                             |
+
+- A plugin's servers are its `.mcp.json` (a `mcpServers` object, or the servers themselves) and what its manifest (`.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`) names under `mcpServers`: an object, a path to such a file, or a list of either.
+- An enabled plugin whose files are not installed where the configuration says is reported as unknown, since its servers cannot be read.
+- The CLI's configuration is found as Paseo's own settings for the provider set it (the `HOME`, `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in `agents.providers.<provider>.env` of `config.json` in the daemon's home, which `paseo status --json` names), else as the doctor's own environment does.
+  The daemon's environment may differ from the doctor's, so a variable set only in the doctor's shell may not reach Paseo's sessions.
+- A custom Paseo provider whose `extends` chain reaches `claude` or `codex` runs that CLI, so it gets that CLI's line under its own name, each entry's `env` over its base's; a chain that loops or names no provider, or any provider without a reader while Paseo's settings cannot be read, is reported as unknown, and a provider that runs another CLI gets no line.
+- The doctor reads this machine's files, so for a Paseo daemon on another host (one `paseo status` reaches but does not run here) the lines describe this machine, not the host that runs the sessions.
+- A plugin manifest's `mcpServers` path that leads outside the plugin's folder is reported as unknown rather than read.
+- Claude Code also loads the claude.ai connectors of the signed-in account, which no local file lists, and the doctor reads no Antigravity or other provider here: the `agy` line above it reports Antigravity's own servers.
+
+To run without them, use one of these:
+
+- Run on the standalone runtime (answer `standalone` to the `runtime` step, or record it in `installation-settings.json`).
+- Remove the servers from the operator's configuration (`claude mcp remove --scope user <name>`, `claude plugin disable <plugin>`, `codex mcp remove <name>`, or `enabled = false` in `config.toml`).
+- Give the Paseo provider an environment that points its CLI at a configuration folder with no user servers, signed in on its own: `CLAUDE_CONFIG_DIR` for Claude Code or `CODEX_HOME` for Codex in `agents.providers.<provider>.env` of Paseo's `config.json`; the doctor then reads that folder.
+  Paseo's settings schema takes an `env` for a provider entry, but this was not rehearsed on a running daemon, so check the warning is gone and a session's own server list after the change.
+
 ### The standalone runtime (`runtime/standalone/`)
 
 The standalone runtime runs provider CLIs directly, one adapter per CLI (`adapters.ts`): Claude Code (`claude.ts`), Codex (`codex.ts`), Antigravity's `agy` (`antigravity.ts`), which runs the factory's Gemini entries and its Antigravity Claude ones, and Google's Gemini CLI `gemini` (`gemini.ts`), which runs `gemini` entries on its own account; `createStandaloneRuntime` builds it on an installation home.
@@ -1249,6 +1299,7 @@ On an installation set to `standalone`, the lead and the other standing seats ru
   Every line it shows is printable, as setup's output is (`printable.ts`): a model's text and the messages it quotes cannot reach the terminal as escape sequences.
   From a terminal, Ctrl-D or Ctrl-C leaves; from a pipe, it sends every line and waits until the session settles, ending at once when the session is held or archived (naming the lines no turn took), and exits 1 when a line was refused or not taken, the session is held or archived, or its last turn failed.
   On a Paseo installation it refuses and points at the Paseo app.
+- The dashboard's Chat view shows the same conversation in a browser ([Chat](dashboard/README.md#chat)); both read a session through `runtime/standalone/session-feed.ts`.
 - `crewmill workspace-sweep` runs a pass of its own over the runtime's records, which cleans up the worktrees and records archiving kept ([Workspace sweep](#on-the-standalone-runtime)).
 
 #### Cost and usage on the standalone runtime

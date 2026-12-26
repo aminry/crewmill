@@ -10,6 +10,7 @@ The project's CI runs its candidate tree against the factory's main branch.
 The suite reads the project file as a job does, leaving out a field the factory does not know, so the project's CI also runs `node --experimental-strip-types scripts/factory/project-cli.ts validate <checkout> <commit>` from the factory checkout, which rejects one: without it a misspelt field is ignored rather than failing the pull request.
 Factory CI runs each project that `FACTORY_CONTRACT_PROJECTS` lists against a factory pull request's merge tree, at the project's default branch or the merge ref of the open pull request a `Contract pair:` line names ([Factory CI and the contract suites](../../../docs/contributing/ci.md)).
 An installation's `crewmill contract-runs` runs every other project of the installation the same way, for a factory repository whose CI cannot hold a project's key ([Contract runs on the installation](../../../docs/contributing/ci.md#contract-runs-on-the-installation)).
+A builder runs the same suites against a factory commit before review with `crewmill contract local` ([Tests and the example project](../../../docs/contributing/ci.md#tests-and-the-example-project)).
 
 The factory's own `pnpm test` suite uses the neutral example project in `scripts/factory/example-project/` and covers how the factory runs, validates and routes hooks.
 
