@@ -1,0 +1,39 @@
+/** Run the chat page's reads and sends under one project's reviewed configuration. */
+import { Chat } from './src/chat.ts';
+import type { ChatReply, ChatRequest } from './src/project-chat.ts';
+import { factoryPaths } from '../log.ts';
+import { PRODUCT_REPO } from '../project.ts';
+import { projectStillEnabled } from './project-enabled.ts';
+import { realRunner } from '../runner.ts';
+
+const [, , repository, origin] = process.argv;
+const installation = process.env.FACTORY_INSTALLATION_HOME;
+if (!process.send || !installation || repository !== PRODUCT_REPO.toLowerCase())
+  throw new Error(
+    'The dashboard chat process needs its project and an IPC channel.',
+  );
+
+const paths = factoryPaths();
+const chat = new Chat({
+  paths,
+  env: process.env,
+  run: realRunner,
+  repository,
+  ...(origin ? { origin } : {}),
+});
+
+process.on('message', ({ id, operation, body }: ChatRequest) => {
+  const reply: ChatReply = { id, result: null };
+  try {
+    if (projectStillEnabled(installation, repository, paths)) {
+      if (operation === 'view')
+        reply.result = chat.view(typeof body === 'string' ? body : '');
+      if (operation === 'challenge') reply.result = chat.issueChallenge(body);
+      if (operation === 'send') reply.result = chat.submit(body);
+    }
+  } catch {
+    // The HTTP process reports this failure without exposing local state.
+  }
+  if (process.connected) process.send!(reply);
+});
+process.once('disconnect', () => process.exit(0));
