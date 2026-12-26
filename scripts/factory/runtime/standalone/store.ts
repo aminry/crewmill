@@ -17,6 +17,7 @@ import {
   appendFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -303,6 +304,26 @@ export function createSessionStore(options: SessionStoreOptions) {
 
     exists(id: string): boolean {
       return SESSION_ID.test(id) && existsSync(recordPath(id));
+    },
+
+    /**
+     * Whether the store holds no record of that ID: only a sessions folder
+     * that is there and answers it has no such file. A folder that is missing
+     * (a moved or unmounted home) or cannot be read says nothing of one
+     * (`exists` is false for all three).
+     */
+    gone(id: string): boolean {
+      try {
+        if (!lstatSync(root).isDirectory()) return false;
+      } catch {
+        return false;
+      }
+      try {
+        lstatSync(recordPath(id));
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === 'ENOENT';
+      }
     },
 
     /** Every session ID with a record, in ID order (random, not by age). */

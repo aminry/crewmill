@@ -399,6 +399,9 @@ Starting and active reviews occupy slots.
 A stale or failed review with an assigned agent keeps its slot until cleanup.
 A recorded verdict frees its slot immediately, and a dispatch pass force-archives its agent if Paseo still reports it as running two minutes after the verdict.
 A session archived without a verdict frees its slot on the next pass.
+A session the runtime answers it no longer has (a daemon restart can lose one) counts as settled, so its review ends only once every pass for 10 minutes found it gone, and no sooner than 15 minutes from its start.
+Its row then records `ended: agent-lost`: it settles from the verdict comment the session posted for that request and head (`finished`, or `failed` for a product G6 approval, whose label may be missing), or else fails, and the builder is told either way, so a plain request asks the gate again only when no verdict stands.
+A runtime that does not answer, or comments that cannot be read, leave the review active, and the next pass tries again.
 An idle, closed or errored one may only be between turns, so its review fails once every pass that saw it for 10 minutes found it that way, and no sooner than 15 minutes from its start.
 A review whose session cannot be reconciled is named in the log at most once an hour.
 Queued requests start in order in free slots on a dispatch pass.
@@ -1121,6 +1124,7 @@ The factory's rules stay above it: roles, caps, routing, launch labels, duplicat
 A start is data, a `SessionSpec` (role, entry, workspace, labels, environment, prompt, and an optional wait), and a workspace is a `WorkspaceSpec` (a local folder, or a worktree on a new branch off a base); the recycle job builds them with `sessionSpec`, `workspaceSpec` and `taskWorkspaceSpec`, the review runner with `reviewSessionSpec`, and `crewmill init` with `onboardingSpec`.
 The Paseo implementation (`runtime/paseo.ts`) is the one module that runs `paseo`: the reads (`ls`, `inspect`, `logs`, `workspace ls`, `usage ls`, `project ls`, `schedule ls`, `provider ls`), the writes (`run`, `send`, `archive`, `wait`, `workspace create` and `workspace archive`; `resume` is a queued `send`), and the setup probe (`probePaseo`), with the argument lists the factory built before.
 Its `start` runs `paseo run` as a top-level session (without the caller's `PASEO_AGENT_ID`), with `--json` before the prompt, and answers the session ID, or none when Paseo took the start without naming it (a late start); `send` and `resume` answer a delivery, and every other failed write is a `RuntimeError` with Paseo's code, output and signal.
+`inspect` of a session the runtime does not have fails with reason `not-found` (`sessionNotFound`): Paseo's `AGENT_NOT_FOUND` answer, or the standalone runtime's missing record; a daemon that does not answer (`DAEMON_NOT_RUNNING`, `DAEMON_UNREACHABLE`) or a record that cannot be read is a failed read, not a gone session.
 A dry run prints the command a write would run through `describe`.
 `test/runtime-parity.test.ts` compares each argument list with a copy of the one the factory built before, for every role, and `test/runtime-boundary.test.ts` fails when a module outside `runtime/paseo.ts` runs `paseo`.
 

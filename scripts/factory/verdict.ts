@@ -10,7 +10,6 @@ import {
   ownerOf,
   PRODUCT_REPO,
   REVIEW_ROLES,
-  TASK_PROJECT,
 } from './project.ts';
 import type { Roster } from './product.ts';
 import {
@@ -28,6 +27,7 @@ import {
   failedAsksAgain,
   OTHER_PROJECT_PULL,
   readReviewArchive,
+  reviewRequestMarkers,
   reviewTarget,
   reviewableHead,
   sameReview,
@@ -313,16 +313,13 @@ export function postVerdict(args: string[], deps: Deps): number {
 
     const header = REVIEW_ROLES[reviewer].header(number, head, word);
     const verdict = word;
-    const marker = request
-      ? `<!-- factory-review-request: ${request.id} -->`
-      : '';
+    const [marker, previousMarker] = request
+      ? reviewRequestMarkers(request.id)
+      : ['', ''];
     const tail = [findings ? findingsMarker(findings) : '', marker]
       .filter(Boolean)
       .join('\n');
     const body = `${header}\n\n**${verdict}**${details.trim() ? `\n\n${details}` : ''}${tail ? `\n\n${tail}` : ''}`;
-    const previousMarker = request
-      ? `<!-- ${TASK_PROJECT.prefix}-review-request: ${request.id} -->`
-      : '';
     const prior = request?.verdict;
     if (prior && prior.word !== word)
       return fail(`this review already attempted to post ${prior.word}`);
@@ -767,6 +764,8 @@ export function lostReviewNotice(
             ? `Check the pull request's labels, or ask again with ${askAgain(review)}.`
             : 'The verdict stands, so there is nothing to ask again.'
         }`
-      : `${gate} ended without a verdict ${where}. Ask again with ${askAgain(review)}.`,
+      : review.ended === 'agent-lost'
+        ? `${gate} ended without a verdict ${where}: the agent runtime no longer has its session. Ask again with ${askAgain(review)}.`
+        : `${gate} ended without a verdict ${where}. Ask again with ${askAgain(review)}.`,
   );
 }

@@ -50,6 +50,7 @@ import {
   readInstallationSettings,
   RuntimeError,
   runtimeFor,
+  sessionNotFound,
   writeInstallationSettings,
   type AccountUsage,
   type AgentRuntime,
@@ -447,6 +448,59 @@ describe('Paseo argument lists match today’s CLI calls', () => {
       { command: 'paseo', args: ['project', 'ls', '--json'] },
       { command: 'paseo', args: ['schedule', 'ls', '--all', '--json'] },
     ]);
+  });
+
+  // What `paseo inspect <id> --json` answered (paseo 0.22.4): its error on
+  // standard error with exit 1, for a session it has not and for no daemon.
+  const paseoError = (code: string, message: string): RunResult => ({
+    code: 1,
+    stdout: '',
+    stderr: JSON.stringify(
+      { error: { code, message, details: 'Use "paseo ls"' } },
+      null,
+      2,
+    ),
+  });
+
+  test('createPaseoRuntime reads a session Paseo has not as not found, and no other failure', () => {
+    const reasonOf = (result: RunResult) => {
+      try {
+        createPaseoRuntime(() => result).inspect(SESSION_ID);
+      } catch (error) {
+        expect(error).toBeInstanceOf(RuntimeError);
+        expect(sessionNotFound(error)).toBe(
+          (error as RuntimeError).reason === 'not-found',
+        );
+        return (error as RuntimeError).reason;
+      }
+      return expect.unreachable();
+    };
+    const missing = paseoError(
+      'AGENT_NOT_FOUND',
+      `Agent not found: ${SESSION_ID}`,
+    );
+    expect(reasonOf(missing)).toBe('not-found');
+    // No daemon, an unreachable one, a plain-text error, a stopped command
+    // and an answer that does not parse are failed reads, not a gone session.
+    for (const result of [
+      paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon at home'),
+      paseoError('DAEMON_UNREACHABLE', 'connect ECONNREFUSED 127.0.0.1:1'),
+      {
+        code: 1,
+        stdout: '',
+        stderr: `Error: Agent not found: ${SESSION_ID}`,
+      },
+      { ...missing, signal: 'SIGTERM' },
+      { code: 1, stdout: '', stderr: '{"error":' },
+    ])
+      expect(reasonOf(result)).toBe('command-failed');
+    expect(sessionNotFound(new Error('not-found'))).toBe(false);
+    // The log line says what Paseo said, not the JSON's first line.
+    expect(() =>
+      createPaseoRuntime(() =>
+        paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon at home'),
+      ).list(),
+    ).toThrow('paseo ls --json failed: Cannot connect to daemon at home');
   });
 
   test('createPaseoRuntime reports structured errors and stubs the D2 write methods it does not run yet', () => {
