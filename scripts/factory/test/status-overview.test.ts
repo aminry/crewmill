@@ -57,6 +57,24 @@ describe('crewmill status', () => {
     );
   });
 
+  test("lists the lead's review round grants after the review queue", () => {
+    const grants = [
+      'Review round grants:',
+      `  G5 shop#1 at ${HEAD.slice(0, 12)}: granted by lead:1a2b3c4d 2026-12-10T08:00Z, open for the owner session`,
+    ];
+    const lines = statusLines(
+      input({
+        reviewSessions: 'G5 1/3 active, 1 queued; G6 0/3 active, 0 queued',
+        reviewQueue: ['  G5 queue: 1. shop#1 (4 min, full)'],
+        roundGrants: grants,
+      }),
+    );
+    const at = lines.indexOf('  G5 queue: 1. shop#1 (4 min, full)');
+    expect(at).toBeGreaterThan(0);
+    expect(lines.slice(at + 1, at + 3)).toEqual(grants);
+    expect(statusLines(input()).join('\n')).not.toContain('round grants');
+  });
+
   test('shows the fork pull requests the contract runs hold, and nothing when none waits', () => {
     const line =
       "Contract runs: 3 fork pull requests held for G6 and the lead's release; 110 more past the 20 newest wait untracked";

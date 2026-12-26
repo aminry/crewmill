@@ -39,6 +39,7 @@ import { readWorkspaceSweepWaiting } from './workspace-sweep.ts';
 import { ROUTES } from './recycle.ts';
 import { readReviews, reviewsEnabled } from './review-request.ts';
 import { readDispatch, reviewQueueLines } from './review-dispatch.ts';
+import { roundGrantLines } from './review-grants.ts';
 import { projectCapsOf } from './session-caps.ts';
 import { current } from './state.ts';
 import { readCollectSchedule } from './collect-schedule.ts';
@@ -127,6 +128,7 @@ export function reportStatus(
           state,
         )
       : undefined,
+    roundGrants: reviews ? roundGrantLines(paths, now) : undefined,
   });
 }
 

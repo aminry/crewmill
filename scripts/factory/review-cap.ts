@@ -6,6 +6,7 @@
 // approval (a G6 or queue fix) is reviewed as before: it is no fix round.
 import type { EarlierVerdict } from './review-findings.ts';
 import type { Reviewer, ReviewRequest } from './review-request.ts';
+import { callerSessionId } from './runtime/runtime.ts';
 
 export const ONE_REVIEW_MODE = 'one-review mode (owner, 2026-12-17)';
 
@@ -71,22 +72,26 @@ export const rereviewRefusal = (
 ) => {
   const location = `${spent.head}${spent.id !== undefined ? `, https://github.com/${repo}/pull/${number}#issuecomment-${spent.id}` : ''}`;
   if (reviewer === 'g5' && maxRounds === undefined)
-    return `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${target} (at ${location}), and ${ONE_REVIEW_MODE} gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead asks for it with --extra-round.`;
+    return `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${target} (at ${location}), and ${ONE_REVIEW_MODE} gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.`;
   const gate = reviewer.toUpperCase();
   const rounds = maxRounds ?? 2;
-  return `crewmill review: ${gate} asked for changes on ${target} (at ${location}), reaching the review policy limit of ${rounds} ${rounds === 1 ? 'round' : 'rounds'}, so ${gate} is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead asks for it with --extra-round.`;
+  return `crewmill review: ${gate} asked for changes on ${target} (at ${location}), reaching the review policy limit of ${rounds} ${rounds === 1 ? 'round' : 'rounds'}, so ${gate} is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command.`;
 };
 
 /**
- * Whether `--extra-round` may be used: from the owner's shell (no session
- * identity at all) or from the roster's lead session, as `crewmill seat`
- * checks. Every session runs as the same GitHub account, so this keeps a
- * builder's request to the lead's decision; it is no security boundary.
+ * Whether `--extra-round` may be used, or a round granted
+ * (`crewmill-task grant-round`): from the owner's shell (no session identity
+ * at all, on either runtime) or from the roster's lead session, as
+ * `crewmill seat` checks. Every session runs as the same GitHub account, so
+ * this keeps a builder's request to the lead's decision; it is no security
+ * boundary.
  */
 export const leadOrOwner = (
-  env: { PASEO_AGENT_ID?: string; FACTORY_AGENT_ROLE?: string },
+  env: NodeJS.ProcessEnv,
   lead: () => string | undefined,
-) =>
-  env.PASEO_AGENT_ID
-    ? env.FACTORY_AGENT_ROLE === 'lead' && env.PASEO_AGENT_ID === lead()
+) => {
+  const session = callerSessionId(env);
+  return session
+    ? env.FACTORY_AGENT_ROLE === 'lead' && session === lead()
     : !env.FACTORY_AGENT_ROLE;
+};

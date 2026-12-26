@@ -296,6 +296,7 @@ crewmill review 'example-org/shop#123' --checklist
 crewmill review 'example-org/shop#123' --head <full-head-sha>
 crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --again 'visual proof added: <run link>'
 crewmill review 'example-org/shop#123' --as g5 --head <full-head-sha> --extra-round
+crewmill-task grant-round 'example-org/shop#123' --head <full-head-sha> --gate g5 --reason 'one more round for the parser fix'
 ```
 
 Use the same commands with the factory repository for its pull requests.
@@ -311,6 +312,12 @@ The count is the latest final verdicts for that gate on the pull request, from i
 The lead, or the owner's shell, lets one more request through with `--extra-round` on `--as <gate>` (recorded on its row when the round would have been refused); it allows nothing after it: a CHANGES on that round is refused again, a round that never ran (the head moved first) needs the lead again, and an approval ends the run.
 A session of that round lost before it tried a verdict is asked again with the lost notice's own command on the same head: the new request keeps the allowance, as a lost re-review keeps its reason.
 A round whose verdict post was tried but not confirmed goes back to the lead, since its CHANGES may stand on GitHub.
+Instead of asking the round itself, the lead can grant it to the pull request's owner session with `crewmill-task grant-round '<owner/repo>#<pr>' --head <sha> --gate g5|g6 --reason '<why>'` (`review-grants.ts`).
+A grant names one gate at the exact current head, and the pull request must name an owner session on a branch of its own repository.
+The owner session's next `crewmill review --head <sha>` that meets that gate's limit, with or without `--as`, then makes the row as the extra round, with its self-check checked as for any request, and spends the grant; a request refused before its row is made (a missing self-check, the head's checks) spends nothing.
+A grant for another head or gate does not apply, another session's request is refused with a line saying whose grant it is, and once spent the next round past the limit is refused as before.
+The row records the grant (`grant`: its ID, the lead's writer and the reason), the review queue lines in `crewmill status` mark it `round granted by lead:<id>`, and `crewmill status` lists open grants and those spent in the last day under `Review round grants:`.
+An unspent grant lapses after 7 days; the lead's own `--extra-round` still works and spends no grant.
 The watch's overdue queueing asks no gate absent from `review.policy.default` (except G6 when labels or `review.policy.guardedPathsFloor` can require it) and no round past a gate's cap, from the session records alone.
 When a multi-gate request hits one gate's cap, any other owed gate is still asked, and the command exits 1 for the refused gate.
 The factory merge job's fresh reviews of an approved head after a base change are not builder rounds and are not capped.
