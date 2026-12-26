@@ -8,7 +8,9 @@
 // - An entry's mode is the CLI's own approval mode, by the IDs its ACP mode
 //   list (and so Paseo) uses: `default`, `autoEdit`, `yolo` and `plan`, each
 //   passed as `--approval-mode`. Headless, a tool that would ask for approval
-//   is refused, so `default` and `plan` run no shell command.
+//   is refused, so `default` and `plan` run no shell command unless a policy
+//   allows it: since `--skip-trust` trusts the worktree, the workspace's own
+//   Gemini CLI settings and policies apply to the turn and can allow one.
 // - `--skip-trust` trusts the session's worktree for the turn: in a folder it
 //   does not trust, the CLI runs no headless turn at all, starts no MCP
 //   server, and holds every approval mode at `default`.

@@ -291,8 +291,30 @@ describe.skipIf(asked.length === 0)('the installed provider CLIs', () => {
       expect(existsSync(roleMarker)).toBe(true);
       expect(existsSync(projectMarker)).toBe(false);
       runtime.archive(id, { force: true });
+
+      // A role with no servers, the case of every role the roles file does not
+      // name: the turn passes `--allowed-mcp-server-names ""`, which must stay
+      // "none" and never become "no filter", so the same workspace's servers
+      // still do not start.
+      const bare = runtime.start({
+        role: 'contract-no-servers',
+        entry: ENTRIES.gemini!,
+        workspace: work,
+        prompt: 'Reply with the single word OK and nothing else.',
+      }).id!;
+      await until(
+        supervisor,
+        () => store.read(bare).turns === 1 && !store.read(bare).turn,
+        'the turn of the role with no servers',
+      );
+      const none = store.read(bare);
+      expect(none.lastTurn, none.lastTurn?.error).toMatchObject({
+        outcome: 'completed',
+      });
+      expect(existsSync(projectMarker)).toBe(false);
+      runtime.archive(bare, { force: true });
     },
-    300_000,
+    600_000,
   );
 
   test.skipIf(!asked.includes('codex'))(

@@ -1159,7 +1159,8 @@ Everything it knows is in the installation home:
 | others                  | `acceptEdits`, `bypassPermissions`, `default` (`manual`), `dontAsk`, `plan` |                                                                                       | `default` (no flag), `--mode accept-edits` or `plan` | `default`, `autoEdit`, `yolo`, `plan` as `--approval-mode` (`auto_edit`) |
 
 - Antigravity's modes other than `full-access` set the agent's mode, not what a turn may run: in print mode its permission mode stays `request-review` with no one to ask, and a shell command still ran in `default`, `auto`, `accept-edits` and `plan`, so none of them restricts a turn.
-- A headless Gemini CLI turn refuses a tool that would ask for approval, so in `default` and `plan` it runs no shell command, and in `autoEdit` it edits files but runs none.
+- A headless Gemini CLI turn refuses a tool that would ask for approval, so in `default` and `plan` it runs no shell command, and in `autoEdit` it edits files but runs none, unless a policy allows the command.
+  Since `--skip-trust` trusts the worktree, the workspace's own Gemini CLI settings and policies (`.gemini/`) apply to the turn and can allow one, so these modes do not restrict a turn in a workspace that allows commands.
 
 - A turn runs in its own process group with its output going straight to files, so a supervisor restart leaves it running and the next supervisor ends it from its output.
 - A turn past its role's limit, or with an `interrupt` waiting, gets SIGTERM on its group and on every process below its CLI, then SIGKILL after 10 seconds, for the processes SIGTERM reached too when the CLI itself has exited; the interrupt goes in the next turn.
