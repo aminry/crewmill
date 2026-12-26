@@ -83,6 +83,24 @@ export interface Project {
   mergeQueue?: FactoryMergeQueue;
   /** The repository's merge-queue engine and settings (`landing.queue`). */
   landingQueue?: LandingQueue;
+  /**
+   * The review-gates check of the factory's own app (review-gates-guard.ts),
+   * absent for none. While the merge queue is on, the merge job queues only a
+   * head this check passed on.
+   */
+  gateCheck?: GateCheckSettings;
+}
+
+/** The factory's review-gates check, as `factory.gateCheck` names it. */
+export interface GateCheckSettings {
+  /** The check run's name. */
+  name: string;
+  /** The app that alone publishes it. */
+  app: { id: number; slug: string };
+  /** The workflow file that publishes it, which the merge job dispatches. */
+  workflow: string;
+  /** The environment holding the app's key, limited to the base branch. */
+  environment: string;
 }
 
 /** A factory repository's merge queue (Mergify), as `factory.mergeQueue` names it. */
@@ -590,6 +608,7 @@ export interface ProjectFile {
     ciSlots?: number;
     /** @deprecated Use `landing.queue`. */
     mergeQueue?: FactoryMergeQueue;
+    gateCheck?: GateCheckSettings;
     landing?: {
       issueRepo: string;
       fixLine: RegexSpec;
