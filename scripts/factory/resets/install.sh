@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The staging-reset launchd job (step4-design.md), separate from install.sh so
+# The staging-reset job (step4-design.md), separate from install.sh so
 # the collectors and the slot scheduler never depend on it. Run it after
 # install.sh has made the app worktree:
 #
@@ -21,9 +21,7 @@ load_factory_project "$factory_scripts"
 home=${FACTORY_HOME:-$HOME/$project_home}
 app="$home/app"
 product="$home/product"
-agents="$HOME/Library/LaunchAgents"
 label="${project_jobs}resets"
-plist="$agents/$label.plist"
 mode=${1:-off}
 [[ $mode == --uninstall ]] && mode=off
 [[ $mode =~ ^(off|dry|on)$ ]] || {
@@ -32,8 +30,7 @@ mode=${1:-off}
 }
 
 if [[ $mode == off ]]; then
-  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-  rm -f "$plist"
+  factory_job "$factory_scripts" remove "$label"
   echo "staging resets are off: $label removed"
   exit 0
 fi
@@ -45,9 +42,8 @@ fi
 # Resolve the reviewed interval before replacing an installed job.
 interval=$(FACTORY_PRODUCT_DIR="$product" node --disable-warning=ExperimentalWarning \
   --experimental-strip-types "$factory_scripts/project-cli.ts" interval staging-resets)
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 
-# launchd starts jobs with a bare PATH: only the tools the job runs.
+# The scheduler starts jobs with a bare PATH: only the tools the job runs.
 path=/usr/bin:/bin:/usr/sbin:/sbin
 for tool in node gh git pnpm; do
   found=$(command -v "$tool") || {
@@ -59,28 +55,8 @@ done
 # wrangler is installed into the product checkout, once; tick.sh follows the lockfile.
 pnpm --dir "$product" install --frozen-lockfile --prefer-offline
 
-mkdir -p "$agents"
-cat >"$plist" <<EOT
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$app/scripts/factory/resets/tick.sh</string></array>
-  <key>StartInterval</key><integer>$interval</integer>
-  <key>RunAtLoad</key><true/>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key><string>$path</string>
-    <key>FACTORY_HOME</key><string>$home</string>$(installation_plist_env)
-    <key>FACTORY_PRODUCT_DIR</key><string>$home/product</string>
-    <key>FACTORY_RESETS</key><string>$mode</string>
-  </dict>
-  <key>StandardOutPath</key><string>$home/resets.log</string>
-  <key>StandardErrorPath</key><string>$home/resets.log</string>
-</dict>
-</plist>
-EOT
-launchctl bootstrap "gui/$(id -u)" "$plist"
+factory_job "$factory_scripts" install "$label" --every "$interval" --log "$home/resets.log" \
+  --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
+  --env "FACTORY_PRODUCT_DIR=$home/product" --env "FACTORY_RESETS=$mode" \
+  -- /bin/bash "$app/scripts/factory/resets/tick.sh"
 echo "staging resets: $mode ($label every ${interval}s, log $home/resets.log)"

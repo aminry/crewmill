@@ -1,10 +1,10 @@
 // The `verify` setup step (docs/plans/easy-setup-and-runtimes.md, "The
 // steps", step 13): the task runner's first dry pass, then the task runner on
 // once the owner says yes. The `jobs` step installs the task runner (`recycle`)
-// `dry`, and launchd runs its first pass as it loads it (RunAtLoad), so this
-// step reads that pass rather than making one: launchd's run count and last
-// exit status for the agent, and what its log says since the agent's property
-// list was written. A pass that gives up (`DOUBT: ... nothing is done this
+// `dry`, and the scheduler runs its first pass as it loads it, so this step
+// reads that pass rather than making one: the scheduler's run count and last
+// exit status for the job (platform/scheduler.ts), and what its log says since
+// the job's definition was written. A pass that gives up (`DOUBT: ... nothing is done this
 // tick`) exits 0, so its last line is judged too. While the first pass still
 // runs, a setup run that makes changes waits for it, up to a few minutes; the
 // doctor, --dry-run and --plan --json do not wait.
@@ -24,7 +24,14 @@ import {
   type SetupContext,
   type SetupStep,
 } from '../step.ts';
-import { createJobsStep, jobsStep, type JobsStepOptions } from './jobs.ts';
+import {
+  createJobsStep,
+  jobsStep,
+  setupScheduler,
+  type JobsStepOptions,
+} from './jobs.ts';
+import { parseLaunchctlPrint as parseLaunchd } from '../../platform/launchd.ts';
+import type { SchedulerKind } from '../../platform/index.ts';
 
 export const TASK_RUNNER_QUESTION = 'taskRunner';
 /** How long detect waits for the first dry pass to finish. */
@@ -34,7 +41,7 @@ const LOG_TAIL_LINES = 20;
 const LOG_TAIL_BYTES = 64 * 1024;
 
 export interface RunnerPass {
-  /** launchd's `runs` for the agent: how many passes it started. */
+  /** The scheduler's count of the passes it started. */
   runs: number | null;
   /** The last pass's exit status; null before one exits. */
   lastExit: number | null;
@@ -44,16 +51,20 @@ export interface RunnerPass {
 
 export interface VerifyFacts {
   label: string;
-  plist: string;
-  plistPresent: boolean;
+  scheduler: SchedulerKind;
+  /** The job's definition: its property list or its systemd unit. */
+  definition: string;
+  defined: boolean;
   loaded: boolean;
-  /** FACTORY_RECYCLE in the agent's property list: off, dry or on. */
+  /** FACTORY_RECYCLE in the job's definition: off, dry or on. */
   mode: string | null;
   pass: RunnerPass | null;
-  /** Why `launchctl print` gave no record of a loaded agent, or null. */
-  printError: string | null;
+  /** Why the scheduler gave no record of a loaded job, or null. */
+  readError: string | null;
+  /** The command that shows the scheduler's record of the job. */
+  inspect: string;
   log: string;
-  /** When the agent's property list was written: the passes since then are this install's. */
+  /** When the job's definition was written: the passes since then are this install's. */
   since: string | null;
   /** The last lines the task runner logged since then. */
   logTail: string[];
@@ -72,14 +83,8 @@ export interface VerifyStepOptions {
 
 /** launchd's record of an agent's passes, from `launchctl print`. */
 export function parseLaunchctlPrint(text: string): RunnerPass {
-  const runs = /^\s*runs = (\d+)\s*$/m.exec(text);
-  const exit = /^\s*last exit code = (-?\d+)\b/m.exec(text);
-  const state = /^\s*state = ([a-z ]+?)\s*$/m.exec(text);
-  return {
-    runs: runs ? Number(runs[1]) : null,
-    lastExit: exit ? Number(exit[1]) : null,
-    running: state?.[1] === 'running',
-  };
+  const { runs, lastExit, running } = parseLaunchd(text);
+  return { runs, lastExit, running };
 }
 
 /** A pass that did nothing says so on its last line, and still exits 0. */
@@ -136,7 +141,7 @@ async function inspect(
   wait: boolean,
 ): Promise<VerifyFacts> {
   const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
-  const uid = context.uid ?? process.getuid?.() ?? 0;
+  const scheduler = setupScheduler(context);
   const sleep =
     options.sleep ??
     ((ms: number) => new Promise<void>((done) => setTimeout(done, ms)));
@@ -146,28 +151,26 @@ async function inspect(
     const { facts } = await jobs.detect(context);
     const agent = facts.jobs.recycle.agents[0]!;
     let pass: RunnerPass | null = null;
-    let printError: string | null = null;
+    let readError: string | null = null;
     if (agent.loaded) {
-      const printed = context.run(
-        'launchctl',
-        ['print', `gui/${uid}/${agent.label}`],
-        { env: context.env },
-      );
-      if (printed.code === 0) pass = parseLaunchctlPrint(printed.stdout);
-      else
-        printError =
-          printed.stderr.trim().split('\n')[0] || `exit ${printed.code}`;
+      const read = scheduler.read(agent.label);
+      if (read.ok) {
+        const { runs, lastExit, running } = read.state;
+        pass = { runs, lastExit, running };
+      } else readError = read.error;
     }
     const log = join(context.home, 'recycle.log');
-    const since = agent.plistPresent ? modifiedAt(agent.plist) : null;
+    const since = agent.defined ? modifiedAt(agent.definition) : null;
     const found: VerifyFacts = {
       label: agent.label,
-      plist: agent.plist,
-      plistPresent: agent.plistPresent,
+      scheduler: scheduler.kind,
+      definition: agent.definition,
+      defined: agent.defined,
       loaded: agent.loaded,
       mode: agent.mode,
       pass,
-      printError,
+      readError,
+      inspect: scheduler.inspectCommand(agent.label),
       log,
       since: since === null ? null : new Date(since).toISOString(),
       logTail: context.home ? readSince(log, since) : [],
@@ -193,7 +196,7 @@ async function inspect(
 function passLine(facts: VerifyFacts): string {
   const pass = facts.pass;
   if (!pass)
-    return `passes: unknown (launchctl print did not answer${facts.printError ? `: ${facts.printError}` : ''})`;
+    return `passes: unknown (${facts.scheduler} did not answer${facts.readError ? `: ${facts.readError}` : ''})`;
   const runs = pass.runs ?? 0;
   const exit =
     pass.lastExit === null ? 'none finished yet' : `last exit ${pass.lastExit}`;
@@ -201,7 +204,7 @@ function passLine(facts: VerifyFacts): string {
 }
 
 function detectionLines(facts: VerifyFacts): string[] {
-  if (!facts.plistPresent && !facts.loaded)
+  if (!facts.defined && !facts.loaded)
     return [`task runner (${facts.label}): not installed`];
   const lines = [
     `task runner (${facts.label}): ${facts.loaded ? 'loaded' : 'not loaded'}, FACTORY_RECYCLE=${facts.mode ?? 'unknown'}`,
@@ -250,7 +253,7 @@ function planFor(
       args: [recycleInstaller(facts), 'on'],
       detail: [
         `label: ${facts.label}`,
-        `plist: ${facts.plist}`,
+        `${facts.scheduler === 'launchd' ? 'plist' : 'unit file'}: ${facts.definition}`,
         'switch: FACTORY_RECYCLE=on (every 10 minutes it starts the builder sessions the dry pass would start), and the review job every 20 seconds',
       ],
     },
@@ -259,7 +262,7 @@ function planFor(
 
 function verifyFor(facts: VerifyFacts): Check[] {
   const installer = recycleInstaller(facts);
-  if (!facts.plistPresent || !facts.loaded || !facts.mode)
+  if (!facts.defined || !facts.loaded || !facts.mode)
     return [
       {
         name: 'task runner',
@@ -291,7 +294,7 @@ function verifyFor(facts: VerifyFacts): Check[] {
         name: 'dry pass',
         ok: false,
         lines: [passLine(facts)],
-        fix: `check the agent with launchctl print gui/<uid>/${facts.label}, then run crewmill setup --only verify`,
+        fix: `check the job with ${facts.inspect}, then run crewmill setup --only verify`,
       },
     ];
   const state = passState(facts);
@@ -303,7 +306,7 @@ function verifyFor(facts: VerifyFacts): Check[] {
         lines: [
           `task runner (${facts.label}): dry, ${facts.pass ? passLine(facts).replace(/^passes: /, '') : 'its passes unknown'}${facts.waited ? ', after waiting for it' : ''}`,
         ],
-        fix: `wait for its first pass (launchd starts one at load and every 10 minutes), then run crewmill setup --only verify; ${facts.log} shows it`,
+        fix: `wait for its first pass (${facts.scheduler} starts one at load and every 10 minutes), then run crewmill setup --only verify; ${facts.log} shows it`,
       },
     ];
   if (state === 'failed')

@@ -114,6 +114,8 @@ function makeHarness(
       PATH: process.env.PATH,
       HOME: userHome,
       FACTORY_HOME: home,
+      // These tests model a Mac's launchd, on any host.
+      FACTORY_SCHEDULER: 'launchd',
       ...config.env,
     },
     run,
@@ -347,6 +349,7 @@ describe('prerequisites step', () => {
   ].join('\n');
 
   function toolRunner(state: {
+    systemd?: string | null;
     git?: string | null;
     node?: string | null;
     pnpm?: string | null;
@@ -360,6 +363,8 @@ describe('prerequisites step', () => {
     return (command, args) => {
       state.ran?.push([command, ...args]);
       if (command === 'sw_vers') return ok('15.4.1\n');
+      if (command === 'systemctl')
+        return state.systemd ? ok(`Version=${state.systemd}\n`) : fail();
       if (command === 'brew' && args[0] === '--version')
         return state.brew === null
           ? fail()
@@ -584,7 +589,7 @@ describe('prerequisites step', () => {
 
   test('falls back to manual instructions when Homebrew is absent or platform is not macOS', async () => {
     const step = createPrerequisitesStep({
-      platform: 'linux',
+      platform: 'freebsd',
       nvmrcPath: nvmrcDir(),
     });
     const h = makeHarness([step], toolRunner({ pnpm: null, brew: null }));
@@ -593,14 +598,49 @@ describe('prerequisites step', () => {
     expect(plan.steps[0].changes).toEqual([
       expect.objectContaining({
         kind: 'manual',
-        summary: expect.stringContaining('macOS'),
+        summary: 'macOS, or Linux with systemd, is required (found freebsd)',
       }),
       expect.objectContaining({ kind: 'manual', summary: 'install pnpm' }),
     ]);
     const doc = makeHarness([step], toolRunner({ pnpm: null, brew: null }));
     expect(await runDoctorSteps(doc.deps)).toBe(1);
-    expect(doc.out.join('\n')).toContain('FAILED macOS');
+    expect(doc.out.join('\n')).toContain('FAILED system');
     expect(doc.out.join('\n')).toContain('FAILED pnpm');
+  });
+
+  test("on Linux it needs systemd's user manager, which runs the jobs, and names no Homebrew", async () => {
+    const step = createPrerequisitesStep({
+      platform: 'linux',
+      nvmrcPath: nvmrcDir(),
+    });
+    const ran: string[][] = [];
+    const h = makeHarness(
+      [step],
+      toolRunner({ systemd: '255.4-1ubuntu8', gh: null, ran }),
+    );
+    expect(await runSetup(h.deps, options({ planJson: true }))).toBe(0);
+    const plan = JSON.parse(h.out.join('\n'));
+    expect(plan.steps[0].detected.lines).toContain(
+      'Linux: systemd 255.4-1ubuntu8 (the jobs run as its user units)',
+    );
+    expect(plan.steps[0].changes).toEqual([
+      expect.objectContaining({
+        kind: 'manual',
+        summary: 'install gh',
+        instructions: expect.arrayContaining([
+          "Run: sudo apt install gh (or your system's package manager)",
+        ]),
+      }),
+    ]);
+    expect(
+      ran.some(([command]) => command === 'brew' || command === 'sw_vers'),
+    ).toBe(false);
+    const missing = makeHarness([step], toolRunner({ systemd: null }));
+    expect(await runDoctorSteps(missing.deps)).toBe(1);
+    const text = missing.out.join('\n');
+    expect(text).toContain(
+      'FAILED Linux: run setup where systemctl --user answers, and keep the jobs running with loginctl enable-linger',
+    );
   });
 });
 

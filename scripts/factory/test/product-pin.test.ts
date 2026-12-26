@@ -244,7 +244,8 @@ test('failed initial dependency provisioning leaves no published app or candidat
   const result = execute('scripts/factory/install.sh');
   expect(result.status, result.error?.message ?? result.stderr).toBe(17);
   expect(readdirSync(env.FACTORY_HOME).sort()).toEqual(['product']);
-  expect(readdirSync(join(env.HOME, 'Library/LaunchAgents'))).toEqual([]);
+  const agents = join(env.HOME, 'Library/LaunchAgents');
+  expect(existsSync(agents) ? readdirSync(agents) : []).toEqual([]);
 });
 
 test('a fresh install separates product refs and retains its source program root', () => {

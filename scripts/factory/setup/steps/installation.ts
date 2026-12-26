@@ -31,6 +31,7 @@ import {
 } from '../../checkout-place.ts';
 import { registryFile } from '../../installation-registry.ts';
 import { installationName, withName } from '../../installation.ts';
+import { schedulerKind, type SchedulerKind } from '../../platform/index.ts';
 import { FACTORY_SCRATCH } from '../../project-bootstrap.ts';
 import { PROJECT_FILE_PATH } from '../github-read.ts';
 import { resolveProductCheckout } from '../product-checkout.ts';
@@ -78,6 +79,8 @@ export interface InstallationFacts {
   installation: string | null;
   home: string;
   userHome: string;
+  /** What runs the installation's jobs: launchd or systemd. */
+  scheduler: SchedulerKind;
   /** The factory scratch root, where the checkout may not go. */
   scratch: string;
   /** The other installation homes on this Mac (the default's and the registered ones), where it may not go either. */
@@ -212,7 +215,7 @@ export async function inspectInstallation(
     const jobs = options.jobs ? createJobsStep(options.jobs) : jobsStep;
     const agent = (await jobs.detect(context)).facts.jobs.collect.agents[0]!;
     collect.label = agent.label;
-    collect.loaded = agent.plistPresent && agent.loaded;
+    collect.loaded = agent.defined && agent.loaded;
   }
   let otherHomes: string[] = [];
   let registryError: string | null = null;
@@ -247,6 +250,7 @@ export async function inspectInstallation(
     installation,
     home,
     userHome,
+    scheduler: schedulerKind(context.env),
     scratch,
     otherHomes,
     registryError,
@@ -395,7 +399,7 @@ function installerDetail(facts: InstallationFacts): string[] {
     `product: ${facts.product.path}, a clone of ${facts.repo} at origin/${facts.defaultBranch} that each update moves to it`,
     `app: ${join(facts.home, 'app')}, the factory's release of its origin/main, with its pinned dependencies`,
     `commands: ${join(bin, `crewmill${suffix}`)} and ${join(bin, `crewmill-task${suffix}`)}`,
-    'job: collect, every 2 minutes (launchd)',
+    `job: collect, every 2 minutes (${facts.scheduler})`,
   ];
 }
 

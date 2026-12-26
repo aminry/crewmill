@@ -1,4 +1,10 @@
-import { chmodSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
@@ -9,6 +15,7 @@ import {
   jobRestartHeld,
 } from '../watch-jobs.ts';
 import { withoutRouted } from '../watch-notify.ts';
+import { launchdScheduler } from '../platform/launchd.ts';
 import type { Runner } from '../runner.ts';
 
 const start = Date.parse('2026-12-10T12:00:00Z');
@@ -18,8 +25,10 @@ const dashboard = `${FACTORY_JOB_PREFIX}dashboard`;
 
 function setup(periodic = cost) {
   const root = testTempDir('watch-jobs-');
+  const agents = join(root, 'Library', 'LaunchAgents');
+  mkdirSync(agents, { recursive: true });
   for (const label of [periodic, watch, dashboard, 'com.other-service'])
-    writeFileSync(join(root, `${label}.plist`), '');
+    writeFileSync(join(agents, `${label}.plist`), '');
   const log = join(root, 'cost.log');
   writeFileSync(log, '');
   utimesSync(log, start / 1000, start / 1000);
@@ -67,8 +76,9 @@ function setup(periodic = cost) {
     }
     return { code: stdout ? 0 : 1, stdout, stderr: '' };
   };
+  const scheduler = launchdScheduler({ run, userHome: root, uid: 501 });
   const collectCeiling = (prefix = FACTORY_JOB_PREFIX) =>
-    collectTickCeilingMs({ run, uid: 501, agents: root }, prefix);
+    collectTickCeilingMs({ run, scheduler }, prefix);
   return {
     root,
     collectCeiling,
@@ -78,8 +88,7 @@ function setup(periodic = cost) {
         run,
         root,
         scope,
-        uid: 501,
-        agents: root,
+        scheduler,
         now: new Date(start + minutes * 60_000),
       }),
     setDashboardPid: (pid: number | null) => {
@@ -420,8 +429,7 @@ test('first tick after a launchd restart holds collector-stale for 15 minutes an
     collectTickCeilingMs(
       {
         run,
-        uid: 501,
-        agents: root,
+        scheduler: launchdScheduler({ run, userHome: root, uid: 501 }),
         root: opts?.rootDir ?? root,
         now: at(min),
       },
@@ -494,7 +502,12 @@ test('first tick after a launchd restart holds collector-stale for 15 minutes an
   const staleJob = { at: new Date(start).toISOString(), refused: [] };
   const lines = ['ACTION pr-waiting pr:1 ready 45'];
   const held = jobRestartHeld(
-    { run, uid: 501, root, now: at(140) },
+    {
+      run,
+      scheduler: launchdScheduler({ run, userHome: root, uid: 501 }),
+      root,
+      now: at(140),
+    },
     `${FACTORY_JOB_PREFIX}watch`,
     15,
     { kind: 'watch', lastActivityMs: start },
@@ -502,7 +515,12 @@ test('first tick after a launchd restart holds collector-stale for 15 minutes an
   expect(held).toBe(true);
   expect(withoutRouted(lines, staleJob, at(140), held)).toEqual(lines);
   const off = jobRestartHeld(
-    { run, uid: 501, root, now: at(140) },
+    {
+      run,
+      scheduler: launchdScheduler({ run, userHome: root, uid: 501 }),
+      root,
+      now: at(140),
+    },
     `${FACTORY_JOB_PREFIX}watch`,
     0,
     { kind: 'watch', lastActivityMs: start },

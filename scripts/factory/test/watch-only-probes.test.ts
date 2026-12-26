@@ -141,6 +141,8 @@ process.exit(1);
             FACTORY_DATA: home,
             FACTORY_PRODUCT_DIR: product,
             FACTORY_SCRATCH: join(home, 'scratch'),
+            // The jobs are launchd agents here on any system.
+            FACTORY_SCHEDULER: 'launchd',
           },
           timeout: 25_000,
         },

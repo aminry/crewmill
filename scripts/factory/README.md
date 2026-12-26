@@ -13,7 +13,7 @@ Agents record workflow state in an append-only event log instead of sending stat
 - `app/` beside it is a clone of this repository: the code every job runs.
 - `product/` beside it is a worktree of the project's repository: what the jobs read, and where they run, so `gh`, the roster and the ledger resolve to the project.
 - `tick.sh` moves both with `update.sh`: the product to its `main`, and the app to this repository's `main` only when the CI run of that commit passed.
-- Every launchd agent and wrapper sets `FACTORY_PRODUCT_DIR` to that `product/`, and the app never reads a `product` inside itself.
+- Every job and wrapper sets `FACTORY_PRODUCT_DIR` to that `product/`, and the app never reads a `product` inside itself.
   While `app/product` exists (a folder or a link), `tick.sh` runs nothing and the watch prints `INCIDENT app-product-checkout`; a person moves it away.
 
 ## Command reference
@@ -243,6 +243,11 @@ Until the requested checks passed, `crewmill review` refuses a builder's request
 
 After pushing, wait for the factory notice for your current head, including on a draft.
 The watch tick reads the product's `draft-checks.yml` workflow and the factory's CI workflow.
+A project whose repository has no `draft-checks.yml` (GitHub answers 404 for it) is read by the checks its project file requires to land (`product.queueChecks`) instead, and so is a repository the factory merge job lands whose required checks (`factory.requiredChecks`) do not name `Factory CI result`, as a starter project file that leaves out the `factory` block sets one up, only from the app each check names (issue 204, `pr-required-checks.ts`).
+Each check counts by its newest check run on the head, or, for a check no app is named for, its commit status; the notice says `Required checks green` once every one succeeded, and `Required checks red` once one ended otherwise (a skipped one too, since the merge job lands only on a success), naming each and linking the failed check's run.
+A cancelled check waits while another required check still runs; a failure or timeout is told at once and names the checks still running.
+Under `checks.request`, the requested checks are read beside them, and a skipped run of one (a push's cheap run) does not count, so a green waits for the requested run.
+Nothing is rerun for such a head.
 It sends the PR reference, full head SHA, result and run link to the live builder session named by the PR's `factory-owner` marker.
 A failure names the workflow's failed jobs when GitHub reports them.
 A run of the head that has not finished holds an older run's green, but not an older run that ended in `failure` or `timed_out`: that red is sent at once and names the newest unfinished run, whose later green is sent too (under `checks.request`, only a green that ran the requested checks).
@@ -716,7 +721,7 @@ A bare number is a pull request and a plan task ID is a task; anything else is `
 
 ## Collectors (`crewmill collect`)
 
-launchd runs `tick.sh` every 2 minutes; it collects with the code in `~/.local/share/crewmill/app` (see "Where things live").
+The scheduler (launchd on macOS, systemd on Linux: see "The jobs' scheduler") runs `tick.sh` every 2 minutes; it collects with the code in `~/.local/share/crewmill/app` (see "Where things live").
 Every collector is read-only and writes only what differs from the folded state, so a pass with nothing new writes nothing.
 
 | Collector | Reads                                                                                                                                                                                      | Writes                                                                                                                                   |
@@ -1019,7 +1024,7 @@ The dashboard labels answers recorded by the desk as relayed and unverified.
 
 Setup is a fixed, ordered list of steps in `setup/steps.ts` (the plan in `docs/plans/easy-setup-and-runtimes.md`, "The setup").
 Each step is one module with `detect`, `questions`, `plan`, `apply` and `verify` (`setup/step.ts`).
-`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl`, `security`, `paseo`, `claude`, `codex` and `brew` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd, the keychain, Homebrew or provider state.
+`detect`, `plan` and `verify` change nothing: the engine gives them a `perform` that refuses every change, and a runner that runs `gh`, `git`, `launchctl`, `systemctl`, `loginctl`, `security`, `paseo`, `claude`, `codex` and `brew` only in forms that read (`readsOnly` in `setup/changes.ts`), so no probe can change GitHub, the refs every worktree shares, launchd, the keychain, Homebrew or provider state.
 Any other program runs there only to print its version, unless `readsOnly` names it as one that only reports, and git runs without its optional locks.
 `gh api graphql` runs there only with a query that is one of the GitHub merge queue engine's read documents, byte for byte (`GRAPHQL_READS`: `PULL_QUERY` and `QUEUE_QUERY` in `merge-queue/github.ts`), and integer `-F` variables, so no mutation gets through.
 The one write outside that runner is the `state` step's `git fetch` of the factory checkout's `origin/main`, which it makes to read the owner keys from the true remote, as the doctor always has; the `accounts` step also reads `.factory/project.yml` through `ownProjectRevision`/`loadProjectSnapshot` (read-only git commands).
@@ -1029,7 +1034,7 @@ After its changes the step detects afresh and must plan nothing more, then `veri
 A step that waits during `apply` (for a queue to empty, or a pull request's checks) prints what it waits for through `context.progress`.
 
 The registered steps run in this order:
-`prerequisites` checks macOS, Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
+`prerequisites` checks the system (macOS, or Linux whose systemd user manager answers), Git, the Node version in `.nvmrc`, pnpm, Python 3 and `gh` (with its login and scopes), reporting each missing tool's install command and running install commands only with `--yes`;
 `runtime` detects Paseo and its daemon alongside the `claude`, `codex`, `agy` and `gemini` CLIs, their login status, whether the standalone adapter knows their version and whether it refuses to run one on this Mac, offers only runtimes usable on this Mac (suggesting Paseo when its daemon is running), and records `runtime` in `installation-settings.json` in the installation home;
 `project` names the repository and reports what GitHub says about it;
 `project-file` leaves an existing project file alone, or writes a starter one and opens the onboarding pull request;
@@ -1039,7 +1044,7 @@ The registered steps run in this order:
 `merge-queue` suggests a merge queue engine from the last 14 days and sets it up;
 `lead` seats the lead and initializes the private seat state;
 `first-work` lists the open task issues, or prints the issue template when there are none;
-`jobs` installs the installation's launchd jobs from the preset;
+`jobs` installs the installation's jobs (launchd agents on macOS, systemd user units on Linux) from the preset;
 `state` holds the checks the doctor made before setup had steps;
 `verify` reads the task runner's first dry pass and switches the task runner on after a yes.
 The order follows what each step needs: `install.sh` reads the project file from the default branch, so `installation` follows `project-file`; `accounts` and the later steps load the project from the installation's product checkout, so they follow `installation`; and launchd starts the task runner's first pass as `jobs` loads it, so `jobs` follows `lead` and `first-work`, whose seat state and issues that pass reads.
@@ -1061,7 +1066,7 @@ After a person answers a question, the step detects again before it plans, so an
 A question marked `secret` is asked at a hidden prompt only: it is never read from an answers file and never written to the setup state, and the state writer refuses one.
 A change never holds a secret's value, since its preview prints every field: the engine refuses a planned change that does before it prints anything.
 
-A step whose changes touch GitHub repository settings, install or switch launchd jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`installation`, `github-settings`, `merge-queue`, `lead`, `jobs` and `verify` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
+A step whose changes touch GitHub repository settings, install or switch the installation's jobs, or start paid sessions is an approval step: it sets `approval` to the reason (`installation`, `github-settings`, `merge-queue`, `lead`, `jobs` and `verify` today), and any step that plans a `launchd` change is one too (`setup/approval.ts`).
 Its preview prints the plan's digest (the first 16 hex digits of the SHA-256 of its change records as JSON), and the plan JSON gives it as `approval.digest` with `required` true from a session.
 The caller is the owner's shell when the environment has no `PASEO_AGENT_ID` and no `FACTORY_AGENT_ROLE`, the lead when it is the roster's lead with `FACTORY_AGENT_ROLE=lead`, and otherwise another session.
 From the owner's shell an approval step applies as any other step.
@@ -1093,7 +1098,7 @@ The merge job recognizes that pull request and leaves it in the queue, frozen or
 `mergify` links the app install as a manual change and sets its switch variable only once Mergify has reported a check on one of the repository's pull requests.
 `none` changes nothing and verifies that the default branch's rules allow only the project's merge method and require its queue checks.
 `verify` also fails on a merge queue rule or Mergify switch left on beside another engine, and while admission is frozen.
-The `jobs` step detects the installation's launchd agents and their switches, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every launchd label and plist path each missing job's installer will load, leaves jobs already installed (or with an existing plist on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the `verify` step switches it `on` (along with `reviews`) after the owner says yes.
+The `jobs` step detects the installation's jobs and their switches through the scheduler, suggests the preset's optional jobs (`solo`: core only; `team`: core plus `dashboard`, `cost` and `backup`; `custom`: asked), previews every job label and definition (plist or unit file) each missing job's installer will load, leaves jobs already installed (or with an existing definition on disk) alone, verifies `collect` (installed by `install.sh`), and installs the task runner (`recycle`) in `dry` mode so only the `verify` step switches it `on` (along with `reviews`) after the owner says yes.
 The `lead` step replaces the manual lead start, `crewmill seat assign lead` and `crewmill seat init`: it plans `crewmill seat init` when `seat-state.json` is missing, keeps a lead the roster names while its session is listed with the project's team label, seats a live session that already runs as the lead with `crewmill seat assign lead` (asking `lead.session` when there are several), and otherwise asks `lead.model` (the desk role's reviewed routes the runtime has an account for, suggesting the `accounts` step's lead account) and plans `crewmill seat launch lead --model <route>`.
 With the Paseo runtime it also finds the one Paseo project whose folder is the project's checkout, which the lead and the task runner start their sessions in, unless the project file names one (`product.paseoProjectId`): when none has that folder it plans `paseo project create <checkout>` before the launch, and when several do it starts no lead and fails its `Paseo project` check with how to keep one.
 `crewmill seat launch lead --model <route>`, from the owner shell only, starts the lead through the agent runtime as the recycle job's desk restart starts one (a local workspace on the product checkout in the team's Paseo project, the route's entry, and the team, role and phase labels), waits for it to be listed, and writes the roster's Lead row; it keeps a listed lead and refuses beside a live unseated one, without the private seat state, on a route whose account is excluded for the lead, and without a Paseo project or product checkout.
@@ -1242,10 +1247,10 @@ Claude Code reports all three; a Codex, Antigravity or Gemini CLI turn records i
 
 ## Installing
 
-Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the launchd agent and the wrappers and keeps the log.
+Once this code is on `main`, run `scripts/factory/install.sh` from any checkout of this repository; `--uninstall` removes the collect job and the wrappers and keeps the log.
 The first install needs `FACTORY_PRODUCT_REPO=<a checkout of the project's repository>`, unless it replaces an app from before the split.
 That older app is moved to `app-before-split/` in the factory home, so it can be put back; delete it once it is no longer wanted.
-The installer fetches the project checkout's default branch first, and refuses to start a second default installation while another one is on the Mac; a named installation (`FACTORY_INSTALLATION`) runs beside it.
+The installer fetches the project checkout's default branch first, and refuses to start a second default installation while another one is on the machine; a named installation (`FACTORY_INSTALLATION`) runs beside it.
 Then run the other installers as needed: `dashboard/`, `watch/`, `cost/`, `recycle/`, `resets/`, `sweep/`, `workspace-sweep/` and `backup/`.
 The updater moves the code but installs no new jobs: an installation that already recycles gets the review job by running `recycle/install.sh on` again.
 The installer unloads and removes the retired PR scheduler and train notifier when upgrading an older install.
@@ -1260,6 +1265,24 @@ Each shell tick resolves a physical release directory for its helper, project se
 After collect refreshes the app and sees a different release directory, it starts that release's tick before collecting.
 The main installer reads settings from the release it resolves after provisioning.
 Launch agents and CLI wrappers use the live `app` path so new processes start on the published release.
+
+### The jobs' scheduler (`platform/`)
+
+Every job goes in, comes out and is read through one scheduler interface (`platform/scheduler.ts`): launchd agents on macOS (`platform/launchd.ts`) and systemd user units on Linux (`platform/systemd.ts`).
+`FACTORY_SCHEDULER=launchd|systemd` names one, so a test or a rehearsal can run either on any machine; without it the machine's own is used.
+The installers call it through `factory_job` (`project-env.sh`, which runs `platform/scheduler-cli.ts`): `install <label> (--every <seconds> | --keep-alive <seconds>) --log <file> [--cwd <folder>] [--env NAME=value]... [--env-if-set NAME]... -- <program>...` writes the job's definition and loads it again, and `remove <label>...` unloads each job, fails while one stays loaded, and deletes its definition.
+The jobs step, the verify step, the watch and `crewmill status` read a job's runs, last exit, running process, interval and environment through the same interface, and never name launchctl or systemctl.
+
+On macOS a job is a property list in `~/Library/LaunchAgents`, in the domain `gui/<uid>`, the same file the installers always wrote.
+On Linux a job is `~/.config/systemd/user/<label>.service`:
+
+- A scheduled job is a service that systemd starts again `RestartSec` after each pass ends (`Restart=always`), so `NRestarts` counts its passes as launchd's `runs` does; launchd counts the interval from a pass's start, systemd from its end.
+- A job that runs all the time (the dashboard, the standalone supervisor) is the same service with a 10 second `RestartSec`.
+- `ExecStopPost` writes each pass's exit to `~/.local/state/crewmill/jobs/<label>.exit`, since systemd forgets the last exit as the next pass starts.
+- `KillMode=process` stops only the job's own process, as launchd does, so what a pass or the supervisor started in a process group of its own outlives a stop or a reinstall.
+- The `[X-Crewmill]` section names the interval (`Interval=`) or the restart delay of a kept-alive job (`KeepAlive=`), and the exit record; systemd ignores it.
+- User units stop when the user logs out unless the user lingers: run `loginctl enable-linger` once, which the installers remind of.
+- A job gets `/tmp` as its `TMPDIR`, where launchd's get macOS's per-user temporary folder.
 
 ### Migrate a linked product worktree to a separate clone
 
@@ -1600,7 +1623,7 @@ The pass runs under `pr-mover.lock`, writes the file whole, and logs the GitHub 
 In the factory's own repository, which holds every project's pull requests, it handles only one whose body names this project's builder, as the recovery passes do.
 
 Build step 1 acts on a draft, which no other pass moves; a ready pull request's review stays the review-ready pass's (`review-ready`, above).
-A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository), read again after five minutes while not green.
+A draft whose head has not moved for ten minutes, with no `hold` label, a gate owed and no review in progress for it, first needs green checks on its head: a green the check notice told, or the head's own Draft checks runs (Factory CI in the factory's own repository, or the required checks where the repository runs neither), read again after five minutes while not green.
 Then the pass reads the body and the gates the head needs, at most ten pull requests a pass.
 With a Self-check complete for every gate the head needs, it asks the owed gates itself through the owner's own request path (`crewmill review '<repo>#<pr>' --head <head>`), so the round limit, the check request and the carried approvals apply as they do to the owner.
 A request that failed for a passing reason (the review queue busy, a read failed) is made again after ten minutes, at most three times on a head; a refusal is not.
@@ -2090,7 +2113,10 @@ A project workspace is archived with `paseo workspace archive <id>` (never `--fo
 Every non-local workspace whose folder is one registered worktree, or inside it, is judged with the others on that worktree as one group: the group is archived only when every member qualifies, and then every member is archived in the same pass, because Paseo removes a worktree only with the last active workspace on it.
 Because `paseo workspace archive` also removes a clean worktree on disk, any non-local group whose worktree exists on disk or in git must also pass every worktree safety guard (excluding only its own workspaces and their verified agents) and stay unchanged in its fingerprint across the two passes.
 It never archives the lead's workspace, any workspace holding a current roster agent or a running/idle agent, or any workspace with an agent labelled `purpose=owner-brainstorm`.
-A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch or is the head commit of a merged or closed pull request.
+A project git worktree under the scratch root or the project's Paseo worktree folder is removed with `git worktree remove` (never `--force`) only when no live workspace or non-archived session uses it, it is not locked, no process has it open, `git status --porcelain=v1` is clean, nothing in it or its gitdir changed in the last 48 hours, and its `HEAD` is on an `origin/*` branch, is the head commit of a merged or closed pull request, or is inside one.
+`HEAD` is inside a merged or closed pull request when GitHub lists that pull request for the commit and `git merge-base --is-ancestor` finds `HEAD` an ancestor of its final head, fetched as `refs/pull/<n>/head` (which GitHub keeps after the branch is deleted, writing no ref, not even one a configured fetch refspec would update, and no `FETCH_HEAD`) when it is not already in the checkout.
+A worktree often stops a few commits short of its pull request's final head, when a later session or a merge of the base branch pushed the last commit.
+A fetch that fails, or a final head that cannot be read, keeps the worktree.
 Every other worktree is logged with why it was kept and left untouched.
 When Paseo, the roster, `lsof`, git worktrees or the root checks cannot be read, the pass is refused and removes nothing.
 
@@ -2102,10 +2128,11 @@ A locked worktree whose workspaces are all finished, and which every other guard
 
 There are two lanes, each with its own part of `workspace-sweep.json`.
 The daily lane runs once a day over everything else and keeps `lastPass`, its listing, `held` and `armed`.
-The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
+The quick lane runs on every hourly tick over groups whose every agent is archived and whose worktree `HEAD` is the head of a merged or closed pull request, or inside one: it judges them with a 1 hour unchanged window and every other guard, keeps only `quick` (its time and listing), acts only once the daily lane has armed, and archives a group listed by the previous quick pass at least 45 minutes earlier if it is unchanged.
 A finished workspace whose PR merged is so archived about two to three hours after its session is archived, instead of three to four days.
 Quick passes tell the lead nothing; the next daily summary counts what they did.
 Every pass rewrites `waiting`, the finished workspaces still there and why, which `crewmill status` shows as a count with the top reasons.
+A workspace kept because its `HEAD` is on no origin branch and in no merged or closed pull request (a detached `HEAD`, or a branch with no pull request) only a person can settle, so `crewmill status` also names those workspaces on a line of their own.
 
 `workspace-sweep/install.sh off|dry|on` installs the launchd job (`io.github.crewmill.workspace-sweep`), which ticks hourly, logging to `workspace-sweep.log` in the factory home.
 With `on`, the first pass is dry and logs what it would archive or remove; the next pass acts only on items listed unchanged within 48 hours, and stays dry (held) if any listed item was used again before arming, until a person removes `workspace-sweep.json`.

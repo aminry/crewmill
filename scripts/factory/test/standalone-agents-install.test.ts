@@ -75,11 +75,12 @@ test('agents/install.sh on loads a kept-alive supervisor from the app, and off r
   const off = bash('--uninstall');
   expect(off.status).toBe(0);
   expect(existsSync(plist)).toBe(false);
+  // Nothing is unloaded while the supervisor or the commands are missing; off
+  // checks it is unloaded.
   expect(readFileSync(log, 'utf8').split('\n').filter(Boolean)).toEqual([
-    `bootout ${domain}/${label}`,
-    `bootout ${domain}/${label}`,
     `bootout ${domain}/${label}`,
     `bootstrap ${domain} ${plist}`,
     `bootout ${domain}/${label}`,
+    `print ${domain}/${label}`,
   ]);
 });
