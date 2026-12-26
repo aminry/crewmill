@@ -82,7 +82,10 @@ export function commandRegistry() {
  * with no module of its name may be another module's alias, and a module that
  * declares aliases must not share one with another module, so both are looked
  * up in the whole registry. A verb that cannot be a command name (`--version`)
- * loads nothing.
+ * loads nothing. A start of a module with one name does not see another module
+ * that declares that name as an alias: the module named for the verb runs, and
+ * the reference check in Factory CI (`command-reference.ts --check`), which
+ * loads every module, is what refuses the collision.
  */
 export async function commandFor(verb: string): Promise<Command | undefined> {
   if (!NAME.test(verb)) return undefined;

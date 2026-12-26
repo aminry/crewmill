@@ -131,6 +131,13 @@ test('collect --only loads only the collectors it runs', () => {
   ).toEqual([]);
 });
 
+test('collect refuses an unknown collector before it loads any', () => {
+  const { status, stderr, loaded } = start(['collect', '--only', 'slots,nope']);
+  expect(stderr).toMatch(/^factory: collectors are github, review-tier, /);
+  expect(status).toBe(2);
+  expect(matching(loaded, COLLECTORS)).toEqual([]);
+});
+
 function cacheFiles(dir: string) {
   return Object.fromEntries(
     readdirSync(dir, { recursive: true, encoding: 'utf8' })

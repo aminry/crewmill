@@ -23,6 +23,7 @@ To add a command, add a module there.
 Each command gets its own registration module, including operations with shared implementation helpers.
 Keep project-specific dependencies inside its handler so the registry and reference generator can load before a project is configured.
 A start of the CLI loads only the module named for its verb (`commandFor`), so a command's file is its primary name; a verb that is an alias, or a module that declares aliases, loads every module to check them.
+So a start no longer refuses a primary name that another module also declares as an alias; the reference check in Factory CI does.
 Import the handler's own modules inside `run`, and put a helper another command or job also needs in a module of its own rather than in that job's (`test/cli-start.test.ts` records what each start loads).
 Run `node scripts/factory/command-reference.ts --write` to update this block and the header of `factory-main.ts`.
 Factory CI checks both blocks against the registry.
