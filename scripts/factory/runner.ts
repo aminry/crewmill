@@ -36,6 +36,8 @@ export type Runner = (
     env?: NodeJS.ProcessEnv;
     input?: string;
     group?: boolean;
+    /** The folder it runs in; this process's own by default. */
+    cwd?: string;
   },
 ) => RunResult;
 
@@ -71,6 +73,7 @@ export const realRunner: Runner = (command, args, options) => {
       {
         encoding: 'utf8',
         env: options.env,
+        cwd: options.cwd,
         timeout: timeoutMs + GROUP_GRACE_MS,
         maxBuffer: 64 * 1024 * 1024,
         stdio: [
@@ -99,6 +102,7 @@ export const realRunner: Runner = (command, args, options) => {
   const result = spawnSync(command, args, {
     encoding: 'utf8',
     env: options?.env,
+    cwd: options?.cwd,
     timeout: timeoutMs,
     // A staging run's log can be a few megabytes.
     maxBuffer: 64 * 1024 * 1024,
