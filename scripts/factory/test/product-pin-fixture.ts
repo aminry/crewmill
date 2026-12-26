@@ -48,20 +48,34 @@ const BASE_GIT_ENV = {
 };
 
 /**
- * The tools one installer's `for tool in ...; do` loops look up. The agent
- * runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
- * count as every runtime's, since an installation may run on either.
+ * The tools one installer looks up: its `for tool in ...; do` loops and its
+ * `job_path <installer> [--first <folder>] <tool>...` calls, in order. The
+ * agent runtime's commands (`"${runtime_commands[@]}"`, from `runtime_tools`)
+ * count as every runtime's, since an installation may run on either, unless
+ * `runtime` names them; another array (the tools a loop found) is left to
+ * that loop.
  */
-export function installerTools(text: string): string[] {
-  const runtime = RUNTIME_KINDS.flatMap((kind) => runtimeCommands(kind));
-  return [...text.matchAll(/^\s*for tool in ([^;]+); do$/gm)].flatMap(
-    ([, tools]) =>
-      tools!
-        .trim()
-        .split(/\s+/)
-        .flatMap((tool) =>
-          tool === '"${runtime_commands[@]}"' ? runtime : [tool],
-        ),
+export function installerTools(
+  text: string,
+  runtime: readonly string[] = RUNTIME_KINDS.flatMap((kind) =>
+    runtimeCommands(kind),
+  ),
+): string[] {
+  return [
+    ...text.matchAll(
+      /^\s*for tool in ([^;]+); do$|\$\(job_path \S+ (?:--first \S+ )?([^)]+)\)/gm,
+    ),
+  ].flatMap(([, loop, job]) =>
+    (loop ?? job)!
+      .trim()
+      .split(/\s+/)
+      .flatMap((tool) =>
+        tool === '"${runtime_commands[@]}"'
+          ? runtime
+          : tool.includes('$')
+            ? []
+            : [tool],
+      ),
   );
 }
 
