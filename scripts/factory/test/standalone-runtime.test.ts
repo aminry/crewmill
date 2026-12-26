@@ -2004,6 +2004,8 @@ describe('a session or workspace placed on a host (docs/plans/remote-runtime.md)
         cli,
         `#!/bin/sh
 if mkdir once; then exit 1; fi
+head -c 70000 /dev/zero | tr '\\000' ' ' 
+head -c 70000 /dev/zero >&2
 echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01,"result":"done"}'
 `,
       );
@@ -2051,6 +2053,20 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
           .trim()
           .split('\n'),
       ).toHaveLength(1);
+      for (const file of ['output.jsonl', 'stderr.log']) {
+        const local = join(t.store.turnPath(id, 2), file);
+        expect(
+          readFileSync(local).equals(
+            readFileSync(join(t.work, 'sessions', id, 'turns', '2', file)),
+          ),
+        ).toBe(true);
+        expect(statSync(local).size).toBeGreaterThan(65536);
+        expect(statSync(local).mode & 0o777).toBe(0o600);
+      }
+      const log = readFileSync(t.store.logPath(id), 'utf8');
+      expect(log).toContain('turn 2 started');
+      expect(log).toContain('turn 2 completed');
+      expect(log).toContain('review');
     },
   );
   test('an outage holds a turn only after its deadline and grace, then the runner recovers', () => {
@@ -2089,9 +2105,194 @@ echo '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.0
     now = new Date(deadline + 600001);
     supervisor.tick();
     expect(t.store.read(id).held).toBe('host-unreachable');
+    expect(t.store.read(id).turn).toBeUndefined();
+    expect(t.store.read(id).lastTurn?.outcome).toBe('lost');
+    expect(t.store.inbox(id).map((m) => m.message.text)).toEqual(['review']);
+    expect(t.runtime().list()[0]?.status).toBe('error');
     down = false;
     supervisor.tick();
+    expect(t.store.read(id).held).toBe('host-unreachable');
+    expect(t.store.read(id).pendingStop).toBeUndefined();
+    t.runtime().resume(id, 'resume');
+    supervisor.tick();
+    expect(t.store.read(id).turn?.n).toBe(2);
+  });
+
+  test('settings parse errors pause remote placement until the settings file is restored', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const id = t.runtime().start({
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+      host: buildHost.name,
+    }).id!;
+    const file = join(t.home, 'installation-settings.json');
+    const original = readFileSync(file);
+    writeFileSync(file, '{');
+    const supervisor = new Supervisor({
+      home: t.home,
+      say: () => {},
+      remoteCall: () => (request) =>
+        request.op === 'hello' ? { version: 1, home: t.work } : { pid: 123 },
+    });
+    supervisor.tick();
     expect(t.store.read(id).held).toBeUndefined();
+    expect(t.store.inbox(id)).toHaveLength(1);
+    writeFileSync(file, original);
+    supervisor.tick();
+    expect(t.store.read(id).turn?.pid).toBe(123);
+  });
+
+  test('one host batch respects the cap while a missing key and another offline host leave healthy turns alone', () => {
+    const t = setup();
+    const other = {
+      ...buildHost,
+      name: 'build-2',
+      ssh: 'runner@build-2.example',
+    };
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost, other] },
+      t.env,
+    );
+    const runtime = t.runtime();
+    const start = (host: string) =>
+      runtime.start({
+        role: 'reviewer',
+        entry,
+        workspace: t.work,
+        prompt: 'review',
+        host,
+      }).id!;
+    const remote = [
+      start(buildHost.name),
+      start(buildHost.name),
+      start(buildHost.name),
+    ];
+    const offline = [start(other.name), start(other.name)];
+    let batches = 0,
+      attempts = 0;
+    const supervisor = new Supervisor({
+      home: t.home,
+      say: () => {},
+      remoteCall: (config) => (request) => {
+        if (config.name === other.name) {
+          attempts++;
+          throw Error('down');
+        }
+        if (request.op === 'hello') return { version: 1, home: t.work };
+        if (request.op === 'start') return { pid: 123 };
+        if (request.op === 'batch') {
+          batches++;
+          expect(request.turns).toHaveLength(2);
+          return request.turns.map((cursor, i) => ({
+            ...cursor,
+            data: i
+              ? { running: true, output: '', stderr: '' }
+              : { missing: true },
+          }));
+        }
+        throw Error('unexpected request');
+      },
+    });
+    supervisor.tick();
+    expect(remote.filter((id) => t.store.read(id).turn)).toHaveLength(2);
+    expect(offline.every((id) => t.store.inbox(id).length === 1)).toBe(true);
+    expect(attempts).toBe(1);
+    supervisor.tick();
+    expect(batches).toBe(1);
+    expect(remote.filter((id) => t.store.read(id).turn)).toHaveLength(2);
+    expect(
+      remote.some((id) => t.store.read(id).lastTurn?.outcome === 'lost'),
+    ).toBe(true);
+  });
+
+  test.each(['archived', 'held'])(
+    'a pending launch that becomes %s is never sent again',
+    (state) => {
+      const t = setup();
+      writeInstallationSettings(
+        t.home,
+        { runtime: 'standalone', hosts: [buildHost] },
+        t.env,
+      );
+      const id = t.runtime().start({
+        role: 'reviewer',
+        entry,
+        workspace: t.work,
+        prompt: 'review',
+        host: buildHost.name,
+      }).id!;
+      let starts = 0,
+        stops = 0;
+      const supervisor = new Supervisor({
+        home: t.home,
+        say: () => {},
+        remoteCall: () => (request) => {
+          if (request.op === 'hello') return { version: 1, home: t.work };
+          if (request.op === 'signal') {
+            stops++;
+            return { running: false };
+          }
+          if (request.op === 'start') starts++;
+          throw Error('offline');
+        },
+      });
+      supervisor.tick();
+      t.store.update(id, (r) =>
+        state === 'archived'
+          ? { ...r, status: 'archived' }
+          : { ...r, held: 'paused' },
+      );
+      supervisor.tick();
+      supervisor.tick();
+      expect(starts).toBe(1);
+      expect(stops).toBe(1);
+      expect(t.store.read(id).turn).toBeUndefined();
+    },
+  );
+
+  test('capacity returns the prompt for retry and a permanent refusal holds immediately', () => {
+    const t = setup();
+    writeInstallationSettings(
+      t.home,
+      { runtime: 'standalone', hosts: [buildHost] },
+      t.env,
+    );
+    const id = t.runtime().start({
+      role: 'reviewer',
+      entry,
+      workspace: t.work,
+      prompt: 'review',
+      host: buildHost.name,
+    }).id!;
+    let calls = 0;
+    const supervisor = new Supervisor({
+      home: t.home,
+      say: () => {},
+      remoteCall: () => (request) => {
+        if (request.op === 'hello') return { version: 1, home: t.work };
+        if (request.op === 'start')
+          return {
+            retryLater: ++calls === 1,
+            error: calls === 1 ? 'diskStopPct' : 'refusal',
+          };
+        throw Error('unexpected call');
+      },
+    });
+    supervisor.tick();
+    expect(t.store.read(id).held).toBeUndefined();
+    expect(t.store.inbox(id)).toHaveLength(1);
+    supervisor.tick();
+    supervisor.tick();
+    expect(calls).toBe(2);
+    expect(t.store.read(id).held).toContain('refusal');
   });
   test('a record that names a host lists it, and the supervisor holds its turns rather than run them here', () => {
     const t = setup();

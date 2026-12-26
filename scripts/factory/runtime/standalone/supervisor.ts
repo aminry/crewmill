@@ -29,7 +29,7 @@ import { join } from 'node:path';
 import { takeLock } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
 import { readInstallationSettings, type RemoteHost } from '../settings.ts';
-import { sshHost, sshCall, type Call } from './ssh.ts';
+import { RunnerRefusal, sshHost, sshCall, type Call } from './ssh.ts';
 import { hostOf } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import {
@@ -178,7 +178,8 @@ export class Supervisor {
   constructor(options: SupervisorOptions) {
     this.home = options.home;
     this.remoteCall =
-      options.remoteCall ?? ((host: RemoteHost) => sshCall(options.home, host));
+      options.remoteCall ??
+      ((host: RemoteHost) => sshCall(options.home, host, options.env));
     const env = options.env ?? process.env;
     this.now = options.now ?? (() => new Date());
     this.store = createSessionStore({
@@ -221,6 +222,7 @@ export class Supervisor {
     } catch (error) {
       roles = error as Error;
     }
+    let settingsFailed = false;
     const limits = new Map<string, number>();
     this.hosts.clear();
     this.hosts.set(this.host.name, this.host);
@@ -233,6 +235,7 @@ export class Supervisor {
         );
       }
     } catch (error) {
+      settingsFailed = true;
       this.say(String(error));
     }
     const ids = this.store.ids();
@@ -262,37 +265,66 @@ export class Supervisor {
       const running = [...records.values()].filter(
         (r) => r.turn && hostOf(r) === name,
       );
+      if (settingsFailed && name !== this.host.name) continue;
+      for (const record of records.values()) {
+        if (hostOf(record) !== name || !record.pendingStop || !host) continue;
+        try {
+          host.signal(
+            { session: record.id, n: record.pendingStop, pid: 0 },
+            'SIGKILL',
+          );
+          records.set(
+            record.id,
+            this.store.update(record.id, (current) => ({
+              ...current,
+              pendingStop: undefined,
+            })),
+          );
+        } catch (error) {
+          this.say('pending stop ' + record.id + ': ' + String(error));
+        }
+      }
       if (!running.length && !host) continue;
-      try {
-        if (!host) throw Error('host removed');
-        for (const record of running) {
+      const polled: SessionRecord[] = [];
+      for (const record of running) {
+        try {
+          if (!host) throw Error('host removed');
           if (record.turn?.starting) {
-            const result = host.start(record.turn.starting);
-            if ('error' in result) {
-              this.store.unclaim(record.id, record.turn.n);
-              this.store.update(record.id, (current) => ({
-                ...current,
-                turn: undefined,
-              }));
-              this.hold(record, result.error);
-              records.delete(record.id);
+            if (record.status === 'archived' || record.held) {
+              records.set(
+                record.id,
+                this.loseRemote(record, record.held ?? 'archived'),
+              );
               continue;
             }
-            this.confirm(record, result.pid);
-          }
+            const confirmed = this.sendStart(record, unavailable);
+            if (confirmed.turn) polled.push(confirmed);
+            records.set(record.id, confirmed);
+          } else polled.push(record);
+        } catch (error) {
+          unavailable.add(name);
+          this.offline(record, error);
         }
-        const polled = running.filter((r) => records.has(r.id));
+      }
+      if (!host) continue;
+      try {
         const alive = host.poll(polled.map((r) => this.turnRef(r)));
-        if (alive.length !== polled.length) throw Error('incomplete poll');
+        if (alive.length !== polled.length)
+          throw Error(
+            `answered for ${alive.length} of ${polled.length} running turns`,
+          );
         polled.forEach((record, i) => {
           try {
-            if (record.held === 'host-unreachable')
-              this.store.update(record.id, (current) => ({
-                ...current,
-                held: undefined,
-                reason: undefined,
-              }));
-            records.set(record.id, this.watchTurn(record, alive[i]!));
+            const state = alive[i]!;
+            if (state === 'draining') return;
+            if (state === 'unavailable') {
+              this.offline(record, Error('runner unable to poll turn'));
+              return;
+            }
+            records.set(
+              record.id,
+              this.watchTurn(record, state === 'missing' ? false : state),
+            );
           } catch (error) {
             records.delete(record.id);
             this.say(String(error));
@@ -300,20 +332,8 @@ export class Supervisor {
         });
       } catch (error) {
         unavailable.add(name);
-        this.say('host ' + name + ': ' + String(error));
-        for (const record of running) {
-          if (
-            record.held !== 'host-unreachable' &&
-            name !== this.host.name &&
-            this.now().getTime() >= Date.parse(record.turn!.deadline) + 600000
-          ) {
-            this.store.update(record.id, (current) => ({
-              ...current,
-              held: 'host-unreachable',
-              reason: 'host-unreachable',
-            }));
-          }
-        }
+        this.say('host ' + name + ': ' + (error as Error).message);
+        for (const record of polled) this.offline(record);
       }
     }
     if (roles instanceof Error) {
@@ -336,7 +356,14 @@ export class Supervisor {
     // starts its turn even when the cap is full.
     const waiting: { record: SessionRecord; first: string }[] = [];
     for (const record of records.values()) {
-      if (record.turn || record.held || record.status === 'archived') continue;
+      if (
+        record.turn ||
+        record.pendingStop ||
+        (settingsFailed && hostOf(record) !== this.host.name) ||
+        record.held ||
+        record.status === 'archived'
+      )
+        continue;
       try {
         const first = this.store.inbox(record.id)[0];
         if (first) waiting.push({ record, first: first.file });
@@ -358,7 +385,8 @@ export class Supervisor {
       )
         continue;
       try {
-        if (this.startTurn(record, roles)) counts.set(name, turns + 1);
+        if (this.startTurn(record, roles, unavailable))
+          counts.set(name, turns + 1);
       } catch (error) {
         if (name === this.host.name) {
           this.say(`session ${record.id}: ${(error as Error).message}`);
@@ -734,31 +762,90 @@ export class Supervisor {
     return false;
   }
 
-  private confirm(record: SessionRecord, pid: number) {
-    this.store.update(record.id, (current) => ({
-      ...current,
-      turn: { ...current.turn!, pid, starting: undefined },
-    }));
+  private offline(record: SessionRecord, error?: unknown) {
+    if (error) this.say('host ' + hostOf(record) + ': ' + String(error));
+    if (
+      hostOf(record) !== this.host.name &&
+      this.now().getTime() >= Date.parse(record.turn!.deadline) + 600000
+    )
+      this.loseRemote(record, 'host-unreachable');
   }
-  private sendStart(record: SessionRecord) {
-    try {
-      const result = this.hosts
-        .get(hostOf(record))!
-        .start(record.turn!.starting!);
-      if ('error' in result) throw Error(result.error);
-      this.confirm(record, result.pid);
-    } catch (error) {
-      this.say(
-        'host ' +
-          hostOf(record) +
-          ': start pending, retry next tick: ' +
-          String(error),
+
+  private loseRemote(record: SessionRecord, reason: string) {
+    const n = record.turn!.n;
+    this.store.unclaim(record.id, n, true);
+    const endedAt = this.now().toISOString();
+    return this.store.update(record.id, (current) =>
+      current.turn?.n !== n
+        ? current
+        : {
+            ...current,
+            turn: undefined,
+            pendingStop: n,
+            status: current.status === 'archived' ? 'archived' : 'idle',
+            held: reason,
+            reason,
+            lastTurn: {
+              n,
+              outcome: 'lost',
+              endedAt,
+              costUsd: 0,
+              error: reason,
+            },
+          },
+    );
+  }
+
+  /** Only a confirmed refusal can give back a key whose start may already have run. */
+  private sendStart(record: SessionRecord, unavailable: Set<string>) {
+    const turn = record.turn!;
+    const host = this.hosts.get(hostOf(record))!;
+    const result = (() => {
+      try {
+        return host.start(turn.starting!);
+      } catch (error) {
+        if (error instanceof RunnerRefusal) return { error: error.message };
+        throw error;
+      }
+    })();
+    if ('error' in result) {
+      if (result.retryLater) unavailable.add(host.name);
+      this.store.unclaim(record.id, turn.n);
+      return this.store.update(record.id, (current) =>
+        current.turn?.n !== turn.n
+          ? current
+          : {
+              ...current,
+              turn: undefined,
+              status:
+                current.status === 'archived'
+                  ? 'archived'
+                  : result.retryLater
+                    ? 'idle'
+                    : 'failed',
+              reason: result.error,
+              held: result.retryLater ? undefined : result.error,
+            },
       );
     }
-    return true;
+    const confirmed = this.store.update(record.id, (current) =>
+      current.turn?.n !== turn.n
+        ? current
+        : {
+            ...current,
+            reason: undefined,
+            turn: { ...current.turn, pid: result.pid, starting: undefined },
+          },
+    );
+    this.store.log(record.id, `turn ${turn.n} started (pid ${result.pid})`);
+    return confirmed;
   }
   /** Start the session's next turn with every waiting message; false when none started. */
-  private startTurn(record: SessionRecord, roles: RolesFile): boolean {
+  private startTurn(
+    record: SessionRecord,
+    roles: RolesFile,
+    unavailable: Set<string>,
+  ): boolean {
     // A session placed on another host never runs on this one (SessionSpec.host).
     const host = this.hosts.get(hostOf(record));
     if (!host)
@@ -858,7 +945,9 @@ export class Supervisor {
             ).toISOString(),
           },
         }));
-        return this.sendStart(pending);
+        for (const message of messages)
+          this.store.log(record.id, `${message.behavior}: ${message.text}`);
+        return !!this.sendStart(pending, unavailable).turn;
       }
       started = host.start(launch);
     } catch (error) {

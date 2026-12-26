@@ -1,7 +1,17 @@
 import { installationName } from '../../installation.ts';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import type { Cursor, Request } from '../../runner-daemon.ts';
 import type { RemoteHost } from '../settings.ts';
@@ -10,18 +20,44 @@ import type { SessionStore } from './store.ts';
 
 export type Call = (request: Request) => unknown;
 
-export function sshCall(home: string, host: RemoteHost): Call {
+function object(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function pins(path: string) {
+  const fd = openSync(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 1048576)
+      throw Error('invalid known_hosts');
+    return readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export class RunnerRefusal extends Error {}
+
+export function sshCall(
+  home: string,
+  host: RemoteHost,
+  env: NodeJS.ProcessEnv = process.env,
+): Call {
   const dir = join(home, 'hosts');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
   const quote = (path: string) =>
     '"' + path.replaceAll('%', '%%').replaceAll('"', '\\"') + '"';
   return (request) => {
     const pin = join(dir, 'known_hosts');
     const stamp = createHash('sha256')
-      .update(home)
-      .update(host.name)
-      .update(host.ssh)
-      .update(readFileSync(pin))
+      .update(
+        JSON.stringify([home, host.name, host.ssh, installationName(env)]),
+      )
+      .update(pins(pin))
       .digest('hex')
       .slice(0, 32);
     const { status, stdout } = spawnSync(
@@ -29,6 +65,21 @@ export function sshCall(home: string, host: RemoteHost): Call {
       [
         '-o',
         'BatchMode=yes',
+        '-o',
+        'ForwardAgent=no',
+        '-o',
+        'ForwardX11=no',
+        '-o',
+        'ClearAllForwardings=yes',
+        '-o',
+        'PermitLocalCommand=no',
+        '-o',
+        'RequestTTY=no',
+        '-o',
+        'ServerAliveInterval=2',
+        '-o',
+        'ServerAliveCountMax=2',
+
         '-o',
         'VerifyHostKeyDNS=no',
         '-o',
@@ -51,7 +102,7 @@ export function sshCall(home: string, host: RemoteHost): Call {
         'ConnectTimeout=4',
         '--',
         host.ssh,
-        'crewmill-runner call ' + (installationName() ?? 'default'),
+        'crewmill-runner call ' + (installationName(env) ?? 'default'),
       ],
       {
         cwd: dir,
@@ -63,7 +114,9 @@ export function sshCall(home: string, host: RemoteHost): Call {
     );
     if (status !== 0) throw Error('runner connection failed');
     const reply = JSON.parse(stdout);
-    if (!Object.hasOwn(reply, 'result')) throw Error('runner refused request');
+    if (!object(reply)) throw Error('invalid runner reply');
+    if (!Object.hasOwn(reply, 'result'))
+      throw new RunnerRefusal('runner refused request');
     return reply.result;
   };
 }
@@ -90,6 +143,7 @@ export function sshHost(
         version: number;
       };
       if (
+        !object(hello) ||
         hello.version !== 1 ||
         typeof hello.home !== 'string' ||
         !/^\/[\w./ -]+$/.test(hello.home) ||
@@ -114,9 +168,16 @@ export function sshHost(
       const answer = call({ version: 1, op: 'start', launch }) as {
         pid: number;
         error?: string;
+        retryLater?: boolean;
       };
+      if (!object(answer)) throw Error('invalid start');
       if (typeof answer.error === 'string')
-        return { error: 'runner refused start' };
+        return {
+          error:
+            'runner refused start: ' +
+            answer.error.slice(0, 200).replace(/[^ -~]/g, '?'),
+          retryLater: answer.retryLater === true,
+        };
       if (!Number.isSafeInteger(answer.pid) || answer.pid < 0)
         throw Error('invalid start');
       return { pid: answer.pid };
@@ -140,24 +201,36 @@ export function sshHost(
       const chunks = reply.map((item, i) => {
         const expected: Cursor = cursors[i]!;
         if (
+          !object(item) ||
+          !object(item.turn) ||
           item.turn.session !== expected.turn.session ||
           item.turn.n !== expected.turn.n ||
           item.output !== expected.output ||
           item.stderr !== expected.stderr ||
-          typeof item.data.running !== 'boolean'
+          !object(item.data) ||
+          (item.data.unavailable !== true &&
+            item.data.missing !== true &&
+            typeof item.data.running !== 'boolean')
         )
           throw Error('invalid poll key or offset');
+        if (item.data.unavailable === true) return 'unavailable' as const;
+        if (item.data.missing === true) return 'missing' as const;
         return {
           running: item.data.running as boolean,
           output: bytes(item.data.output),
           stderr: bytes(item.data.stderr),
         };
       });
-      return chunks.map(({ running, output, stderr }, i) => {
+      return chunks.map((chunk, i) => {
+        if (typeof chunk === 'string') return chunk;
+        const { running, output, stderr } = chunk;
         const [out, err] = paths[i]!;
-        appendFileSync(out, output);
-        appendFileSync(err, stderr);
-        return running || output.length === 65536 || stderr.length === 65536;
+        appendFileSync(out, output, { mode: 0o600 });
+        appendFileSync(err, stderr, { mode: 0o600 });
+        if (running) return true;
+        return output.length === 65536 || stderr.length === 65536
+          ? ('draining' as const)
+          : false;
       });
     },
     signal({ session, n }, signal) {
