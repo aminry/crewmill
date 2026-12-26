@@ -1235,6 +1235,59 @@ function writePendingWakes(
   writePrivate(wakesPath(deps), JSON.stringify(wakes));
 }
 
+const restartRevivalsPath = (deps: Deps) =>
+  join(deps.paths.root, 'recycle-restart-revivals.json');
+
+/**
+ * The sessions revived for the runtime daemon's start at `startedAt` (issue
+ * 267), so each is revived once per start: an empty set for another start or
+ * no file, and undefined for a file that cannot be read, which revives none.
+ */
+function readRestartRevivals(
+  deps: Deps,
+  startedAt: string,
+): Set<string> | undefined {
+  let text: string;
+  try {
+    text = readFileSync(restartRevivalsPath(deps), 'utf8');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? new Set()
+      : undefined;
+  }
+  try {
+    const body = JSON.parse(text) as {
+      startedAt?: unknown;
+      sessions?: unknown;
+    } | null;
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      typeof body.startedAt !== 'string' ||
+      !Array.isArray(body.sessions) ||
+      !body.sessions.every((id) => typeof id === 'string' && SESSION.test(id))
+    )
+      return undefined;
+    return body.startedAt === startedAt
+      ? new Set(body.sessions as string[])
+      : new Set();
+  } catch {
+    return undefined;
+  }
+}
+
+function writeRestartRevivals(
+  deps: Deps,
+  startedAt: string,
+  sessions: ReadonlySet<string>,
+) {
+  mkdirSync(deps.paths.root, { recursive: true, mode: 0o700 });
+  writePrivate(
+    restartRevivalsPath(deps),
+    JSON.stringify({ startedAt, sessions: [...sessions] }),
+  );
+}
+
 /** How long a replaced session is watched for: a message to its old ID can come days later. */
 const REPLACED_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
 const REPLACED_MAX = 50;
@@ -7383,6 +7436,52 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   const newComment = issueCommentReader(deps.run);
   const closedHandoffs = new Map<string, ClosedHandoff>();
   const revivalOwed = new Set<string>();
+  // When the runtime's daemon last started, read once a pass and only when a
+  // closed claimant could be revived for it (issue 267): null when the
+  // runtime cannot say, which revives none for it.
+  let daemonStart: { at: string; ms: number; revived?: Set<string> } | null =
+    null;
+  let daemonStartRead = false;
+  const readDaemonStart = () => {
+    if (daemonStartRead) return daemonStart;
+    daemonStartRead = true;
+    try {
+      const at = runtimeOf(deps).startedAt?.();
+      const ms = at?.getTime() ?? NaN;
+      if (at && Number.isFinite(ms) && ms <= now.getTime()) {
+        const iso = at.toISOString();
+        const revived = readRestartRevivals(deps, iso);
+        if (!revived)
+          deps.out(
+            'recycle-restart-revivals.json cannot be read: no session is revived after a daemon restart',
+          );
+        daemonStart = { at: iso, ms, ...(revived ? { revived } : {}) };
+      }
+    } catch (error) {
+      deps.out(
+        `the runtime's daemon start time could not be read: ${errorTail({ stderr: (error as Error).message, stdout: '' }) || 'no message'}`,
+      );
+    }
+    return daemonStart;
+  };
+  /**
+   * The daemon start a closed claimant is revived for: it was last active
+   * before the runtime's daemon started, which closed it, and was not revived
+   * for that start yet. Once revived, it is left to the other rules.
+   */
+  const restartRevivalFor = (id: string, lastActive: number) => {
+    if (!Number.isFinite(lastActive)) return undefined;
+    const start = readDaemonStart();
+    return start?.revived && lastActive < start.ms && !start.revived.has(id)
+      ? start
+      : undefined;
+  };
+  const noteRestartRevival = (id: string) => {
+    const start = daemonStart;
+    if (!start?.revived || start.revived.has(id)) return;
+    start.revived.add(id);
+    writeRestartRevivals(deps, start.at, start.revived);
+  };
   const wokenSessions = new Set<string>();
   const pendingWakes = readPendingWakes(deps, now);
   let pendingWakesDirty = false;
@@ -7520,6 +7619,7 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       continue;
     const wake: string[] = [];
     let quietRetry: { claimedAt: string; handover: string } | undefined;
+    let restartRevival: { at: string } | undefined;
     let holdsOpenPull = false;
     let failedWake = false;
     let wakeSendFailed = false;
@@ -7659,7 +7759,20 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
               'A wake message did not reload the previous closed session. Read the current pull request status before proceeding.',
             );
 
-          if (!wake.length) {
+          // A claimant last active before the runtime's daemon started was
+          // closed by that start, not by its own choice: it is revived once
+          // from its handover now, with nothing new to wait for (issue 267).
+          // One waiting on a declared dependency is woken when it ends.
+          if (
+            !wake.length &&
+            openClaim &&
+            !dependencyWait(
+              issue === null ? undefined : state.subjects[`issue:${issue}`],
+            )
+          )
+            restartRevival = restartRevivalFor(agent.id, updated);
+
+          if (!wake.length && !restartRevival) {
             const claim =
               issue === null ? undefined : state.subjects[`issue:${issue}`];
             const claimedAt = claim?.fields.claimed_at;
@@ -7937,11 +8050,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
             role,
             id: agent.id,
             due: true,
-            why: quietRetry
-              ? 'closed without activity for 30 minutes: revived from its handover'
-              : heldWork.length
-                ? `closed while holding ${heldWork.join(',')}:${wakeNote} revived from its handover`
-                : `closed with new work:${wakeNote} revived from its handover`,
+            why: restartRevival
+              ? `closed while holding ${heldWork.join(',')} since before the runtime daemon started at ${restartRevival.at}: revived after a daemon restart`
+              : quietRetry
+                ? 'closed without activity for 30 minutes: revived from its handover'
+                : heldWork.length
+                  ? `closed while holding ${heldWork.join(',')}:${wakeNote} revived from its handover`
+                  : `closed with new work:${wakeNote} revived from its handover`,
             claim: openClaimOf(state, role, agent.id, now),
           }
         : baseVerdict!;
@@ -8112,6 +8227,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
     if (started === 'deferred') continue;
     if (started === 'refused')
       fail(deps, `${role}: the launch cap refused its new session`, false);
+    // A launch that may have started counts as the one revival for the
+    // daemon's start: a second pass leaves the session to the other rules.
+    if (
+      restartRevival &&
+      (started === 'uncertain' || (started && typeof started === 'object'))
+    )
+      noteRestartRevival(agent.id);
     if (!started || typeof started === 'string') {
       deps.out(`FAILED: ${role}: the new session did not start`);
       results.push('failed');
