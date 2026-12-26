@@ -75,13 +75,22 @@ export function readRecheckState(root: string): RecheckState {
   return state;
 }
 
+/**
+ * One change at a time: the automatic pass and `crewmill queue` share the
+ * state, and an ask is made under the lock (two GitHub writes of up to 15 s
+ * each), so two callers never ask for the same head.
+ */
 function update<T>(root: string, change: (state: RecheckState) => T): T {
-  return withLock(join(root, LOCK), () => {
-    const state = readRecheckState(root);
-    const result = change(state);
-    writePrivate(join(root, RECHECK_FILE), JSON.stringify(state));
-    return result;
-  });
+  return withLock(
+    join(root, LOCK),
+    () => {
+      const state = readRecheckState(root);
+      const result = change(state);
+      writePrivate(join(root, RECHECK_FILE), JSON.stringify(state));
+      return result;
+    },
+    { timeoutMs: 60_000 },
+  );
 }
 
 const sourceMatcher = (settings: CheckRequestSettings) => {
@@ -286,23 +295,29 @@ export function recheckHold(
   if (now.getTime() < moved.at + MERGE_SETTLE_MS)
     return `${why}; asked again once GitHub's test merge has the landing`;
   if (!deps.write) return `${why}; would ask again`;
-  const refused = askChecks(deps.run, settings, {
-    number: pull.number,
-    head: pull.head,
-    branch: pull.branch,
-    labels: pull.labels,
-  });
-  if (refused) {
-    deps.out(`base-recheck: ${subject}: ${refused}; will retry`);
-    return `${why}; could not ask again`;
-  }
-  update(deps.root, (fresh) => {
+  // Asked meanwhile by another caller: true; refused: GitHub's reason.
+  const refused = update(deps.root, (fresh) => {
+    const entry = fresh.pulls[pull.number];
+    if (entry?.head === pull.head && entry.commit === moved.commit) return true;
+    const reason = askChecks(deps.run, settings, {
+      number: pull.number,
+      head: pull.head,
+      branch: pull.branch,
+      labels: pull.labels,
+    });
+    if (reason) return reason;
     fresh.pulls[pull.number] = {
       head: pull.head,
       commit: moved.commit,
       at: now.getTime(),
     };
+    return null;
   });
+  if (refused === true) return `${why}; asked again`;
+  if (refused) {
+    deps.out(`base-recheck: ${subject}: ${refused}; will retry`);
+    return `${why}; could not ask again`;
+  }
   deps.out(`base-recheck: ${subject}: asked its checks again after ${landing}`);
   return `${why}; asked again`;
 }
