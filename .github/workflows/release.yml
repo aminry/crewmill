@@ -1,0 +1,60 @@
+name: Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: crewmill-release
+
+jobs:
+  package:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v') && !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      PACKAGE_NAME: ${{ vars.NPM_PACKAGE_NAME || 'crewmill' }}
+      TAP: ${{ vars.HOMEBREW_TAP || format('{0}/homebrew-crewmill', github.repository_owner) }}
+    steps:
+      - name: Require successful main push CI for the exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" \
+            --jq '.workflow_runs[].head_sha' | grep -Fx "$GITHUB_SHA"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Preview publication and run the packaged wizard
+        run: |
+          bash scripts/ci/release/build.sh "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP/dist"
+          npm publish --dry-run --access public ./*.tgz
+          npm install --prefix "$RUNNER_TEMP/install" --global --ignore-scripts ./*.tgz
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/install/bin/crewmill" setup OWNER/REPOSITORY --dry-run > preview
+          grep -F prerequisites preview
+          cat crewmill.rb
+      - name: Publish the tested archive
+        if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
+        run: npm publish --access public --provenance "$RUNNER_TEMP"/dist/*.tgz
+      - name: Update the existing tap
+        if: github.event_name == 'release' && vars.PUBLISH_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          path="repos/$TAP/contents/Formula/crewmill.rb"
+          sha=$(gh api "repos/$TAP/git/trees/HEAD?recursive=1" --jq '.tree[] | select(.path=="Formula/crewmill.rb") | .sha')
+          args=()
+          if [[ -n "$sha" ]]; then args+=(-f "sha=$sha"); fi
+          gh api --method PUT "$path" "${args[@]}" -f "message=Release $GITHUB_REF_NAME" \
+            -f "content=$(base64 -w0 "$RUNNER_TEMP/dist/crewmill.rb")"

@@ -1,5 +1,16 @@
 # Getting started
 
+Once the owner confirms the first public release under the default name, start with Node and npm on a fresh machine and run:
+
+```sh
+npx crewmill setup OWNER/REPOSITORY
+```
+
+**Publishing is off.**
+Until the owner confirms the name and release, use the checkout instructions below to avoid running an unrelated registry package.
+After publication, repeat the same npx command at step 4.
+With the default Homebrew tap, `brew install aminry/crewmill/crewmill` installs the same version and its Node and pnpm prerequisites.
+
 This tutorial takes one GitHub repository from nothing to a factory that picks up its issues, builds them, reviews them and lands them.
 One command does the setup, `scripts/setup.sh`, and it asks before every change it makes.
 Most of your time goes into reviewing the onboarding pull request.

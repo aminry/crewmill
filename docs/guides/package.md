@@ -3,7 +3,7 @@
 The factory packs into an npm package whose `crewmill` command runs setup without a clone of this repository.
 This guide is for whoever builds, tries or publishes that package: what it holds, where an installation it makes keeps the factory, and what its command does once one exists.
 
-The package is not published yet: [`package.json`](../../package.json) stays `private`, so `npm publish` refuses it until the owner removes that line.
+The package is not published yet: [`package.json`](../../package.json) stays `private`, so `npm publish` refuses it from the checkout.
 Until then, build it from a checkout and run it from the tarball.
 
 ## Build and try the tarball
@@ -18,11 +18,11 @@ This writes `crewmill-<version>.tgz`.
 Run setup's preview from it in any folder outside a checkout, with your repository in place of `OWNER/REPOSITORY`:
 
 ```sh
-npx /path/to/crewmill-<version>.tgz setup OWNER/REPOSITORY --dry-run
+npm exec --package=/path/to/crewmill-<version>.tgz -- crewmill setup OWNER/REPOSITORY --dry-run
 ```
 
 `npx` installs the tarball into a folder of its own and runs its `crewmill` command, which runs `crewmill setup` exactly as [`scripts/setup.sh`](../../scripts/setup.sh) does from a checkout: the same steps, previews, questions and answers file.
-Drop `--dry-run` to set up for real, as [Getting started](../getting-started.md) describes, with `npx /path/to/crewmill-<version>.tgz setup` wherever it says `scripts/setup.sh`.
+Drop `--dry-run` to set up for real, as [Getting started](../getting-started.md) describes, with `npm exec --package=/path/to/crewmill-<version>.tgz -- crewmill setup` wherever it says `scripts/setup.sh`.
 Until the owner publishes the package, no registry name is the factory's: run it only from a tarball you built, never from a name on the registry, since whatever that name serves would run with your login.
 While setup runs from the package, its messages say to run the package's `crewmill setup` again the way you started it, and name no registry package.
 
@@ -74,5 +74,18 @@ flowchart TB
 
 ## Publish it
 
-Publishing is the owner's decision.
-When they make it: remove `"private": true` from `package.json`, set its `version`, check that its `repository` URL is the repository installations should clone, and run `npm publish` from a clean checkout of the commit to release.
+Publishing defaults to off.
+Set the stable version in the private manifest before landing, wait for push CI on main, then tag that exact commit `v<version>`.
+Run [Release](../../.github/workflows/release.yml) manually on that tag for a dry run.
+It checks the CI result, makes a temporary public manifest, packs it, previews publication and runs setup from a local install.
+The generated formula pins the archive by SHA-256.
+
+Only after owner approval, configure the following repository settings before publishing a stable GitHub release:
+
+- Set `NPM_PACKAGE_NAME` (default `crewmill`) and configure npm trusted publishing for this repository and `release.yml` on GitHub-hosted runners.
+  Use a public source repository for provenance.
+- Prepare an initialized tap with a writable default branch and set `HOMEBREW_TAP` (default `<repository owner>/homebrew-crewmill`).
+  Supply `TAP_TOKEN` with contents write access limited to that tap.
+- Set `PUBLISH_RELEASE` to `true` to enable both writes.
+  A manual run always rehearses.
+  If the tap update fails after publication, recover the formula from the run log and verify its checksum against the published archive before committing it to the tap.
