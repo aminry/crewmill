@@ -469,6 +469,67 @@ describe('parseOwnerKeys & loadOwnerKeysFromGit (G6 condition 4 & V2)', () => {
     expect(offline.error).toBeUndefined();
     expect(offline.keys).toEqual([committed.ownerKey]);
   });
+
+  test('reads and checks the registry once per commit, and again once the ref moves', () => {
+    const first = makeTestKey('iphone', 'cred-first');
+    const second = makeTestKey('ipad', 'cred-second');
+    const commits = { a: 'a'.repeat(40), b: 'b'.repeat(40) };
+    const blobs: Record<string, string> = {
+      [commits.a]: JSON.stringify([first.ownerKey]),
+      [commits.b]: JSON.stringify([second.ownerKey]),
+    };
+    let tip = commits.a;
+    let unreadable = false;
+    const runs: string[] = [];
+    const exec = (_file: string, args: string[]) => {
+      runs.push(args.join(' '));
+      if (args[0] === 'show') {
+        if (unreadable) throw new Error('missing object');
+        return blobs[args[1]!.split(':')[0]!]!;
+      }
+      return args[2] === 'origin/main' ? tip + '\n' : `${'c'.repeat(40)}\n`;
+    };
+    const load = () =>
+      loadOwnerKeysFromGit({ skipFetch: true, repoDir: '/repo', exec });
+
+    const once = load();
+    expect(once.keys).toEqual([first.ownerKey]);
+    expect(once.registry?.commit).toBe(commits.a);
+    expect(runs).toHaveLength(3);
+    // A second read of the state in the same process (a watch pass with
+    // --notify) resolves the ref and nothing more.
+    runs.length = 0;
+    const again = load();
+    expect(again).toEqual(once);
+    expect(runs).toEqual(['rev-parse --verify origin/main']);
+    // What a caller does with its copy is not the next caller's answer.
+    again.keys.length = 0;
+    expect(load().keys).toEqual([first.ownerKey]);
+
+    // A fetch moves the ref: the new commit's registry is read.
+    tip = commits.b;
+    runs.length = 0;
+    expect(load().keys).toEqual([second.ownerKey]);
+    expect(runs).toHaveLength(3);
+
+    // A read that fails is not kept: the next one tries again.
+    tip = 'd'.repeat(40);
+    blobs[tip] = blobs[commits.a]!;
+    unreadable = true;
+    expect(load()).toMatchObject({ keys: [], error: /missing object/ });
+    unreadable = false;
+    runs.length = 0;
+    expect(load().keys).toEqual([first.ownerKey]);
+    expect(runs).toHaveLength(3);
+
+    // A registry that fails its check fails closed at every read of it.
+    tip = 'e'.repeat(40);
+    blobs[tip] = JSON.stringify([first.ownerKey, first.ownerKey]);
+    expect(load()).toMatchObject({ keys: [], error: /repeats/ });
+    runs.length = 0;
+    expect(load()).toMatchObject({ keys: [], error: /repeats/ });
+    expect(runs).toEqual(['rev-parse --verify origin/main']);
+  });
 });
 
 describe('fold verification, condition 6, and crewmill doctor', () => {

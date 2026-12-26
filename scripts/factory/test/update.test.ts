@@ -57,6 +57,7 @@ function setup(answer: string, installAnswer?: string) {
         for (const file of [
           'project-cli.ts',
           'project-bootstrap.ts',
+          'compile-cache.ts',
           'legacy-installation.ts',
           'installation.ts',
           'project-env.sh',
