@@ -13,7 +13,10 @@ import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { ROLES_FILE } from '../runtime/standalone/roles.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
-import { Supervisor } from '../runtime/standalone/supervisor.ts';
+import {
+  Supervisor,
+  type SupervisorOptions,
+} from '../runtime/standalone/supervisor.ts';
 import {
   createLocalTurnHost,
   launchVariables,
@@ -391,28 +394,60 @@ describe('the turn-host seam', () => {
     ]);
   });
 
-  test('the local host takes only a lone leader for a turn’s CLI, so a follower’s group never gets the end-of-turn SIGKILL', () => {
+  test('the local host takes only a lone leader for a turn’s CLI, so a follower’s group never gets the end-of-turn SIGKILL', async () => {
     const t = setup();
     const store = createSessionStore({ home: t.home, env: t.env });
     const id = '0d6b1a8e-7c1f-4c3e-9a51-2f7f0c1b2a3d';
-    // Two processes that are not the turn's: finish must signal neither.
-    const sleepers = [0, 1].map(() =>
-      spawn('sleep', ['60'], { detached: true, stdio: 'ignore' }),
-    );
+    const sleeper = () => {
+      const child = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+      // A killed child stays a zombie, which `kill(pid, 0)` still finds,
+      // until its exit is reaped: read how it exited, not whether it exists.
+      const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+        child.once('exit', (_code, signal) => resolve(signal)),
+      );
+      return { child, exited };
+    };
+    /** How the process exited within `ms`, or 'running'. */
+    const outcome = (one: ReturnType<typeof sleeper>, ms: number) =>
+      Promise.race([
+        one.exited,
+        new Promise<'running'>((resolve) =>
+          setTimeout(() => resolve('running'), ms),
+        ),
+      ]);
+    const followers = [sleeper(), sleeper()];
+    const lone = sleeper();
     try {
-      const pids = sleepers.map((one) => one.pid!);
+      let listed = followers.map((one) => one.child.pid!);
       const host = createLocalTurnHost({
         store,
         env: t.env,
         adapters: STANDALONE_ADAPTERS,
-        groupLeaders: () => pids,
+        groupLeaders: () => listed,
       });
-      expect(host.leaders(id)).toEqual(pids);
-      for (const pid of pids) host.finish({ session: id, n: 1, pid });
-      for (const pid of pids) expect(() => process.kill(pid, 0)).not.toThrow();
+      // Two leaders name the session's folder: neither is the turn's CLI.
+      expect(host.leaders(id)).toEqual(listed);
+      for (const pid of listed) host.finish({ session: id, n: 1, pid });
+      for (const one of followers)
+        expect(await outcome(one, 300)).toBe('running');
+      // A lone leader is the CLI adopted: its group goes when its turn ends.
+      listed = [lone.child.pid!];
+      expect(host.leaders(id)).toEqual(listed);
+      host.finish({ session: id, n: 1, pid: lone.child.pid! });
+      expect(await outcome(lone, 5000)).toBe('SIGKILL');
     } finally {
-      for (const one of sleepers) one.kill('SIGKILL');
+      for (const one of [...followers, lone]) one.child.kill('SIGKILL');
     }
+  });
+
+  test('the supervisor takes a host or the local host’s own options, not both', () => {
+    const t = setup();
+    const remote = recordingHost();
+    const both = { home: t.home, host: remote.host, processCommand: () => '' };
+    // @ts-expect-error A given host makes the local host's options meaningless.
+    const refused: SupervisorOptions = both;
+    const local: SupervisorOptions = { home: t.home, processCommand: () => '' };
+    expect([refused.host, local.host]).toEqual([remote.host, undefined]);
   });
 
   test('a poll that fails or leaves a turn out ends no turn, and the turn still counts against the cap', () => {
