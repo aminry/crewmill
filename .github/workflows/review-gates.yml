@@ -7,18 +7,26 @@
 # No branch's workflow reaches it: a pull_request run's ref is its merge ref,
 # and a push or dispatch on a branch runs at that branch.
 #
-# `judge` holds no secret and runs main's tip (not the run's commit, so a re-run
-# of an old run judges with today's code and policy): the merge job's own
+# `find` names the pull request from the event and holds no secret. `judge`
+# holds none either and runs main's tip (not the run's commit, so a re-run of
+# an old run judges with today's code and policy): the merge job's own
 # judgement (review-gates-check.ts) of the pull request it reads afresh from
-# the API. It never checks out or runs the pull request's code. `publish`
-# holds the key, runs one dependency-free script from main's tip, and refuses
-# an answer judged by any commit but main's tip.
+# the API. No job checks out or runs the pull request's code, although a
+# workflow_run from a fork's event runs with this repository's secrets in reach.
+# `publish` holds the key, runs one dependency-free script from main's tip,
+# and refuses an answer judged by any commit but main's tip or on a head the
+# pull request has left.
 name: Review gates
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+  # A new head, a reopening, or an edit of the title or body: Public text runs
+  # on each (public-text.yml), for a fork's pull request too. GitHub blocks
+  # pull_request_target in a public repository unless an Actions policy allows
+  # it, and a workflow_run runs main's own workflow file at main.
+  workflow_run:
+    workflows: [Public text]
+    types: [completed]
   # A verdict, its withdrawal, a fold-in release or a fork link: all are
-  # comments of the reviewers' login (factory.reviewerLogin), which the judge's
+  # comments of the reviewers' login (factory.reviewerLogin), which find's
   # condition names, so nobody else's comment starts a run.
   issue_comment:
     types: [created, edited, deleted]
@@ -32,17 +40,69 @@ on:
         type: string
 permissions: {}
 jobs:
-  judge:
-    name: Judge review gates
+  find:
+    name: Find the pull request
     # The queue's own drafts carry no verdicts and are not judged.
     if: >-
       github.ref == 'refs/heads/main' && (
-        (github.event_name == 'pull_request_target' &&
-          !startsWith(github.event.pull_request.head.ref, 'mergify/merge-queue/')) ||
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          !startsWith(github.event.workflow_run.head_branch, 'mergify/merge-queue/')) ||
         (github.event_name == 'issue_comment' &&
           github.event.issue.pull_request &&
           github.event.comment.user.login == 'aminry') ||
         github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+      head: ${{ steps.find.outputs.head }}
+    steps:
+      # No checkout: the event's fields are read as data and the pull request
+      # through the API. A workflow_run names its pull requests only for a
+      # branch of this repository, so the pull request is the open one into
+      # main whose head is the run's commit in the run's head repository.
+      - name: Find the pull request
+        id: find
+        env:
+          EVENT: ${{ github.event_name }}
+          NUMBER: ${{ github.event.issue.number || inputs.pr }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          BASE: main
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=
+          if [[ $EVENT == workflow_run ]]; then
+            if [[ ! $HEAD_SHA =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::The run's head is not a commit id."
+              exit 1
+            fi
+            NUMBER=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base="$BASE" -f head="$HEAD_OWNER:$HEAD_BRANCH" -f per_page=100 \
+              --jq '[.[] | select(.head.sha == env.HEAD_SHA and .head.repo.full_name == env.HEAD_REPOSITORY and .base.ref == env.BASE) | .number] | map(tostring) | join(" ")')
+            if [[ -z $NUMBER ]]; then
+              echo "No open pull request into $BASE is at $HEAD_SHA: nothing to judge."
+              exit 0
+            fi
+            head=$HEAD_SHA
+          fi
+          if [[ ! $NUMBER =~ ^[1-9][0-9]{0,8}$ ]]; then
+            echo "::error::Not one pull request number."
+            exit 1
+          fi
+          {
+            printf 'pr=%s\n' "$NUMBER"
+            printf 'head=%s\n' "$head"
+          } >>"$GITHUB_OUTPUT"
+  judge:
+    name: Judge review gates
+    needs: find
+    if: needs.find.outputs.pr != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -51,7 +111,7 @@ jobs:
       pull-requests: read
     # The newest event of a pull request decides.
     concurrency:
-      group: review-gates-judge-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      group: review-gates-judge-${{ needs.find.outputs.pr }}
       cancel-in-progress: true
     outputs:
       check: ${{ steps.judge.outputs.check }}
@@ -74,7 +134,10 @@ jobs:
       - name: Judge the pull request's review gates
         id: judge
         env:
-          PR: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+          PR: ${{ needs.find.outputs.pr }}
+          # The head of the event that started a workflow_run, which must still
+          # be the pull request's; empty for a comment or a dispatch.
+          HEAD: ${{ needs.find.outputs.head }}
           GH_TOKEN: ${{ github.token }}
           # The committed project file of this checkout, with no installation's
           # override (an empty factory home).
@@ -88,7 +151,11 @@ jobs:
             echo "::error::Not a pull request number."
             exit 1
           fi
-          check=$(node scripts/factory/review-gates-check.ts "$PR")
+          if [[ -n $HEAD && ! $HEAD =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Not a commit id."
+            exit 1
+          fi
+          check=$(node scripts/factory/review-gates-check.ts "$PR" ${HEAD:+"$HEAD"})
           printf '%s\n' "$check"
           publish=true
           if [[ $check == '{"skip":'* ]]; then publish=false; fi
@@ -104,8 +171,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: review-gates
+    # The app's token writes the check; this one reads main's tip and the pull
+    # request's head.
     permissions:
       contents: read
+      pull-requests: read
     concurrency:
       group: review-gates-publish-${{ needs.judge.outputs.pr }}
       cancel-in-progress: true
