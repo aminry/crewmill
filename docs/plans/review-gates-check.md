@@ -24,8 +24,10 @@ The merge job's audit dequeues such an entry on its next pass, but a pull reques
   This holds while no session drives a browser signed in as the owner, which the design assumes.
 - A job may use an environment's secrets only when the run's ref matches the environment's deployment branch policy.
   A `pull_request` run's ref is `refs/pull/<n>/merge`, and a push or a dispatch on a branch runs on that branch, so no branch's workflow can reach a secret of an environment limited to `main`.
-  `pull_request_target`, `issue_comment` and a `workflow_dispatch` on `main` run at `refs/heads/main`.
-  A `pull_request_target` of a pull request into another base runs at that base, which the policy refuses.
+  `workflow_run`, `issue_comment` and a `workflow_dispatch` on `main` run at `refs/heads/main`.
+- Since 2026-12-02 GitHub blocks `pull_request_target` in a public repository unless an Actions event policy allows it, and a blocked run fails at startup.
+  A `workflow_run` runs `main`'s own workflow file at `main`, also after an event of a fork's pull request, so it reaches the environment's secrets: no job of it may check out or run the pull request's code.
+  Its `pull_requests` list is empty for a fork's pull request.
   A re-run of an earlier run runs at `refs/heads/main` again, with that run's commit of the workflow file.
 
 ## The identity
@@ -46,7 +48,10 @@ A workflow `.github/workflows/review-gates.yml`, which reaches the key only when
 
 Triggers:
 
-- `pull_request_target` (opened, synchronize, reopened, ready for review, edited): a new head, a new base or a new body gets its check.
+- `workflow_run` of `Public text` (completed, whatever its conclusion): `Public text` runs on a pull request's opening, new head, reopening and edit of its title, body or base, for a fork's pull request too, so each of them gets its check.
+  A first job, `find`, names the pull request with no checkout: the open pull request into `main` whose head is the run's head commit in the run's head repository, read through the API (never the run's `pull_requests` list).
+  It finds none when the head has moved on, since the later push has its run; `judge` then judges only while that commit is still the pull request's head.
+  This replaced `pull_request_target` (opened, synchronize, reopened, ready for review, edited), which GitHub now blocks here; a draft's ready-for-review event changes no part of the judgement, and Mergify's `-draft` line keeps a draft out.
 - `issue_comment` (created, edited, deleted) on a pull request, by the reviewers' login only (`factory.reviewerLogin`, which a test holds the same as the workflow's): a verdict, a withdrawal, a lead's fold-in release or fork link moves the check, and nobody else's comment starts a run.
 - `workflow_dispatch` with one input, the pull request's number: the merge job's fallback for a head with no current check, the end of a freeze, and the rollout's backfill.
 
@@ -56,14 +61,16 @@ No input or event field is trusted beyond the pull request's number: every run r
 
 The workflow has `permissions: {}`, and each job asks only for what it needs.
 
-1. `judge` has no environment and no secret, and its token reads contents, pull requests and issues only.
-   It checks out the tip of `main` as fetched when the job starts (`ref: main`, not the run's commit), with `persist-credentials: false`, installs from the lockfile with `--ignore-scripts`, and runs `scripts/factory/review-gates-check.ts <pr>`.
+1. `find` has no environment, no secret and no checkout, and its token reads pull requests only; for a comment or a dispatch it passes the number on, validated by pattern.
+   `judge` needs `find`, has no environment and no secret, and its token reads contents, pull requests and issues only.
+   It checks out the tip of `main` as fetched when the job starts (`ref: main`, not the run's commit), with `persist-credentials: false`, installs from the lockfile with `--ignore-scripts`, and runs `scripts/factory/review-gates-check.ts <pr> [<head>]`, with the head `find` gave for a `workflow_run`.
    The review policy, the guarded paths and every other input of the judgement come from that `main` tree (`FACTORY_PRODUCT_DIR` is the checkout, and `FACTORY_HOME` an empty folder, so no installation's override applies), never from the pull request's head.
    It never checks out, builds or runs the pull request's code; a fork's head is read through the API only, and since a fork's approval never carries, its objects are never fetched.
    It outputs the head it judged, the `main` commit whose code judged, a conclusion (`success` or `failure`) and a bounded summary.
-2. `publish` needs `judge`, runs in the `review-gates` environment, and its token reads contents only.
+2. `publish` needs `judge`, runs in the `review-gates` environment, and its token reads contents and pull requests only.
    It runs no repository code but one dependency-free script, from a sparse checkout of `main`'s tip with `persist-credentials: false`.
    It validates the outputs (a 40-hex head and commit, a known conclusion, bounded text, the run attempt), reads `main`'s tip again, and refuses to publish when the commit that judged is not that tip.
+   It reads the pull request again too (its token reads contents and pull requests), and refuses unless it is still open into `main` at the judged head, so no check lands on a head the pull request has left.
    It also refuses an answer judged in another attempt of the run: a re-run of `publish` alone keeps `judge`'s outputs from the earlier attempt, so without that it would publish an old judgement of pull-request state that has changed since.
    It then mints the installation token from the key with Node's own crypto (no third-party action holds the key) and creates the check run `Review gates` on the judged head.
 
@@ -166,3 +173,8 @@ Batching and parallel checks sized to CI capacity stay as they are: the conditio
 2. The merge job asks the publisher again for a refused head whose check still passed: "The publisher".
 3. The guard skips a ruleset whose `exclude` holds anything but plain refs of other branches (a name of the base, or an fnmatch pattern that may match it), so an excluded `main` is not counted as guarded.
 4. A refused head whose CI does not pass is not asked again, since the job reads CI before the gates; the landing doc lists it with the residuals.
+
+## Changes after landing
+
+1. Every `pull_request_target` run failed at startup, since GitHub blocks that event in a public repository by default: the workflow follows `Public text` with `workflow_run` instead, finds the pull request by the run's head commit and head repository, and judges only while that commit is still its head (lead's ruling on issue 5): "Facts the design stands on", "The publisher".
+2. `publish` refuses a pull request that is closed, has a new head or a new base since the judging read: "The publisher".
