@@ -120,7 +120,7 @@ describe('installation-settings.json lists remote hosts', () => {
       'two words',
       'host\nnext',
       'user@host:22',
-      'ssh://host',
+      'ssh://build-1.example',
       '',
     ])
       expect(one({ ssh })).toBe(
