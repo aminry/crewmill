@@ -100,6 +100,21 @@ describe('Depends on lines', () => {
       issue_dependencies: [],
       depends_on_unread: null,
     });
+    // A plan task's dependencies are its plan's: its body's lines are not
+    // read, and an unread one is not told to the lead either.
+    const plan = issueFacts({
+      number: 41,
+      title: '2a-E1-01 Build cart totals',
+      labels: ['type:task', 'role:backend', 'wave:2a'].map((name) => ({
+        name,
+      })),
+      body: '| Depends on | 0-INF-03 |\nDepends on: issue 12\n- Depends on: #13\n',
+    }).fields;
+    expect(plan.plan_id).toBe('2a-E1-01');
+    expect(plan).toMatchObject({
+      issue_dependencies: [],
+      depends_on_unread: null,
+    });
     // At most three lines are kept.
     expect(
       facts(
