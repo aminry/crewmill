@@ -1868,6 +1868,7 @@ test('loads a label check request with its required checks', () => {
       checks: ['Heavy suite'],
       alsoRequired: ['Draft checks'],
       graceSeconds: 60,
+      sourcePaths: [{ source: '^(?:apps|packages)/.+\\.tsx?$', flags: '' }],
     },
   };
   const checkout = projectFixture(
@@ -1896,6 +1897,21 @@ test.each([
     'kind',
   ],
   ['no checks', { kind: 'label', label: 'x', checks: [] }, 'checks'],
+  [
+    'source paths that are not a regular expression',
+    {
+      kind: 'label',
+      label: 'x',
+      checks: ['Heavy suite'],
+      sourcePaths: [{ source: '(', flags: '' }],
+    },
+    'sourcePaths',
+  ],
+  [
+    'an empty list of source paths',
+    { kind: 'label', label: 'x', checks: ['Heavy suite'], sourcePaths: [] },
+    'sourcePaths',
+  ],
 ])('rejects a check request with %s', (_, request, message) => {
   const config = parse(defaultProjectYaml()) as ProjectFile;
   (config as { checks?: unknown }).checks = { request };

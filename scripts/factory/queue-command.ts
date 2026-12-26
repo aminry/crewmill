@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { baseChangedAfterEvidence } from './base-change.ts';
+import { observeLandings, recheckHold } from './base-recheck.ts';
 import { batchRollups, rateProblem } from './collectors/github.ts';
 import { closesPartial, closesPartialReason } from './closing-keywords.ts';
 import { withLock } from './lock.ts';
@@ -8,7 +9,16 @@ import { ensureRoot, type Paths } from './log.ts';
 import { landingOwner } from './mergify-landed.ts';
 import { productQueueEngine } from './merge-queue/index.ts';
 import type { QueueNotify } from './mergify-notice.ts';
-import { isLandingBase, ownerOf, PRODUCT } from './project.ts';
+import { preQueueChecks } from './pr-check-notices.ts';
+import { PRODUCT_DIR } from './project-bootstrap.ts';
+import type { CheckRequestSettings } from './project-types.ts';
+import {
+  CHECK_REQUEST,
+  isLandingBase,
+  ownerOf,
+  PRODUCT,
+  PRODUCT_CONFIG_COMMIT,
+} from './project.ts';
 import {
   gateRunLinks,
   isQueueGateFaultReason,
@@ -351,6 +361,12 @@ export function queueCommand(
     err: (line: string) => void;
     /** The project's queue gate; absent for a project without one. */
     gate?: QueueGate;
+    /** The project's requested checks; `CHECK_REQUEST` when absent. */
+    checkRequest?: CheckRequestSettings | null;
+    /** The trusted product checkout and its base commit, for the re-check. */
+    checkout?: string;
+    base?: string;
+    now?: Date;
   },
 ): number {
   const [raw, flag, reason] = args;
@@ -398,6 +414,52 @@ export function queueCommand(
     if (moved) {
       deps.err(`#${number} is not queued: ${moved}.`);
       return 1;
+    }
+    // A landing that moved source files since its checks passed on this
+    // head sends it back to them (base-recheck.ts), as the automatic pass does.
+    const settings =
+      deps.checkRequest === undefined ? CHECK_REQUEST : deps.checkRequest;
+    if (settings?.sourcePaths?.length) {
+      observeLandings({
+        root: deps.paths.root,
+        checkout: deps.checkout ?? PRODUCT_DIR,
+        base: deps.base ?? PRODUCT_CONFIG_COMMIT,
+        settings,
+        out: deps.out,
+      });
+      const branch = pull.head?.ref ?? '';
+      const held = recheckHold(
+        {
+          root: deps.paths.root,
+          run: deps.run,
+          settings,
+          now: deps.now ?? new Date(),
+          write: true,
+          out: deps.out,
+        },
+        {
+          number,
+          head,
+          branch,
+          base: pull.base?.ref ?? '',
+          labels: pull.labels,
+        },
+        preQueueChecks(
+          deps.run,
+          { number, headRefOid: head, headRefName: branch },
+          false,
+        ),
+      );
+      if (held) {
+        deps.err(
+          `#${number} at ${head} is not queued: ${held}. ${
+            command === 'queue'
+              ? 'The factory queues it once they pass.'
+              : 'Run requeue again once they pass.'
+          }`,
+        );
+        return 1;
+      }
     }
     if (deps.gate) {
       let gate;

@@ -21,6 +21,7 @@ flowchart LR
 
 A project lands its pull requests through a merge queue (Mergify).
 The factory asks for the first queue entry when the project's review-gates check and pre-queue checks pass on the exact head, tracks the queue command, reports dequeues and red queue drafts to the owning builder, and starts a reviewed revert when a landing turns the base branch red and its builder has not fixed it.
+A project whose pre-queue checks run on request can list its source files, so that after a landing that deletes or renames one the factory asks those checks again on each approved head they last passed on before it, and queues the head only once they pass on the new base ([Requested checks](../guides/project-file.md#check-again-after-a-landing-moves-source-files)).
 
 ## The queue gate
 
