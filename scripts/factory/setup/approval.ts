@@ -7,6 +7,9 @@
 // state keeps the record with its time and when it was used. Every session runs with the owner's login, so this
 // guard is the recorded yes, not a permission: an owner who wants a hard guard
 // runs approval steps from their own shell, which needs no record.
+// The owner can also say yes with a passkey on the dashboard's setup page
+// (`--owner-passkey`, passkey-approval.ts): that record carries the signed
+// assertion in place of words, so it proves itself whoever started the run.
 import { createHash } from 'node:crypto';
 import type { Change, SetupStep } from './step.ts';
 
@@ -51,14 +54,64 @@ export interface OwnerApproval {
   step: string;
   /** The digest of the exact plan the owner was shown (`planDigest`). */
   digest: string;
-  /** The owner's words, as the lead quotes them. */
-  words: string;
-  /** When the lead recorded the yes, as an ISO time. */
+  /** The owner's words, as the lead quotes them; absent for a passkey yes. */
+  words?: string;
+  /** The owner's passkey yes from the dashboard; absent for words. */
+  passkey?: ApprovalPasskey;
+  /** When the yes was recorded, as an ISO time. */
   at: string;
-  /** The lead session that recorded it. */
+  /** The lead session that recorded it, or `owner:<device>` for a passkey yes. */
   by: string;
   /** When the approved changes were made (or tried, when apply stopped). */
   appliedAt?: string;
+}
+
+/**
+ * A passkey yes as the setup state keeps it: the device and key that signed,
+ * the challenge's public parameters and the WebAuthn assertion, enough to
+ * verify it again against the owner keys.
+ */
+export interface ApprovalPasskey {
+  device: string;
+  /** The key's SHA-256 fingerprint, as owner-keys.json lists it. */
+  fingerprint: string;
+  /** The project's lowercase `owner/repo` the challenge signed. */
+  repository: string;
+  origin: string;
+  nonce: string;
+  expires_at: string;
+  credential_id: string;
+  authenticator_data: string;
+  client_data_json: string;
+  signature: string;
+}
+
+const PASSKEY_FIELDS: Record<keyof ApprovalPasskey, RegExp> = {
+  device: /^[a-z0-9][a-z0-9-]{0,31}$/,
+  fingerprint: /^[0-9a-f]{64}$/,
+  repository: /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/,
+  origin: /^https:\/\/[^\s/]+$/,
+  nonce: /^[A-Za-z0-9_-]{1,128}$/,
+  expires_at: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/,
+  credential_id: /^[A-Za-z0-9_-]{1,256}$/,
+  authenticator_data: /^[A-Za-z0-9_-]{1,512}$/,
+  client_data_json: /^[A-Za-z0-9_-]{1,512}$/,
+  signature: /^[A-Za-z0-9_-]{1,256}$/,
+};
+
+/** Whether a value read from the setup state is a passkey yes's record. */
+export function isApprovalPasskey(value: unknown): value is ApprovalPasskey {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const fields = Object.keys(PASSKEY_FIELDS) as (keyof ApprovalPasskey)[];
+  return (
+    Object.keys(record).length === fields.length &&
+    fields.every(
+      (field) =>
+        typeof record[field] === 'string' &&
+        PASSKEY_FIELDS[field].test(record[field]),
+    )
+  );
 }
 
 /** An approval given on the command line, before it is recorded. */
@@ -108,15 +161,30 @@ export function ownerWordsRefusal(words: string): string | undefined {
 export function isOwnerApproval(value: unknown): value is OwnerApproval {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  const known = new Set(['step', 'digest', 'words', 'at', 'by', 'appliedAt']);
+  const known = new Set([
+    'step',
+    'digest',
+    'words',
+    'passkey',
+    'at',
+    'by',
+    'appliedAt',
+  ]);
+  // Words from the lead, or the owner's passkey: one of them, never both.
+  const words =
+    typeof record.words === 'string' &&
+    ownerWordsRefusal(record.words) === undefined;
+  const passkey =
+    isApprovalPasskey(record.passkey) &&
+    record.by === `owner:${record.passkey.device}`;
   return (
     Object.keys(record).every((key) => known.has(key)) &&
     typeof record.step === 'string' &&
     STEP_ID.test(record.step) &&
     typeof record.digest === 'string' &&
     DIGEST.test(record.digest) &&
-    typeof record.words === 'string' &&
-    ownerWordsRefusal(record.words) === undefined &&
+    (record.words === undefined) !== (record.passkey === undefined) &&
+    (words || passkey) &&
     isTime(record.at) &&
     typeof record.by === 'string' &&
     record.by !== '' &&

@@ -9,6 +9,7 @@ import type { Runner } from '../runner.ts';
 import {
   approvalReason,
   planDigest,
+  type ApprovalPasskey,
   type GivenApproval,
   type OwnerApproval,
   type SetupCaller,
@@ -21,6 +22,8 @@ import {
   type MakeDeps,
 } from './changes.ts';
 import { realHomeGuard } from './home-guard.ts';
+import type { SetupPasskeyProof } from './passkey-approval.ts';
+import type { OwnerKey } from '../passkey.ts';
 import type { SetupState } from './state-file.ts';
 import { printable } from '../printable.ts';
 import {
@@ -64,6 +67,19 @@ export interface EngineDeps {
   caller: SetupCaller;
   /** Makes one change; tests record instead. */
   make?: (change: Change, deps: MakeDeps) => Promise<void>;
+  /**
+   * The owner keys on factory origin/main and the dashboard origin they sign
+   * on, read only to check a passkey yes (`--owner-passkey`); throws why they
+   * cannot be read.
+   */
+  ownerPasskeys?: () => Promise<OwnerPasskeys>;
+}
+
+/** What a passkey yes is checked against. */
+export interface OwnerPasskeys {
+  keys: readonly OwnerKey[];
+  /** The dashboard's configured tailnet HTTPS origin. */
+  origin: string;
 }
 
 export interface SetupOptions {
@@ -81,7 +97,19 @@ export interface SetupOptions {
   approvals?: readonly GivenApproval[];
   /** The owner's words for those approvals (`--owner-words`). */
   ownerWords?: string;
+  /**
+   * The owner's passkey yes to the one `--approve` step's plan, from the
+   * dashboard (`--owner-passkey`), in place of words; the run checks it and
+   * records it whoever started the run.
+   */
+  ownerPasskey?: SetupPasskeyProof;
 }
+
+/**
+ * The exit status of a run refused because the plan is no longer the one the
+ * owner said yes to: show the owner the new preview.
+ */
+export const STALE_PLAN = 3;
 
 /** A run that stops: its message is printed and it exits with `code`. */
 export class SetupStop extends Error {
@@ -492,6 +520,7 @@ function planJson(
     })),
     changes,
     previews: changes?.map((change) => previewChange(change, userHome)) ?? null,
+    digest: changes?.length ? planDigest(changes) : null,
     approval,
   };
 }
@@ -528,7 +557,7 @@ function authorizeApproval(
   if (offered.digest !== digest)
     throw new SetupStop(
       `setup: step ${step.id} now plans ${digest}, not the ${offered.digest} the owner approved: show the owner the preview above and record their yes to it`,
-      2,
+      STALE_PLAN,
     );
   const record: OwnerApproval = {
     step: step.id,
@@ -550,6 +579,27 @@ function checkGivenApprovals(
   steps: readonly SetupStep[],
 ) {
   const given = options.approvals ?? [];
+  if (options.ownerPasskey) {
+    // The passkey is the owner's own yes, so any caller may carry it; it
+    // signs one step's plan, which is the one step this run runs.
+    if (options.ownerWords !== undefined)
+      throw new SetupStop(
+        'setup: --owner-passkey and --owner-words are two answers to one question: give one',
+        2,
+      );
+    const step = given.length === 1 ? given[0]!.step : undefined;
+    if (!step || steps.length !== 1 || steps[0]!.id !== step)
+      throw new SetupStop(
+        'setup: --owner-passkey approves one step: give one --approve <step>=<digest> and --only <step>',
+        2,
+      );
+    if (typeof options.answers.repo !== 'string')
+      throw new SetupStop(
+        'setup: --owner-passkey needs the project it signed: give its owner/repo',
+        2,
+      );
+    return;
+  }
   if (!given.length) return;
   if (deps.caller.kind === 'owner')
     throw new SetupStop(
@@ -569,6 +619,97 @@ function checkGivenApprovals(
         `setup: --approve names ${approval.step}, which this run does not run; the steps are ${steps.map((step) => step.id).join(', ')}`,
         2,
       );
+}
+
+/** A passkey yes the run checked: the step and plan it signed, and its record. */
+interface CheckedPasskey {
+  step: string;
+  digest: string;
+  record: ApprovalPasskey;
+}
+
+/**
+ * Checks the owner's passkey yes before any step runs: made on the
+ * dashboard's origin with a key registered on factory origin/main, over this
+ * project, step and digest, not expired, and not used before. Whether the
+ * digest is still the step's plan is checked when the step plans.
+ */
+async function checkOwnerPasskey(
+  deps: EngineDeps,
+  options: SetupOptions,
+  state: SetupState,
+): Promise<CheckedPasskey> {
+  const proof = options.ownerPasskey!;
+  const { step, digest } = options.approvals![0]!;
+  const repository = String(options.answers.repo);
+  if (state.approvals.some((one) => one.passkey?.nonce === proof.nonce))
+    throw new SetupStop(
+      'setup: this passkey yes was used already: ask the owner on the setup page again',
+      2,
+    );
+  if (!deps.ownerPasskeys)
+    throw new SetupStop('setup: this run cannot read the owner passkeys', 1);
+  let owner: OwnerPasskeys;
+  try {
+    owner = await deps.ownerPasskeys();
+  } catch (error) {
+    throw new SetupStop(
+      `setup: the owner passkey cannot be checked: ${(error as Error).message}`,
+      1,
+    );
+  }
+  const { approvalPasskey, checkSetupPasskey } =
+    await import('./passkey-approval.ts');
+  const checked = checkSetupPasskey({
+    proof,
+    repository,
+    step,
+    digest,
+    keys: owner.keys,
+    origin: owner.origin,
+    now: deps.io.now(),
+  });
+  if (!checked.ok)
+    throw new SetupStop(
+      `setup: the owner passkey is refused: ${checked.reason}`,
+      2,
+    );
+  return {
+    step,
+    digest,
+    record: approvalPasskey(proof, checked.key, repository),
+  };
+}
+
+/**
+ * Holds the passkey's step to the plan the owner signed and records the yes
+ * in the setup state before any change is made; undefined for another step.
+ */
+function recordPasskeyApproval(
+  deps: EngineDeps,
+  state: SetupState,
+  step: SetupStep,
+  changes: readonly Change[],
+  passkey: CheckedPasskey,
+  answering: Answering,
+): OwnerApproval | undefined {
+  if (step.id !== passkey.step) return undefined;
+  const digest = changes.length ? planDigest(changes) : null;
+  if (digest !== passkey.digest)
+    throw new SetupStop(
+      `setup: step ${step.id} now plans ${digest ?? 'no changes'}, not the ${passkey.digest} the owner approved: reload the setup page and approve the new preview`,
+      STALE_PLAN,
+    );
+  const record: OwnerApproval = {
+    step: step.id,
+    digest,
+    passkey: passkey.record,
+    at: deps.io.now().toISOString(),
+    by: `owner:${passkey.record.device}`,
+  };
+  state.approvals.push(record);
+  answering.save();
+  return record;
 }
 
 /**
@@ -722,6 +863,9 @@ async function setupRun(
   const steps = selectSteps(deps.steps, options.only);
   checkGivenApprovals(deps, options, steps);
   const state = loadSetupState(deps.home);
+  const passkey = options.ownerPasskey
+    ? await checkOwnerPasskey(deps, options, state)
+    : undefined;
   const changesNothing = options.dryRun || options.planJson;
   const guard = await realHomeGuard(deps.env);
   const answering: Answering = new Answering(deps, options, state, () => {
@@ -784,6 +928,10 @@ async function setupRun(
       io.out(line);
     for (const line of indent(approvalLines(step.id, approval))) io.out(line);
     if (options.dryRun) continue;
+    const signed = passkey
+      ? recordPasskeyApproval(deps, state, step, changes, passkey, answering)
+      : undefined;
+    if (signed) usedApprovals.add(step.id);
     if (changes.length > 0) {
       if (!options.yes) {
         if (
@@ -805,17 +953,19 @@ async function setupRun(
         if (!(await io.confirm(`Make these ${changes.length} changes?`)))
           throw new SetupStop(`setup: stopped before ${step.id}'s changes`, 1);
       }
-      const approved = approval
-        ? authorizeApproval(
-            deps,
-            options,
-            state,
-            step,
-            approval,
-            usedApprovals,
-            answering.save,
-          )
-        : undefined;
+      const approved =
+        signed ??
+        (approval
+          ? authorizeApproval(
+              deps,
+              options,
+              state,
+              step,
+              approval,
+              usedApprovals,
+              answering.save,
+            )
+          : undefined);
       try {
         await applyPlanned(deps, step, changes, publicAnswers(answering));
       } finally {
