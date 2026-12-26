@@ -715,8 +715,8 @@ function commandFailed(args: string[], result: RunResult): RuntimeError {
   const request = args.slice(0, 2).join(' ');
   const shown = request.length > 120 ? `${request.slice(0, 117)}...` : request;
   // A `--json` command's error is a JSON object over several lines.
-  const firstLine =
-    paseoError(result)?.message ?? result.stderr.trim().split('\n')[0] ?? '';
+  const error = paseoError(result);
+  const firstLine = error?.message ?? result.stderr.trim().split('\n')[0] ?? '';
   return new RuntimeError(
     `paseo ${shown} ${result.signal ? `was stopped by ${result.signal}` : 'failed'}: ${firstLine}`.slice(
       0,
@@ -728,9 +728,15 @@ function commandFailed(args: string[], result: RunResult): RuntimeError {
       stderr: result.stderr,
       ...(result.signal ? { signal: result.signal } : {}),
       reason: 'command-failed',
+      ...(error && DAEMON_DOWN.has(error.code)
+        ? { daemonDown: { runtime: 'paseo', code: error.code } }
+        : {}),
     },
   );
 }
+
+/** The codes of a `--json` command that no daemon answered (paseo 0.22.4). */
+const DAEMON_DOWN = new Set(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE']);
 
 /** A write's answer: nothing, or the RuntimeError of a command that failed or was stopped. */
 function ran(args: string[], result: RunResult): void {

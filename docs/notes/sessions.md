@@ -20,6 +20,12 @@ After a restart or power loss, compare Paseo's listing with the roster and check
 The task runner replaces unloaded builders when it observes new work, and the standing-seat recycle path follows the handover.
 A daemon restart once left approved PRs waiting while their closed builders were absent from the idle report.
 
+## Let a job skip a tick while the daemon is down
+
+A new scheduled job command that reads the runtime is a `job` command (`command-registry.ts`), and a read it would otherwise turn into a refusal rethrows a `runtimeDaemonDown` error.
+Its tick then ends with one `DOUBT:` line and exit 0 while the daemon is down, and the watch's `runtime-down` line tells the lead once it stays down 15 minutes.
+After a host restart, before the Paseo daemon was back, the review and cost jobs exited 1 with a stack trace and the watch raised a job-failing incident for each, for a daemon that came back minutes later.
+
 ## Hand over at a safe point
 
 Use `RECYCLE-OK <item> <YYYY-MM-DDTHH:MMZ>` as the first line, with one item token and the timestamp from `date -u +%Y-%m-%dT%H:%MZ`.

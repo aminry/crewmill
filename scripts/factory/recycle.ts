@@ -132,8 +132,10 @@ export { projectCapsOf, type ProjectCaps };
 import { installationUsage, roomRefusal, startLimits } from './start-room.ts';
 import { lostReviewNotice } from './verdict.ts';
 import {
+  daemonDownLine,
   PREVIEW_WORKSPACE,
   RuntimeError,
+  runtimeDaemonDown,
   runtimeFor,
   WORKSPACE_ID,
   type AgentRuntime,
@@ -1823,13 +1825,18 @@ const runtimeOf = (deps: Deps) =>
  */
 const onStandalone = (deps: Deps) => runtimeOf(deps).kind === 'standalone';
 
-/** One `paseo project ls --json`, or null when the command failed or did not answer with a list. */
-function listProjects(deps: Deps): { projectId?: unknown }[] | null {
+/**
+ * One `paseo project ls --json`, or the line that ends the tick when the
+ * command failed or did not answer with a list.
+ */
+function listProjects(deps: Deps): { projectId?: unknown }[] | string {
   const runtime = runtimeOf(deps);
   try {
     return runtime.projects();
-  } catch {
-    return null;
+  } catch (error) {
+    return runtimeDaemonDown(error)
+      ? daemonDownLine(error.daemonDown)
+      : 'DOUBT: the Paseo project list could not be read: nothing is done this tick';
   }
 }
 
@@ -7094,15 +7101,13 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
   // no Paseo project to find.
   if (!onStandalone(deps)) {
     let projectId = projectIdOf(deps);
-    let projects: { projectId?: unknown }[] | null = null;
+    let projects: { projectId?: unknown }[] | string | null = null;
     // A project file and installation that leave the ID out take the one Paseo
     // project whose folder is the checkout (local-settings.ts) for this tick.
     if (!projectId.trim()) {
       projects = listProjects(deps);
-      if (!projects) {
-        deps.out(
-          'DOUBT: the Paseo project list could not be read: nothing is done this tick',
-        );
+      if (typeof projects === 'string') {
+        deps.out(projects);
         return 'refused';
       }
       projectId = paseoProjectIdAt(projects, deps.checkout);
@@ -7121,10 +7126,8 @@ function recyclePass(deps: Deps, state: FactoryState): Result {
       return 'refused';
     }
     projects ??= listProjects(deps);
-    if (!projects) {
-      deps.out(
-        'DOUBT: the Paseo project list could not be read: nothing is done this tick',
-      );
+    if (typeof projects === 'string') {
+      deps.out(projects);
       return 'refused';
     }
     if (

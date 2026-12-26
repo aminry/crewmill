@@ -36,7 +36,11 @@ import { TASK_PROJECT } from './project.ts';
 import type { Roster } from './product.ts';
 import { agentRecord } from './context.ts';
 import { sharedRoot, type Paths } from './log.ts';
-import { runtimeFor, type AgentRuntime } from './runtime/index.ts';
+import {
+  runtimeDaemonDown,
+  runtimeFor,
+  type AgentRuntime,
+} from './runtime/index.ts';
 import type { Runner } from './runner.ts';
 import { rootFault } from './scratch.ts';
 import { HANDOVER_DIR, readSeatState } from './seat-state.ts';
@@ -236,7 +240,9 @@ function gather(deps: SweepDeps): Evidence | string {
   let agents: { id: string; status: string; cwd?: string }[];
   try {
     agents = runtime.list({ global: true });
-  } catch {
+  } catch (error) {
+    // A daemon that is not running skips the tick (factory-main.ts).
+    if (runtimeDaemonDown(error)) throw error;
     return 'the session list could not be read';
   }
   // An empty list is a wrong answer here: this job runs among live sessions.

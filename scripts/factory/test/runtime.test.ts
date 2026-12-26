@@ -33,6 +33,7 @@ import {
   createPaseoRuntime,
   createRuntime,
   createStandaloneRuntime,
+  daemonDownLine,
   DEFAULT_RUNTIME,
   INSTALLATION_SETTINGS_FILE,
   InstallationSettingsError,
@@ -49,6 +50,7 @@ import {
   paseoWorkspaceListArgs,
   readInstallationSettings,
   RuntimeError,
+  runtimeDaemonDown,
   runtimeFor,
   sessionNotFound,
   writeInstallationSettings,
@@ -501,6 +503,46 @@ describe('Paseo argument lists match today’s CLI calls', () => {
         paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon at home'),
       ).list(),
     ).toThrow('paseo ls --json failed: Cannot connect to daemon at home');
+  });
+
+  test('createPaseoRuntime marks a command no daemon answered, and no other failure', () => {
+    const thrown = (result: RunResult) => {
+      try {
+        createPaseoRuntime(() => result).list();
+      } catch (error) {
+        return error;
+      }
+      return expect.unreachable();
+    };
+    for (const code of ['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE']) {
+      const error = thrown(
+        paseoError(code, 'Cannot connect to daemon at home'),
+      );
+      // Still a failed read to every caller that only knows those.
+      expect(error).toMatchObject({
+        reason: 'command-failed',
+        daemonDown: { runtime: 'paseo', code },
+      });
+      expect(runtimeDaemonDown(error)).toBe(true);
+      expect(daemonDownLine({ runtime: 'paseo', code })).toBe(
+        `DOUBT: the paseo daemon is not running (${code}): nothing is done this tick`,
+      );
+    }
+    for (const result of [
+      paseoError('AGENT_NOT_FOUND', `Agent not found: ${SESSION_ID}`),
+      paseoError('INTERNAL', 'the listing failed'),
+      { code: 1, stdout: '', stderr: 'Cannot connect to daemon' },
+      {
+        ...paseoError('DAEMON_NOT_RUNNING', 'Cannot connect to daemon'),
+        signal: 'SIGTERM',
+      },
+    ]) {
+      const error = thrown(result);
+      expect(error).toBeInstanceOf(RuntimeError);
+      expect((error as RuntimeError).daemonDown).toBeUndefined();
+      expect(runtimeDaemonDown(error)).toBe(false);
+    }
+    expect(runtimeDaemonDown(new Error('DAEMON_NOT_RUNNING'))).toBe(false);
   });
 
   test('createPaseoRuntime reports structured errors and stubs the D2 write methods it does not run yet', () => {

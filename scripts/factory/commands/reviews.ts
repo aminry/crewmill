@@ -3,6 +3,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['reviews'],
+  job: true,
   usage: [
     "crewmill reviews                  the review job's pass: start queued reviews in free slots (recycle/reviews-tick.sh; FACTORY_RECYCLE=on)",
   ],
