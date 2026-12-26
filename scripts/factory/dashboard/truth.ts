@@ -40,7 +40,8 @@ import {
   updateTruthReport,
   type Run,
   retryLists,
-  ListUnavailable,
+  listFailureExit,
+  truthList,
 } from './src/truth.ts';
 
 const exec = promisify(execFile);
@@ -82,7 +83,10 @@ const run: Run = retryLists(
       await exec(command, args, {
         cwd: repo,
         maxBuffer: 16 * 1024 * 1024,
-        timeout: command === 'gh' ? 14000 : undefined,
+        timeout:
+          truthList(command, args) || (command === 'gh' && args[0] === 'api')
+            ? 14000
+            : undefined,
       })
     ).stdout,
 );
@@ -120,6 +124,7 @@ const collectFresh = async () =>
     { timeoutMs: 30_000 },
   );
 
+const path = join(config.dataDir, 'truth-latest.json');
 const result = await checkWithRecheck({
   readState,
   gather,
@@ -130,9 +135,7 @@ const result = await checkWithRecheck({
     );
   },
 }).catch((error) => {
-  if (!(error instanceof ListUnavailable)) throw error;
-  console.error(error.message);
-  process.exit(0);
+  process.exit(listFailureExit(error, path));
 });
 
 if (!result) {
@@ -140,7 +143,6 @@ if (!result) {
   process.exit(2);
 }
 
-const path = join(config.dataDir, 'truth-latest.json');
 const { report, written } = updateTruthReport(path, result);
 if (!written) {
   console.log(`truth: retained a newer report (${path})`);

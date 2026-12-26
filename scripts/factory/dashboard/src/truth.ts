@@ -855,38 +855,68 @@ export function updateTruthReport(
 
 export class ListUnavailable extends Error {}
 
+export function pullList(command: string, args: string[]) {
+  return (
+    command === 'gh' &&
+    args[0] === 'api' &&
+    args[1]?.startsWith(`repos/${REPO}/pulls?`)
+  );
+}
+
+export function truthList(command: string, args: string[]) {
+  return (
+    pullList(command, args) ||
+    (command === 'gh' && args[0] === 'run' && args[1] === 'list')
+  );
+}
+
 export function retryLists(
   run: Run,
   pause = (ms: number) =>
     new Promise<void>((resolve) => setTimeout(resolve, ms)),
 ): Run {
-  let answered = false;
+  let verified: Promise<string> | undefined;
   return async (command, args) => {
-    const list =
-      command === 'gh' &&
-      ((args[0] === 'api' && args[1]?.startsWith(`repos/${REPO}/pulls?`)) ||
-        (args[0] === 'run' && args[1] === 'list'));
-    if (!list) return run(command, args);
+    if (!truthList(command, args)) return run(command, args);
     for (let attempt = 0; ; attempt++) {
       try {
         const output = await run(command, args);
-        answered = true;
+        if (pullList(command, args)) verified = Promise.resolve(output);
         return output;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const transient =
-          /HTTP 5\d\d|timeout|timed out|ETIMEDOUT|secondary rate limit/i.test(
-            message,
-          ) ||
-          (answered && /HTTP 404/i.test(message)) ||
-          (error as { killed?: boolean })?.killed;
-        if (!transient) throw error;
+        const child = error as { code?: string; killed?: boolean };
+        if (child?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw error;
+        const answer = child?.killed
+          ? 'timed out after 14s'
+          : (errorText(error).trim().split(/\r?\n/).at(-1) ?? '');
+        if (/HTTP 404/i.test(answer)) {
+          if (!pullList(command, args)) throw error;
+          verified ??= run('gh', ['api', `repos/${REPO}`]);
+          await verified;
+        } else if (
+          !/HTTP 5\d\d|timeout|timed out|ETIMEDOUT|context deadline exceeded|secondary rate limit/i.test(
+            answer,
+          )
+        )
+          throw error;
         if (attempt === 2)
-          throw new ListUnavailable(
-            `truth: gh ${args.join(' ')}: ${message.trim().split(/\r?\n/).at(-1)}`,
-          );
+          throw new ListUnavailable(`truth: gh ${args.join(' ')}: ${answer}`);
         await pause(5000 * (attempt + 1));
       }
     }
   };
+}
+
+export function listFailureExit(
+  error: unknown,
+  path: string,
+  now = Date.now(),
+) {
+  if (!(error instanceof ListUnavailable)) throw error;
+  console.error(error.message);
+  const prior = readTruthReport(path);
+  return prior &&
+    now - Date.parse(prior.deferredSince ?? prior.at) < DEFERRAL_LIMIT_MS
+    ? 0
+    : 1;
 }
