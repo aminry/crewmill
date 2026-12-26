@@ -12,7 +12,11 @@ export function routingFacts(
   end: number,
 ) {
   const task = issue ? state.subjects['issue:' + issue]?.fields : undefined;
-  const pulls = new Set<string>();
+  // Collector observations are deltas. Replay context even before the session.
+  const pulls = new Map<
+    string,
+    { owner?: unknown; foreign?: unknown; sha?: string; linked: boolean }
+  >();
   const heads = {
     g5: new Set<string>(),
     g6: new Set<string>(),
@@ -36,36 +40,66 @@ export function routingFacts(
     const time = Date.parse(event.ts);
     if (!(time <= end)) continue;
     const f = event.fields ?? {};
+    const pull = pulls.get(event.subject) ?? { linked: false };
+    pulls.set(event.subject, pull);
+    if ('owner' in f) pull.owner = f.owner;
+    if ('foreign_head' in f) pull.foreign = f.foreign_head;
+    if (typeof event.sha === 'string') pull.sha = event.sha;
+    if ('closes' in f || 'fixedIssues' in f)
+      pull.linked =
+        !!issue &&
+        [f.closes, f.fixedIssues].some(
+          (refs) => Array.isArray(refs) && refs.includes(Number(issue)),
+        );
     if (
-      issue &&
-      [f.closes, f.fixedIssues].some(
-        (refs) => Array.isArray(refs) && refs.includes(Number(issue)),
-      ) &&
-      !f.owner &&
-      time >= start
+      !(time >= start) ||
+      pull.foreign ||
+      (pull.owner == null
+        ? !pull.linked
+        : typeof pull.owner !== 'string' ||
+          pull.owner.length < 8 ||
+          !id.startsWith(pull.owner))
     )
-      pulls.add(event.subject);
-    if (typeof f.owner === 'string') {
-      if (f.owner.length >= 8 && id.startsWith(f.owner))
-        pulls.add(event.subject);
-      else pulls.delete(event.subject);
-    }
-    if (time < start || !pulls.has(event.subject)) continue;
+      continue;
+    if (Array.isArray(f.headReviews))
+      for (const review of f.headReviews) {
+        if (
+          (review?.word === 'CHANGES' || review?.word === 'APPROVE') &&
+          review.head === pull.sha &&
+          (review.reviewer === 'G5' || review.reviewer === 'G6')
+        ) {
+          const gate = review.reviewer === 'G5' ? 'g5' : 'g6';
+          heads[gate].add(event.subject + '/' + review.head);
+        }
+      }
     for (const gate of ['g5', 'g6'] as const) {
       const head = f[gate + 'Head'];
       if (typeof head === 'string' && head)
         heads[gate].add(event.subject + '/' + head);
     }
-    if (f.ci === 'failure' && event.sha)
-      heads.ci.add(event.subject + '/' + event.sha);
+    if (f.ci === 'failure' && pull.sha)
+      heads.ci.add(event.subject + '/' + pull.sha);
     if (Array.isArray(f.routingPaths))
       for (const path of f.routingPaths)
-        if (typeof path === 'string') files.add(path);
+        if (
+          typeof path === 'string' &&
+          path.length > 0 &&
+          path.length <= 120 &&
+          files.size < 100
+        )
+          files.add(path);
     if (!landedAt && (event.state === 'landed' || f.merged === true))
       landedAt =
-        f.landed_at ??
-        state.subjects[event.subject]?.fields.landed_at ??
-        event.ts;
+        [
+          f.landed_at,
+          state.subjects[event.subject]?.fields.landed_at,
+          event.ts,
+        ].find(
+          (value) =>
+            typeof value === 'string' &&
+            Date.parse(value) >= start &&
+            Date.parse(value) <= end,
+        ) ?? null;
   }
   return {
     role: String(task?.task_role ?? slot),
@@ -113,7 +147,15 @@ export function routingReport(targets: { home: string; id: string }[]) {
         issue: task.issue,
         provider: task.provider,
         model: task.model,
-        ...routing,
+        account: routing.account,
+        effort: routing.effort,
+        startedAt: routing.startedAt,
+        role: routing.role,
+        size: routing.size,
+        paths: routing.paths,
+        landedAt: routing.landedAt,
+        rounds: { g5: routing.rounds.g5, g6: routing.rounds.g6 },
+        ciFailures: routing.ciFailures,
         outcome: routing.landedAt ? 'landed' : 'abandoned',
         timeToLandMs: routing.landedAt
           ? Date.parse(routing.landedAt) - Date.parse(routing.startedAt)

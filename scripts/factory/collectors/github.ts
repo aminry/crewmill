@@ -166,6 +166,15 @@ function observedReviewFields(
   };
 }
 
+export function collectRoutingPaths(paths: Set<string>, names: string[]) {
+  for (const name of names) {
+    if (paths.size >= 100) break;
+    const part = name.split('/')[0];
+    if (part && part.length <= 120 && !textProblem('fields.routingPaths', part))
+      paths.add(part);
+  }
+}
+
 function reviewPaths(
   run: Runner,
   number: number,
@@ -197,11 +206,12 @@ function reviewPaths(
       const names = files.flatMap(({ filename, previous_filename }) =>
         previous_filename ? [filename, previous_filename] : [filename],
       );
-      for (const name of names) routingPaths.add(name.split('/')[0]!);
+      collectRoutingPaths(routingPaths, names);
       fileCount += files.length;
       if (policy.hasExplicitPolicy) {
         if (!measure && fileCount >= REVIEW_GATE_FILE_LIMIT)
           return {
+            routingPaths: [...routingPaths].sort(),
             guarded: maxGates.includes('g6'),
             gates: maxGates,
             gateFileLimit: true,
@@ -259,6 +269,7 @@ function reviewPaths(
         if (!measure && hitMax) {
           const gates = GATE_ORDER.filter((gate) => seenGates.has(gate));
           return {
+            routingPaths: [...routingPaths].sort(),
             guarded: gates.includes('g6'),
             gates,
             ...(hookFailed ? { hookFailed: true } : {}),
@@ -310,6 +321,7 @@ function reviewPaths(
   }
   if (policy.hasExplicitPolicy)
     return {
+      routingPaths: [...routingPaths].sort(),
       guarded: guarded || null,
       gates: null,
       incomplete: true,
@@ -317,6 +329,7 @@ function reviewPaths(
       ...(fileCount >= REVIEW_GATE_FILE_LIMIT ? { gateFileLimit: true } : {}),
     };
   return {
+    routingPaths: [...routingPaths].sort(),
     guarded: guarded || null,
     ...(measure ? { changes: null } : {}),
     ...(fileCount >= REVIEW_GATE_FILE_LIMIT ? { gateFileLimit: true } : {}),
@@ -491,7 +504,7 @@ interface Cache {
 const REFS_RULE = 5;
 /** Bump when `trainCiOf` changes: cached trains' checks are read again once. */
 const CI_RULE = 3;
-const REVIEW_PATHS_RULE = 3;
+const REVIEW_PATHS_RULE = 4;
 /** Answers about cancelled jobs that are kept. */
 const LIMITS_KEPT = 500;
 

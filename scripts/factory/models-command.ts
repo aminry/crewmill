@@ -189,9 +189,10 @@ export function modelsCommand(
   deps: ModelsCommandDeps = realModelsDeps(),
   routing = false,
 ): number {
+  const command = routing ? 'crewmill stats routing' : 'crewmill models';
   const parsed = parseModelsArgs(args);
   if (!parsed.ok) {
-    deps.err(`crewmill models: ${parsed.error}`);
+    deps.err(`${command}: ${parsed.error}`);
     return 2;
   }
   const { project: projectFlag, since, until, json } = parsed.value;
@@ -206,7 +207,7 @@ export function modelsCommand(
         const entry = registry.projects.find((one) => one.id === projectFlag);
         if (!entry) {
           deps.err(
-            `crewmill models: no project ${JSON.stringify(projectFlag)}; the projects are ${registry.projects.map(({ id }) => id).join(', ')}`,
+            `${command}: no project ${JSON.stringify(projectFlag)}; the projects are ${registry.projects.map(({ id }) => id).join(', ')}`,
           );
           return 2;
         }
@@ -227,7 +228,7 @@ export function modelsCommand(
     } else {
       if (projectFlag) {
         deps.err(
-          `crewmill models: ${deps.root} serves one project: there is no --project`,
+          `${command}: ${deps.root} serves one project: there is no --project`,
         );
         return 2;
       }
@@ -238,13 +239,26 @@ export function modelsCommand(
     }
   } catch (error) {
     if (error instanceof RegistryError) {
-      deps.err(`crewmill models: ${error.message}`);
+      deps.err(`${command}: ${error.message}`);
       return 2;
     }
     throw error;
   }
 
   if (routing) {
+    for (const target of targets)
+      if (!target.id) {
+        try {
+          target.id = deps.loadConfig(
+            target.checkout,
+            target.home,
+            deps.root,
+          ).project.team;
+        } catch (error) {
+          deps.err(`${command}: ${(error as Error).message}`);
+          return 2;
+        }
+      }
     deps.out(routingReport(targets));
     return 0;
   }
@@ -256,12 +270,10 @@ export function modelsCommand(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (targets.length === 1) {
-        deps.err(`crewmill models: ${message}`);
+        deps.err(`${command}: ${message}`);
         return 1;
       }
-      deps.err(
-        `crewmill models: skipping ${target.id || target.home}: ${message}`,
-      );
+      deps.err(`${command}: skipping ${target.id || target.home}: ${message}`);
       continue;
     }
     const id = target.id || config.project.team;
@@ -280,7 +292,7 @@ export function modelsCommand(
   }
 
   if (datasets.length === 0) {
-    deps.err('crewmill models: no readable project found');
+    deps.err(`${command}: no readable project found`);
     return 1;
   }
 

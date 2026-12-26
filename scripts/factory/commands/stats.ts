@@ -7,7 +7,9 @@ export default {
   async run(rest) {
     if (
       rest[0] !== 'routing' ||
-      (rest.length !== 1 && (rest.length !== 3 || rest[1] !== '--project'))
+      (rest.length !== 1 &&
+        !(rest.length === 2 && rest[1]?.startsWith('--project=')) &&
+        (rest.length !== 3 || rest[1] !== '--project'))
     ) {
       process.stderr.write('usage: crewmill stats routing [--project <id>]\n');
       return 2;
