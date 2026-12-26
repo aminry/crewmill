@@ -44,6 +44,8 @@ export default {
     const { sendToRole } = await import('../send.ts');
     const { defaultScratchRoot, ensureScratchRoot } =
       await import('../scratch.ts');
+    const { current } = await import('../state.ts');
+    const { approvedAt } = await import('../workflow-refresh.ts');
 
     const paths = await commandPaths(false);
     // Only the factory's own project runs the factory's contract checks.
@@ -71,6 +73,22 @@ export default {
     const url = origin || `https://github.com/${FACTORY.repo}.git`;
     const out = (line: string) =>
       process.stdout.write(`${new Date().toISOString()} ${line}\n`);
+    // The collector's state, read once a pass: an approved, ready pull
+    // request runs before those awaiting review. Unreadable, it approves
+    // none, which only orders the ready ones by their wait.
+    let collected: ReturnType<typeof current> | null | undefined;
+    const approved = (number: number, head: string) => {
+      if (collected === undefined)
+        try {
+          collected = current(paths);
+        } catch (error) {
+          collected = null;
+          out(
+            `contract-runs: cannot read the collector's state, so no pull request runs as approved: ${(error as Error).message}`,
+          );
+        }
+      return collected !== null && approvedAt(collected, number, head);
+    };
     const invoke = (pass: 'queue' | 'pulls') =>
       contractRuns({
         run: realRunner,
@@ -82,6 +100,7 @@ export default {
         targets: contractTargets(realRunner, FACTORY.repo),
         write,
         lane: pass,
+        approved,
         now: () => new Date(),
         out,
         buildEnv: (dir) => contractBuildEnv(dir, scratch),
