@@ -679,6 +679,10 @@ test("an approved head not queued gives the merge job's own reason where it land
       said('#4131 at aaaaaaaa: not queued, merging main would conflict'),
     ),
   ).toMatch(/#4131 .*\(merging main would conflict\)$/);
+  // A long one is clipped like the merge job's own list.
+  expect(
+    approved(said(`#4131 at aaaaaaaa: not merged, ${'x'.repeat(200)}`)),
+  ).toMatch(/\(x{117}\.\.\.\)$/);
   // A line about an earlier head, or about another repository's pull request
   // of that number, does not speak for this one.
   expect(

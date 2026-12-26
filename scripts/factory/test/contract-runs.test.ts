@@ -3430,6 +3430,12 @@ test("the merge job condition names a waiting head's place in the last order, co
   expect(contractProblem(state, sha('3'))?.problem).toBe(
     'the contract runs have not run on 33333333',
   );
+  // A malformed record ahead owes runs, and reading it throws nothing.
+  state.order = [sha('4'), sha('3')];
+  (state.heads as Record<string, unknown>)[sha('4')] = { contexts: 'x' };
+  expect(contractProblem(state, sha('3'))?.problem).toBe(
+    'the contract runs are queued on 33333333, 1 head ahead',
+  );
   (state as { order?: unknown }).order = 'x';
   expect(contractProblem(state, sha('3'))?.problem).toBe(
     'the contract runs have not run on 33333333',

@@ -1255,7 +1255,7 @@ export function mergeJobReason(
     .slice(prefix.length)
     .replace(/^not (?:merged|queued), /, '')
     .trim();
-  return reason || null;
+  return reason ? clip(reason, 120) : null;
 }
 
 /** The string entries of a record read from a state file. */

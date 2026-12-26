@@ -416,9 +416,17 @@ function headsAhead(state: ContractState, head: string): number | null {
   if (at < 0) return null;
   return order.slice(0, at).filter((other) => {
     const record = Object.hasOwn(state.heads, other)
-      ? state.heads[other]
+      ? (state.heads[other] as HeadRecord | null)
       : undefined;
-    return !record || !recordComplete(record);
+    // One the file holds malformed owes runs: it never throws here.
+    return (
+      !record ||
+      typeof record !== 'object' ||
+      !Array.isArray(record.contexts) ||
+      !record.results ||
+      typeof record.results !== 'object' ||
+      !recordComplete(record)
+    );
   }).length;
 }
 
