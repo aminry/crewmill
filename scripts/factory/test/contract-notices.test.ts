@@ -104,7 +104,7 @@ function fixture() {
 }
 
 const ownerNotice = (home: string, at = head, logName = log) =>
-  `Contract runs red for ${FACTORY.repo}#${number} at ${at}: Contract: project 2: the contract tests failed, first failing test ${test1}, log ${join(home, 'contract-runs', logName)}. The merge job does not land this head until every contract suite passes on it: read the log and fix the cause: a new head runs again, and so does a suite that failed against a project's default branch once that branch moves. https://github.com/${FACTORY.repo}/pull/${number}`;
+  `Contract runs red for ${FACTORY.repo}#${number} at ${at}: Contract: project 2: the contract tests failed, first failing test ${test1}, log ${join(home, 'contract-runs', logName)}. The merge job does not land this head until every contract suite passes on it: read the log and fix the cause; a new head runs again, and so does a suite that failed against a project's default branch once that branch moves. https://github.com/${FACTORY.repo}/pull/${number}`;
 
 describe('a failed contract run', () => {
   test('tells the owner once per head, with the suite, the first failing test and the log, and not again on the next pass', () => {

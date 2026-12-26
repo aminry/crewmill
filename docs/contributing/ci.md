@@ -167,8 +167,9 @@ Land the project's side right after the factory pull request, as above: until th
 Each result records the factory merge tree and the project commit it ran on, and the run's log names both.
 A suite that failed on a pull request or the base branch against the project's default branch runs again once that branch is at another commit than the one the run used (`projectRerun` in `scripts/factory/contract-runs.ts`).
 So a project that lands the change a factory head's contract test needed on its default branch, rather than as a paired pull request, gets that head a new run without a push to it, and its statuses follow the new run.
-It runs again at most once for each commit the branch is at, even when the run's own fetch found the branch moved once more.
-The job's output names the commit the suite failed on and the one the branch is now at, and so does the new run's log.
+It runs again at most once for each commit the branch is at, even when the run's own fetch found the branch moved once more, and at most 3 times for one head and project (`PROJECT_RERUNS`), since a head that fails for its own reasons would otherwise run again on every commit a busy project lands, each run holding the contract turn; after that the failure stands until a new head.
+A rerun of a suite the host starved gets its starved reruns again, as a new judgement.
+The job's output names the commit the suite failed on, the one the branch is now at and which rerun of the 3 it is, and the new run's log names both commits; the `Contract runs` status goes back to running at once.
 A pass reads each project's branch at most once, with `git ls-remote`, and only for such a failure; a pass that cannot read it runs nothing again.
 A suite paired with a project pull request does not run again this way, and neither does a queue draft's, since a failed draft has left the queue.
 A base branch that fails again tells the lead nothing more, since its incident goes once per commit of the factory, and a pull request's owner already heard of its head.

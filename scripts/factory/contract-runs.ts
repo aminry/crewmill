@@ -21,8 +21,8 @@
 //     timeout (rerunSlack), else it is judged on its starved run;
 //   - a suite that failed on a pull request or the base branch against the
 //     project's default branch runs again once that branch has moved, at most
-//     once per project commit (projectRerun): the project may have landed the
-//     change its contract test needed.
+//     once per project commit and PROJECT_RERUNS times (projectRerun): the
+//     project may have landed the change its contract test needed.
 //
 // It posts a commit status per project with only the context and one word
 // (running, passed, failed, not affected), never log text, the project's name
@@ -173,9 +173,12 @@ export interface HeadRecord {
    * By context: the last time a failed suite was run again because the
    * project's default branch moved (projectRerun), from the project commit it
    * failed on to the one the branch was at, so it runs again at most once per
-   * project commit.
+   * project commit, and how many times it has, at most PROJECT_RERUNS.
    */
-  projectReruns?: Record<string, { from: string; to: string; at: string }>;
+  projectReruns?: Record<
+    string,
+    { from: string; to: string; at: string; count?: number }
+  >;
   at: string;
 }
 
@@ -411,6 +414,15 @@ export function rerunSlack(
 }
 
 /**
+ * How many times one head's suite for one project runs again because the
+ * project's default branch moved (projectRerun): a head that fails for its
+ * own reasons would otherwise run again on every commit a busy project lands,
+ * each run holding the contract turn and a head slot of its pass. A project
+ * that lands the change a head needs does so in one or two commits.
+ */
+export const PROJECT_RERUNS = 3;
+
+/**
  * The commit a project's default branch is at now, as its `HEAD` names it,
  * or null when it cannot be read.
  */
@@ -429,7 +441,7 @@ export function projectBranchHead(run: Runner, url: string): string | null {
  * its default branch rather than in a paired pull request, so a suite that
  * failed against that branch runs again once the branch is at another commit
  * than the one the run recorded, and once only for each such commit
- * (`last`, the previous rerun's). A pass that cannot read the branch
+ * (`last`, the previous rerun's), PROJECT_RERUNS times at most. A pass that cannot read the branch
  * (`branchHead` gives null) runs nothing again; `branchHead` is read only for
  * a failure it could rerun.
  */
@@ -437,9 +449,10 @@ export function projectRerun(
   result: ContractResult | undefined,
   pair: string,
   branchHead: () => string | null,
-  last?: { to: string },
+  last?: { to: string; count?: number },
 ): string | null {
   if (
+    (last && (last.count ?? 1) >= PROJECT_RERUNS) ||
     result?.state !== 'failed' ||
     pair ||
     typeof result.project !== 'string' ||
@@ -1164,32 +1177,45 @@ export function contractRuns(deps: ContractRunDeps): boolean {
     // A suite that failed against the project's default branch runs again
     // once that branch has moved (projectRerun). A queue draft with a failed
     // suite has left the queue, so only pull requests and the base branch.
+    let cleared = false;
     if (pairs && item.kind !== 'queue')
       for (const target of deps.targets) {
         const { context } = target;
         const result = record.results[context];
+        const last = record.projectReruns?.[context];
         const to = projectRerun(
           result,
           pairs[context] ?? '',
           () => branchHeadOf(target),
-          record.projectReruns?.[context],
+          last,
         );
         if (!to || !result?.project) continue;
+        const count = (last?.count ?? 0) + 1;
+        const why = `it failed on the project's default branch at ${result.project.slice(0, 8)}, which is now at ${to.slice(0, 8)} (project rerun ${count} of ${PROJECT_RERUNS})`;
+        const where = `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context}`;
+        if (!writes) {
+          out(`${where} would run again, ${why}`);
+          continue;
+        }
         (record.projectReruns ??= {})[context] = {
           from: result.project,
           to,
           at: at(),
+          count,
         };
         delete record.results[context];
         // A new judgement: the starved reruns count again from none.
         delete record.starved?.[context];
         delete record.lastStarved?.[context];
-        out(
-          `contract-runs: ${item.subject} at ${item.head.slice(0, 8)}: ${context} runs again, it failed on the project's default branch at ${result.project.slice(0, 8)}, which is now at ${to.slice(0, 8)}`,
-        );
+        out(`${where} runs again, ${why}`);
         post(context, 'running');
-        save();
+        cleared = true;
       }
+    // The aggregate status follows at once, not only once the rerun ends.
+    if (cleared) {
+      settle(item, record);
+      save();
+    }
 
     if (recordComplete(record)) {
       // A status GitHub refused earlier is posted again; nothing runs again.

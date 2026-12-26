@@ -34,6 +34,7 @@ import {
   contractTick,
   PULL_HEADS_PER_PASS,
   pairRefs,
+  PROJECT_RERUNS,
   projectRerun,
   QUEUE_CHECKS_TIMEOUT_MS,
   QUEUE_NEXT_LOCK,
@@ -193,6 +194,16 @@ let world: World;
 let factoryRef = '';
 let root: string;
 let scratch: string;
+
+/** Pace samples of a host running work `slowdown` times slower than an idle core. */
+const paced = (slowdown: number): PaceSample[] =>
+  Array.from({ length: 30 }, (_, index) => ({
+    at:
+      Date.parse('2026-12-23T11:00:00Z') +
+      index * (PACE_INTERVAL_MS + slowdown * PACE_SLICE_MS),
+    wall: slowdown * PACE_SLICE_MS,
+    cpu: PACE_SLICE_MS,
+  }));
 
 const run: Runner = (command, args, options) => {
   world.calls.push({
@@ -782,14 +793,6 @@ describe('a pass', () => {
   });
 
   /** 30 samples in a row, each slice taking `slowdown` times its CPU time. */
-  const paced = (slowdown: number): PaceSample[] =>
-    Array.from({ length: 30 }, (_, index) => ({
-      at:
-        Date.parse('2026-12-23T11:00:00Z') +
-        index * (PACE_INTERVAL_MS + slowdown * PACE_SLICE_MS),
-      wall: slowdown * PACE_SLICE_MS,
-      cpu: PACE_SLICE_MS,
-    }));
   const paceOf = (slowdown: number) =>
     paceSummary(worstStretch(paced(slowdown)));
   const runLogs = () =>
@@ -2641,10 +2644,12 @@ describe("a failed suite and the project's default branch", () => {
     const { lines } = pass();
     expect(testRuns()).toHaveLength(1);
     expect(lines).toContain(
-      `contract-runs: pr:7 at aaaaaaaa: Contract: project 1 runs again, it failed on the project's default branch at dddddddd, which is now at eeeeeeee`,
+      `contract-runs: pr:7 at aaaaaaaa: Contract: project 1 runs again, it failed on the project's default branch at dddddddd, which is now at eeeeeeee (project rerun 1 of ${PROJECT_RERUNS})`,
     );
+    // The aggregate follows the cleared suite at once, not only once it ends.
     expect(statuses().map((call) => call.args.join(' '))).toEqual([
       `api -X POST repos/${REPO}/statuses/${HEAD} -f state=pending -f context=Contract: project 1 -f description=running`,
+      `api -X POST repos/${REPO}/statuses/${HEAD} -f state=pending -f context=Contract runs -f description=running`,
       `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract: project 1 -f description=passed`,
       `api -X POST repos/${REPO}/statuses/${HEAD} -f state=success -f context=Contract runs -f description=passed`,
     ]);
@@ -2718,6 +2723,82 @@ describe("a failed suite and the project's default branch", () => {
     world.calls = [];
     pass();
     expect(testRuns()).toEqual([]);
+  });
+
+  test('a suite judged on its starved runs gets its starved reruns again when it runs again for a moved branch', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.baseUnlisted = true;
+    world.testCode = 1;
+    world.pace = paced(5);
+    for (let run = 0; run <= STARVED_RERUNS; run += 1) pass();
+    expect(result(HEAD)).toMatchObject({
+      state: 'failed',
+      reason: `the contract tests failed while the host starved them, in ${STARVED_RERUNS + 1} runs`,
+    });
+    world.projectAt = MOVED;
+    world.calls = [];
+    const { lines } = pass();
+    expect(testRuns()).toHaveLength(1);
+    // Starved again: not judged, it runs again in a later pass.
+    expect(
+      lines.filter((line) =>
+        line.includes('its tests failed while the host starved them'),
+      ),
+    ).toHaveLength(1);
+    expect(result(HEAD)).toBeUndefined();
+    expect(contractProblem(readContractState(root), HEAD)).toEqual({
+      problem: 'the contract runs are still running on aaaaaaaa',
+      awaiting: true,
+    });
+  });
+
+  test('a pass without writes only says it would run a moved failure again', () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.baseUnlisted = true;
+    world.testCode = 1;
+    pass();
+    world.projectAt = MOVED;
+    world.calls = [];
+    const { lines } = pass(false);
+    expect(lines).toEqual([
+      `contract-runs: pr:7 at aaaaaaaa: Contract: project 1 would run again, it failed on the project's default branch at dddddddd, which is now at eeeeeeee (project rerun 1 of ${PROJECT_RERUNS})`,
+    ]);
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+  });
+
+  test(`runs a failed head again for a moved branch ${PROJECT_RERUNS} times at most, then leaves the failure and reads the branch no more for it`, () => {
+    switchOn();
+    world.pulls = [pull()];
+    world.baseUnlisted = true;
+    world.testCode = 1;
+    pass();
+    for (let rerun = 1; rerun <= PROJECT_RERUNS; rerun += 1) {
+      world.projectAt = sha(String(rerun));
+      world.calls = [];
+      const { lines } = pass();
+      expect(testRuns()).toHaveLength(1);
+      expect(lines.at(0)).toMatch(
+        new RegExp(`\\(project rerun ${rerun} of ${PROJECT_RERUNS}\\)$`),
+      );
+      expect(result(HEAD)).toMatchObject({
+        state: 'failed',
+        project: sha(String(rerun)),
+      });
+    }
+    world.projectAt = MOVED;
+    world.calls = [];
+    const { lines } = pass();
+    expect(testRuns()).toEqual([]);
+    expect(statuses()).toEqual([]);
+    expect(symrefReads()).toEqual([]);
+    expect(lines).toEqual([]);
+    expect(contractProblem(readContractState(root), HEAD)).toEqual({
+      problem: 'Contract: project 1 failed on aaaaaaaa',
+      awaiting: false,
+    });
   });
 
   test("a pass that cannot read the project's branch keeps the failure as it is", () => {
@@ -2803,6 +2884,19 @@ describe('projectRerun', () => {
     expect(projectRerun(failed, '', at('not a sha'))).toBeNull();
     expect(projectRerun(failed, '', at(sha('e')), { to: sha('e') })).toBeNull();
     expect(reads).toBe(5);
+    expect(
+      projectRerun(failed, '', at(sha('e')), {
+        to: sha('5'),
+        count: PROJECT_RERUNS - 1,
+      }),
+    ).toBe(sha('e'));
+    expect(reads).toBe(6);
+    expect(
+      projectRerun(failed, '', at(sha('e')), {
+        to: sha('5'),
+        count: PROJECT_RERUNS,
+      }),
+    ).toBeNull();
     expect(projectRerun(failed, 'refs/pull/12/merge', at(sha('e')))).toBeNull();
     expect(
       projectRerun({ ...failed, state: 'passed' }, '', at(sha('e'))),
@@ -2812,7 +2906,7 @@ describe('projectRerun', () => {
       projectRerun({ ...failed, project: undefined }, '', at(sha('e'))),
     ).toBeNull();
     // None of those needed the branch.
-    expect(reads).toBe(5);
+    expect(reads).toBe(6);
   });
 });
 

@@ -244,7 +244,7 @@ export function contractNotices<P extends NoticedPull>(
     if (owner && SESSION.test(owner)) {
       const sent = deps.notify(
         owner,
-        `Contract runs red for ${subject} at ${head}: ${details}. The merge job does not land this head until every contract suite passes on it: read the log and fix the cause: a new head runs again, and so does a suite that failed against a project's default branch once that branch moves. https://github.com/${FACTORY.repo}/pull/${number}`,
+        `Contract runs red for ${subject} at ${head}: ${details}. The merge job does not land this head until every contract suite passes on it: read the log and fix the cause; a new head runs again, and so does a suite that failed against a project's default branch once that branch moves. https://github.com/${FACTORY.repo}/pull/${number}`,
         deps.asleep?.(owner) ? true : undefined,
       );
       if (sent === true) {
