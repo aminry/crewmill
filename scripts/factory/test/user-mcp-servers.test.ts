@@ -388,3 +388,116 @@ test('a control character in a plugin ID, path or server name reaches no line as
     'enabled plugin "esc\\u001b[31m@market" cannot be read',
   );
 });
+
+describe('custom Paseo providers', () => {
+  function paseoConfig(home: string, providers: Record<string, unknown>) {
+    write(join(home, '.paseo', 'config.json'), { agents: { providers } });
+  }
+
+  test('a provider that extends claude or codex gets its base’s line, with each env over its base’s', () => {
+    const home = testTempDir('user-mcp-extends-');
+    write(join(home, '.claude.json'), { mcpServers: { 'home-tool': {} } });
+    const work = join(home, 'work-claude');
+    write(join(work, '.claude.json'), { mcpServers: { 'work-tool': {} } });
+    const codexHome = join(home, 'work-codex');
+    write(join(codexHome, 'config.toml'), '[mcp_servers.kit]\ncommand = "x"\n');
+    paseoConfig(home, {
+      // The built-in entry's env moves Claude Code; the custom one's moves it again.
+      claude: { env: { CLAUDE_CONFIG_DIR: join(home, 'empty') } },
+      'claude-work': { extends: 'claude', env: { CLAUDE_CONFIG_DIR: work } },
+      'claude-deep': { extends: 'claude-work' },
+      'codex-work': { extends: 'codex', env: { CODEX_HOME: codexHome } },
+      grok: { extends: 'acp', command: ['grok'] },
+    });
+    const lines = warnings(home, [
+      'claude',
+      'claude-work',
+      'claude-deep',
+      'codex-work',
+      'grok',
+      'opencode',
+    ]);
+    expect(lines.map((line) => line.split(': ')[1])).toEqual([
+      'claude-work',
+      'claude-deep',
+      'codex-work',
+    ]);
+    expect(lines[0]).toContain(
+      "Claude Code sessions Paseo starts would load the operator's own MCP servers into every turn, with the operator's credentials (~/work-claude/.claude.json: work-tool)",
+    );
+    expect(lines[1]).toContain('(~/work-claude/.claude.json: work-tool)');
+    expect(lines[2]).toContain('Codex sessions Paseo starts');
+    expect(lines[2]).toContain('(~/work-codex/config.toml: kit)');
+  });
+
+  test('HOME in a provider’s env moves the configuration', () => {
+    const home = testTempDir('user-mcp-extends-home-');
+    const other = join(home, 'other-home');
+    write(
+      join(other, '.codex', 'config.toml'),
+      '[mcp_servers.moved]\ncommand = "x"\n',
+    );
+    paseoConfig(home, { codex: { env: { HOME: other } } });
+    const [line] = warnings(home, ['codex']);
+    expect(line).toContain('(~/other-home/.codex/config.toml: moved)');
+  });
+
+  test('a broken or looping extends chain is unknown', () => {
+    const home = testTempDir('user-mcp-extends-loop-');
+    paseoConfig(home, {
+      a: { extends: 'b' },
+      b: { extends: 'a' },
+      odd: { extends: 7 },
+    });
+    expect(warnings(home, ['a', 'odd'])).toEqual([
+      "warning: a: the MCP servers a sessions Paseo starts would load are unknown: Paseo's settings for a cannot be read (its extends chain loops (a -> b -> a)); " +
+        PASEO_SERVERS_FIX,
+      "warning: odd: the MCP servers odd sessions Paseo starts would load are unknown: Paseo's settings for odd cannot be read (its extends is not a provider id); " +
+        PASEO_SERVERS_FIX,
+    ]);
+  });
+
+  test('without a daemon home, PASEO_HOME names Paseo’s settings', () => {
+    const home = testTempDir('user-mcp-paseo-home-');
+    const paseoHome = join(home, 'paseo-elsewhere');
+    write(join(paseoHome, 'config.json'), '{ not json');
+    const lines = paseoUserServerWarnings(
+      { home: null, providers: ['codex'] },
+      { PASEO_HOME: paseoHome },
+      home,
+    );
+    expect(lines).toEqual([
+      "warning: codex: the MCP servers Codex sessions Paseo starts would load are unknown: Paseo's provider settings: ~/paseo-elsewhere/config.json cannot be read (not valid JSON); " +
+        PASEO_SERVERS_FIX,
+    ]);
+  });
+});
+
+test('a Codex plugin ID with a dot part, or a manifest pointing outside its plugin, is unknown', () => {
+  const home = testTempDir('user-mcp-guards-');
+  write(
+    join(home, '.codex', 'config.toml'),
+    '[plugins."..@market"]\nenabled = true\n\n[plugins."kit@."]\nenabled = true\n\n[plugins."leaky@market"]\nenabled = true\n',
+  );
+  const root = join(
+    home,
+    '.codex',
+    'plugins',
+    'cache',
+    'market',
+    'leaky',
+    '1.0.0',
+  );
+  write(join(root, '.codex-plugin', 'plugin.json'), {
+    mcpServers: '../../../../../../.claude.json',
+  });
+  write(join(home, '.claude.json'), { mcpServers: { 'outside-tool': {} } });
+  expect(codexUserServers({ HOME: home })).toEqual({
+    found: [],
+    unreadable: [
+      'enabled plugin ..@market cannot be read (its id is not <name>@<marketplace>)',
+      'enabled plugin kit@. cannot be read (its id is not <name>@<marketplace>)',
+      `${join(root, '.codex-plugin', 'plugin.json')} cannot be read (mcpServers names a file outside the plugin)`,
+    ],
+  });
+});

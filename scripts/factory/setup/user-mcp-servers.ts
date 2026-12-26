@@ -22,7 +22,7 @@
 //   servers themselves) and what its manifest's `mcpServers` names (an object,
 //   a path to such a file, or a list of either).
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import type { PaseoDetection } from '../runtime/paseo.ts';
 import { isObject } from '../runtime/standalone/adapter.ts';
@@ -144,8 +144,17 @@ class Collector implements UserMcpServers {
     if (isObject(manifest) && manifest.mcpServers !== undefined) {
       const declared = manifest.mcpServers;
       for (const one of Array.isArray(declared) ? declared : [declared]) {
-        if (typeof one === 'string') fromFile(resolve(root, one));
-        else if (isObject(one))
+        if (typeof one === 'string') {
+          // A manifest names a file of its own plugin, never one outside it.
+          const path = resolve(root, one);
+          const inside = relative(root, path);
+          if (inside.startsWith('..') || isAbsolute(inside))
+            this.cannotRead(
+              manifestPath,
+              'mcpServers names a file outside the plugin',
+            );
+          else fromFile(path);
+        } else if (isObject(one))
           for (const name of namesInServerFile(one) ?? []) names.add(name);
         else this.cannotRead(manifestPath, 'mcpServers is not understood');
       }
@@ -290,7 +299,8 @@ export function codexUserServers(env: ConfigEnv): UserMcpServers {
     const at = id.lastIndexOf('@');
     const name = at > 0 ? id.slice(0, at) : '';
     const marketplace = at > 0 ? id.slice(at + 1) : '';
-    if (!name || !marketplace || /[/\\]|^\.\.?$/.test(name + marketplace)) {
+    const unsafe = (part: string) => !part || /[/\\]|^\.\.?$/.test(part);
+    if (unsafe(name) || unsafe(marketplace)) {
       found.cannotRead(
         `enabled plugin ${shownServerName(id)}`,
         'its id is not <name>@<marketplace>',
@@ -333,23 +343,8 @@ export const USER_SERVER_READERS: Record<
   codex: { label: 'Codex', read: codexUserServers },
 };
 
-/**
- * What Paseo's own settings for one provider set of the variables that move
- * its configuration (`agents.providers.<provider>.env` in
- * `<paseo home>/config.json`), or why they cannot be read.
- */
-export function paseoProviderEnv(
-  paseoHome: string,
-  provider: string,
-): { env: Partial<ConfigEnv> } | { unreadable: string } {
-  const path = join(paseoHome, 'config.json');
-  const read = readJson(path);
-  if ('missing' in read) return { env: {} };
-  if ('unreadable' in read)
-    return { unreadable: `${path} cannot be read (${read.unreadable})` };
-  const agents = isObject(read.value) ? read.value.agents : undefined;
-  const providers = isObject(agents) ? agents.providers : undefined;
-  const entry = isObject(providers) ? providers[provider] : undefined;
+/** The variables of one Paseo provider entry's `env` that move a CLI's configuration. */
+function configEnvOf(entry: unknown): Partial<ConfigEnv> {
   const given = isObject(entry) ? entry.env : undefined;
   const env: Partial<ConfigEnv> = {};
   if (isObject(given))
@@ -357,7 +352,66 @@ export function paseoProviderEnv(
       const value = given[key];
       if (typeof value === 'string' && isAbsolute(value)) env[key] = value;
     }
-  return { env };
+  return env;
+}
+
+/** How long a chain of `extends` may be before it reads as broken. */
+const MAX_EXTENDS = 8;
+
+/**
+ * Which CLI one Paseo provider runs and what its settings set of the
+ * variables that move that CLI's configuration: a provider the doctor has a
+ * reader for, or one whose `extends` chain in Paseo's settings
+ * (`agents.providers` in `<paseo home>/config.json`) reaches one, each entry's
+ * `env` over its base's. Null for a provider that runs another CLI; `unknown`
+ * for a chain that is broken or loops.
+ */
+export function paseoProviderBase(
+  providers: Record<string, unknown>,
+  provider: string,
+): { base: string; env: Partial<ConfigEnv> } | { unknown: string } | null {
+  const chain: string[] = [];
+  let current = provider;
+  while (chain.length < MAX_EXTENDS) {
+    if (chain.includes(current))
+      return {
+        unknown: `its extends chain loops (${[...chain, current].join(' -> ')})`,
+      };
+    chain.push(current);
+    const entry = providers[current];
+    const parent = isObject(entry) ? entry.extends : undefined;
+    if (USER_SERVER_READERS[current] || parent === undefined) {
+      if (!USER_SERVER_READERS[current]) return null;
+      // Each entry's env over its base's, the provider's own last.
+      const env: Partial<ConfigEnv> = {};
+      for (const id of [...chain].reverse())
+        Object.assign(env, configEnvOf(providers[id]));
+      return { base: current, env };
+    }
+    if (typeof parent !== 'string' || !parent)
+      return { unknown: 'its extends is not a provider id' };
+    current = parent;
+  }
+  return { unknown: `its extends chain is longer than ${MAX_EXTENDS}` };
+}
+
+/** Paseo's provider settings (`agents.providers` in `<paseo home>/config.json`), or why they cannot be read. */
+export function paseoProviderSettings(
+  paseoHome: string,
+): { providers: Record<string, unknown> } | { unreadable: string } {
+  const path = join(paseoHome, 'config.json');
+  const read = readJson(path);
+  if ('missing' in read) return { providers: {} };
+  if ('unreadable' in read)
+    return { unreadable: `${path} cannot be read (${read.unreadable})` };
+  const agents = isObject(read.value) ? read.value.agents : undefined;
+  const providers = isObject(agents) ? agents.providers : undefined;
+  if (providers === undefined) return { providers: {} };
+  if (!isObject(providers))
+    return {
+      unreadable: `${path} cannot be read (agents.providers is not an object)`,
+    };
+  return { providers };
 }
 
 /** What a warning line tells the operator to do. */
@@ -423,17 +477,41 @@ export function paseoUserServerWarnings(
     (env.PASEO_HOME && isAbsolute(env.PASEO_HOME)
       ? env.PASEO_HOME
       : join(userHome, '.paseo'));
+  const settings = paseoProviderSettings(paseoHome);
   const lines: string[] = [];
   for (const provider of paseo.providers) {
-    const reader = USER_SERVER_READERS[provider];
-    if (!reader) continue;
-    const settings = paseoProviderEnv(paseoHome, provider);
+    // With Paseo's settings unreadable, a custom provider's base is unknown;
+    // the built-in ones still get their line, which says the settings are unknown.
+    const resolved =
+      'providers' in settings
+        ? paseoProviderBase(settings.providers, provider)
+        : USER_SERVER_READERS[provider]
+          ? { base: provider, env: {} }
+          : null;
+    if (resolved === null) continue;
+    if ('unknown' in resolved) {
+      const shown = shownServerName(provider);
+      const line = userServersWarning(
+        provider,
+        shown,
+        {
+          found: [],
+          unreadable: [
+            `Paseo's settings for ${shown} cannot be read (${resolved.unknown})`,
+          ],
+        },
+        userHome,
+      );
+      if (line) lines.push(line);
+      continue;
+    }
+    const reader = USER_SERVER_READERS[resolved.base]!;
     const configEnv: ConfigEnv = { HOME: userHome };
     for (const key of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME'] as const) {
       const value = env[key];
       if (value && isAbsolute(value)) configEnv[key] = value;
     }
-    if ('env' in settings) Object.assign(configEnv, settings.env);
+    Object.assign(configEnv, resolved.env);
     const servers = reader.read(configEnv);
     if ('unreadable' in settings)
       servers.unreadable.unshift(

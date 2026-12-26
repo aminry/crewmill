@@ -52,4 +52,3 @@ These held for Claude Code 2.1.358, `codex-cli` 0.171.0 and Paseo 0.22.4 on 2026
 - `codex mcp list --json` named exactly the servers the doctor reads from `config.toml` and the enabled plugins' cached `.mcp.json` files, with the `enabled = false` ones listed as disabled.
   It is not used by the doctor because its output carries each server's transport, environment included, and it reads each server's sign-in state.
 - A plugin's `.mcp.json` comes in both shapes, a `mcpServers` object and the servers themselves, in the same cache.
-
