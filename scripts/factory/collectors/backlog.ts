@@ -22,7 +22,7 @@ import {
   type TaskStateReason,
   type TaskStore,
 } from '../task-store/index.ts';
-import { rateProblem } from './github.ts';
+import { rateProblem } from '../github-reads.ts';
 
 interface LegacyIssue {
   number: number;

@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
-import { openPullsRest } from '../collectors/github.ts';
+import { openPullsRest } from '../github-reads.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { realRunner, type RunResult, type Runner } from '../runner.ts';
 import { createPaseoRuntime, paseoDeleteArgs } from '../runtime/paseo.ts';

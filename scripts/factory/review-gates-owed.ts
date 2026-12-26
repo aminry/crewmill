@@ -1,6 +1,6 @@
 // Which gates a pull request needs on a head, and which of them already stand,
 // so one request can ask every gate that still has to answer.
-import { issueCommentsRest } from './collectors/github.ts';
+import { issueCommentsRest } from './github-reads.ts';
 import { guardedConfig, guardedPaths } from './project-input.ts';
 import { FACTORY, G6_APPROVAL, PRODUCT, REVIEW_POLICY } from './project.ts';
 import {

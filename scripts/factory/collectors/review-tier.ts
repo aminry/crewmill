@@ -24,7 +24,7 @@ import {
   type StoredTier,
   type TierResult,
 } from '../review-tier.ts';
-import { rateProblem } from './github.ts';
+import { rateProblem } from '../github-reads.ts';
 import type { Runner } from '../runner.ts';
 
 /** Bump when the tier rules in review-tier.ts change: every head is read again once. */

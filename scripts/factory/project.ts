@@ -258,6 +258,10 @@ export const {
   pairedRole,
 } = projectRoles(SEATS);
 
+/** The factory role of a Paseo role label that gets the notice, or undefined (own keys only: a label is Paseo data). */
+export const noticeRole = (label: string): string | undefined =>
+  Object.hasOwn(NOTICE_ROLES, label) ? NOTICE_ROLES[label] : undefined;
+
 export const PROJECT: ProjectConfig = {
   ...config.project,
   roleLabels: Object.freeze(

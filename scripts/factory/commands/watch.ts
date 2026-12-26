@@ -116,7 +116,7 @@ export default {
     const { current } = await import('../state.ts');
     const { decisionsSinceTurn } = await import('../decision-context.ts');
     const { opsCheckout } = await import('../command-operations.ts');
-    const { stateWatchLines } = await import('../status-report.ts');
+    const { stateWatchLines } = await import('../watch-state.ts');
     const paths = await commandPaths();
     const ciProject = {
       repo: PRODUCT.repo,

@@ -91,12 +91,12 @@
 //   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
 import process from 'node:process';
-import { commandPaths, commandRegistry } from './command-registry.ts';
+import { commandFor, commandPaths } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
-  const command = verb && (await commandRegistry()).get(verb);
+  const command = verb && (await commandFor(verb));
   if (command && !command.job) return command.run(rest, verb);
   if (command)
     try {

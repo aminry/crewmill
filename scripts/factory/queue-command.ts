@@ -2,7 +2,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { baseChangedAfterEvidence } from './base-change.ts';
 import { observeLandings, recheckHold, rechecks } from './base-recheck.ts';
-import { batchRollups, rateProblem } from './collectors/github.ts';
+import { batchRollups, rateProblem } from './github-reads.ts';
 import { closesPartial, closesPartialReason } from './closing-keywords.ts';
 import { withLock } from './lock.ts';
 import { ensureRoot, type Paths } from './log.ts';

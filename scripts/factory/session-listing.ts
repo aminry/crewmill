@@ -7,6 +7,7 @@
 // worktree folder and the product checkout), so a session of another team, of
 // another installation of the same project, or one that runs elsewhere, still
 // never counts.
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -26,6 +27,15 @@ import {
 import { realRunner, type RunResult, type Runner } from './runner.ts';
 
 export { fullPath, inScope, underRoots };
+
+/** A directory by its real path (one worktree has one, whatever its spelling); a path that cannot be resolved stands for itself. */
+export function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
 
 /** The plain listing every caller read before (`paseo ls --json --background`). */
 export const LISTING = PASEO_LISTING;

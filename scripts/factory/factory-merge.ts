@@ -70,7 +70,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { rateProblem } from './collectors/github.ts';
+import { rateProblem } from './github-reads.ts';
 import type { Paths } from './log.ts';
 import { defaultScratchRoot, ensureScratchRoot } from './scratch.ts';
 import {

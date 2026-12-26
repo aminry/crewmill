@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest';
-import { openPullsRest } from '../collectors/github.ts';
+import { openPullsRest } from '../github-reads.ts';
 import { landingOwner, tellPullOwner } from '../mergify-landed.ts';
 import {
   foreignHead,

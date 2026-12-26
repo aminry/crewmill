@@ -10,7 +10,7 @@ import {
 } from './pr-owner-markers.ts';
 import { readRoster } from './product.ts';
 import { namesTeam, PRODUCT, TASK_PROJECT } from './project.ts';
-import { refsOf } from './collectors/github.ts';
+import { refsOf } from './pr-description.ts';
 import { namesIssue } from './claims.ts';
 import { UUID } from './review-request.ts';
 import type { Runner } from './runner.ts';

@@ -21,7 +21,7 @@ import {
   type ProjectDeps,
 } from './project-command.ts';
 import { resolve } from 'node:path';
-import { commandRegistry } from './command-registry.ts';
+import { commandFor } from './command-registry.ts';
 import { originRepo } from './project-bootstrap.ts';
 
 export { originRepo } from './project-bootstrap.ts';
@@ -102,7 +102,7 @@ export async function routeToProject(
     };
   }
   const installation =
-    verb !== undefined && (await commandRegistry()).get(verb)?.installation;
+    verb !== undefined && (await commandFor(verb))?.installation;
   try {
     // What is about the installations of this Mac does not read a project
     // registry: a broken one must not block the command that lists or removes them.
