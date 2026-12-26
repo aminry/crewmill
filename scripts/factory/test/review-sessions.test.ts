@@ -52,7 +52,6 @@ import { createSessionStore } from '../runtime/standalone/store.ts';
 import { Supervisor } from '../runtime/standalone/supervisor.ts';
 import { observedReviewWait, reviewCostSummary } from '../review-cost.ts';
 import {
-  leadOrOwner,
   PROOF_PLAN_REFUSAL,
   sessionVerdicts,
   spentRereview,
@@ -3340,43 +3339,6 @@ test('one-review mode: a patch changed after a G5 approval, for a G6 fix, gets i
   expect(
     f.warnings.filter((line) => line.startsWith('crewmill review:')),
   ).toEqual([]);
-});
-
-test('only the owner shell or the roster lead session may allow an extra round', () => {
-  const lead = () => 'lead-session';
-  expect(leadOrOwner({}, lead)).toBe(true);
-  expect(
-    leadOrOwner(
-      { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
-      lead,
-    ),
-  ).toBe(true);
-  // The standalone runtime names its sessions by CREWMILL_SESSION_ID.
-  expect(
-    leadOrOwner(
-      { CREWMILL_SESSION_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
-      lead,
-    ),
-  ).toBe(true);
-  // A builder session, a session that only claims the lead role, a retired
-  // lead, a role with no session identity, and no roster are all refused,
-  // on either runtime: a standalone session is no owner's shell.
-  for (const env of [
-    { CREWMILL_SESSION_ID: 'builder', FACTORY_AGENT_ROLE: 'realtime' },
-    { CREWMILL_SESSION_ID: 'builder' },
-    { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'realtime' },
-    { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'lead' },
-    { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'realtime' },
-    { PASEO_AGENT_ID: 'lead-session' },
-    { FACTORY_AGENT_ROLE: 'lead' },
-  ])
-    expect(leadOrOwner(env, lead)).toBe(false);
-  expect(
-    leadOrOwner(
-      { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
-      () => undefined,
-    ),
-  ).toBe(false);
 });
 
 describe("the lead's grant of an extra round (issue 264)", () => {

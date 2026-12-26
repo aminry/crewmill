@@ -11,6 +11,7 @@
 // (`--owner-passkey`, passkey-approval.ts): that record carries the signed
 // assertion in place of words, so it proves itself whoever started the run.
 import { createHash } from 'node:crypto';
+import { callerSessionId } from '../runtime/runtime.ts';
 import type { Change, SetupStep } from './step.ts';
 
 /** Who runs setup: the owner's shell, the project's seated lead, or another session. */
@@ -29,7 +30,7 @@ export function callerFrom(
   env: NodeJS.ProcessEnv,
   rosterLead: () => string | undefined,
 ): SetupCaller {
-  const session = env.PASEO_AGENT_ID || undefined;
+  const session = callerSessionId(env);
   const role = env.FACTORY_AGENT_ROLE || undefined;
   if (!session && !role) return { kind: 'owner' };
   if (session && role === 'lead') {
