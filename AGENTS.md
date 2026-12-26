@@ -12,7 +12,7 @@ The file holds only what the code cannot tell you; each rule says why, so use ju
 - Write long Markdown with one full sentence per line.
 - Never print, log or commit secrets.
 - Land a pull request only through the factory merge job; never run `gh pr merge`, merge by hand or post a `@mergifyio` command (only the lead may post `@mergifyio requeue` for a flake).
-  The `main` ruleset and the merge queue check only the squash and `Factory CI result`, so the job alone holds a landing to the active review policy's gates on the exact head, and every session has the owner's login.
+  The `main` ruleset checks only the squash and `Factory CI result`, and the merge queue's `Review gates` check (which no session can publish) covers only what the queue lands, so a hand merge skips every gate, and every session has the owner's login.
 - Change no other project's repository, production, data, secrets or settings from a Crewmill session or task.
 - Change a live installation (its jobs, launchd agents, homes, switches or state) only with the lead, and move or delete one only with the owner.
   Every installation installs `main` within about 10 minutes of a landing (`update.sh`) and runs it with the owner's login, so a landing changes the factory that runs every project.
