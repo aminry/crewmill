@@ -13,6 +13,7 @@ import {
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { bundleProblems, holdingBundle } from './bundles.ts';
+import { capWarnings, type RegistryCaps } from './cap-warnings.ts';
 import { SEATS } from './builders.ts';
 import {
   ADOPT_REQUEST_MS,
@@ -43,6 +44,7 @@ import {
   OPS_HOOKS,
   PRODUCT,
   REVIEW_POLICY,
+  REVIEW_SESSION_LIMITS,
   TASK_PROJECT,
 } from './project.ts';
 import type { CheckRequestSettings } from './project-types.ts';
@@ -141,8 +143,10 @@ export interface StatusInput {
   reviewPolicy?: CompiledReviewPolicy;
   /** Override the project's check request in tests. */
   checkRequest?: CheckRequestSettings | null;
-  /** The installation registry's cap on this project's builder sessions (session-caps.ts `projectCapsOf`). */
-  projectCap?: number;
+  /** The installation registry's caps on this project (session-caps.ts `projectCapsOf`). */
+  sessionCaps?: RegistryCaps;
+  /** This project's id in the installation registry (FACTORY_PROJECT_ID). */
+  projectId?: string;
 }
 
 const clip = (text: string, length: number) =>
@@ -405,11 +409,15 @@ export function statusLines(input: StatusInput): string[] {
   lines.push(
     `Builder sessions: at most ${TASK_PROJECT.maxBuilderSessions} across ${SEATS.length} seats (${SEATS.map(({ role }) => role).join(', ')}), ${TASK_PROJECT.startsPerTick} starts per tick; at most ${TASK_PROJECT.maxSecondSessions ?? SEATS.length} seats may run a second session while their first only waits`,
   );
-  const { projectCap } = input;
-  if (projectCap !== undefined && projectCap < TASK_PROJECT.maxBuilderSessions)
-    lines.push(
-      `Builder session cap: the installation registry holds this project at ${projectCap} sessions, below its maxBuilderSessions ${TASK_PROJECT.maxBuilderSessions}; the lower one binds`,
-    );
+  for (const warning of capWarnings(
+    input.projectId,
+    {
+      maxBuilderSessions: TASK_PROJECT.maxBuilderSessions,
+      reviewSessions: REVIEW_SESSION_LIMITS,
+    },
+    input.sessionCaps ?? {},
+  ))
+    lines.push(`Session cap: ${warning}`);
   const operation = state.subjects[OPERATIONS_SUBJECT];
   if (operation && typeof operation.fields.reason === 'string') {
     const { operator, reason, changed } = operation.fields;

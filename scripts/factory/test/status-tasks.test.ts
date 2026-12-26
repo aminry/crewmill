@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { emptyState } from '../fold.ts';
+import { TASK_PROJECT } from '../project.ts';
 import { statusLines } from '../status.ts';
 import { HEAD, NOW, subject, input } from './status-fixture.ts';
 
@@ -216,7 +217,9 @@ test('status names why each urgent issue no session works on has not started, an
     // Not urgent: not listed.
     subject('issue:4323', 'open', {}, { task_role: 'backend' }),
   ]);
-  const lines = statusLines(input({ state, projectCap: 1 }));
+  const lines = statusLines(
+    input({ state, sessionCaps: { project: 1 }, projectId: 'shop' }),
+  );
   const at = lines.indexOf('Urgent issues no session works on: 2');
   expect(at).toBeGreaterThan(-1);
   expect(lines[at + 1]).toContain(
@@ -224,7 +227,7 @@ test('status names why each urgent issue no session works on has not started, an
   );
   expect(lines[at + 2]).toContain('#4322: issue 4322 waits for #4000');
   expect(lines.join('\n')).toContain(
-    'Builder session cap: the installation registry holds this project at 1 sessions, below its maxBuilderSessions',
+    `Session cap: this project's cap in the installation registry is 1 builder sessions, below its maxBuilderSessions ${TASK_PROJECT.maxBuilderSessions}, so at most 1 builders run at once; raise it with \`crewmill project cap shop ${TASK_PROJECT.maxBuilderSessions}\``,
   );
   expect(statusLines(input({ state: emptyState() }))).toContain(
     'Urgent issues no session works on: none',

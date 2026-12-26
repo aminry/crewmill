@@ -325,6 +325,51 @@ test('reapplying matching operating settings is a no-op without writing a second
   expect(readFileSync(f.log, 'utf8')).toBe(raw);
 });
 
+test('raising maxBuilderSessions above the registry caps warns in config apply, config show and status (issue 266)', () => {
+  const f = fixture();
+  // As projectEnv gives a command of a project in an installation registry.
+  const capped = {
+    FACTORY_PROJECT_ID: 'shop',
+    FACTORY_PROJECT_MAX_SESSIONS: '4',
+    FACTORY_INSTALLATION_MAX_SESSIONS: '9',
+  };
+  const applied = f.apply({ maxBuilderSessions: 8 }, capped);
+  const { reviewSessions } = JSON.parse(f.run(['config', 'show']).stdout);
+  const sessions = 8 + reviewSessions.g5 + reviewSessions.g6;
+  const project =
+    "this project's cap in the installation registry is 4 builder sessions, below its maxBuilderSessions 8, so at most 4 builders run at once; raise it with `crewmill project cap shop 8`";
+  const installation = `the installation's cap is 9 builder and review sessions across all projects, below this project's maxBuilderSessions 8 plus its review session limits (G5 ${reviewSessions.g5}, G6 ${reviewSessions.g6}), ${sessions} in all; raise it with \`crewmill project cap ${sessions}\``;
+  expect([applied.status, applied.stdout, applied.stderr]).toEqual([
+    0,
+    `Recorded operating settings for the next tick\nwarning: ${project}\nwarning: ${installation}\n`,
+    '',
+  ]);
+  expect(JSON.parse(f.run(['config', 'show'], capped).stdout).warnings).toEqual(
+    [project, installation],
+  );
+  const status = f.run(['status'], capped);
+  expect(status.status).toBe(0);
+  expect(status.stdout).toContain(`Session cap: ${project}\n`);
+  expect(status.stdout).toContain(`Session cap: ${installation}\n`);
+
+  // Caps that leave room say nothing; reapplying still checks them.
+  const room = {
+    FACTORY_PROJECT_ID: 'shop',
+    FACTORY_PROJECT_MAX_SESSIONS: '8',
+    FACTORY_INSTALLATION_MAX_SESSIONS: String(sessions),
+  };
+  expect(f.apply({ maxBuilderSessions: 8 }, room).stdout).toBe(
+    'Operating settings already match\n',
+  );
+  expect(f.apply({ maxBuilderSessions: 8 }, capped).stdout).toBe(
+    `Operating settings already match\nwarning: ${project}\nwarning: ${installation}\n`,
+  );
+  expect(JSON.parse(f.run(['config', 'show'], room).stdout)).not.toHaveProperty(
+    'warnings',
+  );
+  expect(f.run(['status'], room).stdout).not.toContain('Session cap:');
+});
+
 test('the owner turns second sessions down or off by command (issue 4838)', () => {
   const f = fixture();
   expect(f.apply({ maxSecondSessions: 0 }).status).toBe(0);
