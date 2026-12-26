@@ -901,6 +901,8 @@ interface State {
   last?: string;
   /** Each open pull request's last line. */
   said: Record<string, string>;
+  /** The repository `said` speaks of, for `crewmill status` (readFactoryMerge). */
+  repo?: string;
   /** Refusals for want of an approval, kept while nothing on the pull request changes. */
   reviews: Record<string, Remembered>;
   /** Work left after merge, by repository and factory pull request number. */
@@ -1117,6 +1119,7 @@ function readState(file: string, repo = FACTORY.repo): State {
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: read.said && typeof read.said === 'object' ? read.said : {},
+      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
       reviews:
         read.reviews && typeof read.reviews === 'object' ? read.reviews : {},
       followups:
@@ -3640,6 +3643,7 @@ export function factoryMerge(deps: MergeDeps): {
   for (const number of Object.keys(state.told))
     if (!(number in said)) delete state.told[number];
   state.said = said;
+  state.repo = repo;
   if (merged !== null) delete state.unowned[merged];
   save();
   return { lines, failed, merged };

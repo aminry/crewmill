@@ -109,6 +109,8 @@ export interface StatusInput {
   factoryMerge: {
     last?: string;
     said: Record<string, string>;
+    /** The repository `said` speaks of; the factory's for a file from before it was kept. */
+    repo?: string;
     /** The open pull requests with no session owner marker, by number: their branch. */
     unowned?: Record<string, string>;
   } | null;
@@ -781,10 +783,28 @@ export function statusLines(input: StatusInput): string[] {
         kind === 'approved' && pull.sha
           ? pendingFoldIns(currentHeadReviews(pull), pull.sha)
           : [];
+      // An approved head names the merge job's own reason first, where it
+      // lands these pull requests: the collector's blockers read only
+      // GitHub's checks, not the contract runs (issue 316).
+      // Pending fold-ins hold the head whatever else passes and need the
+      // lead or a push, so they stay named beside the merge job's reason,
+      // which reads CI and the contract runs before them.
+      const judged =
+        kind === 'approved'
+          ? mergeJobReason(input.factoryMerge, pull.id, pull.sha)
+          : null;
+      const held = foldIns.length ? foldInReason(foldIns) : null;
       const status =
         kind === 'approved'
-          ? foldIns.length
-            ? foldInReason(foldIns)
+          ? judged || held
+            ? [
+                held,
+                // The merge job naming fold-ins too: one count, the
+                // collector's, which may be a pass newer.
+                held && judged?.startsWith(FOLD_INS_PENDING) ? null : judged,
+              ]
+                .filter(Boolean)
+                .join('; ')
             : queueReason(
                 pull.fields.queueBlockers,
                 'ready for a queue request',
@@ -1223,6 +1243,44 @@ export function unmarkedFactoryLines(
     );
 }
 
+/** How foldInReason starts, before its counts. */
+const FOLD_INS_PENDING = foldInReason([]).split(':')[0]!;
+
+/**
+ * Why the merge job did not land a product pull request's head, in its own
+ * words from its last pass (factory-merge.ts): the first landing requirement
+ * it found unmet, such as a gate, Factory CI, the contract runs, a conflict or
+ * the hold label. Null when the merge job does not land the product's pull
+ * requests (another project's installation), or its last line is about
+ * another head or is no refusal (it queued or merged the head).
+ */
+export function mergeJobReason(
+  factoryMerge: StatusInput['factoryMerge'],
+  id: string,
+  sha: string | null,
+  productRepo: string = PRODUCT.repo,
+): string | null {
+  if (!factoryMerge || !sha || sha.length < 8) return null;
+  const repo = factoryMerge.repo ?? FACTORY.repo;
+  if (repo.toLowerCase() !== productRepo.toLowerCase()) return null;
+  const line = Object.hasOwn(factoryMerge.said, id)
+    ? factoryMerge.said[id]
+    : undefined;
+  const prefix = `#${id} at ${sha.slice(0, 8)}: `;
+  if (!line?.startsWith(prefix)) return null;
+  // Only a refusal: a line saying it queued or merged the head speaks of a
+  // pull request the collector has not seen leave this list yet.
+  const said = line.slice(prefix.length);
+  if (
+    !/^(?:not (?:merged|queued|updated|judged), |merge refused by GitHub)/.test(
+      said,
+    )
+  )
+    return null;
+  const reason = said.replace(/^not (?:merged|queued|updated), /, '').trim();
+  return reason ? clip(reason, 120) : null;
+}
+
 /** The string entries of a record read from a state file. */
 function stringRecord(value: unknown): Record<string, string> {
   return value && typeof value === 'object'
@@ -1239,10 +1297,11 @@ export function readFactoryMerge(root: string): StatusInput['factoryMerge'] {
   try {
     const read = JSON.parse(
       readFileSync(join(root, 'factory-merge.json'), 'utf8'),
-    ) as { last?: unknown; said?: unknown; unowned?: unknown };
+    ) as { last?: unknown; said?: unknown; repo?: unknown; unowned?: unknown };
     return {
       ...(typeof read.last === 'string' ? { last: read.last } : {}),
       said: stringRecord(read.said),
+      ...(typeof read.repo === 'string' ? { repo: read.repo } : {}),
       unowned: stringRecord(read.unowned),
     };
   } catch {
