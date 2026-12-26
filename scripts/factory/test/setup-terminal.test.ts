@@ -1,8 +1,13 @@
+import * as ui from '@clack/prompts';
 import { expect, test, vi } from 'vitest';
 import { realSetupIo } from '../setup/cli.ts';
 import { confirm } from '@clack/prompts';
 
 vi.mock('@clack/prompts', () => ({
+  password: vi.fn(),
+  select: vi.fn(),
+  multiselect: vi.fn(),
+  text: vi.fn(),
   confirm: vi.fn(({ initialValue }) => initialValue),
 }));
 
@@ -24,4 +29,120 @@ test('Enter approves changes and enables builders only at the terminal prompt', 
     }),
   );
   expect(realSetupIo(false).showDetails).toBeUndefined();
+});
+
+const styled = realSetupIo(true, true);
+const base = { id: 'other', prompt: 'Choose' };
+const prompts = [
+  ['confirm', () => styled.confirm('Apply?')],
+  ['confirm', () => styled.showDetails!()],
+  ['confirm', () => styled.ask({ ...base, id: 'taskRunner', kind: 'boolean' })],
+  ['password', () => styled.ask({ ...base, kind: 'text', secret: true })],
+  [
+    'select',
+    () =>
+      styled.ask({
+        ...base,
+        kind: 'choice',
+        options: [{ value: 'a', label: 'A' }],
+      }),
+  ],
+  [
+    'multiselect',
+    () => styled.ask({ ...base, kind: 'list', listChoices: ['a'] }),
+  ],
+  ['text', () => styled.ask({ ...base, kind: 'text' })],
+] as const;
+
+test.each(prompts)('cancellation of %s stops setup (%#)', async (name, run) => {
+  vi.mocked(ui[name]).mockResolvedValueOnce(Symbol() as never);
+  await expect(run()).rejects.toThrow('Setup cancelled');
+});
+
+test('secret input is hidden and other switches keep their default', async () => {
+  vi.clearAllMocks();
+  vi.mocked(ui.password).mockResolvedValueOnce('sample');
+  expect(await styled.ask({ ...base, kind: 'text', secret: true })).toBe(
+    'sample',
+  );
+  expect(ui.password).toHaveBeenCalledWith({ message: 'Choose', mask: '' });
+  expect(ui.text).not.toHaveBeenCalled();
+  expect(ui.confirm).not.toHaveBeenCalled();
+  expect(
+    await styled.ask({ ...base, kind: 'boolean', suggestion: false }),
+  ).toBe('no');
+  expect(ui.confirm).toHaveBeenCalledWith({
+    message: 'Choose',
+    initialValue: false,
+  });
+});
+
+test('typed lists show defaults and account lists require a selection', async () => {
+  vi.mocked(ui.text).mockResolvedValueOnce('a, b');
+  expect(
+    await styled.ask({ ...base, kind: 'list', suggestion: ['a', 'b'] }),
+  ).toBe('a, b');
+  expect(ui.text).toHaveBeenCalledWith({
+    message: 'Choose',
+    placeholder: 'a, b',
+    defaultValue: 'a, b',
+  });
+  vi.mocked(ui.multiselect).mockResolvedValueOnce(['b']);
+  expect(
+    await styled.ask({
+      ...base,
+      kind: 'list',
+      listChoices: ['a', 'b'],
+      suggestion: ['a'],
+    }),
+  ).toBe('b');
+  expect(ui.multiselect).toHaveBeenCalledWith(
+    expect.objectContaining({ required: true, initialValues: ['a'] }),
+  );
+  vi.mocked(ui.select).mockResolvedValueOnce('a');
+  expect(
+    await styled.ask({
+      ...base,
+      kind: 'choice',
+      options: [{ value: 'a', label: 'A' }],
+      suggestion: 'a',
+    }),
+  ).toBe('a');
+  expect(ui.select).toHaveBeenCalledWith(
+    expect.objectContaining({ initialValue: 'a' }),
+  );
+});
+
+test('detection releases its timer on success and failure without trapping signals', async () => {
+  vi.useFakeTimers();
+  const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const before = signals.map((signal) => process.listeners(signal));
+  try {
+    expect(
+      await styled.detecting!(async () => {
+        vi.advanceTimersByTime(150);
+        expect(signals.map((signal) => process.listeners(signal))).toEqual(
+          before,
+        );
+        return 42;
+      }),
+    ).toBe(42);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(write).toHaveBeenLastCalledWith(
+      expect.stringContaining('Detection complete'),
+    );
+    await expect(
+      styled.detecting!(async () => {
+        throw new Error('probe');
+      }),
+    ).rejects.toThrow('probe');
+    expect(write).toHaveBeenLastCalledWith(
+      expect.stringContaining('Detection failed'),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    write.mockRestore();
+    vi.useRealTimers();
+  }
 });

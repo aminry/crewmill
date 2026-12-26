@@ -339,15 +339,20 @@ export async function terminalAnswer(question: Question): Promise<string> {
           message,
           options: choices,
           initialValues: Array.isArray(suggestion) ? suggestion : [],
-          required: false,
+          required: true,
         }),
       ).join(',');
   }
+  const fallback = Array.isArray(suggestion)
+    ? suggestion.join(', ')
+    : typeof suggestion === 'string'
+      ? suggestion
+      : undefined;
   return accepted(
     await ui.text({
       message,
-      defaultValue: typeof suggestion === 'string' ? suggestion : undefined,
-      placeholder: typeof suggestion === 'string' ? suggestion : undefined,
+      defaultValue: fallback,
+      placeholder: fallback,
     }),
   );
 }
@@ -364,12 +369,25 @@ export function realSetupIo(
     ...(styled
       ? {
           async detecting<T>(detect: () => Promise<T>) {
-            const progress = ui.spinner();
-            progress.start('Checking installation');
+            // Keep stdin and process signals under Node's control during probes.
+            const frames = ['|', '/', '-', '\\'];
+            let frame = 0;
+            const timer = setInterval(() => {
+              process.stdout.write(
+                '\r' +
+                  frames[frame++ % frames.length] +
+                  ' Checking installation',
+              );
+            }, 100);
             try {
-              return await detect();
+              const result = await detect();
+              out('\r\x1b[2KDetection complete');
+              return result;
+            } catch (error) {
+              out('\r\x1b[2KDetection failed');
+              throw error;
             } finally {
-              progress.stop('Detection complete');
+              clearInterval(timer);
             }
           },
           showDetails: async () =>
