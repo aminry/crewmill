@@ -40,24 +40,15 @@ fi
 # they are found now (node runs both; the truth check runs git and gh). The
 # setup page runs `crewmill setup --plan --json`, which checks the tools the
 # collect job runs and the provider CLIs and Homebrew wherever they are
-# installed, so it finds them as a terminal does.
-path=/usr/bin:/bin:/usr/sbin:/sbin
+# installed, so it finds them as a terminal does: each of those found here
+# resolves in the job to the same program too.
 runtime_text=$(runtime_tools "$factory_scripts" "$home")
 read -r -a runtime_commands <<<"$runtime_text"
-for tool in python3 gh git curl pnpm "${runtime_commands[@]}" node; do
-  found=$(command -v "$tool") || {
-    echo "install.sh: $tool is not on PATH" >&2
-    exit 1
-  }
-  path="$(dirname "$found"):$path"
-done
+installed=()
 for tool in brew claude codex agy gemini; do
-  found=$(command -v "$tool") || continue
-  case ":$path:" in
-    *":$(dirname "$found"):"*) ;;
-    *) path="$path:$(dirname "$found")" ;;
-  esac
+  if [[ $(command -v "$tool") == /* ]]; then installed+=("$tool"); fi
 done
+path=$(job_path install.sh python3 gh git curl pnpm "${runtime_commands[@]}" node ${installed[@]+"${installed[@]}"})
 node=$(command -v node)
 
 # A named installation (FACTORY_INSTALLATION) has its own settings file and its own
