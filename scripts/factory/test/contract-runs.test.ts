@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
@@ -141,7 +141,12 @@ interface World {
   queueBranchesFail?: boolean;
   pulls: OpenPull[];
   files: Record<number, string[]>;
-  calls: { command: string; args: string[]; env?: NodeJS.ProcessEnv }[];
+  calls: {
+    command: string;
+    args: string[];
+    env?: NodeJS.ProcessEnv;
+    cwd?: string;
+  }[];
   testCode: number;
   /** What GitHub's merge ref of a pull request has as its second parent. */
   mergedHead?: string;
@@ -210,6 +215,7 @@ const run: Runner = (command, args, options) => {
     command,
     args,
     ...(options?.env ? { env: options.env } : {}),
+    ...(options?.cwd ? { cwd: options.cwd } : {}),
   });
   const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
   if (
@@ -595,6 +601,25 @@ describe('a pass', () => {
       );
       expect(call.env!.HOME!.startsWith(scratch)).toBe(true);
     }
+  });
+
+  test('each pnpm step runs inside its checkout, never pointed at it from another folder', () => {
+    switchOn();
+    world.pulls = [pull()];
+    pass();
+    // Corepack runs the pnpm that the working folder's package.json pins, and
+    // anywhere else its latest, which refuses the checkout's pinned version.
+    const pnpm = world.calls.filter((call) => call.command === 'pnpm');
+    for (const call of pnpm) expect(call.cwd?.startsWith(scratch)).toBe(true);
+    const steps = new Set(
+      pnpm.map((call) => [basename(call.cwd ?? ''), ...call.args].join(' ')),
+    );
+    expect([...steps].map((step) => step.split(' '))).toEqual([
+      ['factory', 'install', '--frozen-lockfile'],
+      ['product', 'install', '--frozen-lockfile'],
+      ['factory', 'test:contract'],
+      ['factory', 'typecheck:contract'],
+    ]);
   });
 
   test('a failed suite fails its status and the merge job condition, and does not run again', () => {

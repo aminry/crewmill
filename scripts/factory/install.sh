@@ -208,7 +208,7 @@ done
 # The dashboard's browser check and the staging resets use the product's packages;
 # a product with no pnpm lockfile (no Node packages, or another package manager) has none to install.
 if [[ -f $product/pnpm-lock.yaml ]]; then
-  pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+  pnpm_install_in "$product" --frozen-lockfile --prefer-offline
 else
   echo "install.sh: $product has no pnpm-lock.yaml, so no product packages are installed"
 fi

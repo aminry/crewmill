@@ -91,7 +91,7 @@ touch "$FACTORY_HOME/install-started"
 while [ ! -e "$FACTORY_HOME/install-continue" ]; do sleep 0.02; done
 if [ "$TEST_INSTALL" = fail ]; then exit 17; fi
 "$TEST_PNPM" "$@" --offline
-if [ "$TEST_INSTALL" = broken ]; then rm "$2/node_modules/yaml"; fi
+if [ "$TEST_INSTALL" = broken ]; then rm node_modules/yaml; fi
 `,
   );
 

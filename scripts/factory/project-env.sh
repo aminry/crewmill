@@ -64,9 +64,19 @@ project_default_branch() {
   node --disable-warning=ExperimentalWarning --experimental-strip-types "$1/project-cli.ts" default-branch "$2"
 }
 
+# Runs `pnpm install` from inside a folder, never with --dir from another one:
+# Corepack runs the pnpm that the package.json of its working folder pins, and
+# anywhere else its latest, which refuses the folder's pinned packageManager
+# (ERR_PNPM_BAD_PM_VERSION). A job starts in / and an installer in its
+# caller's folder, often the home folder.
+#   pnpm_install_in <folder> [pnpm install option]...
+pnpm_install_in() {
+  (cd -- "$1" && shift && pnpm install "$@")
+}
+
 ensure_factory_dependencies() {
   if [ -f "$1/pnpm-lock.yaml" ] && { [ ! -f "$1/node_modules/.modules.yaml" ] || [ "$1/pnpm-lock.yaml" -nt "$1/node_modules/.modules.yaml" ]; }; then
-    CI=true pnpm --dir "$1" install --ignore-workspace --prod --frozen-lockfile --ignore-scripts --prefer-offline
+    CI=true pnpm_install_in "$1" --ignore-workspace --prod --frozen-lockfile --ignore-scripts --prefer-offline
   fi
 }
 

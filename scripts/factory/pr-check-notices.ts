@@ -122,7 +122,7 @@ const factoryListedChecks = FACTORY.requiredChecks
   .filter((name) => !factoryRequiredJobs.includes(name));
 const factoryJobs = [
   'Typecheck, lint and tests',
-  'Setup plan on Linux',
+  'Setup on Linux',
   'Contract projects',
   ...FACTORY.requiredChecks.map((check) => check.name),
 ];

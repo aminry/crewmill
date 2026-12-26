@@ -53,7 +53,7 @@ for tool in node gh git pnpm; do
   path="$(dirname "$found"):$path"
 done
 # wrangler is installed into the product checkout, once; tick.sh follows the lockfile.
-pnpm --dir "$product" install --frozen-lockfile --prefer-offline
+pnpm_install_in "$product" --frozen-lockfile --prefer-offline
 
 factory_job "$factory_scripts" install "$label" --every "$interval" --log "$home/resets.log" \
   --env "PATH=$path" --env "FACTORY_HOME=$home" --env-if-set FACTORY_INSTALLATION \
