@@ -1,5 +1,8 @@
 import { readInstallations } from '../../installation-registry.ts';
-import { jobPrefixWithName } from '../../installation.ts';
+import {
+  checkInstallationName,
+  jobPrefixWithName,
+} from '../../installation.ts';
 // The `jobs` setup step (docs/plans/easy-setup-and-runtimes.md, "The steps",
 // step 10): detect the installation's jobs (launchd agents on macOS, systemd
 // user units on Linux: platform/scheduler.ts) and their switches, ask for
@@ -515,9 +518,47 @@ export function createJobsStep(
       const userHome = context.userHome ?? context.env.HOME ?? homedir();
       const targets = new Map([[facts.installation, facts.prefix]]);
       if (!facts.installation) {
-        for (const { name } of readInstallations(userHome).installations) {
-          if (name !== 'default')
-            targets.set(name, jobPrefixWithName(facts.prefix, name));
+        let entries: ReturnType<typeof readInstallations>['installations'] = [];
+        try {
+          entries = readInstallations(userHome).installations;
+        } catch (error) {
+          checks.push({
+            name: 'installation-registry',
+            ok: false,
+            lines: [`Cannot read installation registry: ${String(error)}`],
+            fix: 'repair installations.json and run doctor again',
+          });
+        }
+        for (const { name, home } of entries) {
+          if (name === 'default') continue;
+          const settings = detectProjectSettings(
+            context,
+            userHome,
+            name,
+            join(home, 'product'),
+          );
+          targets.set(name, settings.prefix);
+        }
+        // An earlier uninstall may have released the registry entry first.
+        const suffixes = new Set(
+          FACTORY_JOBS.flatMap((job) => job.agents.map((agent) => agent.name)),
+        );
+        for (const label of scheduler.labels()) {
+          for (const base of new Set([CREWMILL_JOB_PREFIX, facts.prefix])) {
+            const stem = jobPrefixWithName(base, '');
+            const start = stem.slice(0, -1);
+            if (!label.startsWith(start)) continue;
+            const split = label.lastIndexOf(stem.slice(-1));
+            if (!suffixes.has(label.slice(split + 1))) continue;
+            const name = label.slice(start.length, split);
+            try {
+              checkInstallationName(name);
+            } catch {
+              continue;
+            }
+            if (!targets.has(name))
+              targets.set(name, jobPrefixWithName(base, name));
+          }
         }
       }
       for (const [installation, prefix] of targets) {

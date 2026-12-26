@@ -1,4 +1,7 @@
-import { registerInstallation } from '../installation-registry.ts';
+import {
+  registerInstallation,
+  registryFile,
+} from '../installation-registry.ts';
 import {
   existsSync,
   mkdirSync,
@@ -1176,9 +1179,13 @@ describe('jobs validation and crewmill doctor', () => {
     expect(await runDoctorSteps(w.deps)).toBe(1);
     expect(w.out.join('\n')).toContain('FACTORY_INSTALLATION=demo ');
     expect(w.out.join('\n')).toContain('io.github.crewmill-demo.watch');
+    writeFileSync(registryFile(w.userHome), '{');
+    writePlist(w.userHome, 'io.github.crewmill-gone.sweep');
     rmSync(join(w.userHome, '.local/bin/crewmill'));
     w.out.length = 0;
     expect(await runDoctorSteps(w.deps)).toBe(1);
+    expect(w.out.join('\n')).toContain('Cannot read installation registry');
+    expect(w.out.join('\n')).toContain('FACTORY_INSTALLATION=gone ');
     expect(w.out.join('\n')).toContain(
       'jobs left behind: io.github.crewmill.collect',
     );
@@ -1423,6 +1430,16 @@ describe('jobs validation and crewmill doctor', () => {
       `plist: ${launchdPlistPath(userHome, 'io.example.old.watch')}`,
     );
     expect(preview).toContain('label: io.example.old.recycle');
+    registerInstallation(
+      'demo',
+      join(userHome, '.local/share/crewmill-demo'),
+      userHome,
+    );
+    writePlist(userHome, 'io.github.crewmill-demo.watch');
+    out.length = 0;
+    expect(await runDoctorSteps(deps)).toBe(1);
+    expect(out.join('\n')).toContain('io.github.crewmill-demo.watch');
+    expect(out.join('\n')).toContain('FACTORY_INSTALLATION=demo ');
   });
 });
 
