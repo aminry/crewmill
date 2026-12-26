@@ -8,6 +8,9 @@
 # reports, a queued pull request whose admission does not hold. Mergify tests
 # the pull request on top of main and the pull requests ahead of it in a draft,
 # then squash-merges it, so main moving needs no branch update or re-review.
+# Every session holds the owner's login, so only the review-gates app's check
+# (factory.gateCheck), which no session can publish, keeps a command the job
+# did not post from landing a head it would not admit (issue 5).
 # The `hold` label keeps a pull request out and takes a queued one out, and
 # while FACTORY_MERGE_QUEUE is `mergify`, FACTORY_MERGE_QUEUE_FREEZE makes the
 # job hold every queued one.
@@ -34,6 +37,9 @@ queue_rules:
       - from-fork
       - check-success = @github-actions/Factory CI result
       - check-success = @github-actions/Public text
+      # The review-gates app's check alone (factory.gateCheck): a queue
+      # command the merge job did not admit waits here until the gates pass.
+      - check-success = @crewmill-review-gates/Review gates
     # The default rule's, word for word (crewmill-project.test.ts), so a
     # fork's draft waits on the contract suites as a branch's does.
     merge_conditions:
@@ -62,6 +68,13 @@ queue_rules:
       # Runs again on a title or body edit, which then takes the pull request
       # out of the queue (.github/workflows/public-text.yml).
       - check-success = @github-actions/Public text
+      # Published only by the review-gates app, from main's own workflow
+      # (.github/workflows/review-gates.yml): a queue command the merge job did
+      # not admit waits here until the gates, fold-ins and fork rules pass, and
+      # a verdict withdrawn while queued takes the pull request out. Never in
+      # merge_conditions, which Mergify reads on the queue draft, where no run
+      # judges.
+      - check-success = @crewmill-review-gates/Review gates
     merge_conditions:
       # A hold added after the checks passed still stops the merge.
       - -label = hold
