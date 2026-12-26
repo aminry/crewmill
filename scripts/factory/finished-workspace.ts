@@ -5,7 +5,6 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -17,30 +16,13 @@ import { isIssueNumber } from './task-runner.ts';
 import { PRODUCT } from './project.ts';
 import type { Runner } from './runner.ts';
 import { taskStore } from './task-store/index.ts';
+import { WORKSPACE_ID } from './runtime/runtime.ts';
+import { holds } from './workspace-holds.ts';
 import { printable } from './printable.ts';
 
 // Only our own fixed explanations can go to the lead. Command errors may
 // contain credentials, filenames or a private remote.
 class Hold extends Error {}
-
-const holds = 'recycle-held-workspaces';
-
-export function heldWorkspaces(home: string): string[] {
-  const dir = join(home, holds);
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .sort()
-    .flatMap((name) => {
-      const [folder, message] = readFileSync(join(dir, name), 'utf8').split(
-        '\n',
-      );
-      if (!folder || !message)
-        return [`unreadable workspace hold ${printable(name)}`];
-      return existsSync(folder)
-        ? [printable(`${message} Folder: ${folder}`)]
-        : [];
-    });
-}
 
 interface Finished {
   run: Runner;
@@ -62,8 +44,7 @@ function merged(run: Runner, branch: string, head: string) {
     PRODUCT.repo,
     '--state',
     'merged',
-    '--head',
-    branch,
+    `--head=${branch}`,
     '--json',
     'headRefOid,isCrossRepository',
   ]);
@@ -77,8 +58,25 @@ function merged(run: Runner, branch: string, head: string) {
 
 function prepare(work: Finished) {
   const { run, folder, checkout, issue, slot, out } = work;
+  const invoke = (cwd: string, args: string[]) =>
+    run(
+      'git',
+      [
+        '--no-replace-objects',
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'commit.gpgsign=false',
+        '-C',
+        cwd,
+        ...args,
+      ],
+      { env: { ...gitEnvironment(), GIT_TERMINAL_PROMPT: '0' } },
+    );
   const at = (cwd: string, ...args: string[]) => {
-    const result = run('git', ['-C', cwd, ...args], { env: gitEnvironment() });
+    const result = invoke(cwd, args);
     if (result.code !== 0) throw new Hold(`git ${args[0]} failed`);
     return result.stdout;
   };
@@ -97,6 +95,8 @@ function prepare(work: Finished) {
   )
     throw new Hold('cannot verify the project worktree');
   const branch = git('symbolic-ref', '--short', 'HEAD').trim();
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]*$/.test(branch))
+    throw new Hold('unsafe branch name');
   const ref = `refs/heads/${branch}`;
   const head = () => git('rev-parse', 'HEAD').trim();
   const before = head();
@@ -133,10 +133,53 @@ function prepare(work: Finished) {
     ref,
     `refs/heads/${PRODUCT.base}`,
   );
-  const pushed = remote
-    .split('\n')
-    .some((line) => line.startsWith(before + '\t'));
-  if (tracked || (!pushed && !merged(run, branch, before))) {
+  const tips = new Map<string, string>();
+  for (const line of remote.trim().split('\n')) {
+    const [sha, name] = line.split('\t');
+    if (sha && name) tips.set(name, sha);
+  }
+  const main = `refs/heads/${PRODUCT.base}`;
+  const reachable = () => {
+    if (tips.get(ref) === before) return true;
+    const base = tips.get(main);
+    if (!base || !/^[a-f0-9]{40}$/.test(base))
+      throw new Hold('cannot verify the base tip');
+    if (before === base) return true;
+    // Origin may have advanced beyond the objects in this checkout. Bring
+    // in its history without touching any shared tracking ref or FETCH_HEAD.
+    const ancestor = () =>
+      invoke(folder, ['merge-base', '--is-ancestor', before, base]).code;
+    let code = ancestor();
+    if (code === 128) {
+      git(
+        'fetch',
+        '--no-write-fetch-head',
+        '--no-tags',
+        '--no-recurse-submodules',
+        '--refmap=',
+        'origin',
+        main,
+      );
+      code = ancestor();
+    }
+    if (code !== 0 && code !== 1)
+      throw new Hold('cannot establish base ancestry');
+    return code === 0;
+  };
+  // Validate the whole list before creating a recovery folder or moving a file.
+  const files = git('ls-files', '--others', '--exclude-standard', '-z').split(
+    '\0',
+  );
+  if (files.pop() !== '') throw new Hold('incomplete untracked listing');
+  for (const file of files) {
+    if (
+      isAbsolute(file) ||
+      file.includes('\uFFFD') ||
+      file.split('/').some((part) => !part || part === '.' || part === '..')
+    )
+      throw new Hold('unexpected untracked path');
+  }
+  if (tracked || (!reachable() && !merged(run, branch, before))) {
     if (
       !issue ||
       !isIssueNumber(issue) ||
@@ -145,13 +188,19 @@ function prepare(work: Finished) {
     )
       throw new Hold('cannot match the branch to a builder issue');
     if (tracked) {
-      git('commit', '-a', '-m', `WIP: save unfinished work for issue ${issue}`);
+      git(
+        'commit',
+        '--no-verify',
+        '-a',
+        '-m',
+        `WIP: save unfinished work for issue ${issue}`,
+      );
     }
     const saved = head();
     expected = saved;
     if (git('symbolic-ref', '--short', 'HEAD').trim() !== branch)
       throw new Hold('branch changed');
-    git('push', '--no-follow-tags', 'origin', `${saved}:${ref}`);
+    git('push', '--no-verify', '--no-follow-tags', 'origin', `${saved}:${ref}`);
     taskStore(run).comment(
       issue,
       `Recycle saved unfinished work on branch \`${branch}\` at \`${saved}\`. Resume from this commit.`,
@@ -160,18 +209,9 @@ function prepare(work: Finished) {
   }
   // Never publish untracked drafts. Keep them privately outside the worktree
   // and outside the scratch sweep. A cross-device move fails closed.
-  const files = git('ls-files', '--others', '--exclude-standard', '-z')
-    .split('\0')
-    .filter(Boolean);
   if (files.length) {
     const saved = mkdtempSync(join(work.home, 'recycle-files-'));
     for (const file of files) {
-      if (
-        isAbsolute(file) ||
-        file.split('/').includes('..') ||
-        file.endsWith('/')
-      )
-        throw new Hold('unexpected untracked path');
       const target = join(saved, file);
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       renameSync(join(folder, file), target);
@@ -183,6 +223,10 @@ function prepare(work: Finished) {
 }
 
 export function readyToArchive(work: Finished): boolean {
+  if (!WORKSPACE_ID.test(work.id)) {
+    work.out('invalid workspace ID');
+    return false;
+  }
   try {
     prepare(work);
     return true;

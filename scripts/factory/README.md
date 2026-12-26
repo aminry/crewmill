@@ -2128,6 +2128,9 @@ It commits tracked edits as WIP and pushes unsaved work to the task branch witho
 It moves untracked files into a private `recycle-files-*` directory in the project home and logs their names and destination.
 If inspection, publication or preservation fails, the slot is freed and the workspace stays for inspection.
 Recycle records the hold under `recycle-held-workspaces/` in the project home and sends one notice to the owning lead.
+The standalone workspace sweep keeps every member of a held worktree even after the normal retention window.
+After verifying the saved work, the lead can clear the corresponding hold file to allow normal sweeping.
+
 `crewmill doctor` shows the reason and path while the folder exists.
 
 Except when left behind, it is never archived while a pull request of its slot or naming its issue is open, in review or in the merge queue, with two exceptions that free the slot at once.

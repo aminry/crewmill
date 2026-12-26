@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { BUILDERS } from '../builders.ts';
 import type { Entry, Routes } from '../capacity.ts';
-import { heldWorkspaces } from '../finished-workspace.ts';
+import { heldWorkspaces } from '../workspace-holds.ts';
 import { appendLines, factoryPaths } from '../log.ts';
 import { PRODUCT_REPO, PROJECT } from '../project.ts';
 import { recycle, sessionSpec, type Deps } from '../recycle.ts';

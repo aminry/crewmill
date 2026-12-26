@@ -152,6 +152,7 @@ test('doctor names a finished workspace held by recycle without failing setup', 
   const { checkout, home } = world();
   const dir = join(home, 'recycle-held-workspaces');
   mkdirSync(dir);
+  mkdirSync(join(dir, 'bad-entry'));
   writeFileSync(
     join(dir, 'ws-123456789abc'),
     checkout + '\nRecycle held workspace ws-123456789abc: git push failed',
@@ -163,6 +164,8 @@ test('doctor names a finished workspace held by recycle without failing setup', 
   );
   expect(await runDoctorSteps(deps)).toBe(0);
   expect(out.join('\n')).toContain('ws-123456789abc: git push failed');
+  expect(out.join('\n')).toContain('unreadable workspace hold bad-entry');
+  expect(out.join('\n')).toContain('project home ' + home);
 });
 
 test("reports everything the doctor reported before steps, plus the state step's verify result, and changes nothing", async () => {

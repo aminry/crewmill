@@ -3191,8 +3191,18 @@ export function ownWorkspace(
     return { stays: 'it is the main checkout' };
   if (folders.some((one) => !underRoots(one, place.roots)))
     return { stays: 'its folder is outside the reviewed roots' };
+  const folder = place.folders.at(-1);
+  if (!folder) return { stays: 'the workspace list gives no folder' };
+  const root = fullPath(folder);
+  if (folders.some((one) => !samePath(one, root)))
+    return { stays: 'the workspace folders disagree' };
   const other = listed.find(
-    (one) => one.id !== old.id && one.workspaceId === old.workspaceId,
+    (one) =>
+      one.id !== old.id &&
+      (one.workspaceId === old.workspaceId ||
+        (one.cwd &&
+          (underRoots(fullPath(one.cwd), [root]) ||
+            underRoots(root, [fullPath(one.cwd)])))),
   );
   return other
     ? { stays: `session ${other.id.slice(0, 8)} also runs in it` }
@@ -4709,7 +4719,7 @@ function reconcileTaskSession(
       run: deps.run,
       home: deps.paths.root,
       checkout: deps.checkout,
-      folder: fullPath(folder || inspected.Cwd || again.cwd!),
+      folder: fullPath(folder!),
       id: workspace.id,
       issue: issue && isIssueNumber(issue) ? issue : null,
       slot,

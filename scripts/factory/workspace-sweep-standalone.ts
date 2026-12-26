@@ -27,6 +27,7 @@
 //     (`crewmill workspace-sweep release <workspace>`), and then its changes
 //     are saved under `kept-changes/` in the installation home first;
 //   - one summary line to the lead only when something was removed or archived.
+import { holds } from './workspace-holds.ts';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -585,6 +586,14 @@ function judgeGroup(
   group: Group,
   released: Record<string, Release>,
 ): Kept | Candidate {
+  // A rejected push can leave a clean local commit. Retain every
+  // workspace on that worktree until the lead resolves the hold.
+  if (
+    group.members.some((one) =>
+      existsSync(join(deps.paths.root, holds, one.id)),
+    )
+  )
+    return { keep: 'held by recycle', finished: false };
   const sessions = judgeSessions(deps, evidence, group);
   if ('keep' in sessions) return sessions;
   const { anchor } = group;

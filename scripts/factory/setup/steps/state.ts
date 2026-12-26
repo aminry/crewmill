@@ -56,7 +56,7 @@ export function createStateStep(
         // log.ts reads the project's settings, which may refuse to load.
         const { factoryPaths } = await import('../../log.ts');
         paths = factoryPaths(context.env);
-        const { heldWorkspaces } = await import('../../finished-workspace.ts');
+        const { heldWorkspaces } = await import('../../workspace-holds.ts');
         for (const hold of heldWorkspaces(paths.root))
           lines.push(`warning: ${hold}`);
         lines.push(

@@ -5655,6 +5655,25 @@ describe('the task runner archives a finished session', () => {
     expect(ownWorkspace(old, [old], place([join(roots[0]!, 'gone')]))).toEqual({
       stays: 'its folder is outside the reviewed roots',
     });
+    expect(ownWorkspace(old, [old], place([inside, undefined]))).toEqual({
+      stays: 'the workspace list gives no folder',
+    });
+    const adjacent = join(roots[0]!, 'adjacent');
+    mkdirSync(adjacent);
+    expect(ownWorkspace(old, [old], place([inside, adjacent]))).toEqual({
+      stays: 'the workspace folders disagree',
+    });
+    const subdir = join(inside, 'nested');
+    mkdirSync(subdir);
+    const guest = {
+      ...old,
+      id: 'abcdef12',
+      workspaceId: 'ws-0123456789ab',
+      cwd: subdir,
+    };
+    expect(ownWorkspace(old, [old, guest], place([inside]))).toEqual({
+      stays: 'session abcdef12 also runs in it',
+    });
     expect(ownWorkspace(old, [old], place([undefined, inside]))).toEqual({
       id: OLD_WORKSPACE,
     });
