@@ -542,7 +542,9 @@ async function run(
       );
     return entry;
   };
-  // Read, change and write the registry in one step under its lock.
+  // Read, change and write the registry in one step under its lock, keeping
+  // what was written.
+  let written: Registry | undefined;
   const change = (
     how: (current: Registry | null) => { next: Registry; message: string },
   ) =>
@@ -550,14 +552,16 @@ async function run(
       root,
       (current) => {
         const { next, message } = how(current);
+        written = next;
         return { next, result: message };
       },
       deps.env,
     );
-  // Say which projects the registry's caps now hold below their own session
-  // limits (cap-warnings.ts): `ids` names them, every enabled one when absent.
+  // Say which projects the registry this command wrote caps below their own
+  // session limits (cap-warnings.ts): `ids` names them, every enabled one
+  // when absent. It only reads, after the write, so it cannot fail the change.
   const warnCaps = (ids?: readonly string[]) => {
-    const next = readRegistry(root);
+    const next = written;
     if (!next) return;
     const entries = ids
       ? next.projects.filter(({ id }) => ids.includes(id))
