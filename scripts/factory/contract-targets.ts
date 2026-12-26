@@ -14,14 +14,21 @@ import {
 } from './projects.ts';
 import type { Runner } from './runner.ts';
 
-export function targetsOf(
+/** A contract target with the registry id it was made from. */
+export interface ProjectTarget {
+  /** The project's id in the registry, which names it on this Mac only. */
+  id: string;
+  target: ContractTarget;
+}
+
+export function projectTargets(
   registry: Registry | null,
   root: string,
   factoryRepo: string,
   originOf: (checkout: string) => string | null,
-): ContractTarget[] {
+): ProjectTarget[] {
   if (!registry) return [];
-  const targets: ContractTarget[] = [];
+  const targets: ProjectTarget[] = [];
   for (const entry of enabledProjects(registry)) {
     if (entry.repo.toLowerCase() === factoryRepo.toLowerCase()) continue;
     const checkout = projectCheckout(root, entry);
@@ -30,12 +37,26 @@ export function targetsOf(
       (existsSync(checkout) ? originOf(checkout) : null) ??
       `https://github.com/${entry.repo}.git`;
     targets.push({
-      context: `Contract: project ${targets.length + 1}`,
-      repo: entry.repo,
-      url,
+      id: entry.id,
+      target: {
+        context: `Contract: project ${targets.length + 1}`,
+        repo: entry.repo,
+        url,
+      },
     });
   }
   return targets;
+}
+
+export function targetsOf(
+  registry: Registry | null,
+  root: string,
+  factoryRepo: string,
+  originOf: (checkout: string) => string | null,
+): ContractTarget[] {
+  return projectTargets(registry, root, factoryRepo, originOf).map(
+    ({ target }) => target,
+  );
 }
 
 export function contractTargets(
@@ -43,8 +64,17 @@ export function contractTargets(
   factoryRepo: string,
   env: NodeJS.ProcessEnv = process.env,
 ): ContractTarget[] {
+  return installationTargets(run, factoryRepo, env).map(({ target }) => target);
+}
+
+/** The installation's targets with their ids (`crewmill contract local`). */
+export function installationTargets(
+  run: Runner,
+  factoryRepo: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ProjectTarget[] {
   const root = installationRoot(env);
-  return targetsOf(readRegistry(root), root, factoryRepo, (checkout) => {
+  return projectTargets(readRegistry(root), root, factoryRepo, (checkout) => {
     const result = run('git', ['-C', checkout, 'remote', 'get-url', 'origin']);
     return result.code === 0 && result.stdout.trim()
       ? result.stdout.trim()
