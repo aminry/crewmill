@@ -1,6 +1,7 @@
 // The defaults layer of the project file (project-defaults.ts): a short file
-// that states only what is its own loads, every current file loads exactly as
-// written, and a field the schema does not know still fails with its path.
+// that states only what is its own loads, a file that states every field loads
+// exactly as written, and a field the schema does not know still fails with
+// its path.
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -212,14 +213,13 @@ test('the commands load a solo starter file as they load any project', () => {
 
 // Before the defaults layer the loader gave back the file as written, every
 // field being required; it still does for a file that states every field.
-test.each([
-  [
-    'the example project',
-    'scripts/factory/example-project/.factory/project.yml',
-  ],
-  ["the factory's own project", '.factory/project.yml'],
-])('%s loads to the same settings as before', (_name, path) => {
-  const yaml = readFileSync(join(root, path), 'utf8');
+// The factory's own file now leaves its defaults out, and
+// .factory/crewmill-project.test.ts compares it with what it stated before.
+test('the example project loads to the same settings as before', () => {
+  const yaml = readFileSync(
+    join(root, 'scripts/factory/example-project/.factory/project.yml'),
+    'utf8',
+  );
   expect(load(yaml)).toStrictEqual(parse(yaml));
 });
 

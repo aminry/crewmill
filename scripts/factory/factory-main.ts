@@ -69,6 +69,7 @@
 //   crewmill seat-hours <from> <to> [--seats a,b]  the builder seats' working, idle and gone hours and the landed pull requests between two times (seat-hours.ts)
 //   crewmill seat <action>           maintain private seat assignments, intent and migration
 //   crewmill send [--interrupt] <role> "<message>"  a message to the live session of a role (rm, g5, g6, lead, backend-a ...): refuses an archived or closed one
+//   crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)
 //   crewmill setup [<owner/repo>] [--dry-run] [--yes] [--answers <file>] [--only <step>] [--plan --json] [--approve <step>=<digest> --owner-words <words>]  run the setup steps in order: each detects what is in place, asks what it still needs, previews its exact changes and makes them once confirmed (--yes), then verifies; --dry-run and --plan --json only preview; from the lead session an approval step (GitHub settings, the merge queue, jobs, paid sessions) applies only the plan digest the owner said yes to, which --approve records with --owner-words
 //   crewmill slots                    show the live shared heavy slots
 //   crewmill snapshot
@@ -84,13 +85,29 @@
 //   crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
 //   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
+import process from 'node:process';
 import { commandPaths, commandRegistry } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
   const command = verb && (await commandRegistry()).get(verb);
-  if (command) return command.run(rest, verb);
+  if (command && !command.job) return command.run(rest, verb);
+  if (command)
+    try {
+      return await command.run(rest, verb);
+    } catch (error) {
+      // Right after a host restart the runtime's daemon may not be back yet:
+      // the job's next tick tries again, and the watch says so if it stays
+      // down. The passes read the runtime before they record their tick.
+      const { daemonDownLine, runtimeDaemonDown } =
+        await import('./runtime/runtime.ts');
+      if (!runtimeDaemonDown(error)) throw error;
+      process.stdout.write(
+        `${new Date().toISOString()} ${daemonDownLine(error.daemonDown)}\n`,
+      );
+      return 0;
+    }
   // Unrecognised commands used to make the project home before printing usage.
   await commandPaths();
   return unknownCommand();

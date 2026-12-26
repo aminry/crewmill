@@ -51,6 +51,12 @@ import {
 } from '../contract-runs.ts';
 import { targetsOf } from '../contract-targets.ts';
 import {
+  CONTRACT_TIMES,
+  contractTimesLines,
+  readTestTimes,
+  TEST_TIME_PREFIX,
+} from '../contract-times.ts';
+import {
   PACE_INTERVAL_MS,
   PACE_SLICE_MS,
   paceSummary,
@@ -165,6 +171,10 @@ interface World {
   typeCode?: number;
   /** What `pnpm test:contract` prints, in place of its default line. */
   testOutput?: string;
+  /** What it prints, by the factory ref, in place of `testOutput`. */
+  testOutputOf?: (ref: string) => string;
+  /** How `pnpm install` exits; 0 by default. */
+  installCode?: number;
   /** The commit a fetched `/head` ref is at, in place of HEAD. */
   headOf?: (ref: string) => string;
   /** What `gh api repos/<repo>/pulls/<n>` says of a pull request now, as `<state> <head>`. */
@@ -291,12 +301,17 @@ const run: Runner = (command, args, options) => {
     (world.testedAt ??= []).push(Date.now());
     return {
       code: world.onTest?.(factoryRef) ?? world.testCode,
-      stdout: world.testOutput ?? `${SECRET_NAME} test output`,
+      stdout:
+        world.testOutputOf?.(factoryRef) ??
+        world.testOutput ??
+        `${SECRET_NAME} test output`,
       stderr: '',
     };
   }
   if (command === 'pnpm' && args.includes('typecheck:contract'))
     return { code: world.typeCode ?? 0, stdout: '', stderr: '' };
+  if (command === 'pnpm' && args.includes('install') && world.installCode)
+    return { code: world.installCode, stdout: '', stderr: 'no store' };
   if (command === 'pnpm') return ok();
   return { code: 1, stdout: '', stderr: `unexpected ${command}` };
 };
@@ -550,6 +565,7 @@ describe('a pass', () => {
       expect(Object.keys(call.env!).sort()).toEqual(
         [
           'CI',
+          'FACTORY_TEST_TIMES',
           'GIT_CONFIG_NOSYSTEM',
           'GIT_TERMINAL_PROMPT',
           'HOME',
@@ -579,6 +595,129 @@ describe('a pass', () => {
     world.calls = [];
     pass();
     expect(testRuns()).toEqual([]);
+  });
+
+  test("each run that ran the tests keeps every passed test's duration and limit from its log, whether the run passed or failed", () => {
+    switchOn();
+    world.pulls = [pull()];
+    const time = (name: string, ms: number) =>
+      `${TEST_TIME_PREFIX}${JSON.stringify({ file: 'scripts/factory/contract/hooks.test.ts', name, ms, timeoutMs: 30_000, state: ms > 30_000 ? 'failed' : 'passed' })}`;
+    // The base branch passes; the pull request's run times one test out,
+    // which is left out: the run is red and its owner hears of it.
+    world.onTest = (ref) => (ref === 'refs/heads/main' ? 0 : 1);
+    const outputs: Record<string, string> = {
+      'refs/heads/main': `${time('hooks > runs the hook', 19_000)}\n${time('hooks > is quick', 40)}\n`,
+      'refs/pull/7/merge': `${time('hooks > runs the hook', 27_000)}\n${time('hooks > is quick', 30_004)}\n FAIL  |contract| scripts/factory/contract/hooks.test.ts > hooks > is quick\n`,
+    };
+    world.testOutputOf = (ref) => outputs[ref] ?? '';
+    const { lines } = pass();
+    expect(lines.filter((one) => one.includes('test times'))).toEqual([]);
+    const project = readTestTimes(root).projects[`owner/${SECRET_NAME}`]!;
+    expect(project.context).toBe('Contract: project 1');
+    expect(project.runs.map(({ head }) => head)).toEqual([MAIN, HEAD]);
+    const logOf = (head: string) =>
+      readContractState(root).heads[head]!.results['Contract: project 1']!.log!;
+    expect(project.runs.map(({ log }) => log)).toEqual([
+      logOf(MAIN),
+      logOf(HEAD),
+    ]);
+    expect(project.tests).toEqual({
+      'scripts/factory/contract/hooks.test.ts > hooks > runs the hook': {
+        timeoutMs: 30_000,
+        ms: [19_000, 27_000],
+      },
+      'scripts/factory/contract/hooks.test.ts > hooks > is quick': {
+        timeoutMs: 30_000,
+        ms: [40, null],
+      },
+    });
+    expect(statSync(join(root, CONTRACT_TIMES)).mode & 0o777).toBe(0o600);
+    expect(contractTimesLines(root)).toEqual([
+      'Contract tests near their time limit (slowest of the last 20 runs over 60%): 1',
+      'Contract: project 1: scripts/factory/contract/hooks.test.ts > hooks > runs the hook: slowest 27 s, median 23 s of its 30 s limit (90%) in 2 of 2 runs',
+    ]);
+    expect(
+      readFileSync(join(root, CONTRACT_RUNS_LOGS, logOf(HEAD)), 'utf8'),
+    ).toContain('test times: 1 test kept');
+  });
+
+  test('a run the host starved keeps no test times, and says so in its log', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.pace = paced(5);
+    world.testOutput = `${TEST_TIME_PREFIX}${JSON.stringify({ file: 'scripts/factory/contract/hooks.test.ts', name: 'slow only here', ms: 29_000, timeoutMs: 30_000, state: 'passed' })}\n`;
+    const { lines } = pass();
+    expect(lines.filter((one) => one.includes('test times'))).toEqual([]);
+    expect(existsSync(join(root, CONTRACT_TIMES))).toBe(false);
+    expect(runLogs().join('')).toContain(
+      'test times: not kept, the host starved the run\n',
+    );
+  });
+
+  test('a project no longer among the targets is dropped from the record at the next run', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testOutput = `${TEST_TIME_PREFIX}${JSON.stringify({ file: 'scripts/factory/contract/hooks.test.ts', name: 'a test', ms: 25_000, timeoutMs: 30_000, state: 'passed' })}\n`;
+    const second: ContractTarget = {
+      context: 'Contract: project 2',
+      repo: 'owner/second',
+      url: 'https://github.com/owner/second.git',
+    };
+    pass(true, [...targets, second]);
+    expect(Object.keys(readTestTimes(root).projects).sort()).toEqual([
+      'owner/second',
+      `owner/${SECRET_NAME}`,
+    ]);
+    // The first project leaves the registry; the second takes its place.
+    world.pulls = [pull({ headRefOid: OLD_HEAD })];
+    world.mergedHead = OLD_HEAD;
+    pass(true, [{ ...second, context: 'Contract: project 1' }]);
+    expect(Object.keys(readTestTimes(root).projects)).toEqual(['owner/second']);
+    expect(contractTimesLines(root)).toEqual([
+      'Contract tests near their time limit (slowest of the last 20 runs over 60%): 1',
+      'Contract: project 1: scripts/factory/contract/hooks.test.ts > a test: slowest 25 s, median 25 s of its 30 s limit (83%) in 2 of 2 runs',
+    ]);
+  });
+
+  test('a record that cannot be written is said in one line, and the run is judged as before', () => {
+    switchOn();
+    world.baseUnlisted = true;
+    world.pulls = [pull()];
+    world.testOutput = `${TEST_TIME_PREFIX}${JSON.stringify({ file: 'scripts/factory/contract/hooks.test.ts', name: 'a test', ms: 25_000, timeoutMs: 30_000, state: 'passed' })}\n`;
+    // A folder where the record goes: the rename fails.
+    mkdirSync(join(root, CONTRACT_TIMES, 'x'), { recursive: true });
+    const { lines } = pass();
+    expect(
+      lines.filter((one) => one.includes('test times cannot be kept')),
+    ).toHaveLength(1);
+    expect(
+      readdirSync(root).filter((name) => name.startsWith(`${CONTRACT_TIMES}.`)),
+    ).toEqual([]);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+  });
+
+  test('a log no test times can be read from is skipped with one line, and the run is judged as before', () => {
+    switchOn();
+    world.pulls = [pull()];
+    const { lines } = pass();
+    const logOf = (head: string) =>
+      readContractState(root).heads[head]!.results['Contract: project 1']!.log!;
+    expect(lines.filter((one) => one.includes('test times'))).toEqual([
+      `contract-runs: main at cccccccc: Contract: project 1: no test times can be read from ${logOf(MAIN)}, so none are kept`,
+      `contract-runs: pr:7 at aaaaaaaa: Contract: project 1: no test times can be read from ${logOf(HEAD)}, so none are kept`,
+    ]);
+    expect(existsSync(join(root, CONTRACT_TIMES))).toBe(false);
+    expect(contractProblem(readContractState(root), HEAD)).toBeNull();
+    // A run that never reached the tests has no times to read.
+    world.pulls = [pull({ headRefOid: OLD_HEAD })];
+    world.mergedHead = OLD_HEAD;
+    world.installCode = 1;
+    world.calls = [];
+    const again = pass();
+    expect(testRuns()).toEqual([]);
+    expect(again.lines.filter((one) => one.includes('test times'))).toEqual([]);
   });
 
   test('a failed suite keeps the first test Vitest reported failing, for the contract notices', () => {

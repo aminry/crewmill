@@ -366,6 +366,11 @@ export interface ProjectFile {
     suiteRoots?: Record<string, string[]>;
   };
   notices?: Partial<NoticeSettings>;
+  /** The factory's own sessions of the project's team. */
+  sessions?: {
+    /** Days an archived session is kept before the retention pass may delete it (session-retention.ts). */
+    retentionDays?: number;
+  };
   product: {
     repo: string;
     owner: string;

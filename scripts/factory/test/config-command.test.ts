@@ -1115,6 +1115,31 @@ test.each([
   },
 );
 
+test('shows the default session retention, applies a retentionDays override and resets it', () => {
+  const f = fixture();
+  const show = () => JSON.parse(f.run(['config', 'show']).stdout).sessions;
+  expect(show()).toEqual({ retentionDays: 30 });
+  expect(f.apply({ sessions: { retentionDays: 90 } }).status).toBe(0);
+  expect(show()).toEqual({ retentionDays: 90 });
+  expect(f.apply({ sessions: null }).status).toBe(0);
+  expect(show()).toEqual({ retentionDays: 30 });
+});
+
+test.each([
+  [30],
+  [{ retentionDays: 13 }],
+  [{ retentionDays: 3651 }],
+  [{ retentionDays: 20.5 }],
+  [{ extra: true }],
+])(
+  'rejects invalid sessions patch %j without writing an audit event',
+  (bad) => {
+    const f = fixture();
+    expect(f.apply({ sessions: bad }).status).toBe(2);
+    expect(existsSync(f.log)).toBe(false);
+  },
+);
+
 test('config apply overrides project.yml mainSafety defaults and next process reads them', () => {
   // The example's own mainSafety block is kept, with these defaults added.
   const project = parse(defaultProjectYaml()) as {

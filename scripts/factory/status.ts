@@ -117,6 +117,8 @@ export interface StatusInput {
   queueGate?: string | null;
   /** Fork pull requests the contract runs hold (contractForksLine). */
   contractForks?: string | null;
+  /** Contract tests near their time limit: a header, then one per test (contractTimesLines). */
+  contractTimes?: string[];
   factoryReleaseBlock?: ReturnType<typeof readFactoryReleaseBlock>;
   mainSafety?: string;
   mainHealth?: string;
@@ -870,6 +872,11 @@ export function statusLines(input: StatusInput): string[] {
   if (input.queueGate) lines.push(input.queueGate);
   if (input.mainSafety) lines.push(input.mainSafety);
   if (input.contractForks) lines.push(input.contractForks);
+  if (input.contractTimes?.length) {
+    const [head, ...tests] = input.contractTimes;
+    lines.push(head!);
+    if (tests.length) lines.push(capped(tests, 8, ' tests'));
+  }
   if (input.mainHealth) lines.push(input.mainHealth);
   // The header, then the entries, soonest to expire first, as a list the
   // report may shorten.

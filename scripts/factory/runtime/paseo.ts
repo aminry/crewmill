@@ -130,6 +130,39 @@ export const paseoUsageArgs = (): string[] => [
 /** Exact `paseo` argument list for listing Paseo projects. */
 export const paseoProjectListArgs = (): string[] => ['project', 'ls', '--json'];
 
+/** Exact `paseo` argument list for reading the daemon's status. */
+export const paseoStatusArgs = (): string[] => ['status', '--json'];
+
+/**
+ * When the daemon's worker started, from `paseo status --json` (paseo
+ * 0.22.4): `startedAt` is the daemon supervisor's start, and `workerPid` the
+ * worker the sessions run under, which `paseo daemon restart` restarts alone.
+ * The later of the two, so a worker restart counts. The worker's start is
+ * what `ps` prints, to the second, in local time; it is left out when it
+ * cannot be read or is no time the worker could have started at (before
+ * the second the daemon started, or after `now`).
+ */
+export function paseoStartedAt(
+  status: unknown,
+  workerStart: (pid: number) => string,
+  now: number = Date.now(),
+): Date | undefined {
+  if (!isRecord(status) || typeof status.startedAt !== 'string')
+    return undefined;
+  const daemon = Date.parse(status.startedAt);
+  if (!Number.isFinite(daemon) || daemon > now) return undefined;
+  const pid = status.workerPid;
+  const worker =
+    typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 1
+      ? Date.parse(workerStart(pid))
+      : NaN;
+  return new Date(
+    Number.isFinite(worker) && worker >= daemon - 1000 && worker <= now
+      ? Math.max(daemon, worker)
+      : daemon,
+  );
+}
+
 /** Exact `paseo` argument list for listing Paseo schedules/heartbeats. */
 export const paseoScheduleListArgs = (): string[] => [
   'schedule',
@@ -332,6 +365,17 @@ export const paseoArchiveArgs = (
   'archive',
   requirePositional(id, 'session id'),
   ...(force ? ['--force'] : []),
+];
+
+/**
+ * Exact `paseo` argument list that hard-deletes a session. Paseo takes an ID
+ * prefix here, so only a whole session ID is passed: a prefix could name
+ * another session.
+ */
+export const paseoDeleteArgs = (id: string): string[] => [
+  'delete',
+  requireValue(id, 'session id', PASEO_SESSION_ID),
+  '--json',
 ];
 
 /** Exact `paseo` argument list that archives a workspace. */
@@ -715,8 +759,8 @@ function commandFailed(args: string[], result: RunResult): RuntimeError {
   const request = args.slice(0, 2).join(' ');
   const shown = request.length > 120 ? `${request.slice(0, 117)}...` : request;
   // A `--json` command's error is a JSON object over several lines.
-  const firstLine =
-    paseoError(result)?.message ?? result.stderr.trim().split('\n')[0] ?? '';
+  const error = paseoError(result);
+  const firstLine = error?.message ?? result.stderr.trim().split('\n')[0] ?? '';
   return new RuntimeError(
     `paseo ${shown} ${result.signal ? `was stopped by ${result.signal}` : 'failed'}: ${firstLine}`.slice(
       0,
@@ -728,9 +772,15 @@ function commandFailed(args: string[], result: RunResult): RuntimeError {
       stderr: result.stderr,
       ...(result.signal ? { signal: result.signal } : {}),
       reason: 'command-failed',
+      ...(error && DAEMON_DOWN.has(error.code)
+        ? { daemonDown: { runtime: 'paseo', code: error.code } }
+        : {}),
     },
   );
 }
+
+/** The codes of a `--json` command that no daemon answered (paseo 0.22.4). */
+const DAEMON_DOWN = new Set(['DAEMON_NOT_RUNNING', 'DAEMON_UNREACHABLE']);
 
 /** A write's answer: nothing, or the RuntimeError of a command that failed or was stopped. */
 function ran(args: string[], result: RunResult): void {
@@ -956,6 +1006,25 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
       });
     },
 
+    startedAt(): Date {
+      const args = paseoStatusArgs();
+      const result = run('paseo', args, { timeoutMs: 10_000 });
+      const at = paseoStartedAt(parseJson(args, result), (pid) => {
+        const ps = run('ps', ['-o', 'lstart=', '-p', String(pid)], {
+          timeoutMs: 10_000,
+        });
+        return ps.code === 0 && !ps.signal ? ps.stdout.trim() : '';
+      });
+      if (!at)
+        throw new RuntimeError('paseo status named no daemon start time', {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'invalid-shape',
+        });
+      return at;
+    },
+
     schedules(): RuntimeSchedule[] {
       const args = paseoScheduleListArgs();
       const result = run('paseo', args);
@@ -1093,6 +1162,19 @@ export function createPaseoRuntime(run: Runner): AgentRuntime {
     archive(id: string, options: { force?: boolean } = {}): void {
       const args = paseoArchiveArgs(id, options);
       ran(args, run('paseo', args));
+    },
+
+    delete(id: string): void {
+      const args = paseoDeleteArgs(id);
+      const result = run('paseo', args);
+      if (paseoError(result)?.code === 'AGENT_NOT_FOUND')
+        throw new RuntimeError(`paseo has no session ${id}`, {
+          code: result.code,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          reason: 'not-found',
+        });
+      ran(args, result);
     },
 
     resume(id: string, prompt: string): Delivery {
