@@ -1,48 +1,22 @@
 # Dashboard design
 
-Open [the prototype](index.html) locally at 390 and 1280 CSS pixels.
-Choose Beacon, answer its question, then follow Plan to Control room and expand the review timeline.
-Switch to All projects to see the other question and both agents.
-Reload to reset the fictional snapshot.
-The owner reviews these flows and the stack choice before shell work starts.
+Run `node docs/dashboard/serve.mjs` after the frozen workspace install and open http://127.0.0.1:4350.
+Run `node docs/dashboard/check.mjs` with Playwright Chromium installed to reproduce all screenshots and exercise confirmation.
+Reload to reset the fictional data.
+Messages, release, output and passkey confirmation are local simulations.
 
-## Navigation and layout
+Inbox collects decisions and links to issue timelines.
+Control room groups tasks by delivery stage while Agents lists the fifteen active sessions.
+Plan follows export dependencies into the same timeline.
+Analytics compares the last week and first-pass outcomes.
+Use Cmd-K to find tasks, arrows to move between buttons, Enter to activate and Escape to dismiss.
 
-Start in Inbox across all projects so a quiet project cannot hide another project's decision.
-Keep the selected scope across all five destinations and show project and agent on every record.
-Use stable project and record IDs in production URLs so Back restores scope and detail.
-Group Usage and cost, Setup and Settings under More in the shell.
-Keep lead chat available from each view with the selected project explicit before sending.
-Preserve existing setup questions, push preferences and task links.
+The system uses a 4 px spacing unit, 12 px metadata, 14 px controls, 22 px card headings and 34 px page titles.
+Paper and ink sit above a cool grey canvas with violet actions and mint activity indicators.
+The navigation moves to the bottom on small screens.
 
-At 320 pixels stack cards and lanes in reading order, wrap actions and scroll only the navigation strip horizontally.
-At desktop widths cap content at 1080 pixels and arrange lanes three across.
-Use system type at 16px with 1.5 line height, 32-52px headings, a 4px spacing scale and 44px minimum targets.
-Use forest green for selection and actions, neutral surfaces and thin borders for grouping, and text for state.
-Follow system colour preference using the prototype's light and dark tokens.
-Keep visible focus rings, native disclosures and labelled controls.
-Offer 1 through 5 in navigation order, with a disable setting and suppression in editable controls.
-Tab and Enter reach the same actions.
-Move focus to the heading after removal and announce the result politely.
-
-## Live behaviour
-
-Render a complete snapshot first and poll for newer revisions with one outstanding request per scope.
-Discard late responses after scope changes.
-Patch keyed rows while preserving focus, expanded timelines and scroll position.
-Buffer output in a bounded tail and offer Jump to latest when reading older lines.
-Announce counts instead of streaming every line to screen readers.
-On disconnect retain the last snapshot with its timestamp and Retry, disabling answers until refreshed.
-Show All caught up only after a successful empty response.
-Bind passkey confirmation to project, item and answer and remove the row only after acknowledgement.
-For production, secrets, billing and data show the exact terminal instruction supplied by the server.
-
-## Stack decision
-
-Recommend server-rendered HTML with small plain JavaScript modules and shared CSS.
-The static exercise uses one scoped list for five views, native disclosure for timelines and fragment history for navigation without dependencies or compilation.
-It also exposes a limit: replacing the list closes disclosures and loses focus, so production needs stable keyed updates.
-Test server markup with existing view tests and exercise scope changes, delayed responses and keyboard focus in a browser.
-A component framework would simplify reconciliation for independently streaming cards and editable graphs, at the cost of a compiler, bundle verification and release assets for source installs.
-Revisit it if a live board trial loses focus or requires custom reconciliation across multiple views.
-The prototype exercises local interactions only and leaves streaming performance unmeasured.
+Preact provides keyed reconciliation for streaming cards and familiar JSX with a small runtime.
+esbuild bundles only imported Lucide icons and application code in memory on startup.
+The prototype lives outside package files.
+Shipping requires building static assets before packing and staging source installs, including the same assets in both and verifying their presence.
+Serve scripts from self under CSP and move dynamic inline styles to classes before enforcing self-only styles.
