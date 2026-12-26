@@ -620,9 +620,9 @@ export interface ProjectFile {
     areas: string;
     notebookDir?: string;
     startsPerTick: number;
-    maxCpuLoadPct: number;
-    maxMemoryUsedPct: number;
-    minFreeDiskPct: number;
+    maxCpuLoadPct?: number;
+    maxMemoryUsedPct?: number;
+    minFreeDiskPct?: number;
     maxBuilderSessions: number;
     /** @deprecated Use the headroom-based admission policy. */
     maxBuilderSessionsWithoutAccount?: { account: string; limit: number };

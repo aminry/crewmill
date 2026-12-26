@@ -257,6 +257,11 @@ test('one CLI call applies two seats and a builder cap to the next process and a
   const before = JSON.parse(
     JSON.stringify(operatingSettings(loadProjectFile(f.checkout))),
   );
+  expect(before).toMatchObject({
+    maxCpuLoadPct: 150,
+    maxMemoryUsedPct: 99,
+    minFreeDiskPct: 5,
+  });
   const patch = {
     addBuilderSeats: extraSeats,
     maxCpuLoadPct: 100000,
