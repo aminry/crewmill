@@ -49,6 +49,7 @@ export type TurnOutcome =
 
 /** The turn a session is running now. */
 export interface ActiveTurn {
+  starting?: import('./turn-host.ts').TurnLaunch;
   n: number;
   /** The CLI's pid, which leads the turn's own process group. */
   pid: number;

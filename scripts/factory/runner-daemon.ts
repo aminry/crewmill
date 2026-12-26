@@ -26,8 +26,10 @@ import { sessionWork } from './session-work.ts';
 import { realRunner } from './runner.ts';
 
 type Key = Pick<TurnRef, 'session' | 'n'>;
+export type Cursor = { turn: Key; output: number; stderr: number };
 export type Request = { version: number } & (
   | { op: 'hello' }
+  | { op: 'batch'; turns: Cursor[] }
   | { op: 'start'; launch: TurnLaunch }
   | { op: 'poll'; turn: Key; output: number; stderr: number }
   | { op: 'signal'; turn: Key; signal: 'SIGTERM' | 'SIGKILL' }
@@ -190,11 +192,16 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
     }
     return { pid, running };
   }
-  return (r: Request) => {
+  function handle(r: Request): unknown {
     if (r.version !== 1) throw Error('runner requires version 1');
     const { blocks, bavail } = statfsSync(home);
     const usedPct = 100 * (1 - bavail / blocks);
     switch (r.op) {
+      case 'batch':
+        return r.turns.map((cursor) => ({
+          ...cursor,
+          data: handle({ version: 1, op: 'poll', ...cursor }),
+        }));
       case 'hello':
         return { home, platform: process.platform, version: 1 };
       case 'leaders':
@@ -284,6 +291,8 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
         }
         const result = (() => {
           try {
+            const refusal = host.refusal(l.provider, l.variables);
+            if (refusal) return { error: refusal };
             return host.start(l);
           } catch (error) {
             failedStart();
@@ -320,7 +329,8 @@ export function handler(home: string, stopPct = 95, budgetGb = 50) {
       default:
         throw Error('unknown operation');
     }
-  };
+  }
+  return handle;
 }
 
 export function privateHome(home: string) {
