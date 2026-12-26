@@ -37,14 +37,26 @@ if [[ ! -f $app/scripts/factory/dashboard/server.ts || ! -d $product ]]; then
   exit 1
 fi
 # The scheduler starts jobs with a bare PATH: give it the tools' directories as
-# they are found now (node runs both; the truth check runs git and gh).
+# they are found now (node runs both; the truth check runs git and gh). The
+# setup page runs `crewmill setup --plan --json`, which checks the tools the
+# collect job runs and the provider CLIs and Homebrew wherever they are
+# installed, so it finds them as a terminal does.
 path=/usr/bin:/bin:/usr/sbin:/sbin
-for tool in gh git node; do
+runtime_text=$(runtime_tools "$factory_scripts" "$home")
+read -r -a runtime_commands <<<"$runtime_text"
+for tool in python3 gh git curl pnpm "${runtime_commands[@]}" node; do
   found=$(command -v "$tool") || {
     echo "install.sh: $tool is not on PATH" >&2
     exit 1
   }
   path="$(dirname "$found"):$path"
+done
+for tool in brew claude codex agy gemini; do
+  found=$(command -v "$tool") || continue
+  case ":$path:" in
+    *":$(dirname "$found"):"*) ;;
+    *) path="$path:$(dirname "$found")" ;;
+  esac
 done
 node=$(command -v node)
 

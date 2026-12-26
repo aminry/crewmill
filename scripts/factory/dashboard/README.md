@@ -57,6 +57,32 @@ Each challenge signs the project's repository, and the dashboard folds the answe
 The decision appears in that project's event log and snapshot.
 The Passkeys control manages the installation's shared keys.
 
+## The setup page
+
+`/setup` (with `?project=<id>` in an installation with several projects) shows the project's setup plan: what `crewmill setup <owner/repo> --plan --json` finds, what it still asks and the exact changes it would make.
+The bar links to it on wider screens, and a link under every view does on a phone.
+Each step shows its detection lines, every question with its suggestion and reason (a secret's only says where it is answered), the preview of each change and why the step needs the owner's yes.
+On this Mac's port the page only reads the plan; on the tailnet the owner can apply a step with a passkey (below).
+
+The plan is read with the dashboard's own release, in the project's environment, only when the owner asks: on the page's first open and on **Refresh**, never on a timer.
+A refresh is a POST to `/api/setup/refresh` whose `Origin` is the page's own, port included (on the tailnet, the configured origin), and one pressed while a read is going joins that read, so the owner's login reads GitHub once per read.
+A read that does not stop within five seconds of its timeout is killed.
+A read takes up to a minute and stops after three, and the page says how old the plan it shows is.
+A read that fails (the command exits non-zero, prints no plan, or prints one that does not follow `setup/plan.schema.json`) shows why and no steps, never the plan of an earlier read.
+Every string of the plan is shown as text: HTML-escaped, with each character a terminal or the browser's bidirectional layout acts on written as a `\u` escape (`printable.ts`), since names and file contents come from the repository.
+`install.sh` gives the job the tools the plan checks (those of the collect job, and Homebrew and the provider CLIs where they are installed), so it sees what a terminal does.
+
+### Apply a step with the owner's passkey
+
+On the tailnet page each step with changes to make has **Apply**, for exactly the plan the page shows (its `digest`); this Mac's page says where to find it.
+Apply asks `POST /api/setup/apply/challenge` for a one-use challenge over the project, the step and that digest, valid for two minutes, and has the owner's passkey sign it.
+`POST /api/setup/apply` checks the assertion against the owner keys on factory origin/main before anything runs, then runs `crewmill setup <owner/repo> --only <step> --yes --approve <step>=<digest> --owner-passkey -` in the project's environment with the proof on standard input (`src/setup-apply.ts`).
+Both routes exist only on the tailnet listener, from the configured origin, like owner answers.
+A digest that is not the latest plan's is refused with a prompt to refresh the plan, and so is a run whose step plans something else by the time it runs (setup exits 3).
+The setup run checks the passkey again, records the yes with its assertion in `setup-state.json` (`by: owner:<device>`), refuses one already used, and makes that step's changes only.
+One apply runs at a time per project; while it runs the page says so, and when it ends the plan is read again.
+The page keeps each step's latest outcome (applied, not applied because the plan changed, refused, or failed) with the run's output, opened at its end when it did not apply.
+
 ## Keep it running
 
 `install.sh` installs it as a launchd agent, `io.github.crewmill.dashboard`, with the truth check (`io.github.crewmill.truth`, below), after the factory's own `scripts/factory/install.sh`:
@@ -125,11 +151,14 @@ CI runs the comparison and the parsing on fixtures (`test/truth.test.ts`).
 ## Checks
 
 - `pnpm exec vitest run scripts/factory`: the view model, renderer, log reader, access rules, config and server, on temporary directories.
-- The browser check renders every view of every fixture variant at 390, 1024 and 1440 px wide, light and dark, and fails on a console error, horizontal overflow, a child spilling out of its box, or clipped text. It then checks live updates and reconnection. It writes a screenshot of each screen for a pixel pass:
+- The browser check renders every view of every fixture variant at 390, 1024 and 1440 px wide, light and dark, and fails on a console error, horizontal overflow, a child spilling out of its box, or clipped text, and the setup page with a plan, a failed read and a read going. It then checks live updates, reconnection and the setup page's Refresh. It writes a screenshot of each screen for a pixel pass:
 
   ```sh
-  scripts/program/heavy.sh node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/check.ts /tmp/dash-shots
+  node --disable-warning=ExperimentalWarning --experimental-strip-types scripts/factory/dashboard/check.ts <out dir> [variant ...]
   ```
+
+  It loads the project's settings like every command, so outside an installation's commands set `FACTORY_PRODUCT_DIR` to a product checkout.
+  The variants are the fixture's, `projects`, `setup` and `live`.
 
 ## Add or remove an owner passkey
 

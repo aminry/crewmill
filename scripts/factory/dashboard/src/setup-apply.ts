@@ -37,6 +37,7 @@ import {
   type AnswerRoutes,
   type ApiResult,
 } from './answers.ts';
+import { KILL_AFTER_MS, planCommand, SetupPlans } from './setup-plan.ts';
 
 /** The exit status of a setup run that refused its arguments or the yes. */
 export const REFUSED_EXIT = 2;
@@ -416,15 +417,20 @@ export function applyCommand(options: ApplyCommandOptions): ApplyRun {
         'data',
         (chunk: string) => (stderr = keep(stderr + chunk)),
       );
+      let killer: NodeJS.Timeout | undefined;
       const timer = setTimeout(() => {
         failure ??= `it took longer than ${duration(timeoutMs)} and was stopped`;
         child.kill('SIGTERM');
+        // A run that does not stop when asked is stopped outright, so the
+        // page can apply again.
+        killer = setTimeout(() => child.kill('SIGKILL'), KILL_AFTER_MS);
       }, timeoutMs);
       let finished = false;
       const finish = (code: number | null) => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
+        clearTimeout(killer);
         resolve({ code, stdout, stderr, ...(failure ? { failure } : {}) });
       };
       child.once('error', (error) => {
@@ -437,4 +443,48 @@ export function applyCommand(options: ApplyCommandOptions): ApplyRun {
       });
       child.stdin.end(JSON.stringify(proof));
     });
+}
+
+export interface ProjectSetupOptions {
+  /** The factory's command script, `scripts/factory/factory.ts`. */
+  script: string;
+  /** The project's `owner/repo`. */
+  repo: string;
+  /** The project's environment, as its other commands run with it. */
+  env: NodeJS.ProcessEnv;
+  cwd?: string;
+  /** The dashboard's configured tailnet origin; without one there is no Apply. */
+  origin?: string;
+  now?: () => number;
+  loadKeys?: () => LoadedOwnerKeys;
+}
+
+/**
+ * One project's setup page: its plan, read with the setup command, and Apply
+ * on the tailnet, whose outcome reads the plan again.
+ */
+export function projectSetup(options: ProjectSetupOptions): {
+  setup: SetupPlans;
+  setupApply?: SetupApply;
+} {
+  const { script, repo, env, cwd, now } = options;
+  const setup = new SetupPlans({
+    repo,
+    now,
+    run: planCommand({ script, repo, env, cwd }),
+  });
+  if (!options.origin) return { setup };
+  const setupApply = new SetupApply({
+    origin: options.origin,
+    repository: repo,
+    plan: () => {
+      const last = setup.status().last;
+      return last?.ok ? last.plan : null;
+    },
+    run: applyCommand({ script, repo, env, cwd }),
+    ended: () => void setup.refresh(),
+    now,
+    ...(options.loadKeys ? { loadKeys: options.loadKeys } : {}),
+  });
+  return { setup, setupApply };
 }

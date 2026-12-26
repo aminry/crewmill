@@ -1062,6 +1062,7 @@ Everything it and the doctor print, the plan JSON included, has each character a
 A run that may change something holds `setup.lock` in the installation home, so a second one stops at once instead of overwriting the first one's answers.
 It asks before a step's changes unless `--yes` is given, and without a terminal it needs `--yes`.
 `--dry-run` prints every step's detection and preview and changes nothing, the setup state included; `--plan --json` prints the same as JSON, with each question's suggestion and reason, for the lead.
+The dashboard's setup page shows the same plan, read on demand ([The setup page](dashboard/README.md#the-setup-page)).
 The JSON's format is version 1 of `setup/plan.schema.json` (tested against every registered step's real output): `version`, `caller` (`owner`, `lead` or `session`), the known non-secret `answers`, and per step its `detected` lines and facts, every question with `open`, the `changes` and their `previews` (both `null` while a question is open), the `digest` of those changes (`null` while a question is open or nothing is to change) and `approval`.
 `--only <step>` runs one step, and `<owner/repo>` answers the `repo` question.
 `--answers <file>` is a YAML mapping keyed by question ID, and a run with one stops at the first question it does not answer, naming its ID.
