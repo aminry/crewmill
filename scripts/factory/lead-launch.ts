@@ -228,9 +228,16 @@ export function launchLead(
     root: sharedRoot(deps.paths, deps.env),
     env: deps.env,
   });
-  if (setupModel && !liveModels(runtime.kind, deps.run, deps.env).has(route)) {
-    out('REFUSED: the runtime no longer lists this lead model');
-    return 2;
+  if (setupModel) {
+    try {
+      if (!liveModels(runtime.kind, deps.run, deps.env).has(route)) {
+        out('REFUSED: the runtime no longer lists this lead model');
+        return 2;
+      }
+    } catch {
+      out('REFUSED: the runtime model catalog could not be checked');
+      return 2;
+    }
   }
   const listing = () =>
     runtime.list({ lateStarts: projectScope() }) as RuntimeSession[];

@@ -260,13 +260,19 @@ async function detectLead(
     facts.unseated.length === 0 &&
     !facts.pendingLaunch
   ) {
-    const models = liveModels(
-      agents.kind,
-      context.run,
-      context.env,
-      options.userHome,
-      facts.withoutCatalog,
-    );
+    let models = new Set<string>();
+    try {
+      models = liveModels(
+        agents.kind,
+        context.run,
+        context.env,
+        options.userHome ?? context.userHome,
+        facts.withoutCatalog,
+      );
+    } catch {
+      facts.accountsError = 'runtime account probe failed';
+      facts.withoutCatalog = [];
+    }
     const reviewed = new Map<string, string>();
     for (const route of launch.leadRoutes()) {
       const entry = routes.MODEL_ENTRIES[route];

@@ -1,3 +1,5 @@
+import { readsOnly } from '../setup/changes.ts';
+import { liveModels } from '../setup/lead-models.ts';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
@@ -831,6 +833,129 @@ describe('crewmill seat launch', () => {
     });
     expect(fromLead.code).toBe(2);
     expect(unused.calls.starts).toEqual([]);
+  });
+
+  test('standalone catalogs omit hidden and malformed rows and report a missing CLI catalog', () => {
+    const run: Runner = (cmd, args) => {
+      if (cmd === 'paseo') throw new Error('inactive runtime');
+      if (cmd === 'claude' && args[0] === 'auth') return ok({ loggedIn: true });
+      if (cmd === 'codex' && args[0] === 'login') return ok('Logged in');
+      if (cmd === 'codex' && args[0] === 'debug')
+        return ok({
+          models: [
+            { slug: 'good' },
+            { slug: 'hidden', visibility: 'hide' },
+            { slug: 'a/b' },
+            { slug: 'x'.repeat(101) },
+          ],
+        });
+      if (cmd === 'codex' || cmd === 'claude') return ok(cmd + ' 1.0.0');
+      return { code: 127, stdout: '', stderr: '' };
+    };
+    const fallback: string[] = [];
+    expect([
+      ...liveModels(
+        'standalone',
+        run,
+        { CLAUDE_CONFIG_DIR: testTempDir('config-') },
+        testTempDir('models-'),
+        fallback,
+      ),
+    ]).toEqual(['codex/good']);
+    expect(fallback).toEqual(['claude']);
+  });
+
+  test('catalog reads have exact arguments and reject invalid or unaccounted models', () => {
+    for (const [command, ...args] of [
+      ['paseo', 'provider', 'models', 'claude', '--json'],
+      ['codex', 'debug', 'models'],
+      ['agy', 'models'],
+    ]) {
+      expect(readsOnly(command!, args)).toBe(true);
+      expect(readsOnly(command!, [...args, '--extra'])).toBe(false);
+    }
+    const probe = paseoReads(
+      [],
+      [{ provider: 'antigravity', available: true, error: null }],
+    );
+    const run: Runner = (cmd, args, opts) =>
+      args[1] === 'models'
+        ? ok([
+            'unknown',
+            'claude-x',
+            'gemini-y',
+            'claude-:',
+            'claude-+',
+            'claude-' + 'x'.repeat(58),
+            { id: 'claude-secret', visibility: 'hide' },
+          ])
+        : probe(cmd, args, opts);
+    expect([...liveModels('paseo', run, {})]).toEqual([
+      'antigravity/claude-x',
+      'antigravity/gemini-y',
+    ]);
+  });
+
+  test('the seated lead cannot use the setup flag through either session identity', () => {
+    const fake = fakeRuntime([[]]);
+    const home = testTempDir('seated-agent-');
+    writeRoster(home, LEAD);
+    for (const env of [
+      { PASEO_AGENT_ID: LEAD },
+      { CREWMILL_SESSION_ID: LEAD },
+    ]) {
+      const output: string[] = [];
+      expect(
+        seatCommand(
+          factoryPaths({ FACTORY_HOME: home }),
+          ['launch', 'lead', '--setup-model', 'claude/new'],
+          { ...env, FACTORY_AGENT_ROLE: 'lead' },
+          paseoReads([]),
+          new Date(),
+          (line) => output.push(line),
+          fake.runtime,
+        ),
+      ).toBe(2);
+      expect(output).toEqual(['crewmill seat launch: use the owner shell']);
+    }
+    expect(fake.calls.workspaces).toEqual([]);
+    expect(fake.calls.starts).toEqual([]);
+  });
+
+  test('launches a listed setup model with provenance only when its account permits it', () => {
+    const fake = fakeRuntime([
+      [],
+      [],
+      [session(STARTED, { team: PROJECT.team, role: 'lead', phase: '2' })],
+    ]);
+    const home = testTempDir('setup-listed-');
+    saveSeatState(home, []);
+    const deps = {
+      paths: factoryPaths({ FACTORY_HOME: home }),
+      env: { FACTORY_SCRATCH: join(home, 'scratch') },
+      run: paseoReads([]),
+      runtime: fake.runtime,
+      checkout: home,
+      out: () => {},
+      pause: () => {},
+    };
+    expect(
+      launchLead(
+        { ...deps, exclusion: () => 'reserved' },
+        'claude/claude-opus-5-5',
+        true,
+      ),
+    ).toBe(1);
+    expect(fake.calls.workspaces).toEqual([]);
+    expect(fake.calls.starts).toEqual([]);
+    expect(
+      launchLead(
+        { ...deps, exclusion: () => null },
+        'claude/claude-opus-5-5',
+        true,
+      ),
+    ).toBe(0);
+    expect(fake.calls.starts[0]?.labels?.launchPath).toBe('setup');
   });
 
   test('only the owner can launch a setup model and it must still be listed', () => {
