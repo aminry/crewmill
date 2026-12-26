@@ -39,7 +39,26 @@ These held for `codex-cli 0.171.0` and `agy 1.6.4` on 2026-12-25; the CLI contra
   Whether `--settings '{"allowedMcpServers":[]}'` keeps those servers out was not checked, since that needs the operator's login in a scratch home or a change to the operator's config; if it does, the adapter could pass it and drop the refusal.
 - With `--ignore-user-config`, a marker server named in the workspace's own `.codex/config.toml` did not start (Codex warns `Untrusted project-local configuration is disabled`); the contract test checks it again on a new version.
 - Any `agy` command but `--version` writes `~/.gemini/antigravity-cli` and `~/.gemini/config` into an empty home, so the probes run `agy usage` only when the sign-in token file (`~/.gemini/antigravity-cli/antigravity-oauth-token`) is there.
-- The Gemini CLI (`gemini`) is a different CLI from Antigravity's `agy` and has no adapter yet; the factory's Gemini entries run on Antigravity.
+- The Gemini CLI (`gemini`) is a different CLI from Antigravity's `agy`; the factory's own Gemini entries run on Antigravity, and the `gemini` adapter runs Google's CLI on its own account.
+
+## What the Gemini CLI's source showed
+
+The `gemini` adapter was built from the published `@google/gemini-cli` 0.74.1 bundle and stand-ins, on 2026-12-25, without the real CLI signed in on the factory's Mac.
+None of this has been checked against a real turn yet, so the adapter lists no known version, and the CLI contract test with `CREWMILL_CLI_CONTRACT=gemini` is the first check of each point.
+
+- `--session-id <uuid>` starts a new session with that ID and refuses one that exists; `--resume <uuid>` finds a recorded one, and one it never recorded fails before any output with `Error resuming session: Invalid session identifier "<id>"` on standard error.
+  So, unlike Codex and Antigravity, the runtime fixes the ID up front, as it does for Claude Code.
+- A CLI whose standard input or output is not a terminal runs headless and reads its prompt from standard input, so a turn needs no `-p`.
+- Headless in a folder it does not trust, the CLI refuses to run at all; untrusted, it would also start no MCP server and hold every approval mode at `default`, so a turn passes `--skip-trust`.
+- `--allowed-mcp-server-names ""` is the CLI's own way to name no server, and `--extensions none` loads no extension; extension servers go through the same allow-list.
+- The CLI has no flag for a settings file, only `GEMINI_CLI_SYSTEM_SETTINGS_PATH`, whose system settings outrank the user's and the workspace's; the system defaults file is looked up beside it unless `GEMINI_CLI_SYSTEM_DEFAULTS_PATH` names one.
+  A Claude Code `mcpServers` entry (`type` stdio, http or sse, `command`, `args`, `env`, `url`, `headers`) is a valid Gemini CLI server entry as it is.
+- The operator's `mcp.serverCommand` setting adds a server named `mcp` after the settings are merged, which would replace a role server of that name.
+- No flag names a file the CLI writes, so `--policy <turn folder>` marks the turn's process: a policy folder with no `.toml` file adds no rule.
+- The stream-json `result` carries the process's own stats (a headless resume does not restore the session's earlier totals), and a turn stopped by SIGTERM still writes one, with status `error` and `Operation cancelled.`.
+  Per model, `input_tokens` holds the cached part (`cached`), and `output_tokens` leaves out the thinking that `total_tokens` counts.
+- There is no per-turn effort flag; Gemini 3 chat models default to `thinkingLevel` HIGH in the CLI's model configs.
+- The CLI relaunches itself as a child Node process with the same arguments in the same process group and forwards signals to it.
 
 ## Reviews on it
 

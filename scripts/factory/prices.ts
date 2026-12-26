@@ -29,7 +29,12 @@ export interface Price extends Rates {
  *
  * Google (aistudio.google.com/docs/pricing, read 2026-12-10): Gemini 4 output
  * includes thinking; implicit caching only, so there is no cache write price
- * and no storage price, and no long-prompt tier on the standard table.
+ * and no storage price, and no long-prompt tier on the standard table. The
+ * Gemini CLI's own Gemini 3 models (the same page, read 2026-12-25): output
+ * includes thinking, and a cache write is priced as input; Gemini 3.1 Pro's
+ * prompts over 200k tokens are on its long card. Gemini 3.6 and 3.8 Flash are
+ * at their prices through 2026-12-31, which the page says double on
+ * 2027-01-01.
  *
  * OpenAI (developers.openai.com/api/docs/pricing, read 2026-12-10): prompts
  * over 272k tokens are on the long-context card. `codex-auto-review`, the
@@ -92,6 +97,49 @@ export const PRICES: Record<string, Price> = {
     cacheWrite5m: 1.5,
     cacheWrite1h: 1.5,
     cacheRead: 0.075,
+  },
+  'gemini-3.1-pro-preview': {
+    input: 2,
+    output: 12,
+    cacheWrite5m: 2,
+    cacheWrite1h: 2,
+    cacheRead: 0.2,
+    long: {
+      over: 200_000,
+      input: 4,
+      output: 18,
+      cacheWrite5m: 4,
+      cacheWrite1h: 4,
+      cacheRead: 0.4,
+    },
+  },
+  'gemini-3.8-flash': {
+    input: 0.75,
+    output: 3.75,
+    cacheWrite5m: 0.75,
+    cacheWrite1h: 0.75,
+    cacheRead: 0.075,
+  },
+  'gemini-3.6-flash': {
+    input: 0.75,
+    output: 3.75,
+    cacheWrite5m: 0.75,
+    cacheWrite1h: 0.75,
+    cacheRead: 0.075,
+  },
+  'gemini-3.5-flash-lite': {
+    input: 0.3,
+    output: 2.5,
+    cacheWrite5m: 0.3,
+    cacheWrite1h: 0.3,
+    cacheRead: 0.03,
+  },
+  'gemini-3.1-flash-lite': {
+    input: 0.25,
+    output: 1.5,
+    cacheWrite5m: 0.25,
+    cacheWrite1h: 0.25,
+    cacheRead: 0.025,
   },
   'gpt-6.2-sol': {
     input: 2,
