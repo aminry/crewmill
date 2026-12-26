@@ -16,6 +16,17 @@ export const IMPLEMENTED_RUNTIMES: readonly RuntimeKind[] = [
 
 export const DEFAULT_RUNTIME: RuntimeKind = 'paseo';
 
+/**
+ * The host a session's turns run on and a workspace's folder is on when its
+ * spec or listing names none: the installation's own (docs/plans/remote-runtime.md,
+ * "Hosts"). A remote host is one `hosts` in installation-settings.json lists.
+ */
+export const LOCAL_HOST = 'local';
+
+/** The host a spec or a listing names, `local` when it names none. */
+export const hostOf = (item: { host?: string }): string =>
+  item.host ?? LOCAL_HOST;
+
 export interface RuntimeErrorDetails {
   code?: number;
   stdout?: string;
@@ -154,6 +165,8 @@ export interface RuntimeSession {
   lastUserMessageAt?: string | null;
   archivedAt?: string | null;
   backgroundWork?: { count?: number };
+  /** The host its turns run on; omitted, `local` (hostOf). */
+  host?: string;
   /** Legacy uppercase ID field returned by some runtimes/fixtures. */
   Id?: string;
 }
@@ -200,6 +213,8 @@ export interface RuntimeWorkspace {
   name?: string;
   isolation?: string;
   background?: boolean;
+  /** The host its folder is on; omitted, `local` (hostOf). */
+  host?: string;
 }
 
 export interface RuntimeProject {
@@ -278,6 +293,13 @@ export interface SessionSpec {
    * never waits behind other sessions' turns. Paseo has no such cap.
    */
   interactive?: boolean;
+  /**
+   * The host the session's turns run on, one installation-settings.json lists;
+   * omitted, `local`. A runtime that cannot run turns there refuses the start
+   * (`not-implemented`), so a placement never runs on the installation's host
+   * by mistake.
+   */
+  host?: string;
 }
 
 export interface StartedSession {
@@ -311,9 +333,10 @@ export interface Delivery {
 
 /**
  * A local workspace on a folder, or a worktree the runtime adds from a
- * checkout on a new branch off a base.
+ * checkout on a new branch off a base, on a host (omitted, `local`; a runtime
+ * that cannot open one there refuses it with `not-implemented`).
  */
-export type WorkspaceSpec =
+export type WorkspaceSpec = { host?: string } & (
   | {
       isolation: 'local';
       path: string;
@@ -332,7 +355,8 @@ export type WorkspaceSpec =
       base: string;
       /** The worktree folder's name. */
       slug: string;
-    };
+    }
+);
 
 export interface RuntimeWorkspaces {
   /** Open a workspace: its ID and, when the runtime says, its folder. */

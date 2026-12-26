@@ -28,6 +28,7 @@ import { readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { takeLock } from '../../lock.ts';
 import type { Runner } from '../../runner.ts';
+import { hostOf } from '../runtime.ts';
 import { settleArchivedWorkspace } from './archive.ts';
 import {
   UUID,
@@ -655,6 +656,12 @@ export class Supervisor {
 
   /** Start the session's next turn with every waiting message; false when none started. */
   private startTurn(record: SessionRecord, roles: RolesFile): boolean {
+    // A session placed on another host never runs on this one (SessionSpec.host).
+    if (hostOf(record) !== this.host.name)
+      return this.hold(
+        record,
+        `its turns run on host ${hostOf(record)}, and this supervisor runs turns only on ${this.host.name}`,
+      );
     const adapter = this.adapters[record.entry.provider];
     if (!adapter)
       return this.hold(

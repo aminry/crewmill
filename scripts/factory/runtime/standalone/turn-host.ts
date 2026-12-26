@@ -14,12 +14,11 @@ import { closeSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import { processStart } from '../../lock.ts';
 import { realRunner, type RunResult, type Runner } from '../../runner.ts';
-import { SESSION_ID_VARIABLES } from '../runtime.ts';
+import { LOCAL_HOST, SESSION_ID_VARIABLES } from '../runtime.ts';
 import type { ProviderAdapter } from './adapter.ts';
 import { writeWhole, type SessionStore } from './store.ts';
 
-/** The installation's own host, always there. */
-export const LOCAL_HOST = 'local';
+export { LOCAL_HOST } from '../runtime.ts';
 
 /** A turn the supervisor's record names: the session, its number, and the CLI's pid on the host. */
 export interface TurnRef {

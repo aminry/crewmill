@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import type { RunResult } from '../runner.ts';
+import type { AgentRuntime } from '../runtime/runtime.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 import { ROLES_FILE } from '../runtime/standalone/roles.ts';
 import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
@@ -28,6 +29,7 @@ import {
 } from '../runtime/standalone/turn-host.ts';
 
 const RUNNER = '/srv/runner/install-1';
+const HOST = 'build-1';
 
 /** A host that runs nothing: it records what the supervisor asks of it. */
 function recordingHost() {
@@ -41,7 +43,7 @@ function recordingHost() {
   const state = { alive: true, pid: 4242, leaders: [] as number[] };
   const asked: string[] = [];
   const host: TurnHost = {
-    name: 'build-1',
+    name: HOST,
     scratch: `${RUNNER}/scratch`,
     sessionFolder: (session) => `${RUNNER}/sessions/${session}`,
     mcpConfigPath: (session) => `${RUNNER}/sessions/${session}/mcp.json`,
@@ -114,13 +116,34 @@ function setup() {
     GH_TOKEN: 'supervisor-github-token',
     FACTORY_HOME: home,
   };
-  const runtime = createStandaloneRuntime({
-    home,
-    env,
-    run: () => ({ code: 0, stdout: '', stderr: '' }),
-  });
   const store = createSessionStore({ home, env });
+  const runtime = onHost(
+    store,
+    createStandaloneRuntime({
+      home,
+      env,
+      run: () => ({ code: 0, stdout: '', stderr: '' }),
+    }),
+  );
   return { root, home, work, env, runtime, store };
+}
+
+/**
+ * A runtime whose sessions are placed on the recording host: the runtime
+ * refuses a host it has no turn host for at `start` yet, so the test writes
+ * the placement into the record, as a later step's `start` will.
+ */
+function onHost(
+  store: ReturnType<typeof createSessionStore>,
+  runtime: AgentRuntime,
+): AgentRuntime {
+  const start = runtime.start.bind(runtime);
+  runtime.start = (spec) => {
+    const started = start(spec);
+    store.update(started.id!, (record) => ({ ...record, host: HOST }));
+    return started;
+  };
+  return runtime;
 }
 
 /** A session spec's variables: the allow-listed ones and others that stay on the installation. */
@@ -194,6 +217,32 @@ describe('the turn-host seam', () => {
       expect(launch!.variables).not.toHaveProperty(name);
       expect(launch!.turnVariables).not.toHaveProperty(name);
     }
+  });
+
+  test('a supervisor runs only the sessions placed on its own host, and holds another host’s', () => {
+    const t = setup();
+    const id = createStandaloneRuntime({
+      home: t.home,
+      env: t.env,
+      run: () => ({ code: 0, stdout: '', stderr: '' }),
+    }).start({
+      role: 'builder',
+      entry: { provider: 'claude' },
+      workspace: t.work,
+      prompt: 'hello',
+    }).id!;
+    const remote = recordingHost();
+    new Supervisor({
+      home: t.home,
+      env: t.env,
+      host: remote.host,
+      say: () => {},
+    }).tick();
+    expect(remote.launches).toEqual([]);
+    expect(t.store.read(id).held).toBe(
+      `its turns run on host local, and this supervisor runs turns only on ${HOST}`,
+    );
+    expect(t.store.inbox(id)).toHaveLength(1);
   });
 
   test('a remote host gives its own scratch root whether or not the spec named one, none without one, and the local host gets every session variable', () => {
@@ -292,21 +341,24 @@ describe('the turn-host seam', () => {
       '-m',
       'first',
     );
-    const runtime = createStandaloneRuntime({
-      home: t.home,
-      env: t.env,
-      run: (command, args, options) => {
-        const result = spawnSync(command, args, {
-          encoding: 'utf8',
-          ...(options?.cwd ? { cwd: options.cwd } : {}),
-        });
-        return {
-          code: result.status ?? 1,
-          stdout: result.stdout,
-          stderr: result.stderr,
-        };
-      },
-    });
+    const runtime = onHost(
+      t.store,
+      createStandaloneRuntime({
+        home: t.home,
+        env: t.env,
+        run: (command, args, options) => {
+          const result = spawnSync(command, args, {
+            encoding: 'utf8',
+            ...(options?.cwd ? { cwd: options.cwd } : {}),
+          });
+          return {
+            code: result.status ?? 1,
+            stdout: result.stdout,
+            stderr: result.stderr,
+          };
+        },
+      }),
+    );
     const workspace = runtime.workspace.create({
       isolation: 'worktree',
       path: repo,

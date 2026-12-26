@@ -8,6 +8,8 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { RunResult, Runner } from '../runner.ts';
 import {
+  hostOf,
+  LOCAL_HOST,
   RuntimeError,
   USAGE_ACCOUNT_NAMES,
   type AccountUsage,
@@ -208,7 +210,22 @@ function requireLine(value: string, what: string): string {
  * Paseo adds from a checkout on a new branch off a base (a task slot's
  * `taskWorkspaceSpec`), inside a Paseo project.
  */
+/**
+ * Paseo runs every session and opens every workspace on the installation's
+ * own host, so a spec placed on another host is refused (`not-implemented`)
+ * rather than run here by mistake (docs/plans/remote-runtime.md).
+ */
+function refuseRemoteHost(spec: { host?: string }, what: string): void {
+  const host = hostOf(spec);
+  if (host !== LOCAL_HOST)
+    throw new RuntimeError(
+      `the paseo runtime runs ${what} only on this installation's host (${LOCAL_HOST}), not on ${JSON.stringify(host)}`,
+      { reason: 'not-implemented' },
+    );
+}
+
 export function paseoWorkspaceCreateArgs(spec: WorkspaceSpec): string[] {
+  refuseRemoteHost(spec, 'workspaces');
   if (spec.isolation !== 'local' && spec.isolation !== 'worktree')
     throw new RuntimeError('a workspace is local or a worktree', {
       reason: 'invalid-shape',
@@ -262,6 +279,7 @@ export function paseoRunArgs(
   spec: SessionSpec,
   { preview = false }: { preview?: boolean } = {},
 ): string[] {
+  refuseRemoteHost(spec, 'sessions');
   const { entry, workspace, waitSeconds } = spec;
   const provider = requireValue(entry.provider, 'provider', PROVIDER_ID);
   const providerText =

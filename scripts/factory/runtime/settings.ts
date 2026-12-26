@@ -1,8 +1,11 @@
 // Installation-level settings (`<installation>/installation-settings.json`).
-// Holds settings shared by the whole installation rather than one project,
-// starting with the agent runtime (`paseo` by default, or `standalone`).
+// Holds settings shared by the whole installation rather than one project:
+// the agent runtime (`paseo` by default, or `standalone`) and the remote hosts
+// the standalone runtime may run sessions on (docs/plans/remote-runtime.md,
+// "Hosts"), which installation-settings.schema.json describes.
 // Imports no project settings so it loads before any project checkout exists.
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   chmodSync,
   closeSync,
@@ -16,15 +19,46 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import type { ErrorObject, ValidateFunction } from 'ajv';
 import { refuseRealSettings } from '../installation-registry.ts';
 import { installationRoot } from '../projects.ts';
+import schema from './installation-settings.schema.json' with { type: 'json' };
 import { DEFAULT_RUNTIME, RUNTIME_KINDS, type RuntimeKind } from './runtime.ts';
 
 export const INSTALLATION_SETTINGS_FILE = 'installation-settings.json';
 
+/** The kinds of session a remote host may take: builders, and reviews of any gate. */
+export const HOST_ROLES = ['builder', 'review'] as const;
+export type HostRole = (typeof HOST_ROLES)[number];
+
+/** A remote host the standalone runtime may run sessions' turns on. */
+export interface RemoteHost {
+  /** Its ID in records, listings and notices; never `local`. */
+  name: string;
+  /** The destination the installation's SSH configuration resolves. */
+  ssh: string;
+  /** The turns that may run at once there. */
+  maxTurns: number;
+  roles: HostRole[];
+  /** The provider CLIs signed in there, by standalone adapter name. */
+  providers: string[];
+  /** The runner home's whole footprint stays under this many GB. */
+  diskBudgetGb?: number;
+  /** No new turn starts while the host's root filesystem is fuller than this. */
+  diskStopPct?: number;
+  /** The runner's scheduler job's CPU quota, in percent of one core. */
+  cpuQuotaPct?: number;
+  /** The runner's scheduler job's niceness, 0 to 19. */
+  nice?: number;
+  /** The runner's scheduler job's memory limit, in GB. */
+  memoryMaxGb?: number;
+}
+
 export interface InstallationSettings {
   version: 1;
   runtime: RuntimeKind;
+  /** The remote hosts, in the file's order; empty unless the runtime is standalone. */
+  hosts: RemoteHost[];
 }
 
 export class InstallationSettingsError extends Error {
@@ -44,6 +78,112 @@ export function isRuntimeKind(value: unknown): value is RuntimeKind {
   );
 }
 
+const require = createRequire(import.meta.url);
+let compiled: ValidateFunction | undefined;
+/** The schema's validator, compiled once and only for a file that lists hosts. */
+function validator(): ValidateFunction {
+  if (!compiled) {
+    const { default: Ajv2020 } =
+      require('ajv/dist/2020.js') as typeof import('ajv/dist/2020.js');
+    compiled = new Ajv2020({ strict: true, allErrors: true }).compile(schema);
+  }
+  return compiled;
+}
+
+/** `hosts[1].maxTurns`, from a JSON pointer. */
+function where(pointer: string): string {
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+    .map((part, index) =>
+      /^(?:0|[1-9]\d*)$/.test(part) ? `[${part}]` : index ? `.${part}` : part,
+    )
+    .join('');
+}
+
+const PATTERN_MEANING: Record<string, string> = {
+  name: 'a lowercase name: a letter, then letters, digits or hyphens, at most 40',
+  ssh: 'an SSH destination: a host name, an address or a Host alias, with an optional user@ in front',
+};
+
+const HOST_FIELDS = Object.keys(schema.$defs.host.properties).join(', ');
+
+/** One schema error as a message the operator can act on. */
+function schemaMessage(error: ErrorObject): string {
+  const at = where(error.instancePath) || 'the file';
+  const params = error.params as Record<string, unknown>;
+  switch (error.keyword) {
+    case 'required':
+      return `${at} needs ${String(params.missingProperty)}`;
+    case 'additionalProperties':
+      return `${at} has an unknown field ${String(params.additionalProperty)} (the fields are ${HOST_FIELDS})`;
+    case 'enum':
+      return `${at} must be one of ${(params.allowedValues as unknown[]).join(', ')}`;
+    case 'not':
+      return `${at} must not be local, the name of the installation's own host`;
+    case 'pattern': {
+      const field = /\/(\w+)\/pattern$/.exec(error.schemaPath)?.[1];
+      return `${at} must be ${(field && PATTERN_MEANING[field]) ?? `a string matching ${String(params.pattern)}`}`;
+    }
+    case 'uniqueItems':
+      return `${at} names an entry twice`;
+    case 'minItems':
+      return `${at} needs at least ${String(params.limit)} ${Number(params.limit) === 1 ? 'entry' : 'entries'}`;
+    case 'maxItems':
+      return `${at} has more than ${String(params.limit)} entries`;
+    case 'maxLength':
+      return `${at} is longer than ${String(params.limit)} characters`;
+    case 'type':
+      return `${at} must be ${params.type === 'array' ? 'a list' : params.type === 'object' ? 'an object' : params.type === 'integer' ? 'a whole number' : `a ${String(params.type)}`}`;
+    case 'minimum':
+    case 'maximum':
+    case 'exclusiveMinimum':
+    case 'exclusiveMaximum':
+      return `${at} must be ${String(params.comparison)} ${String(params.limit)}`;
+    default:
+      return `${at} ${error.message ?? 'is invalid'}`;
+  }
+}
+
+/**
+ * The hosts a file lists, checked against the schema and then for what a
+ * schema cannot say: unique names, and the standalone runtime, which is the
+ * one that can run a turn on another host.
+ */
+function parseHosts(
+  raw: Record<string, unknown>,
+  runtime: RuntimeKind,
+): RemoteHost[] {
+  if (raw.hosts === undefined) return [];
+  const validate = validator();
+  if (!validate(raw)) {
+    // A list that is not one yields one error, not one per entry.
+    const errors = (validate.errors ?? []).slice(0, 3).map(schemaMessage);
+    throw new InstallationSettingsError(
+      `${INSTALLATION_SETTINGS_FILE}: ${errors.join('; ')}`,
+    );
+  }
+  const hosts = raw.hosts as RemoteHost[];
+  const seen = new Set<string>();
+  for (const [index, host] of hosts.entries()) {
+    if (seen.has(host.name))
+      throw new InstallationSettingsError(
+        `${INSTALLATION_SETTINGS_FILE}: hosts[${index}].name ${host.name} names a host listed before it`,
+      );
+    seen.add(host.name);
+  }
+  if (hosts.length && runtime !== 'standalone')
+    throw new InstallationSettingsError(
+      `${INSTALLATION_SETTINGS_FILE}: hosts are listed, so runtime must be standalone (the ${runtime} runtime runs every session on this host)`,
+    );
+  return hosts.map((host) => ({
+    ...host,
+    roles: [...host.roles],
+    providers: [...host.providers],
+  }));
+}
+
 /** Parse and validate installation-settings.json text; defaults `runtime` to `paseo`. */
 export function parseInstallationSettings(text: string): InstallationSettings {
   let raw: unknown;
@@ -58,7 +198,10 @@ export function parseInstallationSettings(text: string): InstallationSettings {
     throw new InstallationSettingsError(
       `${INSTALLATION_SETTINGS_FILE} must hold a JSON object`,
     );
-  const { version, runtime, ...extra } = raw as Record<string, unknown>;
+  // `hosts` is read below, once the runtime it needs is known.
+  const { version, runtime, ...rest } = raw as Record<string, unknown>;
+  const extra = { ...rest };
+  delete extra.hosts;
   if (version !== 1)
     throw new InstallationSettingsError(
       `${INSTALLATION_SETTINGS_FILE} version must be 1`,
@@ -72,15 +215,24 @@ export function parseInstallationSettings(text: string): InstallationSettings {
     throw new InstallationSettingsError(
       `${INSTALLATION_SETTINGS_FILE} runtime must be one of ${RUNTIME_KINDS.join(', ')}`,
     );
+  const kind = runtime ?? DEFAULT_RUNTIME;
   return {
     version: 1,
-    runtime: runtime ?? DEFAULT_RUNTIME,
+    runtime: kind,
+    hosts: parseHosts(raw as Record<string, unknown>, kind),
   };
 }
 
+/** The settings of an installation without the file. */
+const defaults = (): InstallationSettings => ({
+  version: 1,
+  runtime: DEFAULT_RUNTIME,
+  hosts: [],
+});
+
 /**
- * Read installation settings from `root`, defaulting to `{ version: 1, runtime: 'paseo' }`
- * when the file does not exist. Refuses symlinks, non-regular files, and malformed JSON.
+ * Read installation settings from `root`, defaulting to the `paseo` runtime
+ * and no hosts when the file does not exist. Refuses symlinks, non-regular files, and malformed JSON.
  */
 export function readInstallationSettings(root: string): InstallationSettings {
   const path = installationSettingsPath(root);
@@ -102,8 +254,7 @@ export function readInstallationSettings(root: string): InstallationSettings {
       );
     text = readFileSync(fd, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-      return { version: 1, runtime: DEFAULT_RUNTIME };
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaults();
     if (error instanceof InstallationSettingsError) throw error;
     throw new InstallationSettingsError(
       `cannot read ${INSTALLATION_SETTINGS_FILE}: ${(error as Error).message}`,
@@ -115,12 +266,35 @@ export function readInstallationSettings(root: string): InstallationSettings {
 }
 
 /**
+ * The file's text for these settings: `hosts` only when it lists one, so an
+ * installation without hosts keeps the file it had.
+ */
+export function installationSettingsText(
+  settings: Pick<InstallationSettings, 'runtime'> & {
+    hosts?: readonly RemoteHost[];
+  },
+): string {
+  const hosts = settings.hosts ?? [];
+  return `${JSON.stringify(
+    {
+      version: 1,
+      runtime: settings.runtime,
+      ...(hosts.length ? { hosts } : {}),
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+/**
  * Atomically write `<root>/installation-settings.json` with private permissions (0600).
+ * `runtime` defaults to `paseo`; omitted `hosts` keeps the ones the file lists,
+ * and a file that cannot be read is refused rather than its hosts dropped.
  * Refuses the real factory home under VITEST.
  */
 export function writeInstallationSettings(
   root: string,
-  settings: Partial<Pick<InstallationSettings, 'runtime'>>,
+  settings: Partial<Pick<InstallationSettings, 'runtime' | 'hosts'>>,
   env: NodeJS.ProcessEnv = process.env,
 ): InstallationSettings {
   const path = installationSettingsPath(root);
@@ -130,9 +304,9 @@ export function writeInstallationSettings(
     throw new InstallationSettingsError(
       `runtime must be one of ${RUNTIME_KINDS.join(', ')}`,
     );
-  const next: InstallationSettings = { version: 1, runtime };
-  const text = `${JSON.stringify(next, null, 2)}\n`;
-  parseInstallationSettings(text);
+  const hosts = settings.hosts ?? readInstallationSettings(root).hosts;
+  const text = installationSettingsText({ runtime, hosts });
+  const next = parseInstallationSettings(text);
   mkdirSync(root, { recursive: true, mode: 0o700 });
   chmodSync(root, 0o700);
   const staged = `${path}.${process.pid}.${randomUUID()}.tmp`;
@@ -162,3 +336,9 @@ export function configuredRuntimeKind(options?: {
   if (env.VITEST || process.env.VITEST) return DEFAULT_RUNTIME;
   return readInstallationSettings(installationRoot(env)).runtime;
 }
+
+/** The remote host of that name the settings list, if any (never `local`). */
+export const listedHost = (
+  settings: Pick<InstallationSettings, 'hosts'>,
+  name: string,
+): RemoteHost | undefined => settings.hosts.find((one) => one.name === name);
