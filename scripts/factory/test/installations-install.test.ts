@@ -10,7 +10,7 @@ import {
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { projectFixture, fixtureGit } from './project-fixture.ts';
-import { folder, install, stub } from './product-pin-fixture.ts';
+import { folder, install, PNPM_STAND_IN, stub } from './product-pin-fixture.ts';
 import {
   readInstallations,
   unregisterInstallation,
@@ -541,11 +541,11 @@ test('a name that would make another installation’s command is refused by the 
 test('install.sh installs the product packages only for a product with a pnpm lockfile', () => {
   const { root, bin, env, execute, git } = install();
   const calls = join(root, 'pnpm.calls');
-  // The fixture's pnpm stand-in, which also writes down each call.
+  // The fixture's pnpm stand-in, which also writes down each call and its folder.
   stub(
     bin,
     'pnpm',
-    `echo "$*" >>${JSON.stringify(calls)}; test "$3" != install || ln -s "$FACTORY_TEST_FACTORY_MODULES" "$2/node_modules" 2>/dev/null || true`,
+    `echo "$PWD | $*" >>${JSON.stringify(calls)}\n${PNPM_STAND_IN}`,
   );
   const product = join(root, 'product-source');
   const productCalls = () =>
@@ -566,7 +566,8 @@ test('install.sh installs the product packages only for a product with a pnpm lo
   git(product, 'push', '-q', 'origin', 'HEAD');
   const locked = execute('scripts/factory/install.sh');
   expect(locked.status, locked.stderr).toBe(0);
+  // From inside the product checkout, as Corepack needs, whatever the caller's folder.
   expect(productCalls()).toEqual([
-    `--dir ${join(env.FACTORY_HOME, 'product')} install --frozen-lockfile --prefer-offline`,
+    `${join(env.FACTORY_HOME, 'product')} | install --frozen-lockfile --prefer-offline`,
   ]);
 });

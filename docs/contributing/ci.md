@@ -6,7 +6,7 @@ This page is for contributors: what the factory's own CI runs, how the tests see
 flowchart TB
   subgraph hosted["GitHub-hosted CI (public, no secrets)"]
     tlt["Typecheck, lint and tests<br/>against the example project"]
-    lsp["Setup plan on Linux<br/>from a fresh clone"]
+    lsp["Setup on Linux<br/>from a fresh clone"]
     pt["Public text"]
     fcr["Factory CI result"]
     tlt --> fcr
@@ -39,13 +39,20 @@ No job uploads an artifact; `scripts/factory/test/ci-workflow.test.ts` holds all
 Factory CI installs dependencies into a fresh pnpm store for each job and disables Actions cache restoration.
 `Typecheck, lint and tests` stops after 30 minutes, and each `Contract of ...` job after 20.
 
-`Setup plan on Linux` runs a first install's setup plan as a person runs it on Linux (`scripts/ci/linux-setup-plan.ts`), and `Factory CI result` needs it.
+`Setup on Linux` runs a first install's setup plan and then its installation step as a person runs them on Linux (`scripts/ci/linux-setup-plan.ts` and `scripts/ci/linux-install.ts`), and `Factory CI result` needs it.
 It always runs on a GitHub-hosted `ubuntu-24.04` runner, in a private repository too, since it starts the runner user's own systemd user manager with `loginctl enable-linger`, which a factory slot's container cannot.
 It gets pnpm with `corepack enable pnpm`, as `scripts/setup.sh` tells a Linux user to, clones the checkout's head afresh, and gives the run an empty home folder with no `XDG_RUNTIME_DIR`.
 Then it runs `scripts/setup.sh acme/shop --dry-run` and `crewmill setup --plan --json` from that home folder, once as a first install and once for an installation whose app and product checkout exist, so the `jobs` and `verify` steps plan too.
 A stand-in `gh` serves the example project as `acme/shop`, and every macOS-only command (`launchctl`, `sw_vers`, `security`, `brew`, `getconf DARWIN_*` and others) is a tripwire on the `PATH` that records its call.
 The job fails when the plan runs one of them, when its output names a `~/Library` path, a property list, launchd, `sw_vers` or a Homebrew install, when systemd's user manager does not answer, or when the plan does not name the systemd user units it installs.
 `scripts/factory/test/setup-linux-plan.test.ts` holds the same plan to the same checks on any host, with the system read as Linux.
+
+The job's second step makes a new user, whose home folder and systemd user manager are a new machine's, and removes it at the end.
+As that user, from their home folder, it clones the checkout's head and runs `scripts/setup.sh acme/shop --only installation --yes`, so `install.sh` installs the app's and the product's packages and loads the collect job.
+The product is the example project with a `package.json` that pins pnpm and one local package, so its install runs too.
+Then it lands a commit on the factory's `main` and restarts the collect job, whose `update.sh` runs from `/`, as systemd starts it, and publishes the new release with its packages.
+GitHub is local: the stand-in `gh`, a stand-in `ssh` for `git@github.com:` that serves bare repositories in the run's folder (the user's `core.sshCommand`), and a bare repository as the factory's origin.
+The step fails when setup or the update fails, when pnpm refuses its version (`ERR_PNPM_BAD_PM_VERSION`), when an install leaves no packages, when the collect job is not loaded and enabled, or when anything runs a macOS-only command.
 
 The project contract suites (`Contract of ...`) always run on the factory slots, because each needs a project's deploy key.
 Their listing fails for a merge-queue draft that holds a fork's pull request, or a member GitHub does not place in this repository, so no `Contract of ...` job runs a fork's code.
@@ -75,7 +82,7 @@ The project pins the files, commands and test dependencies the factory relies on
 
 ```
 git clone <the project repository> product
-pnpm --dir product install --frozen-lockfile
+(cd product && pnpm install --frozen-lockfile)
 bash scripts/ci/stage-contract.sh product
 pnpm test:contract && pnpm typecheck:contract
 ```

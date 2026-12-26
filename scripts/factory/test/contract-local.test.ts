@@ -81,11 +81,11 @@ for (const file of readdirSync(folder).filter((name) => name.endsWith('.test.ts'
 process.exit(failed ? 1 : 0);
 `;
 
-// `--dir <d> install` makes node_modules; `--dir <d> <script>` runs the script.
+// `install` makes node_modules in the folder it runs in, and `<script>` runs
+// that folder's script. Like Corepack, which runs the pnpm the working folder
+// pins, it refuses to be pointed at another folder.
 const PNPM_STAND_IN = `#!/bin/sh
-[ "$1" = --dir ] || exit 64
-cd "$2" || exit 1
-shift 2
+case "$1" in --dir|--dir=*|-C|--prefix|--prefix=*) exit 64 ;; esac
 if [ "$1" = install ]; then mkdir -p node_modules; exit 0; fi
 script=$(node -e 'const s = require("./package.json").scripts[process.argv[1]]; if (!s) process.exit(1); console.log(s)' "$1") || exit 1
 exec sh -c "$script"
