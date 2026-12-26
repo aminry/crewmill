@@ -587,9 +587,12 @@ export class Supervisor {
     this.killed.delete(turn.pid);
     const folder = this.store.turnPath(record.id, turn.n);
     const adapter = this.adapters[record.entry.provider];
+    const endedAt = this.now().toISOString();
+    const day = endedAt.slice(0, 10);
     const reading = adapter?.readOutput(
       readText(join(folder, 'output.jsonl')),
       record.entry,
+      day,
     ) ?? {
       sawInit: false,
       texts: [],
@@ -679,8 +682,6 @@ export class Supervisor {
       record.id,
       `turn ${turn.n} ${outcome}, $${costUsd.toFixed(4)}${handedBack ? `, ${handedBack} message(s) back in the inbox` : ''}${limit ? `, at the usage limit${limit.resetsAt ? ` until ${limit.resetsAt}` : ''}` : ''}${error ? `: ${error}` : ''}`,
     );
-    const endedAt = this.now().toISOString();
-    const day = endedAt.slice(0, 10);
     const quota = reading.quota && {
       observedAt: reading.quota.observedAt ?? endedAt,
       windows: reading.quota.windows,

@@ -43,6 +43,9 @@ import { createStandaloneRuntime } from '../runtime/standalone/runtime.ts';
 import { createSessionStore } from '../runtime/standalone/store.ts';
 import { Supervisor } from '../runtime/standalone/supervisor.ts';
 
+/** The UTC day a test's turn ran on, for its list price. */
+const DAY = '2026-12-25';
+
 const ID = '01a2ae25-4626-75d3-af9a-914ab66843c7';
 const noRole: RoleConfig = {
   mcpServers: {},
@@ -168,7 +171,11 @@ describe('the Codex adapter', () => {
       '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 26th, 2026 2:27 PM."}}',
     ].join('\n');
     expect(
-      readCodexOutput(limited, { provider: 'codex', model: 'gpt-6.2-sol' }),
+      readCodexOutput(
+        limited,
+        { provider: 'codex', model: 'gpt-6.2-sol' },
+        DAY,
+      ),
     ).toEqual({
       sawInit: true,
       providerSessionId: ID,
@@ -188,10 +195,14 @@ describe('the Codex adapter', () => {
       '{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"PONG"}}',
       '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"output_tokens":100,"reasoning_output_tokens":50}}',
     ].join('\n');
-    const reading = readCodexOutput(done, {
-      provider: 'codex',
-      model: 'gpt-6.2-sol',
-    });
+    const reading = readCodexOutput(
+      done,
+      {
+        provider: 'codex',
+        model: 'gpt-6.2-sol',
+      },
+      DAY,
+    );
     expect(reading).toMatchObject({
       texts: ['PONG'],
       result: { isError: false, text: 'PONG', errors: [] },
@@ -200,7 +211,7 @@ describe('the Codex adapter', () => {
     expect(reading.turnCostUsd).toBeCloseTo(0.00224, 10);
     // A model with no list price here costs nothing known.
     expect(
-      readCodexOutput(done, { provider: 'codex', model: 'gpt-6.2-astra' })
+      readCodexOutput(done, { provider: 'codex', model: 'gpt-6.2-astra' }, DAY)
         .turnCostUsd,
     ).toBe(0);
   });
@@ -333,10 +344,14 @@ describe('the Antigravity adapter', () => {
       `{"event":"step_update","step_update":{"conversation_id":"${conversation}","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"QUAT\\n","duration_seconds":2.9,"usage":{"input_tokens":18711,"output_tokens":55,"thinking_tokens":48,"cache_read_tokens":14071,"total_tokens":18766}}}`,
       `{"event":"result","result":{"conversation_id":"${conversation}","status":"SUCCESS","response":"KUMQUAT\\n","duration_seconds":7.0,"num_turns":2,"usage":{"input_tokens":18711,"output_tokens":55,"thinking_tokens":48,"cache_read_tokens":14071,"total_tokens":18766}}}`,
     ].join('\n');
-    const reading = readAntigravityOutput(resumed, {
-      provider: 'antigravity',
-      model: 'gemini-4-neon',
-    });
+    const reading = readAntigravityOutput(
+      resumed,
+      {
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+      },
+      DAY,
+    );
     expect(reading).toMatchObject({
       sawInit: true,
       providerSessionId: conversation,
@@ -360,10 +375,14 @@ describe('the Antigravity adapter', () => {
       `{"event":"result","result":{"conversation_id":"${conversation}","status":"ERROR","response":"","error":"interrupted","usage":{"input_tokens":37052,"output_tokens":251,"thinking_tokens":168,"cache_read_tokens":28042}}}`,
     ].join('\n');
     expect(
-      readAntigravityOutput(stopped, {
-        provider: 'antigravity',
-        model: 'gemini-4-neon',
-      }),
+      readAntigravityOutput(
+        stopped,
+        {
+          provider: 'antigravity',
+          model: 'gemini-4-neon',
+        },
+        DAY,
+      ),
     ).toMatchObject({
       result: { isError: true, errors: ['interrupted'] },
       turnCostUsd: expect.closeTo(
@@ -373,16 +392,21 @@ describe('the Antigravity adapter', () => {
     });
     // A turn killed before its result still counts the steps it finished.
     expect(
-      readAntigravityOutput(stopped.split('\n').slice(0, 3).join('\n'), {
-        provider: 'antigravity',
-        model: 'claude-opus-5-5',
-      }).turnCostUsd,
+      readAntigravityOutput(
+        stopped.split('\n').slice(0, 3).join('\n'),
+        {
+          provider: 'antigravity',
+          model: 'claude-opus-5-5',
+        },
+        DAY,
+      ).turnCostUsd,
     ).toBeCloseTo((16020 * 4 + 140 * 20) / 1e6, 10);
     // An auth failure has no conversation.
     expect(
       readAntigravityOutput(
         '{"event":"result","result":{"conversation_id":"","status":"ERROR","error":"authentication failed or timed out"}}',
         { provider: 'antigravity' },
+        DAY,
       ),
     ).toMatchObject({
       sawInit: false,
@@ -714,13 +738,14 @@ function setup(roles?: unknown) {
     CODEX_THREAD_ID: 'parent-thread',
   };
   const lines: string[] = [];
-  const supervisor = () =>
+  const supervisor = (now?: () => Date) =>
     new Supervisor({
       home,
       env,
       command: (adapter) => join(bin, adapter.command),
       stopGraceMs: 300,
       say: (line) => lines.push(line),
+      ...(now ? { now } : {}),
     });
   const runtime = (run: Runner = realRunner): AgentRuntime =>
     createStandaloneRuntime({ home, run, env });
@@ -782,6 +807,41 @@ const CLIS = [
 ] as const;
 
 describe.each(CLIS)('the supervisor with $name', (cli) => {
+  test('prices a turn’s tokens on the UTC day it ended, across a price change', async () => {
+    const t = setup();
+    let clock = new Date('2026-12-31T23:00:00Z');
+    const supervisor = t.supervisor(() => clock);
+    const id = t.runtime().start({
+      role: 'builder',
+      entry: { ...cli.entry, model: 'gemini-3.8-flash' },
+      workspace: t.work,
+      prompt: 'first task',
+    }).id!;
+    await until(supervisor, () => t.store.read(id).status === 'idle');
+    // 600 input, 400 cache reads and 100 output at $0.75, $0.075 and $3.75
+    // per million through 2026-12-31, and twice that from 2027-01-01.
+    const before = (600 * 0.75 + 400 * 0.075 + 100 * 3.75) / 1e6;
+    expect(t.store.read(id).costUsd).toBeCloseTo(before, 10);
+    // A turn that starts before midnight and ends after it is on the new card.
+    clock = new Date('2026-12-31T23:59:59Z');
+    t.runtime().send(id, 'second task');
+    supervisor.tick();
+    expect(t.store.read(id).turn?.n).toBe(2);
+    clock = new Date('2027-01-01T00:00:01Z');
+    await until(
+      supervisor,
+      () => t.store.read(id).turns === 2 && !t.store.read(id).turn,
+    );
+    const record = t.store.read(id);
+    expect(record.lastTurn).toMatchObject({
+      n: 2,
+      outcome: 'completed',
+      endedAt: '2027-01-01T00:00:01.000Z',
+    });
+    expect(record.lastTurn?.costUsd).toBeCloseTo(2 * before, 10);
+    expect(record.costUsd).toBeCloseTo(3 * before, 10);
+  });
+
   test('starts a session with no provider ID, learns it from the first turn and resumes it', async () => {
     const t = setup();
     const id = t.runtime().start({

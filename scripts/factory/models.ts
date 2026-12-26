@@ -594,22 +594,28 @@ function readSnapshotCosts(
   return { listBySid, paseoBySid };
 }
 
+/** A session's token totals at list price on `day`, the UTC day it ended. */
 function tokenFallbackDollars(
   model: string,
   tokens: TaskCostEntry['tokens'],
+  day: string,
 ): number | null {
   if (!tokens) return null;
   const input = tokens.input ?? 0;
   const cached = tokens.cached ?? 0;
   const output = tokens.output ?? 0;
   if (input === 0 && cached === 0 && output === 0) return null;
-  return standardListPrice(model, {
-    input: Math.max(0, input - cached),
-    write5m: 0,
-    write1h: 0,
-    read: cached,
-    output,
-  });
+  return standardListPrice(
+    model,
+    {
+      input: Math.max(0, input - cached),
+      write5m: 0,
+      write1h: 0,
+      read: cached,
+      output,
+    },
+    day,
+  );
 }
 
 function readLiveAgentSids(home: string): Set<string> {
@@ -1133,7 +1139,13 @@ export function collectProjectModelData(
     ) {
       cost = session.tc.cost;
     } else {
-      const tokCost = tokenFallbackDollars(model, session.tc?.tokens);
+      // A whole session's totals, priced on the UTC day it ended (or started,
+      // with no end that reads as a time).
+      const endMs = Date.parse(resolvedEnd ?? '');
+      const day = new Date(Number.isFinite(endMs) ? endMs : startMs)
+        .toISOString()
+        .slice(0, 10);
+      const tokCost = tokenFallbackDollars(model, session.tc?.tokens, day);
       if (tokCost !== null) {
         cost = tokCost;
       } else {

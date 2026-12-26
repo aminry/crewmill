@@ -12,9 +12,21 @@ export interface Rates {
   cacheRead: number;
 }
 
-export interface Price extends Rates {
+/** A rate card: the rates, with a second card for long prompts where there is one. */
+export interface Card extends Rates {
   /** A second rate card for prompts over `over` tokens. */
   long?: Rates & { over: number };
+}
+
+/**
+ * A model's list price: its card, and any later cards a provider has announced,
+ * oldest first, each in effect from its UTC date (`YYYY-MM-DD`) on. A request
+ * is priced at the card in effect on the UTC day it ran, so an announced price
+ * change is recorded ahead of its date and leaves earlier requests at the
+ * price they ran at.
+ */
+export interface Price extends Card {
+  later?: readonly (Card & { from: string })[];
 }
 
 /**
@@ -125,14 +137,27 @@ export const PRICES: Record<string, Price> = {
   },
 };
 
+/** Whether `day` is a UTC date as the price table dates its cards (`YYYY-MM-DD`). */
+export const isUtcDay = (day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day);
+
 /**
- * The list price of a model as a harness names it: Antigravity names a Claude
- * model with its effort (`claude-opus-5-5-high`), which is priced as the model.
+ * The card of a model as a harness names it, on a UTC day: Antigravity names a
+ * Claude model with its effort (`claude-opus-5-5-high`), which is priced as
+ * the model.
  */
-function priceOf(model: string): Price | undefined {
-  if (Object.hasOwn(PRICES, model)) return PRICES[model];
+function cardOf(model: string, day: string): Card | undefined {
+  if (!isUtcDay(day))
+    throw new TypeError(`a request's day must be a UTC date, not ${day}`);
   const base = /^(.+)-(?:low|medium|high|xhigh|max)$/.exec(model)?.[1];
-  return base && Object.hasOwn(PRICES, base) ? PRICES[base] : undefined;
+  const price = Object.hasOwn(PRICES, model)
+    ? PRICES[model]
+    : base && Object.hasOwn(PRICES, base)
+      ? PRICES[base]
+      : undefined;
+  if (!price) return;
+  let card: Card = price;
+  for (const next of price.later ?? []) if (next.from <= day) card = next;
+  return card;
 }
 
 export interface RequestTokens {
@@ -154,23 +179,33 @@ function priceAtRates(rates: Rates, tokens: RequestTokens): number {
   );
 }
 
-/** One request's list price in dollars, or null when the model has none here. */
-export function listPrice(model: string, tokens: RequestTokens): number | null {
-  const price = priceOf(model);
-  if (!price) return null;
+/**
+ * One request's list price in dollars on the UTC day (`YYYY-MM-DD`) it ran,
+ * or null when the model has none here.
+ */
+export function listPrice(
+  model: string,
+  tokens: RequestTokens,
+  day: string,
+): number | null {
+  const card = cardOf(model, day);
+  if (!card) return null;
   const prompt = tokens.input + tokens.write5m + tokens.write1h + tokens.read;
-  const rates = price.long && prompt > price.long.over ? price.long : price;
+  const rates = card.long && prompt > card.long.over ? card.long : card;
   return priceAtRates(rates, tokens);
 }
 
 /**
- * Cumulative token list price on the standard rate card, or null when the model
- * has none here: multi-turn session totals must not trigger per-request long-context tiers.
+ * Cumulative token list price on the standard rate card in effect on the UTC
+ * day (`YYYY-MM-DD`) the tokens were used, or null when the model has none
+ * here: multi-turn session totals must not trigger per-request long-context
+ * tiers.
  */
 export function standardListPrice(
   model: string,
   tokens: RequestTokens,
+  day: string,
 ): number | null {
-  const price = priceOf(model);
-  return price ? priceAtRates(price, tokens) : null;
+  const card = cardOf(model, day);
+  return card ? priceAtRates(card, tokens) : null;
 }

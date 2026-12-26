@@ -416,6 +416,8 @@ export function createStandaloneRuntime(
         )(
           readText(join(sessions.turnPath(record.id, n), 'output.jsonl')),
           record.entry,
+          // Only the texts are read here: the day prices the turn's cost.
+          now().toISOString().slice(0, 10),
         );
         reading.texts.forEach((text, index) =>
           messages.push({

@@ -10,13 +10,29 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, test } from 'vitest';
 import {
   listPrice,
+  PRICES,
+  readAntigravityUsage,
+  readCodexUsage,
   readSessionTokens,
   readUsage,
+  standaloneUsage,
+  standardListPrice,
   taskUsageReader,
   type Usage,
 } from '../tokens.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { PROJECT } from '../project.ts';
+
+/** The UTC day a test's turn ran on, for its list price. */
+const DAY = '2026-12-25';
+
+/** A million each of uncached input, cache reads and output. */
+const MILLION = { input: 1_000_000, read: 1_000_000, output: 1_000_000 };
+const MILLION_TOKENS = { ...MILLION, write5m: 0, write1h: 0 };
+// Gemini 3.6 and 3.8 Flash per million: $0.75 in, $0.075 cached, $3.75 out
+// through 2026-12-31, and twice that from 2027-01-01.
+const FLASH_2026 = 0.75 + 0.075 + 3.75;
+const FLASH_2027 = 1.5 + 0.15 + 7.5;
 
 const SESSION = '1f3dcc2a-d9c0-45af-adb4-289d68a50553';
 const CWD = '/fixture/alex/.paseo/worktrees/sample-team/shop-platform';
@@ -169,22 +185,30 @@ describe('listPrice', () => {
   test('prices each class at the model’s list price, 1-hour cache writes at 2x and 5-minute ones at 1.25x', () => {
     // Claude Opus 5.5: $4 in, $20 out, $5 and $8 cache writes, $0.20 cache reads, per million.
     expect(
-      listPrice('claude-opus-5-5', {
-        input: 1_000_000,
-        write5m: 1_000_000,
-        write1h: 1_000_000,
-        read: 1_000_000,
-        output: 1_000_000,
-      }),
+      listPrice(
+        'claude-opus-5-5',
+        {
+          input: 1_000_000,
+          write5m: 1_000_000,
+          write1h: 1_000_000,
+          read: 1_000_000,
+          output: 1_000_000,
+        },
+        DAY,
+      ),
     ).toBeCloseTo(4 + 5 + 8 + 0.2 + 20, 9);
     expect(
-      listPrice('claude-sonnet-5-5', {
-        input: 1_000_000,
-        write5m: 0,
-        write1h: 1_000_000,
-        read: 10_000_000,
-        output: 1_000_000,
-      }),
+      listPrice(
+        'claude-sonnet-5-5',
+        {
+          input: 1_000_000,
+          write5m: 0,
+          write1h: 1_000_000,
+          read: 10_000_000,
+          output: 1_000_000,
+        },
+        DAY,
+      ),
     ).toBeCloseTo(2 + 4 + 1 + 10, 9);
   });
 
@@ -196,24 +220,28 @@ describe('listPrice', () => {
       read: 99_000,
       output: 1_000_000,
     };
-    expect(listPrice('claude-haiku-5-5', short)).toBeCloseTo(
+    expect(listPrice('claude-haiku-5-5', short, DAY)).toBeCloseTo(
       (1000 * 0.1 + 99_000 * 0.01) / 1e6 + 0.5,
       9,
     );
     expect(
-      listPrice('claude-haiku-5-5', { ...short, read: 99_001 }),
+      listPrice('claude-haiku-5-5', { ...short, read: 99_001 }, DAY),
     ).toBeCloseTo((1000 * 0.5 + 99_001 * 0.05) / 1e6 + 2.5, 9);
   });
 
   test('a model without a list price here is null', () => {
     expect(
-      listPrice('claude-unknown-9', {
-        input: 1,
-        write5m: 0,
-        write1h: 0,
-        read: 0,
-        output: 0,
-      }),
+      listPrice(
+        'claude-unknown-9',
+        {
+          input: 1,
+          write5m: 0,
+          write1h: 0,
+          read: 0,
+          output: 0,
+        },
+        DAY,
+      ),
     ).toBeNull();
   });
 });
@@ -484,14 +512,17 @@ describe('[Shop#3501] list prices of the other harnesses', () => {
       read: 0,
       output: 0,
     };
-    expect(listPrice('gpt-6.2-sol', { ...small, input: 100_000 })).toBeCloseTo(
-      0.2,
-      9,
-    );
-    // Over 272k: $4 a million, not $2.
-    expect(listPrice('gpt-6.2-sol', small)).toBeCloseTo(4, 9);
     expect(
-      listPrice('gpt-6.2-sol', { ...small, input: 200_000, read: 100_000 }),
+      listPrice('gpt-6.2-sol', { ...small, input: 100_000 }, DAY),
+    ).toBeCloseTo(0.2, 9);
+    // Over 272k: $4 a million, not $2.
+    expect(listPrice('gpt-6.2-sol', small, DAY)).toBeCloseTo(4, 9);
+    expect(
+      listPrice(
+        'gpt-6.2-sol',
+        { ...small, input: 200_000, read: 100_000 },
+        DAY,
+      ),
     ).toBeCloseTo((200_000 * 4 + 100_000 * 0.2) / 1e6, 9);
   });
 
@@ -503,9 +534,9 @@ describe('[Shop#3501] list prices of the other harnesses', () => {
       read: 0,
       output: 0,
     };
-    expect(listPrice('claude-opus-5-5-high', tokens)).toBe(4);
-    expect(listPrice('gemini-4-neon', tokens)).toBe(3);
-    expect(listPrice('codex-auto-review', tokens)).toBeNull();
+    expect(listPrice('claude-opus-5-5-high', tokens, DAY)).toBe(4);
+    expect(listPrice('gemini-4-neon', tokens, DAY)).toBe(3);
+    expect(listPrice('codex-auto-review', tokens, DAY)).toBeNull();
   });
 });
 
@@ -721,6 +752,28 @@ describe('[Shop#3501] Antigravity sessions', () => {
     expect(readdirSync(a.conversations).sort()).toEqual(before);
   });
 
+  test('each model call is priced on its step’s day, across a price change', () => {
+    const a = antigravityHome();
+    a.conversation(
+      CASCADE,
+      CASCADE,
+      ['2026-12-31T23:59:59Z', '2027-01-01T00:00:00Z'],
+      [0, 1].map((step) => ({
+        request: `r${String(step)}`,
+        step,
+        id: 1,
+        model: 'gemini-3.6-flash',
+        ...MILLION,
+      })),
+    );
+    const usage = readAntigravityUsage(
+      [join(a.conversations, `${CASCADE}.db`)],
+      null,
+    );
+    expect(usage['2026-12-31']?.dollars).toBeCloseTo(FLASH_2026, 6);
+    expect(usage['2027-01-01']?.dollars).toBeCloseTo(FLASH_2027, 6);
+  });
+
   test('a session whose own conversation is gone is not readable, whatever its subagents left', () => {
     const a = antigravityHome();
     a.record(1, CASCADE, 'platform');
@@ -928,5 +981,167 @@ describe('[Shop#3501] Codex sessions', () => {
       provider: 'codex',
       unreadable: { reason: 'rollout missing', days: ['2026-12-09'] },
     });
+  });
+});
+
+describe('dated list prices', () => {
+  test('a request is priced at the card in effect on its UTC day, on each side of a change', () => {
+    for (const model of ['gemini-3.6-flash', 'gemini-3.8-flash']) {
+      for (const price of [listPrice, standardListPrice]) {
+        expect(price(model, MILLION_TOKENS, '2026-12-31')).toBeCloseTo(
+          FLASH_2026,
+          9,
+        );
+        expect(price(model, MILLION_TOKENS, '2027-01-01')).toBeCloseTo(
+          FLASH_2027,
+          9,
+        );
+        expect(price(model, MILLION_TOKENS, '2027-06-30')).toBeCloseTo(
+          FLASH_2027,
+          9,
+        );
+      }
+      // A cache write is priced as input, on the same card.
+      expect(
+        listPrice(
+          model,
+          { ...MILLION_TOKENS, input: 0, read: 0, output: 0, write5m: 1e6 },
+          '2027-01-01',
+        ),
+      ).toBeCloseTo(1.5, 9);
+    }
+  });
+
+  test('every later card is dated by a UTC day, oldest first, and has its own rates', () => {
+    for (const [model, price] of Object.entries(PRICES)) {
+      let previous = '';
+      for (const card of price.later ?? []) {
+        expect(card.from, model).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+        expect(
+          new Date(`${card.from}T00:00:00Z`).toISOString().slice(0, 10),
+        ).toBe(card.from);
+        expect(card.from > previous, model).toBe(true);
+        previous = card.from;
+      }
+    }
+  });
+
+  test('a day that is not a UTC date is refused, not priced on some card', () => {
+    expect(() =>
+      listPrice('gemini-3.6-flash', MILLION_TOKENS, '2027-01-01T00:00:00Z'),
+    ).toThrow(/UTC date/);
+    expect(() =>
+      standardListPrice('claude-opus-5-5', MILLION_TOKENS, ''),
+    ).toThrow(/UTC date/);
+  });
+
+  test('a Claude transcript’s requests are priced on their timestamps’ days', () => {
+    const file = transcript([
+      line({
+        id: 'a',
+        ts: '2026-12-31T23:59:59.999Z',
+        model: 'gemini-3.8-flash',
+        ...MILLION,
+      }),
+      line({
+        id: 'b',
+        ts: '2027-01-01T00:00:00.000Z',
+        model: 'gemini-3.8-flash',
+        ...MILLION,
+      }),
+    ]);
+    const usage = readUsage([file], null);
+    expect(usage['2026-12-31']?.dollars).toBeCloseTo(FLASH_2026, 6);
+    expect(usage['2027-01-01']?.dollars).toBeCloseTo(FLASH_2027, 6);
+  });
+
+  test('a Codex rollout’s responses, and its running totals, are priced on their timestamps’ days', () => {
+    const usageOf = (input: number, cached: number, output: number) => ({
+      input_tokens: input,
+      cached_input_tokens: cached,
+      cache_write_input_tokens: 0,
+      output_tokens: output,
+    });
+    const context = JSON.stringify({
+      timestamp: '2026-12-31T00:00:00.000Z',
+      type: 'turn_context',
+      payload: { model: 'gemini-3.6-flash' },
+    });
+    const dir = testTempDir('dated-codex-');
+    const records = join(dir, 'records.jsonl');
+    writeFileSync(
+      records,
+      [
+        context,
+        ...[
+          ['r1', '2026-12-31T23:59:59.000Z'],
+          ['r2', '2027-01-01T00:00:00.000Z'],
+        ].map(([id, timestamp]) =>
+          JSON.stringify({
+            timestamp,
+            type: 'token_usage_record',
+            payload: { response_id: id, usage: usageOf(2e6, 1e6, 1e6) },
+          }),
+        ),
+      ].join('\n'),
+    );
+    const totals = join(dir, 'totals.jsonl');
+    writeFileSync(
+      totals,
+      [
+        context,
+        ...[
+          ['2026-12-31T23:59:59.000Z', 1],
+          ['2027-01-01T00:00:01.000Z', 2],
+        ].map(([timestamp, n]) =>
+          JSON.stringify({
+            timestamp,
+            type: 'event_msg',
+            payload: {
+              type: 'token_count',
+              info: {
+                total_token_usage: usageOf(
+                  2e6 * Number(n),
+                  1e6 * Number(n),
+                  1e6 * Number(n),
+                ),
+              },
+            },
+          }),
+        ),
+      ].join('\n'),
+    );
+    for (const file of [records, totals]) {
+      const usage = readCodexUsage([file], null);
+      expect(usage['2026-12-31']?.dollars, file).toBeCloseTo(FLASH_2026, 6);
+      expect(usage['2027-01-01']?.dollars, file).toBeCloseTo(FLASH_2027, 6);
+    }
+  });
+
+  test('a standalone session’s tokens are priced on the day they are kept under, and a CLI’s own cost is kept', () => {
+    const totals = {
+      input: 1_000_000,
+      cacheWrite5m: 0,
+      cacheWrite1h: 0,
+      cacheRead: 1_000_000,
+      output: 1_000_000,
+    };
+    const usage = standaloneUsage(
+      {
+        tokens: {
+          '2026-12-31': { 'gemini-3.6-flash': totals },
+          '2027-01-01': {
+            'gemini-3.6-flash': totals,
+            'claude-opus-5-5': { ...totals, costUsd: 0.5 },
+          },
+          // No day a turn ran on: left out, not priced.
+          'not-a-day': { 'gemini-3.6-flash': totals },
+        },
+      },
+      null,
+    );
+    expect(Object.keys(usage).sort()).toEqual(['2026-12-31', '2027-01-01']);
+    expect(usage['2026-12-31']?.dollars).toBeCloseTo(FLASH_2026, 6);
+    expect(usage['2027-01-01']?.dollars).toBeCloseTo(FLASH_2027 + 0.5, 6);
   });
 });
