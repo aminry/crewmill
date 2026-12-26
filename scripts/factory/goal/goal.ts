@@ -17,6 +17,7 @@ import {
   estimatePlan,
   isPlanPath,
   TASK_FENCE,
+  type PlanTask,
   type PlanCheck,
   type PlanEstimate,
 } from './plan.ts';
@@ -140,6 +141,8 @@ export function goalBody(
     '4. The design pull request goes through review like any other change.',
     `5. The owner approves the design's exact head: \`crewmill goal approve <goal>\` in their own shell, or their passkey answer on the dashboard to the ask the lead's \`crewmill goal approve <goal>\` opens. A later push needs a new approval.`,
     '6. `crewmill goal file <goal>` shows the issues it would file, and with `--yes` files one issue per task under this goal, with `Depends on:` lines; this goal closes when its last task closes.',
+    '',
+    'Define shared seams first. Split a task that blocks many others so independent work can start early.',
     '',
     'The task block:',
     '',
@@ -466,12 +469,58 @@ export function designStatus(
   };
 }
 
+/** Earliest starts on the validated DAG, assuming one step per task and enough seats. */
+export function planShape(tasks: readonly PlanTask[]): string[] {
+  if (!tasks.length) return [];
+  const visiting = new Set<string>();
+  const byKey = new Map(tasks.map((task) => [task.key, task]));
+  const paths = new Map<string, string[]>();
+  function longest(keys: readonly string[]): string[] {
+    let best: string[] = [];
+    for (const key of keys) {
+      let path = paths.get(key);
+      if (!path) {
+        const task = byKey.get(key);
+        if (!task) throw new Error(`unknown dependency ${key}`);
+        if (visiting.has(key))
+          throw new Error('the tasks depend on each other in a cycle');
+        visiting.add(key);
+        path = [...longest(task.depends), key];
+        visiting.delete(key);
+        paths.set(key, path);
+      }
+      if (path.length > best.length) best = path;
+    }
+    return best;
+  }
+  const critical = longest([...byKey.keys()]);
+  const steps = critical.map(() => new Map<string, number>());
+  for (const task of tasks) {
+    const seats = steps[paths.get(task.key)!.length - 1]!;
+    seats.set(task.role, (seats.get(task.role) ?? 0) + 1);
+  }
+  const lines = [
+    `Critical path (${critical.length} step${critical.length === 1 ? '' : 's'}): ${critical.join(' -> ')}`,
+  ];
+  for (const [index, seats] of steps.entries()) {
+    const width = [...seats.values()].reduce((sum, count) => sum + count, 0);
+    const roles = [...seats].map(([role, count]) => `${count} ${role}`);
+    lines.push(`Step ${index + 1}: width ${width}, seats: ${roles.join(', ')}`);
+  }
+  if (critical.length === tasks.length && tasks.length > 1)
+    lines.push(
+      `Warning: serial plan. Check whether ${critical[1]} needs all of ${critical[0]} or can start once its interface is defined.`,
+    );
+  return lines;
+}
+
 /** The report `crewmill goal check` prints for a plan: its errors, or its tasks and estimate. */
 export function planReport(
   path: string,
   check: PlanCheck,
   estimate: PlanEstimate | null,
   samples: number,
+  includeShape = true,
 ): string[] {
   if (check.errors.length)
     return check.errors.map(
@@ -485,6 +534,7 @@ export function planReport(
       (task) =>
         `  ${task.key.padEnd(width)}  ${task.size}  ${task.role.padEnd(roleWidth)}  ${task.title}${task.depends.length ? `  (after ${task.depends.join(', ')})` : ''}`,
     ),
+    ...(includeShape ? planShape(check.tasks) : []),
     ...(estimate ? [estimateLine(estimate, samples)] : []),
   ];
 }
