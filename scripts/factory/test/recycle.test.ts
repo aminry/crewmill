@@ -5693,7 +5693,8 @@ describe('the capacity router (issue 3403)', () => {
         expect(
           mutating(t.calls).filter((call) => call[1] === 'run'),
         ).toHaveLength(1);
-        t.deps.now = () => new Date('2026-12-01T20:35:00Z');
+        // Past the 30 minutes between two recycles of a role.
+        t.deps.now = () => new Date('2026-12-01T21:05:00Z');
         nextPass(t);
         expect(t.out).not.toContain(REVIVED);
         expect(t.out.join('\n')).not.toContain(
