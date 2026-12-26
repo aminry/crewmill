@@ -798,7 +798,7 @@ describe('weekly reset replay', () => {
   });
   test('reports missing evidence separately', () => {
     expect(score([final])[0]).toContain(': unknown');
-    expect(score([sample])[0]).toContain(': unknown');
+    expect(score([poll(48, 30), sample])[0]).toContain(': unknown');
     expect(score([poll(167.9, 1), final])[0]).toContain(': unknown');
   });
   test('isolates accounts and windows and groups jitter across interleaved resets', () => {
@@ -821,6 +821,11 @@ describe('weekly reset replay', () => {
       expect.stringContaining('-5 pp'),
     ]);
     expect(score([poll(1, 20, { resetsAt: 'invalid' })])).toEqual([]);
+  });
+  test('a trimmed sample cannot bring back an expired score as unknown', () => {
+    const late = reset + HISTORY_KEEP_MS - 60 * hour;
+    expect(score([poll(72, 30), final], late - 20 * hour)).toEqual([]);
+    expect(score([final], late)).toEqual([]);
   });
   test('capacity drops the reset before trimming can change its burn basis', () => {
     const history = [poll(48, 36), poll(47, 37), sample, final];

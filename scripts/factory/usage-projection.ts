@@ -375,9 +375,8 @@ export function resetErrors(
       );
     // Allow six hours for the interpolation point before the 24-hour burn span.
     if (
-      sample &&
       reset - WEEK <= retainedFrom &&
-      Date.parse(sample.observedAt) - 30 * HOUR <= retainedFrom
+      (!sample || Date.parse(sample.observedAt) - 30 * HOUR <= retainedFrom)
     )
       continue;
     const forecast = sample
