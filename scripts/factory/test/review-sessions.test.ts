@@ -121,6 +121,12 @@ import type { RunResult, Runner } from '../runner.ts';
 import { ensureScratchRoot } from '../scratch.ts';
 import { saveSeatState } from '../seat-state.ts';
 import { lostReviewNotice, postVerdict } from '../verdict.ts';
+import {
+  readRoundGrants,
+  ROUND_GRANT_TTL_MS,
+  roundGrantLines,
+} from '../review-grants.ts';
+import { run as runTask } from '../task-main.ts';
 
 /** Whether this desk's project is the one whose repository the factory's is. */
 const homeDesk = vi.hoisted(() => ({ on: false }));
@@ -253,6 +259,8 @@ function fixture() {
     diffs: {} as Record<string, string>,
     /** Whether `crewmill review` runs as the lead or the owner. */
     lead: false,
+    /** The session `crewmill review` runs in (`callerSessionId`), if any. */
+    session: undefined as string | undefined,
     commentsDown: false,
     /** The variables a review session's `crewmill verdict` runs with; a Paseo agent's when unset. */
     verdictEnv: (actor: string): NodeJS.ProcessEnv => ({
@@ -535,6 +543,7 @@ function fixture() {
         throw new Error('Standing reviewer used after cutover');
       },
       lead: controls.lead,
+      ...(controls.session ? { session: controls.session } : {}),
       checkRequest: controls.checkRequest,
       ...(lockOptions ? { lockOptions } : {}),
     });
@@ -3244,7 +3253,7 @@ test('one-review mode: G5 re-reviews a CHANGES fix once; after a second CHANGES 
   f.controls.selfCheck = () => '';
   expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
   f.controls.selfCheck = (head) => filledSelfCheck(head);
-  const refusal = `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${FACTORY.repo}#42 (at ${NEXT}, https://github.com/${FACTORY.repo}/pull/42#issuecomment-101), and one-review mode (owner, 2026-12-17) gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead asks for it with --extra-round.`;
+  const refusal = `crewmill review: G5 asked for changes again when it re-reviewed the fix on ${FACTORY.repo}#42 (at ${NEXT}, https://github.com/${FACTORY.repo}/pull/42#issuecomment-101), and one-review mode (owner, 2026-12-17) gives a CHANGES verdict one re-review, so G5 is not asked again. Send the lead a DECISION: with the findings still open, your options and your recommendation; if the lead allows another round, the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.`;
   expect(refusals()).toEqual([refusal]);
   // With every gate, the self-check covers the gates asked: G6 only.
   f.controls.selfCheck = (head) =>
@@ -3342,9 +3351,19 @@ test('only the owner shell or the roster lead session may allow an extra round',
       lead,
     ),
   ).toBe(true);
+  // The standalone runtime names its sessions by CREWMILL_SESSION_ID.
+  expect(
+    leadOrOwner(
+      { CREWMILL_SESSION_ID: 'lead-session', FACTORY_AGENT_ROLE: 'lead' },
+      lead,
+    ),
+  ).toBe(true);
   // A builder session, a session that only claims the lead role, a retired
-  // lead, a role with no session identity, and no roster are all refused.
+  // lead, a role with no session identity, and no roster are all refused,
+  // on either runtime: a standalone session is no owner's shell.
   for (const env of [
+    { CREWMILL_SESSION_ID: 'builder', FACTORY_AGENT_ROLE: 'realtime' },
+    { CREWMILL_SESSION_ID: 'builder' },
     { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'realtime' },
     { PASEO_AGENT_ID: 'builder', FACTORY_AGENT_ROLE: 'lead' },
     { PASEO_AGENT_ID: 'lead-session', FACTORY_AGENT_ROLE: 'realtime' },
@@ -3358,6 +3377,332 @@ test('only the owner shell or the roster lead session may allow an extra round',
       () => undefined,
     ),
   ).toBe(false);
+});
+
+describe("the lead's grant of an extra round (issue 264)", () => {
+  const LEAD = 'e0000000-0000-4000-8000-00000000000a';
+  const THIRD = 'e'.repeat(40);
+  const FOURTH = 'f'.repeat(40);
+  const REASON = 'one more pass on the parser fix';
+  // Two G5 CHANGES rounds reach one-review mode's limit, and the builder
+  // pushes its fix as THIRD.
+  const capped = () => {
+    const f = fixture();
+    for (const head of [HEAD, NEXT]) {
+      f.heads.set(42, head);
+      expect(f.ask(FACTORY.repo, 42, 'g5', false, head)).toBe(0);
+      f.tick();
+      expect(
+        f.verdict(
+          session(f, 'g5'),
+          FACTORY.repo,
+          42,
+          'g5',
+          false,
+          head,
+          'CHANGES',
+        ),
+      ).toBe(0);
+      f.agents.find(({ id }) => id === session(f, 'g5'))!.status = 'idle';
+      f.tick();
+    }
+    f.heads.set(42, THIRD);
+    writeFileSync(
+      join(f.paths.root, 'roster.md'),
+      [
+        '## Roster',
+        '| Role | Agent ID | Model |',
+        '| --- | --- | --- |',
+        `| Lead | ${LEAD} | Claude |`,
+        `| Platform Ops | ${OWNER} | Claude |`,
+        '',
+      ].join('\n'),
+    );
+    const out: string[] = [];
+    const err: string[] = [];
+    // `crewmill-task grant-round`, run in a session as task.ts runs it.
+    const grant = (
+      args: string[],
+      env: NodeJS.ProcessEnv = {
+        FACTORY_AGENT_ROLE: 'lead',
+        PASEO_AGENT_ID: LEAD,
+      },
+    ) => {
+      out.length = 0;
+      err.length = 0;
+      return runTask(['grant-round', ...args], {
+        env,
+        paths: f.paths,
+        runner: f.run,
+        now: f.now,
+        out: (line) => out.push(line),
+        err: (line) => err.push(line),
+      });
+    };
+    const g5At = (head: string) => [
+      `${FACTORY.repo}#42`,
+      '--head',
+      head,
+      '--gate',
+      'g5',
+      '--reason',
+      REASON,
+    ];
+    const rows = (head: string) =>
+      readReviews(f.paths).filter((row) => row.head === head);
+    return { f, grant, g5At, out, err, rows };
+  };
+
+  test('the owner session spends it once, and the next round is refused again', () => {
+    const { f, grant, g5At, out, rows } = capped();
+    f.controls.session = OWNER;
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(f.warnings.at(-1)).toContain(
+      'the lead grants it for this head (crewmill-task grant-round) and you ask again with the same command, or the lead asks for it with --extra-round.',
+    );
+    expect(grant(g5At(THIRD))).toBe(0);
+    expect(out).toEqual([
+      `granted: one extra G5 round on ${FACTORY.repo}#42 at ${THIRD} for its owner session d0000000; tell it to ask again with crewmill review '${FACTORY.repo}#42' --head ${THIRD}, which spends the grant`,
+    ]);
+    // Granting twice records one grant.
+    expect(grant(g5At(THIRD))).toBe(0);
+    expect(out).toEqual([
+      `G5 ${FACTORY.repo}#42 at ${THIRD} already has an open grant for its owner session d0000000`,
+    ]);
+    expect(readRoundGrants(f.paths)).toEqual([
+      {
+        id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        repo: FACTORY.repo,
+        number: 42,
+        reviewer: 'g5',
+        head: THIRD,
+        reason: REASON,
+        by: 'lead:e0000000',
+        grantedAt: f.now().toISOString(),
+      },
+    ]);
+    const [{ id }] = readRoundGrants(f.paths);
+    // A request refused for its self-check spends nothing.
+    f.controls.selfCheck = () => '';
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(f.warnings.at(-1)).toContain('needs a self-check for this head');
+    f.controls.selfCheck = (head) => filledSelfCheck(head);
+    expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    expect(rows(THIRD)).toEqual([]);
+
+    // The owner's plain final request, every gate the change needs.
+    expect(f.request([`${FACTORY.repo}#42`, '--head', THIRD])).toBe(0);
+    expect(f.printed).toContain(
+      `queued: G5 ${FACTORY.repo}#42 at ${THIRD} (extra round the lead granted)`,
+    );
+    const [row] = rows(THIRD).filter(({ reviewer }) => reviewer === 'g5');
+    expect(row).toMatchObject({
+      extraRound: true,
+      grant: { id, by: 'lead:e0000000', reason: REASON },
+      status: 'queued',
+    });
+    expect(readRoundGrants(f.paths)[0]?.spent).toEqual({
+      review: row!.id,
+      at: f.now().toISOString(),
+    });
+    expect(roundGrantLines(f.paths, f.now())).toEqual([
+      'Review round grants:',
+      `  G5 ${FACTORY.repo.slice(FACTORY.repo.indexOf('/') + 1)}#42 at ${THIRD.slice(0, 12)}: granted by lead:e0000000 ${f.now().toISOString().slice(0, 16)}Z, spent ${f.now().toISOString().slice(0, 16)}Z by request ${row!.id.slice(0, 8)}`,
+    ]);
+    expect(
+      reviewQueueLines(readReviews(f.paths), readDispatch(f.paths), f.now()),
+    ).toContainEqual(
+      expect.stringMatching(
+        /^ {2}G5 queue: 1\. crewmill#42 \(0 min, [^)]*, round granted by lead:e0000000\)$/,
+      ),
+    );
+    // The same request again is the same round: no new row.
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(0);
+    expect(rows(THIRD).filter(({ reviewer }) => reviewer === 'g5')).toEqual([
+      row,
+    ]);
+    // The granted round asks for changes; another round on that head is
+    // refused, as is one on the next head.
+    f.tick();
+    expect(
+      f.launches
+        .at(-1)
+        ?.at(-1)
+        ?.startsWith(
+          `Review one G5 request for ${FACTORY.repo}#42 at ${THIRD}.`,
+        ),
+    ).toBe(true);
+    expect(
+      f.verdict(
+        session(f, 'g5'),
+        FACTORY.repo,
+        42,
+        'g5',
+        false,
+        THIRD,
+        'CHANGES',
+      ),
+    ).toBe(0);
+    f.warnings.length = 0;
+    expect(
+      f.ask(FACTORY.repo, 42, 'g5', false, THIRD, ['--again', 'fixed it']),
+    ).toBe(1);
+    expect(f.warnings.at(-1)).toContain(`(at ${THIRD}, `);
+    f.heads.set(42, FOURTH);
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+    expect(f.warnings.at(-1)).toContain(`(at ${THIRD}, `);
+    expect(
+      readReviews(f.paths).filter(
+        ({ reviewer, head }) =>
+          reviewer === 'g5' && (head === FOURTH || head === THIRD),
+      ),
+    ).toHaveLength(1);
+    // The lead's own --extra-round still lets a round through, and spends no grant.
+    f.controls.session = LEAD;
+    f.controls.lead = true;
+    expect(
+      f.ask(FACTORY.repo, 42, 'g5', false, FOURTH, ['--extra-round']),
+    ).toBe(0);
+    expect(f.printed.at(-1)).toBe(
+      `queued: G5 ${FACTORY.repo}#42 at ${FOURTH} (extra round the lead allowed)`,
+    );
+    expect(rows(FOURTH)[0]?.grant).toBeUndefined();
+  });
+
+  test('a grant for another head or another gate does not apply, and a non-owner session cannot spend one', () => {
+    const { f, grant, g5At, rows } = capped();
+    expect(grant(g5At(THIRD))).toBe(0);
+    // Another session, a builder that does not own the pull request.
+    f.controls.session = 'f0000000-0000-4000-8000-00000000000b';
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(f.warnings.at(-1)).toContain(
+      `The lead's grant of a G5 round at ${THIRD} is for the pull request's owner session, which this session is not.`,
+    );
+    // Nor does the owner's shell, which has no session.
+    f.controls.session = undefined;
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, THIRD)).toBe(1);
+    expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    expect(rows(THIRD)).toEqual([]);
+    expect(roundGrantLines(f.paths, f.now())).toEqual([
+      'Review round grants:',
+      `  G5 ${FACTORY.repo.slice(FACTORY.repo.indexOf('/') + 1)}#42 at ${THIRD.slice(0, 12)}: granted by lead:e0000000 ${f.now().toISOString().slice(0, 16)}Z, open for the owner session`,
+    ]);
+    // The builder pushes again: the grant names THIRD, not FOURTH.
+    f.controls.session = OWNER;
+    f.heads.set(42, FOURTH);
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+    expect(f.warnings.at(-1)).toContain('G5 asked for changes again');
+    expect(f.warnings.at(-1)).not.toContain("The lead's grant");
+    // A grant for G6 at this head is not one for G5.
+    writeFileSync(
+      join(f.paths.root, 'review-round-grants.json'),
+      JSON.stringify([
+        {
+          ...readRoundGrants(f.paths)[0],
+          id: 'f0000000-0000-4000-8000-00000000000c',
+          reviewer: 'g6',
+          head: FOURTH,
+        },
+      ]),
+    );
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+    expect(f.warnings.at(-1)).toContain('G5 asked for changes again');
+    expect(rows(FOURTH)).toEqual([]);
+    expect(readRoundGrants(f.paths)[0]?.spent).toBeUndefined();
+    // A grant lapses after a week.
+    expect(grant(g5At(FOURTH))).toBe(0);
+    f.advance(ROUND_GRANT_TTL_MS / 60_000);
+    expect(f.ask(FACTORY.repo, 42, 'g5', false, FOURTH)).toBe(1);
+    expect(rows(FOURTH)).toEqual([]);
+    expect(roundGrantLines(f.paths, f.now())).toEqual([]);
+  });
+
+  test('only the roster lead grants, for the exact open head of a capped gate with an owner session', () => {
+    const { f, grant, g5At, err } = capped();
+    for (const env of [
+      { FACTORY_AGENT_ROLE: 'platform', PASEO_AGENT_ID: OWNER },
+      { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: OWNER },
+      { FACTORY_AGENT_ROLE: 'lead', CREWMILL_SESSION_ID: OWNER },
+    ]) {
+      expect(grant(g5At(THIRD), env)).toBe(2);
+      expect(err.join('\n')).toMatch(
+        /a further review round is the lead's decision|is not on the roster/,
+      );
+    }
+    // The standalone runtime's lead session.
+    expect(
+      grant(g5At(THIRD), {
+        FACTORY_AGENT_ROLE: 'lead',
+        CREWMILL_SESSION_ID: LEAD,
+      }),
+    ).toBe(0);
+    writeFileSync(join(f.paths.root, 'review-round-grants.json'), '[]\n');
+    // The usage: a full head, a gate, a one-line reason, nothing else.
+    for (const args of [
+      [`${FACTORY.repo}#42`, '--head', THIRD, '--gate', 'g5'],
+      [`${FACTORY.repo}#42`, '--head', 'abc', '--gate', 'g5', '--reason', 'x'],
+      [`${FACTORY.repo}#42`, '--head', THIRD, '--gate', 'g7', '--reason', 'x'],
+      [
+        `${FACTORY.repo}#42`,
+        '--head',
+        THIRD,
+        '--gate',
+        'g5',
+        '--reason',
+        'a\nb',
+      ],
+      [...g5At(THIRD), '--note', 'x'],
+      ['other/repo#42', '--head', THIRD, '--gate', 'g5', '--reason', 'x'],
+    ]) {
+      expect(grant(args)).toBe(2);
+      expect(err.join('\n')).toContain('grant-round takes');
+    }
+    expect(
+      runTask(['ready', '1', '--head', THIRD], {
+        env: { FACTORY_AGENT_ROLE: 'lead', PASEO_AGENT_ID: LEAD },
+        paths: f.paths,
+        out: () => undefined,
+        err: (line) => err.push(line),
+      }),
+    ).toBe(2);
+    // A head that is not the pull request's.
+    expect(grant(g5At(NEXT))).toBe(1);
+    expect(err).toEqual([
+      `crewmill-task grant-round: the head of ${FACTORY.repo}#42 is ${THIRD}, not ${NEXT}; a grant names the exact head`,
+    ]);
+    // G6 has no round limit in one-review mode.
+    expect(
+      grant([
+        `${FACTORY.repo}#42`,
+        '--head',
+        THIRD,
+        '--gate',
+        'g6',
+        '--reason',
+        'x',
+      ]),
+    ).toBe(1);
+    expect(err).toEqual([
+      'crewmill-task grant-round: the review policy sets no round limit for G6, so a request needs no grant',
+    ]);
+    // A closed pull request.
+    f.controls.closed = true;
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err).toEqual([
+      `crewmill-task grant-round: ${FACTORY.repo}#42 is not open`,
+    ]);
+    f.controls.closed = false;
+    // A fork's body names no session that may spend it.
+    f.controls.headSource = () => 'foreign';
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err[0]).toContain('names no owner session that could spend a grant');
+    f.controls.headSource = () => 'same';
+    // Without the review session queue there is no request to spend it.
+    rmSync(join(f.paths.root, REVIEW_ROLLOUT));
+    expect(grant(g5At(THIRD))).toBe(1);
+    expect(err[0]).toContain('--extra-round instead');
+    expect(readRoundGrants(f.paths)).toEqual([]);
+  });
 });
 
 test('one-review mode: a round the lead allowed lets one request through, and allows nothing after it', () => {
