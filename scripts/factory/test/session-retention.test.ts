@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { standIn } from '../../testing/stand-in.ts';
 import { testTempDir } from '../../testing/temp-dir.ts';
+import { openPullsRest } from '../collectors/github.ts';
 import { defaultProjectYaml, projectFixture } from './project-fixture.ts';
 import { realRunner, type RunResult, type Runner } from '../runner.ts';
 import { createPaseoRuntime, paseoDeleteArgs } from '../runtime/paseo.ts';
@@ -31,6 +32,34 @@ import {
 const NOW = new Date('2026-12-20T12:00:00.000Z');
 const OLD = new Date('2026-10-01T12:00:00.000Z');
 const TEAM = 'crew';
+/** The example project's factory repository (`factory.repo`). */
+const FACTORY_REPO = 'acme/crewmill';
+
+/** An open pull request as GitHub lists it, from `repo` (a fork when not the factory's). */
+const listedPull = (number: number, body: string, repo = FACTORY_REPO) => ({
+  number,
+  title: `Pull request ${number}`,
+  head: {
+    sha: 'a'.repeat(40),
+    ref: `backend-a/issue-${number}-x`,
+    repo: { full_name: repo },
+  },
+  base: { ref: 'main', repo: { full_name: FACTORY_REPO, private: false } },
+  draft: false,
+  updated_at: '2026-10-01T12:00:00Z',
+  labels: [],
+  body,
+});
+
+/** A `gh` runner that lists these open pull requests of the factory repository. */
+const ghListing = (pulls: unknown[], calls: string[][] = []): Runner => {
+  return (command, args) => {
+    calls.push([command, ...args]);
+    return command === 'gh' && args[0] === 'api'
+      ? { code: 0, stdout: JSON.stringify(pulls), stderr: '' }
+      : { code: 1, stdout: '', stderr: 'unexpected command' };
+  };
+};
 
 const entry = {
   provider: 'claude',
@@ -109,6 +138,7 @@ function setup() {
     team: TEAM,
     days: 30,
     homes: [factory, sibling],
+    factoryPulls: () => [],
     roster: () => ({ lead }),
     now: () => NOW,
     out: (line) => lines.push(line),
@@ -210,6 +240,53 @@ describe('the session retention pass', () => {
     expect(t.lines[0]).toMatch(/kept 6 still named/);
   });
 
+  test("on an installation without the factory repository's project, an archived owner of an open factory pull request is kept", () => {
+    const t = setup();
+    // No project home holds the factory repository's pull requests: only
+    // their read from GitHub names their owners (issue 291).
+    const owner = t.session();
+    const adopted = t.session({ role: 'backend-b' });
+    const mentioned = t.session();
+    const forkNamed = t.session();
+    const calls: string[][] = [];
+    const run = ghListing(
+      [
+        listedPull(
+          5,
+          `<!-- factory-owner: ${owner} -->\n<!-- factory-owner-role: backend-a -->\n<!-- factory-owner-project: p-0123456789ab -->\n\n## Proof plan\n\nSee ${mentioned}, which no marker names.`,
+        ),
+        // A draft stacked on another branch counts as well.
+        {
+          ...listedPull(6, `<!-- factory-owner: ${adopted} -->\r\n\r\nWork.`),
+          base: { ref: 'backend-a/issue-5-x' },
+          draft: true,
+        },
+        // Anyone can write a fork's body: its marker names nobody.
+        listedPull(
+          7,
+          `<!-- factory-owner: ${forkNamed} -->`,
+          'someone/crewmill',
+        ),
+      ],
+      calls,
+    );
+    const result = sessionRetention(
+      t.deps({ factoryPulls: () => openPullsRest(run, FACTORY_REPO) }),
+    );
+    expect([...result.deleted].sort()).toEqual([mentioned, forkNamed].sort());
+    expect(t.kept(owner)).toBe(true);
+    expect(t.kept(adopted)).toBe(true);
+    expect(t.lines[0]).toMatch(/kept 2 still named/);
+    // One read of every open pull request, whatever its base.
+    expect(calls).toEqual([
+      [
+        'gh',
+        'api',
+        `repos/${FACTORY_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+      ],
+    ]);
+  });
+
   test('a live, recent or unarchived session is never touched, nor one in an open workspace', () => {
     const t = setup();
     const live = t.session({ live: true });
@@ -294,6 +371,33 @@ describe('the session retention pass', () => {
       'a workspace without an ID',
       (t) => ({ runtime: listing(t, [{}]) }),
       /the workspace list has an unreadable entry/,
+    ],
+    [
+      "a list of the factory repository's open pull requests that cannot be read",
+      () => ({
+        factoryPulls: () =>
+          openPullsRest(
+            () => ({ code: 1, stdout: '', stderr: 'HTTP 502: Bad Gateway' }),
+            FACTORY_REPO,
+          ),
+      }),
+      /the factory repository's open pull requests could not be read \(.*HTTP 502/,
+    ],
+    [
+      "a list of the factory repository's open pull requests that is not a list",
+      () => ({
+        factoryPulls: () =>
+          openPullsRest(
+            ghListing({ message: 'Not Found' } as never),
+            FACTORY_REPO,
+          ),
+      }),
+      /the factory repository's open pull requests could not be read/,
+    ],
+    [
+      "an entry of the factory repository's open pull requests without a body",
+      () => ({ factoryPulls: () => [{}] as never }),
+      /the factory repository's open pull requests have an unreadable entry/,
     ],
     [
       'a retention under the 14-day floor',
@@ -385,6 +489,7 @@ describe('the session retention pass on Paseo', () => {
       team: TEAM,
       days: 30,
       homes: [factory],
+      factoryPulls: () => [],
       roster: () => ({ lead }),
       now: () => NOW,
       out: (line) => lines.push(line),
@@ -420,6 +525,7 @@ describe('the session retention pass on Paseo', () => {
       team: TEAM,
       days: 30,
       homes: [factory],
+      factoryPulls: () => [],
       roster: () => ({ lead }),
       now: () => NOW,
       out: (line) => lines.push(line),
@@ -488,11 +594,31 @@ describe("the workspace-sweep job's retention step", () => {
     return projectFixture(join(root, `checkout-${team}`), yaml);
   };
 
-  /** A stand-in `paseo` that lists one old archived session of each team and logs its calls. */
+  /**
+   * A stand-in `paseo` that lists one old archived session of each team and
+   * logs its calls, and a stand-in `gh` that lists the factory repository's
+   * open pull requests from `gh-pulls.json` (none at first), or fails while
+   * `gh.fail` is there.
+   */
   const paseo = (root: string, teams: string[]) => {
     const bin = join(root, 'bin');
     mkdirSync(bin);
     const log = join(root, 'paseo.log');
+    const ghLog = join(root, 'gh.log');
+    const pulls = join(root, 'gh-pulls.json');
+    writeFileSync(pulls, '[]');
+    standIn(
+      join(bin, 'gh'),
+      [
+        '#!/bin/sh',
+        `echo "$*" >> '${ghLog}'`,
+        `if [ -f '${join(root, 'gh.fail')}' ]; then echo 'HTTP 502: Bad Gateway' >&2; exit 1; fi`,
+        'case "$*" in',
+        `  'api repos/${FACTORY_REPO}/pulls?'*) cat '${pulls}' ;;`,
+        '  *) exit 1 ;;',
+        'esac',
+      ].join('\n'),
+    );
     const listing = JSON.stringify([
       { id: lead, status: 'idle', labels: { team: teams[0] } },
       ...teams.map((team, index) => ({
@@ -516,7 +642,7 @@ describe("the workspace-sweep job's retention step", () => {
         'esac',
       ].join('\n'),
     );
-    return { bin, log };
+    return { bin, log, ghLog, pulls };
   };
 
   const run = (env: NodeJS.ProcessEnv) =>
@@ -538,7 +664,7 @@ describe("the workspace-sweep job's retention step", () => {
     const root = realpathSync(testTempDir('session-retention-job-'));
     const home = join(root, 'home');
     const checkout = project(root, home, 'shop');
-    const { bin, log } = paseo(root, ['shop']);
+    const { bin, log, ghLog, pulls } = paseo(root, ['shop']);
     const env = {
       PATH: `${bin}:${process.env.PATH}`,
       FACTORY_HOME: home,
@@ -547,9 +673,12 @@ describe("the workspace-sweep job's retention step", () => {
     const deletes = () =>
       calls(log).filter((line) => line.startsWith('delete'));
     return {
+      root,
       home,
       deletes,
       log,
+      ghLog,
+      pulls,
       step: (mode?: string, caller: NodeJS.ProcessEnv = {}) =>
         run({
           ...env,
@@ -620,6 +749,38 @@ describe("the workspace-sweep job's retention step", () => {
       FACTORY_AGENT_ROLE: 'lead',
     });
     expect([on.status, on.stderr]).toEqual([0, '']);
+    expect(t.deletes()).toEqual([`delete ${due} --json`]);
+  });
+
+  test("on an installation without the factory repository's project, an open factory pull request keeps its archived owner, and an unreadable list stops the pass", () => {
+    const t = single();
+    writeFileSync(
+      t.pulls,
+      JSON.stringify([
+        listedPull(12, `<!-- factory-owner: ${due} -->\n\nWork.`),
+      ]),
+    );
+    const kept = t.step('on');
+    expect([kept.status, kept.stderr]).toEqual([0, '']);
+    expect(kept.stdout).toMatch(/0 archived sessions .* kept 1 still named/);
+    expect(t.deletes()).toEqual([]);
+    // One read a pass, of the factory repository's open pull requests.
+    expect(calls(t.ghLog)).toEqual([
+      `api repos/${FACTORY_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100&page=1`,
+    ]);
+
+    writeFileSync(join(t.root, 'gh.fail'), '');
+    const stopped = t.step('on');
+    expect(stopped.status).toBe(1);
+    expect(stopped.stdout).toMatch(
+      /session-retention on: stopped, the factory repository's open pull requests could not be read \(.*HTTP 502: Bad Gateway\); nothing deleted/,
+    );
+    expect(t.deletes()).toEqual([]);
+
+    // Once the pull request is gone and the list reads, its owner goes.
+    rmSync(join(t.root, 'gh.fail'));
+    writeFileSync(t.pulls, '[]');
+    expect(t.step('on').status).toBe(0);
     expect(t.deletes()).toEqual([`delete ${due} --json`]);
   });
 

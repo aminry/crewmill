@@ -33,6 +33,9 @@ export default {
       remindedBatteryHosts,
     } = await import('../hardware-hook.ts');
     const { jobLines, jobRestartHeld } = await import('../watch-jobs.ts');
+    const { RUNTIME_DOWN_KIND, runtimeDownWatch } =
+      await import('../watch-runtime.ts');
+    const { runtimeFor } = await import('../runtime/index.ts');
     const { localScheduler } = await import('../platform/index.ts');
     const { FLEET_READINESS_ALERT, fleetReadinessLines } =
       await import('../fleet-readiness-watch.ts');
@@ -260,6 +263,22 @@ export default {
         root: paths.root,
         scope,
       });
+    // The runtime's daemon, which the jobs skip their ticks without
+    // (watch-runtime.ts): only the routed job keeps what it finds.
+    let runtimeProbeIncomplete = false;
+    const runtimeDown = () => {
+      const probe = runtimeDownWatch({
+        runtime: runtimeFor(realRunner, {
+          root: sharedRoot(paths),
+          env: process.env,
+        }),
+        now,
+        root: paths.root,
+        persist: notify,
+      });
+      runtimeProbeIncomplete = probe.incomplete;
+      return probe.lines;
+    };
     // The probes --all and --push add after the product's, each run only
     // when the pass keeps its kind.
     const localProbes = (jobs: 'all' | 'other') => {
@@ -271,6 +290,7 @@ export default {
         // Only the factory's own project home keeps contract test times.
         ...(wanted(SLOW_KIND) ? contractTimeAlerts(paths.root) : []),
         ...(wanted('job-failing') ? launchJobs(jobs) : []),
+        ...(wanted(RUNTIME_DOWN_KIND) ? runtimeDown() : []),
       ];
     };
     // --all is the manual diagnostic. The collector checks the watch job
@@ -364,6 +384,8 @@ export default {
         lines = nightlyPriorityLines(paths.root, now, lines);
     }
     const preserveKinds = new Set<string>();
+    // A listing that failed for another reason keeps the outage's send marks.
+    if (runtimeProbeIncomplete) preserveKinds.add(RUNTIME_DOWN_KIND);
     if (
       !watchJobOnly &&
       (all || rest.includes('--push')) &&

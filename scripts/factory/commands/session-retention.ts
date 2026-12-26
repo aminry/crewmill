@@ -5,6 +5,7 @@ import { commandPaths, type Command } from '../command-registry.ts';
 
 export default {
   names: ['session-retention'],
+  job: true,
   usage: [
     "crewmill session-retention        delete this project's archived sessions older than sessions.retentionDays that nothing names, a batch per pass (session-retention.ts; FACTORY_SESSION_RETENTION=off|dry|on, off by default)",
   ],
@@ -32,7 +33,8 @@ export default {
       );
       return 0;
     }
-    const { PROJECT, PROJECT_CONFIG } = await import('../project.ts');
+    const { FACTORY, PROJECT, PROJECT_CONFIG } = await import('../project.ts');
+    const { openPullsRest } = await import('../collectors/github.ts');
     const { sessionRetentionDays } = await import('../project-operations.ts');
     const { readRoster } = await import('../product.ts');
     const { LockBusyError, withLock } = await import('../lock.ts');
@@ -88,6 +90,10 @@ export default {
             team: PROJECT.team,
             days: sessionRetentionDays(PROJECT_CONFIG),
             homes,
+            // One read of the factory repository's open pull requests a pass:
+            // no project home holds their owners where that repository is no
+            // project of the installation (issue 291).
+            factoryPulls: () => openPullsRest(realRunner, FACTORY.repo),
             roster: () => readRoster(),
             now: () => new Date(),
             out,
