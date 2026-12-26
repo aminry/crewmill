@@ -168,12 +168,34 @@ const PASSKEY_ONLY_PATHS: readonly [RegExp, string][] = [
   ],
   [/^repos\/[^/]+\/[^/]+\/actions\/secrets(\/|$)/, 'stores an Actions secret'],
   [/^orgs\/[^/]+\/actions\/secrets(\/|$)/, 'stores an Actions secret'],
+  [
+    /^(repos\/[^/]+\/[^/]+|orgs\/[^/]+)\/dependabot\/secrets(\/|$)/,
+    'stores a Dependabot secret',
+  ],
+  [
+    /^(repos\/[^/]+\/[^/]+|orgs\/[^/]+)\/codespaces\/secrets(\/|$)/,
+    'stores a Codespaces secret',
+  ],
+];
+
+/** GraphQL mutations that write a ruleset or a branch protection. */
+const PASSKEY_ONLY_MUTATIONS: readonly [RegExp, string][] = [
+  [
+    /\b(create|update|delete)RepositoryRuleset\b/,
+    'writes a repository ruleset',
+  ],
+  [
+    /\b(create|update|delete)BranchProtectionRule\b/,
+    'writes a branch protection',
+  ],
 ];
 
 /** Why a GitHub API path is passkey-only, or undefined. */
 function pathPasskeyReason(path: string): string | undefined {
   const normal = path
     .split(/[?#]/)[0]!
+    // An absolute URL, as `gh api` takes one, on GitHub or GitHub Enterprise.
+    .replace(/^https?:\/\/[^/]+\/(api\/v3\/)?/i, '')
     .replace(/^\/+/, '')
     .replace(/\/{2,}/g, '/')
     .toLowerCase();
@@ -182,8 +204,12 @@ function pathPasskeyReason(path: string): string | undefined {
 
 /**
  * Why a change is passkey-only, or undefined: it writes a ruleset or a branch
- * protection, or stores an Actions or environment secret, through the API or
- * the GitHub CLI. A session could write a recorded yes for these itself, so
+ * protection, or stores an Actions, environment, Dependabot or Codespaces
+ * secret, through the API or
+ * the GitHub CLI (an API path, relative or absolute, or a GraphQL mutation
+ * among its arguments). A step that makes such a change must make it in one
+ * of these forms, which this recognizes; a script that calls GitHub itself is
+ * not seen here. A session could write a recorded yes for these itself, so
  * from a session only the owner's passkey yes on the dashboard's setup page
  * (`--owner-passkey`) applies them, never the owner's words.
  */
@@ -195,7 +221,9 @@ export function passkeyReason(change: Change): string | undefined {
   if (verb === 'secret' && action !== 'list') return 'stores an Actions secret';
   if (verb === 'api')
     for (const arg of change.args.slice(1)) {
-      const reason = pathPasskeyReason(arg);
+      const reason =
+        pathPasskeyReason(arg) ??
+        PASSKEY_ONLY_MUTATIONS.find(([pattern]) => pattern.test(arg))?.[1];
       if (reason) return reason;
     }
   return undefined;
@@ -212,6 +240,10 @@ export function planPasskeyReason(
   ];
   return reasons.length ? reasons.join(' and ') : undefined;
 }
+
+/** Why there is no setup page to link while the dashboard has no tailnet origin. */
+export const NO_DASHBOARD_ORIGIN =
+  "set the dashboard's tailnet origin first: scripts/factory/dashboard/README.md";
 
 /**
  * The dashboard's setup page, where the owner applies a passkey-only step

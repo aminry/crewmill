@@ -9,6 +9,7 @@ import type { Runner } from '../runner.ts';
 import {
   approvalReason,
   planDigest,
+  NO_DASHBOARD_ORIGIN,
   planPasskeyReason,
   STALE_PLAN,
   type ApprovalPasskey,
@@ -76,12 +77,15 @@ export interface EngineDeps {
    */
   ownerPasskeys?: () => Promise<OwnerPasskeys>;
   /**
-   * The dashboard's setup page for this repository (`setupPageUrl`), or
-   * undefined while the dashboard has no tailnet origin: read only to link it
-   * for a passkey-only step.
+   * The dashboard's setup page for this repository (`setupPageUrl`), or why
+   * there is none to link (no tailnet origin, or a dashboard that does not
+   * serve this repository): read only for a passkey-only step.
    */
-  setupPage?: (repo: string | undefined) => Promise<string | undefined>;
+  setupPage?: (repo: string | undefined) => Promise<SetupPageLink>;
 }
+
+/** The setup page's address, or why the dashboard has none for this repository. */
+export type SetupPageLink = { url: string } | { problem: string };
 
 /** What a passkey yes is checked against. */
 export interface OwnerPasskeys {
@@ -500,18 +504,38 @@ function planApproval(
 
 /** Where the owner applies a passkey-only step, as a phrase. */
 async function setupPage(deps: EngineDeps, answers: Answers) {
-  let url: string | undefined;
+  let link: SetupPageLink;
   try {
-    url = await deps.setupPage?.(
+    link = (await deps.setupPage?.(
       typeof answers.repo === 'string' ? answers.repo : undefined,
-    );
-  } catch {
-    // Unreadable dashboard settings: the phrase says to set the origin.
-    url = undefined;
+    )) ?? { problem: NO_DASHBOARD_ORIGIN };
+  } catch (error) {
+    link = {
+      problem: `the dashboard settings cannot be read: ${(error as Error).message}`,
+    };
   }
-  return url
-    ? `the dashboard's setup page, ${url}`
-    : "the dashboard's setup page (set the dashboard's tailnet origin first: scripts/factory/dashboard/README.md)";
+  return 'url' in link
+    ? `the dashboard's setup page, ${link.url}`
+    : `the dashboard's setup page (${link.problem})`;
+}
+
+/**
+ * Refuses a passkey-only plan from a session: the owner's words never apply
+ * it, only the owner's passkey yes (recorded before this is reached) or their
+ * own shell.
+ */
+function refusePasskeyOnly(
+  deps: EngineDeps,
+  options: SetupOptions,
+  step: SetupStep,
+  approval: PlanApproval,
+  page: string,
+) {
+  if (deps.caller.kind === 'owner' || !approval.passkey) return;
+  throw new SetupStop(
+    `setup: step ${step.id} ${approval.passkey}, so from a session the owner's words do not make its changes: the owner applies them with their passkey on ${page}, or runs crewmill setup in their own shell${options.approvals?.some((given) => given.step === step.id) ? `; the --approve of ${step.id} was not recorded` : ''}`,
+    2,
+  );
 }
 
 function approvalLines(
@@ -587,11 +611,7 @@ function authorizeApproval(
   const { caller } = deps;
   const digest = approval.digest!;
   if (caller.kind === 'owner') return undefined;
-  if (approval.passkey)
-    throw new SetupStop(
-      `setup: step ${step.id} ${approval.passkey}, so from a session the owner's words do not make its changes: the owner applies them with their passkey on ${page}, or runs crewmill setup in their own shell${options.approvals?.some((given) => given.step === step.id) ? `; the --approve of ${step.id} was not recorded` : ''}`,
-      2,
-    );
+  refusePasskeyOnly(deps, options, step, approval, page);
   if (caller.kind === 'session')
     throw new SetupStop(
       `setup: step ${step.id} ${approval.reason}, so only the owner's shell or the project's lead session makes its changes`,
@@ -987,6 +1007,9 @@ async function setupRun(
       : undefined;
     if (signed) usedApprovals.add(step.id);
     if (changes.length > 0) {
+      // Before asking for --yes or a confirmation, which would not help.
+      if (!signed && approval)
+        refusePasskeyOnly(deps, options, step, approval, page);
       if (!options.yes) {
         if (
           changes.some(

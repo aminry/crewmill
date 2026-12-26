@@ -15,12 +15,18 @@ import {
   callerFrom,
   setupPageUrl,
   DIGEST,
+  NO_DASHBOARD_ORIGIN,
   ownerWordsRefusal,
   STEP_ID,
   type GivenApproval,
   type SetupCaller,
 } from './approval.ts';
-import type { EngineDeps, SetupIo, SetupOptions } from './engine.ts';
+import type {
+  EngineDeps,
+  SetupIo,
+  SetupOptions,
+  SetupPageLink,
+} from './engine.ts';
 import type { SetupPasskeyProof } from './passkey-approval.ts';
 import {
   isAnswerValue,
@@ -210,36 +216,48 @@ async function realOwnerPasskeys(env: NodeJS.ProcessEnv) {
 }
 
 /**
- * The registry id the dashboard's pages take in `?project=`: only when the
- * installation's registry has several enabled projects, one of them this
- * repository.
+ * The registry id the dashboard's pages take in `?project=` for this
+ * repository: none without a registry or with one enabled project, which the
+ * bare page serves. A registry whose enabled projects do not include this
+ * repository has no page for it: the bare page would show another project's
+ * plan, so that is a problem to name, not a link.
  */
 export function setupPageProject(
   registry: Registry | null,
   repo: string | undefined,
-): string | undefined {
-  if (!registry || !repo) return undefined;
+): { id: string | undefined } | { problem: string } {
+  if (!registry) return { id: undefined };
   const enabled = registry.projects.filter((entry) => entry.enabled);
-  if (enabled.length < 2) return undefined;
-  return enabled.find(
-    (entry) => entry.repo.toLowerCase() === repo.toLowerCase(),
-  )?.id;
+  const entry = repo
+    ? enabled.find((one) => one.repo.toLowerCase() === repo.toLowerCase())
+    : undefined;
+  if (!entry)
+    return {
+      problem: `the dashboard does not serve ${repo ?? 'this repository'} yet: it serves the projects in the installation's registry, which the project step adds it to`,
+    };
+  return { id: enabled.length > 1 ? entry.id : undefined };
 }
 
 /** The dashboard's setup page for a repository, from its settings and the registry. */
-async function realSetupPage(env: NodeJS.ProcessEnv, repo: string | undefined) {
+async function realSetupPage(
+  env: NodeJS.ProcessEnv,
+  repo: string | undefined,
+): Promise<SetupPageLink> {
   const { loadConfig } = await import('../dashboard/src/config.ts');
   const { tailnetOrigin } = loadConfig(env);
-  if (!tailnetOrigin) return undefined;
+  if (!tailnetOrigin) return { problem: NO_DASHBOARD_ORIGIN };
   const { installationRoot, readRegistry } = await import('../projects.ts');
   let registry: Registry | null;
   try {
     registry = readRegistry(installationRoot(env));
-  } catch {
-    // An unreadable registry: the bare page, which serves the first project.
-    registry = null;
+  } catch (error) {
+    return {
+      problem: `the installation's project registry cannot be read: ${(error as Error).message}`,
+    };
   }
-  return setupPageUrl(tailnetOrigin, setupPageProject(registry, repo));
+  const project = setupPageProject(registry, repo);
+  if ('problem' in project) return project;
+  return { url: setupPageUrl(tailnetOrigin, project.id)! };
 }
 
 /** Reads one line from the terminal; a secret's is not echoed. */

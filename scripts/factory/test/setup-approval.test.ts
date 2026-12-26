@@ -835,7 +835,24 @@ describe('passkey-only changes', () => {
       'repos/acme/shop/environments/production/secrets/KEY?x=1',
       'stores an environment secret',
     ],
+    [
+      'PUT',
+      'https://api.github.com/repos/acme/shop/rulesets/1',
+      'writes a repository ruleset',
+    ],
+    [
+      'PUT',
+      'https://github.example.com/api/v3/repos/acme/shop/branches/main/protection',
+      'writes a branch protection',
+    ],
+    [
+      'PUT',
+      'repos/acme/shop/dependabot/secrets/NPM_TOKEN',
+      'stores a Dependabot secret',
+    ],
+    ['PUT', 'orgs/acme/codespaces/secrets/KEY', 'stores a Codespaces secret'],
     ['POST', 'repos/acme/shop/labels', undefined],
+    ['POST', 'https://api.github.com/repos/acme/shop/labels', undefined],
     ['POST', 'repos/acme/shop/actions/variables', undefined],
     ['PATCH', 'repos/acme/shop', undefined],
     ['PUT', 'repos/acme/shop/actions/permissions/workflow', undefined],
@@ -852,6 +869,42 @@ describe('passkey-only changes', () => {
     [
       ['api', '--method', 'PUT', 'repos/acme/shop/rulesets/1'],
       'writes a repository ruleset',
+    ],
+    [
+      [
+        'api',
+        '--method',
+        'PUT',
+        'https://api.github.com/repos/acme/shop/rulesets/1',
+      ],
+      'writes a repository ruleset',
+    ],
+    [
+      [
+        'api',
+        'graphql',
+        '-f',
+        'query=mutation { createBranchProtectionRule(input: {}) { clientMutationId } }',
+      ],
+      'writes a branch protection',
+    ],
+    [
+      [
+        'api',
+        'graphql',
+        '-f',
+        'query=mutation { updateRepositoryRuleset(input: {}) { clientMutationId } }',
+      ],
+      'writes a repository ruleset',
+    ],
+    [
+      [
+        'api',
+        'graphql',
+        '-f',
+        'query={ repository(owner: "acme", name: "shop") { rulesets(first: 5) { totalCount } } }',
+      ],
+      undefined,
     ],
     [['api', 'repos/acme/shop/labels'], undefined],
     [['pr', 'create'], undefined],
@@ -996,6 +1049,41 @@ describe('passkey-only changes', () => {
     expect(existsSync(setupStatePath(h.home))).toBe(false);
   });
 
+  test('a lead run without --yes and without a terminal hears that the step is passkey-only, not to add --yes', async () => {
+    const h = harness([rulesetStep({ label: false })], LEAD);
+    withDashboard(h.deps);
+    expect(await runSetup(h.deps, options({ answers: REPO }))).toBe(2);
+    expect(h.err).toEqual([
+      `setup: step settings writes a repository ruleset, so from a session the owner's words do not make its changes: the owner applies them with their passkey on the dashboard's setup page, ${PAGE}, or runs crewmill setup in their own shell`,
+    ]);
+    expect(h.gh).toEqual([]);
+  });
+
+  test('a dashboard that does not serve the repository is named, not linked', async () => {
+    const h = harness([rulesetStep({ label: false })], LEAD);
+    h.deps.setupPage = async () => ({
+      problem: 'the dashboard does not serve acme/shop yet',
+    });
+    expect(await runSetup(h.deps, options({ yes: true, answers: REPO }))).toBe(
+      2,
+    );
+    expect(h.err[0]).toContain(
+      "with their passkey on the dashboard's setup page (the dashboard does not serve acme/shop yet), or runs crewmill setup in their own shell",
+    );
+    expect(h.err[0]).not.toContain('/setup');
+    h.err.length = 0;
+    h.deps.setupPage = async () => {
+      throw new Error('dashboard.json is not JSON');
+    };
+    expect(await runSetup(h.deps, options({ yes: true, answers: REPO }))).toBe(
+      2,
+    );
+    expect(h.err[0]).toContain(
+      '(the dashboard settings cannot be read: dashboard.json is not JSON)',
+    );
+    expect(h.gh).toEqual([]);
+  });
+
   test("the owner's own shell applies a passkey-only plan as before", async () => {
     const h = harness([rulesetStep({ label: false })], OWNER);
     expect(await runSetup(h.deps, options({ yes: true, answers: REPO }))).toBe(
@@ -1099,26 +1187,33 @@ describe('passkey-only changes', () => {
       entry('shop', 'acme/shop'),
       entry('blog', 'acme/blog'),
     );
-    expect(setupPageProject(two, 'Acme/Shop')).toBe('shop');
-    expect(setupPageProject(two, 'acme/other')).toBeUndefined();
-    expect(setupPageProject(two, undefined)).toBeUndefined();
+    expect(setupPageProject(two, 'Acme/Shop')).toEqual({ id: 'shop' });
+    const notServed = {
+      problem:
+        "the dashboard does not serve acme/other yet: it serves the projects in the installation's registry, which the project step adds it to",
+    };
+    // A repository the registry does not list (a new project on an
+    // installation that serves others) gets no link to another's page.
+    expect(setupPageProject(two, 'acme/other')).toEqual(notServed);
+    expect(
+      setupPageProject(
+        registry(
+          entry('blog', 'acme/blog'),
+          entry('other', 'acme/other', false),
+        ),
+        'acme/other',
+      ),
+    ).toEqual(notServed);
+    expect(setupPageProject(two, undefined)).toEqual({
+      problem: expect.stringContaining('does not serve this repository yet'),
+    });
     // One enabled project, or no registry: the page takes no query.
     expect(
       setupPageProject(
         registry(entry('shop', 'acme/shop'), entry('blog', 'acme/blog', false)),
         'acme/shop',
       ),
-    ).toBeUndefined();
-    expect(
-      setupPageProject(
-        registry(
-          entry('shop', 'acme/shop', false),
-          entry('blog', 'acme/blog'),
-          entry('docs', 'acme/docs'),
-        ),
-        'acme/shop',
-      ),
-    ).toBeUndefined();
-    expect(setupPageProject(null, 'acme/shop')).toBeUndefined();
+    ).toEqual({ id: undefined });
+    expect(setupPageProject(null, 'acme/shop')).toEqual({ id: undefined });
   });
 });

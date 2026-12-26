@@ -10,7 +10,7 @@ import {
   type KeyPair,
 } from '../dashboard/test/passkey-fixture.ts';
 import { encodeBase64Url } from '../passkey.ts';
-import { setupPageUrl } from '../setup/approval.ts';
+import { NO_DASHBOARD_ORIGIN, setupPageUrl } from '../setup/approval.ts';
 import type { EngineDeps, SetupOptions } from '../setup/engine.ts';
 import {
   setupApplyChallenge,
@@ -67,7 +67,10 @@ export function withDashboard(
   deps: EngineDeps,
   origin: string | null = ORIGIN,
 ): EngineDeps {
-  deps.setupPage = async () => setupPageUrl(origin ?? undefined, undefined);
+  deps.setupPage = async () =>
+    origin === null
+      ? { problem: NO_DASHBOARD_ORIGIN }
+      : { url: setupPageUrl(origin, undefined)! };
   deps.ownerPasskeys = async () => ({
     keys: [OWNER_KEY.ownerKey],
     origin: ORIGIN,
