@@ -356,6 +356,14 @@ export interface AgentRuntime {
     id: string,
     options?: { force?: boolean; keepWorkspace?: boolean },
   ): void;
+  /**
+   * Hard-delete an archived session with its history (its record and
+   * transcript); a RuntimeError of reason `not-found` when the runtime has no
+   * such session. The caller checks that the session is archived first (the
+   * retention pass, session-retention.ts): Paseo's `delete` would stop a live
+   * one, while the standalone runtime refuses any session not archived.
+   */
+  delete(id: string): void;
   /** Resume a session that stopped (at a usage limit) with a prompt queued behind any running turn. */
   resume(id: string, prompt: string): Delivery;
   /** Wait up to `timeoutSeconds` for a session's turn to end. */
@@ -375,4 +383,11 @@ export interface AgentRuntime {
    * a process of its own (Paseo's daemon, whose absence fails `list`) has none.
    */
   supervisor?(): SupervisorHealth;
+  /**
+   * When the runtime's process that runs the sessions' turns last started:
+   * Paseo's daemon worker (its sessions run as its children, so its start
+   * closed every session loaded before it), or the standalone supervisor. A
+   * RuntimeError when the runtime cannot say.
+   */
+  startedAt?(): Date;
 }

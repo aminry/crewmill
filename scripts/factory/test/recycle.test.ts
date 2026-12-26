@@ -197,6 +197,10 @@ interface Options {
   paseoProjectId?: string;
   /** True when `mode` came from the default (`FACTORY_RECYCLE` unset). */
   modeFromDefault?: boolean;
+  /** What `paseo status --json` answers (default: the daemon does not answer). */
+  daemonStatus?: RunResult;
+  /** What `ps -o lstart=` prints for the daemon's worker (default: ps fails). */
+  workerStart?: string;
 }
 
 function setup(options: Options = {}) {
@@ -323,6 +327,12 @@ function setup(options: Options = {}) {
     if (command === 'gh' && args[0] === 'api' && args[1]?.includes('/pulls?'))
       return ok('[]');
     if (command === process.execPath) return ok('roster rewritten');
+    if (command === 'ps' && args.includes('lstart=')) {
+      // The start of the Paseo daemon's worker (runtime/paseo.ts startedAt).
+      return options.workerStart === undefined
+        ? { code: 1, stdout: '', stderr: '' }
+        : ok(`${options.workerStart}\n`);
+    }
     if (command === 'ps') {
       // The worker's own row is real, so every made-up pid here is above any
       // real one (Linux stops at 2^22): a clash would replace this row.
@@ -347,6 +357,16 @@ function setup(options: Options = {}) {
           .join('\n'),
       );
     }
+    if (args[0] === 'status' && args[1] === '--json')
+      return (
+        options.daemonStatus ?? {
+          code: 1,
+          stdout: '',
+          stderr: JSON.stringify({
+            error: { code: 'DAEMON_NOT_RUNNING', message: 'no daemon' },
+          }),
+        }
+      );
     if (args[0] === 'project' && args[1] === 'ls')
       return options.projectListFails
         ? { code: 1, stdout: '', stderr: 'no' }
@@ -499,6 +519,18 @@ function setup(options: Options = {}) {
 
 const mutating = (calls: string[][]) =>
   calls.filter((call) => call[1] === 'run' || call[1] === 'archive');
+
+/** A time as `ps -o lstart=` prints it: local time, to the second. */
+function lstart(at: Date): string {
+  const day = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][at.getDay()];
+  const month = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[
+    at.getMonth()
+  ];
+  const time = [at.getHours(), at.getMinutes(), at.getSeconds()]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
+  return `${day} ${month} ${String(at.getDate()).padStart(2, ' ')} ${time} ${at.getFullYear()}`;
+}
 
 test.each(['ci-tests', 'dispatcher'])(
   'refuses to recycle retired seat %s',
@@ -5552,6 +5584,316 @@ describe('the capacity router (issue 3403)', () => {
       ts: '2026-12-01T20:20:00Z',
       fields: { g5Verdict: 'approve' },
     };
+
+    describe("reviving a claimant the runtime daemon's restart closed (issue 267)", () => {
+      /** The daemon's start: after the claimant's last activity at 19:00. */
+      const STARTED = '2026-12-01T19:30:00.000Z';
+      const status = (body: object): RunResult => ({
+        code: 0,
+        stdout: JSON.stringify(body),
+        stderr: '',
+      });
+      const daemonStatus = status({ startedAt: STARTED, workerPid: 4242 });
+      const claimant = (options: Options = {}) =>
+        setup({
+          role: 'backend-a',
+          status: 'closed',
+          handover: 'Working on issue 2656, no pull request yet.\n',
+          updated: '2026-12-01T19:00:00Z',
+          events: openIssueClaim,
+          daemonStatus,
+          ...options,
+        });
+      const REVIVED = `due: backend-a (3c7d9fd3): closed while holding claim since before the runtime daemon started at ${STARTED}: revived after a daemon restart`;
+      const ASLEEP = 'asleep: holding claim, nothing new (backend-a 3c7d9fd3)';
+      const revivals = (paths: Paths) =>
+        JSON.parse(
+          readFileSync(
+            join(paths.root, 'recycle-restart-revivals.json'),
+            'utf8',
+          ),
+        ) as unknown;
+
+      test('a claimant with no pull request closed before the daemon started is revived from its handover in the next pass', () => {
+        const t = claimant();
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out).toContain(REVIVED);
+        const [run, archive] = mutating(t.calls);
+        expect(run?.[1]).toBe('run');
+        expect(run?.at(-1)).toContain(
+          'a fresh session replacing one that closed mid-task',
+        );
+        expect(run?.at(-1)).toContain(
+          'Your task is issue #2656, and its claim is yours now',
+        );
+        expect(archive).toEqual(['paseo', 'archive', OLD]);
+        // The claim moves to the new session, which continues the task.
+        expect(current(t.paths).subjects['issue:2656'].fields.claimed_by).toBe(
+          'backend-a:aaaaaaaa',
+        );
+        expect(revivals(t.paths)).toEqual({
+          startedAt: STARTED,
+          sessions: [OLD],
+        });
+      });
+
+      test('a claimant holding a pull request with nothing new is revived too', () => {
+        const t = claimant({
+          events: [
+            ...openIssueClaim,
+            {
+              subject: 'pr:2660',
+              state: 'review',
+              role: 'backend-a',
+              by: 'collector:github',
+              ts: '2026-12-01T18:50:00Z',
+            },
+          ],
+        });
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out).toContain(
+          `due: backend-a (3c7d9fd3): closed while holding claim,pr since before the runtime daemon started at ${STARTED}: revived after a daemon restart`,
+        );
+        expect(t.calls.filter((call) => call[1] === 'send')).toEqual([]);
+      });
+
+      test('a claimant last active after the daemon started is left asleep', () => {
+        const t = claimant({ updated: '2026-12-01T19:45:00Z' });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out).toContain(ASLEEP);
+        expect(t.out.join('\n')).not.toContain('daemon restart');
+      });
+
+      test("a worker restarted after the daemon's own start counts as the start", () => {
+        // `paseo daemon restart` restarts the worker the sessions run under,
+        // and keeps the daemon's startedAt.
+        const at = new Date('2026-12-01T19:30:00Z');
+        const t = claimant({
+          updated: '2026-12-01T19:15:00Z',
+          daemonStatus: status({
+            startedAt: '2026-12-01T08:00:00.000Z',
+            workerPid: 4242,
+          }),
+          workerStart: lstart(at),
+        });
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out).toContain(
+          `due: backend-a (3c7d9fd3): closed while holding claim since before the runtime daemon started at ${at.toISOString()}: revived after a daemon restart`,
+        );
+        expect(t.calls).toContainEqual(['ps', '-o', 'lstart=', '-p', '4242']);
+      });
+
+      test('a second pass does not revive it again for the same start', () => {
+        // The old session stays listed: its archive failed, so it still
+        // holds the claim, and only the record keeps it from a second revival.
+        const t = claimant({ archiveFails: true });
+        recycle(t.deps, t.state);
+        expect(t.out).toContain(REVIVED);
+        expect(
+          mutating(t.calls).filter((call) => call[1] === 'run'),
+        ).toHaveLength(1);
+        // Past the 30 minutes between two recycles of a role.
+        t.deps.now = () => new Date('2026-12-01T21:05:00Z');
+        nextPass(t);
+        expect(t.out).not.toContain(REVIVED);
+        expect(t.out.join('\n')).not.toContain(
+          'revived after a daemon restart',
+        );
+        expect(
+          mutating(t.calls).filter((call) => call[1] === 'run'),
+        ).toHaveLength(1);
+      });
+
+      test('a session already revived for this start is left to the other rules; one revived for an earlier start is revived again', () => {
+        const once = claimant();
+        writeFileSync(
+          join(once.paths.root, 'recycle-restart-revivals.json'),
+          JSON.stringify({ startedAt: STARTED, sessions: [OLD] }),
+        );
+        expect(recycle(once.deps, once.state)).toBe('idle');
+        expect(mutating(once.calls)).toEqual([]);
+        expect(once.out).toContain(ASLEEP);
+
+        const again = claimant();
+        writeFileSync(
+          join(again.paths.root, 'recycle-restart-revivals.json'),
+          JSON.stringify({
+            startedAt: '2026-11-30T10:00:00.000Z',
+            sessions: [OLD, 'not a session'],
+          }),
+        );
+        expect(recycle(again.deps, again.state)).toBe('done');
+        expect(again.out).toContain(REVIVED);
+        expect(revivals(again.paths)).toEqual({
+          startedAt: STARTED,
+          sessions: [OLD],
+        });
+      });
+
+      test.each<[string, Options]>([
+        ['the daemon does not answer', { daemonStatus: undefined }],
+        ['the status names no start', { daemonStatus: status({ pid: 1 }) }],
+        [
+          'the status names a start that is no time',
+          { daemonStatus: status({ startedAt: 'soon' }) },
+        ],
+        [
+          'the status names a start after now',
+          { daemonStatus: status({ startedAt: '2026-12-01T21:00:00.000Z' }) },
+        ],
+      ])(
+        "an unreadable daemon start keeps today's behaviour: %s",
+        (_, options) => {
+          const t = claimant(options);
+          expect(recycle(t.deps, t.state)).toBe('idle');
+          expect(mutating(t.calls)).toEqual([]);
+          expect(t.out).toContain(ASLEEP);
+        },
+      );
+
+      test.each([
+        'not json',
+        JSON.stringify([OLD]),
+        JSON.stringify({ sessions: [] }),
+        JSON.stringify({ startedAt: STARTED, sessions: ['not a session'] }),
+      ])(
+        'a record of revivals that cannot be read revives none, and says so: %s',
+        (record) => {
+          const t = claimant();
+          writeFileSync(
+            join(t.paths.root, 'recycle-restart-revivals.json'),
+            record,
+          );
+          expect(recycle(t.deps, t.state)).toBe('idle');
+          expect(mutating(t.calls)).toEqual([]);
+          expect(t.out).toContain(
+            'recycle-restart-revivals.json cannot be read: no session is revived after a daemon restart',
+          );
+        },
+      );
+
+      test('a claimant waiting on a declared dependency is left for the dependency wake', () => {
+        const t = claimant({
+          events: [
+            ...openIssueClaim,
+            {
+              subject: 'issue:2656',
+              by: 'backend-a:3c7d9fd3',
+              fields: { waiting_on: 'issue:2700', waiting_role: 'backend-a' },
+            },
+          ],
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).not.toContain('daemon restart');
+      });
+
+      test('a launch Paseo took without naming its session counts as the one revival', () => {
+        const t = claimant();
+        const run = t.deps.run;
+        // The launch may have started, but Paseo's answer names no session.
+        t.deps.run = (command, args, options) =>
+          command === 'paseo' && args[0] === 'run'
+            ? (run(command, args, options),
+              { code: 0, stdout: '{}', stderr: '' })
+            : run(command, args, options);
+        recycle(t.deps, t.state);
+        expect(t.out).toContain(REVIVED);
+        expect(t.out.join('\n')).toContain('launch unconfirmed');
+        expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+        expect(revivals(t.paths)).toEqual({
+          startedAt: STARTED,
+          sessions: [OLD],
+        });
+        // Its first successor may run: the next pass does not launch another
+        // for the restart.
+        t.deps.now = () => new Date('2026-12-01T21:05:00Z');
+        nextPass(t);
+        expect(t.out.join('\n')).not.toContain(
+          'revived after a daemon restart',
+        );
+        expect(mutating(t.calls).map((call) => call[1])).toEqual(['run']);
+      });
+
+      test('a record that cannot be written is said, and the pass still archives the old session', () => {
+        const t = claimant();
+        const record = join(t.paths.root, 'recycle-restart-revivals.json');
+        const run = t.deps.run;
+        // After the record was read, a folder that is not empty takes its
+        // name, so the write's rename onto it fails.
+        t.deps.run = (command, args, options) => {
+          if (command === 'paseo' && args[0] === 'run') {
+            mkdirSync(record);
+            writeFileSync(join(record, 'keep'), '');
+          }
+          return run(command, args, options);
+        };
+        expect(recycle(t.deps, t.state)).toBe('done');
+        expect(t.out).toContain(REVIVED);
+        expect(
+          t.out.some((line) =>
+            line.startsWith(
+              'recycle-restart-revivals.json could not be written: ',
+            ),
+          ),
+        ).toBe(true);
+        expect(mutating(t.calls).map((call) => call.slice(1, 3))).toEqual([
+          ['run', expect.any(String)],
+          ['archive', OLD],
+        ]);
+      });
+
+      test('a claimant whose handover names a dependency on a Depends on line is left for its wake', () => {
+        const t = claimant({
+          handover: 'Working on issue 2656.\nDepends on: #2700\n',
+        });
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(mutating(t.calls)).toEqual([]);
+        expect(t.out.join('\n')).not.toContain('daemon restart');
+      });
+
+      test('a claimant that changed since the pass first read it is not revived', () => {
+        const t = claimant();
+        const run = t.deps.run;
+        let read = false;
+        let relisted = false;
+        // Woken after the pass first read it, it ran a turn and closed again
+        // before the listing the launch checks.
+        t.deps.run = (command, args, options) => {
+          const result = run(command, args, options);
+          if (command !== 'paseo') return result;
+          if (args[0] === 'ls' && !args.includes('--global') && read)
+            relisted = true;
+          if (args[0] !== 'inspect' || args[1] !== OLD) return result;
+          read = true;
+          return relisted
+            ? {
+                ...result,
+                stdout: JSON.stringify({
+                  ...(JSON.parse(result.stdout) as object),
+                  UpdatedAt: '2026-12-01T20:29:00Z',
+                }),
+              }
+            : result;
+        };
+        expect(recycle(t.deps, t.state)).toBe('idle');
+        expect(t.out).toContain(
+          'not due: backend-a (3c7d9fd3): the closed session changed',
+        );
+        expect(mutating(t.calls)).toEqual([]);
+      });
+
+      test('a dry pass says it would revive it and records nothing', () => {
+        const t = claimant({ mode_: 'dry' });
+        expect(recycle(t.deps, t.state)).toBe('dry');
+        expect(t.out).toContain(REVIVED);
+        expect(mutating(t.calls)).toEqual([]);
+        expect(
+          existsSync(join(t.paths.root, 'recycle-restart-revivals.json')),
+        ).toBe(false);
+      });
+    });
 
     test('leaves an unloaded builder holding an unchanged draft asleep across recycle ticks', () => {
       // Platform #3482 was still a draft for six passes before its idle

@@ -19,6 +19,8 @@ An idle session can be waiting for checks, and a notice has named an older sessi
 After a restart or power loss, compare Paseo's listing with the roster and check each open PR.
 The task runner replaces unloaded builders when it observes new work, and the standing-seat recycle path follows the handover.
 A daemon restart once left approved PRs waiting while their closed builders were absent from the idle report.
+Recycle now revives a claim-holding builder last active before the daemon's start once, in its next pass (`revived after a daemon restart` in `recycle.log`), since two builders mid-task, one with no pull request yet, sat closed until the lead messaged them.
+Paseo keeps a closed session's `updatedAt` across a restart, which is what tells the restart's closures from later ones; check by hand any session that closed again after its revival.
 
 ## Hand over at a safe point
 
