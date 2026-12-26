@@ -189,6 +189,12 @@ test('the parts Crewmill does not use are off', () => {
     ci: 'ci.yml',
     reviewGates: 'review-gates.yml',
   });
+  // No check carries approvals here: the default's app ID is GraphQL's largest
+  // Int, which no GitHub App has, as the file stated before.
+  expect(config.product.reviewGates).toEqual({
+    name: 'Review gates',
+    appId: 2 ** 31 - 1,
+  });
   expect(config.runner).toBeUndefined();
   expect(config.resetRecipes).toBeUndefined();
   expect(config.ops).toEqual({
