@@ -52,6 +52,8 @@ import { CHAT_TEXT_LIMIT, type ChatView } from './chat-view.ts';
 
 /** How many of a session's latest events the page holds. */
 export const CHAT_EVENTS = 300;
+/** How many sent texts the page remembers as the owner's until a turn takes them. */
+const SENT_KEPT = 50;
 
 /** What the owner signs to send `text` to `role`'s session `session`. */
 export interface ChatChallengePayload {
@@ -443,6 +445,8 @@ export class Chat {
         ),
       );
     this.sent.push(deskTag(name, this.options.env) + pending.payload.text);
+    // A text no turn takes (its session archived first) is let go in time.
+    if (this.sent.length > SENT_KEPT) this.sent.shift();
     try {
       this.sessions().log(
         recipient.id,

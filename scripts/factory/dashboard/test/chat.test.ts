@@ -115,7 +115,7 @@ function ranTurn(
 
 const key = makeKey();
 
-function chatFor(t: Installation) {
+function chatFor(t: Installation, clock = { now: NOW }) {
   const logged: string[] = [];
   const chat = new Chat({
     paths: factoryPaths(t.env),
@@ -125,7 +125,7 @@ function chatFor(t: Installation) {
     origin: ORIGIN,
     loadKeys: () => ({ keys: [key.ownerKey], fetched: true }),
     logRefusal: (entry) => logged.push(entry),
-    now: () => NOW,
+    now: () => clock.now,
   });
   return { chat, logged };
 }
@@ -538,6 +538,46 @@ describe('sending from the chat page', () => {
     expect(inbox(t, successor).map(({ text }) => text)).toEqual([
       'You are the new lead.',
     ]);
+  });
+
+  test('an expired challenge, or a role with no chat, sends nothing', async () => {
+    const t = installation();
+    const clock = { now: NOW };
+    const { chat } = chatFor(t, clock);
+    const ports = await serve(t, chat);
+    const issued = (
+      await postTailnet(ports.tailnet, '/api/chat/challenge', {
+        role: 'lead',
+        text: 'hello',
+      })
+    ).json() as { nonce: string; challenge: string };
+    clock.now += 2 * 60_000 + 1;
+    const late = await postTailnet(ports.tailnet, '/api/chat/send', {
+      role: 'lead',
+      text: 'hello',
+      nonce: issued.nonce,
+      assertion: makeAssertion(key, issued.challenge),
+    });
+    expect(late.status).toBe(410);
+    for (const role of ['rm', 'release-manager', 'nobody', '__proto__'])
+      expect(
+        (
+          await postTailnet(ports.tailnet, '/api/chat/challenge', {
+            role,
+            text: 'hello',
+          })
+        ).status,
+      ).toBe(400);
+    // A seat the roster does not fill has no session to send to.
+    expect(
+      (
+        await postTailnet(ports.tailnet, '/api/chat/challenge', {
+          role: 'g6',
+          text: 'hello',
+        })
+      ).status,
+    ).toBe(409);
+    expect(inbox(t)).toEqual([]);
   });
 
   test('a message is plain text of a bounded size', () => {
