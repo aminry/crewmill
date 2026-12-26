@@ -224,6 +224,8 @@ test("a pull request's result needs every listed project's contract suite", () =
       result({ ...pull, PROJECTS, MATRIX: '', CONTRACT: 'skipped' }),
     ).not.toBe(0);
   expect(result({ ...pull, CHECKS: 'failure' })).not.toBe(0);
+  for (const LINUX_SETUP of ['failure', 'cancelled', 'skipped'])
+    expect(result({ ...pull, LINUX_SETUP })).not.toBe(0);
   // A list of no projects runs no suite.
   expect(result({ ...pull, MATRIX: '[]', CONTRACT: 'skipped' })).toBe(0);
 });

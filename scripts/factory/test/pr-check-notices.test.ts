@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { describe, expect, test, vi } from 'vitest';
+import { parse } from 'yaml';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { FLEET_WATCHDOG_STATE } from '../fleet-watchdog.ts';
 import { FACTORY, FACTORY_CI, PRODUCT } from '../project.ts';
@@ -789,6 +790,33 @@ test('red lists known failed jobs and a successful retry gets one green note', (
   expect(tick()).toBe(true);
   expect(notices).toHaveLength(2);
   expect(notices[1]).toEqual(greenMessage(factory));
+});
+
+test("red names a failed setup plan on Linux by its job's name in ci.yml", () => {
+  const workflow = parse(
+    readFileSync(
+      join(import.meta.dirname, '../../../.github/workflows/ci.yml'),
+      'utf8',
+    ),
+  ) as { jobs: Record<string, { name: string }> };
+  const linuxSetup = workflow.jobs['linux-setup']!.name;
+  const { events, notices, tick } = fixture();
+  const factory = events[1]!;
+  events[0]!.open = false;
+  factory.conclusion = 'failure';
+  factory.jobs = [
+    completed('Typecheck, lint and tests'),
+    completed(linuxSetup, 'failure'),
+    completed('Factory CI result', 'failure'),
+  ];
+  expect(tick()).toBe(true);
+  expect(tick()).toBe(true);
+  expect(notices).toEqual([
+    [
+      factoryOwner,
+      `Factory CI red for ${FACTORY.repo}#133 at ${factory.head}. Failed in ${linuxSetup} and Factory CI result. https://github.com/${FACTORY.repo}/actions/runs/${factory.runId}`,
+    ],
+  ]);
 });
 
 test("red names the failed project's contract suite, and no other matrix name", () => {

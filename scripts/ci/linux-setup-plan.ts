@@ -13,7 +13,8 @@
 // system's own systemd user manager answers `systemctl --user`.
 //
 // It fails when the plan reaches a macOS-only command (each one on the PATH is
-// a tripwire that records its call), when the output names a macOS-only path
+// a tripwire that records its call), when it runs systemctl or loginctl for
+// anything but a read, when the output names a macOS-only path
 // or tool, when systemd's user manager does not answer, or when the plan does
 // not name the systemd user units it installs.
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -142,6 +143,24 @@ exec getconf "$@"
 `;
 }
 
+/**
+ * systemd's tools, which only read in a plan: `systemctl --user show` and
+ * `loginctl show-user` reach the real user manager, and any other call is
+ * recorded and refused, so a plan cannot start, enable or reload a unit.
+ */
+function readOnlySystemd(name: 'systemctl' | 'loginctl', log: string) {
+  const reads =
+    name === 'systemctl' ? '"--user show "*|"--user show"' : '"show-user "*';
+  return `#!/bin/sh
+case "$*" in
+  ${reads}) ;;
+  *) printf '%s\\n' "${name} $*" >> '${log}'; echo "${name}: a plan only reads" >&2; exit 1 ;;
+esac
+PATH=$(printf '%s' "$PATH" | sed "s|^$(dirname "$0"):||")
+exec ${name} "$@"
+`;
+}
+
 function executable(path: string, text: string) {
   writeFileSync(path, text);
   chmodSync(path, 0o755);
@@ -219,6 +238,10 @@ async function main() {
   for (const name of MACOS_COMMANDS)
     executable(join(bin, name), tripwire(name, macosLog));
   executable(join(bin, 'getconf'), getconfWrapper(macosLog));
+  const systemdLog = join(scratch, 'systemd-writes.log');
+  writeFileSync(systemdLog, '');
+  for (const name of ['systemctl', 'loginctl'] as const)
+    executable(join(bin, name), readOnlySystemd(name, systemdLog));
   const projectFile = readFileSync(
     join(clone, 'scripts/factory/example-project/.factory/project.yml'),
     'utf8',
@@ -374,6 +397,10 @@ async function main() {
   }
 
   // Nothing macOS-only, run or named.
+  const changed = readFileSync(systemdLog, 'utf8').trim();
+  if (changed)
+    for (const line of changed.split('\n'))
+      fail(`the setup plan ran systemd's tools to change something: ${line}`);
   const reached = readFileSync(macosLog, 'utf8').trim();
   if (reached)
     for (const line of reached.split('\n'))
