@@ -68,18 +68,52 @@ async function poll() {
   }
 }
 
+/** Says above the view why a refresh did not start; the next redraw clears it. */
+function refused(text) {
+  view.querySelector('.setup-refused')?.remove();
+  const note = document.createElement('p');
+  note.className = 'setup-status setup-refused';
+  note.setAttribute('role', 'alert');
+  const mark = document.createElement('span');
+  mark.className = 'mark wrong';
+  mark.setAttribute('aria-hidden', 'true');
+  const words = document.createElement('span');
+  words.textContent = text;
+  note.append(mark, words);
+  view.prepend(note);
+}
+
 async function refresh() {
   button.disabled = true;
+  let response;
   try {
-    const response = await fetch(withProject('/api/setup/refresh'), {
+    response = await fetch(withProject('/api/setup/refresh'), {
       method: 'POST',
       cache: 'no-store',
     });
-    if (!response.ok) throw new Error(String(response.status));
-    apply(await response.json());
   } catch {
+    refused(
+      'Could not reach the dashboard, so the plan was not read. Try again once it is back.',
+    );
     settle();
+    return;
   }
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    // A refusal may carry no JSON; its status says enough.
+  }
+  if (response.ok && payload) {
+    apply(payload);
+    return;
+  }
+  const reason =
+    payload && typeof payload.error === 'string'
+      ? payload.error
+      : `The dashboard answered ${response.status}.`;
+  refused(`The plan was not read: ${reason}`);
+  settle();
 }
 
 button.addEventListener('click', () => void refresh());

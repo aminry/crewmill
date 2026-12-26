@@ -1483,6 +1483,12 @@ body[data-view='plan'] main {
   color: var(--muted);
   font-size: 14px;
 }
+.setup-refused {
+  color: var(--pen);
+}
+.setup-refused .mark {
+  margin-top: 0;
+}
 .setup-age {
   margin-bottom: 16px;
   color: var(--muted);

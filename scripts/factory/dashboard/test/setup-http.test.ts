@@ -48,8 +48,13 @@ function heldRun() {
   };
 }
 
+let tailnetPort = 0;
+const OWNER = 'owner@example.com';
+const TAILNET_ORIGIN = 'https://mac.example.ts.net';
+
 async function start(
   projects: { id: string; setup?: SetupPlans }[],
+  tailnet = false,
 ): Promise<void> {
   const root = testTempDir('dash-setup-');
   dashboard = createDashboard({
@@ -58,17 +63,27 @@ async function start(
       store: storeIn(join(root, id || 'one')),
       ...(setup ? { setup } : {}),
     })),
-    access: { localPort: 0 },
+    access: tailnet
+      ? { localPort: 0, ownerLogin: OWNER, tailnetHost: 'mac.example.ts.net' }
+      : { localPort: 0 },
+    ...(tailnet ? { tailnetOrigin: TAILNET_ORIGIN } : {}),
     publicDir: join(here, '../public'),
     pollMs: 60_000,
     heartbeatMs: 60_000,
   });
-  ({ local: port } = await dashboard.listen({ local: 0, tailnet: 0 }));
+  ({ local: port, tailnet: tailnetPort } = await dashboard.listen({
+    local: 0,
+    tailnet: 0,
+  }));
 }
 
 function call(
   path: string,
-  init: { method?: string; headers?: Record<string, string> } = {},
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    port?: number;
+  } = {},
 ) {
   return new Promise<{
     status: number;
@@ -78,7 +93,7 @@ function call(
     const req = request(
       {
         host: '127.0.0.1',
-        port,
+        port: init.port ?? port,
         path,
         method: init.method ?? 'GET',
         headers: init.headers,
@@ -176,6 +191,34 @@ describe('the setup page', () => {
     expect((await call('/api/setup/refresh')).status).toBe(404);
     await call('/api/setup');
     expect(held.pending).toHaveLength(0);
+  });
+
+  test('on the tailnet, reads only for the owner from the configured origin', async () => {
+    const held = heldRun();
+    await start([{ id: '', setup: plans(held.run) }], true);
+    const tailnet = (login: string, origin = TAILNET_ORIGIN) =>
+      call('/api/setup/refresh', {
+        method: 'POST',
+        port: tailnetPort,
+        headers: {
+          Host: 'mac.example.ts.net',
+          'Tailscale-User-Login': login,
+          Origin: origin,
+        },
+      });
+    expect((await tailnet('someone@example.com')).status).toBe(403);
+    expect(
+      (await tailnet(OWNER, 'https://mac.example.ts.net:9000')).status,
+    ).toBe(403);
+    expect(held.pending).toHaveLength(0);
+    expect((await tailnet(OWNER)).status).toBe(202);
+    expect(held.pending).toHaveLength(1);
+    const page = await call('/setup', {
+      port: tailnetPort,
+      headers: { Host: 'mac.example.ts.net', 'Tailscale-User-Login': OWNER },
+    });
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('data-state="running"');
   });
 
   test('is per project, and missing where the project has no plan', async () => {

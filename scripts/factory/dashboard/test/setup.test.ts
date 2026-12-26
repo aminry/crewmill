@@ -329,6 +329,6 @@ describe('the plan command', () => {
       env: process.env,
       outputLimit: 16 * 1024,
     })();
-    expect(result.failure).toMatch(/printed more than/);
+    expect(result.failure).toBe('it printed more than 16 KiB');
   });
 });

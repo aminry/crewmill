@@ -381,11 +381,14 @@ async function setupPages() {
   await failed.refresh();
   const reading = setupPlans('reading');
   void reading.refresh();
+  // Never read: the page reads it on its first open.
+  const unread = setupPlans();
   const dashboard = createDashboard({
     projects: [
       { id: 'plan', store: store(), setup: read },
       { id: 'failed', store: store(), setup: failed },
       { id: 'reading', store: store(), setup: reading },
+      { id: 'unread', store: store(), setup: unread },
     ],
     access: { localPort: 0 },
     publicDir: join(here, 'public'),
@@ -438,6 +441,9 @@ async function setupPages() {
         await run();
       } catch (error) {
         report(`SETUP ${name}: ${(error as Error).message.split('\n')[0]}`);
+      } finally {
+        // A step's stand-in answers never outlive it.
+        await page.unrouteAll();
       }
     };
     try {
@@ -453,6 +459,56 @@ async function setupPages() {
           { timeout: 5000 },
         );
       });
+      await step('a refused refresh says why', async () => {
+        await page.route('**/api/setup/refresh*', (route) =>
+          route.fulfill({
+            status: 403,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              error: 'Only the dashboard’s own page can do this.',
+            }),
+          }),
+        );
+        await page.click('#setup-refresh');
+        await page
+          .locator('.setup-refused', {
+            hasText:
+              'The plan was not read: Only the dashboard’s own page can do this.',
+          })
+          .waitFor({ timeout: 3000 });
+      });
+      await step(
+        'a refresh that cannot reach the dashboard says so',
+        async () => {
+          await page.route('**/api/setup/refresh*', (route) => route.abort());
+          await page.click('#setup-refresh');
+          await page
+            .locator('.setup-refused', {
+              hasText: 'Could not reach the dashboard',
+            })
+            .waitFor({ timeout: 3000 });
+          if (
+            await page.evaluate(
+              () =>
+                (document.getElementById('setup-refresh') as HTMLButtonElement)
+                  .disabled,
+            )
+          )
+            throw new Error('Refresh stayed disabled');
+        },
+      );
+      await step(
+        'a page never read reads the plan on its first open',
+        async () => {
+          await page.goto(`http://127.0.0.1:${local}/setup?project=unread`);
+          await page.waitForFunction(
+            () => document.getElementById('setup-view')?.dataset.state === 'ok',
+            null,
+            { timeout: 5000 },
+          );
+          await page.locator('.setup-step').first().waitFor({ timeout: 3000 });
+        },
+      );
       await step('the dashboard links to the setup page', async () => {
         await page.goto(`http://127.0.0.1:${local}/?project=plan`);
         await page.click('.topbar .setup-link');

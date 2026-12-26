@@ -148,6 +148,13 @@ export interface PlanCommandOptions {
   outputLimit?: number;
 }
 
+const MIB = 1024 * 1024;
+/** A size as the page says it: whole MiB, or KiB below one. */
+const sizeOf = (bytes: number) =>
+  bytes >= MIB
+    ? `${Math.round(bytes / MIB)} MiB`
+    : `${Math.round(bytes / 1024)} KiB`;
+
 /** Runs `crewmill setup <repo> --plan --json` in the project's environment. */
 export function planCommand(options: PlanCommandOptions): PlanRun {
   const timeoutMs = options.timeoutMs ?? PLAN_TIMEOUT_MS;
@@ -187,7 +194,7 @@ export function planCommand(options: PlanCommandOptions): PlanRun {
       const collect = (into: Buffer[]) => (chunk: Buffer) => {
         size += chunk.length;
         if (size > limit) {
-          stop(`it printed more than ${Math.round(limit / 1024 / 1024)} MiB`);
+          stop(`it printed more than ${sizeOf(limit)}`);
           return;
         }
         into.push(chunk);
