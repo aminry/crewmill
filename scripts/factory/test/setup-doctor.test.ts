@@ -16,8 +16,15 @@ import type { LoadedOwnerKeys } from '../passkey.ts';
 import { FACTORY, PRODUCT } from '../project.ts';
 import type { Runner } from '../runner.ts';
 import { checkRunnerExposure } from '../runner-exposure.ts';
-import { doctorCommand } from '../setup/cli.ts';
-import { runDoctorSteps, type EngineDeps } from '../setup/engine.ts';
+import { withAsyncLock } from '../lock.ts';
+import { eventProblem } from '../schema.ts';
+import { rosterPath } from '../seat-state.ts';
+import { doctorCommand, realEngineDeps } from '../setup/cli.ts';
+import {
+  SETUP_LOCK,
+  runDoctorSteps,
+  type EngineDeps,
+} from '../setup/engine.ts';
 import { loadSetupState } from '../setup/state-file.ts';
 import type { SetupStep } from '../setup/step.ts';
 import { createGithubSettingsStep } from '../setup/steps/github-settings.ts';
@@ -292,9 +299,44 @@ test('a doctor step may not change anything, nor write to GitHub', async () => {
   expect(calls).toEqual([]);
 });
 
-test('doctor previews before approval, refuses owner repairs in sessions and logs applied changes', async () => {
+test('doctor resolves the seated lead from the project roster', async () => {
+  const home = testTempDir('doctor-caller-');
+  const { deps } = doctorDeps([], home, exposureRunner([]));
+  vi.stubEnv('FACTORY_HOME', home);
+  vi.stubEnv('PASEO_AGENT_ID', undefined);
+  vi.stubEnv('CREWMILL_SESSION_ID', undefined);
+  vi.stubEnv('FACTORY_AGENT_ROLE', undefined);
+  const caller = async () => (await realEngineDeps(deps.io, true)).caller;
+  expect((await caller()).kind).toBe('owner');
+  const session = '12345678-1234-4234-8234-123456789012';
+  vi.stubEnv('PASEO_AGENT_ID', session);
+  vi.stubEnv('FACTORY_AGENT_ROLE', 'lead');
+  expect((await caller()).kind).toBe('session');
+  writeFileSync(
+    rosterPath(home),
+    [
+      '# Factory roster',
+      '',
+      '## Roster',
+      '<!-- roster:begin -->',
+      '| Role or slot | Current agent ID | Model |',
+      '| --- | --- | --- |',
+      `| Lead | ${session} | test |`,
+      '<!-- roster:end -->',
+      '',
+    ].join('\n'),
+  );
+  expect(await caller()).toEqual({ kind: 'lead', session });
+  vi.stubEnv('FACTORY_AGENT_ROLE', 'builder');
+  expect((await caller()).kind).toBe('session');
+});
+
+function repairWorld() {
   const home = testTempDir('doctor-repair-');
   const { deps, out } = doctorDeps([], home, exposureRunner([]));
+  deps.env.FACTORY_INSTALLATION_HOME = home;
+  deps.env.FACTORY_HOME = join(home, 'project');
+  mkdirSync(deps.env.FACTORY_HOME);
   const access = ['lead-safe', 'owner-only'] as const;
   const done = new Set<string>();
   deps.steps = [
@@ -318,11 +360,84 @@ test('doctor previews before approval, refuses owner repairs in sessions and log
     },
   ];
   deps.io.interactive = true;
+  return { deps, out, home, done, access };
+}
+
+test('doctor refuses unsafe contexts before confirmation', async () => {
+  const { deps, out, home, done } = repairWorld();
+  const confirm = vi.fn(async () => true);
+  deps.io.confirm = confirm;
+  const before = snapshot(home);
+  expect(await doctorCommand(['--dry-run'], async () => deps)).toBe(1);
+  expect(out.join(' ')).toContain('restore lead-safe');
+  deps.io.interactive = false;
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect(out.join(' ')).toContain('terminal');
+  deps.io.interactive = true;
+  deps.home = '';
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect(snapshot(home)).toEqual(before);
+  deps.home = home;
+  deps.caller = { kind: 'session' };
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect(out.join(' ')).toContain('lead-safe repair refused');
+  expect(out.join(' ')).toContain('owner-only repair refused');
+  expect(confirm).not.toHaveBeenCalled();
+  expect(done.size).toBe(0);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('doctor respects setup lock and records no unsuccessful repair', async () => {
+  const { deps, home, out } = repairWorld();
   deps.io.confirm = async () => true;
+  await withAsyncLock(join(home, SETUP_LOCK), async () => {
+    expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+    expect(out.join(' ')).toContain('another setup');
+  });
+  const before = snapshot(home);
+  const repair = vi.fn(async () => {
+    throw new Error('target moved');
+  });
+  const step = deps.steps[0]!;
+  deps.steps = [
+    {
+      ...step,
+      verify: async (ctx) =>
+        (await step.verify(ctx)).map((check) => ({
+          ...check,
+          repair: { ...check.repair!, apply: repair },
+        })),
+    },
+  ];
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect(repair).toHaveBeenCalledTimes(2);
+  expect(snapshot(home)).toEqual(before);
+});
+
+test('closed confirmation still verifies earlier repairs', async () => {
+  const { deps, done, out } = repairWorld();
+  deps.io.confirm = async () => {
+    if (done.size) throw new Error('EOF');
+    return true;
+  };
+  expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
+  expect([...done]).toEqual(['lead-safe']);
+  expect(out.join(' ')).toContain('confirmation failed');
+  expect(out.filter((line) => line.includes('detected:'))).toHaveLength(2);
+});
+
+test('doctor previews before approval, refuses owner repairs in sessions and logs applied changes', async () => {
+  const { deps, out, done, home, access } = repairWorld();
+  deps.io.confirm = async () => {
+    expect(out.join(' ')).toContain('restore lead-safe');
+    expect(out.join(' ')).toContain('restore owner-only');
+    return true;
+  };
   const before = snapshot(home);
   expect(await doctorCommand(['--fix', '--dry-run'], async () => deps)).toBe(1);
   expect(snapshot(home)).toEqual(before);
   expect(out.join(' ')).toContain('restore owner-only');
+  out.length = 0;
   deps.caller = { kind: 'lead', session: 'test' };
   expect(await runDoctorSteps(deps, { fix: true })).toBe(1);
   expect([...done], out.join(' ')).toEqual(['lead-safe']);
@@ -333,12 +448,26 @@ test('doctor previews before approval, refuses owner repairs in sessions and log
   expect(done.size).toBe(1);
   deps.io.confirm = async () => true;
   expect(await runDoctorSteps(deps, { fix: true })).toBe(0);
-  expect(
-    readFileSync(factoryPaths(deps.env).log, 'utf8')
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line).fields.check),
-  ).toEqual(access);
+  expect(readdirSync(home)).not.toContain('events.jsonl');
+  const events = readFileSync(factoryPaths(deps.env).log, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(events).toHaveLength(2);
+  events.forEach((event, index) => {
+    expect(eventProblem(event)).toBeUndefined();
+    expect(event).toMatchObject({
+      by: 'collector:doctor',
+      op: 'note',
+      subject: 'ref:doctor',
+      fields: {
+        step: 'state',
+        check: access[index],
+        access: access[index],
+        caller: index === 0 ? 'lead' : 'owner',
+      },
+    });
+  });
 });
 
 test('crewmill doctor rejects unknown arguments', async () => {
