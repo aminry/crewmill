@@ -1,6 +1,6 @@
-// The Linux setup job (ci.yml, "Setup plan on Linux"): a first install's setup
-// plan, run as a person runs it on a Linux machine with systemd, from a fresh
-// clone of this checkout, and held to what Linux has.
+// The first step of the Linux setup job (ci.yml, "Setup on Linux"): a first
+// install's setup plan, run as a person runs it on a Linux machine with
+// systemd, from a fresh clone of this checkout, and held to what Linux has.
 //
 //   node scripts/ci/linux-setup-plan.ts
 //
@@ -33,7 +33,7 @@ import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
 const source = resolve(import.meta.dirname, '../..');
-const REPO = 'acme/shop';
+export const REPO = 'acme/shop';
 
 /**
  * Commands only macOS has, or that the factory runs only on a Mac. A Linux
@@ -82,8 +82,11 @@ function git(cwd: string, ...args: string[]) {
   }).trim();
 }
 
-/** The fake GitHub: the example project as acme/shop, every other call refused and logged. */
-function ghStandIn(projectFile: string, log: string) {
+/**
+ * The fake GitHub: the example project as acme/shop, every other call refused
+ * and logged. `extra` holds more `case` arms, tried before the refusal.
+ */
+export function ghStandIn(projectFile: string, log: string, extra = '') {
   const sha = (char: string) => char.repeat(40);
   const file = JSON.stringify({
     type: 'file',
@@ -119,13 +122,13 @@ case "$*" in
   "issue list --repo ${REPO} "*) echo '[]' ;;
   *"repos/${REPO}") echo ${quote(repository)} ;;
   *"repos/${REPO}?"*) echo ${quote(repository)} ;;
-  *) echo "gh stand-in: no answer for: $*" >&2; exit 1 ;;
+${extra}  *) echo "gh stand-in: no answer for: $*" >&2; exit 1 ;;
 esac
 `;
 }
 
 /** A tripwire: records its call and fails, as a missing command would. */
-function tripwire(name: string, log: string) {
+export function tripwire(name: string, log: string) {
   return `#!/bin/sh
 printf '%s\\n' "${name} $*" >> '${log}'
 echo "${name}: macOS-only, reached by the Linux setup plan" >&2
@@ -133,7 +136,7 @@ exit 127
 `;
 }
 
-function getconfWrapper(log: string) {
+export function getconfWrapper(log: string) {
   return `#!/bin/sh
 case "$1" in
   DARWIN_*) printf '%s\\n' "getconf $*" >> '${log}'; echo "getconf $1: macOS-only" >&2; exit 1 ;;
@@ -161,7 +164,7 @@ exec ${name} "$@"
 `;
 }
 
-function executable(path: string, text: string) {
+export function executable(path: string, text: string) {
   writeFileSync(path, text);
   chmodSync(path, 0o755);
 }
