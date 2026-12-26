@@ -51,6 +51,8 @@ For example:
 - `jobs` has one entry per scheduler job, and `name` is unique in it.
   An installer that installs two jobs (the dashboard and its truth job, or the task runner and its review job) has an entry for each, with the same `installer`, `install` and `remove`.
 - `label` is the job's launchd label or systemd unit name, with `{prefix}` standing for the installation's job prefix (`factoryJobPrefix`, with a named installation's name added).
+- `group` is the table entry a job belongs to, the setup step's job id for those it handles: the dashboard and its truth job share one.
+  One installer can cover more than one group (`recycle/install.sh on` puts in both `recycle` and `reviews`), so what a run of an installer does is its `installer`, `install` and `remove`, not its group.
 - `category` is `core` for the jobs every installation runs and `optional` for the ones an installation chooses.
 - `installer` is the path from the factory checkout's root; run it with `install` to install the job switched fully on, and with `remove` to remove it.
   The top-level `scripts/factory/install.sh` installs the collect job and the app every other installer needs, so run it first; its `remove` also takes out the project's retired jobs and the `crewmill` command wrappers, so run that last.

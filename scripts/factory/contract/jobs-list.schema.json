@@ -61,7 +61,7 @@
           "pattern": "^\\{prefix\\}[a-z][a-z0-9-]*$"
         },
         "group": {
-          "description": "The jobs one installer puts in and takes out together share a group; it is the setup step's job name for those it handles.",
+          "description": "The table entry the job belongs to, which is the setup step's job id for those it handles. Jobs of one group are installed and removed together, but one installer can cover more than one group (recycle/install.sh on puts in both recycle and reviews), so read installer and its arguments for what a run does.",
           "$ref": "#/$defs/name"
         },
         "category": {
