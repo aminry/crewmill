@@ -52,9 +52,12 @@ export function sessionWork(
   run: Runner,
   agentId: string,
   self: number = process.pid,
+  procEnv = process.platform === 'linux' && run === realRunner
+    ? (pid: number) => readFileSync(`/proc/${pid}/environ`, 'utf8')
+    : undefined,
 ): Work | null | 'unread' {
   const plain = run('ps', ['-axww', '-o', 'pid=,ppid=,command=']);
-  const linux = process.platform === 'linux' && run === realRunner;
+  const linux = procEnv !== undefined;
   const withEnv = linux
     ? { code: 0, stdout: '' }
     : run('ps', ['-axEww', '-o', 'pid=,command=']);
@@ -79,7 +82,7 @@ export function sessionWork(
   if (linux) {
     for (const pid of processes.keys()) {
       try {
-        const values = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+        const values = procEnv(pid).split('\0');
         environments.set(
           pid,
           ' ' +

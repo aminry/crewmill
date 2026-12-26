@@ -1,11 +1,12 @@
+import { writeFileSync } from 'node:fs';
 import { it, expect } from 'vitest';
-import { realpathSync } from 'node:fs';
+import { mkdirSync, existsSync, realpathSync } from 'node:fs';
 import { testTempDir } from '../../testing/temp-dir.ts';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createConnection } from 'node:net';
-import { handler } from '../runner-daemon.ts';
+import { handler, diskUsage } from '../runner-daemon.ts';
 import { STANDALONE_ADAPTERS } from '../runtime/standalone/adapters.ts';
 
 it('adopts a live turn and refuses stale starts', async () => {
@@ -73,4 +74,24 @@ it('adopts a live turn and refuses stale starts', async () => {
     daemon.kill();
     if (first.pid) process.kill(-first.pid, 'SIGKILL');
   }
+});
+
+it('keeps active scratch and refuses writes beyond the home', () => {
+  const home = realpathSync(testTempDir('disk-'));
+  const keep = join(home, 'scratch', 'busy');
+  writeFileSync(join(home, 'anchor'), 'x'.repeat(8192));
+  const old = join(home, 'cache', 'old');
+  for (const dir of [keep, old]) mkdirSync(dir, { recursive: true });
+  expect(diskUsage(home, 0, [join(keep, 'repo')]).budgetGb).toBe(0);
+  expect(existsSync(keep)).toBe(true);
+  expect(existsSync(old)).toBe(false);
+  const run = handler(home);
+  expect(() =>
+    run({
+      version: 1,
+      op: 'sync',
+      files: [{ path: join(home, '..', 'escape'), text: '' }],
+    }),
+  ).toThrow();
+  expect(() => run({ version: 2, op: 'hello' })).toThrow();
 });
