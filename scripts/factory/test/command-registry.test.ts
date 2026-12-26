@@ -22,7 +22,14 @@ test('the registry preserves the exact installation scope and registers distinct
       .filter(([, command]) => command.installation)
       .map(([name]) => name)
       .sort(),
-  ).toEqual(['init', 'installations', 'offboard', 'onboard', 'project']);
+  ).toEqual([
+    'init',
+    'installations',
+    'jobs',
+    'offboard',
+    'onboard',
+    'project',
+  ]);
   for (const verbs of [
     ['onboard', 'offboard'],
     ['queue', 'requeue'],

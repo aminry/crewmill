@@ -36,6 +36,7 @@
 //   crewmill installations register <name> <home> [--dashboard-config <path>]
 //   crewmill installations unregister <name>
 //   crewmill --installation <name> <command>...
+//   crewmill jobs list [--json]  every job the factory can install: its label, installer and arguments, core or optional, and whether it names the product checkout (--json: contract/jobs-list.schema.json, the stable list for a project's contract tests)
 //   crewmill land-as-is <repo>#<pr> --head <sha> [--reason <text>]  (the lead only: queue this exact head with its approval's fold-in items deferred)
 //   crewmill landed [--write]         process landings from Mergify (dry by default; the tick passes --write)
 //   crewmill lock -- <command>        (run a command holding the resets lock: the lead's manual reset)
@@ -85,13 +86,29 @@
 //   crewmill workspace-sweep          archive finished product Paseo workspaces and remove unused product git worktrees (workspace-sweep.ts; FACTORY_WORKSPACE_SWEEP)
 //   crewmill workspace-sweep release <workspace>   with the owner's OK, let the sweep save a finished standalone worktree's uncommitted changes and remove it (workspace-sweep-standalone.ts)
 // END COMMAND REFERENCE
+import process from 'node:process';
 import { commandPaths, commandRegistry } from './command-registry.ts';
 import { unknownCommand } from './legacy-usage.ts';
 
 export async function main(argv: string[]): Promise<number> {
   const [verb, ...rest] = argv;
   const command = verb && (await commandRegistry()).get(verb);
-  if (command) return command.run(rest, verb);
+  if (command && !command.job) return command.run(rest, verb);
+  if (command)
+    try {
+      return await command.run(rest, verb);
+    } catch (error) {
+      // Right after a host restart the runtime's daemon may not be back yet:
+      // the job's next tick tries again, and the watch says so if it stays
+      // down. The passes read the runtime before they record their tick.
+      const { daemonDownLine, runtimeDaemonDown } =
+        await import('./runtime/runtime.ts');
+      if (!runtimeDaemonDown(error)) throw error;
+      process.stdout.write(
+        `${new Date().toISOString()} ${daemonDownLine(error.daemonDown)}\n`,
+      );
+      return 0;
+    }
   // Unrecognised commands used to make the project home before printing usage.
   await commandPaths();
   return unknownCommand();

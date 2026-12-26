@@ -104,6 +104,10 @@ export const DEFAULT_FACTORY_ROUTES: Readonly<Record<string, WatchRoute>> = {
   // used over 80% of its time limit (contract-times.ts): once for each test.
   'contract-test-slow': { to: 'lead', everyMin: Infinity, once: true },
   'job-failing': { to: 'lead', everyMin: Infinity },
+  // The runtime's daemon down past its limit, which the jobs skip their
+  // ticks without (watch-runtime.ts): once while it is down, and once in the
+  // half hour after it is back, which a lead that runs on it can take.
+  'runtime-down': { to: 'lead', everyMin: Infinity },
   'review-waiting': { to: 'reviewer', everyMin: Infinity },
   // A final review request queued past `notices.reviewQueuedMin` (review-queued.ts):
   // to the lead, since a review backlog is the factory's to clear, once per
